@@ -231,10 +231,9 @@ export function DiagnosticsPanel(
       <header className="page-heading">
         <div>
           <span className="eyebrow">Local service</span>
-          <h1>Diagnostics and setup</h1>
+          <h1>Service details</h1>
           <p>
-            Recent service events, agent verification status and anything that
-            is stopping work from advancing.
+            See what stopped a task, check agent connections and read recent service events.
           </p>
         </div>
         <button type="button" onClick={refreshDiagnostics}>Refresh diagnostics</button>

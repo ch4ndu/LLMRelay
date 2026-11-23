@@ -376,7 +376,7 @@ export function KnowledgeDraftEditor(
               sources: [...draft.sources, { kind: "user_assertion" }],
             })}
         >
-          Add user assertion origin
+          Identify me as the source
         </button>
         <details>
           <summary>Add exact historical source</summary>
@@ -498,7 +498,7 @@ export function KnowledgeDraftEditor(
         Close draft editor
       </button>
       <p>
-        After saving, open Knowledge and include drafts to review and approve
+        After saving, open Project notes and include drafts to review and approve
         the exact revision.
       </p>
     </section>
@@ -528,7 +528,7 @@ export function SaveKnowledgeSource(
       </button>
       {saved && (
         <p role="status">
-          Knowledge draft saved. Open Knowledge and include drafts to review it;
+          Note saved as a draft. Open Project notes and include drafts to review it.
           it has no approval.
         </p>
       )}
@@ -774,15 +774,14 @@ export function Knowledge({ projectId }: { projectId: string }) {
     <section className="knowledge-view">
       <header className="page-heading">
         <div>
-          <h1>Knowledge</h1>
+          <h1>Project notes</h1>
           <p>
-            Knowledge belongs to the selected project. Approval, freshness and
-            user assertion origin are separate facts.
+            Find information saved for this project. Check who supplied each note, who approved it and whether its source is still current.
           </p>
         </div>
       </header>
       <label>
-        Search project knowledge<input
+        Search project notes<input
           value={query}
           onChange={(event) => setQuery(event.target.value)}
         />
@@ -810,7 +809,7 @@ export function Knowledge({ projectId }: { projectId: string }) {
           onChange={(event) => setArchived(event.target.checked)}
         />Include archived
       </label>
-      <p>Default results show current approved revisions.</p>
+      <p>Search shows the latest approved version of each note by default.</p>
       <button
         type="button"
         disabled={busy}
@@ -900,7 +899,7 @@ export function Knowledge({ projectId }: { projectId: string }) {
               even if an old warning was acknowledged.
             </p>
           )}
-          <h3>Provenance</h3>
+          <h3>Where this note came from</h3>
           <ol>
             {detail.revision.sources.map((item, index) => (
               <li key={item.identity_hash}>

@@ -1024,9 +1024,9 @@ export function WorkflowControls(
               <div className="warning">
                 This checkout needs authorization for its current path, workspace mode and writer policy.
                 {task.lifecycle === "backlog"
-                  ? " Review the current path, then authorize it with Make Ready."
+                  ? " Review the current path, then authorize it with Queue task."
                   : !attemptId
-                  ? " Return to draft below, then review and authorize the current scope with Make Ready."
+                  ? " Return to draft below, then review and authorize the current scope with Queue task."
                   : " Stop or cancel this attempt before changing its authority; use a new task for the changed scope."}
                 {task.workflow?.checkout_authorization_reason && <TechnicalDetails><p>{task.workflow.checkout_authorization_reason}</p></TechnicalDetails>}
               </div>
@@ -1035,7 +1035,7 @@ export function WorkflowControls(
               <label className="toggle">
                 <input type="checkbox" checked={consented} disabled={!!busy || checkoutCommands.busy}
                   onChange={(event) => setConsentedScope(event.target.checked ? consentBinding : "")} />
-                Authorize writer access to this Main checkout for this task when I choose Make Ready.
+                Allow the agent to edit this project folder when I choose Queue task.
               </label>
             )}
             {checkoutScope && <TechnicalDetails>
@@ -1045,9 +1045,8 @@ export function WorkflowControls(
           </>
         )}
         {!mainCheckout && <p className="hint">
-          {project && <>Registered project checkout: <strong>{project.repository_path}</strong>. </>}
-          Agents use a separate app-owned worktree, created during preparation.
-          Existing tasks without a saved workspace mode keep this behavior.
+          {project && <>Project folder: <strong>{project.repository_path}</strong>. </>}
+          LLMRelay creates a separate task folder for the agent. Your project files stay in their original folder.
         </p>}
         {!terminal && !attemptId && (task.workflow || execution) && ["backlog", "ready"].includes(task.lifecycle) && (
           <>
@@ -1061,7 +1060,7 @@ export function WorkflowControls(
             </label>
             <button disabled={!!busy || checkoutCommands.busy || selectedWorkspace === workspaceMode}
               onClick={() => void saveWorkspace()}>Save workspace mode</button>
-            <small>Change workspace mode before the first attempt. Saving moves a Ready task back to drafts; review its current scope and choose Make Ready again.</small>
+            <small>Choose the folder before work starts. Changing the folder of a queued task returns it to drafts. Review the new location before you queue it again.</small>
             {mainCheckout && task.lifecycle === "ready" && !task.workflow?.checkout_authorized &&
               <button disabled={!!busy || checkoutCommands.busy || selectedWorkspace !== workspaceMode}
                 onClick={() => void saveWorkspace()}>Return to draft to authorize checkout</button>}
@@ -1197,7 +1196,7 @@ export function WorkflowControls(
               onClick={() => send("make_ready", mainCheckout && scopeCurrent
                 ? { checkout_authorization: { scope_hash: checkoutScope.scope_hash } } : {})}
             >
-              Make Ready
+              Queue task
             </button>
             {project &&
               ((!singleAgent && project.trip?.readiness !== "ready") ||
@@ -1431,12 +1430,12 @@ export function WorkflowControls(
           : decision?.reason_code === "workflow.review_session_exited"
           ? "Use Resume the stopped session above to continue the existing review. Continue and Retry do not recover this session."
           : task.lifecycle === "backlog" && singleAgent
-          ? "Make Ready checks this task's Single agent selection and that its agent profile is admitted for the project, then queues it."
+          ? "Queue task checks this task's Single agent selection and that its agent profile is admitted for the project, then queues it."
           : singleAgent
           ? "Continue resumes automatic work. Cancel stops this Single agent run and keeps its history. Accepting or reworking a result happens in the run panel above."
           : task.lifecycle === "backlog"
           ? project?.trip?.readiness === "ready"
-            ? "Make Ready checks the task and all six agent roles, then queues it. Queued tasks start automatically when an agent slot is free."
+            ? "Queue task checks the task and all six agent roles, then queues it. Queued tasks start automatically when an agent slot is free."
             : projectSetupProblem(project, "task.project_ready")
           : "Continue resumes automatic work. Pause after this step lets the current agent finish first. Cancel stops the task. Controls may take a moment while LLMRelay confirms each agent has stopped."}
       </small>

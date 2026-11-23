@@ -83,6 +83,20 @@ Consult these pinned references when relevant to the change.
   in force.
 
 
+## Dashboard labels and instructions
+
+Use the plain-language principles of ASD-STE100 Simplified Technical English.
+Name the actor, use a direct verb and give one action per step. Put the decision
+and its effect before implementation details. Show the command, folder, file
+scope and permission duration when the user needs them to decide. Keep project
+paths, provider messages and agent reports exact and identify their source.
+
+Use **Queue task** to start the scheduling process. Keep the decisions **Approve
+plan**, **Allow file changes**, **Allow one check** and **Accept result** distinct.
+Use **Check request status** for looking up a saved request. A control that can
+resend it must say so. Keep missing evidence visible, including unknown usage
+and a lost response. Use the same button and page names in help procedures.
+
 ## User-visible errors
 
 Dashboard errors must explain what happened and what the user can do next in

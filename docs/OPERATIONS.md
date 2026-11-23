@@ -937,7 +937,7 @@ provider, replace native capability evidence, or grant workflow or input authori
 
 ## Foreground recipe schedules
 
-In a project's Recipes page, create a daily or weekly schedule for an exact recipe
+In a project’s Task templates page, create a daily or weekly schedule for an exact recipe
 revision. New schedules start paused. **Enable** or **Resume** arms the next strictly
 future occurrence; **Pause** stops intake. Times are canonical UTC, with a local-time
 preview; daily means 24 hours and weekly means 7 days, not a DST-aware local calendar.

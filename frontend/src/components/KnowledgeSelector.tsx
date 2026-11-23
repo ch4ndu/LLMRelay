@@ -198,14 +198,12 @@ export function KnowledgeSelector(
   const valid = preview?.identity === identity ? preview.value : undefined;
   return (
     <section className="knowledge-selector" aria-label="Knowledge selection">
-      <h3>Project knowledge for this operation</h3>
+      <h3>Choose project notes</h3>
       <p>
-        Select exact approved revisions, then preview and confirm. Empty
-        selection uses the existing path without an attachment. Selections are
-        reference material and grant no authority.
+        Select approved notes, then preview the versions the agent will receive. You can continue without notes. Attaching notes gives the agent information only.
       </p>
       <label>
-        Find approved knowledge<input
+        Find approved notes<input
           value={query}
           disabled={disabled || busy}
           onChange={(event) => {
@@ -224,7 +222,7 @@ export function KnowledgeSelector(
         onClick={() =>
           void search()}
       >
-        Find approved knowledge
+        Find approved notes
       </button>
       <ul>
         {hits.map((hit) => (
@@ -630,8 +628,8 @@ export function TaskKnowledgePanel(
     }
   }
   return (
-    <section className="panel" aria-label="Task knowledge">
-      <h3>Task knowledge</h3>
+    <section className="panel" aria-label="Notes for this task">
+      <h3>Notes for this task</h3>
       {task.knowledge?.admission_hold && (
         <ErrorNotice error={task.knowledge.admission_hold} />
       )}

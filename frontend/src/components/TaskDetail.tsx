@@ -4,6 +4,7 @@ import { SaveKnowledgeSource } from "./Knowledge";
 import { ErrorNotice, TechnicalDetails } from "./ErrorNotice";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
+  type RefObject,
   useEffect,
   useRef,
   useState,
@@ -148,7 +149,7 @@ function PhaseProgress({ task }: { task: Task }) {
             className={state}
             aria-current={state === "current" ? "step" : undefined}
           >
-            <span className="phase-dot" aria-hidden="true" />
+            <span className="phase-dot" aria-hidden="true">{index + 1}</span>
             <span>
               {step}
               <span className="visually-hidden">
@@ -254,6 +255,7 @@ export function TaskDetail(
     settingsFocus,
     planRequest,
     tab: controlledTab,
+    returnFocus,
     onTabChange,
     onClose,
     onChanged,
@@ -280,6 +282,7 @@ export function TaskDetail(
     /** A fresh object each time an attention item asks to open its plan. */
     planRequest?: AttemptTarget;
     tab?: TaskTab;
+    returnFocus?: RefObject<HTMLElement | null>;
     onTabChange?: (tab: TaskTab) => void;
     onClose: () => void;
     onChanged: () => void;
@@ -420,7 +423,7 @@ export function TaskDetail(
   }, [task.id, task.version]);
   const dialog = useRef<HTMLElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
-  const trapTab = useDialogFocus(dialog, closeButton, onClose);
+  const trapTab = useDialogFocus(dialog, closeButton, onClose, returnFocus);
   useEffect(() => {
     if (!recoveryFocus || tab !== recoveryFocus.tab) return;
     const target = [...(dialog.current?.querySelectorAll<HTMLElement>("[data-attention-target]") ?? [])]
@@ -954,140 +957,14 @@ export function TaskDetail(
   const overview = (
     <div className="task-overview">
       <div className="task-overview-main">
-        {task.knowledge && <TaskKnowledgePanel task={task} content={content} onChanged={onChanged} />}
-        {guidance.length > 0 && (
-          <section className="panel">
-            <h4>Your replies</h4>
-            <ul className="guidance-history">
-              {guidance.map((item) => (
-                <li key={String(item.id)}>
-                  <span>{String(item.body)}</span>
-                  <em>{guidanceState(String(item.state))}</em>
-                  {item.state === "queued" && !item.report_reminder &&
-                      [
-                        "awaiting_supported_idle_boundary",
-                        "human_guidance_edited",
-                      ].includes(String(item.reason)) &&
-                      !item.delivery_session_id && item.unsubmitted === true &&
-                      managerGeneration === item.role_generation_id
-                    ? (
-                      <>
-                        <button
-                          onClick={() => {
-                            setEditGuidance(String(item.id));
-                            setEditBody(String(item.body));
-                            draftVersion.current += 1;
-                          }}
-                        >
-                          Edit
-                        </button>
-                        <button
-                          onClick={() =>
-                            apply({
-                              kind: "cancel_guidance",
-                              task_id: task.id,
-                              guidance_id: item.id,
-                              expected_revision: item.message_revision,
-                              expected_version: task.version,
-                            })}
-                        >
-                          Cancel
-                        </button>
-                        {editGuidance === item.id && (
-                          <>
-                            <textarea
-                              value={editBody}
-                              onChange={(event) => {
-                                setEditBody(event.target.value);
-                                draftVersion.current += 1;
-                              }}
-                            />
-                            <button
-                              onClick={async () => {
-                                const revision = draftVersion.current;
-                                if (
-                                  await apply({
-                                    kind: "edit_guidance",
-                                    task_id: task.id,
-                                    guidance_id: item.id,
-                                    expected_revision: item.message_revision,
-                                    expected_version: task.version,
-                                    body: editBody,
-                                  }) && draftRef.current.task === task.id &&
-                                  draftRef.current.edit === editBody &&
-                                  draftVersion.current === revision
-                                ) setEditGuidance(undefined);
-                              }}
-                            >
-                              Save guidance
-                            </button>
-                          </>
-                        )}
-                      </>
-                    )
-                    : (
-                      <small>
-                        Only queued, unreserved, unsubmitted guidance for the
-                        current manager can be changed.
-                      </small>
-                    )}
-                </li>
-              ))}
-            </ul>
-          </section>
-        )}
-
-        <section className="panel" aria-labelledby="task-summary-title">
-          <h3 id="task-summary-title">Summary</h3>
-          <ObservedUsageDetails usage={task.observed_usage} label="Task" />
-          {task.description.trim()
-            ? (
-              <MarkdownContent
-                className="task-description"
-                text={task.description}
-              />
-            )
-            : <p className="empty">No description.</p>}
-          {task.acceptance_criteria.length > 0 && (
-            <>
-              <h4>Done when</h4>
-              <ul className="acceptance-list">
-                {task.acceptance_criteria.map((item) => (
-                  <li key={item}>{item}</li>
-                ))}
-              </ul>
-            </>
-          )}
-        </section>
-        {affectedByRestore && (
-          <p className="warning">
-            This task is on hold after a database restore. See Needs your
-            attention for what to do.
-          </p>
-        )}
-        {proposals.map((proposal) => (
-          <section className="panel" key={String(proposal.id)}>
-            <h3>The manager proposed moving to another step</h3>
-            <TechnicalDetails>
-              <pre>{JSON.stringify(proposal.payload, null, 2)}</pre>
-            </TechnicalDetails>
-            {!terminal && (
-              <button
-                onClick={() =>
-                  apply({
-                    kind: "apply_transition",
-                    task_id: task.id,
-                    proposal_id: proposal.id,
-                    expected_version: task.version,
-                  })}
-              >
-                Apply proposed step
-              </button>
-            )}
-          </section>
-        ))}
-      </div>
-      <div className="task-overview-side">
+        <ReviewPanel
+          task={task}
+          lanes={tripLanes.filter((lane) => lane.attempt_id === attempt?.id)}
+          verification={selectedChecks}
+          actions={continuationActions}
+          onChanged={onChanged}
+          onOpenPlan={openPlan}
+        />
         {(task.progress || waitingReason) && (
           <section
             className="panel next-step"
@@ -1233,14 +1110,8 @@ export function TaskDetail(
             </button>
           </p>
         )}
-        <ReviewPanel
-          task={task}
-          verification={selectedChecks}
-          actions={continuationActions}
-          onChanged={onChanged}
-          onOpenPlan={openPlan}
-        />
-        {frozenSource && <p className="hint">Make Ready validates the task’s current workflow setup. A setup refusal leaves this draft unchanged. After admission, conversation capacity may delay Ready work until the session is disconnected; releasing capacity can start queued work when pickup is enabled.</p>}
+
+        {frozenSource && <p className="hint">Queue task validates the task’s current workflow setup. A setup refusal leaves this draft unchanged. After admission, conversation capacity may delay Ready work until the session is disconnected; releasing capacity can start queued work when pickup is enabled.</p>}
         <WorkflowControls
           task={task}
           project={project}
@@ -1297,6 +1168,144 @@ export function TaskDetail(
               </button>
             </section>
           )}
+      </div>
+      <div className="task-overview-side">
+        <section className="panel" aria-labelledby="task-summary-title">
+          <h3 id="task-summary-title">Task details</h3>
+          <dl className="scope-facts">
+            {project && <><dt>Project folder</dt><dd><code>{project.repository_path}</code></dd></>}
+            <dt>Workflow</dt><dd>{singleAgent ? "Single agent" : "TRIP · separate planning and review"}</dd>
+          </dl>
+          {task.description.trim()
+            ? (
+              <MarkdownContent
+                className="task-description"
+                text={task.description}
+              />
+            )
+            : <p className="empty">No description.</p>}
+          {task.acceptance_criteria.length > 0 && (
+            <>
+              <h4>Done when</h4>
+              <ul className="acceptance-list">
+                {task.acceptance_criteria.map((item) => (
+                  <li key={item}>{item}</li>
+                ))}
+              </ul>
+            </>
+          )}
+          <ObservedUsageDetails usage={task.observed_usage} label="Task" />
+        </section>
+        {task.knowledge && <TaskKnowledgePanel task={task} content={content} onChanged={onChanged} />}
+        {guidance.length > 0 && (
+          <section className="panel">
+            <h4>Your replies</h4>
+            <ul className="guidance-history">
+              {guidance.map((item) => (
+                <li key={String(item.id)}>
+                  <span>{String(item.body)}</span>
+                  <em>{guidanceState(String(item.state))}</em>
+                  {item.state === "queued" && !item.report_reminder &&
+                      [
+                        "awaiting_supported_idle_boundary",
+                        "human_guidance_edited",
+                      ].includes(String(item.reason)) &&
+                      !item.delivery_session_id && item.unsubmitted === true &&
+                      managerGeneration === item.role_generation_id
+                    ? (
+                      <>
+                        <button
+                          onClick={() => {
+                            setEditGuidance(String(item.id));
+                            setEditBody(String(item.body));
+                            draftVersion.current += 1;
+                          }}
+                        >
+                          Edit
+                        </button>
+                        <button
+                          onClick={() =>
+                            apply({
+                              kind: "cancel_guidance",
+                              task_id: task.id,
+                              guidance_id: item.id,
+                              expected_revision: item.message_revision,
+                              expected_version: task.version,
+                            })}
+                        >
+                          Cancel
+                        </button>
+                        {editGuidance === item.id && (
+                          <>
+                            <textarea
+                              value={editBody}
+                              onChange={(event) => {
+                                setEditBody(event.target.value);
+                                draftVersion.current += 1;
+                              }}
+                            />
+                            <button
+                              onClick={async () => {
+                                const revision = draftVersion.current;
+                                if (
+                                  await apply({
+                                    kind: "edit_guidance",
+                                    task_id: task.id,
+                                    guidance_id: item.id,
+                                    expected_revision: item.message_revision,
+                                    expected_version: task.version,
+                                    body: editBody,
+                                  }) && draftRef.current.task === task.id &&
+                                  draftRef.current.edit === editBody &&
+                                  draftVersion.current === revision
+                                ) setEditGuidance(undefined);
+                              }}
+                            >
+                              Save guidance
+                            </button>
+                          </>
+                        )}
+                      </>
+                    )
+                    : (
+                      <small>
+                        Only queued, unreserved, unsubmitted guidance for the
+                        current manager can be changed.
+                      </small>
+                    )}
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+
+        {affectedByRestore && (
+          <p className="warning">
+            This task is on hold after a database restore. See Needs your
+            attention for what to do.
+          </p>
+        )}
+        {proposals.map((proposal) => (
+          <section className="panel" key={String(proposal.id)}>
+            <h3>The manager proposed moving to another step</h3>
+            <TechnicalDetails>
+              <pre>{JSON.stringify(proposal.payload, null, 2)}</pre>
+            </TechnicalDetails>
+            {!terminal && (
+              <button
+                onClick={() =>
+                  apply({
+                    kind: "apply_transition",
+                    task_id: task.id,
+                    proposal_id: proposal.id,
+                    expected_version: task.version,
+                  })}
+              >
+                Apply proposed step
+              </button>
+            )}
+          </section>
+        ))}
       </div>
     </div>
   );
@@ -1452,7 +1461,7 @@ export function TaskDetail(
               : run.freshness_state !== "current"
               ? "Result is out of date"
               : run.status === "finished"
-              ? run.exit_code === 0 ? "Passed" : "Failed"
+              ? run.exit_code === 0 ? "Passed on this version" : "Failed on this version"
               : run.status.replaceAll("_", " ");
             return (
               <div
@@ -1475,9 +1484,9 @@ export function TaskDetail(
                 </div>
                 <span
                   className={`badge ${
-                    runLabel === "Passed"
+                    runLabel === "Passed on this version"
                       ? "supported"
-                      : runLabel === "Failed"
+                      : runLabel === "Failed on this version"
                       ? "danger"
                       : "waiting"
                   }`}
@@ -2093,12 +2102,12 @@ export function TaskDetail(
           {tab === "overview" && <>{overview}
             <section className="panel" aria-label="Saved conversation sources">
               <h3>Conversation source</h3>
-              {sourcesError ? <><ErrorNotice error={sourcesError} /><button onClick={() => setSourcesRetry((value) => value + 1)}>Retry saved sources</button></> : !currentSources ? <p role="status">Loading immutable saved sources…</p> : !frozenSource ? <p>No saved conversation source is linked to this task.</p> : <>
+              {sourcesError ? <><ErrorNotice error={sourcesError} /><button onClick={() => setSourcesRetry((value) => value + 1)}>Retry saved sources</button></> : !currentSources ? <p role="status">Loading saved conversation sources…</p> : !frozenSource ? <p>No saved conversation source is linked to this task.</p> : <>
                 <p>Frozen reference material saved with this task. Later conversation activity and task edits do not change these excerpts.</p>
                 <button disabled={!onOpenConversation} onClick={() => onOpenConversation?.(task.project_id, frozenSource.bundle.conversation_id)}>Open exact source conversation</button>
                 <p>{frozenSource.bundle.attribution.model} · {frozenSource.bundle.attribution.effort} · {frozenSource.bundle.history_coverage}</p>
                 {!frozenSource.bundle.messages.length && <p>No source messages selected; the source conversation link is saved.</p>}
-                {frozenSource.bundle.messages.map((message) => <article key={message.id}><strong>{message.source.kind === "user" ? "You" : "Assistant"}</strong><p className="conversation-excerpt">{message.text}</p><small>{message.coverage} · sequence {message.first_sequence}–{message.last_sequence}</small><details><summary>Immutable message identity</summary><pre>{JSON.stringify({ id: message.id, source: message.source, content_hash: message.content_hash }, null, 2)}</pre></details></article>)}
+                {frozenSource.bundle.messages.map((message) => <article key={message.id}><strong>{message.source.kind === "user" ? "You" : "Assistant"}</strong><p className="conversation-excerpt">{message.text}</p><small>{message.coverage} · sequence {message.first_sequence}–{message.last_sequence}</small><details><summary>Saved message details</summary><pre>{JSON.stringify({ id: message.id, source: message.source, content_hash: message.content_hash }, null, 2)}</pre></details></article>)}
                 <details><summary>Frozen profile, adapter and coverage metadata</summary><pre>{JSON.stringify({ project_id: frozenSource.bundle.project_id, conversation_id: frozenSource.bundle.conversation_id, format_revision: frozenSource.bundle.format_revision, through_sequence: frozenSource.bundle.through_sequence, history_coverage: frozenSource.bundle.history_coverage, attribution: frozenSource.bundle.attribution, bundle_hash: frozenSource.bundle_hash }, null, 2)}</pre></details>
               </>}
             </section>

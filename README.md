@@ -47,11 +47,25 @@ For live agent output that opens directly from the dashboard, start the app insi
 
 If the browser does not open, use the one-use login link printed in the terminal. Opening the dashboard's clean URL in another browser does not sign that browser in. You can also start with `serve --no-open` and use the printed link yourself.
 
+## Find your next step
+
+Open **Workspace** to see requests waiting for you. Open **Tasks** to follow one
+task from draft through completion. For TRIP, **Approve plan** confirms the
+proposed work. **Allow file changes** lets the agent edit the files in that plan.
+Read the command and folder before you choose **Allow one check**. After
+verification and final review, choose **Accept result** if the work meets your
+criteria. Accepting records your decision in LLMRelay.
+
+If a response is lost, open the saved request. In **Conversations**, choose
+**Check request status** to look up its outcome. In **Project setup**, refresh
+the settings first. **Recover saved** sends the original request again with the
+same identity.
+
 ## Set up your first project
 
 A **project** is an existing local Git repository. Keep the LLMRelay executable and its data directory outside the repository you are setting up.
 
-1. Choose **Add project**. Enter a name and the repository's full folder path.
+1. On **Workspace**, choose **Choose a project folder**. You can also open **Add project** in the sidebar. Enter a name and the repository's full folder path.
 2. In **Projects**, choose **Default workflow for new tasks**. Choose **Single agent** for the shorter setup, or **TRIP** for the planning and review process. Save the choice.
 3. Follow the matching setup below. Adding a repository alone does not start an agent.
 
@@ -88,7 +102,7 @@ For example:
 >
 > Acceptance criteria: The message says “No results found”; it includes the search text; existing matching results still display normally.
 
-Choose **Save draft** if you are still deciding, or **Create Ready task** once setup is complete. **Ready means queued**, not finished. New project queues start paused; enable pickup when you want eligible tasks to begin.
+Choose **Save draft** if you are still deciding, or **Create and queue task** once setup is complete. **Ready means queued**, not finished. New project queues start paused; enable pickup when you want eligible tasks to begin.
 
 Single agent follows this path:
 
@@ -165,7 +179,7 @@ Controlled restart has been tested. That does not establish recovery from every 
 
 The default data directory is `~/Library/Application Support/AgenticJira`. The older name is retained to preserve existing installations. If you choose a different absolute path with `--data-dir`, use it consistently for every command for that instance.
 
-Use **Diagnostics** to investigate problems. Diagnostic exports omit credentials, raw agent transcripts, repository source and native provider history. Optional [scheduled backups](docs/OPERATIONS.md#scheduled-backups-while-the-service-runs) can be enabled with `--backup-every-hours 24`; restoring a backup requires the service to be stopped.
+Use **Service details** to investigate problems. Diagnostic exports omit credentials, raw agent transcripts, repository source and native provider history. Optional [scheduled backups](docs/OPERATIONS.md#scheduled-backups-while-the-service-runs) can be enabled with `--backup-every-hours 24`; restoring a backup requires the service to be stopped.
 
 The **Providers** page checks local installation and sign-in information. It does not start a model session or authorize coding in a project. Supported versions and account restrictions are in the [provider compatibility guide](docs/SECURITY.md). Unsupported configurations show a reason instead of silently switching providers.
 
@@ -184,6 +198,6 @@ The **Providers** page checks local installation and sign-in information. It doe
 
 ## Project knowledge
 
-Use **Knowledge** to save project notes with exact source references, review drafts and explicitly approve revisions. Reports, findings and confirmed conversation messages can become drafts. Approval and source freshness are shown separately; an edited draft does not replace an approved revision until you approve the replacement.
+Use **Project notes** to save project notes with exact source references, review drafts and explicitly approve revisions. Reports, findings and confirmed conversation messages can become drafts. Approval and source freshness are shown separately; an edited draft does not replace an approved revision until you approve the replacement.
 
 Select knowledge explicitly for a task or each conversation input, preview the included revisions and omissions, then confirm. Attachments retain their original revision and provenance. Knowledge is reference material, not permission to execute work. See [knowledge workflows](docs/WORKFLOWS.md#project-knowledge-with-explicit-provenance) and [recovery behavior](docs/OPERATIONS.md#knowledge-history-and-recovery).

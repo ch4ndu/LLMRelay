@@ -3662,7 +3662,7 @@ pub enum AttentionTarget {
         role: RoleKind,
         settings_revision: i64,
     },
-    /// The service-wide Diagnostics page.
+    /// The Service details page.
     Diagnostics,
 }
 
@@ -3694,7 +3694,7 @@ impl AttentionActionKind {
             Self::OpenAgentOutput => "Open agent output",
             Self::OpenProjectSetup => "Open project setup",
             Self::OpenAgentSettings => "Open agent settings",
-            Self::OpenDiagnostics => "Open diagnostics",
+            Self::OpenDiagnostics => "Open service details",
             Self::ResolveIssue => "Resolve issue",
         }
     }

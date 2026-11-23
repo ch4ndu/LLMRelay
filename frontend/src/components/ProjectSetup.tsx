@@ -1567,7 +1567,8 @@ export function ProjectSetup({
       )}
       {journal.requests.map(({ action: { key, request, label }, identity }) => (
         <section key={key} className="warning" aria-label={`Saved ${label}`}>
-          <p>Refresh Project setup and check the outcome before recovering this saved {label}.</p>
+          <p>LLMRelay saved your {label} request. Refresh to see the latest project settings. To recover this request, send it again with its original details.</p>
+          <button type="button" disabled={!!busy} onClick={onChanged}>Refresh project setup</button>
           <details>
             <summary>Original request</summary>
             <pre>{JSON.stringify({ operation_id: identity.id, ...request }, null, 2)}</pre>
@@ -1813,7 +1814,7 @@ export function ProjectSetup({
           {activeStage === "discover" && !setup.proposal_hash &&
             managerControl && (
             <section className="setup-step discovery-manager-control">
-              <span className="eyebrow">Discovery manager control</span>
+              <span className="eyebrow">Project setup agent</span>
               <h5>Stop or replace the exact discovery manager</h5>
               <dl>
                 <dt>Current profile</dt>
@@ -1992,7 +1993,7 @@ export function ProjectSetup({
             !setup.proposal_hash && (
             <div className="discovery-workspace">
               <section className="setup-step discovery-status-panel">
-                <span className="eyebrow">Discovery status</span>
+                <span className="eyebrow">Project inspection</span>
                 <h5>
                   {setup.discovery_status?.status.replaceAll("_", " ") ||
                     "Ready to launch"}
@@ -2615,7 +2616,7 @@ export function ProjectSetup({
           {activeStage === "agents" && setup.state === "draft" &&
             setup.proposal_hash && (
             <fieldset className="setup-step">
-              <legend>Authorize paid live probes</legend>
+              <legend>Allow paid agent tests</legend>
               <p>
                 This separate authorization launches the exact selected manager
                 and five delegated profiles in the private empty fixture. Calls

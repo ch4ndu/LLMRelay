@@ -39553,7 +39553,7 @@ fn app_wide_provider_model_starts_require_a_project_without_reserving_authority(
             .unwrap_err()
             .to_string();
         assert!(
-            error.contains("Select a project") && error.contains("Make Ready"),
+            error.contains("Select a project") && error.contains("Queue task"),
             "{error}"
         );
         fixture.assert_scalar("SELECT revision FROM state_revision", revision);
@@ -51750,7 +51750,7 @@ fn successive_uncommitted_setup_changes_are_detected_before_ready_and_start() {
             "SELECT lifecycle||':'||version FROM tasks WHERE id='{draft}'"
         )),
         format!("backlog:{version}"),
-        "a refused Make Ready changed the draft"
+        "a refused Queue task changed the draft"
     );
     let decision_for = |state: &agenticjira::domain::AppStateDto, task: &str| {
         state
@@ -51920,9 +51920,9 @@ fn unreadable_project_baselines_hold_ready_and_start() {
             .find(|decision| decision.subject.task_id.as_deref() == Some(task))
             .unwrap()
     };
-    // Each unreadable fact refuses Make Ready and, where the read-only board
+    // Each unreadable fact refuses Queue task and, where the read-only board
     // checks it, explains the draft and holds an already Ready task instead of
-    // reading as "nothing to report". Only Make Ready compares the checkout.
+    // reading as "nothing to report". Only Queue task compares the checkout.
     let held = |expected: &str, make_ready: &str, head_only: bool| {
         let message = problem(head_only).expect("an unreadable baseline was reported as current");
         assert!(message.contains(expected), "{message}");
@@ -51942,7 +51942,7 @@ fn unreadable_project_baselines_hold_ready_and_start() {
                 "SELECT lifecycle||':'||version FROM tasks WHERE id='{draft}'"
             )),
             format!("backlog:{version}"),
-            "{expected}: a refused Make Ready changed the draft"
+            "{expected}: a refused Queue task changed the draft"
         );
         if head_only {
             return;

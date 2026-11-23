@@ -560,7 +560,7 @@ Deno.test("M9 Recipes creates an exact draft and explicitly arms a paused schedu
     );
     const sections = [...document.querySelectorAll("section.panel")];
     const profilePanel = sections.find((element) =>
-      element.querySelector("h2")?.textContent === "Profile sets"
+      element.querySelector("h2")?.textContent === "Saved agent settings"
     )!;
     act(() =>
       profilePanel.querySelector<HTMLButtonElement>("article button")!.click()
@@ -589,7 +589,7 @@ Deno.test("M9 Recipes creates an exact draft and explicitly arms a paused schedu
       "profile Archive lost its identity or version",
     );
     const recipePanel = sections.find((element) =>
-      element.querySelector("h2")?.textContent === "Task recipes"
+      element.querySelector("h2")?.textContent === "Task templates"
     )!;
     const recipeFields = recipePanel.querySelectorAll<HTMLInputElement>(
       "input",
@@ -600,7 +600,7 @@ Deno.test("M9 Recipes creates an exact draft and explicitly arms a paused schedu
       recipePanel.querySelectorAll<HTMLSelectElement>("select")[1],
       "profile-rev-1",
     );
-    click("Save recipe");
+    click("Save template");
     await settle();
     const recipeSave = requests.find((body) =>
       body.kind === "upsert_task_recipe"
@@ -614,7 +614,7 @@ Deno.test("M9 Recipes creates an exact draft and explicitly arms a paused schedu
     act(() =>
       recipePanel.querySelector<HTMLButtonElement>("article button")!.click()
     );
-    click("Save recipe");
+    click("Save template");
     await settle();
     check(
       requests.some((body) =>
@@ -630,7 +630,7 @@ Deno.test("M9 Recipes creates an exact draft and explicitly arms a paused schedu
     change(findField("Task title", recipePanel), "Original task title");
     change(recipePanel.querySelectorAll<HTMLSelectElement>("select")[1], "profile-rev-1");
     deferRecipeSave = true;
-    click("Save recipe");
+    click("Save template");
     await settle();
     check(!!finishRecipeSave && requests.at(-1)?.recipe_id === null,
       "the new recipe save did not reach the deferred response");
@@ -639,11 +639,11 @@ Deno.test("M9 Recipes creates an exact draft and explicitly arms a paused schedu
     deferRecipeSave = false;
     finishRecipeSave?.(new Response(JSON.stringify({ result: { entity_id: "late-trip-recipe", version: 1 } })));
     await settle();
-    check(recipePanel.querySelector("h3")?.textContent === "New recipe" &&
+    check(recipePanel.querySelector("h3")?.textContent === "New template" &&
       findField("Task title", recipePanel).value === "New workflow title",
       "a late TRIP save attached the old identity or replaced text after switching workflow family");
     const schedulePanel = sections.find((element) =>
-      element.querySelector("h2")?.textContent === "Foreground schedules"
+      element.querySelector("h2")?.textContent === "Draft schedules"
     )!;
     const scheduleInputs = schedulePanel.querySelectorAll<HTMLInputElement>(
       "input",
@@ -778,7 +778,7 @@ Deno.test("M9 Recipes creates an exact draft and explicitly arms a paused schedu
     );
     const activeSchedule = [...document.querySelectorAll("section.panel")].find(
       (element) =>
-        element.querySelector("h2")?.textContent === "Foreground schedules",
+        element.querySelector("h2")?.textContent === "Draft schedules",
     )!;
     act(() =>
       activeSchedule.querySelectorAll<HTMLButtonElement>("article button")[2]
@@ -857,7 +857,7 @@ Deno.test("M9 Recipes creates an exact draft and explicitly arms a paused schedu
     );
     const remountedProfile = [...document.querySelectorAll("section.panel")]
       .find((element) =>
-        element.querySelector("h2")?.textContent === "Profile sets"
+        element.querySelector("h2")?.textContent === "Saved agent settings"
       )!;
     act(() =>
       remountedProfile.querySelector<HTMLButtonElement>("article button")!
@@ -1063,7 +1063,7 @@ Deno.test("A05 recipe New controls preserve each form identity during deferred s
       />,
     );
 
-    const profilePanel = panel("Profile sets");
+    const profilePanel = panel("Saved agent settings");
     field("Name", "Profile being saved");
     click("Save profile set");
     await settle();
@@ -1087,7 +1087,7 @@ Deno.test("A05 recipe New controls preserve each form identity during deferred s
       "profile response lost a same-form edit or attached to another draft",
     );
 
-    const recipePanel = panel("Task recipes");
+    const recipePanel = panel("Task templates");
     const recipeInputs = recipePanel.querySelectorAll<HTMLInputElement>(
       "input",
     );
@@ -1097,7 +1097,7 @@ Deno.test("A05 recipe New controls preserve each form identity during deferred s
       recipePanel.querySelectorAll<HTMLSelectElement>("select")[1],
       "profile-rev-1",
     );
-    click("Save recipe");
+    click("Save template");
     await settle();
     const recipeNew = newButton(recipePanel);
     check(recipeNew.disabled, "recipe New remained enabled during its save");
@@ -1114,12 +1114,12 @@ Deno.test("A05 recipe New controls preserve each form identity during deferred s
     );
     await settle();
     check(
-      recipePanel.querySelector("h3")?.textContent === "Edit recipe" &&
+      recipePanel.querySelector("h3")?.textContent === "Edit template" &&
         recipeInputs[0].value === "Recipe edit made while saving",
       "recipe response lost a same-form edit or attached to another draft",
     );
 
-    const schedulePanel = panel("Foreground schedules");
+    const schedulePanel = panel("Draft schedules");
     const scheduleInputs = schedulePanel.querySelectorAll<HTMLInputElement>(
       "input",
     );
@@ -1254,7 +1254,7 @@ Deno.test("M9 App opens created and recovered recipe drafts after authoritative 
         !document.querySelector('[role="dialog"]') && live.reads.length >= 2,
         "task detail opened before the authoritative read",
       );
-      if (outcome === "left") click("Board");
+      if (outcome === "left") click("Tasks");
       const next = outcome === "missing" ? initial : created;
       live.reads[1].resolve(next);
       await settle();
@@ -1360,7 +1360,7 @@ Deno.test("M9 exact create retry leaves unrelated recipe and schedule New forms 
           onOpenTask={noop}
         />,
       );
-      const heading = recipe ? "Task recipes" : "Foreground schedules";
+      const heading = recipe ? "Task templates" : "Draft schedules";
       const panel = [...document.querySelectorAll("section.panel")].find((
         element,
       ) => element.querySelector("h2")?.textContent === heading)!;
@@ -1369,7 +1369,7 @@ Deno.test("M9 exact create retry leaves unrelated recipe and schedule New forms 
       await settle();
       check(
         panel.querySelector("h3")?.textContent ===
-            (recipe ? "New recipe" : "New schedule") &&
+            (recipe ? "New template" : "New schedule") &&
           panel.querySelector<HTMLInputElement>("input")?.value ===
             "Unrelated" &&
           requests.at(-1)?.operation_id === body.operation_id &&
@@ -1556,10 +1556,10 @@ Deno.test("task detail explains an unset-up project plainly and routes to projec
     const makeReady = [
       ...document.querySelectorAll<HTMLButtonElement>("button"),
     ]
-      .find((button) => button.textContent?.trim() === "Make Ready");
+      .find((button) => button.textContent?.trim() === "Queue task");
     check(
       makeReady?.disabled && !makeReady.title.includes("not_initialized"),
-      "Make Ready was enabled or explained with the raw enum",
+      "Queue task was enabled or explained with the raw enum",
     );
     click("Open project setup");
     check(
@@ -4048,7 +4048,7 @@ for (
         "edited task submission bypassed the unresolved-create guard",
       );
       field("Title", "Original unresolved task");
-      click("Create Ready task");
+      click("Create and queue task");
       await settle();
       check(
         requests.length === 1 && committedCreates === (refused ? 0 : 1),
@@ -4658,8 +4658,9 @@ Deno.test("Project add validates, guards repeats, and selects the created ID", a
     }) as typeof fetch;
   function Harness() {
     const [projects, setProjects] = useState<Project[]>([]);
+    const [adding, setAdding] = useState(false);
     return (
-      <ProjectPicker
+      <ProjectPicker adding={adding} setAdding={setAdding}
         projects={projects}
         onSelect={(id) => events.push(`select:${id}`)}
         onChanged={() => {
@@ -5108,14 +5109,14 @@ Deno.test("T15 role control and human review dispatch exact authority without fa
       />,
     );
     if (
-      !document.body.textContent?.includes("Make Ready") ||
+      !document.body.textContent?.includes("Queue task") ||
       document.body.textContent.includes("Start a fresh attempt")
     ) {
       throw new Error(
         "normalized legacy work did not return to normal Ready admission",
       );
     }
-    click("Make Ready");
+    click("Queue task");
     await settle();
     if (
       requests.at(-1)?.kind !== "make_ready" ||
@@ -7720,7 +7721,7 @@ Deno.test("T19 permission inbox scopes exact actions, refreshes conflicts, and r
     click("Checks");
     const approvedButton = [
       ...document.querySelectorAll<HTMLButtonElement>("button"),
-    ].find((button) => button.textContent === "Approved for this candidate");
+    ].find((button) => button.textContent === "Allowed for this version");
     if (!approvedButton?.disabled) {
       throw new Error(
         "recorded check approval was not visible or offered duplicate approval",
@@ -7816,7 +7817,7 @@ Deno.test("T19 permission inbox scopes exact actions, refreshes conflicts, and r
     }
     if (
       !document.body.textContent?.includes("Run the approved check again") ||
-      !document.body.textContent?.includes("Approve once to rerun")
+      !document.body.textContent?.includes("Allow one more check")
     ) throw new Error("task detail hid explicit service-check rerun controls");
     const matchedFamilyApproval = [
       ...document.querySelectorAll<HTMLButtonElement>(
@@ -8648,11 +8649,11 @@ Deno.test("M5 decision policy keeps the permitted control and explains the block
       />,
     );
     const ready = [...document.querySelectorAll<HTMLButtonElement>("button")]
-      .find((button) => button.textContent?.trim() === "Make Ready");
+      .find((button) => button.textContent?.trim() === "Queue task");
     if (!ready || ready.disabled) {
       throw new Error("backend permitted Backlog action was disabled");
     }
-    click("Make Ready");
+    click("Queue task");
     await settle();
     if (
       requests.at(-1)?.kind !== "make_ready" ||
@@ -8697,16 +8698,16 @@ Deno.test("M5 decision policy keeps the permitted control and explains the block
       />,
     );
     check(
-      !findButton("Make Ready").disabled,
+      !findButton("Queue task").disabled,
       "Single agent readiness was replaced by TRIP setup gating",
     );
-    click("Make Ready");
+    click("Queue task");
     await settle();
     check(
       requests.at(-1)?.kind === "make_ready" &&
         requests.at(-1)?.task_id === singleDraft.id &&
         requests.at(-1)?.expected_version === singleDraft.version,
-      "Single agent Make Ready lost its service-authoritative binding",
+      "Single agent Queue task lost its service-authoritative binding",
     );
     rerender(
       <WorkflowControls
@@ -8729,7 +8730,7 @@ Deno.test("M5 decision policy keeps the permitted control and explains the block
       />,
     );
     check(
-      findButton("Make Ready").disabled,
+      findButton("Queue task").disabled,
       "a missing Single agent admission was bypassed in the UI",
     );
     unmount();
@@ -8755,7 +8756,7 @@ Deno.test("M5 decision policy keeps the permitted control and explains the block
       />,
     );
     const blocked = [...document.querySelectorAll<HTMLButtonElement>("button")]
-      .find((button) => button.textContent?.trim() === "Make Ready");
+      .find((button) => button.textContent?.trim() === "Queue task");
     if (!blocked?.disabled || blocked.title !== "Configure six app roles") {
       throw new Error("Backlog missing-prerequisite policy was not shown");
     }
@@ -10179,7 +10180,7 @@ Deno.test("M6 direct task opens drop a stale attention selection and route notic
     open("recovery_record:r-target");
     await settle();
     const routed = recovery().record;
-    click("Board");
+    click("Tasks");
     click("RecoveringManual action needed");
     check(
       routed === "recovery_record:r-target" &&
@@ -10342,7 +10343,7 @@ Deno.test("User errors explain recovery while retaining collapsed diagnostics", 
     [
       "unexpected SQLite fixture failure <script>alert(1)</script>",
       "could not complete",
-      "Diagnostics",
+      "Service details",
     ],
   ];
   try {
@@ -11004,7 +11005,7 @@ Deno.test("Active and Completed work stay separate and Ready means queued", () =
     click("Active");
     const readyStatus = taskStatus(ready, { project: initialized });
     check(
-      readyStatus.label === "Ready" &&
+      readyStatus.label === "Queued" &&
         readyStatus.detail.includes("Queued and eligible to start") &&
         !/review/i.test(readyStatus.label + readyStatus.detail),
       "Ready was described as ready for review",
@@ -11012,7 +11013,7 @@ Deno.test("Active and Completed work stay separate and Ready means queued", () =
     check(
       taskStatus(ready, { project: { ...initialized, queue_paused: true } })
         .detail
-        .includes("pickup is paused"),
+        .includes("queue is paused"),
       "a paused queue was not explained",
     );
     check(
@@ -11039,7 +11040,7 @@ Deno.test("Active and Completed work stay separate and Ready means queued", () =
     };
     check(
       taskStatus(frozen).label === "Waiting for code review" &&
-        taskStatus(frozen).detail.includes("code review has not started"),
+        taskStatus(frozen).detail.includes("manager must now request a code review"),
       "a frozen candidate was shown as actively implementing",
     );
     check(
@@ -12146,7 +12147,7 @@ Deno.test("Progress facts and paused-service notices keep raw causes in technica
           "A service step failed on every try, so waiting work is not advancing.",
         task_title: null,
         role: null,
-        action: { kind: "open_diagnostics", label: "Open diagnostics" },
+        action: { kind: "open_diagnostics", label: "Open service details" },
         target: { kind: "diagnostics" },
         held_tasks: [],
         details:
@@ -12164,13 +12165,13 @@ Deno.test("Progress facts and paused-service notices keep raw causes in technica
       "the raw cause is not under Technical details",
     );
     const open = [...(item?.querySelectorAll("button") ?? [])]
-      .find((button) => button.textContent?.startsWith("Open diagnostics"));
+      .find((button) => button.textContent?.startsWith("Open service details"));
     act(() => open!.click());
     await settle();
     check(
       document.activeElement?.getAttribute("data-attention-target") ===
         "diagnostics",
-      "Open diagnostics did not open the Diagnostics page",
+      "Open service details did not open the Diagnostics page",
     );
     await settle();
     // The durable paused step is shown from the service state, plainly.
@@ -12733,7 +12734,7 @@ Deno.test("A waiting task shows only the exact report behind its hold and keeps 
         ".verification-row button",
       ),
     ]
-      .find((button) => button.textContent === "Approve once");
+      .find((button) => button.textContent === "Allow one check");
     check(
       document.getElementById("task-tab-checks")?.getAttribute(
             "aria-selected",
@@ -12802,7 +12803,7 @@ Deno.test("A waiting task shows only the exact report behind its hold and keeps 
   }
 });
 
-Deno.test("Allow implementation is offered only for the plan shown and opens that approved plan", async () => {
+Deno.test("Allow file changes is offered only for the plan shown and opens that approved plan", async () => {
   localStorage.clear();
   const sent: Record<string, unknown>[] = [];
   globalThis.fetch =
@@ -12828,6 +12829,11 @@ Deno.test("Allow implementation is offered only for the plan shown and opens tha
       state={{
         ...liveBase,
         tasks: [ready],
+        trip_lanes: ["a1", "earlier-attempt"].map((id) => ({
+          id, attempt_id: id, lane_key: "Docs", state: "admitted", required: true,
+          owned_paths: [id === "a1" ? "guide.md" : "old-plan.md"], protected_paths: ["config/"],
+          shared_paths: [], dependencies: [], frozen_seams_hash: "seams", source_hashes: {}, receipt: {},
+        })),
         continuation_actions: [{
           kind: "authorize_implementation",
           enabled: true,
@@ -12861,7 +12867,7 @@ Deno.test("Allow implementation is offered only for the plan shown and opens tha
       mount(detail(attemptId, planHash));
       await settle();
       check(
-        findButton("Allow implementation").disabled &&
+        findButton("Allow file changes").disabled &&
           decision().includes("not for the task and plan shown here") &&
           !decision().includes("Open approved plan"),
         `a request for ${attemptId}/${planHash} was offered or opened as this plan's decision`,
@@ -12879,19 +12885,21 @@ Deno.test("Allow implementation is offered only for the plan shown and opens tha
 
     mount(detail("a1", "plan-2"));
     await settle();
+    check(decision().includes("guide.md") && decision().includes("Protected filesconfig/") &&
+      !decision().includes("old-plan.md"), "file permission included the wrong attempt's scope");
     click("Open approved plan");
     check(
-      viewer().includes("Opened for: Ready to start work on “Existing”") &&
+      viewer().includes("Opened for: Allow file changes for “Existing”") &&
         viewer().includes("Add the index"),
       "Open approved plan did not show the exact plan with its decision",
     );
     closePlan();
     check(
-      !findButton("Allow implementation").disabled &&
+      !findButton("Allow file changes").disabled &&
         !decision().includes("not for the task"),
-      "Allow implementation stayed refused for the plan shown",
+      "Allow file changes stayed refused for the plan shown",
     );
-    click("Allow implementation");
+    click("Allow file changes");
     await settle();
     check(
       sent.length === 1 && sent[0].action === "authorize_implementation" &&
@@ -16378,7 +16386,7 @@ Deno.test("H1 Controls and attention reach the exact failed step, and a stale re
       "Controls did not switch the attention-opened record to the exact failed step",
     );
 
-    click("Board");
+    click("Tasks");
     act(() =>
       [...document.querySelectorAll<HTMLButtonElement>(".card-body")]
         .find((card) =>
@@ -17006,7 +17014,7 @@ Deno.test("Reliability: obsolete transition proposals leave Overview while curre
       />,
     );
     check(
-      document.querySelectorAll(".task-overview-main > .panel").length === 2,
+      document.querySelectorAll(".task-overview-side > .panel").length === 2,
       "Overview presented historical proposals as current work",
     );
     check(
@@ -17301,7 +17309,7 @@ Deno.test("Reliability: checks awaiting Manager conformance show the next step a
       progress: { ...checking.progress!, reason_code: reason },
     };
     check(
-      taskStatus(current).label === "Checking plan conformance",
+      taskStatus(current).label === "Checking the result against the plan",
       "finished checks still appeared to be running",
     );
     try {
@@ -17314,7 +17322,7 @@ Deno.test("Reliability: checks awaiting Manager conformance show the next step a
         />,
       );
       check(
-        document.body.textContent?.includes("Checking plan conformance"),
+        document.body.textContent?.includes("Checking the result against the plan"),
         "task detail did not use the current phase label",
       );
     } finally {
@@ -19230,7 +19238,7 @@ Deno.test("Roles holds agent settings, Activity keeps output, and the full plan 
     );
     click("Open approved plan");
     check(
-      viewerText().includes("Opened for: Ready to start work on “Existing”"),
+      viewerText().includes("Opened for: Allow file changes for “Existing”"),
       "the authorization decision did not label its plan",
     );
     rerender(detail(inPhase("implementation")));
@@ -19563,7 +19571,7 @@ Deno.test("A Single agent run sends only the service's offered decisions with th
       '[aria-labelledby="changes-title"]',
     );
     check(
-      inventory?.textContent?.includes("Captured files") &&
+      inventory?.textContent?.includes("Files in the saved result") &&
         inventory.textContent.includes("includes unchanged files") &&
         inventory.textContent.includes("Showing the first 3 of 103 files") &&
         inventory.querySelector(".file-changes li code")?.textContent ===
@@ -19654,7 +19662,7 @@ Deno.test("Board and task detail show the same Single agent stage and reason", (
             ?.textContent === boardBadge &&
         document.getElementById("task-dialog-status")?.textContent ===
           working.workflow?.run?.stage_reason &&
-        document.querySelector('.phase-progress [aria-current="step"]')
+        document.querySelector('.phase-progress [aria-current="step"] span:last-child')
           ?.textContent?.startsWith("Result"),
       "board and detail disagreed on the Single agent stage",
     );
@@ -19758,8 +19766,8 @@ Deno.test("New tasks follow the project default workflow, and draft choices bind
       />,
     );
     check(
-      choiceFor("Single agent presets").checked &&
-        !document.body.textContent?.includes("Create Ready task"),
+      choiceFor("Single agent · choose a preset").checked &&
+        !document.body.textContent?.includes("Create and queue task"),
       "the project default was not preselected or a Single agent Ready create was offered",
     );
     field("Title", "Write the guide");
@@ -19794,8 +19802,8 @@ Deno.test("New tasks follow the project default workflow, and draft choices bind
       />,
     );
     check(
-      choiceFor("TRIP (manager").checked &&
-        document.body.textContent?.includes("Create Ready task") &&
+      choiceFor("TRIP · separate planning").checked &&
+        document.body.textContent?.includes("Create and queue task") &&
         document.body.textContent.includes("Role overrides"),
       "a TRIP default lost the TRIP create path",
     );
@@ -19816,7 +19824,7 @@ Deno.test("New tasks follow the project default workflow, and draft choices bind
       />,
     );
     await settle();
-    act(() => choiceFor("Single agent presets").click());
+    act(() => choiceFor("Single agent · choose a preset").click());
     change(findSelect("Agent profile"), "prof-rev-1");
     check(
       document.body.textContent?.includes(
@@ -19871,7 +19879,7 @@ Deno.test("Main checkout creation and edits persist explicit mode without migrat
       act(() => choiceFor("Main checkout").click());
       field("Title", `Main ${family}`);
       if (family === "single_agent") change(findSelect("Agent profile"), "prof-rev-1");
-      check(!document.body.textContent?.includes("Create Ready task"),
+      check(!document.body.textContent?.includes("Create and queue task"),
         "Main creation bypassed checkout consent");
       click("Save draft");
       await settle();
@@ -19922,7 +19930,7 @@ Deno.test("Main checkout creation and edits persist explicit mode without migrat
 
     mount(<RoleSettings task={main} project={initialized} sessions={[]}
       execution={singleAgentExecution} tasks={[main]} onChanged={noop} />);
-    act(() => choiceFor("TRIP (manager").click());
+    act(() => choiceFor("TRIP · separate planning").click());
     click("Save workflow choice");
     await settle();
     const rolesChange = workflowCommands(bodies).at(-1);
@@ -19976,36 +19984,36 @@ Deno.test("Main checkout consent binds current scope and verification routes bot
         <WorkflowControls task={subject} project={initialized} execution={revisedExecution}
           controls={controls} sessions={sessions} onChanged={noop} />;
       mount(view({ ...draft, workflow: { ...draft.workflow!, checkout_scope: null } }));
-      check(findButton("Make Ready").disabled &&
-        ![...document.querySelectorAll("label")].some((label) => label.textContent?.includes("Authorize writer access")),
+      check(findButton("Queue task").disabled &&
+        ![...document.querySelectorAll("label")].some((label) => label.textContent?.includes("Allow the agent to edit this project folder")),
         "the UI constructed consent from the project's display path without a backend scope");
       mount(view(draft));
-      check(findButton("Make Ready").disabled &&
+      check(findButton("Queue task").disabled &&
         document.body.textContent?.includes(scope.checkout_root) &&
         document.body.textContent.includes("uncommitted work") &&
         document.body.textContent.includes("Ignored files are outside snapshots") &&
         document.body.textContent.includes("external editors are not locked"),
         "Main access or snapshot limits were hidden before consent");
-      act(() => choiceFor("Authorize writer access").click());
-      check(!findButton("Make Ready").disabled, "current scope consent did not enable Make Ready");
+      act(() => choiceFor("Allow the agent to edit this project folder").click());
+      check(!findButton("Queue task").disabled, "current scope consent did not enable Queue task");
       const moved: Task = { ...draft,
         workflow: { ...draft.workflow!, checkout_scope: { ...scope, checkout_root: "/canonical/other", scope_hash: "scope-2" } } };
       rerender(view(moved));
-      check(findButton("Make Ready").disabled && !choiceFor("Authorize writer access").checked,
+      check(findButton("Queue task").disabled && !choiceFor("Allow the agent to edit this project folder").checked,
         "changed checkout scope reused earlier consent");
-      act(() => choiceFor("Authorize writer access").click());
+      act(() => choiceFor("Allow the agent to edit this project folder").click());
       const changed: Task = { ...moved, version: moved.version + 1 };
       rerender(view(changed));
-      check(findButton("Make Ready").disabled && !choiceFor("Authorize writer access").checked,
+      check(findButton("Queue task").disabled && !choiceFor("Allow the agent to edit this project folder").checked,
         "a changed task version reused earlier consent");
-      act(() => choiceFor("Authorize writer access").click());
-      click("Make Ready");
+      act(() => choiceFor("Allow the agent to edit this project folder").click());
+      click("Queue task");
       await settle();
       const readyRequest = bodies.at(-1);
       check(readyRequest?.kind === "make_ready" && readyRequest.task_id === changed.id &&
         readyRequest.expected_version === changed.version &&
         JSON.stringify(readyRequest.checkout_authorization) === JSON.stringify({ scope_hash: "scope-2" }),
-        "Make Ready constructed authority instead of sending the backend's exact current scope");
+        "Queue task constructed authority instead of sending the backend's exact current scope");
 
       const ready: Task = { ...changed, lifecycle: "ready",
         workflow: { ...changed.workflow!, checkout_authorized: true } };
@@ -21828,14 +21836,14 @@ Deno.test("Audit restored drafts retain exact workflow selections and require co
   try {
     mount(form(alternate));
     field("Title", "Preserve my choices");
-    act(() => choiceFor("Single agent presets").click());
+    act(() => choiceFor("Single agent · choose a preset").click());
     change(findSelect("Execution configuration"), "cfg-2");
     change(findSelect("Agent profile"), "prof-rev-2");
     act(() => choiceFor("Focused tests pass").click());
     await settle();
     mount(form(alternate));
     check(
-      choiceFor("Single agent presets").checked &&
+      choiceFor("Single agent · choose a preset").checked &&
         findSelect("Execution configuration").value === "cfg-2" &&
         findSelect("Agent profile").value === "prof-rev-2" &&
         choiceFor("Focused tests pass").checked,
@@ -22270,7 +22278,7 @@ Deno.test("Audit denied storage preserves navigation and keeps unsafe task reque
       projects: [initialized],
     });
     await settle();
-    click("Board");
+    click("Tasks");
     click("New task");
     field("Title", "Keep this text");
     click("Save draft");
@@ -22572,7 +22580,7 @@ Deno.test("Board Edit opens an unstarted Single agent draft with null role overr
     live.reads.at(-1)!.resolve(snapshot("2", saved));
     await settle();
     await openEdit(saved);
-    check(commands().length === 1, "reopening Edit sent a workflow, Make Ready, or launch request");
+    check(commands().length === 1, "reopening Edit sent a workflow, Queue task, or launch request");
   } finally {
     unmount();
     globalThis.fetch = nativeFetch;
@@ -22699,7 +22707,7 @@ for (const transition of ["single-agent", "main-checkout", "isolated-worktree"] 
       click("Save draft");
       await settle();
       if (transition === "single-agent") {
-        act(() => choiceFor("Single agent presets").click());
+        act(() => choiceFor("Single agent · choose a preset").click());
         change(findSelect("Agent profile"), "prof-rev-1");
         act(() => choiceFor("Unit tests pass").click());
       } else {
@@ -22715,7 +22723,7 @@ for (const transition of ["single-agent", "main-checkout", "isolated-worktree"] 
         "reconciliation deleted the newer workflow or workspace draft");
       mount(form());
       check(transition === "single-agent"
-        ? choiceFor("Single agent presets").checked && findSelect("Agent profile").value === "prof-rev-1" && choiceFor("Unit tests pass").checked
+        ? choiceFor("Single agent · choose a preset").checked && findSelect("Agent profile").value === "prof-rev-1" && choiceFor("Unit tests pass").checked
         : choiceFor(transition === "main-checkout" ? "Main checkout" : "Isolated worktree").checked,
         "the newer execution choices did not survive remount");
     } finally {
@@ -24207,7 +24215,7 @@ for (const path of [
   {
     name: "service-check authorization",
     state: { ...liveBase, trip_task_verification: [approvalJournalCheck] },
-    button: "Approve once",
+    button: "Allow one check",
     key: "check:a1:approval-journal-check",
     expected: { kind: "trip", action: "authorize_check", attempt_id: "a1", check_id: "approval-journal-check", selected_revision: 2, exact_command_hash: "command-hash", scope_hash: "scope-hash", decision: "approved", lifetime: "once" },
   },
@@ -24665,7 +24673,7 @@ Deno.test("knowledge source draft preserves exact selector, explicit replacement
     toggleKnowledge("Include archived"); await settleKnowledge();
     check(resultList()?.textContent?.includes("Archived"), "archived search hit retained its old lifecycle label");
     click("Source finding"); await settleKnowledge(); click("Open exact revision revision-draft"); await settleKnowledge();
-    field("Search project knowledge", "Source finding");
+    field("Search project notes", "Source finding");
     const externalRevision = { ...knowledgeRevision("revision-external"), title: "Updated Source finding" };
     revisions.set(externalRevision.id, externalRevision);
     entry = { ...entry, approved_revision_id: externalRevision.id, version: entry.version + 1 };
@@ -24750,13 +24758,13 @@ Deno.test("knowledge uncertain mutation retains exact body and ID across close a
       toggleKnowledge("I refreshed and checked"); click(retry); await settleKnowledge();
       check(bodies.length === attempts && localStorage.getItem(key) === bodies[1] &&
         findButton(retry).disabled &&
-        !document.body.textContent?.includes("Knowledge draft saved."),
+        !document.body.textContent?.includes("Note saved as a draft."),
       "an unusable response or receipt for another same-project draft cleared the journal");
     }
     toggleKnowledge("I refreshed and checked"); click(retry); await settleKnowledge();
     check(bodies.length === 8 && bodies.slice(2).every((body) => body === bodies[1]) &&
       committed.size === 2 &&
-      localStorage.getItem(key) === null && document.body.textContent?.includes("Knowledge draft saved."),
+      localStorage.getItem(key) === null && document.body.textContent?.includes("Note saved as a draft."),
       "exact replay changed the body or failed to reconcile the draft");
     open();
     field("Knowledge statement", "Closes before settlement");
@@ -24773,7 +24781,7 @@ Deno.test("knowledge uncertain mutation retains exact body and ID across close a
     check(bodies.length === 9 && localStorage.getItem(key) === null &&
       !document.querySelector('[aria-label="Pending knowledge operation"]') &&
       !findButton("Save knowledge draft").closest("fieldset")?.disabled &&
-      !document.body.textContent?.includes("Knowledge draft saved."),
+      !document.body.textContent?.includes("Note saved as a draft."),
       "settling the original draft failed to unlock the mounted editor or updated it with the old callback");
   } finally { pendingResponse.finish?.(knowledgeJson({})); unmount(); globalThis.fetch = nativeFetch; localStorage.clear(); }
 });
@@ -25166,9 +25174,9 @@ Deno.test("conversation knowledge start submit and steer bind original operation
     const view = () => <ConversationWorkspace projectId="p1" revision="revision" sourceConversationId={action === "start" ? undefined : conversation.id} onOpenSetup={noop} onOpenProviders={noop} onPromote={noop} />;
     try {
       mount(view()); await settleKnowledge();
-      if (action === "start") change(findSelect("Admitted conversation profile"), "admission");
+      if (action === "start") change(findSelect("Verified conversation profile"), "admission");
       change(document.querySelector<HTMLTextAreaElement>("#conversation-input")!, "Original send input");
-      click("Find approved knowledge"); await settleKnowledge(); click("Exact knowledge"); await settleKnowledge();
+      click("Find approved notes"); await settleKnowledge(); click("Exact knowledge"); await settleKnowledge();
       click(action === "steer" ? "Prepare steer with knowledge" : action === "start" ? "Prepare start with knowledge" : "Prepare follow-up with knowledge"); await settleKnowledge();
       click("Preview knowledge attachment"); await settleKnowledge(); toggleKnowledge("I confirm these exact included revisions");
       if (action !== "start") {
@@ -25230,7 +25238,7 @@ Deno.test("task creation with knowledge creates reachable draft before canonical
   }) as typeof fetch;
   try {
     mount(<TaskForm projects={[project]} selectedProjectId="p1" onClose={noop} onSaved={(id) => { savedId = id; }} />);
-    field("Title", "Task with knowledge"); click("Find approved knowledge"); await settleKnowledge(); click("Exact knowledge"); await settleKnowledge(); click("Save draft"); await settleKnowledge();
+    field("Title", "Task with knowledge"); click("Find approved notes"); await settleKnowledge(); click("Exact knowledge"); await settleKnowledge(); click("Save draft"); await settleKnowledge();
     const create = calls.find((call) => call.body.kind === "create_task");
     check(create?.body.ready === false && !calls.some((call) => call.body.kind === "make_ready"), "selection dispatched work before confirmation");
     check(document.body.textContent?.includes(created.id), "failed attachment would leave an unreachable draft");
@@ -25281,7 +25289,7 @@ Deno.test("W07 knowledge attachment advances the cursor and keeps later-page sel
   }) as typeof fetch;
   try {
     mount(<TaskKnowledgePanel task={selectedTask} onChanged={noop} />);
-    click("Find approved knowledge");
+    click("Find approved notes");
     await settleKnowledge();
     click("Load more approved knowledge");
     await settleKnowledge();
@@ -25290,8 +25298,8 @@ Deno.test("W07 knowledge attachment advances the cursor and keeps later-page sel
     click("Load more approved knowledge");
     await settleKnowledge();
     check(!!finishStaleSearch, "the third page did not defer");
-    field("Find approved knowledge", "replacement");
-    click("Find approved knowledge");
+    field("Find approved notes", "replacement");
+    click("Find approved notes");
     await settleKnowledge();
     finishStaleSearch?.(knowledgeJson([hit(101)]));
     await settleKnowledge();
@@ -25315,8 +25323,8 @@ Deno.test("W07 knowledge attachment advances the cursor and keeps later-page sel
       request.selection.length === 1 && request.selection[0].entry_id === later.entry.id &&
       request.selection[0].revision_id === later.revision_id,
       "later-page selection did not reach the exact task attachment");
-    field("Find approved knowledge", "unavailable project");
-    click("Find approved knowledge");
+    field("Find approved notes", "unavailable project");
+    click("Find approved notes");
     await settleKnowledge();
     check(document.querySelector(".knowledge-selector .error-notice pre")?.textContent === projectUnavailable,
       "knowledge search changed the service error text before passing it to ErrorNotice");
@@ -25341,7 +25349,7 @@ Deno.test("knowledge restored observation requires explicit revalidation before 
   }) as typeof fetch;
   try {
     mount(<KnowledgeSelector projectId="p1" consumer={{ project_id: "p1", consumer: { kind: "task", task_id: task.id, parent_attempt_id: null, continuation: null, parent_binding_id: null }, expected_consumer_version: 7, user_text: "canonical-task" }} onConfirm={noop} />);
-    click("Find approved knowledge"); await settleKnowledge(); click("Exact knowledge"); await settleKnowledge();
+    click("Find approved notes"); await settleKnowledge(); click("Exact knowledge"); await settleKnowledge();
     check(document.body.textContent?.includes("requires a new explicit Revalidate"), "restore remedy missing");
     click("Preview knowledge attachment"); await settleKnowledge(); check(previews === 0, "restore marker accepted a warning acknowledgement");
   } finally { unmount(); globalThis.fetch = nativeFetch; localStorage.clear(); }
@@ -25395,7 +25403,7 @@ Deno.test("knowledge mutation late completions cannot close a new project editor
       });
       await settleKnowledge();
       check(localStorage.getItem(newKey) === destinationBody && document.querySelector('[aria-label="Pending knowledge operation"]')?.textContent?.includes("destination-operation"), `${outcome} completion discarded the destination operation or closed its editor`);
-      check(!document.body.textContent?.includes("Knowledge draft saved.") && !document.body.textContent?.includes("old scope"), `${outcome} completion wrote status or invoked callbacks in the new scope`);
+      check(!document.body.textContent?.includes("Note saved as a draft.") && !document.body.textContent?.includes("old scope"), `${outcome} completion wrote status or invoked callbacks in the new scope`);
       check(sends === 1, "scope switching retried or dispatched another operation");
       check(localStorage.getItem(oldKey) === (outcome === "uncertain" ? originalBody : null), `${outcome} completion changed old-scope retention semantics`);
     } finally { fail?.(new TypeError("scope flow cleanup")); unmount(); globalThis.fetch = nativeFetch; localStorage.clear(); }

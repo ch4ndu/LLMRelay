@@ -51,8 +51,8 @@ export function History(
             {view === "tasks"
               ? "Accepted, cancelled and archived tasks. Their results and evidence stay available here."
               : view === "search"
-              ? "Find saved text across projects, tasks and attempts. Open an exact source to save a knowledge draft with its original provenance."
-              : "Compare saved task and run outcomes, execution evidence and observed session usage."}
+              ? "Find a past task, attempt or message. Open the source to save a project note that links back to it."
+              : "Compare task results, checks and the usage each agent reported."}
           </p>
         </div>
         {view === "tasks" && <label className="toggle">

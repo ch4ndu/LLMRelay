@@ -322,7 +322,7 @@ export function explainError(error: string): ErrorGuidance {
   return {
     summary: "LLMRelay could not complete this action.",
     nextStep:
-      "Refresh the dashboard and check whether the action completed before trying again. If it remains blocked, open Technical details and Diagnostics and share those details when reporting the problem.",
+      "Refresh the dashboard and check whether the action completed before trying again. If it remains blocked, open Technical details and Service details and share those details when reporting the problem.",
   };
 }
 

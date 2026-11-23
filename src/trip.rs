@@ -15173,7 +15173,7 @@ pub fn materialize_project_policy(
             || Path::new(&frozen_workspace_path).canonicalize()? != root
             || frozen_policy["checkout_authorization"]["checkout_root"].as_str() != root.to_str()
         {
-            bail!("The authorized Main checkout changed. Relink the project and authorize it with Make Ready; TRIP did not change checkout files.")
+            bail!("The authorized Main checkout changed. Relink the project and authorize it with Queue task; TRIP did not change checkout files.")
         }
     } else if root == resolved_workspace {
         bail!("TRIP preparation at the registered checkout requires explicit Main checkout authorization; no files were changed.")

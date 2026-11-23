@@ -74,16 +74,16 @@ type Page =
   | "knowledge"
   | "history"
   | "diagnostics";
-const pages: Array<{ id: Page; label: string; icon: string }> = [
-  { id: "workspace", label: "Workspace", icon: "◫" },
+const pages: Array<{ id: Page; label: string; icon: string; group?: string }> = [
+  { id: "workspace", label: "Workspace", group: "Work", icon: "◫" },
+  { id: "board", label: "Tasks", icon: "▦" },
   { id: "conversations", label: "Conversations", icon: "◌" },
-  { id: "board", label: "Board", icon: "▦" },
-  { id: "recipes", label: "Recipes", icon: "▤" },
-  { id: "roles", label: "Projects", icon: "▣" },
+  { id: "roles", label: "Projects", group: "Project tools", icon: "▣" },
+  { id: "recipes", label: "Task templates", icon: "▤" },
   { id: "providers", label: "Providers", icon: "◇" },
-  { id: "knowledge", label: "Knowledge", icon: "▧" },
-  { id: "history", label: "History", icon: "◴" },
-  { id: "diagnostics", label: "Diagnostics", icon: "⚙" },
+  { id: "knowledge", label: "Project notes", icon: "▧" },
+  { id: "history", label: "History", group: "Service", icon: "◴" },
+  { id: "diagnostics", label: "Service details", icon: "⚙" },
 ];
 const isPage = (value: unknown): value is Page =>
   pages.some((item) => item.id === value);
@@ -367,6 +367,7 @@ export function App() {
   const [project, setProject] = useState<string | undefined>(() =>
     readPreference("agenticjira.project") || undefined
   );
+  const taskOpener = useRef<HTMLElement | null>(null);
   const [selectedId, setSelectedId] = useState<string | undefined>(() =>
     readPreference("agenticjira.task") || undefined
   );
@@ -385,6 +386,7 @@ export function App() {
   const [createdTaskId, setCreatedTaskId] = useState<{ id: string; project_id?: string; after: number }>();
   const [attentionFocus, setAttentionFocus] = useState<AttentionTarget>();
   const [navigationNotice, setNavigationNotice] = useState("");
+  const [addingProject, setAddingProject] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [appearance, setAppearance] = useState<Appearance>(storedAppearance);
   const [browserAlerts, setBrowserAlerts] = useState<BrowserAlerts>(() => {
@@ -662,6 +664,7 @@ export function App() {
     }
   };
   const openSetup = (projectId: string) => {
+    setMenuOpen(false);
     setProject(projectId);
     setPage("roles");
     setSelectedId(undefined);
@@ -669,7 +672,8 @@ export function App() {
   };
   // Opening a task directly ends any attention route, so the task shows its own
   // current records rather than a stale exact binding.
-  const openTask = (task: Task) => {
+  const openTask = (task: Task, opener?: HTMLElement) => {
+    taskOpener.current = opener ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     pendingFocus.current = undefined;
     setAttentionFocus(undefined);
     setPlanRequest(undefined);
@@ -892,8 +896,8 @@ export function App() {
   if (loading) {
     return (
       <main className="boot">
-        <div className="logo">LR</div>
-        <p>Connecting to the local LLMRelay instance…</p>
+        <div className="logo">lr</div>
+        <p>Connecting to LLMRelay on this computer…</p>
       </main>
     );
   }
@@ -911,7 +915,7 @@ export function App() {
     <div className={`app-shell${menuOpen ? " menu-open" : ""}`}>
       <aside className="sidebar" inert={dialogOpen}>
         <div className="brand">
-          <span className="logo" aria-hidden="true">LR</span>
+          <span className="logo" aria-hidden="true">lr</span>
           <div>
             <strong>LLMRelay</strong>
             <small>Local workspace</small>
@@ -928,26 +932,30 @@ export function App() {
         <div className="sidebar-menu" id="sidebar-menu">
           <nav aria-label="Main navigation">
             {pages.map((item) => (
-              <button
-                key={item.id}
-                className={page === item.id ? "active" : ""}
-                aria-current={page === item.id ? "page" : undefined}
-                onClick={() => nav(item.id)}
-              >
-                <span className="nav-icon" aria-hidden="true">{item.icon}</span>
-                <span className="nav-label">{item.label}</span>
-                {item.id === "workspace" && attentionCount + approvalCount > 0 && (
-                  <span className="nav-badge">
-                    <span aria-hidden="true">{attentionCount + approvalCount}</span>
-                    <span className="visually-hidden">
-                      , {attentionCount + approvalCount} waiting for you
+              <Fragment key={item.id}>
+                {item.group && <span className="nav-section">{item.group}</span>}
+                <button
+                  className={page === item.id ? "active" : ""}
+                  aria-current={page === item.id ? "page" : undefined}
+                  onClick={() => nav(item.id)}
+                >
+                  <span className="nav-icon" aria-hidden="true">{item.icon}</span>
+                  <span className="nav-label">{item.label}</span>
+                  {item.id === "workspace" && attentionCount + approvalCount > 0 && (
+                    <span className="nav-badge">
+                      <span aria-hidden="true">{attentionCount + approvalCount}</span>
+                      <span className="visually-hidden">
+                        , {attentionCount + approvalCount} waiting for you
+                      </span>
                     </span>
-                  </span>
-                )}
-              </button>
+                  )}
+                </button>
+              </Fragment>
             ))}
           </nav>
           <ProjectPicker
+            adding={addingProject}
+            setAdding={setAddingProject}
             projects={state.projects}
             selected={project}
             onSelect={setProject}
@@ -1040,8 +1048,8 @@ export function App() {
           <div className="button-row topbar-actions">
             <button onClick={queue} disabled={!project}>
               {state.projects.find((v) => v.id === project)?.queue_paused
-                ? "Resume pickup"
-                : "Pause pickup"}
+                ? "Resume project queue"
+                : "Pause project queue"}
             </button>
             <button
               className="primary"
@@ -1099,6 +1107,10 @@ export function App() {
         )}
         {page === "workspace" && (
           <Workspace
+            onAddProject={() => {
+              setMenuOpen(true);
+              setAddingProject(true);
+            }}
             state={state}
             onSelect={(task) => {
               setProject(task.project_id);
@@ -1117,11 +1129,10 @@ export function App() {
           <>
             <header className="page-heading">
               <div>
-                <span className="eyebrow">Board</span>
+                <span className="eyebrow">Work</span>
                 <h1>Tasks</h1>
                 <p>
-                  Drafts, queued and running work, and tasks waiting for your
-                  review. Completed tasks are kept separately.
+                  Open a task to see its next step. Select Completed to find finished work.
                 </p>
               </div>
             </header>
@@ -1156,7 +1167,7 @@ export function App() {
               sourceConversationId={sourceConversation?.project_id === project ? sourceConversation.conversation_id : undefined}
               onPromote={(input) => { setPromotion(input); setEditing(undefined); setForm("new"); }}
             />
-          : <section className="panel"><h1>Conversations</h1><p>Choose a project in the project selector to open its conversations and admission setup.</p></section>)}
+          : <section className="panel"><h1>Conversations</h1><p>Choose a project in the sidebar to start a conversation or read a saved one.</p></section>)}
         {page === "recipes" && (
           <Recipes
             key={project || "all"}
@@ -1190,9 +1201,7 @@ export function App() {
                 <span className="eyebrow">Projects and agents</span>
                 <h1>Projects</h1>
                 <p>
-                  Project setup, verification checks and each task's agent
-                  settings. A requested change takes effect only after it is
-                  verified and applied.
+                  Choose a project to set up its agents and checks. Verify and apply your settings before an agent uses them.
                 </p>
               </div>
             </header>
@@ -1294,8 +1303,7 @@ export function App() {
                 <span className="eyebrow">App-wide</span>
                 <h1>Providers</h1>
                 <p>
-                  Inspect local installations, versions, sign-in and model
-                  catalogs. Project permissions are verified within each task.
+                  Check which agent tools are installed and signed in on this computer. Open a task to review its permissions.
                 </p>
               </div>
             </header>
@@ -1306,7 +1314,7 @@ export function App() {
             />
           </section>
         )}
-        {page === "knowledge" && (project ? <Knowledge key={`${state.incarnation}:${project}`} projectId={project} /> : <section className="panel"><h1>Knowledge</h1><p>Choose a project to search and manage its knowledge.</p></section>)}
+        {page === "knowledge" && (project ? <Knowledge key={`${state.incarnation}:${project}`} projectId={project} /> : <section className="panel"><h1>Project notes</h1><p>Choose a project in the sidebar to find its saved notes and sources.</p></section>)}
         {page === "history" && (
           <History
             tasks={state.tasks}
@@ -1332,6 +1340,7 @@ export function App() {
         <TaskDetail
           key={selected.id}
           task={selected}
+          returnFocus={taskOpener}
           state={state}
           selectedRecoveryId={attentionFocus?.kind === "recovery_record" &&
               attentionFocus.task_id === selected.id
@@ -1346,6 +1355,7 @@ export function App() {
           onTabChange={(tab) =>
             setTaskTabs((current) => ({ ...current, [selected.id]: tab }))}
           onClose={() => {
+            taskOpener.current = null;
             setSelectedId(undefined);
             setAttentionFocus(undefined);
             setPlanRequest(undefined);

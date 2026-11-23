@@ -2544,7 +2544,7 @@ pub fn execute_with_runtime(
                     && invalidate_single_agent_ready(
                         &transaction,
                         task_id,
-                        "The task changed after Make Ready; make it Ready again",
+                        "The task changed after Queue task; make it Ready again",
                         &now,
                     )?
                 {
@@ -2638,7 +2638,7 @@ pub fn execute_with_runtime(
                 |row| row.get(0),
             )?;
             if !unarchived {
-                bail!("archived drafts must be restored before Make Ready")
+                bail!("archived drafts must be restored before Queue task")
             }
             let project_id: String = transaction.query_row(
                 "SELECT project_id FROM tasks WHERE id=?1",
@@ -2648,7 +2648,7 @@ pub fn execute_with_runtime(
             let checkout_scope = match task_workspace_mode(&transaction, task_id)? {
                 crate::domain::WorkspaceMode::IsolatedWorktree => {
                     if checkout_authorization.is_some() {
-                        bail!("The task now uses Isolated worktree. Refresh its workspace choice before Make Ready.")
+                        bail!("The task now uses Isolated worktree. Refresh its workspace choice before Queue task.")
                     }
                     None
                 }
@@ -2656,9 +2656,9 @@ pub fn execute_with_runtime(
                     let current = task_checkout_scope(&transaction, task_id)?;
                     match checkout_authorization {
                         Some(authorization) if authorization.scope_hash == current.scope_hash => {}
-                        Some(_) => bail!("The checkout or writer configuration changed. Refresh this task and authorize the displayed checkout again with Make Ready."),
+                        Some(_) => bail!("The checkout or writer configuration changed. Refresh this task and authorize the displayed checkout again with Queue task."),
                         None if recorded_checkout_authorization(&transaction, task_id)?.as_ref() == Some(&current) => {}
-                        None => bail!("Authorize write access to the displayed Main checkout before Make Ready."),
+                        None => bail!("Authorize write access to the displayed Main checkout before Queue task."),
                     }
                     Some(current)
                 }
@@ -6403,7 +6403,7 @@ fn backlog_readiness_decision(
         prerequisite("task.start_baseline_current", if start_baseline.is_none() { DecisionEvidenceState::Satisfied } else { DecisionEvidenceState::Stale }, start_baseline.map(str::to_owned)),
         prerequisite("task.valid_scope", if scope.is_ok() { DecisionEvidenceState::Satisfied } else { DecisionEvidenceState::Missing }, scope.as_ref().err().map(|error| format!("{error:#}"))),
         prerequisite("task.six_role_settings", if configured == 6 { DecisionEvidenceState::Satisfied } else { DecisionEvidenceState::Missing }, (configured != 6).then(|| format!("{configured} of six app roles have current settings. Open Agent settings and choose Use project defaults to copy the project role choices, then check their verification status."))),
-        prerequisite("task.profile_activation_and_runtime", DecisionEvidenceState::Unknown, Some("Exact project-default or task-override activation and current runtime capability are checked by Make Ready".into())),
+        prerequisite("task.profile_activation_and_runtime", DecisionEvidenceState::Unknown, Some("Exact project-default or task-override activation and current runtime capability are checked by Queue task".into())),
         ]
     };
     let blocker = prerequisites
@@ -6433,9 +6433,9 @@ fn backlog_readiness_decision(
             operation: if project.is_ok() { "make_ready" } else { "inspect_project" }.into(),
             enabled: enabled || project.is_err(), owner: DecisionOwner::Human, binding,
             accounting_note: Some(if single_agent {
-                "Make Ready rechecks the repository baseline, task scope, selected configuration and profile admission"
+                "Queue task rechecks the repository baseline, task scope, selected configuration and profile admission"
             } else {
-                "Make Ready rechecks project, scope, six settings, activations, and current runtime authority"
+                "Queue task rechecks project, scope, six settings, activations, and current runtime authority"
             }.into()),
         }),
         control_policy: DecisionControlPolicy {
@@ -8269,7 +8269,7 @@ fn continuation_actions(
                 actions.push(continuation(
                     ContinuationActionKind::AuthorizeImplementation,
                     attempt_id.is_some() && attempt.get("plan_hash").and_then(serde_json::Value::as_str).is_some(),
-                    "The approved plan is waiting for you to allow implementation to start.",
+                    "Review the approved plan before you allow file changes.",
                     "human",
                     None,
                     None,
@@ -11057,7 +11057,7 @@ pub(crate) fn plain_scheduler_reason(reason_code: &str) -> Option<String> {
             "The maximum number of tasks is already running. This task starts automatically when one finishes."
         }
         "scheduler.queue_paused" => {
-            "Task pickup is paused for this project. Choose Resume pickup to start queued tasks automatically, or Prepare task to create this task's workspace, then Continue to start it."
+            "Task pickup is paused for this project. Choose Resume project queue to start queued tasks automatically, or Prepare task to create this task's workspace, then Continue to start it."
         }
         "scheduler.repository_claim_active" => {
             "Another task is using this repository. This task starts automatically when that task finishes."
@@ -12092,7 +12092,7 @@ pub(crate) fn require_workspace_execution_supported(
     if task_workspace_mode(connection, task_id)? == crate::domain::WorkspaceMode::MainCheckout {
         let scope = task_checkout_scope(connection, task_id)?;
         if recorded_checkout_authorization(connection, task_id)?.as_ref() != Some(&scope) {
-            bail!("The Main checkout scope changed. Stop or cancel the current run, then authorize the displayed checkout with Make Ready.")
+            bail!("The Main checkout scope changed. Stop or cancel the current run, then authorize the displayed checkout with Queue task.")
         }
         let pending: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM controls WHERE kind='main_checkout_verify' AND state IN ('native_requested','native_running')
@@ -12163,7 +12163,7 @@ pub(crate) fn workspace_policy_for_task(
     if mode == crate::domain::WorkspaceMode::MainCheckout {
         let scope = task_checkout_scope(connection, task_id)?;
         if recorded_checkout_authorization(connection, task_id)?.as_ref() != Some(&scope) {
-            bail!("Authorize the displayed checkout with Make Ready before preparing this task.")
+            bail!("Authorize the displayed checkout with Queue task before preparing this task.")
         }
         policy["workspace_ownership"] = "borrowed_checkout".into();
         policy["checkout_authorization"] = serde_json::to_value(scope)?;
@@ -12188,12 +12188,12 @@ pub(crate) fn validate_workspace_checkout(
             || frozen != current
             || recorded_checkout_authorization(connection, task_id)?.as_ref() != Some(&current)
         {
-            bail!("The checkout or writer configuration changed. Refresh the task and authorize the displayed checkout with Make Ready.")
+            bail!("The checkout or writer configuration changed. Refresh the task and authorize the displayed checkout with Queue task.")
         }
     } else if task_workspace_mode(connection, task_id)?
         != crate::domain::WorkspaceMode::IsolatedWorktree
     {
-        bail!("The task workspace choice changed after reservation. Authorize it again with Make Ready.")
+        bail!("The task workspace choice changed after reservation. Authorize it again with Queue task.")
     }
     Ok(())
 }
@@ -12224,7 +12224,7 @@ pub(crate) fn checkout_authorization_problem(
     }
     let current = task_checkout_scope(connection, task_id)?;
     if recorded_checkout_authorization(connection, task_id)?.as_ref() != Some(&current) {
-        return Ok(Some("The checkout, workspace choice or writer configuration needs authorization. Refresh this task and authorize the displayed checkout with Make Ready.".into()));
+        return Ok(Some("The checkout, workspace choice or writer configuration needs authorization. Refresh this task and authorize the displayed checkout with Queue task.".into()));
     }
     Ok(None)
 }
@@ -12862,7 +12862,7 @@ fn admit_single_agent_ready(
         bail!("A Single agent task needs at least one acceptance criterion so its result can account for it")
     }
     let (Some(config_id), Some(profile_id)) = (config_id, profile_id) else {
-        bail!("Choose an execution configuration and an agent profile before Make Ready")
+        bail!("Choose an execution configuration and an agent profile before Queue task")
     };
     let preset = task_preset(transaction, task_id)?;
     let definition = ensure_preset_definition(transaction, preset, now)?;
@@ -12930,7 +12930,7 @@ fn admit_single_agent_ready(
 }
 
 /// Why a Ready Single agent task cannot be claimed now, rechecking the same
-/// exact bindings Make Ready granted without writing anything.
+/// exact bindings Queue task granted without writing anything.
 pub(crate) fn task_execution_retirement_problem(
     connection: &Connection,
     task_id: &str,
@@ -13008,7 +13008,7 @@ fn single_agent_selection_problem(
     };
     if require_ready && (state != "admitted" || admitted_version != Some(version)) {
         return Ok(Some(
-            "The task changed after Make Ready; make it Ready again".into(),
+            "The task changed after Queue task; make it Ready again".into(),
         ));
     }
     let (Some(definition_id), Some(config_id), Some(profile_id)) =
@@ -13025,7 +13025,7 @@ fn single_agent_selection_problem(
         )?;
         let repository = crate::workspace::inspect(std::path::Path::new(&path))?;
         if repository.identity != identity || repository.head != base {
-            return Ok(Some("The project repository no longer matches its registered starting commit. Validate and relink it in Project settings before Make Ready.".into()));
+            return Ok(Some("The project repository no longer matches its registered starting commit. Validate and relink it in Project settings before Queue task.".into()));
         }
     }
     let preset = task_preset(connection, task_id)?;
@@ -13076,7 +13076,7 @@ fn single_agent_selection_problem(
     if hash != stored_hash {
         return Ok(Some(
             if require_ready {
-                "The selected configuration or profile changed after Make Ready"
+                "The selected configuration or profile changed after Queue task"
             } else {
                 "The selected configuration or profile changed after it was chosen; choose the workflow again"
             }.into(),
@@ -14009,7 +14009,7 @@ pub(crate) fn task_workflow_projection(
                     let authorized = recorded_checkout_authorization(connection, task_id)?.as_ref()
                         == Some(&scope);
                     let reason = (!authorized).then(|| {
-                        "Authorize write access to the displayed checkout with Make Ready.".into()
+                        "Authorize write access to the displayed checkout with Queue task.".into()
                     });
                     (Some(scope), authorized, reason)
                 }
@@ -14792,7 +14792,7 @@ pub fn execute_workflow_command(
             if recorded_checkout_authorization(&transaction, task_id)?.as_ref()
                 != Some(&authorization)
             {
-                bail!("Authorize this Main checkout with Make Ready before verifying its native permissions")
+                bail!("Authorize this Main checkout with Queue task before verifying its native permissions")
             }
             let actor = match task_family(&transaction, task_id)? {
                 crate::domain::WorkflowFamily::SingleAgent if role.is_none() => {

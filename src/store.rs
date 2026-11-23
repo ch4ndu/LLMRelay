@@ -142,7 +142,7 @@ const PROVIDER_PROOF_HOURS: i64 = 24;
 #[cfg(test)]
 const PROVIDER_CHECK_SECONDS: i64 = 300;
 pub(crate) const PROVIDER_CHECK_PROJECT_REQUIRED: &str =
-    "App-wide model checks are no longer available. Select a project and use Make Ready to authorize a coding session for its checkout.";
+    "App-wide model checks are no longer available. Select a project and use Queue task to authorize a coding session for its checkout.";
 pub(crate) const PROVIDER_CHECK_TIMEOUT: &str =
     "This check exceeded its five-minute limit. No result was recorded, and it was not retried.";
 const OBSERVATION_ADAPTER_MODE: &str = "provider_observation";
@@ -787,7 +787,7 @@ pub(crate) fn started_provider_batch(
     match outcome {
         crate::domain::ProviderValidationStartOutcome::Started { batch } => Ok(batch),
         crate::domain::ProviderValidationStartOutcome::ClosedWithoutStart { .. } => bail!(
-            "This provider check request was closed without starting, so it will never run. Select a project and use Make Ready to authorize a coding session for its checkout."
+            "This provider check request was closed without starting, so it will never run. Select a project and use Queue task to authorize a coding session for its checkout."
         ),
     }
 }
@@ -1186,11 +1186,11 @@ impl Store {
             (ProviderCheckOutcome::Succeeded, Some(_)) if exited_normally => ("succeeded", None),
             (ProviderCheckOutcome::Succeeded, Some(_)) => (
                 "failed",
-                Some("The provider did not exit normally, so its answer is not accepted. Use Make Ready in a project for a new coding session."),
+                Some("The provider did not exit normally, so its answer is not accepted. Use Queue task in a project for a new coding session."),
             ),
             (ProviderCheckOutcome::Succeeded, None) => (
                 "failed",
-                Some("The check answered, but its recorded inputs no longer match. Use Make Ready in a project for a new coding session."),
+                Some("The check answered, but its recorded inputs no longer match. Use Queue task in a project for a new coding session."),
             ),
             (ProviderCheckOutcome::Failed(reason), _) => ("failed", Some(reason)),
         };

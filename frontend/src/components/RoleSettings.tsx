@@ -435,7 +435,7 @@ export function AdmissionControls(
 
 /**
  * The workflow choice of a task that has not started. A Ready task returns
- * to the drafts when its choice changes, so Make Ready rechecks it.
+ * to the drafts when its choice changes, so Queue task rechecks it.
  */
 function WorkflowChoice(
   { task, execution, commands }: {
@@ -496,8 +496,8 @@ function WorkflowChoice(
               onChange={() => setFamily(option)}
             />
             {option === "trip"
-              ? "TRIP (manager and five delegated roles)"
-              : "Single agent presets"}
+              ? "TRIP · separate planning, editing and review"
+              : "Single agent · choose a preset"}
           </label>
         ))}
       </div>
@@ -517,7 +517,7 @@ function WorkflowChoice(
       )}
       {task.lifecycle === "ready" && !unchanged && (
         <p className="hint">
-          Saving moves this Ready task back to the drafts. Choose Make Ready
+          Saving moves this Ready task back to the drafts. Choose Queue task
           again afterwards.
         </p>
       )}
@@ -614,7 +614,7 @@ function SingleAgentSettings(
             ? `This task's admission no longer applies${
               workflow.admission_reason ? `: ${workflow.admission_reason}` : "."
             }`
-            : "This task is a draft. Make Ready checks its selection and admission."}
+            : "This task is a draft. Queue task checks its selection and admission."}
         </p>
       )}
       {!terminal && profileRevisionId && configId && (

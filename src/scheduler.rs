@@ -446,7 +446,7 @@ fn evaluate_ready_task(
         None,
     ));
     // Checked again inside the claim transaction, where the folder's current
-    // commit is also compared, so a change after Make Ready cannot start work
+    // commit is also compared, so a change after Queue task cannot start work
     // that workspace preparation would refuse.
     let start_baseline =
         crate::trip::start_baseline_problem(connection, &task.project_id, runtime.is_some())

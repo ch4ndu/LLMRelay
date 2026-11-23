@@ -92,12 +92,14 @@ export function ServiceCheckPermissionActions(
       <pre className="approval-command">
         {selection.command.shell ||
           [selection.command.executable, ...(selection.command.arguments || [])]
-            .filter(Boolean).join(" ")}
+            .filter((part): part is string => typeof part === "string")
+            .map((part) => /^[\w./:@%+=,-]+$/.test(part) ? part : JSON.stringify(part)).join(" ")}
       </pre>
-      <small className="hint">
-        LLMRelay runs this check itself in the task's workspace. Approving it
-        does not change what agents are allowed to do.
-      </small>
+      <dl className="scope-facts">
+        <dt>Run in folder</dt><dd><code>{selection.command.cwd}</code></dd>
+        <dt>Runs the check</dt><dd>LLMRelay</dd>
+      </dl>
+      <p className="hint">Allow one check gives LLMRelay permission to run this command once on this saved version. Agent permissions stay the same.</p>
       {permission.coverage_explanation && (
         <p>{permission.coverage_explanation}</p>
       )}
@@ -130,8 +132,8 @@ export function ServiceCheckPermissionActions(
             (permission.authorized && !rerun)}
           onClick={() => onDecision("approved", "once")}
         >
-          {rerun ? "Approve once to rerun" : permission.authorized
-            ? "Approved for this candidate" : "Approve once"}
+          {rerun ? "Allow one more check" : permission.authorized
+            ? "Allowed for this version" : "Allow one check"}
         </button>
         <button
           disabled={busy || !selection.scope_hash ||

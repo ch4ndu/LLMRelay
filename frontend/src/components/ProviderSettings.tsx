@@ -496,7 +496,7 @@ export function ProviderSettings(
           </ul>
           <p className="hint">
             No new app-wide coding checks are available. Continue configuring providers,
-            then open a project task to select its workspace, choose Make Ready and verify
+            then open a project task to select its workspace, choose Queue task and verify
             its scoped access. Local facts cannot replace that native permission evidence.
           </p>
           <TechnicalDetails><p>Inspection {currentPreview.preview_hash}</p></TechnicalDetails>

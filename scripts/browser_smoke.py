@@ -163,6 +163,11 @@ def smoke(args):
     def card():
         return "[...document.querySelectorAll('.task-card')].find(e => e.querySelector('strong')?.textContent === " + json.dumps(title) + ")"
 
+    def close_saved_task(expected_title):
+        browser.wait(f"document.querySelector('#task-dialog-title')?.textContent === {json.dumps(expected_title)}")
+        browser.call("click", "button[aria-label='Close task details']")
+        browser.wait("!document.querySelector('[role=dialog]')")
+
     try:
         browser.call("viewport", "1440", "1000")
         browser.evaluate("document.documentElement.style.fontSize = ''")
@@ -182,20 +187,21 @@ def smoke(args):
             observer.call("reload")
             observer.wait(f"!!({project})")
             observer.call("click", observer.selector(project))
-            observer.nav("Board")
+            observer.nav("Tasks")
         passed("project registered with pickup paused")
 
         # Opening Providers only renders the page; it starts no check.
         for page, heading in [
-            ("Workspace", "What's happening"), ("Board", "Tasks"), ("Recipes", "Recipes"),
+            ("Workspace", "Your workspace"), ("Tasks", "Tasks"), ("Task templates", "Task templates"),
             ("Projects", "Projects"), ("Providers", "Providers"),
-            ("History", "Completed and archived tasks"), ("Diagnostics", "Diagnostics and setup"),
+            ("Conversations", "Conversations"), ("Project notes", "Project notes"),
+            ("History", "Completed and archived tasks"), ("Service details", "Service details"),
         ]:
             browser.nav(page)
             browser.wait(f"[...document.querySelectorAll('h1')].some(e => e.textContent === {json.dumps(heading)})")
             passed(f"navigation: {heading}")
 
-        browser.nav("Board")
+        browser.nav("Tasks")
         browser.click("＋ New task")
         browser.wait("!!document.querySelector('#task-form-title')")
         browser.fill("Title", "")
@@ -221,6 +227,7 @@ def smoke(args):
         browser.wait("!document.querySelector('#task-form-title')")
         browser.wait(f"!!({card()})")
         passed("create backlog draft through HTTP")
+        close_saved_task(title)
         if observer:
             observer.wait(f"!!({card()})")
             passed("second browser receives created task without reload")
@@ -230,6 +237,7 @@ def smoke(args):
         browser.click("Save changes")
         browser.wait("!document.querySelector('#task-form-title')")
         browser.wait(f"!!({card()})")
+        close_saved_task(title)
         browser.call("reload")
         browser.wait(f"!!({card()})")
         passed("edit persists after browser reload")
@@ -270,9 +278,9 @@ def smoke(args):
             browser.call("press", key)
             browser.expect("!!document.activeElement?.closest('[role=dialog]')")
         passed("keyboard focus stays inside the task dialog")
-        browser.evaluate("document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}))")
+        browser.call("press", "Escape")
         browser.wait("!document.querySelector('[role=dialog]')")
-        browser.expect(f"document.activeElement === ({card()}).querySelector('.card-body')")
+        browser.wait(f"document.activeElement === ({card()}).querySelector('.card-body')")
         browser.expect("document.querySelector('input[aria-label=\"Filter tasks\"]').value === ''")
         passed("task dialog closes with Escape and returns focus to its card")
         browser.call("click", browser.selector(f"({card()}).querySelector('.card-body')"))
@@ -292,7 +300,7 @@ def smoke(args):
         browser.wait(f"!!({history_row})")
         browser.click("Restore", history_row)
         browser.wait(f"!({history_row})")
-        browser.nav("Board")
+        browser.nav("Tasks")
         browser.wait(f"!!({card()})")
         passed("archive and restore through History")
         if observer:
@@ -313,9 +321,11 @@ def smoke(args):
         for index in range(1, 6):
             browser.click("＋ New task")
             browser.wait("!!document.querySelector('#task-form-title')")
-            browser.fill("Title", f"{title} lane filler {index}")
+            filler_title = f"{title} lane filler {index}"
+            browser.fill("Title", filler_title)
             browser.click("Save draft")
             browser.wait("!document.querySelector('#task-form-title')")
+            close_saved_task(filler_title)
         drafts = "document.querySelector('.board > .lane[aria-label=\"Drafts\"]')"
         browser.wait(f"{drafts}?.querySelectorAll('.task-card').length >= 6")
         # Every card must sit inside its own lane and no two lanes may overlap;
@@ -359,7 +369,7 @@ def smoke(args):
             browser.call("viewport", width, height)
             browser.evaluate(f"document.documentElement.style.fontSize = {json.dumps(scale)}")
             label = f"text-{scale.rstrip('%')}"
-            for page, name in [("Workspace", "workspace"), ("Board", "board"),
+            for page, name in [("Workspace", "workspace"), ("Tasks", "board"),
                                ("Projects", "projects"), ("Workspace", "workspace")]:
                 browser.evaluate(open_menu)
                 browser.nav(page)
@@ -391,7 +401,7 @@ def smoke(args):
         # overflowed. Check the edit fields at 407px and 193px.
         browser.call("viewport", "1440", "1000")
         browser.evaluate(open_menu)
-        browser.nav("Board")
+        browser.nav("Tasks")
         browser.wait(f"!!({card()})")
         browser.call("click", browser.selector(f"({card()}).querySelector('.card-body')"))
         browser.wait("!!document.querySelector('[role=dialog]')")
@@ -420,11 +430,11 @@ def smoke(args):
             passed(f"role settings edit fields keep usable size without overflow at {width}px")
         browser.call("viewport", "1440", "1000")
         browser.click("Cancel", f"({settings})")
-        browser.evaluate("document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}))")
+        browser.call("press", "Escape")
         browser.wait("!document.querySelector('[role=dialog]')")
         browser.call("viewport", "390", "844")
         browser.evaluate(open_menu)
-        browser.nav("Board")
+        browser.nav("Tasks")
         browser.wait(f"!!({card()})")
         browser.call("click", browser.selector(f"({card()}).querySelector('.card-body')"))
         browser.wait("!!document.querySelector('[role=dialog]')")
@@ -433,6 +443,9 @@ def smoke(args):
         browser.expect(f"(() => {{ const rect = {close}.getBoundingClientRect(); "
                        f"return {close}.textContent.trim() === '×' && rect.width >= 44 && rect.height >= 44 && "
                        "rect.right <= window.innerWidth; })()")
+        browser.call("click", "#task-tab-overview")
+        browser.expect("(() => { const body = document.querySelector('.task-dialog-body'); "
+                       "return body.scrollWidth <= body.clientWidth + 1; })()")
         browser.capture("smoke-dialog-390")
         browser.call("click", "button[aria-label='Close task details']")
         browser.wait("!document.querySelector('[role=dialog]')")

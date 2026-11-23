@@ -14,6 +14,7 @@ import type {
   SingleAgentStage,
   Task,
   TripTaskVerification,
+  TripLaneState,
 } from "../types";
 import {
   UncertainRequestNotice,
@@ -44,7 +45,7 @@ const planDecisionTitle = (task: Task) => {
     case "awaiting_plan_approval":
       return `Review the plan for “${task.title}”`;
     case "awaiting_implementation_authorization":
-      return `Ready to start work on “${task.title}”`;
+      return `Allow file changes for “${task.title}”?`;
     default:
       return undefined;
   }
@@ -104,7 +105,8 @@ export const currentPlanView = (
 };
 
 export function ReviewPanel(
-  { task, verification = [], actions = [], onChanged, onOpenPlan }: {
+  { task, verification = [], lanes = [], actions = [], onChanged, onOpenPlan }: {
+    lanes?: TripLaneState[];
     task: Task;
     verification?: TripTaskVerification[];
     actions?: ContinuationAction[];
@@ -294,11 +296,11 @@ export function ReviewPanel(
   const planDecision = currentPlanDecision(task, actions);
   const authorizationPlan = bindingString(implementationAuthorization, "plan_hash");
   const authorizationUnavailable = !implementationAuthorization
-    ? "LLMRelay is not offering Allow implementation right now. Refresh to see the current state."
+    ? "File changes are unavailable right now. Refresh to see the current state."
     : !authorizationNamesShownPlan(task, implementationAuthorization)
     ? "This request is not for the task and plan shown here. Refresh to review the current request before allowing implementation."
     : !implementationAuthorization.enabled
-    ? `Allow implementation is not available right now.${
+    ? `Allow file changes is not available right now.${
       implementationAuthorization.reason ? ` ${implementationAuthorization.reason}` : ""
     }`
     : undefined;
@@ -312,14 +314,37 @@ export function ReviewPanel(
       <h3>{decisionTitle}</h3>
       <p>
         {implementation
-          ? "Allowing implementation lets the implementer change files according to the approved plan. Approving the plan and allowing implementation are separate decisions."
+          ? "Read the approved plan and its file list. Allow file changes when the agent can start editing those files."
           : plan
-          ? "Independent review is complete. Approving confirms the whole plan; implementation still needs your separate permission."
-          : "The result passed its selected checks and final review."}
+          ? "An independent reviewer checked this plan. Approve it if the scope and checks are right. The agent needs a separate decision before it can edit files."
+          : "Review the saved changes and their check results. Accept the result when it meets your criteria."}
       </p>
+      {(plan || implementation) && lanes.length > 0 && (
+        <section className="decision-scope">
+          <h4>File assignments</h4>
+          {lanes.map((lane) => (
+            <div key={lane.id}>
+              <strong>{lane.lane_key}</strong>
+              <dl className="scope-facts">
+                <dt>May edit</dt><dd>{lane.owned_paths.join(", ") || "No files assigned"}</dd>
+                {lane.shared_paths.length > 0 && <><dt>Shared files</dt><dd>{lane.shared_paths.join(", ")}</dd></>}
+                {lane.protected_paths.length > 0 && <><dt>Protected files</dt><dd>{lane.protected_paths.join(", ")}</dd></>}
+              </dl>
+            </div>
+          ))}
+        </section>
+      )}
+      {implementation && task.workflow?.workspace_mode === "main_checkout" && (
+        <p className="warning">The agent will edit your project folder, including existing uncommitted work.
+          {task.workflow.checkout_scope?.task_id === task.id &&
+            task.workflow.checkout_scope.project_id === task.project_id &&
+            task.workflow.checkout_scope.workspace_mode === "main_checkout" &&
+            <code> {task.workflow.checkout_scope.checkout_root}</code>}
+        </p>
+      )}
       {plan && !hasRequiredCheck && (
         <p className="warning" role="status">
-          This plan selects no required verification check. It will stop at Checks before final verification.
+          This plan selects no required verification check. Work will stop at Checks. To finish, the task needs a plan with a required check.
         </p>
       )}
       {!plan && !implementation && (
@@ -418,7 +443,7 @@ export function ReviewPanel(
                   plan_hash: authorizationPlan,
                 })}
             >
-              Allow implementation
+              Allow file changes
             </button>
           )
           : (

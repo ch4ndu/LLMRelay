@@ -721,7 +721,7 @@ pub(crate) fn checkout_launch_scope(
                 && identity == &repository.identity
         })
     {
-        bail!("The authorized checkout or registered repository inventory changed. Relink the project and authorize it with Make Ready.")
+        bail!("The authorized checkout or registered repository inventory changed. Relink the project and authorize it with Queue task.")
     }
     let service_root = service_root.canonicalize()?;
     let helper_executable = executable_fingerprint(helper_executable)?;

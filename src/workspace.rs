@@ -274,7 +274,7 @@ pub(crate) fn prepare(
         bail!("The Main checkout's physical root or Git metadata changed after preparation; recover the borrowed workspace before continuing")
     }
     let selected = destination.canonicalize()
-        .context("The authorized checkout is unavailable. Relink the project and authorize it with Make Ready.")?;
+        .context("The authorized checkout is unavailable. Relink the project and authorize it with Queue task.")?;
     if scope.workspace_mode != crate::domain::WorkspaceMode::MainCheckout
         || selected != registered.root
         || selected != Path::new(&scope.checkout_root)
@@ -284,7 +284,7 @@ pub(crate) fn prepare(
         || registered.identity != scope.repository_identity
         || registered.head != base
     {
-        bail!("The authorized checkout root, repository or commit changed. Relink the project and authorize the displayed checkout with Make Ready; no checkout files were changed.")
+        bail!("The authorized checkout root, repository or commit changed. Relink the project and authorize the displayed checkout with Queue task; no checkout files were changed.")
     }
     Ok(())
 }

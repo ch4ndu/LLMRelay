@@ -3,7 +3,9 @@ import { type FormEvent, useEffect, useRef, useState } from "react";
 import { command, operationId } from "../api";
 import type { Project } from "../types";
 export function ProjectPicker(
-  { projects, selected, onSelect, onChanged, onAdded }: {
+  { projects, selected, onSelect, onChanged, onAdded, adding, setAdding }: {
+    adding: boolean;
+    setAdding: (open: boolean) => void;
     projects: Project[];
     selected?: string;
     onSelect: (id: string | undefined) => void;
@@ -11,7 +13,10 @@ export function ProjectPicker(
     onAdded?: (id: string) => void;
   },
 ) {
-  const [adding, setAdding] = useState(false);
+  const nameInput = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (adding) nameInput.current?.focus();
+  }, [adding]);
   const [path, setPath] = useState("");
   const [name, setName] = useState("");
   const [error, setError] = useState("");
@@ -148,7 +153,8 @@ export function ProjectPicker(
             Project name
             <input
               required
-              placeholder="e.g. JellyScope"
+              ref={nameInput}
+              placeholder="e.g. My project"
               value={name}
               disabled={submitting}
               onChange={(event) => {

@@ -149,7 +149,7 @@ eligible queued task, use **Save workspace mode only** to change placement
 without discarding edits to its other fields.
 
 In Task Overview, review the canonical checkout path and the displayed access
-scope, select the authorization checkbox, then choose **Make Ready**. Main
+scope, select the authorization checkbox, then choose **Queue task**. Main
 permission covers writing the selected checkout for this task, subject to the
 protected app-data, credential and Git metadata boundaries. The checkbox is
 bound to the displayed scope and task version; refresh or changed scope may
@@ -353,7 +353,7 @@ receives the activated workflow files and approved guidance from the project
 folder. If setup ran again, or a guidance file was edited, without the change
 being committed, the committed copy can match neither the activated bytes nor
 the original that the installation approved for replacement. LLMRelay checks
-for this before **Make Ready**, when a task is created as Ready, and again when
+for this before **Queue task**, when a task is created as Ready, and again when
 a Ready task is picked up. The check names the affected files and stops there;
 it never overwrites them. To continue, commit or restore the listed changes,
 then choose **Validate and relink** in Project settings. The same check reports

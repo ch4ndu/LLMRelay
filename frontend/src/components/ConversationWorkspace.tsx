@@ -37,6 +37,20 @@ interface Journal {
   request: ConversationMutation;
   receipt?: ConversationReceipt;
 }
+const requestNames: Record<ConversationMutation["action"], string> = {
+  create_profile: "Save agent profile",
+  prepare: "Prepare profile test",
+  probe: "Test agent profile",
+  activate: "Activate verified profile",
+  start: "Start conversation",
+  submit: "Send message",
+  steer: "Guide current reply",
+  interrupt_turn: "Stop current reply",
+  disconnect_idle: "Disconnect idle agent",
+  resume: "Resume conversation",
+  reconcile: "Check session outcome",
+  with_knowledge: "Use selected project notes",
+};
 const MAX_INPUT = 12 * 1024;
 const bytes = (text: string) => new TextEncoder().encode(text).length;
 const errorText = (error: unknown) => error instanceof Error ? error.message : "The conversation could not be updated. Refresh and check its outcome.";
@@ -103,7 +117,7 @@ export function ConversationWorkspace(props: ConversationWorkspaceProps) {
     return () => { abandoned = true; };
   }, [props.projectId, retry]);
   if (!identity || identity.project_id !== props.projectId) return <section className="panel" data-attention-target={props.target ? `conversation:${props.target.conversation_id}` : undefined} tabIndex={-1}><h1>Conversations</h1>
-    {error ? <><ErrorNotice error={error} /><button onClick={() => setRetry((value) => value + 1)}>Retry workspace identity</button></> : <p role="status">Confirming this project's saved request storage…</p>}
+    {error ? <><ErrorNotice error={error} /><button onClick={() => setRetry((value) => value + 1)}>Retry opening conversations</button></> : <p role="status">Looking up saved requests for this project…</p>}
   </section>;
   return <ProjectConversationWorkspace key={`${identity.storage_scope}:${identity.project_id}`} {...props} storageScope={identity.storage_scope} />;
 }
@@ -551,26 +565,27 @@ function ProjectConversationWorkspace({ projectId, storageScope, revision, execu
   const selectedAdmission = activeAdmissions.find((item) => item.id === admissionId);
   const config = execution?.configurations.find((item) => item.id === configId);
   return <section className="conversation-workspace" data-attention-target={`conversation:${target?.conversation_id || selected}`} tabIndex={-1} aria-labelledby="conversation-heading">
-    <header className="page-heading"><div><span className="eyebrow">Project conversations</span><h1 id="conversation-heading">Conversations</h1>
-      <p>Experimental read-only repository conversations. Qualified scope: macOS, codex-cli 0.167.0, gpt-6.1-sol, medium effort. Standalone enforcement and model lifecycle evidence are separate; model tool-denial was not observed. Each project still needs its own admission.</p>
+    <header className="page-heading"><div><span className="eyebrow">Work</span><h1 id="conversation-heading">Conversations</h1>
+      <p>Ask an agent about your project files in a read-only conversation. Choose a verified agent profile before you start.</p>
+      <details><summary>Supported tools and limits</summary><p>Experimental read-only repository conversations. Qualified scope: macOS, codex-cli 0.167.0, gpt-6.1-sol, medium effort. Standalone enforcement and model lifecycle evidence are separate; model tool-denial was not observed. Each project still needs its own admission.</p></details>
     </div><button disabled={busy} onClick={() => { onLeaveTarget?.(); choose(""); }}>New conversation</button></header>
     <div className="button-row"><button onClick={() => { setRefresh((value) => value + 1); syncJournal(); }}>Refresh history</button><button onClick={() => onOpenSetup(projectId)}>Project setup</button><button onClick={onOpenProviders}>Providers</button></div>
-    {(error || journalError) && <div role="alert"><p>Review Project setup and Providers for configuration problems. If a request may have been sent, use Refresh / check outcome before trying again. Your input is retained.</p><ErrorNotice error={journalError || error} /></div>}
+    {(error || journalError) && <div role="alert"><p>Review Project setup and Providers for configuration problems. If a request may have been sent, use Check request status before trying again. Your input is retained.</p><ErrorNotice error={journalError || error} /></div>}
     {notice && <p role="status">{notice}</p>}
     {staleTarget && <p role="alert">This attention target changed or is unavailable. Conversation controls are held. Refresh attention and open the current exact item; no replacement conversation was selected.</p>}
     {retained.map((item) => <section key={item.id} className="panel" aria-label="Retained uncertain request">
-      <h2>Retained uncertain request: {item.request.action.replaceAll("_", " ")}</h2>
+      <h2>Retained uncertain request: {requestNames[item.request.action]}</h2>
       <p>This request's outcome remains unknown. It will never be resent here. Its conversation remains history only.</p>
       <details><summary>Inspect retained request</summary><p>Operation: {item.id}</p><p>Hash: {item.hash}</p><pre>{item.body}</pre></details>
-      {item.conversation && <button onClick={() => choose(item.conversation || "")}>Open history only conversation</button>}
+      {item.conversation && <button onClick={() => choose(item.conversation || "")}>Read saved conversation</button>}
     </section>)}
-    {[journal, recoveryJournal].filter((item): item is Journal => !!item).map((pending) => <section key={pending.id} className="panel" aria-label="Saved request outcome"><h2>Saved request: {pending.request.action.replaceAll("_", " ")}</h2>
+    {[journal, recoveryJournal].filter((item): item is Journal => !!item).map((pending) => <section key={pending.id} className="panel" aria-label="Saved request outcome"><h2>Saved request: {requestNames[pending.request.action]}</h2>
       <p>{pending.status === "published" || pending.status === "unknown" ? "This request may have reached the service. Reload never sends it again. Check its outcome before continuing." : pending.status === "refused" ? "The service refused this request. Your original input is retained." : "The service recorded this request. Review its outcome before releasing it."}</p>
       {pending.request.action === "with_knowledge" && <p>Knowledge selected for operation {pending.id}. {pending.status === "succeeded" ? "Delivery is confirmed only by the recorded operation receipt shown below." : "Reservation or delivery is unconfirmed. Check the exact operation outcome; do not send a replacement."}</p>}
       <details><summary>Original request and technical details</summary><pre>{pending.body}</pre>{pending.receipt && <pre>{JSON.stringify(pending.receipt, null, 2)}</pre>}</details>
-      <div className="button-row"><button disabled={busy} onClick={() => void inspectPending(pending)}>Refresh / check outcome</button>
+      <div className="button-row"><button disabled={busy} onClick={() => void inspectPending(pending)}>Check request status</button>
         {pending.conversation && <button disabled={busy} onClick={() => choose(pending.conversation || "")}>Open recorded conversation</button>}
-        {pending === journal && pending.status === "unknown" && pending.receipt?.retained_uncertainty_session_id && <button disabled={busy || !!recoveryJournal || !!journalError} onClick={() => void retainUncertainty(pending)}>Retain uncertainty and allow separate work</button>}
+        {pending === journal && pending.status === "unknown" && pending.receipt?.retained_uncertainty_session_id && <button disabled={busy || !!recoveryJournal || !!journalError} onClick={() => void retainUncertainty(pending)}>Keep this request and start separate work</button>}
         {(pending.status === "succeeded" || pending.status === "refused") && <button disabled={busy} onClick={() => void releasePending(pending)}>Continue after confirmed outcome</button>}
         {pending === journal && pending.status === "unknown" && ["create_profile", "prepare", "activate"].includes(pending.request.action) && <button disabled={busy || !!recoveryJournal || !!journalError} onClick={() => void replaySetup()}>Retry exact saved setup request</button>}</div>
       <p>Setup retry reuses the original ID and body. Message, probe, resume, interrupt and disconnect requests are never replayed here.</p>
@@ -630,7 +645,7 @@ function ProjectConversationWorkspace({ projectId, storageScope, revision, execu
             <button disabled={blocked || !idle || current.reservation_state !== "released"} onClick={() => void send({ action: "resume", operation_id: operationId(), conversation_id: current.id })}>Resume conversation</button>
           </div><p>Disconnect releases capacity only after the exact process has exited. Ready tasks may then start if pickup is enabled. Interrupt waits for the exact turn outcome and acknowledgement; it keeps the session reserved.</p>
         </>}
-      </section> : <section className="panel"><h2>New conversation</h2><label>Admitted conversation profile<select value={admissionId} onChange={(event) => setAdmissionId(event.target.value)}><option value="">Choose a recorded active admission</option>{activeAdmissions.map((item) => { const profile = profiles.find((saved) => saved.id === item.profile_revision_id); return <option key={item.id} value={item.id}>{profile?.model} · {profile?.effort} · profile {profile?.id}</option>; })}</select></label><p>Active is a historical recorded state. Starting rechecks current eligibility and may refuse. Selecting a profile does not start a provider.</p>{!activeAdmissions.length && <p>No admitted profile is loaded. Use the setup steps below, or load more profiles and admissions.</p>}</section>}
+      </section> : <section className="panel"><h2>New conversation</h2><label>Verified conversation profile<select value={admissionId} onChange={(event) => setAdmissionId(event.target.value)}><option value="">Choose a verified profile</option>{activeAdmissions.map((item) => { const profile = profiles.find((saved) => saved.id === item.profile_revision_id); return <option key={item.id} value={item.id}>{profile?.model} · {profile?.effort} · profile {profile?.id}</option>; })}</select></label><p>Choose the profile you want to use. When you start the conversation, LLMRelay checks that this profile can still run.</p>{!activeAdmissions.length && <p>Set up a conversation profile below or load more saved profiles.</p>}</section>}
       <section className="panel"><label htmlFor="conversation-input">{selected ? "Follow-up or steering message" : "First message"}</label><textarea id="conversation-input" rows={5} value={input} onChange={(event) => editDraft(selected, event.target.value)} aria-describedby="conversation-input-limit" /><small id="conversation-input-limit">{bytes(input)} / {MAX_INPUT} UTF-8 bytes. Ordinary textual questions can be answered with a follow-up.</small>
         <KnowledgeSelector key={`${selected}:${knowledgeGeneration}`} projectId={projectId} consumer={knowledgeConsumer} disabled={busy || !!journal || !!recoveryJournal || !!journalError} invalidationKey={knowledgeLive.current} onSelectionChange={setKnowledgeSelection} onConfirm={setKnowledgeConfirmation} />
         {knowledgeSelection.length > 0 && <div className="button-row"><button type="button" disabled={blocked || !inputValid || (selected ? !liveIdle : !selectedAdmission)} onClick={() => void prepareKnowledgeOperation(selected ? "submit" : "start")}>Prepare {selected ? "follow-up" : "start"} with knowledge</button>{selected && <button type="button" disabled={blocked || !running || !inputValid} onClick={() => void prepareKnowledgeOperation("steer")}>Prepare steer with knowledge</button>}<p>Prepare reserves the original operation identity for preview only. Preview and confirm before sending. Resume alone adds no attachment.</p></div>}
@@ -638,14 +653,14 @@ function ProjectConversationWorkspace({ projectId, storageScope, revision, execu
           {selected && <button disabled={blocked || !running || !inputValid} onClick={() => void sendInput("steer")}>Steer active turn</button>}</div>
       </section>
     </div></div>
-    <details className="panel"><summary>Conversation setup: save profile → Prepare → Probe → inspect evidence → Activate</summary>
-      <p>Use a saved execution configuration from Project setup. Profiles are immutable. Prepare validates the exact local configuration. Probe explicitly starts a provider; activation is a separate decision after reviewing its recorded evidence.</p>
+    <details className="panel"><summary>Set up an agent for conversations</summary>
+      <p>Choose saved settings from Project setup and save a profile. Prepare the profile, then run a test with the provider. Review the test result before you activate this version.</p>
       <label>Saved execution configuration<select value={configId} onChange={(event) => setConfigId(event.target.value)}><option value="">Choose saved configuration</option>{execution?.configurations.map((item) => <option key={item.id} value={item.id}>Revision {item.revision} · {item.id}</option>)}</select></label>
       {config && <details><summary>Inspect saved execution configuration</summary><pre>{JSON.stringify(config.configuration, null, 2)}</pre></details>}
       {!execution?.configurations.length && <p>Save an execution configuration in Project setup first.</p>}
       <p>Supported qualified model: gpt-6.1-sol. Effort: medium. No model or provider substitution.</p>
       <label>Profile instructions<textarea rows={3} value={instructions} onChange={(event) => setInstructions(event.target.value)} /></label>
-      <button disabled={blocked || !config || !instructions.trim() || bytes(instructions) > MAX_INPUT} onClick={() => void send({ action: "create_profile", input: { operation_id: operationId(), project_id: projectId, execution_config_revision_id: configId, model: "gpt-6.1-sol", effort: "medium", instructions } })}>Save immutable conversation profile</button>
+      <button disabled={blocked || !config || !instructions.trim() || bytes(instructions) > MAX_INPUT} onClick={() => void send({ action: "create_profile", input: { operation_id: operationId(), project_id: projectId, execution_config_revision_id: configId, model: "gpt-6.1-sol", effort: "medium", instructions } })}>Save conversation profile</button>
       {profiles.map((profile) => <section key={profile.id} className="conversation-profile"><h3>{profile.model} · {profile.effort}</h3>{!qualifiedProfile(profile) && <p>This historical profile is outside the current qualified model and effort. Save an exact supported profile to prepare new admission.</p>}<details><summary>Inspect immutable profile</summary><p>Profile: {profile.id} · Execution configuration: {profile.execution_config_revision_id}</p><pre>{profile.instructions}</pre><p>Profile hash: {profile.profile_hash}</p></details><button disabled={blocked || !qualifiedProfile(profile)} onClick={() => void send({ action: "prepare", operation_id: operationId(), profile_revision_id: profile.id })}>Prepare this profile</button>
         {admissions.filter((item) => item.profile_revision_id === profile.id).map((item) => <div key={item.id}><p>Recorded admission: {item.recorded_state}. Live eligibility has not been checked by this listing.</p>
           <button disabled={blocked || !qualifiedProfile(profile) || item.recorded_state !== "prepared"} onClick={() => void send({ action: "probe", operation_id: operationId(), admission_id: item.id })}>Run provider Probe</button>

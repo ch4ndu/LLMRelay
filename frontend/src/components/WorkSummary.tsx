@@ -18,7 +18,7 @@ export function WorkSummary({ task }: { task: Task }) {
   return (
     <section className="panel summary" aria-labelledby="changes-title">
       <header>
-        <h3 id="changes-title">Captured files</h3>
+        <h3 id="changes-title">Files in the saved result</h3>
         {entries.length > 0 && <span className="count">{total}</span>}
       </header>
       {entries.length

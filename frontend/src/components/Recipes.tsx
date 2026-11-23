@@ -507,11 +507,10 @@ export function Recipes({ state, project, onChanged, onOpenTask }: {
     return (
       <section className="recipes-page">
         <header className="page-heading">
-          <h1>Recipes</h1>
+          <h1>Task templates</h1>
         </header>
         <p>
-          Select a project in the sidebar to edit its saved configurations,
-          recipes, and schedules.
+          Choose a project in the sidebar to save task templates and schedule drafts.
         </p>
       </section>
     );
@@ -521,10 +520,9 @@ export function Recipes({ state, project, onChanged, onOpenTask }: {
       <header className="page-heading">
         <div>
           <span className="eyebrow">{project.display_name}</span>
-          <h1>Recipes</h1>
+          <h1>Task templates</h1>
           <p>
-            Recipes and schedules create editable backlog drafts. Review each
-            draft and make it Ready when you want work to begin.
+            Save instructions you use often. Each template or schedule creates a draft you can edit before you queue it.
           </p>
         </div>
       </header>
@@ -537,7 +535,7 @@ export function Recipes({ state, project, onChanged, onOpenTask }: {
       {!ready && recipe.family !== "single_agent" && (
         <p className="warning">
           Activate this project’s TRIP configuration before saving or creating
-          recipes.
+          templates.
         </p>
       )}
       {error && <ErrorNotice error={error} />}
@@ -562,10 +560,10 @@ export function Recipes({ state, project, onChanged, onOpenTask }: {
       ))}
 
       <section className="panel">
-        <h2>Profile sets</h2>
+        <h2>Saved agent settings</h2>
         <p className="hint">
           These are saved role configurations. Each task still needs its own
-          activation before Make Ready; saving does not qualify a model.
+          activation before Queue task; saving does not qualify a model.
         </p>
         <div className="recipe-list">
           {profiles.map((item) => (
@@ -686,7 +684,7 @@ export function Recipes({ state, project, onChanged, onOpenTask }: {
       </section>
 
       <section className="panel">
-        <h2>Task recipes</h2>
+        <h2>Task templates</h2>
         <div className="recipe-list">
           {recipes.map((item) => (
             <article key={item.id}>
@@ -700,7 +698,7 @@ export function Recipes({ state, project, onChanged, onOpenTask }: {
               {item.family !== "single_agent" && item.config_revision_id !== currentConfig && (
                 <p className="warning">
                   Pinned configuration is superseded. Save a current profile set
-                  and recipe before creating a draft.
+                  and template before creating a draft.
                 </p>
               )}
               <div className="button-row">
@@ -741,7 +739,7 @@ export function Recipes({ state, project, onChanged, onOpenTask }: {
             </article>
           ))}
         </div>
-        <h3>{recipe.id ? "Edit recipe" : "New recipe"}</h3>
+        <h3>{recipe.id ? "Edit template" : "New template"}</h3>
         <label>Workflow<select value={recipe.family ?? "trip"} onChange={(event) => setRecipe({ ...recipe, family: event.target.value as "trip" | "single_agent", selection: emptySingleAgentSelection(execution) })}><option value="trip">TRIP</option><option value="single_agent">Single agent presets</option></select></label>
         {recipe.family === "single_agent" && <SingleAgentSelectionFields execution={execution} value={recipe.selection ?? emptySingleAgentSelection(execution)} onChange={(selection) => setRecipe({ ...recipe, selection })} disabled={pending} />}
         <label>
@@ -826,13 +824,13 @@ export function Recipes({ state, project, onChanged, onOpenTask }: {
           selection here constrains the Manager’s later selection; it creates no
           selected-check rows.
         </p></>}
-        {recipe.family === "single_agent" && <p className="hint">Saving pins the exact definition, configuration, profile revisions and checks. Create draft leaves the task for you to make Ready. Schedules create drafts; make each task Ready manually.</p>}
+        {recipe.family === "single_agent" && <p className="hint">Saving pins the exact definition, configuration, profile revisions and checks. Create draft leaves the task for you to queue. Schedules create drafts; queue each task yourself.</p>}
         <div className="button-row">
           <button
             disabled={pending || (recipe.family === "single_agent" ? !recipe.selection?.profile_revision_id || (recipe.selection.preset === "build_and_review" && !recipe.selection.reviewer_profile_revision_id) : !ready || !recipe.profileRevisionId)}
             onClick={() => void saveRecipe()}
           >
-            Save recipe
+            Save template
           </button>
           <button disabled={pending} onClick={() => setRecipe(blankRecipe())}>
             New
@@ -841,7 +839,7 @@ export function Recipes({ state, project, onChanged, onOpenTask }: {
       </section>
 
       <section className="panel">
-        <h2>Foreground schedules</h2>
+        <h2>Draft schedules</h2>
         <p className="hint">
           Daily means every 24 hours; weekly means every 7 days from the UTC
           anchor. Local display times can shift with daylight saving time.
@@ -856,14 +854,14 @@ export function Recipes({ state, project, onChanged, onOpenTask }: {
               {" "}
               · {item.cadence}
               <p>
-                Pinned recipe: {item.recipe_name}
+                Scheduled template: {item.recipe_name}
                 {item.recipe_archived ? " (archived; cannot enable)" : ""}
                 {item.recipe_family !== "single_agent" && item.recipe_config_revision_id !== currentConfig
-                  ? " (configuration superseded; save a current recipe and edit this schedule)"
+                  ? " (configuration superseded; save a current template and edit this schedule)"
                   : ""}
               </p>
               <p>
-                Recipe revision {item.recipe_revision_id} · Anchor{" "}
+                Template version {item.recipe_revision_id} · Anchor{" "}
                 {utcLabel(item.anchor_utc)} · Next{" "}
                 {utcLabel(item.next_fire_utc)}
               </p>
@@ -961,7 +959,7 @@ export function Recipes({ state, project, onChanged, onOpenTask }: {
           />
         </label>
         <label>
-          Recipe revision{" "}
+          Template version{" "}
           <select
             value={schedule.recipeRevisionId}
             onChange={(event) =>
@@ -970,7 +968,7 @@ export function Recipes({ state, project, onChanged, onOpenTask }: {
                 recipeRevisionId: event.target.value,
               })}
           >
-            <option value="">Select a recipe revision</option>
+            <option value="">Select a template version</option>
             {recipes.filter((item) =>
               !item.archived && (!item.preset || item.preset === "single_agent") && (item.family === "single_agent" || item.config_revision_id === currentConfig)
             ).map((item) => (

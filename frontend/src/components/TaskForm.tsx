@@ -1125,7 +1125,7 @@ export function TaskForm(
         const state = await getState();
         const savedTask = state.tasks.find((item) => item.id === taskId && item.project_id === submittedDraft.project_id);
         if (!form.aborted && savedTask) setKnowledgeTask(savedTask);
-        else if (!form.aborted) setError("The draft was created. Refresh and open its exact returned task ID from the board to prepare knowledge before Make Ready.");
+        else if (!form.aborted) setError("The draft was created. Refresh and open its exact returned task ID from the board to prepare knowledge before Queue task.");
       } catch (cause) { if (!form.aborted) setError(`The draft was created and remains reachable from the board. Refresh before preparing knowledge. ${String(cause)}`); }
       return;
     }
@@ -1283,7 +1283,7 @@ export function TaskForm(
   };
 
   if (knowledgeCompletion) return <div className="modal-backdrop"><form ref={dialog} className="modal" role="dialog" aria-modal="true" aria-label="Prepare created draft knowledge" tabIndex={-1} onKeyDown={onDialogKeyDown} onSubmit={(event) => event.preventDefault()}>
-    <h2>Draft created — confirm knowledge before Make Ready</h2><p>Task {knowledgeTaskId}. This draft is reachable on the board. Confirm the exact selection below, then open the task and explicitly choose Make Ready.</p>
+    <h2>Draft created — confirm knowledge before Queue task</h2><p>Task {knowledgeTaskId}. Open this draft in Tasks. Confirm the exact selection below, then open the task and explicitly choose Queue task.</p>
     {knowledgeTask && <TaskKnowledgePanel key={knowledgeTask.id} task={knowledgeTask} initialSelection={draft.knowledgeSelection} onChanged={async () => { const state = await getState(); if (!lifecycle.current.signal.aborted) setKnowledgeTask(state.tasks.find((item) => item.id === knowledgeTask.id)); }} onConfirmed={() => { void finishSavingLocally(knowledgeCompletion, lifecycle.current.signal); }} />}
     {error && <ErrorNotice error={error} />}
     <button type="button" onClick={() => void finishSavingLocally(knowledgeCompletion, lifecycle.current.signal)}>Open saved draft without attaching this selection</button>
@@ -1332,7 +1332,7 @@ export function TaskForm(
         </section>}
         {draft.promotion && <section className="panel" aria-label="Conversation source selection">
           <h3>Create task from conversation</h3>
-          <p>This saves a linked draft. Open the saved task and explicitly choose Make Ready after reviewing setup. Conversation capacity can delay Ready work; disconnecting may let it start if pickup is enabled.</p>
+          <p>This saves a linked draft. Open the saved task and explicitly choose Queue task after reviewing setup. Conversation capacity can delay Ready work; disconnecting may let it start if pickup is enabled.</p>
           <p>Source: {draft.promotion.source.conversation_id}. {draft.promotion.source.messages.length ? `${draft.promotion.source.messages.length} messages selected.` : "No source messages selected; the source conversation link is still saved."}</p>
           <p>These are previews of the selected server records. Change the selection in Conversations to change the source; editing task text cannot change the frozen evidence.</p>
           {draft.promotion.previews.map((message) => <details key={message.id}><summary>{message.id}</summary><p className="conversation-excerpt">{message.text}</p><small>{message.content_hash} · {message.coverage}</small></details>)}
@@ -1418,8 +1418,8 @@ export function TaskForm(
                       })}
                   />
                   {option === "trip"
-                    ? "TRIP (manager and five delegated roles)"
-                    : "Single agent presets (build, research, or build and review)"}
+                    ? "TRIP · separate planning, editing and review"
+                    : "Single agent · choose a preset"}
                 </label>
               ))}
             </div>
@@ -1451,10 +1451,10 @@ export function TaskForm(
               ))}
             </div>
             <p className="hint">
-              Main checkout lets the writer edit your selected checkout, including
+              Main checkout lets the agent edit your project folder, including
               existing files and uncommitted work. Isolated worktree uses a separate
               app-owned checkout. Main tasks start as drafts; review the canonical
-              path and authorize access with Make Ready in the task's Overview.
+              path and authorize access with Queue task in the task's Overview.
             </p>
             {editing && <>
               <button type="button" disabled={!!draftRecovery || !!completedSave || draft.workspace_mode === (editing.workflow?.workspace_mode ?? "isolated_worktree")}
@@ -1472,10 +1472,10 @@ export function TaskForm(
               above. The project stays fixed for this versioned update.
               {" "}Workspace: {draft.workspace_mode === "main_checkout" ? "Main checkout" : "Isolated worktree"}.
               Change it above or in Overview before an attempt starts; that change requires
-              Make Ready again.
+              Queue task again.
               {editing.workflow?.family === "single_agent" &&
                 editing.lifecycle === "ready" &&
-                " Saving changes to a Ready Single agent task moves it back to the drafts; choose Make Ready again afterwards."}
+                " Saving changes to a Ready Single agent task moves it back to the drafts; choose Queue task again afterwards."}
             </p>
           )
           : singleAgent
@@ -1489,7 +1489,7 @@ export function TaskForm(
               disabled={saving || !!unresolvedCreate}
             />
           )
-          : draft.promotion ? <p className="hint">Promoted TRIP drafts use project role defaults. Task-only role overrides are unavailable here; review or change them in the saved task’s Roles tab before Make Ready.</p> : (
+          : draft.promotion ? <p className="hint">Promoted TRIP drafts use project role defaults. Task-only role overrides are unavailable here; review or change them in the saved task’s Roles tab before Queue task.</p> : (
             <details>
               <summary>Role overrides</summary>
               <div className="role-grid">
@@ -1670,10 +1670,10 @@ export function TaskForm(
             ? validationReason || "Save this Main checkout task as a draft, then authorize its current checkout in Overview."
             : singleAgent
             ? validationReason ||
-              "Single agent tasks are saved as drafts. Make one Ready from the task once its agent profile is admitted."
+              "Save a draft first. Open it and choose Queue task after you verify its agent profile."
             : readyReason || "Ready uses the activated project defaults or task-only profiles activated with current functional qualification. All six roles may use the same provider; each exact profile is checked separately."}
         </p>
-        {editing && <p>Save task field changes first, then review the saved canonical input and select knowledge in Overview before Make Ready.</p>}
+        {editing && <p>Save task field changes first, then review the saved canonical input and select knowledge in Overview before Queue task.</p>}
         {editing && draft.title === editing.title && draft.description === editing.description && draft.criteria === editing.acceptance_criteria.join("\n") && <TaskKnowledgePanel task={editing} onChanged={() => onSaved(editing.id, editing.project_id)} />}
         {!editing && draft.project_id && <KnowledgeSelector key={draft.project_id} projectId={draft.project_id} initialSelection={draft.knowledgeSelection} disabled={saving || !!unresolvedCreate} onSelectionChange={(selection) => update("knowledgeSelection", selection)} onConfirm={() => {}} />}
         <footer>
@@ -1713,7 +1713,7 @@ export function TaskForm(
                 ? "Saving…"
                 : editing
                 ? "Save changes"
-                : draft.knowledgeSelection?.length ? "Save draft and confirm knowledge" : "Create Ready task"}
+                : draft.knowledgeSelection?.length ? "Save draft and confirm knowledge" : "Create and queue task"}
             </button>
           )}
         </footer>

@@ -46,7 +46,7 @@ const phaseStatus: Record<string, Omit<TaskStatus, "completed">> = {
     detail: "The plan passed review. Read it and approve it to continue.",
   },
   awaiting_implementation_authorization: {
-    label: "Waiting for you to start implementation",
+    label: "Waiting for file access",
     tone: "attention",
     detail: "Implementation starts only after you allow it for this plan.",
   },
@@ -222,14 +222,14 @@ export function taskStatus(
       : {
         label: "Draft",
         tone: "draft",
-        detail: "Not queued yet. Choose Make Ready when it should start.",
+        detail: "Not queued yet. Choose Queue task when it should start.",
         completed,
       };
   }
   if (task.lifecycle === "ready") {
     if (task.attention === "needs_input") {
       return {
-        label: "Ready · needs your action",
+        label: "Queued · needs your action",
         tone: "attention",
         detail:
           "Queued, but something must be fixed before it can start. Open it to see what is needed.",
@@ -238,7 +238,7 @@ export function taskStatus(
     }
     if (task.attention === "run_next_requested") {
       return {
-        label: "Ready · preparing",
+        label: "Queued · preparing",
         tone: "active",
         detail: "Preparing this task's workspace. It will pause before starting an agent; choose Continue when preparation finishes.",
         completed,
@@ -248,10 +248,10 @@ export function taskStatus(
       return { ...attentionStatus.queued_capacity, completed };
     }
     return {
-      label: "Ready",
+      label: "Queued",
       tone: "waiting",
       detail: context.project?.queue_paused
-        ? "Task pickup is paused for this project. Choose Resume pickup to start queued tasks automatically, or Prepare task to create this task's workspace, then Continue to start it."
+        ? "The project queue is paused. Choose Resume project queue to start queued tasks automatically, or Prepare task to create this task's workspace, then Continue to start it."
         : "Queued and eligible to start. It starts automatically when an agent slot is free.",
       completed,
     };
@@ -325,7 +325,7 @@ export function taskStatus(
   if (attempt?.phase === "checks" &&
     task.progress?.reason_code.startsWith("workflow.manager_conformance_")) {
     return {
-      label: "Checking plan conformance",
+      label: "Checking the result against the plan",
       tone: "active",
       detail: "The selected checks have passed. The manager must confirm that the result meets the approved plan before final review.",
       completed,
@@ -337,7 +337,7 @@ export function taskStatus(
       return {
         label: "Waiting for code review",
         tone: "waiting",
-        detail: "The implementation candidate is frozen. The manager must request code review; code review has not started yet.",
+        detail: "LLMRelay saved this version of the files. The manager must now request a code review.",
         completed,
       };
     }
@@ -372,7 +372,7 @@ export function taskStatus(
   };
 }
 
-export const PHASE_STEPS = ["Plan", "Build", "Verify", "Review"] as const;
+export const PHASE_STEPS = ["Plan", "Build", "Verify", "Accept"] as const;
 export const SINGLE_AGENT_STEPS = [
   "Agent work",
   "Result",
@@ -421,8 +421,8 @@ export function phaseStep(task: Task): number {
     case "planning":
     case "plan_review":
     case "awaiting_plan_approval":
-    case "awaiting_implementation_authorization":
       return 0;
+    case "awaiting_implementation_authorization":
     case "implementation":
     case "code_review":
       return 1;
@@ -454,7 +454,7 @@ const reviewFirst = (left: Task, right: Task) =>
   Number(left.lifecycle === "awaiting_review");
 export const lifecycleLabels: Record<string, string> = {
   backlog: "Drafts",
-  ready: "Ready (queued)",
+  ready: "Queued",
   in_progress: "In progress",
   validation: "Validation",
   awaiting_review: "Awaiting your review",
@@ -569,7 +569,7 @@ export function TaskBoard(
     sessions?: Session[];
     taskActions?: TaskAction[];
     permissionRequests?: PermissionRequest[];
-    onOpen: (task: Task) => void;
+    onOpen: (task: Task, opener?: HTMLButtonElement) => void;
     onEdit: (task: Task) => void;
     onChanged: () => void;
     onTaskAction?: (action: TaskAction) => void;
@@ -641,7 +641,7 @@ export function TaskBoard(
     const status = taskStatus(task, { project, sessions });
     return (
       <article className={`task-card tone-${status.tone}`} key={task.id}>
-        <button className="card-body" onClick={() => onOpen(task)}>
+        <button className="card-body" onClick={(event) => onOpen(task, event.currentTarget)}>
           <strong>{task.title}</strong>
           <StatusBadge status={status} />
           <small>
@@ -761,7 +761,7 @@ export function TaskBoard(
               const status = taskStatus(task, { project, sessions });
               return (
                 <article key={task.id}>
-                  <button onClick={() => onOpen(task)}>
+                  <button onClick={(event) => onOpen(task, event.currentTarget)}>
                     <strong>{task.title}</strong>
                     <StatusBadge status={status} />
                     <small>
@@ -828,7 +828,7 @@ export function TaskSections(
     sessions: Session[];
     taskActions?: TaskAction[];
     permissionRequests?: PermissionRequest[];
-    onOpen: (task: Task) => void;
+    onOpen: (task: Task, opener?: HTMLButtonElement) => void;
     onTaskAction?: (action: TaskAction) => void;
     onOpenPermission?: (request: PermissionRequest) => void;
   },
@@ -861,7 +861,7 @@ export function TaskSections(
           const status = taskStatus(task, { project, sessions });
           return (
             <li key={task.id}>
-              <button className={`task-row tone-${status.tone}`} onClick={() => onOpen(task)}>
+              <button className={`task-row tone-${status.tone}`} onClick={(event) => onOpen(task, event.currentTarget)}>
                 <span className="task-row-title">
                   <strong>{task.title}</strong>
                   <small>{project?.display_name || "Unknown project"}</small>

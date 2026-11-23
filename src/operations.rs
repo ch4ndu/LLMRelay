@@ -7777,14 +7777,14 @@ impl Application {
             } else if check.challenge == crate::store::ProviderCheckChallenge::Invalid {
                 ProviderCheckOutcome::Failed(crate::store::PROVIDER_CHECK_PROJECT_REQUIRED)
             } else if !exit_success && !check.session_exited {
-                ProviderCheckOutcome::Failed("LLMRelay could not confirm this historical check finished normally. It was not retried. Use Make Ready in a project for a new coding session.")
+                ProviderCheckOutcome::Failed("LLMRelay could not confirm this historical check finished normally. It was not retried. Use Queue task in a project for a new coding session.")
             } else if !exit_success {
-                ProviderCheckOutcome::Failed("The provider exited with an error before answering. Check its sign-in and model name, then use Make Ready in a project for a new coding session.")
+                ProviderCheckOutcome::Failed("The provider exited with an error before answering. Check its sign-in and model name, then use Queue task in a project for a new coding session.")
             } else {
                 match self.provider_check_answered(&check) {
                     Ok(true) => ProviderCheckOutcome::Succeeded,
                     Ok(false) => ProviderCheckOutcome::Failed("The provider finished but did not return the expected answer. This model may not be available to this account."),
-                    Err(_) => ProviderCheckOutcome::Failed("LLMRelay could not read this historical check's output. Use Make Ready in a project for a new coding session."),
+                    Err(_) => ProviderCheckOutcome::Failed("LLMRelay could not read this historical check's output. Use Queue task in a project for a new coding session."),
                 }
             };
             if self

@@ -89,8 +89,8 @@ The runner focuses its selected browser pane before each operation; keep its
 dedicated workspace available while the suite runs.
 Login consumes that service's one-use URL without printing it. The run registers
 the selected repository if needed, requires its queue to be paused, and exercises
-navigation to every main page (Workspace, Board, Recipes, Projects, Providers,
-History and Diagnostics; opening Providers starts no check), empty-title validation, unsaved draft recovery, creation, editing,
+navigation to every main page (Workspace, Tasks, Conversations, Projects, Task templates, Providers,
+Project notes, History and Service details). Opening Providers starts no check. It also checks empty-title validation, unsaved draft recovery, creation, editing,
 reload persistence, filtering, archive and restore. It leaves a uniquely named
 backlog draft in the isolated database. JSON results, snapshots, screenshots and
 browser error output are saved in the artifact directory. Reruns create another

@@ -37,6 +37,7 @@ export function Workspace(
   {
     state,
     onSelect,
+    onAddProject,
     onChanged,
     onOpenSetup = () => {},
     onNavigateAttention = () => undefined,
@@ -53,6 +54,7 @@ export function Workspace(
     },
   }: {
     state: AppState;
+    onAddProject?: () => void;
     onSelect: (task: Task) => void;
     onChanged: () => void;
     onOpenSetup?: (projectId: string) => void;
@@ -236,21 +238,16 @@ export function Workspace(
     <div className="workspace">
       <header className="page-heading workspace-heading">
         <div>
-          <span className="eyebrow">Workspace</span>
-          <h1>What's happening</h1>
+          <span className="eyebrow">Work</span>
+          <h1>Your workspace</h1>
           <p>
-            What is waiting for you comes first, then active work and the
-            agents running it.
+            {state.attention.length || approvalCount
+              ? "Start with the items that need your attention. Review each request before you approve it."
+              : state.projects.length ? "You have no pending requests here. Open a task to see its progress."
+              : "Add a project to start working with your files."}
           </p>
         </div>
-        <nav className="waiting-summary" aria-label="Waiting for you">
-          <a href="#workspace-attention" className={state.attention.length ? "has-items" : ""}>
-            Needs your attention
-            <span className="count">{state.attention.length}</span>
-          </a>
-          <a href="#workspace-approvals" className={approvalCount ? "has-items" : ""}>
-            Approvals<span className="count">{approvalCount}</span>
-          </a>
+        {state.tasks.length > 0 && <nav className="waiting-summary" aria-label="Task list">
           <a href="#workspace-tasks">
             Active tasks
             <span className="count">
@@ -259,8 +256,15 @@ export function Workspace(
               ).length}
             </span>
           </a>
-        </nav>
+        </nav>}
       </header>
+      {!state.projects.length && onAddProject && (
+        <section className="panel first-project">
+          <h2>Add your first project</h2>
+          <p>Choose the folder that holds your Git repository. You can review its settings before an agent starts.</p>
+          <button className="primary" onClick={onAddProject}>Choose a project folder</button>
+        </section>
+      )}
       <div className="workspace-inboxes">
         <AttentionInbox
           state={state}
