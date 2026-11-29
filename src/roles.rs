@@ -1237,6 +1237,13 @@ impl RoleService {
     }
 
     pub fn retry_ready_guidance(&self) -> Result<Vec<serde_json::Value>> {
+        self.retry_ready_guidance_excluding(&std::collections::HashSet::new())
+    }
+
+    pub(crate) fn retry_ready_guidance_excluding(
+        &self,
+        excluded_attempts: &std::collections::HashSet<String>,
+    ) -> Result<Vec<serde_json::Value>> {
         let sessions = {
             let connection = self.store.lock()?;
             let mut statement=connection.prepare(&format!("SELECT DISTINCT s.id,rg.attempt_id FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id JOIN guidance_messages g ON g.role_generation_id=s.role_generation_id WHERE s.status='running' AND s.readiness_state='idle_candidate' AND g.state='queued' AND {} AND NOT {}", crate::coordinator::coordinator_hold_absent("rg.attempt_id"), crate::store::provider_failure_hold_restricts("rg.attempt_id", "rg.role", "rg.lane_id")))?;
@@ -1249,6 +1256,9 @@ impl RoleService {
         };
         let mut outcomes = Vec::new();
         for (session, attempt) in sessions {
+            if excluded_attempts.contains(&attempt) {
+                continue;
+            }
             let outcome = self.deliver_next_for_session(&session).map_err(|error| {
                 let effect = if error.is::<GuidanceNotDeliverable>() {
                     crate::coordinator::StepEffect::None

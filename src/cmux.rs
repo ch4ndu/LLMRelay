@@ -45,6 +45,7 @@ pub struct CmuxRouteOutcome {
     pub recorded_output: Option<TranscriptPage>,
 }
 
+#[derive(Debug)]
 enum CmuxCommandError {
     Unavailable(String),
     AccessDenied(String),
@@ -2067,7 +2068,7 @@ fn structured_payload(value: &Value) -> Option<&Value> {
     [Some(value), value.get("result"), value.get("data")]
         .into_iter()
         .flatten()
-        .find(|candidate| candidate.is_object())
+        .find(|candidate| candidate.get("protocol").is_some())
 }
 
 fn required_object<'a>(
@@ -2264,42 +2265,8 @@ fn run_cmux(app: &Application, args: Vec<String>) -> std::result::Result<String,
             "the proven cmux ancestor executable is no longer current".to_owned(),
         )
     })?;
-    let mut child = Command::new(executable)
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => {
-                CmuxCommandError::Unavailable("the cmux executable was not found".to_owned())
-            }
-            std::io::ErrorKind::PermissionDenied => {
-                CmuxCommandError::AccessDenied("the cmux executable is not permitted".to_owned())
-            }
-            _ => CmuxCommandError::Unavailable(error.to_string()),
-        })?;
-    let stdout = child.stdout.take().expect("stdout was piped");
-    let stderr = child.stderr.take().expect("stderr was piped");
-    let stdout = thread::spawn(move || drain_limited(stdout));
-    let stderr = thread::spawn(move || drain_limited(stderr));
-    let deadline = Instant::now() + CMUX_COMMAND_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = join_limited_reader(stdout, "stdout");
-                let _ = join_limited_reader(stderr, "stderr");
-                return Err(CmuxCommandError::TimedOut);
-            }
-            Err(error) => return Err(CmuxCommandError::Failed(error.to_string())),
-        }
-    };
-    let stdout = join_limited_reader(stdout, "stdout")?;
-    let stderr = join_limited_reader(stderr, "stderr")?;
+    let (status, stdout, stderr) =
+        run_cmux_process(Command::new(executable).args(&args), CMUX_COMMAND_TIMEOUT)?;
     reject_limited_reader("stdout", &stdout)?;
     reject_limited_reader("stderr", &stderr)?;
     if status.success() {
@@ -2326,20 +2293,135 @@ fn run_cmux(app: &Application, args: Vec<String>) -> std::result::Result<String,
     }
 }
 
+fn run_cmux_process(
+    command: &mut Command,
+    timeout: Duration,
+) -> std::result::Result<(std::process::ExitStatus, LimitedRead, LimitedRead), CmuxCommandError> {
+    use std::os::unix::process::CommandExt;
+    let deadline = Instant::now() + timeout;
+    let failed = |error: std::io::Error| CmuxCommandError::Failed(error.to_string());
+    let mut child = command
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => {
+                CmuxCommandError::Unavailable("the cmux executable was not found".to_owned())
+            }
+            std::io::ErrorKind::PermissionDenied => {
+                CmuxCommandError::AccessDenied("the cmux executable is not permitted".to_owned())
+            }
+            _ => CmuxCommandError::Unavailable(error.to_string()),
+        })?;
+    let result = (|| {
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| CmuxCommandError::Failed("missing cmux stdout".into()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| CmuxCommandError::Failed("missing cmux stderr".into()))?;
+        let stdout = thread::Builder::new()
+            .spawn(move || {
+                drain_limited(DeadlinePipe {
+                    reader: stdout,
+                    deadline,
+                })
+            })
+            .map_err(failed)?;
+        let stderr = thread::Builder::new()
+            .spawn(move || {
+                drain_limited(DeadlinePipe {
+                    reader: stderr,
+                    deadline,
+                })
+            })
+            .map_err(failed)?;
+        // Retain the leader PID until both pipes close so its group ID cannot be reused.
+        let stdout = join_limited_reader(stdout, "stdout", deadline)?;
+        let stderr = join_limited_reader(stderr, "stderr", deadline)?;
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(failed)? {
+                break status;
+            }
+            cmux_wait(deadline)?;
+        };
+        Ok((status, stdout, stderr))
+    })();
+    if result.is_err() {
+        // The owned process group can still hold pipes after the direct child exits.
+        unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+        let _ = child.wait();
+    }
+    result
+}
+
+fn cmux_wait(deadline: Instant) -> std::result::Result<(), CmuxCommandError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(CmuxCommandError::TimedOut);
+    }
+    thread::sleep(remaining.min(Duration::from_millis(10)));
+    Ok(())
+}
+
+struct DeadlinePipe<R> {
+    reader: R,
+    deadline: Instant,
+}
+
+impl<R: Read + std::os::fd::AsRawFd> Read for DeadlinePipe<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        let mut descriptor = libc::pollfd {
+            fd: self.reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let timeout = remaining
+            .as_millis()
+            .saturating_add(1)
+            .min(i32::MAX as u128) as i32;
+        match unsafe { libc::poll(&mut descriptor, 1, timeout) } {
+            0 => Err(std::io::ErrorKind::TimedOut.into()),
+            n if n < 0 => Err(std::io::Error::last_os_error()),
+            _ => self.reader.read(bytes),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct LimitedRead {
     bytes: Vec<u8>,
     overflowed: bool,
-    read_error: Option<String>,
+    read_error: Option<std::io::Error>,
 }
 
 fn join_limited_reader(
     reader: thread::JoinHandle<LimitedRead>,
     stream: &str,
+    deadline: Instant,
 ) -> std::result::Result<LimitedRead, CmuxCommandError> {
-    reader
+    while !reader.is_finished() {
+        cmux_wait(deadline)?;
+    }
+    let read = reader
         .join()
-        .map_err(|_| CmuxCommandError::Failed(format!("cmux {stream} reader did not complete")))
+        .map_err(|_| CmuxCommandError::Failed(format!("cmux {stream} reader did not complete")))?;
+    if read
+        .read_error
+        .as_ref()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut)
+    {
+        return Err(CmuxCommandError::TimedOut);
+    }
+    Ok(read)
 }
 
 fn reject_limited_reader(
@@ -2355,7 +2437,7 @@ fn reject_limited_reader(
     if let Some(error) = &read.read_error {
         return Err(CmuxCommandError::Failed(format!(
             "cmux {stream} could not be read completely: {}",
-            bounded_detail(error)
+            bounded_detail(&error.to_string())
         )));
     }
     Ok(())
@@ -2418,11 +2500,12 @@ fn drain_limited(mut reader: impl Read) -> LimitedRead {
                 output.extend_from_slice(&buffer[..retained]);
                 overflowed |= retained != count;
             }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => {
                 return LimitedRead {
                     bytes: output,
                     overflowed,
-                    read_error: Some(error.to_string()),
+                    read_error: Some(error),
                 }
             }
         }
@@ -4214,6 +4297,45 @@ fn short_id(value: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_timeout_kills_descendant_holding_both_pipes() {
+        let pid_path =
+            std::env::temp_dir().join(format!("llmrelay-cmux-pid-{}", uuid::Uuid::new_v4()));
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                r#"/bin/sleep 5 & printf '%s' "$!" > "$1""#,
+                "cmux-test",
+            ])
+            .arg(&pid_path);
+        let start = Instant::now();
+        let result = run_cmux_process(&mut command, Duration::from_millis(250));
+        assert!(
+            matches!(result, Err(CmuxCommandError::TimedOut)),
+            "{result:?}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let pid = std::fs::read_to_string(&pid_path).unwrap();
+        std::fs::remove_file(pid_path).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let status = Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", &pid])
+                .output()
+                .unwrap();
+            if !status.status.success()
+                || String::from_utf8_lossy(&status.stdout)
+                    .trim()
+                    .starts_with('Z')
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "descendant {pid} still live");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     struct CompletePrefixThenReadError {
         bytes: Vec<u8>,

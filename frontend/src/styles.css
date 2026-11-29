@@ -1809,7 +1809,7 @@ button:disabled {
 .recipes-page .panel textarea { width: 100%; max-width: 42rem; }
 .recipes-page .panel textarea { min-height: 5rem; }
 .recipe-list { display: grid; gap: .6rem; margin: 1rem 0; }
-.recipe-list article { border: 1px solid var(--border, #666); border-radius: .5rem; padding: .8rem; }
+.recipe-list article { border: 1px solid var(--line); border-radius: .5rem; padding: .8rem; }
 .recipe-role-grid { display: grid; gap: .5rem; margin: 1rem 0; }
 .recipe-role-row { display: grid; grid-template-columns: minmax(9rem, 1fr) repeat(3, minmax(8rem, 1fr)); gap: .6rem; align-items: end; }
 .recipe-role-row label { display: flex; flex-direction: column; gap: .25rem; }
@@ -3378,7 +3378,7 @@ details.panel > summary,
 .conversation-source-choice > span { min-width: 0; }
 .conversation-source-choice small { display: block; overflow-wrap: anywhere; }
 .conversation-excerpt { display: block; white-space: pre-wrap; overflow-wrap: anywhere; margin-block: .5rem; }
-.conversation-promotion { border-top: 1px solid var(--border); margin-top: 1rem; padding-top: 1rem; }
+.conversation-promotion { border-top: 1px solid var(--line); margin-top: 1rem; padding-top: 1rem; }
 
 .workflow-comparisons { min-width: 0; }
 .comparison-group, .comparison-evidence, .comparison-fact {
@@ -3411,7 +3411,7 @@ details.panel > summary,
   overflow: auto;
 }
 .knowledge-selector {
-  border: 1px solid var(--border);
+  border: 1px solid var(--line);
   border-radius: 0.6rem;
   padding: 1rem;
 }

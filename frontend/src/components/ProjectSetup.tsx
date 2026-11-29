@@ -3,6 +3,9 @@ import { ErrorNotice, TechnicalDetails } from "./ErrorNotice";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiError,
+  assertMutationEpoch,
+  captureMutationEpoch,
+  isInstanceSwitchRefusal,
   command,
   discardUnknownCmuxSurface,
   operationId,
@@ -880,8 +883,9 @@ export function ProjectSetup({
   const notifySetupJournal = () => window.dispatchEvent(
     new window.CustomEvent(recoveryJournalChanged, { detail: operationStorageKey }),
   );
-  const saveSetupIdentity = (action: SetupAction, reviewed?: StableOperationIdentity) =>
+  const saveSetupIdentity = (action: SetupAction, mutationEpoch: number, reviewed?: StableOperationIdentity) =>
     withStorageLock(operationStorageKey, () => {
+      assertMutationEpoch(mutationEpoch, reviewed?.id);
       const identities = readSetupIdentities(operationStorageKey);
       const previous = identities.get(action.key);
       if (reviewed && (previous?.id !== reviewed.id || previous.body !== reviewed.body)) {
@@ -935,10 +939,12 @@ export function ProjectSetup({
     setError("");
     if (action.endpoint === "command") setNotice("");
     try {
+      const mutationEpoch = captureMutationEpoch(reviewed?.id);
       let saved;
       try {
-        saved = await saveSetupIdentity(action, reviewed);
+        saved = await saveSetupIdentity(action, mutationEpoch, reviewed);
       } catch (cause) {
+        if (isInstanceSwitchRefusal(cause)) throw cause;
         if (signal.aborted) return;
         setError(
           `The setup request was not sent. ${
@@ -954,9 +960,9 @@ export function ProjectSetup({
       let response;
       try {
         if (original.endpoint === "operation") {
-          await projectSetupLaunch({ ...original.request, operation_id: identity.id });
+          await projectSetupLaunch({ ...original.request, operation_id: identity.id }, mutationEpoch);
         } else {
-          response = await projectSetupCommand({ kind: "trip", operation_id: identity.id, ...original.request });
+          response = await projectSetupCommand({ kind: "trip", operation_id: identity.id, ...original.request }, mutationEpoch);
         }
       } catch (cause) {
         const terminalRefusal = cause instanceof ApiError && cause.terminalRefusal &&

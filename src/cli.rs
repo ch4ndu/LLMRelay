@@ -11,7 +11,7 @@ use base64::Engine;
 use clap::{Args, Parser, Subcommand};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
@@ -664,6 +664,10 @@ enum DatabaseCommand {
         backup: PathBuf,
     },
     ReleaseHold,
+    SettleProviderValidation {
+        #[arg(long)]
+        record_id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1002,6 +1006,15 @@ async fn native_service_request(
     Ok(response.result)
 }
 
+impl Cli {
+    pub fn dispatch_internal_launch(self) -> Result<Option<Self>> {
+        match self.command {
+            Command::InternalLaunch(args) => run_internal_launch(args).map(|()| None),
+            _ => Ok(Some(self)),
+        }
+    }
+}
+
 pub async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Service(args) => run_service(args).await,
@@ -1125,6 +1138,12 @@ pub async fn run(cli: Cli) -> Result<()> {
                 DatabaseCommand::Verify { backup } => crate::database::verify(&backup),
                 DatabaseCommand::Restore { backup } => crate::database::restore(&paths, &backup),
                 DatabaseCommand::ReleaseHold => crate::database::release_hold(&paths),
+                DatabaseCommand::SettleProviderValidation { record_id } => {
+                    tokio::task::spawn_blocking(move || {
+                        crate::database::settle_restored_provider_validation(&paths, &record_id)
+                    })
+                    .await?
+                }
             }?;
             println!("{}", serde_json::to_string_pretty(&result)?);
             Ok(())
@@ -1337,8 +1356,22 @@ fn run_internal_launch(args: InternalLaunchArgs) -> Result<()> {
         native_start_marker: leader_start,
         boot_identity: boot_identity.clone(),
     };
-    let mut child = match std::process::Command::new(&args.executable)
-        .args(&args.arguments)
+    if unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) } == libc::SIG_ERR {
+        let error = std::io::Error::last_os_error();
+        publish_pre_provider_failure(&args.anchor, &format!("ignore launcher SIGINT: {error}"));
+        return Err(error).context("ignore launcher SIGINT");
+    }
+    let mut command = std::process::Command::new(&args.executable);
+    command.args(&args.arguments);
+    unsafe {
+        command.pre_exec(|| {
+            if libc::signal(libc::SIGINT, libc::SIG_DFL) == libc::SIG_ERR {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = match command
         .spawn()
         .with_context(|| format!("spawn provider {}", args.executable.display()))
     {
@@ -1365,7 +1398,19 @@ fn run_internal_launch(args: InternalLaunchArgs) -> Result<()> {
             leader: leader.clone(),
             provider: provider.clone(),
         };
-        crate::config::atomic_write(&args.anchor, &serde_json::to_vec(&handshake)?)?;
+        if let Some(parent) = args
+            .anchor
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let _lock = lock_launch_anchor_directory(&args.anchor)?;
+        crate::config::atomic_write_mode(
+            &args.anchor,
+            &serde_json::to_vec(&handshake)?,
+            Some(0o600),
+        )?;
         Ok(provider)
     })();
     let provider = match publish {
@@ -1376,25 +1421,101 @@ fn run_internal_launch(args: InternalLaunchArgs) -> Result<()> {
         }
     };
     let status = child.wait().context("wait for supervised provider")?;
-    if args.anchor.exists() {
-        let receipt = LaunchHandshake::ProviderExited {
-            leader,
-            provider,
-            exit_code: status.code(),
-            signal: status.signal(),
-        };
-        if let Err(error) = serde_json::to_vec(&receipt)
-            .context("encode supervised provider exit")
-            .and_then(|bytes| crate::config::atomic_write(&args.anchor, &bytes))
-        {
-            eprintln!(
-                "record supervised provider exit code={:?}, signal={:?}: {error:#}",
-                status.code(),
-                status.signal()
-            );
-        }
+    if let Err(error) = publish_owned_provider_exit(&args.anchor, leader, provider, status) {
+        eprintln!(
+            "record supervised provider exit code={:?}, signal={:?}: {error:#}",
+            status.code(),
+            status.signal()
+        );
     }
     std::process::exit(status.code().unwrap_or(128));
+}
+
+// Serialize anchor publication with service cleanup on the same directory inode.
+pub(crate) fn lock_launch_anchor_directory(
+    path: &std::path::Path,
+) -> std::io::Result<std::fs::File> {
+    launch_anchor_directory_lock(path, libc::LOCK_EX)
+}
+
+pub(crate) fn try_lock_launch_anchor_directory(
+    path: &std::path::Path,
+) -> std::io::Result<std::fs::File> {
+    launch_anchor_directory_lock(path, libc::LOCK_EX | libc::LOCK_NB)
+}
+
+fn launch_anchor_directory_lock(
+    path: &std::path::Path,
+    flags: libc::c_int,
+) -> std::io::Result<std::fs::File> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let directory = std::fs::File::open(parent)?;
+    loop {
+        if unsafe { libc::flock(directory.as_raw_fd(), flags) } == 0 {
+            return Ok(directory);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+fn publish_owned_provider_exit(
+    path: &std::path::Path,
+    leader: ProcessGenerationAnchor,
+    provider: ProcessGenerationAnchor,
+    status: std::process::ExitStatus,
+) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let _lock = match lock_launch_anchor_directory(path) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("lock launch anchor"),
+    };
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("open launch anchor"),
+    };
+    let opened = file.metadata()?;
+    if !opened.is_file() || opened.len() > 8192 {
+        return Ok(());
+    }
+    let mut bytes = Vec::new();
+    (&mut file).take(8193).read_to_end(&mut bytes)?;
+    if bytes.len() > 8192 {
+        return Ok(());
+    }
+    if !matches!(
+        serde_json::from_slice::<LaunchHandshake>(&bytes),
+        Ok(LaunchHandshake::ProviderSpawned { leader: current_leader, provider: current_provider })
+            if current_leader == leader && current_provider == provider
+    ) {
+        return Ok(());
+    }
+    let receipt = LaunchHandshake::ProviderExited {
+        leader,
+        provider,
+        exit_code: status.code(),
+        signal: status.signal(),
+    };
+    let bytes = serde_json::to_vec(&receipt)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(current) if current.dev() == opened.dev() && current.ino() == opened.ino() => {
+            crate::config::atomic_write_mode(path, &bytes, Some(0o600))
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("verify launch anchor ownership"),
+    }
 }
 
 fn stop_failed_launch_child(child: &mut std::process::Child) -> String {
@@ -1417,9 +1538,16 @@ fn publish_pre_provider_failure(path: &std::path::Path, reason: &str) {
     let acknowledgement = LaunchHandshake::PreProviderSpawnFailed {
         reason: reason.to_owned(),
     };
-    if let Ok(bytes) = serde_json::to_vec(&acknowledgement) {
-        let _ = crate::config::atomic_write(path, &bytes);
-    }
+    let _ = (|| -> Result<()> {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let _lock = lock_launch_anchor_directory(path)?;
+        crate::config::atomic_write_mode(path, &serde_json::to_vec(&acknowledgement)?, Some(0o600))
+    })();
 }
 
 async fn run_capability(args: CapabilityArgs) -> Result<()> {
@@ -2740,6 +2868,57 @@ mod attach_input_tests {
         Command, PersistentCmuxInputAuthority,
     };
     use clap::Parser;
+
+    #[test]
+    fn provider_exit_receipt_only_replaces_its_exact_spawn_anchor() -> anyhow::Result<()> {
+        use crate::domain::{LaunchHandshake, ProcessGenerationAnchor};
+        use std::os::unix::process::ExitStatusExt;
+        let directory =
+            std::env::temp_dir().join(format!("llmrelay-anchor-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory)?;
+        let path = directory.join("anchor.json");
+        let leader = ProcessGenerationAnchor {
+            pid: 11,
+            process_group_id: 11,
+            native_start_marker: "leader".into(),
+            boot_identity: "boot".into(),
+        };
+        let provider = ProcessGenerationAnchor {
+            pid: 12,
+            native_start_marker: "child".into(),
+            ..leader.clone()
+        };
+        let status = std::process::ExitStatus::from_raw(0);
+        let publish =
+            || super::publish_owned_provider_exit(&path, leader.clone(), provider.clone(), status);
+        publish()?;
+        assert!(!path.exists());
+        let replacement = serde_json::to_vec(&LaunchHandshake::ProviderSpawned {
+            leader: leader.clone(),
+            provider: ProcessGenerationAnchor {
+                pid: 13,
+                ..provider.clone()
+            },
+        })?;
+        std::fs::write(&path, &replacement)?;
+        publish()?;
+        assert_eq!(std::fs::read(&path)?, replacement);
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&LaunchHandshake::ProviderSpawned {
+                leader: leader.clone(),
+                provider: provider.clone(),
+            })?,
+        )?;
+        publish()?;
+        assert!(matches!(
+            serde_json::from_slice::<LaunchHandshake>(&std::fs::read(&path)?)?,
+            LaunchHandshake::ProviderExited { leader: found_leader, provider: found_provider, exit_code: Some(0), signal: None }
+                if found_leader == leader && found_provider == provider
+        ));
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
 
     #[test]
     fn role_context_cli_preserves_bare_and_separates_index_and_page() {

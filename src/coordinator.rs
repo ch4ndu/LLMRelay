@@ -10,6 +10,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 
 mod failure_containment;
 
@@ -78,30 +79,26 @@ fn tick_steps(app: &Application) -> Result<serde_json::Value> {
     if let Some(value) = complete_one_setup_retained_first_turn(app)? {
         return Ok(value);
     }
-    if let Some(value) = process_one_manager_control(app)? {
+    let mut control_waits = ControlWaits::default();
+    if let Some(value) = process_one_manager_control(app, &mut control_waits)? {
         return Ok(value);
     }
-    if let Some(value) = app.auto_resume_one()? {
+    if let Some(value) = app.auto_resume_one(&control_waits.deferred_attempts)? {
         return Ok(value);
     }
     if let Some(value) = quiesce_retired_attempt_role(app)? {
         return Ok(value);
     }
-    if let Some(value) = match process_one_control(app, true) {
-        Ok(value) => value,
-        // A shared failure says nothing about the control, so it stays pending.
-        Err(error) if shared_infrastructure_failure(&error) => return Err(error),
-        Err(error) => disposition_selected_control_failure(app, &error)?,
-    } {
+    if let Some(value) = process_one_control(app, true, &mut control_waits)? {
         return served_control(app, value);
     }
-    if let Some(value) = advance_one_switch(app)? {
+    if let Some(value) = advance_one_switch(app, &mut control_waits)? {
         return Ok(value);
     }
-    if let Some(value) = reserve_one_report_reminder(app)? {
+    if let Some(value) = reserve_one_report_reminder(app, &control_waits.deferred_attempts)? {
         return Ok(value);
     }
-    if let Some(value) = retry_one_guidance(app)? {
+    if let Some(value) = retry_one_guidance(app, &control_waits.deferred_attempts)? {
         if value
             .get("engine_generated")
             .and_then(|value| value.as_bool())
@@ -121,13 +118,17 @@ fn tick_steps(app: &Application) -> Result<serde_json::Value> {
         }
         return Ok(value);
     }
-    if let Some(value) = retry_one_rework(app)? {
+    if let Some(value) = retry_one_rework(app, &control_waits.deferred_attempts)? {
         return Ok(value);
     }
-    if let Some(value) = supersede_stale_blocked_results(&app.store)? {
+    if let Some(value) =
+        supersede_stale_blocked_results_excluding(&app.store, &control_waits.deferred_attempts)?
+    {
         return Ok(value);
     }
-    if let Some(value) = reconcile_superseded_role_hold(&app.store)? {
+    if let Some(value) =
+        reconcile_superseded_role_hold_excluding(&app.store, &control_waits.deferred_attempts)?
+    {
         return Ok(value);
     }
     let mut visible_wait: Option<(serde_json::Value, DecisionExplanation)> = None;
@@ -137,6 +138,9 @@ fn tick_steps(app: &Application) -> Result<serde_json::Value> {
         .map(|attempt| attempt.id)
         .collect::<Vec<_>>();
     for attempt_id in attempt_ids {
+        if control_waits.is_deferred(&attempt_id) {
+            continue;
+        }
         let Some((attempt, evaluated)) = classify_attempt_for_tick(app, &attempt_id)? else {
             continue;
         };
@@ -269,6 +273,9 @@ fn tick_steps(app: &Application) -> Result<serde_json::Value> {
         return Ok(
             serde_json::json!({"action":"workspace_created","task_id":plan.task_id,"attempt_id":plan.attempt_id}),
         );
+    }
+    if let Some(value) = control_waits.first_wait {
+        return Ok(value);
     }
     if let Some((legacy, explanation)) = visible_wait {
         return attach_decision(legacy, &explanation);
@@ -4817,7 +4824,10 @@ fn current_manager_transition(
         .optional()?)
 }
 
-fn reserve_one_report_reminder(app: &Application) -> Result<Option<serde_json::Value>> {
+fn reserve_one_report_reminder(
+    app: &Application,
+    deferred_attempts: &HashSet<String>,
+) -> Result<Option<serde_json::Value>> {
     let queued = {
         let connection = app.store.lock()?;
         let mut statement = connection.prepare(
@@ -4834,6 +4844,9 @@ fn reserve_one_report_reminder(app: &Application) -> Result<Option<serde_json::V
         rows
     };
     for (guidance, attempt) in queued {
+        if deferred_attempts.contains(&attempt) {
+            continue;
+        }
         let cancelled = app
             .store
             .cancel_stale_report_reminder(&guidance)
@@ -4870,6 +4883,9 @@ fn reserve_one_report_reminder(app: &Application) -> Result<Option<serde_json::V
         rows
     };
     for (session, attempt) in sessions {
+        if deferred_attempts.contains(&attempt) {
+            continue;
+        }
         let outcome = (|| -> Result<Option<serde_json::Value>> {
             let binding = {
                 let connection = app.store.lock()?;
@@ -4899,10 +4915,13 @@ fn reserve_one_report_reminder(app: &Application) -> Result<Option<serde_json::V
     Ok(None)
 }
 
-fn retry_one_guidance(app: &Application) -> Result<Option<serde_json::Value>> {
+fn retry_one_guidance(
+    app: &Application,
+    deferred_attempts: &HashSet<String>,
+) -> Result<Option<serde_json::Value>> {
     Ok(app
         .roles
-        .retry_ready_guidance()?
+        .retry_ready_guidance_excluding(deferred_attempts)?
         .into_iter()
         .find(|value| value.get("state").and_then(|state| state.as_str()) != Some("queued")))
 }
@@ -5011,12 +5030,7 @@ fn process_independent_control(
     app: &Application,
     cause: anyhow::Error,
 ) -> Result<serde_json::Value> {
-    let value = match process_one_control(app, false) {
-        Ok(value) => value,
-        Err(error) if shared_infrastructure_failure(&error) => return Err(error),
-        Err(error) => disposition_selected_control_failure(app, &error)?,
-    };
-    if let Some(value) = value.filter(is_committed_action) {
+    if let Some(value) = process_one_control(app, false, &mut ControlWaits::default())? {
         return served_control(app, value);
     }
     Err(cause.context("no agent was started, stopped or sent input"))
@@ -5031,6 +5045,13 @@ fn process_independent_control(
 pub fn supersede_stale_blocked_results(
     store: &crate::store::Store,
 ) -> Result<Option<serde_json::Value>> {
+    supersede_stale_blocked_results_excluding(store, &HashSet::new())
+}
+
+fn supersede_stale_blocked_results_excluding(
+    store: &crate::store::Store,
+    deferred_attempts: &HashSet<String>,
+) -> Result<Option<serde_json::Value>> {
     let mut connection = store.lock()?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let retirement_failure = |error: anyhow::Error, attempt_id: &str, causal| {
@@ -5043,7 +5064,7 @@ pub fn supersede_stale_blocked_results(
         )
     };
     let mut stale = Vec::new();
-    for blocker in superseded_blockers(&transaction, None)? {
+    for blocker in superseded_blockers(&transaction, None, deferred_attempts)? {
         if !coordinator_hold_open(&transaction, &blocker.attempt_id)? {
             stale.push((
                 blocker.result_id,
@@ -5058,6 +5079,7 @@ pub fn supersede_stale_blocked_results(
     // same generation are retired with a record instead of lingering. Nothing
     // is retired unless the newest copy is the one the phase would consume.
     {
+        let deferred_json = serde_json::to_string(deferred_attempts)?;
         let mut statement = transaction.prepare(&format!(
             "SELECT DISTINCT rg.attempt_id,rg.id,rg.role,rr.outcome
              FROM role_results rr JOIN role_generations rg ON rg.id=rr.role_generation_id
@@ -5066,12 +5088,13 @@ pub fn supersede_stale_blocked_results(
                  WHERE newer.role_generation_id=rr.role_generation_id
                    AND newer.outcome=rr.outcome AND newer.rowid>rr.rowid
                    AND newer.consumed_at IS NULL)
+               AND rg.attempt_id NOT IN (SELECT value FROM json_each(?1))
                AND {}
              LIMIT 50",
             coordinator_hold_absent("rg.attempt_id")
         ))?;
         let groups = statement
-            .query_map([], |row| {
+            .query_map(params![deferred_json], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -5159,10 +5182,18 @@ pub fn supersede_stale_blocked_results(
 pub fn reconcile_superseded_role_hold(
     store: &crate::store::Store,
 ) -> Result<Option<serde_json::Value>> {
+    reconcile_superseded_role_hold_excluding(store, &HashSet::new())
+}
+
+fn reconcile_superseded_role_hold_excluding(
+    store: &crate::store::Store,
+    deferred_attempts: &HashSet<String>,
+) -> Result<Option<serde_json::Value>> {
     let mut connection = store.lock()?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     type HeldRow = (String, String, i64, String, String, i64, String, String);
     let held: Vec<HeldRow> = {
+        let deferred_json = serde_json::to_string(deferred_attempts)?;
         let mut statement = transaction.prepare(
             "SELECT a.id,t.id,t.version,hold.id,held.id,held.rowid,rg.id,rg.role
              FROM attempts a
@@ -5175,7 +5206,8 @@ pub fn reconcile_superseded_role_hold(
              JOIN role_results held ON held.id=json_extract(hold.detail_json,'$.result_id')
                AND held.role_generation_id=json_extract(hold.detail_json,'$.role_generation_id')
              JOIN role_generations rg ON rg.id=held.role_generation_id AND rg.attempt_id=a.id
-             WHERE t.attention='needs_input' AND a.status='needs_input'
+             WHERE a.id NOT IN (SELECT value FROM json_each(?1))
+               AND t.attention='needs_input' AND a.status='needs_input'
                AND t.lifecycle='in_progress' AND t.archived_at IS NULL
                AND hold.created_at>=a.updated_at
                AND json_extract(hold.detail_json,'$.attention')='needs_input'
@@ -5207,7 +5239,7 @@ pub fn reconcile_superseded_role_hold(
              ORDER BY hold.created_at,a.id LIMIT 20",
         )?;
         let rows = statement
-            .query_map([], |row| {
+            .query_map(params![deferred_json], |row| {
                 Ok((
                     row.get(0)?,
                     row.get(1)?,
@@ -5233,7 +5265,7 @@ pub fn reconcile_superseded_role_hold(
                 return Ok(None);
             };
             // Any unread blocker the agents have not moved past still needs you.
-            let superseded = superseded_blockers(&transaction, Some(&attempt))?
+            let superseded = superseded_blockers(&transaction, Some(&attempt), deferred_attempts)?
                 .into_iter()
                 .map(|blocker| blocker.result_id)
                 .collect::<std::collections::HashSet<_>>();
@@ -5738,10 +5770,27 @@ fn hold_single_agent_attempt(
     })))
 }
 
-fn retry_one_rework(app: &Application) -> Result<Option<serde_json::Value>> {
+fn retry_one_rework(
+    app: &Application,
+    deferred_attempts: &HashSet<String>,
+) -> Result<Option<serde_json::Value>> {
     let id = {
         let connection = app.store.lock()?;
-        connection.query_row(&format!("SELECT new_attempt_id FROM rework_intents WHERE state IN ('reserved','materializing') AND {} ORDER BY created_at LIMIT 1", coordinator_hold_absent("new_attempt_id")),[],|row|row.get::<_,String>(0)).optional()?
+        let mut statement = connection.prepare(&format!(
+            "SELECT new_attempt_id FROM rework_intents
+             WHERE state IN ('reserved','materializing') AND {} ORDER BY created_at",
+            coordinator_hold_absent("new_attempt_id")
+        ))?;
+        let candidates = statement.query_map([], |row| row.get::<_, String>(0))?;
+        let mut selected = None;
+        for candidate in candidates {
+            let candidate = candidate?;
+            if !deferred_attempts.contains(&candidate) {
+                selected = Some(candidate);
+                break;
+            }
+        }
+        selected
     };
     let Some(id) = id else { return Ok(None) };
     let rework_failure = |error: anyhow::Error, effect: StepEffect| {
@@ -5810,20 +5859,148 @@ fn retry_one_rework(app: &Application) -> Result<Option<serde_json::Value>> {
     }
 }
 
-fn fail_manager_control(
-    app: &Application,
-    id: &str,
+#[derive(Default)]
+struct ControlWaits {
+    first_wait: Option<serde_json::Value>,
+    deferred_attempts: HashSet<String>,
+}
+
+impl ControlWaits {
+    fn record(&mut self, attempt_id: &str, outcome: serde_json::Value) {
+        self.deferred_attempts.insert(attempt_id.to_owned());
+        self.first_wait.get_or_insert(outcome);
+    }
+
+    fn is_deferred(&self, attempt_id: &str) -> bool {
+        self.deferred_attempts.contains(attempt_id)
+    }
+}
+
+fn candidate_progress(
+    attempt_id: &str,
+    outcome: Option<serde_json::Value>,
+    waits: &mut ControlWaits,
+) -> Option<serde_json::Value> {
+    let outcome = outcome?;
+    if matches!(
+        outcome["action"].as_str(),
+        Some(
+            "waiting"
+                | "held"
+                | "draining_control"
+                | "manager_stop_waiting_for_quiescence"
+                | "manager_change_waiting_safe_boundary"
+                | "switch_waiting_for_quiescence"
+        )
+    ) {
+        waits.record(attempt_id, outcome);
+        None
+    } else {
+        Some(outcome)
+    }
+}
+
+struct ControlObservation {
+    id: String,
+    attempt: String,
+    kind: String,
+    state: String,
+    updated_at: String,
+    payload_type: String,
+    payload_bytes: Vec<u8>,
+}
+
+struct ControlFailureTarget {
+    task_id: String,
+    payload: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+impl ControlObservation {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            attempt: row.get(1)?,
+            kind: row.get(2)?,
+            state: row.get(3)?,
+            updated_at: row.get(4)?,
+            payload_type: row.get(5)?,
+            payload_bytes: row.get(6)?,
+        })
+    }
+
+    fn payload_text(&self) -> Option<&str> {
+        if self.payload_type == "text" {
+            std::str::from_utf8(&self.payload_bytes).ok()
+        } else {
+            None
+        }
+    }
+
+    fn current_for_failure(
+        &self,
+        transaction: &Transaction<'_>,
+    ) -> Result<Option<ControlFailureTarget>> {
+        Ok(transaction
+            .query_row(
+                "SELECT a.task_id,c.payload_json
+                 FROM controls c JOIN attempts a ON a.id=c.attempt_id
+                 WHERE c.id=?1 AND c.attempt_id=?2 AND c.kind=?3 AND c.state=?4
+                   AND c.updated_at=?5 AND typeof(c.payload_json)=?6
+                   AND CAST(c.payload_json AS BLOB)=?7",
+                params![
+                    self.id,
+                    self.attempt,
+                    self.kind,
+                    self.state,
+                    self.updated_at,
+                    self.payload_type,
+                    self.payload_bytes,
+                ],
+                |row| {
+                    Ok(ControlFailureTarget {
+                        task_id: row.get(0)?,
+                        payload: crate::store::read_json_object(row.get_ref(1)?),
+                    })
+                },
+            )
+            .optional()?)
+    }
+}
+
+fn control_failure_payload(
+    payload: Option<serde_json::Map<String, serde_json::Value>>,
     reason: &str,
     next_action: &str,
-) -> Result<()> {
-    let connection = app.store.lock()?;
-    connection.execute(
-        "UPDATE controls SET state='failed',
-                payload_json=json_set(payload_json,'$.failure',?1,'$.next_action',?2),updated_at=?3
-         WHERE id=?4 AND kind IN ('manager_stop','manager_change')",
-        params![reason, next_action, Utc::now().to_rfc3339(), id],
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut payload = payload
+        .unwrap_or_else(|| serde_json::Map::from_iter([("malformed_payload".into(), true.into())]));
+    payload.insert("failure".into(), reason.into());
+    payload.insert("next_action".into(), next_action.into());
+    payload
+}
+
+fn fail_manager_control(
+    app: &Application,
+    control: &ControlObservation,
+    reason: &str,
+    next_action: &str,
+) -> Result<bool> {
+    let mut connection = app.store.lock()?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(target) = control.current_for_failure(&transaction)? else {
+        return Ok(false);
+    };
+    let payload = serde_json::to_string(&control_failure_payload(
+        target.payload,
+        reason,
+        next_action,
+    ))?;
+    let changed = transaction.execute(
+        "UPDATE controls SET state='failed',payload_json=?1,updated_at=?2 WHERE id=?3",
+        params![payload, Utc::now().to_rfc3339(), control.id],
     )?;
-    Ok(())
+    transaction.commit()?;
+    Ok(changed == 1)
 }
 
 enum ManagerChangeBoundary {
@@ -5958,8 +6135,18 @@ fn manager_change_interrupt_session(
         .map_err(Into::into)
 }
 
-fn process_one_manager_control(app: &Application) -> Result<Option<serde_json::Value>> {
-    let control = {
+fn control_payload_text(value: rusqlite::types::ValueRef<'_>) -> Option<&str> {
+    match value {
+        rusqlite::types::ValueRef::Text(bytes) => std::str::from_utf8(bytes).ok(),
+        _ => None,
+    }
+}
+
+fn process_one_manager_control(
+    app: &Application,
+    waits: &mut ControlWaits,
+) -> Result<Option<serde_json::Value>> {
+    let controls = {
         let connection = app.store.lock()?;
         let emergency_stop_all: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM controls WHERE kind IN ('pause_now','cancel')
@@ -5970,74 +6157,90 @@ fn process_one_manager_control(app: &Application) -> Result<Option<serde_json::V
         if emergency_stop_all {
             return Ok(None);
         }
-        // These are human controls, so another step's hold never blocks them;
-        // only this control's own unresolved failure does, which ends retries.
-        connection.query_row(
-            "SELECT c.id,c.attempt_id,c.kind,c.state,c.payload_json
-             FROM controls c WHERE ((c.kind='manager_stop' AND c.state='held')
+        let mut statement = connection.prepare(
+            "SELECT c.id,c.attempt_id,c.kind,c.state,c.updated_at,
+                    typeof(c.payload_json),CAST(c.payload_json AS BLOB),
+                    CASE WHEN c.kind='manager_stop' AND typeof(c.payload_json)='text'
+                               AND json_valid(c.payload_json)
+                         THEN COALESCE(json_type(c.payload_json)='object'
+                               AND json_type(c.payload_json,'$.manager_session_id')='text'
+                               AND json_type(c.payload_json,'$.quiescent')='true',0)
+                         ELSE 0 END
+             FROM controls c JOIN attempts a ON a.id=c.attempt_id
+             WHERE a.status NOT IN ('cancelled','done','failed')
+               AND ((c.kind='manager_stop' AND c.state='held')
                 OR (c.kind='manager_change' AND c.state IN ('waiting_safe_boundary','switch_requested')))
                AND NOT EXISTS(SELECT 1 FROM recovery_records failure
                  WHERE failure.attempt_id=c.attempt_id AND failure.state='attention_required'
                    AND json_extract(failure.detail_json,'$.kind')='coordinator_failure'
                    AND json_extract(failure.detail_json,'$.operation')='manager_control'
                    AND json_extract(failure.detail_json,'$.causal_identity.control_id')=c.id)
-             ORDER BY c.created_at LIMIT 1",
-            [],
-            |row| Ok((
-                row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?, row.get::<_, String>(4)?,
-            )),
-        ).optional()?
+             ORDER BY c.created_at,c.rowid",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((ControlObservation::from_row(row)?, row.get::<_, bool>(7)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
     };
-    let Some((id, attempt, kind, _state, payload_json)) = control else {
-        return Ok(None);
-    };
-    run_manager_control(app, &id, &attempt, &kind, &payload_json).map_err(|error| {
-        subject_failure(
-            error,
-            &attempt,
-            SubjectStep::ManagerControl,
-            StepEffect::Possible,
-            serde_json::json!({"control_id":id,"kind":kind}),
-        )
-    })
+    for (control, quiescent) in controls {
+        let outcome = run_manager_control(app, &control, quiescent).map_err(|error| {
+            subject_failure(
+                error,
+                &control.attempt,
+                SubjectStep::ManagerControl,
+                StepEffect::Possible,
+                serde_json::json!({"control_id":control.id,"kind":control.kind}),
+            )
+        })?;
+        if let Some(progress) = candidate_progress(&control.attempt, outcome, waits) {
+            return Ok(Some(progress));
+        }
+    }
+    Ok(None)
 }
 
 fn run_manager_control(
     app: &Application,
-    id: &str,
-    attempt: &str,
-    kind: &str,
-    payload_json: &str,
+    control: &ControlObservation,
+    quiescent: bool,
 ) -> Result<Option<serde_json::Value>> {
-    let payload: serde_json::Value = match serde_json::from_str(payload_json) {
-        Ok(payload) => payload,
-        Err(error) => {
-            fail_manager_control(
-                app,
-                id,
-                &format!("invalid durable manager control payload: {error}"),
-                "Submit a fresh manager control with the current task version.",
-            )?;
-            return Ok(Some(
-                serde_json::json!({"action":"manager_control_failed","control_id":id,"attempt_id":attempt}),
-            ));
-        }
+    let id = control.id.as_str();
+    let attempt = control.attempt.as_str();
+    let kind = control.kind.as_str();
+    let payload_json = control.payload_text();
+    let payload = payload_json
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .filter(serde_json::Value::is_object);
+    let Some(payload) = payload else {
+        let changed = fail_manager_control(
+            app,
+            control,
+            "invalid durable manager control payload: expected a UTF-8 JSON object",
+            "Submit a fresh manager control with the current task version.",
+        )?;
+        return Ok(changed.then(|| {
+            serde_json::json!({"action":"manager_control_failed","control_id":id,"attempt_id":attempt})
+        }));
     };
+    if quiescent {
+        return Ok(None);
+    }
     if kind == "manager_stop" {
         let Some(session) = payload
             .get("manager_session_id")
             .and_then(serde_json::Value::as_str)
         else {
-            fail_manager_control(
+            let changed = fail_manager_control(
                 app,
-                id,
+                control,
                 "manager stop is missing its captured manager session",
                 "Submit Stop manager again with the current task version.",
             )?;
-            return Ok(Some(
-                serde_json::json!({"action":"manager_stop_failed","control_id":id,"attempt_id":attempt}),
-            ));
+            return Ok(changed.then(|| {
+                serde_json::json!({"action":"manager_stop_failed","control_id":id,"attempt_id":attempt})
+            }));
         };
         let quiescent: bool = {
             let connection = app.store.lock()?;
@@ -6050,17 +6253,17 @@ fn run_manager_control(
         };
         if quiescent {
             let connection = app.store.lock()?;
-            connection.execute(
-                "UPDATE controls SET payload_json=json_set(payload_json,'$.quiescent',true,
+            let changed = connection.execute(
+                "UPDATE controls SET payload_json=json_set(payload_json,'$.quiescent',json('true'),
                          '$.native_resume_forbidden',true,
                          '$.resume_fence_generation_id',(SELECT role_generation_id FROM sessions WHERE id=?1),
                          '$.next_action',?2),updated_at=?3
-                 WHERE id=?4 AND kind='manager_stop' AND state='held'",
-                params![session, "Manager is verified stopped. Continue manager releases only this manager hold; Change manager may now replace it.", Utc::now().to_rfc3339(), id],
+                 WHERE id=?4 AND kind='manager_stop' AND state='held' AND payload_json IS ?5",
+                params![session, "Manager is verified stopped. Continue manager releases only this manager hold; Change manager may now replace it.", Utc::now().to_rfc3339(), id, payload_json],
             )?;
-            return Ok(Some(
-                serde_json::json!({"action":"manager_stop_quiescent","control_id":id,"attempt_id":attempt,"quiescent":true}),
-            ));
+            return Ok((changed == 1).then(|| {
+                serde_json::json!({"action":"manager_stop_quiescent","control_id":id,"attempt_id":attempt,"quiescent":true})
+            }));
         }
         if payload
             .get("signal_state")
@@ -6068,15 +6271,15 @@ fn run_manager_control(
             == Some("pending")
         {
             if let Err(error) = app.interrupt_completed_role(session) {
-                fail_manager_control(
+                let changed = fail_manager_control(
                     app,
-                    id,
+                    control,
                     &format!("manager-only interrupt request failed: {error:#}"),
                     "Resolve the manager process ownership failure, then submit a fresh Stop manager control.",
                 )?;
-                return Ok(Some(
-                    serde_json::json!({"action":"manager_stop_failed","control_id":id,"attempt_id":attempt}),
-                ));
+                return Ok(changed.then(|| {
+                    serde_json::json!({"action":"manager_stop_failed","control_id":id,"attempt_id":attempt})
+                }));
             }
             let connection = app.store.lock()?;
             connection.execute(
@@ -6110,15 +6313,15 @@ fn run_manager_control(
     let (Some(old_generation), Some(settings_revision), Some(operation_id), Some(expected_version)) =
         parsed
     else {
-        fail_manager_control(
+        let changed = fail_manager_control(
             app,
-            id,
+            control,
             "manager change is missing a captured generation, revision, operation, or version",
             "Submit Change manager again with the current task version.",
         )?;
-        return Ok(Some(
-            serde_json::json!({"action":"manager_change_failed","control_id":id,"attempt_id":attempt}),
-        ));
+        return Ok(changed.then(|| {
+            serde_json::json!({"action":"manager_change_failed","control_id":id,"attempt_id":attempt})
+        }));
     };
     let safe_boundary =
         payload.get("mode").and_then(serde_json::Value::as_str) == Some("safe_boundary");
@@ -6152,15 +6355,15 @@ fn run_manager_control(
     let switch = match switch {
         Ok(switch) => switch,
         Err(error) => {
-            fail_manager_control(
+            let changed = fail_manager_control(
                 app,
-                id,
+                control,
                 &format!("manager replacement was not eligible: {error:#}"),
                 "Prepare and activate exact capability proof for the requested manager revision, then submit a fresh Change manager control.",
             )?;
-            return Ok(Some(
-                serde_json::json!({"action":"manager_change_failed","control_id":id,"attempt_id":attempt,"current_manager_retained":true}),
-            ));
+            return Ok(changed.then(|| {
+                serde_json::json!({"action":"manager_change_failed","control_id":id,"attempt_id":attempt,"current_manager_retained":true})
+            }));
         }
     };
     if let Some(session) = interrupt_session {
@@ -6193,44 +6396,68 @@ fn run_manager_control(
     ))
 }
 
-fn advance_one_switch(app: &Application) -> Result<Option<serde_json::Value>> {
-    let intent = {
+fn advance_one_switch(
+    app: &Application,
+    waits: &mut ControlWaits,
+) -> Result<Option<serde_json::Value>> {
+    let intents = {
         let connection = app.store.lock()?;
-        connection.query_row(&format!("SELECT si.id,si.state,si.handoff_json,si.role,si.attempt_id
+        let mut statement = connection.prepare(&format!("SELECT si.id,si.state,
+            CASE WHEN si.state='ready_for_dispatch' THEN si.handoff_json END,si.role,si.attempt_id
             FROM switch_intents si JOIN attempts a ON a.id=si.attempt_id JOIN tasks t ON t.id=a.task_id
-            WHERE (si.state='stopping_old' OR (si.state='ready_for_dispatch' AND a.status='running' AND t.attention='none'))
+            WHERE (si.state='stopping_old' OR (si.state='ready_for_dispatch' AND a.status='running' AND t.attention='none'
+              AND NOT EXISTS(SELECT 1 FROM controls WHERE attempt_id=si.attempt_id AND {pending_pause})))
               AND (si.role!='manager' OR NOT EXISTS(
                 SELECT 1 FROM controls c WHERE c.attempt_id=si.attempt_id
                   AND c.kind IN ('manager_stop','manager_change')
                   AND c.state NOT IN ('finished','cancelled','superseded','rejected')
                   AND (c.kind!='manager_change' OR c.state!='switching'
-                    OR json_extract(c.payload_json,'$.switch_intent_id') IS NOT si.id)
+                    OR (CASE WHEN {control_object} THEN json_extract(c.payload_json,'$.switch_intent_id') END) IS NOT si.id)
               ))
               AND {}
               AND (si.state!='ready_for_dispatch' OR NOT {})
-            ORDER BY si.created_at LIMIT 1", coordinator_hold_absent("si.attempt_id"),
+            ORDER BY si.created_at,si.rowid", coordinator_hold_absent("si.attempt_id"),
             crate::store::provider_failure_hold_restricts("si.attempt_id", "si.role",
-                "(SELECT lane_id FROM role_generations WHERE id=si.old_generation_id)")),[],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,String>(4)?))).optional()?
+                "(SELECT lane_id FROM role_generations WHERE id=si.old_generation_id)"),
+            pending_pause = crate::store::PENDING_PAUSE_OR_CANCEL_SQL,
+            control_object = crate::store::CONTROL_PAYLOAD_OBJECT_SQL,
+        ))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    control_payload_text(row.get_ref(2)?).map(str::to_owned),
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
     };
-    let Some((id, state, handoff, role, attempt)) = intent else {
-        return Ok(None);
-    };
-    advance_switch_intent(app, &id, &state, &handoff, &role, &attempt).map_err(|error| {
-        subject_failure(
-            error,
-            &attempt,
-            SubjectStep::RoleSwitch,
-            StepEffect::Possible,
-            serde_json::json!({"switch_intent_id":id,"state":state,"role":role}),
-        )
-    })
+    for (id, state, handoff, role, attempt) in intents {
+        let outcome = advance_switch_intent(app, &id, &state, handoff.as_deref(), &role, &attempt)
+            .map_err(|error| {
+                subject_failure(
+                    error,
+                    &attempt,
+                    SubjectStep::RoleSwitch,
+                    StepEffect::Possible,
+                    serde_json::json!({"switch_intent_id":id,"state":state,"role":role}),
+                )
+            })?;
+        if let Some(progress) = candidate_progress(&attempt, outcome, waits) {
+            return Ok(Some(progress));
+        }
+    }
+    Ok(None)
 }
 
 fn advance_switch_intent(
     app: &Application,
     id: &str,
     state: &str,
-    handoff: &str,
+    handoff: Option<&str>,
     role: &str,
     attempt: &str,
 ) -> Result<Option<serde_json::Value>> {
@@ -6266,6 +6493,7 @@ fn advance_switch_intent(
         let role = role
             .parse::<RoleKind>()
             .map_err(|error: String| anyhow!(error))?;
+        let handoff = handoff.ok_or_else(|| anyhow!("switch handoff is not UTF-8 text"))?;
         let handoff = serde_json::from_str::<serde_json::Value>(handoff)?;
         crate::workflow_resources::render(
             role,
@@ -6286,6 +6514,14 @@ fn advance_switch_intent(
     };
     let launch = match app.dispatch_switch(id, &prompt) {
         Ok(launch) => launch,
+        Err(error)
+            if error
+                .downcast_ref::<crate::store::SwitchDispatchPaused>()
+                .is_some() =>
+        {
+            return Ok(None);
+        }
+        Err(error) if shared_infrastructure_failure(&error) => return Err(error),
         Err(error) if ProviderFailureHeld::in_error(&error).is_some() => {
             return Ok(Some(serde_json::json!({
                 "action":"held","for":"provider_failure_hold","intent_id":id,"attempt_id":attempt,
@@ -6327,50 +6563,52 @@ fn unresolved_workspace_for_claim(
 
 fn disposition_selected_control_failure(
     app: &Application,
+    control: &ControlObservation,
     error: &anyhow::Error,
 ) -> Result<Option<serde_json::Value>> {
     let reason = format!("{error:#}");
+    let control_id = control.id.as_str();
+    let attempt_id = control.attempt.as_str();
     let mut connection = app.store.lock()?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let control: Option<(String, String, Option<String>)> = transaction
-        .query_row(
-            "SELECT c.id,c.attempt_id,a.task_id FROM controls c
-             LEFT JOIN attempts a ON a.id=c.attempt_id
-             WHERE c.state IN ('requested','draining') AND c.kind!='transition_proposal'
-             ORDER BY c.created_at LIMIT 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?;
-    let Some((control_id, attempt_id, task_id)) = control else {
-        transaction.commit()?;
-        return Err(anyhow!(reason));
+    let Some(ControlFailureTarget { task_id, payload }) =
+        control.current_for_failure(&transaction)?
+    else {
+        return Ok(None);
     };
     let uncertain = ["ownership", "process", "quiescen", "uncertain", "worktree"]
         .iter()
         .any(|needle| reason.to_ascii_lowercase().contains(needle));
     let workspace_id = uncertain
-        .then(|| unresolved_workspace_for_claim(&transaction, &attempt_id))
+        .then(|| unresolved_workspace_for_claim(&transaction, attempt_id))
         .transpose()?
         .flatten();
     let now = Utc::now().to_rfc3339();
     let recovery_required = workspace_id.is_some();
-    transaction.execute(
-        "UPDATE controls SET state=?1,
-                payload_json=json_set(payload_json,'$.failure',?2,'$.next_action',?3),updated_at=?4
-         WHERE id=?5 AND state IN ('requested','draining')",
+    let next_action = if recovery_required {
+        "Use the exact workspace reservation recovery action; generic control recovery cannot dispose repository ownership."
+    } else {
+        "Submit a corrected, newly authorized control."
+    };
+    let payload = serde_json::to_string(&control_failure_payload(payload, &reason, next_action))?;
+    let changed = transaction.execute(
+        "UPDATE controls SET state=?1,payload_json=?2,updated_at=?3
+         WHERE id=?4 AND attempt_id=?5 AND state IN ('requested','draining')",
         params![
-            if recovery_required { "recovery_required" } else { "rejected" },
-            reason,
             if recovery_required {
-                "Use the exact workspace reservation recovery action; generic control recovery cannot dispose repository ownership."
+                "recovery_required"
             } else {
-                "Submit a corrected, newly authorized control."
+                "rejected"
             },
+            payload,
             now,
-            control_id
+            control_id,
+            attempt_id,
         ],
     )?;
+    if changed != 1 {
+        return Ok(None);
+    }
     transaction.execute(
         "INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
          VALUES(?1,?2,'service','control.dispositioned_after_failure','control',?3,?4,?5)",
@@ -6384,15 +6622,15 @@ fn disposition_selected_control_failure(
             }).to_string(), now
         ],
     )?;
-    if let Some(task_id) = task_id.filter(|_| !recovery_required) {
-        restore_paused_attention_after_refusal(&transaction, &task_id, &attempt_id, &now)?;
+    if !recovery_required {
+        restore_paused_attention_after_refusal(&transaction, &task_id, attempt_id, &now)?;
     }
     transaction.commit()?;
     drop(connection);
     if let Some(workspace_id) = workspace_id {
         crate::scheduler::record_workspace_reservation_recovery(
             &app.store,
-            &attempt_id,
+            attempt_id,
             &workspace_id,
             "selected control encountered uncertain repository ownership",
             serde_json::json!({
@@ -6419,20 +6657,28 @@ fn disposition_switch_failure(
     let now = Utc::now().to_rfc3339();
     let mut connection = app.store.lock()?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if stage == "ready_for_dispatch" {
+        match crate::store::require_switch_dispatch_unpaused(&transaction, attempt_id) {
+            Ok(()) => {}
+            Err(error) if error.is::<crate::store::SwitchDispatchPaused>() => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    }
     let changed = transaction.execute(
         "UPDATE switch_intents SET state='rejected',updated_at=?1
-         WHERE id=?2 AND state IN ('stopping_old','ready_for_dispatch')",
-        params![now, intent_id],
+         WHERE id=?2 AND state=?3",
+        params![now, intent_id, stage],
     )?;
     if changed != 1 {
         transaction.commit()?;
         return Ok(None);
     }
     transaction.execute(
-        "UPDATE controls SET state='rejected',
+        &format!("UPDATE controls SET state='rejected',
                 payload_json=json_set(payload_json,'$.failure',?1,'$.switch_recovery_state','rejected','$.next_action',?2),updated_at=?3
          WHERE attempt_id=?4 AND kind='manager_change' AND state='switching'
-           AND json_extract(payload_json,'$.switch_intent_id')=?5",
+           AND CASE WHEN {control_object} THEN json_extract(payload_json,'$.switch_intent_id') END=?5",
+            control_object = crate::store::CONTROL_PAYLOAD_OBJECT_SQL),
         params![reason, "Review this rejected switch and submit a corrected, versioned replacement.", now, attempt_id, intent_id],
     )?;
     transaction.execute(
@@ -6462,91 +6708,79 @@ fn disposition_switch_failure(
 fn process_one_control(
     app: &Application,
     inventory_observed: bool,
+    waits: &mut ControlWaits,
 ) -> Result<Option<serde_json::Value>> {
-    let control = {
+    let controls = {
         let connection = app.store.lock()?;
-        connection.query_row("SELECT c.id,c.attempt_id,c.kind,c.payload_json,a.task_id FROM controls c JOIN attempts a ON a.id=c.attempt_id WHERE c.state IN ('requested','draining') AND c.kind!='transition_proposal' ORDER BY c.created_at LIMIT 1",[],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,String>(4)?))).optional()?
+        let mut statement = connection.prepare(
+            "SELECT c.id,c.attempt_id,c.kind,c.state,c.updated_at,
+                    typeof(c.payload_json),CAST(c.payload_json AS BLOB),a.task_id
+             FROM controls c JOIN attempts a ON a.id=c.attempt_id
+             WHERE c.state IN ('requested','draining') AND c.kind!='transition_proposal'
+             ORDER BY c.created_at,c.rowid",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((ControlObservation::from_row(row)?, row.get::<_, String>(7)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
     };
-    let Some((id, attempt, kind, payload, task)) = control else {
-        return Ok(None);
-    };
-    let rework_before_lock = unfinished_rework(app, &attempt)?;
+    for (control, task) in controls {
+        let result = control
+            .payload_text()
+            .ok_or_else(|| anyhow!("control payload is not UTF-8 text"))
+            .and_then(|payload| run_control(app, inventory_observed, &control, payload, &task));
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(error) if shared_infrastructure_failure(&error) => return Err(error),
+            Err(error) => disposition_selected_control_failure(app, &control, &error)?,
+        };
+        if let Some(progress) = candidate_progress(&control.attempt, outcome, waits) {
+            return Ok(Some(progress));
+        }
+    }
+    Ok(None)
+}
+
+fn run_control(
+    app: &Application,
+    inventory_observed: bool,
+    control: &ControlObservation,
+    payload: &str,
+    task: &str,
+) -> Result<Option<serde_json::Value>> {
+    let id = control.id.as_str();
+    let attempt = control.attempt.as_str();
+    let kind = control.kind.as_str();
+    let rework_before_lock = unfinished_rework(app, attempt)?;
     let _rework_guard = rework_before_lock
         .as_ref()
         .map(|_| app.rework_control_guard())
         .transpose()?;
-    let rework = unfinished_rework(app, &attempt)?;
-    let mut controlled_attempts = vec![attempt.as_str()];
+    let rework = unfinished_rework(app, attempt)?;
+    let mut controlled_attempts = vec![attempt];
     if let Some((parent, _)) = &rework {
         controlled_attempts.push(parent.as_str());
     }
     let active = active_sessions(app, &controlled_attempts, kind != "cancel")?;
     if kind == "pause_after_role"
-        && serde_json::from_str::<serde_json::Value>(&payload)?
+        && serde_json::from_str::<serde_json::Value>(payload)?
             .get("failure_stop_operation_id")
             .is_some()
     {
         let connection = app.store.lock()?;
-        if !crate::store::failure_stop_target_quiescent(&connection, &id)? {
+        if !crate::store::failure_stop_target_quiescent(&connection, id)? {
             return Ok(Some(serde_json::json!({
                 "action":"draining_control","control_id":id,"attempt_id":attempt,
                 "for":"failed_session_quiescence","active":active,
             })));
         }
     }
-    match kind.as_str() {
-        "continue" => {
-            let outcome = finish_continue_with_restart_hold(app, &id, &task, &attempt);
-            match outcome.as_ref() {
-                Ok(Some(ContinueRefusal::Ownership(disposition))) => {
-                    return Ok(Some(disposition.clone()));
-                }
-                Ok(Some(ContinueRefusal::Stale(reason))) => {
-                    return Ok(Some(serde_json::json!({
-                        "action":"continue_rejected","control_id":id,"attempt_id":attempt,"reason":reason
-                    })));
-                }
-                _ => {}
-            }
-            if let Err(error) = outcome {
-                let reason = format!("{error:#}");
-                if !reason.starts_with("restart hold release") {
-                    return Err(error);
-                }
-                let mut connection = app.store.lock()?;
-                let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let now = Utc::now().to_rfc3339();
-                tx.execute(
-                    "UPDATE controls SET state='rejected',payload_json=?1,updated_at=?2 WHERE id=?3",
-                    params![
-                        serde_json::json!({"reason":reason.clone(),"restart_hold_retained":true}).to_string(),
-                        now,
-                        id
-                    ],
-                )?;
-                tx.execute(
-                    "UPDATE attempts SET status='restart_parked',updated_at=?1 WHERE id=?2",
-                    params![now, attempt],
-                )?;
-                tx.execute(
-                    "UPDATE tasks SET attention='restart_parked',updated_at=?1 WHERE id=?2",
-                    params![now, task],
-                )?;
-                tx.commit()?;
-                return Ok(Some(serde_json::json!({
-                    "action":"continue_rejected",
-                    "control_id":id,
-                    "attempt_id":attempt,
-                    "reason":reason,
-                    "restart_hold_retained":true
-                })));
-            }
-            Ok(Some(
-                serde_json::json!({"action":"continued","control_id":id,"attempt_id":attempt}),
-            ))
-        }
+    match kind {
+        "continue" => process_continue_control(app, control, task, || {}),
         "run_next" => {
-            finish_control(app, &id, &task, &attempt, "none", "running", Some(1), None)?;
+            finish_control(app, id, task, attempt, "none", "running", Some(1), None)?;
             Ok(Some(
                 serde_json::json!({"action":"one_step_enabled","control_id":id,"attempt_id":attempt}),
             ))
@@ -6563,7 +6797,7 @@ fn process_one_control(
                 params![Utc::now().to_rfc3339(),attempt],
             )?;
             drop(connection);
-            finish_control(app, &id, &task, &attempt, "none", "running", None, None)?;
+            finish_control(app, id, task, attempt, "none", "running", None, None)?;
             Ok(Some(
                 serde_json::json!({"action":"retry_enabled","control_id":id,"attempt_id":attempt}),
             ))
@@ -6572,7 +6806,7 @@ fn process_one_control(
             serde_json::json!({"action":"draining_control","control_id":id,"attempt_id":attempt,"active":active}),
         )),
         "pause_after_role" => {
-            finish_control(app, &id, &task, &attempt, "paused", "held", None, None)?;
+            finish_control(app, id, task, attempt, "paused", "held", None, None)?;
             Ok(Some(
                 serde_json::json!({"action":"paused","control_id":id,"attempt_id":attempt}),
             ))
@@ -6585,14 +6819,21 @@ fn process_one_control(
                         "attempt_id":attempt,"active":active
                     })));
                 }
+                let mut signalled = false;
                 for (session, _) in &active {
-                    app.supervisor.interrupt(session)?
+                    signalled |= app.supervisor.interrupt_once(session)?
+                        == crate::supervisor::InterruptOutcome::Requested;
                 }
-                let connection = app.store.lock()?;
-                connection.execute(
-                    "UPDATE controls SET state='draining',updated_at=?1 WHERE id=?2",
-                    params![Utc::now().to_rfc3339(), id],
+                let changed = app.store.lock()?.execute(
+                    "UPDATE controls SET state='draining',updated_at=?1
+                     WHERE id=?2 AND attempt_id=?3 AND state='requested'",
+                    params![Utc::now().to_rfc3339(), id, attempt],
                 )?;
+                if !signalled && changed == 0 {
+                    return Ok(Some(serde_json::json!({
+                        "action":"draining_control","control_id":id,"attempt_id":attempt,"active":active,
+                    })));
+                }
                 return Ok(Some(
                     serde_json::json!({"action":"interrupting_for_control","control_id":id,"attempt_id":attempt,"active":active}),
                 ));
@@ -6653,7 +6894,7 @@ fn process_one_control(
                     drop(connection);
                     crate::scheduler::record_workspace_reservation_recovery(
                         &app.store,
-                        &attempt,
+                        attempt,
                         &workspace_id,
                         "cancellation found uncertain repository ownership before any cancellation side effect",
                         serde_json::json!({
@@ -6676,7 +6917,7 @@ fn process_one_control(
                     .as_ref()
                     .map(|(parent, _)| {
                         let connection = app.store.lock()?;
-                        rework_cancel_ownership(&connection, &attempt, parent)
+                        rework_cancel_ownership(&connection, attempt, parent)
                     })
                     .transpose()?
             } else {
@@ -6697,16 +6938,16 @@ fn process_one_control(
             if kind == "cancel" {
                 finish_control(
                     app,
-                    &id,
-                    &task,
-                    &attempt,
+                    id,
+                    task,
+                    attempt,
                     "none",
                     "cancelled",
                     None,
                     cancel_ownership.as_ref(),
                 )?;
             } else {
-                finish_control(app, &id, &task, &attempt, "paused", "held", None, None)?
+                finish_control(app, id, task, attempt, "paused", "held", None, None)?
             }
             Ok(Some(serde_json::json!({
                 "action":kind,
@@ -6718,7 +6959,7 @@ fn process_one_control(
         }
         "checkpoint_switch" => {
             let connection = app.store.lock()?;
-            connection.execute("UPDATE controls SET state='rejected',payload_json=?1,updated_at=?2 WHERE id=?3",params![serde_json::json!({"request":serde_json::from_str::<serde_json::Value>(&payload)?,"reason":"use typed role_switch_request with immutable fence"}).to_string(),Utc::now().to_rfc3339(),id])?;
+            connection.execute("UPDATE controls SET state='rejected',payload_json=?1,updated_at=?2 WHERE id=?3",params![serde_json::json!({"request":serde_json::from_str::<serde_json::Value>(payload)?,"reason":"use typed role_switch_request with immutable fence"}).to_string(),Utc::now().to_rfc3339(),id])?;
             Ok(Some(
                 serde_json::json!({"action":"control_rejected","control_id":id,"attempt_id":attempt,"reason":"typed_switch_required"}),
             ))
@@ -8493,6 +8734,88 @@ fn automatic_release_settles_only_the_exact_hold_whose_subject_ended() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+fn process_continue_control(
+    app: &Application,
+    control: &ControlObservation,
+    task: &str,
+    before_restart_refusal: impl FnOnce(),
+) -> Result<Option<serde_json::Value>> {
+    let id = control.id.as_str();
+    let attempt = control.attempt.as_str();
+    match finish_continue_with_restart_hold(app, id, task, attempt) {
+        Ok(Some(ContinueRefusal::Ownership(disposition))) => Ok(Some(disposition)),
+        Ok(Some(ContinueRefusal::Stale(reason))) => Ok(Some(serde_json::json!({
+            "action":"continue_rejected","control_id":id,"attempt_id":attempt,"reason":reason,
+        }))),
+        Ok(None) => Ok(Some(serde_json::json!({
+            "action":"continued","control_id":id,"attempt_id":attempt,
+        }))),
+        Err(error) => {
+            let reason = format!("{error:#}");
+            if !reason.starts_with("restart hold release") {
+                return Err(error);
+            }
+            before_restart_refusal();
+            let mut connection = app.store.lock()?;
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let Some(target) = control.current_for_failure(&tx)? else {
+                return Ok(None);
+            };
+            let mut payload = control_failure_payload(
+                target.payload,
+                &reason,
+                "Resolve the restart hold before requesting Continue again.",
+            );
+            payload.insert("reason".into(), reason.as_str().into());
+            payload.insert("restart_hold_retained".into(), true.into());
+            let now = Utc::now().to_rfc3339();
+            let changed = tx.execute(
+                "UPDATE controls SET state='rejected',payload_json=?1,updated_at=?2 WHERE id=?3",
+                params![serde_json::to_string(&payload)?, now, id],
+            )?;
+            if changed != 1 {
+                return Ok(None);
+            }
+            tx.execute(
+                "UPDATE attempts SET status='restart_parked',updated_at=?1 WHERE id=?2",
+                params![now, attempt],
+            )?;
+            tx.execute(
+                "UPDATE tasks SET attention='restart_parked',updated_at=?1 WHERE id=?2",
+                params![now, target.task_id],
+            )?;
+            tx.commit()?;
+            Ok(Some(serde_json::json!({
+                "action":"continue_rejected","control_id":id,"attempt_id":attempt,
+                "reason":reason,"restart_hold_retained":true,
+            })))
+        }
+    }
+}
+
+#[doc(hidden)]
+pub fn synthetic_continue_restart_refusal_for_tests(
+    app: &Application,
+    control_id: &str,
+    before_restart_refusal: impl FnOnce(),
+) -> Result<Option<serde_json::Value>> {
+    if !app.store.compatibility_bundles.is_synthetic() {
+        bail!("synthetic Continue interleaving is unavailable in production");
+    }
+    let (control, task) = {
+        let connection = app.store.lock()?;
+        connection.query_row(
+            "SELECT c.id,c.attempt_id,c.kind,c.state,c.updated_at,
+                    typeof(c.payload_json),CAST(c.payload_json AS BLOB),a.task_id
+             FROM controls c JOIN attempts a ON a.id=c.attempt_id
+             WHERE c.id=?1 AND c.kind='continue' AND c.state IN ('requested','draining')",
+            [control_id],
+            |row| Ok((ControlObservation::from_row(row)?, row.get::<_, String>(7)?)),
+        )?
+    };
+    process_continue_control(app, &control, &task, before_restart_refusal)
+}
+
 fn finish_continue_with_restart_hold(
     app: &Application,
     id: &str,
@@ -9115,7 +9438,7 @@ fn eligible_blocked_result(
     connection: &Connection,
     attempt: &str,
 ) -> Result<Option<(String, String, String)>> {
-    let superseded = superseded_blockers(connection, Some(attempt))?
+    let superseded = superseded_blockers(connection, Some(attempt), &HashSet::new())?
         .into_iter()
         .map(|blocker| blocker.result_id)
         .collect::<std::collections::HashSet<_>>();
@@ -9236,7 +9559,9 @@ struct SupersededBlocker {
 fn superseded_blockers(
     connection: &Connection,
     attempt: Option<&str>,
+    deferred_attempts: &HashSet<String>,
 ) -> Result<Vec<SupersededBlocker>> {
+    let deferred_json = serde_json::to_string(deferred_attempts)?;
     let mut statement = connection.prepare(
         "SELECT rr.id,rr.rowid,rg.attempt_id,rg.id,rg.role,
                 (SELECT newer.id FROM role_results newer
@@ -9250,11 +9575,12 @@ fn superseded_blockers(
            AND rs.effective_generation_id=rg.id
          WHERE rr.outcome IN ('blocked','needs_input') AND rr.consumed_at IS NULL
            AND (?1 IS NULL OR rg.attempt_id=?1)
+           AND rg.attempt_id NOT IN (SELECT value FROM json_each(?2))
            AND a.status NOT IN ('cancelled','failed','completed')
          ORDER BY rr.rowid LIMIT 200",
     )?;
     let rows = statement
-        .query_map(params![attempt], |row| {
+        .query_map(params![attempt, deferred_json], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?,

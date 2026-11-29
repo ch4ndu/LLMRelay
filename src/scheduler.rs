@@ -1622,9 +1622,12 @@ impl Scheduler {
         // An unfinished rework child's workspace belongs to `prepare_rework`:
         // its claim stays with the parent until that path transfers it.
         let mut statement = connection.prepare(
-            "SELECT w.id,w.path,w.base_revision,w.repository_identity,w.attempt_id,w.policy_json
+            "SELECT w.id,w.path,w.base_revision,w.repository_identity,w.attempt_id,w.policy_json,
+                    EXISTS(SELECT 1 FROM claims c WHERE c.attempt_id=a.id)
              FROM workspaces w JOIN attempts a ON a.id=w.attempt_id JOIN tasks t ON t.id=a.task_id
-             WHERE (w.state IN ('reserved','unknown','recovery_required')
+             JOIN projects p ON p.id=t.project_id
+             WHERE p.internal_purpose IS NULL AND a.setup_operation_id IS NULL
+               AND (w.state IN ('reserved','unknown','recovery_required')
                     OR (w.state='ready' AND a.status='workspace_reserved'))
                AND a.status NOT IN ('cancelled','done','failed')
                AND t.lifecycle NOT IN ('done','cancelled')
@@ -1633,29 +1636,64 @@ impl Scheduler {
         )?;
         let rows = statement
             .query_map([], |row| {
+                let policy_json = match row.get_ref(5)? {
+                    rusqlite::types::ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+                        .map(str::to_owned)
+                        .map_err(|error| anyhow!("workspace policy is not valid UTF-8: {error}")),
+                    value => Err(anyhow!(
+                        "workspace policy has SQLite type {}, expected TEXT",
+                        value.data_type()
+                    )),
+                };
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
+                    policy_json,
+                    row.get::<_, bool>(6)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(statement);
         drop(connection);
         let mut recovered = Vec::new();
-        for (workspace, path, base, identity, attempt, policy_json) in rows {
-            if crate::workspace::policy_mode(&serde_json::from_str(&policy_json)?)?
-                == crate::domain::WorkspaceMode::MainCheckout
-            {
-                match validate_borrowed_reservation(&self.store,&attempt,&policy_json)
-                    .and_then(|()| promote_workspace_reservation(&self.store,&workspace,&attempt)) {
-                    Ok(promoted)=> {if promoted {recovered.push(attempt);} }
-                    Err(error)=>record_workspace_reservation_recovery(&self.store,&attempt,&workspace,
-                        &format!("Main checkout preparation needs recovery: {error:#}. The checkout was left unchanged."),
-                        serde_json::json!({"stage":"main_checkout_startup","workspace_ownership":"borrowed_checkout"}))?,
+        for (workspace, path, base, identity, attempt, policy_json, has_claim) in rows {
+            if !has_claim && fence_workspace_without_claim(&self.store, &attempt, &workspace)? {
+                continue;
+            }
+            let policy = policy_json.and_then(|raw| {
+                let policy = serde_json::from_str(&raw)?;
+                Ok((raw, crate::workspace::policy_mode(&policy)?))
+            });
+            let (policy_json, mode) = match policy {
+                Ok(policy) => policy,
+                Err(error) => {
+                    record_workspace_reservation_recovery(
+                        &self.store,
+                        &attempt,
+                        &workspace,
+                        &format!("Startup could not read the recorded workspace policy: {error:#}"),
+                        serde_json::json!({"stage":"startup_policy"}),
+                    )?;
+                    continue;
+                }
+            };
+            if mode == crate::domain::WorkspaceMode::MainCheckout {
+                match promote_workspace_reservation(&self.store, &workspace, &attempt) {
+                    Ok(true) => recovered.push(attempt),
+                    Ok(false) => {}
+                    Err(error) => {
+                        let error = local_workspace_recovery_error(error)?;
+                        record_workspace_reservation_recovery(
+                            &self.store,
+                            &attempt,
+                            &workspace,
+                            &format!("Main checkout preparation needs recovery: {error:#}. The checkout was left unchanged."),
+                            serde_json::json!({"stage":"main_checkout_startup","workspace_ownership":"borrowed_checkout"}),
+                        )?;
+                    }
                 }
                 continue;
             }
@@ -1710,19 +1748,33 @@ impl Scheduler {
                 validate_workspace_recovery_policy(&connection, &attempt, &policy_json)
             }
             .and_then(|()| crate::workspace::require_no_gitlinks(Path::new(&path), &[&base]));
-            if valid && policy_validation.is_ok() {
-                promote_workspace_reservation(&self.store, &workspace, &attempt)?;
-                recovered.push(attempt);
-            } else {
-                let policy_error = policy_validation.err().map(|error| format!("{error:#}"));
-                record_workspace_reservation_recovery(
-                    &self.store,
-                    &attempt,
-                    &workspace,
-                    "startup reconciliation could not prove the recorded workspace tuple",
-                    serde_json::json!({"filesystem":observed,"policy_error":policy_error}),
-                )?;
-            }
+            let policy_error = match policy_validation {
+                Ok(()) if valid => {
+                    match promote_workspace_reservation(&self.store, &workspace, &attempt) {
+                        Ok(true) => {
+                            recovered.push(attempt);
+                            continue;
+                        }
+                        Ok(false) => continue,
+                        Err(error) => {
+                            let error = local_workspace_recovery_error(error)?;
+                            Some(format!("{error:#}"))
+                        }
+                    }
+                }
+                Ok(()) => None,
+                Err(error) => {
+                    let error = local_workspace_recovery_error(error)?;
+                    Some(format!("{error:#}"))
+                }
+            };
+            record_workspace_reservation_recovery(
+                &self.store,
+                &attempt,
+                &workspace,
+                "startup reconciliation could not prove the recorded workspace tuple",
+                serde_json::json!({"filesystem":observed,"policy_error":policy_error}),
+            )?;
         }
         Ok(recovered)
     }
@@ -1851,15 +1903,31 @@ impl Scheduler {
             );
         }
         let repository = source.expect("source inspection was checked");
-        let policy_json: String = self.store.lock()?.query_row(
-            "SELECT policy_json FROM workspaces WHERE id=?1",
-            params![workspace_id],
-            |row| row.get(0),
-        )?;
-        let single_agent = {
+        let recovery_policy = (|| -> Result<(String, bool, bool)> {
             let connection = self.store.lock()?;
-            crate::workflow::attempt_family(&connection, attempt_id)?
-                == crate::domain::WorkflowFamily::SingleAgent
+            let policy_json: String = connection.query_row(
+                "SELECT policy_json FROM workspaces WHERE id=?1",
+                params![workspace_id],
+                |row| row.get(0),
+            )?;
+            let main = crate::workspace::policy_mode(&serde_json::from_str(&policy_json)?)?
+                == crate::domain::WorkspaceMode::MainCheckout;
+            let single_agent = crate::workflow::attempt_family(&connection, attempt_id)?
+                == crate::domain::WorkflowFamily::SingleAgent;
+            Ok((policy_json, main, single_agent))
+        })();
+        let (policy_json, main, single_agent) = match recovery_policy {
+            Ok(policy) => policy,
+            Err(error) => {
+                return retain_workspace_recovery(
+                    &self.store,
+                    operation_id,
+                    &request_hash,
+                    &tuple,
+                    &format!("Workspace preparation policy could not be read: {error:#}"),
+                    serde_json::json!({"stage":"retry_policy"}),
+                );
+            }
         };
         let control_validation = {
             let connection = self.store.lock()?;
@@ -1891,11 +1959,19 @@ impl Scheduler {
                 );
             }
         }
-        if crate::workspace::policy_mode(&serde_json::from_str(&policy_json)?)?
-            == crate::domain::WorkspaceMode::MainCheckout
-        {
-            if let Err(error) = validate_borrowed_reservation(&self.store, attempt_id, &policy_json)
-            {
+        if main {
+            let preparation = validate_borrowed_reservation(&self.store, attempt_id, &policy_json)
+                .and_then(|()| {
+                    if !single_agent {
+                        crate::trip::materialize_project_policy(
+                            &self.store,
+                            attempt_id,
+                            &tuple.workspace_path,
+                        )?;
+                    }
+                    Ok(())
+                });
+            if let Err(error) = preparation {
                 return retain_workspace_recovery(
                     &self.store,
                     operation_id,
@@ -1905,110 +1981,54 @@ impl Scheduler {
                     serde_json::json!({"borrowed_checkout_unchanged":true}),
                 );
             }
-            if !single_agent {
-                crate::trip::materialize_project_policy(
-                    &self.store,
-                    attempt_id,
+        } else {
+            let observed = inspect_workspace_tuple(&tuple);
+            let valid_existing = observed
+                .get("repository_identity")
+                .and_then(serde_json::Value::as_str)
+                == Some(tuple.repository_identity.as_str())
+                && observed.get("head").and_then(serde_json::Value::as_str)
+                    == Some(tuple.base_revision.as_str());
+            if !tuple.workspace_path.exists() {
+                if let Err(error) = crate::workspace::create_detached_worktree(
+                    &repository,
                     &tuple.workspace_path,
-                )?;
-            }
-            before_promotion();
-            let promoted = match promote_workspace_reservation(
-                &self.store,
-                workspace_id,
-                attempt_id,
-            ) {
-                Ok(promoted) => promoted,
-                Err(error) => {
+                    &tuple.base_revision,
+                ) {
                     return retain_workspace_recovery(
                         &self.store,
                         operation_id,
                         &request_hash,
                         &tuple,
-                        &format!("Main preparation changed before recovery publication: {error:#}"),
-                        serde_json::json!({"stage":"retry_promotion","error":format!("{error:#}")}),
-                    )
+                        &format!(
+                            "explicit worktree retry could not establish an exact outcome: {error:#}"
+                        ),
+                        serde_json::json!({"stage":"retry_worktree_create","error":format!("{error:#}"),"before":observed}),
+                    );
                 }
-            };
-            let result = OperationResult {
-                operation_id: operation_id.into(),
-                entity_kind: "workspace".into(),
-                entity_id: workspace_id.into(),
-                version: Some(expected_version + i64::from(promoted)),
-                state: "workspace_reservation_recovered".into(),
-                detail: serde_json::json!({"attempt_id":attempt_id,"workspace_path":tuple.workspace_path,"borrowed_checkout_unchanged":true,"fresh_provider_call":false}),
-            };
-            finalize_workspace_recovery_operation(
-                &self.store,
-                operation_id,
-                &request_hash,
-                &result,
-            )?;
-            return Ok(result);
-        }
-        let observed = inspect_workspace_tuple(&tuple);
-        let valid_existing = observed
-            .get("repository_identity")
-            .and_then(serde_json::Value::as_str)
-            == Some(tuple.repository_identity.as_str())
-            && observed.get("head").and_then(serde_json::Value::as_str)
-                == Some(tuple.base_revision.as_str());
-        if !tuple.workspace_path.exists() {
-            if let Err(error) = crate::workspace::create_detached_worktree(
-                &repository,
-                &tuple.workspace_path,
-                &tuple.base_revision,
-            ) {
+            } else if !valid_existing {
                 return retain_workspace_recovery(
                     &self.store,
                     operation_id,
                     &request_hash,
                     &tuple,
-                    &format!(
-                        "explicit worktree retry could not establish an exact outcome: {error:#}"
-                    ),
-                    serde_json::json!({"stage":"retry_worktree_create","error":format!("{error:#}"),"before":observed}),
+                    "the recorded workspace path exists but is not the exact expected worktree",
+                    serde_json::json!({"stage":"retry_existing_worktree_reinspection","observed":observed}),
                 );
             }
-        } else if !valid_existing {
-            return retain_workspace_recovery(
-                &self.store,
-                operation_id,
-                &request_hash,
-                &tuple,
-                "the recorded workspace path exists but is not the exact expected worktree",
-                serde_json::json!({"stage":"retry_existing_worktree_reinspection","observed":observed}),
-            );
-        }
-        if !workspace_path_matches_tuple(&tuple) {
-            return retain_workspace_recovery(
-                &self.store,
-                operation_id,
-                &request_hash,
-                &tuple,
-                "the worktree created by the explicit retry did not match the immutable repository identity and base revision",
-                serde_json::json!({"stage":"retry_postcreate_reinspection","observed":inspect_workspace_tuple(&tuple)}),
-            );
-        }
-        if let Err(error) =
-            crate::workspace::require_no_gitlinks(&tuple.workspace_path, &[&tuple.base_revision])
-        {
-            return retain_workspace_recovery(
-                &self.store,
-                operation_id,
-                &request_hash,
-                &tuple,
-                &format!(
-                    "explicit worktree retry cannot safely prepare this repository: {error:#}"
-                ),
-                serde_json::json!({"stage":"retry_gitlink_inspection","error":format!("{error:#}")}),
-            );
-        }
-        if !single_agent {
-            if let Err(error) = crate::trip::materialize_project_policy(
-                &self.store,
-                &tuple.attempt_id,
+            if !workspace_path_matches_tuple(&tuple) {
+                return retain_workspace_recovery(
+                    &self.store,
+                    operation_id,
+                    &request_hash,
+                    &tuple,
+                    "the worktree created by the explicit retry did not match the immutable repository identity and base revision",
+                    serde_json::json!({"stage":"retry_postcreate_reinspection","observed":inspect_workspace_tuple(&tuple)}),
+                );
+            }
+            if let Err(error) = crate::workspace::require_no_gitlinks(
                 &tuple.workspace_path,
+                &[&tuple.base_revision],
             ) {
                 return retain_workspace_recovery(
                     &self.store,
@@ -2016,45 +2036,50 @@ impl Scheduler {
                     &request_hash,
                     &tuple,
                     &format!(
-                        "explicit worktree retry policy materialization requires recovery: {error:#}"
+                        "explicit worktree retry cannot safely prepare this repository: {error:#}"
                     ),
-                    serde_json::json!({"stage":"retry_policy_materialization","error":format!("{error:#}"),"after":inspect_workspace_tuple(&tuple)}),
+                    serde_json::json!({"stage":"retry_gitlink_inspection","error":format!("{error:#}")}),
                 );
+            }
+            if !single_agent {
+                if let Err(error) = crate::trip::materialize_project_policy(
+                    &self.store,
+                    &tuple.attempt_id,
+                    &tuple.workspace_path,
+                ) {
+                    return retain_workspace_recovery(
+                        &self.store,
+                        operation_id,
+                        &request_hash,
+                        &tuple,
+                        &format!(
+                            "explicit worktree retry policy materialization requires recovery: {error:#}"
+                        ),
+                        serde_json::json!({"stage":"retry_policy_materialization","error":format!("{error:#}"),"after":inspect_workspace_tuple(&tuple)}),
+                    );
+                }
             }
         }
         before_promotion();
-        let promoted = match promote_workspace_reservation(&self.store, workspace_id, attempt_id) {
-            Ok(promoted) => promoted,
-            Err(error) => {
-                return retain_workspace_recovery(
-                    &self.store,
-                    operation_id,
-                    &request_hash,
-                    &tuple,
-                    &format!(
-                        "Workspace preparation changed before recovery publication: {error:#}"
-                    ),
-                    serde_json::json!({"stage":"retry_promotion","error":format!("{error:#}")}),
-                )
-            }
+        let detail = if main {
+            serde_json::json!({"attempt_id":attempt_id,"workspace_path":tuple.workspace_path,
+                "borrowed_checkout_unchanged":true,"fresh_provider_call":false})
+        } else {
+            serde_json::json!({"attempt_id":attempt_id,"task_id":task_id,
+                "workspace_path":tuple.workspace_path.to_string_lossy(),
+                "worktree_deleted":false,"fresh_provider_call":false})
         };
-        let result = OperationResult {
-            operation_id: operation_id.to_owned(),
-            entity_kind: "workspace".to_owned(),
-            entity_id: workspace_id.to_owned(),
-            version: Some(expected_version + i64::from(promoted)),
-            state: if promoted {
-                "workspace_reservation_recovered".to_owned()
-            } else {
-                "workspace_reservation_already_reconciled".to_owned()
-            },
-            detail: serde_json::json!({
-                "attempt_id":attempt_id,"task_id":task_id,"workspace_path":tuple.workspace_path.to_string_lossy(),
-                "worktree_deleted":false,"fresh_provider_call":false,
-            }),
-        };
-        finalize_workspace_recovery_operation(&self.store, operation_id, &request_hash, &result)?;
-        Ok(result)
+        match publish_workspace_recovery(&self.store, operation_id, &request_hash, &tuple, detail) {
+            Ok(result) => Ok(result),
+            Err(error) => retain_workspace_recovery(
+                &self.store,
+                operation_id,
+                &request_hash,
+                &tuple,
+                &format!("Workspace preparation changed before recovery publication: {error:#}"),
+                serde_json::json!({"stage":"retry_promotion","error":format!("{error:#}")}),
+            ),
+        }
     }
 
     pub(crate) fn cancel_workspace_reservation(
@@ -2324,23 +2349,60 @@ fn reserve_workspace_recovery_operation(
     Ok(Some(tuple))
 }
 
-fn finalize_workspace_recovery_operation(
+fn publish_workspace_recovery(
     store: &Store,
     operation_id: &str,
     request_hash: &str,
-    result: &OperationResult,
-) -> Result<()> {
+    tuple: &WorkspaceRecoveryTuple,
+    detail: serde_json::Value,
+) -> Result<OperationResult> {
+    let prepared = prepare_workspace_promotion(store, &tuple.workspace_id, &tuple.attempt_id)?;
+    let now = Utc::now().to_rfc3339();
     let mut connection = store.lock()?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if workspace_recovery_tuple_in(
+        &transaction,
+        &tuple.task_id,
+        &tuple.attempt_id,
+        &tuple.workspace_id,
+        tuple.task_version,
+    )?
+    .as_ref()
+        != Some(tuple)
+    {
+        bail!("workspace recovery tuple is stale or terminal")
+    }
+    if !promote_workspace_reservation_in(
+        &transaction,
+        &tuple.workspace_id,
+        &tuple.attempt_id,
+        &prepared,
+        &now,
+    )? {
+        bail!("workspace reservation did not promote")
+    }
+    let version = transaction.query_row(
+        "SELECT version FROM tasks WHERE id=?1",
+        params![tuple.task_id],
+        |row| row.get(0),
+    )?;
+    let result = OperationResult {
+        operation_id: operation_id.into(),
+        entity_kind: "workspace".into(),
+        entity_id: tuple.workspace_id.clone(),
+        version: Some(version),
+        state: "workspace_reservation_recovered".into(),
+        detail,
+    };
     finalize_workspace_recovery_operation_in(
         &transaction,
         operation_id,
         request_hash,
-        result,
-        &Utc::now().to_rfc3339(),
+        &result,
+        &now,
     )?;
     transaction.commit()?;
-    Ok(())
+    Ok(result)
 }
 
 fn finalize_workspace_recovery_operation_in(
@@ -2352,7 +2414,8 @@ fn finalize_workspace_recovery_operation_in(
 ) -> Result<()> {
     let changed = transaction.execute(
         "UPDATE operation_receipts SET result_json=?1 WHERE operation_id=?2
-         AND actor_key='human_control' AND operation_kind='workspace_recovery' AND request_hash=?3",
+         AND actor_key='human_control' AND operation_kind='workspace_recovery' AND request_hash=?3
+         AND json_extract(result_json,'$.state')='workspace_recovery_reserved'",
         params![serde_json::to_string(result)?, operation_id, request_hash],
     )?;
     if changed != 1 {
@@ -2603,6 +2666,75 @@ pub(crate) fn record_workspace_reservation_recovery_in(
     Ok(())
 }
 
+fn local_workspace_recovery_error(error: anyhow::Error) -> Result<anyhow::Error> {
+    if error.chain().any(|cause| {
+        cause
+            .downcast_ref::<rusqlite::Error>()
+            .is_some_and(|error| {
+                !matches!(error, rusqlite::Error::QueryReturnedNoRows)
+                    && error.sqlite_error_code() != Some(rusqlite::ErrorCode::ConstraintViolation)
+            })
+    }) {
+        return Err(
+            error.context("Workspace startup reconciliation could not use the state database")
+        );
+    }
+    Ok(error)
+}
+
+fn fence_workspace_without_claim(store: &Store, attempt: &str, workspace: &str) -> Result<bool> {
+    let mut connection = store.lock()?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task: Option<String> = tx
+        .query_row(
+            "SELECT a.task_id FROM attempts a JOIN workspaces w ON w.attempt_id=a.id
+             JOIN tasks t ON t.id=a.task_id
+             WHERE a.id=?1 AND w.id=?2 AND a.status NOT IN ('cancelled','done','failed')
+               AND t.lifecycle NOT IN ('done','cancelled')
+               AND NOT EXISTS(SELECT 1 FROM claims WHERE attempt_id=a.id)",
+            params![attempt, workspace],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(task) = task else {
+        return Ok(false);
+    };
+    let now = Utc::now().to_rfc3339();
+    tx.execute(
+        "UPDATE workspaces SET state='recovery_required',updated_at=?1
+         WHERE id=?2 AND state!='recovery_required'",
+        params![now, workspace],
+    )?;
+    tx.execute(
+        "UPDATE attempts SET status='needs_recovery',updated_at=?1
+         WHERE id=?2 AND status!='needs_recovery'",
+        params![now, attempt],
+    )?;
+    tx.execute(
+        "UPDATE tasks SET attention='needs_recovery',version=version+1,updated_at=?1
+         WHERE id=?2 AND attention!='needs_recovery'",
+        params![now, task],
+    )?;
+    let recorded = tx.execute(
+        "INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
+         SELECT ?1,?1,'service','workspace.reservation.missing_claim','workspace',?2,
+                json_object('attempt_id',?3,'task_id',?4,'reason','Workspace reservation has no required claim'),?5
+         WHERE NOT EXISTS(SELECT 1 FROM audit_events
+           WHERE event_code='workspace.reservation.missing_claim' AND entity_kind='workspace' AND entity_id=?2)",
+        params![uuid::Uuid::new_v4().to_string(), workspace, attempt, task, now],
+    )?;
+    tx.commit()?;
+    if recorded == 1 {
+        tracing::error!(
+            workspace_id = %workspace,
+            attempt_id = %attempt,
+            task_id = %task,
+            "Workspace reservation fenced because its claim is missing"
+        );
+    }
+    Ok(true)
+}
+
 fn validate_borrowed_reservation(store: &Store, attempt: &str, policy_json: &str) -> Result<()> {
     let policy: serde_json::Value = serde_json::from_str(policy_json)?;
     let (task, path, repository, base, baseline): (String, String, String, String, String) = {
@@ -2652,8 +2784,6 @@ fn validate_workspace_recovery_policy(
     attempt_id: &str,
     policy_json: &str,
 ) -> Result<()> {
-    // Recovery proves workspace ownership, not permission to override a Cancel.
-    // Promotion repeats this check while holding its publication transaction.
     require_workspace_recovery_without_cancellation(connection, attempt_id)?;
     match crate::workflow::attempt_family(connection, attempt_id)? {
         crate::domain::WorkflowFamily::Trip => {
@@ -2661,46 +2791,103 @@ fn validate_workspace_recovery_policy(
             Ok(())
         }
         crate::domain::WorkflowFamily::SingleAgent => {
-            let (task_id, path, repository_path, identity, base): (
-                String,
-                String,
-                String,
-                String,
-                String,
-            ) = connection.query_row(
-                "SELECT a.task_id,w.path,p.repository_path,w.repository_identity,w.base_revision
-                 FROM attempts a JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
-                 JOIN workspaces w ON w.attempt_id=a.id WHERE a.id=?1",
+            let task_id: String = connection.query_row(
+                "SELECT task_id FROM attempts WHERE id=?1",
                 params![attempt_id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                },
+                |row| row.get(0),
             )?;
-            let policy: serde_json::Value = serde_json::from_str(policy_json)?;
-            crate::workflow::validate_workspace_checkout(connection, &task_id, &policy)?;
-            crate::workflow::require_single_agent_workspace_recovery(connection, attempt_id)?;
-            let repository = crate::workspace::inspect(Path::new(&repository_path))?;
-            let workspace = crate::workspace::inspect(Path::new(&path))?;
-            if repository.identity != identity
-                || repository.head != base
-                || workspace.identity != identity
-                || workspace.head != base
-                || workspace.root != Path::new(&path).canonicalize()?
-                || (crate::workspace::policy_mode(&policy)?
-                    == crate::domain::WorkspaceMode::IsolatedWorktree
-                    && workspace.root == repository.root)
-            {
-                bail!("Single agent recovery requires its exact repository, starting revision and separate isolated worktree")
-            }
+            crate::workflow::validate_workspace_checkout(
+                connection,
+                &task_id,
+                &serde_json::from_str(policy_json)?,
+            )?;
+            crate::workflow::require_single_agent_workspace_recovery_state(connection, attempt_id)?;
             Ok(())
         }
     }
+}
+
+#[derive(PartialEq, Eq)]
+struct WorkspacePromotionIdentity {
+    path: PathBuf,
+    repository_path: PathBuf,
+    identity: String,
+    base: String,
+}
+
+fn single_agent_promotion_identity(
+    connection: &Connection,
+    attempt_id: &str,
+    workspace_id: &str,
+) -> Result<Option<WorkspacePromotionIdentity>> {
+    if crate::workflow::attempt_family(connection, attempt_id)?
+        != crate::domain::WorkflowFamily::SingleAgent
+    {
+        return Ok(None);
+    }
+    Ok(Some(connection.query_row(
+        "SELECT w.path,p.repository_path,w.repository_identity,w.base_revision
+         FROM attempts a JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
+         JOIN workspaces w ON w.attempt_id=a.id WHERE a.id=?1 AND w.id=?2",
+        params![attempt_id, workspace_id],
+        |row| {
+            Ok(WorkspacePromotionIdentity {
+                path: row.get::<_, String>(0)?.into(),
+                repository_path: row.get::<_, String>(1)?.into(),
+                identity: row.get(2)?,
+                base: row.get(3)?,
+            })
+        },
+    )?))
+}
+
+struct PreparedWorkspacePromotion {
+    policy_json: String,
+    main: bool,
+    single_agent_identity: Option<WorkspacePromotionIdentity>,
+}
+
+fn prepare_workspace_promotion(
+    store: &Store,
+    workspace_id: &str,
+    attempt_id: &str,
+) -> Result<PreparedWorkspacePromotion> {
+    let (policy_json, single_agent_identity) = {
+        let connection = store.lock()?;
+        let policy_json: String = connection.query_row(
+            "SELECT policy_json FROM workspaces WHERE id=?1 AND attempt_id=?2",
+            params![workspace_id, attempt_id],
+            |row| row.get(0),
+        )?;
+        let identity = single_agent_promotion_identity(&connection, attempt_id, workspace_id)?;
+        if identity.is_some() {
+            crate::workflow::require_single_agent_workspace_recovery(&connection, attempt_id)?;
+        }
+        (policy_json, identity)
+    };
+    let main = crate::workspace::policy_mode(&serde_json::from_str(&policy_json)?)?
+        == crate::domain::WorkspaceMode::MainCheckout;
+    if main {
+        validate_borrowed_reservation(store, attempt_id, &policy_json)?;
+    }
+    if let Some(binding) = &single_agent_identity {
+        let repository = crate::workspace::inspect(&binding.repository_path)?;
+        let workspace = crate::workspace::inspect(&binding.path)?;
+        if repository.identity != binding.identity
+            || repository.head != binding.base
+            || workspace.identity != binding.identity
+            || workspace.head != binding.base
+            || workspace.root != binding.path.canonicalize()?
+            || (!main && workspace.root == repository.root)
+        {
+            bail!("Single agent recovery requires its exact repository, starting revision and separate isolated worktree")
+        }
+    }
+    Ok(PreparedWorkspacePromotion {
+        policy_json,
+        main,
+        single_agent_identity,
+    })
 }
 
 pub(crate) fn promote_workspace_reservation(
@@ -2708,19 +2895,27 @@ pub(crate) fn promote_workspace_reservation(
     workspace_id: &str,
     attempt_id: &str,
 ) -> Result<bool> {
-    let prepared_policy: String = store.lock()?.query_row(
-        "SELECT policy_json FROM workspaces WHERE id=?1 AND attempt_id=?2",
-        params![workspace_id, attempt_id],
-        |row| row.get(0),
-    )?;
-    let main = crate::workspace::policy_mode(&serde_json::from_str(&prepared_policy)?)?
-        == crate::domain::WorkspaceMode::MainCheckout;
-    if main {
-        validate_borrowed_reservation(store, attempt_id, &prepared_policy)?;
-    }
-    let now = Utc::now().to_rfc3339();
+    let prepared = prepare_workspace_promotion(store, workspace_id, attempt_id)?;
     let mut connection = store.lock()?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let promoted = promote_workspace_reservation_in(
+        &transaction,
+        workspace_id,
+        attempt_id,
+        &prepared,
+        &Utc::now().to_rfc3339(),
+    )?;
+    transaction.commit()?;
+    Ok(promoted)
+}
+
+fn promote_workspace_reservation_in(
+    transaction: &rusqlite::Transaction<'_>,
+    workspace_id: &str,
+    attempt_id: &str,
+    prepared: &PreparedWorkspacePromotion,
+    now: &str,
+) -> Result<bool> {
     let (task_id, lifecycle, policy_json, workspace_state, attempt_status): (
         String,
         String,
@@ -2749,13 +2944,16 @@ pub(crate) fn promote_workspace_reservation(
         )
         .optional()?
         .ok_or_else(|| anyhow!("workspace recovery tuple is stale or terminal"))?;
-    validate_workspace_recovery_policy(&transaction, attempt_id, &policy_json)?;
-    if main {
-        if policy_json != prepared_policy {
-            bail!("Main preparation policy changed before recovery publication")
-        }
+    if policy_json != prepared.policy_json
+        || single_agent_promotion_identity(transaction, attempt_id, workspace_id)?
+            != prepared.single_agent_identity
+    {
+        bail!("workspace policy or identity changed before recovery publication")
+    }
+    validate_workspace_recovery_policy(transaction, attempt_id, &policy_json)?;
+    if prepared.main {
         crate::workflow::validate_workspace_checkout(
-            &transaction,
+            transaction,
             &task_id,
             &serde_json::from_str(&policy_json)?,
         )?;
@@ -2765,7 +2963,7 @@ pub(crate) fn promote_workspace_reservation(
         .and_then(|value| value.get("validation").and_then(serde_json::Value::as_bool))
         == Some(true)
         || lifecycle == "validation"
-        || !crate::workflow::workspace_automatic_dispatch_allowed(&transaction, attempt_id)?;
+        || !crate::workflow::workspace_automatic_dispatch_allowed(transaction, attempt_id)?;
     let workspace_changed = transaction.execute(
         "UPDATE workspaces SET state='ready',updated_at=?1 WHERE id=?2 AND attempt_id=?3
            AND (state IN ('reserved','unknown','recovery_required')
@@ -2779,7 +2977,6 @@ pub(crate) fn promote_workspace_reservation(
         ],
     )?;
     if workspace_changed != 1 {
-        transaction.commit()?;
         return Ok(false);
     }
     let claim_changed = transaction.execute(
@@ -2806,6 +3003,5 @@ pub(crate) fn promote_workspace_reservation(
            AND json_extract(detail_json,'$.workspace_id')=?3",
         params![now, attempt_id, workspace_id],
     )?;
-    transaction.commit()?;
     Ok(true)
 }

@@ -1,9 +1,11 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+#[cfg(test)]
 use std::process::Command;
 
 const FILE_LIMIT: u64 = 10 * 1024 * 1024;
@@ -113,11 +115,11 @@ pub fn capture(
             if metadata.len() > FILE_LIMIT {
                 bail!("snapshot file exceeds 10 MiB: {relative}")
             }
-            total += metadata.len();
+            let bytes = read_snapshot_file(&source)?;
+            total += bytes.len() as u64;
             if total > SNAPSHOT_LIMIT {
                 bail!("snapshot exceeds 100 MiB bound")
             }
-            let bytes = std::fs::read(&source)?;
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -131,7 +133,7 @@ pub fn capture(
                 kind: "file".into(),
                 hash: Some(hex::encode(Sha256::digest(&bytes))),
                 mode: metadata.mode(),
-                bytes: metadata.len(),
+                bytes: bytes.len() as u64,
                 symlink_target: None,
                 deleted: false,
             });
@@ -199,7 +201,7 @@ pub fn materialize(
         }
         match entry.kind.as_str() {
             "file" => {
-                let bytes = std::fs::read(&source)?;
+                let bytes = read_snapshot_file(&source)?;
                 if Some(hex::encode(Sha256::digest(&bytes))) != entry.hash {
                     bail!("snapshot content hash mismatch for {}", entry.path)
                 }
@@ -273,9 +275,7 @@ pub(crate) fn require_artifacts_excluded(worktree: &Path, artifacts: &Path) -> R
     let contains_eligible_paths = snapshot_paths(worktree)?
         .iter()
         .any(|path| Path::new(path).starts_with(relative));
-    let ignored = Command::new("git")
-        .arg("-C")
-        .arg(worktree)
+    let ignored = crate::workspace::workspace_git_command(worktree)?
         .args(["check-ignore", "--no-index", "--quiet", "--"])
         .arg(format!("{}/", relative.to_string_lossy()))
         .status()?
@@ -324,23 +324,33 @@ pub fn verify_integration(
     for path in &candidate_changes {
         validate_relative(path)?;
     }
-    let mut changed = Vec::new();
-    for entry in &manifest.entries {
-        // Matching the base outside candidate changes means it also matches candidate HEAD,
-        // so the integration may legitimately alter it independently.
-        if !candidate_changes.contains(&entry.path) {
-            let base = commit_entry(repository, original_base, &entry.path)?;
-            if entry_matches_commit(entry, base.as_ref()) {
-                continue;
-            }
-        }
-        let integrated = commit_entry(repository, commit, &entry.path)?;
-        if !entry_matches_commit(entry, integrated.as_ref()) {
+    let base = commit_entries(
+        repository,
+        original_base,
+        manifest
+            .entries
+            .iter()
+            .filter(|entry| !candidate_changes.contains(&entry.path)),
+    )?;
+    // An integration may independently alter paths unchanged by the candidate.
+    let changed = manifest
+        .entries
+        .iter()
+        .filter(|entry| {
+            candidate_changes.contains(&entry.path)
+                || !entry_matches_commit(entry, base.get(entry.path.as_str()))
+        })
+        .collect::<Vec<_>>();
+    let integrated = commit_entries(repository, commit, changed.iter().copied())?;
+    for entry in &changed {
+        if !entry_matches_commit(entry, integrated.get(entry.path.as_str())) {
             bail!("integration content/mode/type mismatch for {}", entry.path)
         }
-        changed.push(entry.path.clone());
     }
-    Ok(changed)
+    Ok(changed
+        .into_iter()
+        .map(|entry| entry.path.clone())
+        .collect())
 }
 
 pub fn clean_candidate_commit(
@@ -352,9 +362,9 @@ pub fn clean_candidate_commit(
         return Ok(None);
     }
     crate::workspace::require_no_gitlinks(&repository.root, &[original_base(manifest), head])?;
+    let observed = commit_entries(repository, head, &manifest.entries)?;
     for entry in &manifest.entries {
-        let observed = commit_entry(repository, head, &entry.path)?;
-        if !entry_matches_commit(entry, observed.as_ref()) {
+        if !entry_matches_commit(entry, observed.get(entry.path.as_str())) {
             return Ok(None);
         }
     }
@@ -398,7 +408,6 @@ pub fn verify_materialized(manifest: &SnapshotManifest, worktree: &Path) -> Resu
     Ok(actual_paths == expected_paths)
 }
 
-#[derive(Clone)]
 struct CommitEntry {
     kind: String,
     hash: Option<String>,
@@ -406,63 +415,105 @@ struct CommitEntry {
     symlink_target: Option<String>,
 }
 
-fn commit_entry(
+fn commit_entries<'a>(
     repository: &crate::workspace::RepositoryInfo,
     commit: &str,
-    path: &str,
-) -> Result<Option<CommitEntry>> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(&repository.root)
-        .args(["ls-tree", commit, "--", path])
+    entries: impl IntoIterator<Item = &'a SnapshotEntry>,
+) -> Result<BTreeMap<&'a str, CommitEntry>> {
+    let paths = entries
+        .into_iter()
+        .map(|entry| {
+            validate_relative(&entry.path)?;
+            Ok((entry.path.as_bytes(), entry.path.as_str()))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    if paths.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let output = crate::workspace::workspace_git_command(&repository.root)?
+        .args(["-c", "core.quotePath=false", "ls-tree", "-r", "-z", commit])
         .output()?;
     if !output.status.success() {
-        bail!("git ls-tree failed for {path}")
+        bail!("git ls-tree failed for {commit}")
     }
-    let line = String::from_utf8(output.stdout)?.trim().to_owned();
-    if line.is_empty() {
-        return Ok(None);
+    let mut matched = Vec::new();
+    for line in output
+        .stdout
+        .split(|&byte| byte == 0)
+        .filter(|row| !row.is_empty())
+    {
+        let separator = line
+            .iter()
+            .position(|&byte| byte == b'\t')
+            .context("malformed git tree entry")?;
+        let Some(&path) = paths.get(&line[separator + 1..]) else {
+            continue;
+        };
+        let mut fields = std::str::from_utf8(&line[..separator])?.split_whitespace();
+        let (Some(mode), Some("blob"), Some(oid), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            bail!("unsupported git tree entry for {path}")
+        };
+        if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            bail!("invalid git object identity for {path}")
+        }
+        matched.push((path, u32::from_str_radix(mode, 8)?, oid));
     }
-    let metadata = line
-        .split('\t')
-        .next()
-        .context("malformed git tree entry")?;
-    let fields = metadata.split_whitespace().collect::<Vec<_>>();
-    if fields.len() != 3 {
-        bail!("malformed git tree entry")
+    if matched.is_empty() {
+        return Ok(BTreeMap::new());
     }
-    // Git directories are containers, not snapshot leaves. A former file at
-    // this path is deleted even when new files now live below the same name.
-    if fields[1] == "tree" {
-        return Ok(None);
+    let objects = matched
+        .iter()
+        .map(|&(path, _, oid)| (oid, path))
+        .collect::<Vec<_>>();
+    let blobs = crate::workspace::snapshot_blobs(
+        &repository.root,
+        &objects,
+        FILE_LIMIT as usize,
+        SNAPSHOT_LIMIT as usize,
+    )?;
+    matched
+        .into_iter()
+        .zip(blobs)
+        .map(|((path, mode, _), blob)| {
+            let blob = blob.with_context(|| format!("missing git blob for {path}"))?;
+            let symlink = mode == 0o120000;
+            let (kind, hash, symlink_target) = if symlink {
+                ("symlink", None, Some(String::from_utf8(blob)?))
+            } else {
+                ("file", Some(hex::encode(Sha256::digest(blob))), None)
+            };
+            Ok((
+                path,
+                CommitEntry {
+                    kind: kind.into(),
+                    hash,
+                    mode,
+                    symlink_target,
+                },
+            ))
+        })
+        .collect()
+}
+
+fn read_snapshot_file(path: &Path) -> Result<Vec<u8>> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        bail!(
+            "snapshot rejects unsupported filesystem object {}",
+            path.display()
+        )
     }
-    let mode = u32::from_str_radix(fields[0], 8)?;
-    let blob = Command::new("git")
-        .arg("-C")
-        .arg(&repository.root)
-        .args(["show", &format!("{commit}:{path}")])
-        .output()?;
-    if !blob.status.success() {
-        bail!("read git blob failed for {path}")
+    let mut bytes = Vec::new();
+    file.take(FILE_LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > FILE_LIMIT {
+        bail!("snapshot file exceeds 10 MiB: {}", path.display())
     }
-    if blob.stdout.len() as u64 > FILE_LIMIT {
-        bail!("integration blob exceeds 10 MiB: {path}")
-    }
-    if fields[0] == "120000" {
-        Ok(Some(CommitEntry {
-            kind: "symlink".into(),
-            hash: None,
-            mode,
-            symlink_target: Some(String::from_utf8(blob.stdout)?),
-        }))
-    } else {
-        Ok(Some(CommitEntry {
-            kind: "file".into(),
-            hash: Some(hex::encode(Sha256::digest(blob.stdout))),
-            mode,
-            symlink_target: None,
-        }))
-    }
+    Ok(bytes)
 }
 
 fn entry_matches_commit(entry: &SnapshotEntry, observed: Option<&CommitEntry>) -> bool {
@@ -495,7 +546,7 @@ fn entry_matches_path(entry: &SnapshotEntry, root: &Path) -> Result<bool> {
     if !metadata.is_file() || entry.kind != "file" {
         return Ok(false);
     }
-    let bytes = std::fs::read(path)?;
+    let bytes = read_snapshot_file(&path)?;
     Ok(Some(hex::encode(Sha256::digest(bytes))) == entry.hash
         && (metadata.mode() & 0o777) == (entry.mode & 0o777))
 }
@@ -540,9 +591,8 @@ fn snapshot_paths(worktree: &Path) -> Result<BTreeSet<String>> {
 }
 
 fn git_paths(directory: &Path, args: &[&str], purpose: &str) -> Result<BTreeSet<String>> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(directory)
+    let output = crate::workspace::workspace_git_command(directory)?
+        .args(["-c", "core.quotePath=false"])
         .args(args)
         .output()?;
     if !output.status.success() {
@@ -619,6 +669,125 @@ mod gitlink_tests {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    #[test]
+    fn integration_verification_ignores_unrelated_non_utf8_tree_path() -> Result<()> {
+        use std::io::Write;
+        use std::os::unix::ffi::OsStrExt;
+        use std::process::Stdio;
+
+        let root =
+            std::env::temp_dir().join(format!("llmrelay-snapshot-path-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root)?;
+        git(&root, &["init", "-q"]);
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for key in ["user.name", "user.email"] {
+            git(&root, &["config", key, &git(source, &["config", key])]);
+        }
+        std::fs::write(root.join("tracked.txt"), b"base")?;
+        git(&root, &["add", "tracked.txt"]);
+        git(&root, &["commit", "-qm", "Seed snapshot path fixture"]);
+        let repository = crate::workspace::inspect(&root)?;
+        std::fs::write(root.join("tracked.txt"), b"candidate")?;
+        let destination = root.join(".git").join("fixture-snapshot");
+        let (manifest, _) = capture(&repository, &root, &destination)?;
+        git(&root, &["add", "tracked.txt"]);
+        let object = git(&root, &["rev-parse", ":tracked.txt"]);
+        let unrelated = std::ffi::OsStr::from_bytes(b"unrelated-\xff.txt");
+        // Feed raw index bytes so the fixture works on filesystems that reject such names.
+        let mut update = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["update-index", "-z", "--index-info"])
+            .stdin(Stdio::piped())
+            .spawn()?;
+        {
+            let mut input = update
+                .stdin
+                .take()
+                .context("fixture Git index input missing")?;
+            write!(input, "100644 {object}\t")?;
+            input.write_all(unrelated.as_bytes())?;
+            input.write_all(b"\0")?;
+        }
+        assert!(update.wait()?.success());
+        let raw_tree = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["ls-files", "-z"])
+            .output()?;
+        assert!(raw_tree.status.success());
+        assert!(raw_tree
+            .stdout
+            .split(|&byte| byte == 0)
+            .any(|path| path == unrelated.as_bytes()));
+        git(
+            &root,
+            &["commit", "-qm", "Integrate with an unrelated raw path"],
+        );
+        let integration = git(&root, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            verify_integration(&repository, &manifest, &integration)?,
+            vec!["tracked.txt"]
+        );
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn batched_snapshot_bounds_blobs_and_keeps_symlinks_across_long_path_lists() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("llmrelay-snapshot-batch-{}", uuid::Uuid::new_v4()));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo)?;
+        git(&repo, &["init", "-q"]);
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for key in ["user.name", "user.email"] {
+            git(&repo, &["config", key, &git(source, &["config", key])]);
+        }
+        let paths = (0..400)
+            .map(|n| format!("{n:03}-{}.txt", "long".repeat(40)))
+            .collect::<Vec<_>>();
+        for path in &paths {
+            std::fs::write(repo.join(path), b"content")?;
+        }
+        std::fs::write(repo.join("é name"), b"target")?;
+        std::os::unix::fs::symlink("é name", repo.join("link"))?;
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "Create batched snapshot fixture"]);
+        let repository = crate::workspace::inspect(&repo)?;
+        let (manifest, _) = capture(&repository, &repo, &root.join("snapshot"))?;
+        assert_eq!(manifest.entries.len(), 402);
+        assert_eq!(
+            clean_candidate_commit(&repository, &manifest)?,
+            Some(repository.head.clone())
+        );
+        let paths = paths.iter().map(String::as_str).collect::<Vec<_>>();
+        let files = crate::workspace::committed_files(&repo, &repository.head, &paths)?;
+        assert_eq!(files.len(), paths.len());
+        assert!(files
+            .iter()
+            .all(|bytes| bytes.as_deref() == Some(b"content")));
+        assert!(read_snapshot_file(&repo.join("link")).is_err());
+
+        let oversized = repo.join("é name");
+        std::fs::File::create(&oversized)?.set_len(FILE_LIMIT + 1)?;
+        assert!(read_snapshot_file(&oversized)
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds 10 MiB"));
+        git(&repo, &["add", "--", "é name"]);
+        git(&repo, &["commit", "-qm", "Save oversized snapshot blob"]);
+        let newer = crate::workspace::inspect(&repo)?;
+        let error = commit_entries(&newer, &newer.head, &manifest.entries)
+            .err()
+            .context("oversized Git blob unexpectedly accepted")?;
+        assert!(error
+            .to_string()
+            .contains("integration blob exceeds 10 MiB"));
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

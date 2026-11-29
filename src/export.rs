@@ -1,4 +1,4 @@
-use crate::config::{atomic_write, InstancePaths};
+use crate::config::{atomic_write_mode, InstancePaths};
 use crate::diagnostics::{sanitize_value, DiagnosticSink};
 use crate::store::Store;
 use anyhow::{bail, Context, Result};
@@ -33,7 +33,7 @@ pub fn export_sanitized(paths: &InstancePaths, output: &Path) -> Result<serde_js
         ("diagnostics.json", serde_json::to_vec_pretty(&diagnostics)?),
     ];
     let archive = stored_zip(&entries)?;
-    atomic_write(&destination, &archive)?;
+    atomic_write_mode(&destination, &archive, Some(0o600))?;
     Ok(serde_json::json!({"output":output,"bytes":archive.len(),"manifest":manifest}))
 }
 
@@ -252,6 +252,7 @@ fn sanitize_state(value: serde_json::Value) -> serde_json::Value {
                         let omitted = [
                             "acceptance_criteria",
                             "acceptance_coverage",
+                            "account_identity",
                             // These payloads accept authored extension fields. Their
                             // surrounding DTOs retain the diagnostic IDs and hashes.
                             "adapters",
@@ -714,6 +715,37 @@ mod tests {
                 "root-safe"
             );
             assert_eq!(sanitize_state(state.clone()), state);
+        }
+    }
+
+    #[test]
+    fn sanitized_exports_omit_provider_account_identity() {
+        let data = serde_json::json!({
+            "provider": "codex",
+            "account_identity": "private@example.invalid",
+            "nested": [{"account_identity": "another identity", "status": "signed_in"}]
+        });
+        let state = sanitize_state(data.clone());
+        let omitted = "[OMITTED FROM SANITIZED EXPORT]";
+        assert_eq!(
+            state,
+            serde_json::json!({
+                "provider":"codex",
+                "account_identity":omitted,
+                "nested":[{"account_identity":omitted,"status":"signed_in"}]
+            })
+        );
+        let events = sanitize_diagnostics(vec![serde_json::json!({
+            "event_code":"provider.fixture","account_identity":data["account_identity"],"detail":data
+        })]);
+        assert_eq!(
+            events,
+            serde_json::json!([{"event_code":"provider.fixture","detail":{}}])
+        );
+        for exported in [state, events] {
+            let serialized = serde_json::to_string(&exported).unwrap();
+            assert!(!serialized.contains("private@example.invalid"));
+            assert!(!serialized.contains("another identity"));
         }
     }
 

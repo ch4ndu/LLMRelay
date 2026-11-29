@@ -384,14 +384,23 @@ struct PendingCapture {
     stdout: Option<PipeCapture<ChildStdout>>,
     stderr: Option<PipeCapture<ChildStderr>>,
     completion_error: Option<String>,
+    unpersisted_processes: Vec<ProcessInfo>,
 }
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct ProcessInfo {
     pid: u32,
     ppid: u32,
     pgid: i32,
     start: String,
 }
+#[derive(Debug, thiserror::Error)]
+#[error("persist check process observations")]
+struct CheckObservationWriteFailed {
+    #[source]
+    source: anyhow::Error,
+    processes: Vec<ProcessInfo>,
+}
+
 struct Captured {
     text: String,
     truncated: bool,
@@ -443,18 +452,18 @@ impl CheckService {
         if operation_id.trim().is_empty() {
             bail!("operation_id is required")
         }
-        if let Some(existing) =
-            self.store
-                .browser_launch_receipt(operation_id, "check_run", &request_hash)?
-        {
-            return Ok(existing);
-        }
         let receipt = BrowserLaunchReceipt {
             operation_id,
             operation_kind: "check_run",
             input_hash: &request_hash,
             entity_id: check_id,
         };
+        if let Some(existing) =
+            self.store
+                .browser_launch_receipt(operation_id, "check_run", &request_hash)?
+        {
+            return self.replay_browser_check_receipt(receipt, existing);
+        }
         match self.run_selected_inner(attempt, check_id, true, Some(receipt)) {
             Ok(BrowserCheckRun::Started(result)) => {
                 self.store.finalize_browser_launch_receipt(
@@ -466,7 +475,9 @@ impl CheckService {
                 )?;
                 Ok(result)
             }
-            Ok(BrowserCheckRun::Existing(existing)) => Ok(existing),
+            Ok(BrowserCheckRun::Existing(existing)) => {
+                self.replay_browser_check_receipt(receipt, existing)
+            }
             Err(error) => {
                 match self.store.browser_launch_receipt(
                     receipt.operation_id,
@@ -486,7 +497,7 @@ impl CheckService {
                         )?;
                         Err(error)
                     }
-                    Some(existing) => Ok(existing),
+                    Some(existing) => self.replay_browser_check_receipt(receipt, existing),
                     None => {
                         self.store.reject_browser_launch_without_reservation(
                             receipt.operation_id,
@@ -500,6 +511,28 @@ impl CheckService {
                 }
             }
         }
+    }
+
+    fn replay_browser_check_receipt(
+        &self,
+        request: BrowserLaunchReceipt<'_>,
+        mut existing: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        if existing["state"].as_str() == Some("rejected") {
+            let proven_nondelivery = existing["proven_nondelivery"].as_bool() == Some(true)
+                || self.store.lock()?.query_row(
+                    "SELECT COALESCE(json_extract(detail_json,'$.authority.preflight_rejected'),0)
+                     FROM audit_events WHERE operation_id=?1 AND event_code='browser.launch.reserved'
+                       AND json_extract(detail_json,'$.operation_kind')=?2
+                       AND json_extract(detail_json,'$.input_hash')=?3
+                     ORDER BY rowid DESC LIMIT 1",
+                    params![request.operation_id, request.operation_kind, request.input_hash],
+                    |row| row.get::<_, bool>(0),
+                ).optional()?.unwrap_or(false);
+            existing["operation_id"] = request.operation_id.into();
+            existing["proven_nondelivery"] = proven_nondelivery.into();
+        }
+        Ok(existing)
     }
 
     fn run_selected_inner(
@@ -810,7 +843,11 @@ impl CheckService {
             }).to_string()])?;
         tx.commit()?;
         // Keep Store serialization through adjacent PID checks and signals; restore cannot replace this binding.
+        let mut signal_error = None;
         for process in live {
+            if Instant::now() >= inspection_deadline {
+                bail!("scheduled check process signalling inspection deadline elapsed")
+            }
             let current: bool = connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM check_runs c JOIN attempts run ON run.id=c.attempt_id
                  JOIN recipe_schedule_fires f ON f.task_id=run.task_id
@@ -823,13 +860,15 @@ impl CheckService {
             if !current {
                 bail!("Scheduled check binding changed before signalling")
             }
-            self.signal_processes(
+            if let Err(error) = self.signal_processes(
                 std::slice::from_ref(process),
                 libc::SIGKILL,
                 inspection_deadline,
-            )?;
+            ) {
+                signal_error.get_or_insert(error);
+            }
         }
-        Ok(())
+        signal_error.map_or(Ok(()), Err)
     }
 
     pub fn selected_authorized(&self, attempt: &str, check_id: &str) -> Result<bool> {
@@ -957,7 +996,7 @@ impl CheckService {
                         pgid,
                         None,
                         error,
-                        schedule_limit.is_some(),
+                        schedule_limit.as_ref(),
                     )
                     .map(BrowserCheckRun::Started)
             }
@@ -987,7 +1026,7 @@ impl CheckService {
                         pgid,
                         Some(&start),
                         anyhow!("check disappeared before its generation anchor was durable"),
-                        schedule_limit.is_some(),
+                        schedule_limit.as_ref(),
                     )
                     .map(BrowserCheckRun::Started)
             }
@@ -1001,7 +1040,7 @@ impl CheckService {
                         pgid,
                         Some(&start),
                         error,
-                        schedule_limit.is_some(),
+                        schedule_limit.as_ref(),
                     )
                     .map(BrowserCheckRun::Started)
             }
@@ -1016,7 +1055,7 @@ impl CheckService {
                     pgid,
                     Some(&start),
                     error,
-                    schedule_limit.is_some(),
+                    schedule_limit.as_ref(),
                 )
                 .map(BrowserCheckRun::Started);
         }
@@ -1035,7 +1074,7 @@ impl CheckService {
                         pgid,
                         Some(&start),
                         error,
-                        schedule_limit.is_some(),
+                        schedule_limit.as_ref(),
                     )
                     .map(BrowserCheckRun::Started)
             }
@@ -1050,7 +1089,7 @@ impl CheckService {
                     pgid,
                     Some(&start),
                     anyhow!("check launch reservation became stale after spawn"),
-                    schedule_limit.is_some(),
+                    schedule_limit.as_ref(),
                 )
                 .map(BrowserCheckRun::Started);
         }
@@ -1064,7 +1103,7 @@ impl CheckService {
                     pgid,
                     Some(&start),
                     anyhow!("check output pipe missing"),
-                    schedule_limit.is_some(),
+                    schedule_limit.as_ref(),
                 )
                 .map(BrowserCheckRun::Started);
         }
@@ -1083,26 +1122,70 @@ impl CheckService {
             let worker_snapshot = snapshot.clone();
             let worker_root = check_root.clone();
             let worker_start = start.clone();
-            std::thread::spawn(move || {
-                let _ = service.complete_running_check(
-                    worker_id,
-                    worker_attempt,
-                    worker_suite,
-                    worker_spec,
-                    schedule_limit,
-                    worker_workspace,
-                    worker_candidate,
-                    worker_snapshot,
-                    worker_root,
-                    root,
-                    worker_start,
-                    pgid,
-                    child,
-                    stdout,
-                    stderr,
-                    || service.process_inventory(),
-                );
-            });
+            let cleanup_limit = schedule_limit.clone();
+            let (transfer, owned_child) = std::sync::mpsc::channel();
+            let worker = std::thread::Builder::new()
+                .name(format!("check-{id}"))
+                .spawn(move || {
+                    let Ok((child, stdout, stderr)) = owned_child.recv() else {
+                        return;
+                    };
+                    if let Err(error) = service.complete_running_check(
+                        worker_id.clone(),
+                        worker_attempt,
+                        worker_suite,
+                        worker_spec,
+                        schedule_limit,
+                        worker_workspace,
+                        worker_candidate,
+                        worker_snapshot,
+                        worker_root,
+                        root,
+                        worker_start,
+                        pgid,
+                        child,
+                        stdout,
+                        stderr,
+                        || service.process_inventory(),
+                    ) {
+                        tracing::error!(check_id = %worker_id, %error, "check completion failed");
+                    }
+                });
+            let failed = match worker {
+                Ok(_) => transfer.send((child, stdout, stderr)).err().map(|error| {
+                    (
+                        error.0,
+                        anyhow!("check completion worker ended before taking ownership"),
+                    )
+                }),
+                Err(error) => Some((
+                    (child, stdout, stderr),
+                    anyhow!(error).context("start check completion worker"),
+                )),
+            };
+            if let Some(((child, stdout, stderr), error)) = failed {
+                return self
+                    .fail_spawned_retaining(
+                        &id,
+                        attempt,
+                        child,
+                        root,
+                        pgid,
+                        Some(&start),
+                        error,
+                        PendingCapture {
+                            check_id: id.clone(),
+                            stdout: Some(PipeCapture::new(stdout, 0)),
+                            stderr: Some(PipeCapture::new(stderr, 0)),
+                            completion_error: None,
+                            unpersisted_processes: Vec::new(),
+                        },
+                        cleanup_limit.as_ref(),
+                        &HashMap::new(),
+                        || self.process_inventory(),
+                    )
+                    .map(BrowserCheckRun::Started);
+            }
             return Ok(BrowserCheckRun::Started(serde_json::json!({
                 "check_id":id,"attempt_id":attempt,"candidate_hash":candidate,
                 "state":"running","browser_wait":"reservation_and_spawn_only",
@@ -1144,10 +1227,52 @@ impl CheckService {
         root: u32,
         start: String,
         pgid: i32,
+        child: Child,
+        stdout: ChildStdout,
+        stderr: ChildStderr,
+        inventory: impl FnMut() -> Result<Vec<ProcessInfo>>,
+    ) -> Result<serde_json::Value> {
+        self.complete_running_check_with_cleanup_inventory(
+            id,
+            attempt,
+            suite,
+            spec,
+            schedule_limit,
+            workspace,
+            candidate,
+            snapshot,
+            check_root,
+            root,
+            start,
+            pgid,
+            child,
+            stdout,
+            stderr,
+            inventory,
+            || self.process_inventory(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_running_check_with_cleanup_inventory(
+        &self,
+        id: String,
+        attempt: String,
+        suite: String,
+        spec: CheckSpec,
+        schedule_limit: Option<ScheduledCheckLimit>,
+        workspace: String,
+        candidate: String,
+        snapshot: String,
+        check_root: PathBuf,
+        root: u32,
+        start: String,
+        pgid: i32,
         mut child: Child,
         stdout: ChildStdout,
         stderr: ChildStderr,
         mut inventory: impl FnMut() -> Result<Vec<ProcessInfo>>,
+        mut cleanup_inventory: impl FnMut() -> Result<Vec<ProcessInfo>>,
     ) -> Result<serde_json::Value> {
         let execution_started = Instant::now();
         let mut stdout = PipeCapture::new(stdout, 512 * 1024);
@@ -1158,13 +1283,18 @@ impl CheckService {
             |limit| limit.command_deadline.min(limit.monotonic_deadline),
         );
         let mut stopped_reason = None;
+        let mut next_inventory = execution_started;
+        let mut recorded = HashMap::new();
         let execution = (|| -> Result<_> {
             loop {
                 stdout.read_available()?;
                 stderr.read_available()?;
-                let observed = inventory()?;
-                observe_descendants(pgid, &mut known, &observed);
-                self.record_known(&id, &known, &observed)?;
+                if Instant::now() >= next_inventory {
+                    let observed = inventory()?;
+                    observe_descendants(pgid, &mut known, &observed);
+                    self.record_new_members(&id, &known, &observed, &mut recorded)?;
+                    next_inventory = Instant::now() + Duration::from_millis(100);
+                }
                 if let Some(limit) = &schedule_limit {
                     let connection = self.store.lock()?;
                     if let Err(error) = self.require_schedule_check_in(&connection, limit, false) {
@@ -1183,7 +1313,7 @@ impl CheckService {
                 if let Some(status) = child.try_wait()? {
                     break Ok((Some(status), false));
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(10));
             }
         })();
         let (mut status, timed_out) = match execution {
@@ -1202,25 +1332,38 @@ impl CheckService {
                         stdout: Some(stdout),
                         stderr: Some(stderr),
                         completion_error: None,
+                        unpersisted_processes: Vec::new(),
                     },
-                    schedule_limit.is_some(),
+                    schedule_limit.as_ref(),
+                    &known,
+                    &mut cleanup_inventory,
                 )
             }
         };
         let cleanup = (|| -> Result<_> {
             // This observation window grants no execution grace; live owned processes are killed immediately.
             let cleanup_deadline = Instant::now() + Duration::from_secs(3);
+            let mut next_inventory = Instant::now();
+            let mut unsettled = true;
             loop {
                 stdout.read_available()?;
                 stderr.read_available()?;
                 if status.is_none() {
                     status = child.try_wait()?;
                 }
+                if Instant::now() < next_inventory {
+                    if !unsettled && stdout.eof && stderr.eof {
+                        break Ok((false, false));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
                 let observed = inventory()?;
+                next_inventory = Instant::now() + Duration::from_millis(100);
                 observe_descendants(pgid, &mut known, &observed);
-                self.record_known(&id, &known, &observed)?;
+                self.record_new_members(&id, &known, &observed, &mut recorded)?;
                 let live = live_known(&known, &observed);
-                let unsettled = status.is_none() || !live.is_empty();
+                unsettled = status.is_none() || !live.is_empty();
                 if !unsettled && stdout.eof && stderr.eof {
                     break Ok((false, false));
                 }
@@ -1240,7 +1383,7 @@ impl CheckService {
                 if Instant::now() >= cleanup_deadline {
                     break Ok((unsettled, !stdout.eof || !stderr.eof));
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(10));
             }
         })();
         let (descendants_remain, capture_incomplete) = match cleanup {
@@ -1259,8 +1402,11 @@ impl CheckService {
                         stdout: Some(stdout),
                         stderr: Some(stderr),
                         completion_error: None,
+                        unpersisted_processes: Vec::new(),
                     },
-                    schedule_limit.is_some(),
+                    schedule_limit.as_ref(),
+                    &known,
+                    &mut cleanup_inventory,
                 )
             }
         };
@@ -1274,6 +1420,7 @@ impl CheckService {
             stdout: Some(stdout),
             stderr: Some(stderr),
             completion_error: None,
+            unpersisted_processes: Vec::new(),
         };
         let completion = (|| -> Result<serde_json::Value> {
             if !capture_incomplete {
@@ -1782,7 +1929,7 @@ impl CheckService {
         pgid: i32,
         start: Option<&str>,
         error: anyhow::Error,
-        scheduled: bool,
+        schedule_limit: Option<&ScheduledCheckLimit>,
     ) -> Result<serde_json::Value> {
         let capture = PendingCapture {
             check_id: id.to_owned(),
@@ -1795,9 +1942,20 @@ impl CheckService {
                 .take()
                 .map(|reader| PipeCapture::new(reader, 0)),
             completion_error: None,
+            unpersisted_processes: Vec::new(),
         };
         self.fail_spawned_retaining(
-            id, attempt, child, root_pid, pgid, start, error, capture, scheduled,
+            id,
+            attempt,
+            child,
+            root_pid,
+            pgid,
+            start,
+            error,
+            capture,
+            schedule_limit,
+            &HashMap::new(),
+            || self.process_inventory(),
         )
     }
 
@@ -1812,20 +1970,47 @@ impl CheckService {
         start: Option<&str>,
         error: anyhow::Error,
         mut capture: PendingCapture,
-        scheduled: bool,
+        schedule_limit: Option<&ScheduledCheckLimit>,
+        known: &HashMap<u32, String>,
+        mut inventory: impl FnMut() -> Result<Vec<ProcessInfo>>,
     ) -> Result<serde_json::Value> {
-        if scheduled {
+        if let Some(failed) = error.downcast_ref::<CheckObservationWriteFailed>() {
+            capture.unpersisted_processes = failed.processes.clone();
+        }
+        if let Some(limit) = schedule_limit {
+            if let Some(start) = start.filter(|_| known.keys().any(|&pid| pid != root_pid)) {
+                let cleanup = (|| -> Result<()> {
+                    let inventory = inventory()?;
+                    let live = live_known(known, &inventory);
+                    self.signal_owned_scheduled_check(
+                        id,
+                        limit,
+                        root_pid,
+                        start,
+                        pgid,
+                        &live,
+                        Instant::now() + PROCESS_INSPECTION_TIMEOUT,
+                    )
+                })();
+                if let Err(cleanup_error) = cleanup {
+                    tracing::warn!(check_id = %id, %cleanup_error, "Could not stop observed scheduled check processes");
+                }
+            }
             let detail = format!("{error:#}");
             // Lost inspection or durable identity never falls back to an unbound group kill.
             self.retain_child(child);
             capture.completion_error = Some(detail.clone());
+            let processes = capture.unpersisted_processes.clone();
             self.retain_capture(capture);
             let mut connection = self.store.lock()?;
-            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let now = Utc::now().to_rfc3339();
+            let persisted = persist_failed_observations(&mut tx, id, &processes, &now);
             tx.execute("UPDATE check_runs SET status='recovery_required',launch_state='cleanup_unknown',
-                launch_error=?2,exit_code=NULL,freshness_state='failed',finished_at=NULL WHERE id=?1",
-                params![id,detail])?;
+                launch_error=?2,exit_code=NULL,freshness_state='failed',finished_at=NULL,
+                evidence_json=CASE WHEN ?3 THEN json_set(evidence_json,'$.capture_incomplete',json('true'))
+                                  ELSE evidence_json END WHERE id=?1",
+                params![id, detail, persisted.is_err()])?;
             record_check_recovery(
                 &tx,
                 attempt,
@@ -1835,6 +2020,7 @@ impl CheckService {
                 }),
             )?;
             tx.commit()?;
+            persisted?;
             return Err(error);
         }
         let result = self.fail_spawned_with_inventory(
@@ -1845,7 +2031,9 @@ impl CheckService {
             pgid,
             start,
             error,
-            || self.process_inventory(),
+            known,
+            &mut capture.unpersisted_processes,
+            inventory,
         );
         if !child.try_wait().is_ok_and(|status| status.is_some()) {
             self.retain_child(child);
@@ -1944,13 +2132,13 @@ impl CheckService {
 
     fn persist_retained_capture(&self, capture: &PendingCapture, eof: bool) -> Result<bool> {
         let mut connection = self.store.lock()?;
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (status, attempt): (String, String) = tx.query_row(
             "SELECT status,attempt_id FROM check_runs WHERE id=?1",
             params![capture.check_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        match status.as_str() {
+        let recovery_pending = match status.as_str() {
             "launch_reserved" | "running" | "launch_ambiguous" => {
                 let now = Utc::now().to_rfc3339();
                 let evidence = serde_json::json!({
@@ -1973,21 +2161,31 @@ impl CheckService {
                         "evidence":evidence,
                     }),
                 )?;
+                true
             }
-            "recovery_required" => {}
+            "recovery_required" => true,
             // Retry can supersede a capture-write failure before these readers
             // are reaped. Terminal status never substitutes for observed EOF.
             "finished" | "retry_superseded" | "reconciled_interrupted" | "reconciled_cancelled" => {
-                return Ok(eof)
+                if capture.unpersisted_processes.is_empty() {
+                    return Ok(eof);
+                }
+                false
             }
             _ => bail!("retained check output has unexpected check state {status}"),
-        }
-        if eof {
-            // Publish a missing recovery hold and its EOF proof together so a
-            // concurrent human resolution cannot race an abandoned completion.
+        };
+        let persisted = persist_failed_observations(
+            &mut tx,
+            &capture.check_id,
+            &capture.unpersisted_processes,
+            &Utc::now().to_rfc3339(),
+        );
+        if recovery_pending && eof && persisted.is_ok() {
+            // EOF cannot release recovery until every observed identity is durable.
             record_capture_settlement(&tx, &capture.check_id)?;
         }
         tx.commit()?;
+        persisted?;
         Ok(eof)
     }
 
@@ -2016,21 +2214,29 @@ impl CheckService {
         signal: i32,
         deadline: Instant,
     ) -> Result<()> {
+        let mut signal_error = None;
         for process in processes {
             if Instant::now() >= deadline {
                 bail!("check process signalling inspection deadline elapsed");
             }
-            if same_process_start(&self.start_marker(process.pid, deadline)?, &process.start) {
+            let current_start = match self.start_marker(process.pid, deadline) {
+                Ok(start) => start,
+                Err(error) => {
+                    signal_error.get_or_insert(error);
+                    continue;
+                }
+            };
+            if same_process_start(&current_start, &process.start) {
                 let result = unsafe { libc::kill(process.pid as libc::pid_t, signal) };
                 if result != 0 {
                     let error = std::io::Error::last_os_error();
                     if error.raw_os_error() != Some(libc::ESRCH) {
-                        return Err(error.into());
+                        signal_error.get_or_insert(error.into());
                     }
                 }
             }
         }
-        Ok(())
+        signal_error.map_or(Ok(()), Err)
     }
 
     fn inspect_process_output(&self, command: &mut Command, deadline: Instant) -> Result<Vec<u8>> {
@@ -2081,6 +2287,7 @@ impl CheckService {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fail_spawned_with_inventory<F>(
         &self,
         id: &str,
@@ -2090,10 +2297,12 @@ impl CheckService {
         pgid: i32,
         start: Option<&str>,
         error: anyhow::Error,
-        inventory: F,
+        observed: &HashMap<u32, String>,
+        unpersisted: &mut Vec<ProcessInfo>,
+        mut inventory: F,
     ) -> Result<serde_json::Value>
     where
-        F: Fn() -> Result<Vec<ProcessInfo>>,
+        F: FnMut() -> Result<Vec<ProcessInfo>>,
     {
         let recorded = (|| -> Result<(HashMap<u32, String>, bool)> {
             let connection = self.store.lock()?;
@@ -2114,23 +2323,50 @@ impl CheckService {
         })();
         let recorded_unknown = recorded.is_err();
         let (mut known, capture_incomplete) = recorded.unwrap_or_default();
+        known.extend(observed.iter().map(|(&pid, start)| (pid, start.clone())));
         if let Some(start) = start {
             known.insert(root_pid, start.to_owned());
-            let _ = self.record_process(id, root_pid, start, pgid, std::process::id());
+            let parent = std::process::id();
+            if self
+                .record_process(id, root_pid, start, pgid, parent)
+                .is_err()
+            {
+                unpersisted.push(ProcessInfo {
+                    pid: root_pid,
+                    start: start.to_owned(),
+                    pgid,
+                    ppid: parent,
+                });
+            }
         }
+        let failed_batch = error
+            .downcast_ref::<CheckObservationWriteFailed>()
+            .is_some();
         let before = inventory();
+        let mut observations_persisted = false;
         if let Ok(inventory) = &before {
             observe_descendants(pgid, &mut known, inventory);
-            let _ = self.record_known(id, &known, inventory);
+            let live = live_known(&known, inventory);
+            observations_persisted = self.record_known(id, &known, &live).is_ok();
             let _ = self.signal_processes(
-                &live_known(&known, inventory),
+                &live,
                 libc::SIGKILL,
                 Instant::now() + PROCESS_INSPECTION_TIMEOUT,
             );
+            if !observations_persisted {
+                unpersisted.extend(live);
+            }
         }
-        let _ = unsafe { libc::killpg(pgid, libc::SIGKILL) };
-        let _ = child.kill();
-        let reaped = reap_until(child, Instant::now() + Duration::from_secs(3)).unwrap_or(false);
+        // A rolled-back batch is recovery evidence, not authority to signal the group.
+        if !failed_batch {
+            let _ = unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            let _ = child.kill();
+        }
+        let reaped = if failed_batch && before.is_err() {
+            child.try_wait().is_ok_and(|status| status.is_some())
+        } else {
+            reap_until(child, Instant::now() + Duration::from_secs(3)).unwrap_or(false)
+        };
         let detail = format!("{error:#}");
         let after = inventory();
         let (inventory_state, members) = match after {
@@ -2144,14 +2380,15 @@ impl CheckService {
             }
             Err(_) => ("unknown", Vec::new()),
         };
-        let recovery_required = recorded_unknown
+        unpersisted.extend(members.iter().cloned());
+        let mut recovery_required = recorded_unknown
             || capture_incomplete
-            || before.is_err()
+            || !observations_persisted
             || inventory_state == "unknown"
             || !members.is_empty()
             || !reaped;
         let mut connection = self.store.lock()?;
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = Utc::now().to_rfc3339();
         let launch_boot_identity: Option<String> = tx.query_row(
             "SELECT launch_boot_identity FROM check_runs WHERE id=?1",
@@ -2169,16 +2406,34 @@ impl CheckService {
             )?),
             _ => None,
         };
-        for process in &members {
-            persist_check_process(
-                &tx,
-                id,
-                process.pid,
-                &process.start,
-                process.pgid,
-                process.ppid,
-                &now,
-            )?;
+        let persisted = (|| -> Result<()> {
+            if !members.is_empty() {
+                let fresh = tx.savepoint()?;
+                for process in &members {
+                    persist_check_process(
+                        &fresh,
+                        id,
+                        process.pid,
+                        &process.start,
+                        process.pgid,
+                        process.ppid,
+                        &now,
+                    )?;
+                }
+                fresh.commit()?;
+            }
+            persist_failed_observations(&mut tx, id, unpersisted, &now)
+        })();
+        let capture_incomplete = capture_incomplete || persisted.is_err();
+        recovery_required |= capture_incomplete;
+        let mut evidence = serde_json::json!({
+            "error":detail,"root_pid":root_pid,"process_group_id":pgid,
+            "pre_cleanup_inventory":if before.is_ok(){"observed"}else{"unknown"},
+            "post_cleanup_inventory":inventory_state,"known_members":members.len(),
+            "quiescence_verified":!recovery_required,"delivery":"unknown"
+        });
+        if persisted.is_err() {
+            evidence["capture_incomplete"] = true.into();
         }
         tx.execute(
             "UPDATE check_runs SET status=?1,launch_state='delivery_unknown',launch_error=?2,evidence_json=json_patch(evidence_json,?3),
@@ -2186,7 +2441,7 @@ impl CheckService {
             params![
                 if recovery_required { "recovery_required" } else { "launch_ambiguous" },
                 &detail,
-                serde_json::json!({"error":detail,"root_pid":root_pid,"process_group_id":pgid,"pre_cleanup_inventory":if before.is_ok(){"observed"}else{"unknown"},"post_cleanup_inventory":inventory_state,"known_members":members.len(),"quiescence_verified":!recovery_required,"delivery":"unknown"}).to_string(),
+                evidence.to_string(),
                 i64::from(root_pid),
                 pgid,
                 recovery_anchor,
@@ -2204,6 +2459,8 @@ impl CheckService {
             )?;
         }
         tx.commit()?;
+        persisted?;
+        unpersisted.clear();
         Err(error)
     }
     fn finish_capture_failed(&self, id: &str, error: anyhow::Error) -> Result<serde_json::Value> {
@@ -2235,11 +2492,65 @@ impl CheckService {
         known: &HashMap<u32, String>,
         inventory: &[ProcessInfo],
     ) -> Result<()> {
-        for process in inventory.iter().filter(|p| is_known(known, p)) {
-            self.record_process(id, process.pid, &process.start, process.pgid, process.ppid)?;
+        let mut known = inventory
+            .iter()
+            .filter(|process| is_known(known, process))
+            .peekable();
+        if known.peek().is_none() {
+            return Ok(());
+        }
+        let mut connection = self.store.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = Utc::now().to_rfc3339();
+        for process in known {
+            persist_check_process(
+                &tx,
+                id,
+                process.pid,
+                &process.start,
+                process.pgid,
+                process.ppid,
+                &now,
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn record_new_members(
+        &self,
+        id: &str,
+        known: &HashMap<u32, String>,
+        inventory: &[ProcessInfo],
+        recorded: &mut HashMap<u32, (String, i32, u32)>,
+    ) -> Result<()> {
+        let new = inventory
+            .iter()
+            .filter(|process| {
+                is_known(known, process)
+                    && !recorded
+                        .get(&process.pid)
+                        .is_some_and(|(start, group, parent)| {
+                            same_process_start(start, &process.start)
+                                && *group == process.pgid
+                                && *parent == process.ppid
+                        })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if let Err(source) = self.record_known(id, known, &new) {
+            return Err(CheckObservationWriteFailed {
+                source,
+                processes: new,
+            }
+            .into());
+        }
+        for process in new {
+            recorded.insert(process.pid, (process.start, process.pgid, process.ppid));
         }
         Ok(())
     }
+
     pub fn active_status(&self) -> Result<Vec<serde_json::Value>> {
         self.reap_pending_children()?;
         let running = {
@@ -2644,7 +2955,7 @@ impl<R: Read + AsRawFd> PipeCapture<R> {
     fn new(reader: R, limit: usize) -> Self {
         Self {
             reader,
-            tail: VecDeque::with_capacity(limit),
+            tail: VecDeque::new(),
             limit,
             total: 0,
             eof: false,
@@ -2709,8 +3020,43 @@ fn canonical_start_marker(start: &str) -> String {
     start.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn persist_failed_observations(
+    tx: &mut rusqlite::Transaction<'_>,
+    id: &str,
+    processes: &[ProcessInfo],
+    now: &str,
+) -> Result<()> {
+    if processes.is_empty() {
+        return Ok(());
+    }
+    // Keep recovery held if this retry fails, and preserve any fresher observation.
+    let savepoint = tx.savepoint()?;
+    {
+        let mut insert = savepoint.prepare_cached(
+            "INSERT INTO check_processes(check_id,pid,native_start_marker,process_group_id,parent_pid,last_seen_at)
+             SELECT ?1,?2,?3,?4,?5,?6 WHERE NOT EXISTS(
+               SELECT 1 FROM check_processes WHERE check_id=?1 AND pid=?2 AND native_start_marker=?3)",
+        )?;
+        for process in processes.iter().rev() {
+            insert
+                .execute(params![
+                    id,
+                    process.pid,
+                    canonical_start_marker(&process.start),
+                    process.pgid,
+                    process.ppid,
+                    now,
+                ])
+                .context("preserve check process identity for recovery")?;
+        }
+    }
+    savepoint
+        .commit()
+        .context("preserve check process observations for recovery")
+}
+
 fn persist_check_process(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &rusqlite::Connection,
     id: &str,
     pid: u32,
     start: &str,
@@ -3811,6 +4157,7 @@ mod tests {
                 0,
             )),
             completion_error: None,
+            unpersisted_processes: Vec::new(),
         });
         service.reap_pending_children().unwrap();
         assert_eq!(service.pending_captures.lock().unwrap().len(), 1);
@@ -4130,6 +4477,471 @@ mod tests {
     }
 
     #[test]
+    fn batch_rollback_cleanup_stops_observed_descendant_after_reparenting() -> Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+
+        let (root, _cleanup) = temp_root("rollback-descendant");
+        let (store, service) = seeded_service(&root, "rollback-check");
+        let (mut child, group) = spawn_check_process(
+            Command::new("/bin/sleep")
+                .arg("10")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )?;
+        let (mut descendant, new_group) =
+            spawn_check_process(Command::new("/bin/sleep").arg("10"))?;
+        let pid = child.id();
+        let descendant_pid = descendant.id();
+        assert_ne!(new_group, group);
+        let start = crate::supervisor::native_start_marker(pid)?;
+        let descendant_start = crate::supervisor::native_start_marker(descendant_pid)?;
+        store.lock()?.execute_batch(&format!(
+            "CREATE TEMP TRIGGER fail_process_batch BEFORE INSERT ON check_processes
+             WHEN NEW.pid={descendant_pid} AND NEW.parent_pid={pid}
+             BEGIN SELECT RAISE(ABORT,'batch rejected'); END;",
+        ))?;
+        let stdout = child.stdout.take().context("fixture stdout missing")?;
+        let stderr = child.stderr.take().context("fixture stderr missing")?;
+        let mut first_inventory = true;
+        let completion = service.complete_running_check(
+            "rollback-check".into(),
+            "a".into(),
+            "causal".into(),
+            CheckSpec {
+                executable: "/bin/sleep".into(),
+                arguments: vec!["10".into()],
+                timeout_seconds: 5,
+                suite_version: 1,
+                cwd: ".".into(),
+            },
+            None,
+            root.to_string_lossy().into_owned(),
+            "candidate".into(),
+            "unused-snapshot".into(),
+            root.clone(),
+            pid,
+            start.clone(),
+            group,
+            child,
+            stdout,
+            stderr,
+            || {
+                if !std::mem::take(&mut first_inventory) {
+                    return service.process_inventory();
+                }
+                Ok(vec![
+                    ProcessInfo {
+                        pid,
+                        start: start.clone(),
+                        pgid: group,
+                        ppid: std::process::id(),
+                    },
+                    // Only the first observation links this PID to the check. Cleanup uses real ps.
+                    ProcessInfo {
+                        pid: descendant_pid,
+                        start: descendant_start.clone(),
+                        pgid: group,
+                        ppid: pid,
+                    },
+                ])
+            },
+        );
+        let exit = reap_until(&mut descendant, Instant::now() + Duration::from_secs(1))?;
+        if !exit {
+            descendant.kill()?;
+        }
+        let status = descendant.wait()?;
+        assert!(
+            exit,
+            "cleanup missed the observed PID outside the original group"
+        );
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert!(format!("{:#}", completion.unwrap_err()).contains("batch rejected"));
+        Ok(())
+    }
+
+    #[test]
+    fn browser_check_replay_reports_only_proven_preflight_nondelivery() -> Result<()> {
+        let (root, _cleanup) = temp_root("browser-check-replay");
+        let (store, service) = seeded_service(&root, "seed-check");
+        let check = "unselected-check";
+        let preflight = "preflight-check";
+        assert!(service.run_selected_browser(preflight, "a", check).is_err());
+        let refused = service.run_selected_browser(preflight, "a", check)?;
+        assert_eq!(refused["state"], "rejected");
+        assert_eq!(refused["operation_id"], preflight);
+        assert_eq!(refused["proven_nondelivery"].as_bool(), Some(true));
+
+        let after_reservation = "reserved-check";
+        let request_hash = crate::store::json_hash(&serde_json::json!({
+            "attempt_id":"a","check_id":check,
+        }))?;
+        {
+            let mut connection = store.lock()?;
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            assert!(matches!(
+                reserve_browser_launch_receipt_in(
+                    &tx,
+                    BrowserLaunchReceipt {
+                        operation_id: after_reservation,
+                        operation_kind: "check_run",
+                        input_hash: &request_hash,
+                        entity_id: check,
+                    },
+                    serde_json::json!({"check_run_id":"seed-check"}),
+                    &Utc::now().to_rfc3339(),
+                )?,
+                BrowserLaunchReservation::Reserved
+            ));
+            tx.commit()?;
+        }
+        store.finalize_browser_launch_receipt(
+            after_reservation,
+            "check_run",
+            &request_hash,
+            None,
+            Some("failure after reservation".into()),
+        )?;
+        let uncertain = service.run_selected_browser(after_reservation, "a", check)?;
+        assert_eq!(uncertain["state"], "rejected");
+        assert_eq!(uncertain["reason"], "failure after reservation");
+        assert_eq!(uncertain["operation_id"], after_reservation);
+        assert_eq!(uncertain["proven_nondelivery"].as_bool(), Some(false));
+        Ok(())
+    }
+
+    #[test]
+    fn retained_capture_waits_for_descendant_discovered_in_second_cleanup_inventory() -> Result<()>
+    {
+        let (root, _cleanup) = temp_root("rollback-new-cleanup-descendant");
+        let (store, service) = seeded_service(&root, "rollback-check");
+        let (mut child, group) = spawn_check_process(
+            Command::new("/bin/sleep")
+                .arg("15")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )?;
+        let (mut original, original_group) =
+            spawn_check_process(Command::new("/bin/sleep").arg("15"))?;
+        let (mut additional, escaped_group) =
+            spawn_check_process(Command::new("/bin/sleep").arg("15"))?;
+        let pid = child.id();
+        let original_pid = original.id();
+        let additional_pid = additional.id();
+        assert_ne!(escaped_group, group);
+        let start = crate::supervisor::native_start_marker(pid)?;
+        let original_start = crate::supervisor::native_start_marker(original_pid)?;
+        let additional_start = crate::supervisor::native_start_marker(additional_pid)?;
+        store.lock()?.execute_batch(&format!(
+            "CREATE TEMP TRIGGER fail_initial_batch BEFORE INSERT ON check_processes
+             WHEN NEW.pid={original_pid} BEGIN SELECT RAISE(ABORT,'initial batch rejected'); END;",
+        ))?;
+        let stdout = child.stdout.take().context("fixture stdout missing")?;
+        let stderr = child.stderr.take().context("fixture stderr missing")?;
+        let mut cleanup_calls = 0;
+        let completion = service.complete_running_check_with_cleanup_inventory(
+            "rollback-check".into(), "a".into(), "causal".into(),
+            CheckSpec {
+                executable: "/bin/sleep".into(), arguments: vec!["15".into()],
+                timeout_seconds: 5, suite_version: 1, cwd: ".".into(),
+            },
+            None, root.to_string_lossy().into_owned(), "candidate".into(),
+            "unused-snapshot".into(), root.clone(), pid, start.clone(), group,
+            child, stdout, stderr,
+            || Ok(vec![ProcessInfo {
+                pid: original_pid, start: original_start.clone(), pgid: group, ppid: pid,
+            }]),
+            || {
+                cleanup_calls += 1;
+                if cleanup_calls == 1 {
+                    store.lock()?.execute_batch(&format!(
+                        "DROP TRIGGER fail_initial_batch;
+                         CREATE TEMP TRIGGER fail_additional_process BEFORE INSERT ON check_processes
+                         WHEN NEW.pid={additional_pid}
+                         BEGIN SELECT RAISE(ABORT,'additional process rejected'); END;
+                         CREATE TEMP TRIGGER require_both_for_eof BEFORE UPDATE OF evidence_json ON check_runs
+                         WHEN NEW.id='rollback-check'
+                          AND json_extract(NEW.evidence_json,'$.capture_settlement') IS NOT NULL
+                          AND (SELECT COUNT(*) FROM check_processes WHERE check_id=NEW.id
+                               AND pid IN ({original_pid},{additional_pid})) != 2
+                         BEGIN SELECT RAISE(ABORT,'EOF requires both process identities'); END;",
+                    ))?;
+                    bail!("first cleanup inventory unavailable")
+                }
+                Ok(vec![
+                    ProcessInfo {
+                        pid: original_pid, start: original_start.clone(),
+                        pgid: original_group, ppid: std::process::id(),
+                    },
+                    ProcessInfo {
+                        pid: additional_pid, start: additional_start.clone(),
+                        pgid: escaped_group, ppid: original_pid,
+                    },
+                ])
+            },
+        );
+        assert_eq!(cleanup_calls, 2);
+        assert!(format!("{:#}", completion.unwrap_err()).contains("additional process rejected"));
+
+        let mut owned_child = service
+            .pending_children
+            .lock()
+            .unwrap()
+            .pop()
+            .context("retained check child missing")?;
+        owned_child.kill()?;
+        owned_child.wait()?;
+        assert!(service.settle_pending_captures().is_err());
+        assert_eq!(service.pending_captures.lock().unwrap().len(), 1);
+        let capture_settled = || -> Result<bool> {
+            Ok(store.lock()?.query_row(
+                "SELECT json_extract(evidence_json,'$.capture_settlement') IS NOT NULL
+                 FROM check_runs WHERE id='rollback-check'",
+                [],
+                |row| row.get(0),
+            )?)
+        };
+        assert!(!capture_settled()?);
+        assert_eq!(
+            durable_recovery_state(&store, "rollback-check").0,
+            "recovery_required"
+        );
+        store
+            .lock()?
+            .execute_batch("DROP TRIGGER fail_additional_process")?;
+        service.settle_pending_captures()?;
+        assert!(service.pending_captures.lock().unwrap().is_empty());
+        assert!(capture_settled()?);
+        {
+            let connection = store.lock()?;
+            for (member, marker, pgid) in [
+                (original_pid, &original_start, original_group),
+                (additional_pid, &additional_start, escaped_group),
+            ] {
+                let (recorded, recorded_group): (String, i32) = connection.query_row(
+                    "SELECT native_start_marker,process_group_id FROM check_processes
+                     WHERE check_id='rollback-check' AND pid=?1",
+                    [member],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                assert!(same_process_start(&recorded, marker));
+                assert_eq!(recorded_group, pgid);
+            }
+        }
+        original.kill()?;
+        original.wait()?;
+        let recovery = crate::recovery::verify_check_quiescent(&store, "rollback-check");
+        additional.kill()?;
+        additional.wait()?;
+        let detail = recovery.unwrap_err().to_string();
+        assert!(detail.contains("recorded check process identities remain live"));
+        assert!(detail.contains(&format!("[{additional_pid},")));
+        Ok(())
+    }
+
+    #[test]
+    fn batch_rollback_preserves_descendant_when_both_cleanup_inventories_fail() -> Result<()> {
+        for deny_persistence_retry in [false, true] {
+            let (root, _cleanup) = temp_root("rollback-no-inventory");
+            let (store, service) = seeded_service(&root, "rollback-check");
+            let (mut child, group) = spawn_check_process(
+                Command::new("/bin/sleep")
+                    .arg("15")
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped()),
+            )?;
+            let (mut descendant, escaped_group) =
+                spawn_check_process(Command::new("/bin/sleep").arg("15"))?;
+            let pid = child.id();
+            let descendant_pid = descendant.id();
+            assert_ne!(escaped_group, group);
+            let start = crate::supervisor::native_start_marker(pid)?;
+            let descendant_start = crate::supervisor::native_start_marker(descendant_pid)?;
+            store.lock()?.execute_batch(&format!(
+                "CREATE TEMP TRIGGER fail_process_batch BEFORE INSERT ON check_processes
+                 WHEN NEW.pid={descendant_pid} BEGIN SELECT RAISE(ABORT,'batch rejected'); END;",
+            ))?;
+            let stdout = child.stdout.take().context("fixture stdout missing")?;
+            let stderr = child.stderr.take().context("fixture stderr missing")?;
+            let mut cleanup_calls = 0;
+            let completion = service.complete_running_check_with_cleanup_inventory(
+                "rollback-check".into(),
+                "a".into(),
+                "causal".into(),
+                CheckSpec {
+                    executable: "/bin/sleep".into(),
+                    arguments: vec!["15".into()],
+                    timeout_seconds: 5,
+                    suite_version: 1,
+                    cwd: ".".into(),
+                },
+                None,
+                root.to_string_lossy().into_owned(),
+                "candidate".into(),
+                "unused-snapshot".into(),
+                root.clone(),
+                pid,
+                start.clone(),
+                group,
+                child,
+                stdout,
+                stderr,
+                || {
+                    Ok(vec![
+                        ProcessInfo {
+                            pid,
+                            start: start.clone(),
+                            pgid: group,
+                            ppid: std::process::id(),
+                        },
+                        ProcessInfo {
+                            pid: descendant_pid,
+                            start: descendant_start.clone(),
+                            pgid: group,
+                            ppid: pid,
+                        },
+                    ])
+                },
+                || {
+                    cleanup_calls += 1;
+                    if cleanup_calls == 1 {
+                        let connection = store.lock()?;
+                        assert_eq!(
+                            connection.query_row(
+                                "SELECT COUNT(*) FROM check_processes WHERE pid=?1",
+                                [descendant_pid],
+                                |row| row.get::<_, i64>(0),
+                            )?,
+                            0
+                        );
+                        if !deny_persistence_retry {
+                            connection.execute_batch("DROP TRIGGER fail_process_batch")?;
+                        }
+                    }
+                    bail!("injected cleanup inventory failure")
+                },
+            );
+            let descendant_alive = descendant.try_wait()?.is_none();
+            let root_alive = {
+                let mut pending = service.pending_children.lock().unwrap();
+                let child = pending
+                    .first_mut()
+                    .context("unverified child was not retained")?;
+                let alive = child.try_wait()?.is_none();
+                if alive {
+                    child.kill()?;
+                }
+                child.wait()?;
+                alive
+            };
+            if deny_persistence_retry {
+                assert_eq!(
+                    durable_recovery_state(&store, "rollback-check").0,
+                    "recovery_required"
+                );
+                assert!(service.settle_pending_captures().is_err());
+                let connection = store.lock()?;
+                assert!(connection.query_row(
+                    "SELECT json_extract(evidence_json,'$.capture_incomplete')
+                     FROM check_runs WHERE id='rollback-check'",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )?);
+                connection.execute_batch("DROP TRIGGER fail_process_batch")?;
+                drop(connection);
+                service.settle_pending_captures()?;
+            }
+            let recovery = crate::recovery::verify_check_quiescent(&store, "rollback-check");
+            if descendant_alive {
+                descendant.kill()?;
+            }
+            descendant.wait()?;
+            assert!(
+                root_alive && descendant_alive,
+                "cleanup signalled a process without fresh identity"
+            );
+            assert_eq!(cleanup_calls, 2);
+            assert!(format!("{:#}", completion.unwrap_err()).contains("batch rejected"));
+            let recovery_error = format!("{:#}", recovery.unwrap_err());
+            assert!(recovery_error.contains("recorded check process identities remain live"));
+            assert!(recovery_error.contains(&descendant_pid.to_string()));
+            assert_eq!(
+                durable_recovery_state(&store, "rollback-check"),
+                (
+                    "recovery_required".into(),
+                    "delivery_unknown".into(),
+                    "needs_recovery".into(),
+                    "needs_recovery".into(),
+                    "unknown".into(),
+                    1,
+                )
+            );
+            let connection = store.lock()?;
+            let persisted: (String, i32, u32) = connection.query_row(
+                "SELECT native_start_marker,process_group_id,parent_pid FROM check_processes
+                 WHERE check_id='rollback-check' AND pid=?1",
+                [descendant_pid],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(
+                persisted,
+                (canonical_start_marker(&descendant_start), group, pid)
+            );
+            let inspection: (String, String, bool) = connection.query_row(
+                "SELECT json_extract(evidence_json,'$.pre_cleanup_inventory'),
+                        json_extract(evidence_json,'$.post_cleanup_inventory'),
+                        json_extract(evidence_json,'$.quiescence_verified')
+                 FROM check_runs WHERE id='rollback-check'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(inspection, ("unknown".into(), "unknown".into(), false));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn record_known_commits_matching_members_as_one_batch() -> Result<()> {
+        let (root, _cleanup) = temp_root("batched-processes");
+        let (store, service) = seeded_service(&root, "batched-check");
+        let observed = parse_process_inventory(
+            b"123 1 123 Mon Jan  5 09:08:07 2026\n124 123 123 Mon Jan  5 09:08:08 2026\n125 1 125 Mon Jan  5 09:08:09 2026\n".to_vec(),
+        )?;
+        let known = observed[..2]
+            .iter()
+            .map(|process| (process.pid, process.start.clone()))
+            .collect();
+        store.lock()?.execute_batch(
+            "CREATE TEMP TRIGGER fail_process_batch BEFORE INSERT ON check_processes
+             WHEN NEW.pid=124 BEGIN SELECT RAISE(ABORT,'batch rejected'); END;",
+        )?;
+        assert!(service
+            .record_known("batched-check", &known, &observed)
+            .is_err());
+        assert_eq!(
+            store
+                .lock()?
+                .query_row("SELECT COUNT(*) FROM check_processes", [], |row| row
+                    .get::<_, i64>(0))?,
+            0
+        );
+        store
+            .lock()?
+            .execute_batch("DROP TRIGGER fail_process_batch")?;
+        service.record_known("batched-check", &known, &observed)?;
+        let connection = store.lock()?;
+        assert_eq!(
+            connection.query_row(
+                "SELECT group_concat(pid,',') FROM (SELECT pid FROM check_processes ORDER BY pid)",
+                [],
+                |row| row.get::<_, String>(0),
+            )?,
+            "123,124"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn recording_process_reconciles_whitespace_without_merging_generations() {
         let (root, _cleanup) = temp_root("canonical-process");
         let (store, service) = seeded_service(&root, "canonical-check");
@@ -4253,6 +5065,8 @@ mod tests {
                     pgid,
                     None,
                     anyhow!("injected post-spawn failure"),
+                    &HashMap::new(),
+                    &mut Vec::new(),
                     || {
                         let call = observations.get();
                         observations.set(call + 1);
@@ -4351,6 +5165,8 @@ mod tests {
                 pgid,
                 Some(&start),
                 anyhow!("injected post-spawn failure"),
+                &HashMap::new(),
+                &mut Vec::new(),
                 || Err(anyhow!("injected inventory failure")),
             )
             .unwrap_err();
@@ -4406,6 +5222,8 @@ mod tests {
                 pgid,
                 Some(&start),
                 anyhow!("injected post-spawn failure"),
+                &HashMap::new(),
+                &mut Vec::new(),
                 || Err(anyhow!("injected inventory failure")),
             )
             .unwrap_err();

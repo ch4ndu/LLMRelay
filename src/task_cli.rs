@@ -2,6 +2,7 @@ use crate::domain::{ExecutionContext, HookEnvelope, RolePeerProvenance, RoleResu
 use crate::operations::Application;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::fs::PermissionsExt;
@@ -230,7 +231,8 @@ async fn handle(
     first_frame_deadline: std::time::Duration,
     first_frame_permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<()> {
-    let peer_pid = peer_pid(&stream)?;
+    let peer = RolePeer::from_stream(&stream)?;
+    let peer_pid = peer.pid();
     let connection_nonce = uuid::Uuid::new_v4().to_string();
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
@@ -280,7 +282,7 @@ async fn handle(
         )?;
         bail!("role IPC accepts exactly one newline-framed request per connection")
     }
-    let dispatch = dispatch(request, &app, peer_pid, &connection_nonce);
+    let dispatch = dispatch(request, &app, peer, &connection_nonce);
     tokio::pin!(dispatch);
     let mut trailing = [0_u8; 1];
     let dispatched = tokio::select! {
@@ -376,7 +378,7 @@ fn role_invocation(context: &ExecutionContext) -> (&str, &str, &str, &str) {
 async fn validate_request_peer(
     app: &Application,
     credential: &str,
-    peer_pid: u32,
+    peer: RolePeer,
 ) -> Result<(ExecutionContext, RolePeerProvenance)> {
     let initial = app.store.execution_context(credential)?;
     let (session_id, generation_id, _, _) = role_invocation(&initial);
@@ -411,7 +413,7 @@ async fn validate_request_peer(
         }
         let provenance = app
             .supervisor
-            .validate_role_peer(invocation.0, invocation.1, peer_pid)?;
+            .validate_role_peer(invocation.0, invocation.1, peer)?;
         Ok((context, provenance))
     })
     .await
@@ -462,10 +464,10 @@ async fn dispatch_single_agent(
 async fn dispatch(
     request: RoleRequest,
     app: &Application,
-    peer_pid: u32,
+    peer: RolePeer,
     connection_nonce: &str,
 ) -> Result<serde_json::Value> {
-    let (context, provenance) = validate_request_peer(app, &request.credential, peer_pid).await?;
+    let (context, provenance) = validate_request_peer(app, &request.credential, peer).await?;
     let context = match context {
         ExecutionContext::Trip(context) => context,
         ExecutionContext::SingleAgent(context) => {
@@ -570,42 +572,67 @@ fn remove_stale_socket(path: &Path) -> Result<()> {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn peer_pid(stream: &UnixStream) -> Result<u32> {
-    let mut pid: libc::pid_t = 0;
-    let mut length = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
-    let result = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_LOCAL,
-            libc::LOCAL_PEERPID,
-            &mut pid as *mut _ as *mut libc::c_void,
-            &mut length,
-        )
-    };
-    if result != 0 {
-        return Err(std::io::Error::last_os_error()).context("read role peer PID");
+pub(crate) struct RolePeer {
+    pid: u32,
+    #[cfg(target_os = "macos")]
+    audit_token: crate::control::AuditToken,
+}
+
+impl RolePeer {
+    #[cfg(target_os = "macos")]
+    fn from_stream(stream: &UnixStream) -> Result<Self> {
+        let audit_token = crate::control::AuditToken::from_stream(stream)?;
+        let pid = audit_token.same_user_pid()?;
+        audit_token.validate_live()?;
+        Ok(Self { pid, audit_token })
     }
-    Ok(pid as u32)
+
+    #[cfg(target_os = "linux")]
+    fn from_stream(stream: &UnixStream) -> Result<Self> {
+        let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let result = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut credentials as *mut libc::ucred).cast(),
+                &mut length,
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error()).context("read role peer credentials");
+        }
+        if length as usize != std::mem::size_of::<libc::ucred>() {
+            bail!("role peer credentials have an unexpected size")
+        }
+        Ok(Self {
+            pid: same_user_role_pid(credentials.pid, credentials.uid)?,
+        })
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn from_stream(_stream: &UnixStream) -> Result<Self> {
+        bail!("role peer identity is unsupported on this platform")
+    }
+
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub(crate) fn revalidate(&self) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        self.audit_token.validate_live()?;
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn peer_pid(stream: &UnixStream) -> Result<u32> {
-    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    let result = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            &mut credentials as *mut _ as *mut libc::c_void,
-            &mut length,
-        )
-    };
-    if result != 0 {
-        return Err(std::io::Error::last_os_error()).context("read role peer credentials");
+fn same_user_role_pid(pid: libc::pid_t, uid: libc::uid_t) -> Result<u32> {
+    if uid != unsafe { libc::geteuid() } || pid <= 0 {
+        bail!("role socket requires a same-user peer with a valid PID")
     }
-    Ok(credentials.pid as u32)
+    Ok(pid as u32)
 }
 
 #[cfg(test)]
@@ -613,6 +640,18 @@ mod tests {
     use super::*;
     use crate::config::InstancePaths;
     use crate::store::Store;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_role_peer_requires_a_live_same_user_pid_at_admission() {
+        let (server, _client) = UnixStream::pair().unwrap();
+        let peer = RolePeer::from_stream(&server).unwrap();
+        assert_eq!(peer.pid(), std::process::id());
+        let euid = unsafe { libc::geteuid() };
+        assert!(same_user_role_pid(1, euid ^ 1).is_err());
+        assert!(same_user_role_pid(0, euid).is_err());
+        assert!(same_user_role_pid(-1, euid).is_err());
+    }
 
     #[test]
     fn context_cursor_grammar_and_wire_operations_are_strict() {

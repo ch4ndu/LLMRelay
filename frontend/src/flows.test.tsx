@@ -62,10 +62,12 @@ for (
   });
 }
 
-const { act, useLayoutEffect, useState } = await import("react");
+const { act, useLayoutEffect, useRef, useState } = await import("react");
 const { createRoot } = await import("react-dom/client");
 const { AttentionInbox } = await import("./components/AttentionInbox");
 const { ApprovalInbox } = await import("./components/ApprovalInbox");
+const { useDialogFocus } = await import("./useDialogFocus");
+const { FailedSessionStopNotice, ProviderFailureHoldNotice } = await import("./components/SessionFailureNotices");
 const { ReviewPanel } = await import("./components/ReviewPanel");
 const { ResourceStatus } = await import("./components/ResourceStatus");
 const { RoleSettings } = await import("./components/RoleSettings");
@@ -111,6 +113,24 @@ const { GuidanceRecovery } = await import("./components/GuidanceRecovery");
 const { ProviderSettings } = await import("./components/ProviderSettings");
 const { explainError } = await import("./components/ErrorNotice");
 const { AppErrorBoundary } = await import("./components/AppErrorBoundary");
+type CommandFixtureFields = Record<string, unknown> & { state: string };
+
+function commandFixtureResult(request: unknown, values: CommandFixtureFields) {
+  if (typeof request !== "object" || request === null || !("operation_id" in request) ||
+    typeof request.operation_id !== "string") throw new Error("Fixture command has no operation ID");
+  return {
+    operation_id: request.operation_id,
+    entity_kind: "task",
+    entity_id: "task_id" in request && typeof request.task_id === "string" ? request.task_id : "fixture",
+    version: null,
+    detail: null,
+    ...values,
+  };
+}
+
+const commandFixtureResponse = (request: unknown, values: CommandFixtureFields) =>
+  Response.json({ result: commandFixtureResult(request, values) });
+
 const nativeFetch = globalThis.fetch;
 const fixtureSource = Symbol("protocol fixture source");
 type FixtureFetch = typeof fetch & { [fixtureSource]?: typeof fetch };
@@ -137,12 +157,13 @@ const protocolFixture = (features = allFeatures, instanceId = "test-instance") =
     }),
     { headers: { "content-type": "application/json" } },
   );
-let protocolFixtureResponder = () => Promise.resolve(protocolFixture());
+let protocolFixtureResponder = (_init?: RequestInit) =>
+  Promise.resolve(protocolFixture());
 const wrapFetch = (source: typeof fetch): FixtureFetch => {
   const wrapped =
     ((input: string | URL | Request, init?: RequestInit) =>
       String(input) === "/api/protocol"
-        ? protocolFixtureResponder()
+        ? protocolFixtureResponder(init)
         : /^\/api\/tasks\/[^/]+\/activity(?:\?|$)/.test(String(input))
         ? Promise.resolve(new Response(JSON.stringify({ events: [], next_cursor: null, historical_associations_incomplete: true }), { headers: { "content-type": "application/json" } }))
         : source(input, init)) as FixtureFetch;
@@ -256,7 +277,7 @@ Deno.test("ReviewPanel warns before approval and binds missing-check rework to t
   const requests: Record<string, unknown>[] = [];
   globalThis.fetch = (async (_input, init) => {
     requests.push(JSON.parse(String(init?.body)));
-    return new Response("{}");
+    return commandFixtureResponse(requests.at(-1), { entity_id: task.id, state: "rework_requested" });
   }) as typeof fetch;
   try {
     const attempt = { ...task.active_attempt!, phase: "awaiting_plan_approval", plan_hash: "plan", plan: "Plan" };
@@ -333,11 +354,11 @@ Deno.test("ReviewPanel sends one decision while pending and hides it after confi
     check(requests[0].decision === "accept", "the accepted decision changed");
     responses[0](
       new Response(JSON.stringify({
-        result: {
+        result: commandFixtureResult(requests[0], {
           entity_id: reviewing.id,
           version: reviewing.version + 1,
           state: "accepted",
-        },
+        }),
       })),
     );
     await settle();
@@ -398,7 +419,7 @@ Deno.test("ReviewPanel preserves the operation identity after an unconfirmed dec
       if (requests.length === 1) {
         throw new ApiError("request outcome is unknown", 0, undefined, true);
       }
-      return new Response(JSON.stringify({ result: { state: "accepted" } }));
+      return commandFixtureResponse(requests.at(-1), { state: "accepted" });
     }) as typeof fetch;
   try {
     mount(<ReviewPanel task={reviewing} onChanged={noop} />);
@@ -520,9 +541,7 @@ Deno.test("M9 Recipes creates an exact draft and explicitly arms a paused schedu
         failNextConflict = false;
         throw new ApiError("version conflict", 409);
       }
-      return new Response(
-        JSON.stringify({ result: { entity_id: "AJ-created", version: 1 } }),
-      );
+      return commandFixtureResponse(requests.at(-1), { state: "created", entity_id: "AJ-created", version: 1 });
     }) as typeof fetch;
   try {
     mount(
@@ -637,7 +656,7 @@ Deno.test("M9 Recipes creates an exact draft and explicitly arms a paused schedu
     change(recipePanel.querySelector<HTMLSelectElement>("select")!, "single_agent");
     change(findField("Task title", recipePanel), "New workflow title");
     deferRecipeSave = false;
-    finishRecipeSave?.(new Response(JSON.stringify({ result: { entity_id: "late-trip-recipe", version: 1 } })));
+    finishRecipeSave?.(commandFixtureResponse(requests.at(-1), { state: "saved", entity_id: "late-trip-recipe", version: 1 }));
     await settle();
     check(recipePanel.querySelector("h3")?.textContent === "New template" &&
       findField("Task title", recipePanel).value === "New workflow title",
@@ -1077,7 +1096,7 @@ Deno.test("A05 recipe New controls preserve each form identity during deferred s
     field("Name", "Profile edit made while saving");
     deferred[0].resolve(
       new Response(JSON.stringify({
-        result: { entity_id: "profile-created", version: 1 },
+        result: commandFixtureResult(deferred[0].body, { state: "saved", entity_id: "profile-created", version: 1 }),
       })),
     );
     await settle();
@@ -1109,7 +1128,7 @@ Deno.test("A05 recipe New controls preserve each form identity during deferred s
     change(recipeInputs[0], "Recipe edit made while saving");
     deferred[1].resolve(
       new Response(JSON.stringify({
-        result: { entity_id: "recipe-created", version: 1 },
+        result: commandFixtureResult(deferred[1].body, { state: "saved", entity_id: "recipe-created", version: 1 }),
       })),
     );
     await settle();
@@ -1143,7 +1162,7 @@ Deno.test("A05 recipe New controls preserve each form identity during deferred s
     change(scheduleInputs[0], "Schedule edit made while saving");
     deferred[2].resolve(
       new Response(JSON.stringify({
-        result: { entity_id: "schedule-created", version: 1 },
+        result: commandFixtureResult(deferred[2].body, { state: "saved", entity_id: "schedule-created", version: 1 }),
       })),
     );
     await settle();
@@ -1210,9 +1229,7 @@ Deno.test("M9 App opens created and recovered recipe drafts after authoritative 
     (async (_input: string | URL | Request, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
       requests.push(body);
-      return new Response(
-        JSON.stringify({ result: { entity_id: "AJ-created", version: 1 } }),
-      );
+      return commandFixtureResponse(body, { state: "created", entity_id: "AJ-created", version: 1 });
     }) as typeof fetch;
   try {
     for (
@@ -1308,9 +1325,7 @@ Deno.test("M9 exact create retry leaves unrelated recipe and schedule New forms 
   globalThis.fetch =
     (async (_input: string | URL | Request, init?: RequestInit) => {
       requests.push(JSON.parse(String(init?.body)));
-      return new Response(
-        JSON.stringify({ result: { entity_id: "recovered", version: 1 } }),
-      );
+      return commandFixtureResponse(requests.at(-1), { state: "created", entity_id: "recovered", version: 1 });
     }) as typeof fetch;
   try {
     for (
@@ -1399,9 +1414,7 @@ Deno.test("M9 archived backlog drafts stay visible in History for Restore", asyn
   globalThis.fetch =
     (async (_input: string | URL | Request, init?: RequestInit) => {
       if (init?.body) requests.push(JSON.parse(String(init.body)));
-      return new Response(
-        JSON.stringify({ result: { entity_id: archivedDraft.id, version: 4 } }),
-      );
+      return commandFixtureResponse(requests.at(-1), { state: "restored", entity_id: archivedDraft.id, version: 4 });
     }) as typeof fetch;
   try {
     mount(
@@ -1445,9 +1458,7 @@ Deno.test("M9 task detail Archive submits the never-attempted draft version", as
   globalThis.fetch =
     (async (_input: string | URL | Request, init?: RequestInit) => {
       if (init?.body) requests.push(JSON.parse(String(init.body)));
-      return new Response(
-        JSON.stringify({ result: { entity_id: draft.id, version: 5 } }),
-      );
+      return commandFixtureResponse(requests.at(-1), { state: "archived", entity_id: draft.id, version: 5 });
     }) as typeof fetch;
   try {
     mount(
@@ -3115,7 +3126,7 @@ function preparedRuntimeReceipt(request: Record<string, unknown>) {
   });
 }
 
-function setupLaunchReceipt(request: Record<string, unknown>) {
+function setupLaunchReceipt(request: Record<string, unknown>, status?: string) {
   const resume = ["role_resume", "runtime_probe_resume"].includes(String(request.kind));
   return new Response(JSON.stringify({ result: {
     operation_id: request.operation_id,
@@ -3126,7 +3137,7 @@ function setupLaunchReceipt(request: Record<string, unknown>) {
     attempt_id: request.attempt_id ?? "setup-fixture-attempt",
     session_id: request.session_id ?? "setup-fixture-session",
     role_generation_id: "setup-fixture-generation",
-    status: resume ? "running_resumed_unverified" : "running",
+    status: status ?? (resume ? "running_resumed_unverified" : "running"),
     launch: { provider: "codex", role: request.role ?? "explorer", model: "setup-model" },
     process: {
       pid: 42,
@@ -3172,7 +3183,7 @@ Deno.test("report reminders settings preserve all keys and refresh after save", 
         );
       }
       return new Response(
-        JSON.stringify({ result: { state: "settings_updated" } }),
+        JSON.stringify({ result: commandFixtureResult(body, { state: "settings_updated" }) }),
         { status: 200 },
       );
     }) as typeof fetch;
@@ -3720,7 +3731,7 @@ Deno.test("T14 New task inherits roles, submits explicit overrides, and retains 
         ? new Response(JSON.stringify({ error: "base revision changed" }), {
           status: 409,
         })
-        : new Response(JSON.stringify({ result: { state: "ready" } }));
+        : commandFixtureResponse(requests.at(-1), { state: "ready" });
     }) as typeof fetch;
   try {
     mount(
@@ -3939,7 +3950,7 @@ for (
           ? new Response(JSON.stringify({ error: "base revision changed" }), {
             status: 409,
           })
-          : new Response(JSON.stringify({ result: { state: "saved" } })),
+          : commandFixtureResponse(requests[0], { state: "saved" }),
       );
       await settle();
       check(
@@ -4091,7 +4102,7 @@ for (
             status: 409,
           })
           : new Response(JSON.stringify({
-            result: { entity_id: "AJ-ambiguous", version: 1 },
+            result: commandFixtureResult(requests[1], { state: "created", entity_id: "AJ-ambiguous", version: 1 }),
           })),
       );
       await settle();
@@ -4263,7 +4274,7 @@ Deno.test("A13 setup storage failure stays visible and releases the command guar
   });
   globalThis.fetch = (async () => {
     requests++;
-    return new Response(JSON.stringify({ result: { state: "prepared" } }));
+    throw new Error("Unexpected setup request after storage refusal");
   }) as typeof fetch;
   try {
     mount(
@@ -4651,7 +4662,7 @@ Deno.test("Project add validates, guards repeats, and selects the created ID", a
         respond = () =>
           resolve(
             new Response(JSON.stringify({
-              result: { entity_id: "p-created", state: "created" },
+              result: commandFixtureResult(requests.at(-1), { entity_id: "p-created", state: "created" }),
             })),
           );
       });
@@ -4735,6 +4746,7 @@ Deno.test("T15 role control and human review dispatch exact authority without fa
   const historyPages: Record<string, TranscriptPage[]> = {};
   const currentPreparationKey = "current-complete-preparation-key";
   let preparationContract: unknown = "functional-v2";
+  let implementerPreparationRevision = 1;
   let failedRuntimeView = false;
   let runtimeProvider: "codex" | "claude" = "codex";
   const codexCatalogRequests: Array<{
@@ -4827,7 +4839,7 @@ Deno.test("T15 role control and human review dispatch exact authority without fa
         return new Response(JSON.stringify([{
           task_id: "AJ-1",
           role: "implementer",
-          requested_revision: 1,
+          requested_revision: implementerPreparationRevision,
           config: {
             provider: runtimeProvider,
             model: "gpt-5.6-sol",
@@ -4935,7 +4947,7 @@ Deno.test("T15 role control and human review dispatch exact authority without fa
         request.admission_id === "runtime-recovery-admission" && request.kind === "runtime_probe_resume") {
         return setupLaunchReceipt(request);
       }
-      return new Response(JSON.stringify({ result: { state: "requested" } }));
+      return commandFixtureResponse(request, { state: "requested" });
     }) as typeof fetch;
   try {
     mount(<WorkflowControls task={task} onChanged={() => {}} />);
@@ -5189,6 +5201,7 @@ Deno.test("T15 role control and human review dispatch exact authority without fa
         onChanged={() => {}}
       />,
     );
+    click("Show role preparation details");
     await settle();
     if (
       !document.body.textContent?.includes("requested revision 2") ||
@@ -5270,6 +5283,7 @@ Deno.test("T15 role control and human review dispatch exact authority without fa
         onChanged={() => {}}
       />,
     );
+    click("Show role preparation details");
     await settle();
     const beforeClaude = requests.length;
     click("Prepare a new verification");
@@ -5991,6 +6005,7 @@ Deno.test("T15 role control and human review dispatch exact authority without fa
     }
     unmount();
     failedRuntimeView = false;
+    const legacyDiagnosticNotice = "Earlier legacy diagnostic evidence remains in history";
     mount(
       <RoleSettings
         task={configured}
@@ -6019,13 +6034,18 @@ Deno.test("T15 role control and human review dispatch exact authority without fa
         onChanged={() => {}}
       />,
     );
+    check(!document.body.textContent?.includes(legacyDiagnosticNotice),
+      "collapsed preparation displayed legacy diagnostic guidance");
+    click("Show role preparation details");
+    check(!document.body.textContent?.includes(legacyDiagnosticNotice),
+      "loading preparation displayed legacy diagnostic guidance");
     await settle();
     if (
       !document.body.textContent?.includes("Verification required") ||
       !document.body.textContent?.includes(
         "current preparation key has not yet appeared",
       ) ||
-      !document.body.textContent?.includes("Earlier legacy diagnostic evidence remains in history")
+      !document.body.textContent?.includes(legacyDiagnosticNotice)
     ) {
       throw new Error(
         "stale Supported evidence with identical labels hid the exact current preparation gate",
@@ -6040,9 +6060,14 @@ Deno.test("T15 role control and human review dispatch exact authority without fa
     );
     unmount();
     const supportedRoles = (
+      roleTask = configured,
+      roleSessions: Session[] = [session],
+      project?: Project,
+    ) => (
       <RoleSettings
-        task={configured}
-        sessions={[session]}
+        task={roleTask}
+        sessions={roleSessions}
+        project={project}
         productionRestrictions={[{
           provider: "codex",
           role: "implementer",
@@ -6069,7 +6094,31 @@ Deno.test("T15 role control and human review dispatch exact authority without fa
         onChanged={() => {}}
       />
     );
-    mount(supportedRoles);
+    const roleRow = (role: Session["role"]) =>
+      document.querySelector(`[data-attention-target="role_settings:${configured.id}:${role}"]`);
+    const supportedImplementer = () => roleRow("implementer");
+    const checkNeutralPreparation = (hint: string) => {
+      const misleadingMessages = [
+        "Needs verification",
+        "Verification required",
+        "Run verification for this agent profile",
+        "Not active yet",
+        "Verify this exact profile",
+        "its verification is missing or out of date",
+        "verify this profile, then activate it for this task",
+      ];
+      for (const role of ["implementer", "manager"] as const) {
+        const copy = roleRow(role)?.textContent ?? "";
+        check(copy.includes(hint) && misleadingMessages.every((message) => !copy.includes(message)),
+          `expected neutral preparation status in the ${role} row: ${hint}`);
+      }
+    };
+    const hiddenPreparation = "Role preparation details hidden. Expand to inspect exact verification status.";
+    const loadingPreparation = "Loading exact role preparation status…";
+    mount(supportedRoles());
+    checkNeutralPreparation(hiddenPreparation);
+    click("Show role preparation details");
+    checkNeutralPreparation(loadingPreparation);
     await settle();
     if (
       document.body.textContent?.includes("exact native validation required")
@@ -6078,9 +6127,7 @@ Deno.test("T15 role control and human review dispatch exact authority without fa
         "exact current Supported preparation remained validation-required",
       );
     }
-    const proofCopy = [...document.querySelectorAll(".role-settings article")]
-      .find((row) => row.querySelector("strong")?.textContent === "Implementer")
-      ?.querySelector(".compatibility-details")?.textContent;
+    const proofCopy = supportedImplementer()?.querySelector(".compatibility-details")?.textContent;
     check(
       proofCopy?.includes("These exact agent settings passed verification.") &&
         proofCopy.includes("Functional qualification passed") &&
@@ -6088,6 +6135,12 @@ Deno.test("T15 role control and human review dispatch exact authority without fa
         !proofCopy.includes("Next step:"),
       "exact current proof still advised requalification",
     );
+    click("Hide role preparation details");
+    checkNeutralPreparation(hiddenPreparation);
+    click("Show role preparation details");
+    await settle();
+    check(supportedImplementer()?.textContent?.includes("These exact agent settings passed verification."),
+      "reopening preparation details did not restore the current proof");
     click("Activate task profile");
     await settle();
     if (
@@ -6100,7 +6153,8 @@ Deno.test("T15 role control and human review dispatch exact authority without fa
     for (const contract of [undefined, "functional-v99"]) {
       preparationContract = contract;
       const beforeContractCheck = requests.length;
-      mount(supportedRoles);
+      mount(supportedRoles());
+      click("Show role preparation details");
       await settle();
       check(!document.body.textContent?.includes("These exact agent settings passed verification.") &&
         ![...document.querySelectorAll("button")].some((button) => button.textContent === "Activate task profile") &&
@@ -6112,6 +6166,59 @@ Deno.test("T15 role control and human review dispatch exact authority without fa
       unmount();
     }
     preparationContract = "functional-v2";
+
+    const priorImplementerSession: Session = {
+      ...session,
+      id: "prior-implementer",
+      role: "implementer",
+      role_generation_id: "prior-implementer-generation",
+      status: "exited",
+      generation_status: "exited",
+      has_newer_generation: false,
+      process_group_quiescent: true,
+    };
+    const pendingImplementer: Task = {
+      ...configured,
+      role_settings: [
+        ...configured.role_settings.map((setting) =>
+          setting.role === "implementer" ? { ...setting, revision: 2 } : setting
+        ),
+        {
+          id: "prior-implementer-settings",
+          role: "implementer",
+          revision: 1,
+          effective_generation_id: priorImplementerSession.role_generation_id,
+          config: { ...config, effort: "medium" },
+        },
+      ],
+    };
+    implementerPreparationRevision = 2;
+    mount(supportedRoles(pendingImplementer, [session, priorImplementerSession], {
+      ...initialized,
+      settings: { ...initialized.settings, roles: { implementer: config } },
+    }));
+    const checkPendingReplacement = (hint: string) => {
+      checkNeutralPreparation(hint);
+      check(supportedImplementer()?.textContent?.includes("requested change, not active yet") &&
+        !supportedImplementer()?.querySelector('[aria-label="Implementer checkpoint"]'),
+        "the unloaded preparation hid the pending replacement or offered a checkpoint switch");
+    };
+    checkPendingReplacement(hiddenPreparation);
+    click("Show role preparation details");
+    checkPendingReplacement(loadingPreparation);
+    await settle();
+    const checkReplacementProof = () =>
+      check(supportedImplementer()?.textContent?.includes("These exact agent settings passed verification.") &&
+        supportedImplementer()?.querySelector('[aria-label="Implementer checkpoint"]'),
+        "the loaded proof did not restore checkpoint switch eligibility");
+    checkReplacementProof();
+    click("Hide role preparation details");
+    checkPendingReplacement(hiddenPreparation);
+    click("Show role preparation details");
+    await settle();
+    checkReplacementProof();
+    unmount();
+    implementerPreparationRevision = 1;
 
     let selectProvider: (provider: "codex" | "claude") => void = () => {};
     const CatalogRace = () => {
@@ -7268,7 +7375,7 @@ Deno.test("T19 permission inbox scopes exact actions, refreshes conflicts, and r
         ? new Response(JSON.stringify({ error: "stale request" }), {
           status: 409,
         })
-        : new Response(JSON.stringify({ result: { state: "applied" } }));
+        : commandFixtureResponse(requests.at(-1), { state: "applied" });
     }) as typeof fetch;
   const decidedAt = "2026-09-13T18:30:00.000Z";
   const deliveredAt = "2026-09-13T18:30:01.000Z";
@@ -7443,12 +7550,12 @@ Deno.test("T19 permission inbox scopes exact actions, refreshes conflicts, and r
   } as AppState;
   try {
     mount(
-      <ApprovalInbox
+      <main><ApprovalInbox
         state={state}
         onSelect={(selected, sessionId) =>
           selections.push([selected.id, sessionId])}
         onChanged={() => changed++}
-      />,
+      /></main>,
     );
     document.querySelector<HTMLButtonElement>(".approval-request .link-button")!
       .click();
@@ -7498,7 +7605,10 @@ Deno.test("T19 permission inbox scopes exact actions, refreshes conflicts, and r
     if (scope.value !== "project") {
       throw new Error("Project scope was not the backend-backed default");
     }
-    const dialog = scope.closest('[role="dialog"]')!;
+    const dialog = scope.closest<HTMLElement>('[role="dialog"]')!;
+    const main = document.querySelector("main")!;
+    check(main.hasAttribute("inert") && !main.contains(dialog) && !dialog.closest("[inert]"),
+      "the scope dialog was inside the inert approval background");
     const last = dialog.querySelector<HTMLElement>("summary")!;
     for (const element of dialog.querySelectorAll<HTMLElement>("select, input, button, summary")) {
       Object.defineProperty(element, "getClientRects", { configurable: true, value: () => [{}] });
@@ -7506,10 +7616,15 @@ Deno.test("T19 permission inbox scopes exact actions, refreshes conflicts, and r
     check(document.activeElement === scope, "approval scope did not receive initial focus");
     act(() => scope.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true })));
     check(document.activeElement === last, "Shift+Tab escaped the approval dialog");
+    act(() => {
+      dialog.focus();
+      dialog.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true }));
+    });
+    check(document.activeElement === last, "Shift+Tab from the scope container did not wrap to the last control");
     act(() => last.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true })));
     check(document.activeElement === scope, "Tab escaped the approval dialog");
     act(() => scope.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
-    check(!dialog.isConnected && document.activeElement === opener && requests.length === 0,
+    check(!dialog.isConnected && !main.hasAttribute("inert") && document.activeElement === opener && requests.length === 0,
       "Escape did not restore the approval opener or sent a decision");
     click("Always approve matching actions");
     const reopenedScope = findSelect("Lifetime");
@@ -8296,9 +8411,7 @@ Deno.test("T21 ambiguous mutation transport failures preserve durable operation 
           (JSON.parse(String(init?.body)) as { operation_id: string })
             .operation_id,
         );
-        return new Response(
-          JSON.stringify({ result: { state: "reconciled" } }),
-        );
+        return commandFixtureResponse(JSON.parse(String(init?.body)), { state: "reconciled" });
       }) as typeof fetch;
     await command(request);
     if (
@@ -8376,9 +8489,7 @@ Deno.test("T21 ambiguous mutation transport failures preserve durable operation 
           (JSON.parse(String(init?.body)) as { operation_id: string })
             .operation_id,
         );
-        return new Response(
-          JSON.stringify({ result: { state: "reconciled" } }),
-        );
+        return commandFixtureResponse(JSON.parse(String(init?.body)), { state: "reconciled" });
       }) as typeof fetch;
     await command(lostResponse);
     if (
@@ -8425,7 +8536,10 @@ Deno.test("T21 ambiguous mutation transport failures preserve durable operation 
       "functional publication lost its authoritative nested mutation identity");
     globalThis.fetch = (async (_input, init) => {
       functionalBodies.push(String(init?.body));
-      return new Response(JSON.stringify({ result: { status: "supported" } }));
+      return Response.json({ result: {
+        status: "supported", qualification_contract: "functional-v2", mode: "main_checkout",
+        session_id: functionalRequest.proof.session_id, config_hash: "verified-config",
+      } });
     }) as typeof fetch;
     await operation(functionalRequest);
     check(functionalBodies.length === 2 && functionalBodies.every((body) =>
@@ -8611,7 +8725,7 @@ Deno.test("M5 decision policy keeps the permitted control and explains the block
   globalThis.fetch =
     (async (_input: string | URL | Request, init?: RequestInit) => {
       requests.push(JSON.parse(String(init?.body)));
-      return new Response(JSON.stringify({ result: { state: "ready" } }));
+      return commandFixtureResponse(requests.at(-1), { state: "ready" });
     }) as typeof fetch;
   try {
     const backlogTask = {
@@ -8832,9 +8946,7 @@ Deno.test("T22 restore claim and freeze records submit generic recovery without 
   globalThis.fetch =
     (async (_input: string | URL | Request, init?: RequestInit) => {
       requests.push(JSON.parse(String(init?.body)));
-      return new Response(
-        JSON.stringify({ result: { state: "resolved_quiescent" } }),
-      );
+      return commandFixtureResponse(requests.at(-1), { state: "resolved_quiescent" });
     }) as typeof fetch;
   try {
     for (
@@ -8960,16 +9072,1332 @@ const changedTo = (state: AppState): StateWaitResult => ({
   state,
 });
 
+const sessionTokenKey = "llmrelay.api_token";
+const sessionCookieName = "llmrelay_sid_fixture";
+const sessionJournalKey = "agenticjira.new-task.operation";
+const sessionJournal = '{"operation_id":"pending-create"}';
+const sessionToken = "a".repeat(64);
+type SessionRequest = {
+  path: string;
+  token: string | null;
+  cookie: string | null;
+  accepted: boolean;
+  method?: string;
+  body?: string;
+};
+type SessionClient = typeof import("./api");
+
+const sessionPair = (id: string, cookieName = sessionCookieName, instanceId = "test-instance") => ({
+  cookie: "private-cookie-" + id,
+  instanceId,
+  record: { cookie_name: cookieName, session_id: id.repeat(32), api_token: id.repeat(64) },
+});
+type SessionPair = ReturnType<typeof sessionPair>;
+const sessionCacheKey = (pair: SessionPair) => sessionTokenKey + "." + pair.record.session_id;
+const sessionCacheKeys = (storage: typeof window.localStorage) =>
+  Array.from({ length: storage.length }, (_, index) => storage.key(index))
+    .filter((key): key is string => key !== null && key.startsWith(sessionTokenKey + "."));
+
+const bootstrapWire = ({ record }: SessionPair) => ({
+  authenticated: true,
+  session_cookie_id_name: record.cookie_name,
+  session_id: record.session_id,
+  api_token: record.api_token,
+});
+
+// Each client has its own in-memory token and negotiation cache.
+const loadSessionClient = (name: string): Promise<SessionClient> =>
+  import(new URL(`./api.ts?session-fixture=${name}`, import.meta.url).href);
+
+function pendingSessionResponse<T>() {
+  let finish!: (value: T) => void;
+  const promise = new Promise<T>((resolve) => { finish = resolve; });
+  return { promise, finish };
+}
+
+function checkAcceptedSession(requests: SessionRequest[], pair: SessionPair) {
+  check(requests.length > 0 && requests.every(({ token, cookie, accepted }) =>
+    accepted && cookie === pair.cookie && token === pair.record.api_token
+  ), "the server did not receive the expected cookie and token pair");
+}
+
+const addSessionTestProject = (client: SessionClient, operationId: string) =>
+  client.command({
+    kind: "add_project",
+    operation_id: operationId,
+    path: "/repository",
+    display_name: "Test project",
+  }, true);
+
+function checkInstanceSwitchRefusal(client: SessionClient, error: unknown, operationId: string) {
+  check(error instanceof client.ApiError && error.status === 401 && !error.ambiguous &&
+    error.operationId === operationId && error.message.includes("Refresh and try again."),
+  "the mutation did not report an unambiguous instance switch refusal");
+}
+
+async function withSessionFixture(
+  name: string,
+  run: (fixture: {
+    client: SessionClient;
+    requests: SessionRequest[];
+    exchange: (target?: SessionClient) => Promise<void>;
+    storage: typeof window.localStorage;
+    headers: (pair: SessionPair, body?: () => Promise<string>) => Response;
+    refuse: () => Response;
+    holdRefusal: (path: string, until: Promise<void>) => void;
+    reply: (callback: (path: string, init?: RequestInit) => Response | Promise<Response> | undefined) => void;
+    clearCookies: () => void;
+  }) => Promise<void>,
+  clientOverride?: SessionClient,
+): Promise<void> {
+  const client = clientOverride ?? await loadSessionClient(name);
+  const storage = window.localStorage;
+  const storageDescriptor = Object.getOwnPropertyDescriptor(window, "localStorage");
+  const cookieDescriptor = Object.getOwnPropertyDescriptor(document, "cookie");
+  const locksDescriptor = Object.getOwnPropertyDescriptor(navigator, "locks");
+  const previousToken = storage.getItem(sessionTokenKey);
+  const previousCache = sessionCacheKeys(storage).map((key) => [key, storage.getItem(key)] as const);
+  const previousJournal = storage.getItem(sessionJournalKey);
+  const previousFetch = globalThis.fetch;
+  const previousResponder = protocolFixtureResponder;
+  const previousUrl = window.location.href;
+  const requests: SessionRequest[] = [];
+  let cookieJar: SessionPair | undefined;
+  const cookieNames = new Set<string>();
+  let respond: (path: string, init?: RequestInit) => Response | Promise<Response> | undefined = () => undefined;
+  let heldRefusal: { path: string; until: Promise<void> } | undefined;
+
+  const clearCookies = () => {
+    for (const name of cookieNames) document.cookie = `${name}=; Max-Age=0; Path=/`;
+    cookieJar = undefined;
+  };
+  const headers = (pair: SessionPair, body?: () => Promise<string>) => {
+    cookieJar = pair;
+    cookieNames.add(pair.record.cookie_name);
+    document.cookie = `${pair.record.cookie_name}=${pair.record.session_id}; SameSite=Strict; Path=/`;
+    return body ? Object.assign(new Response(), { text: body }) : Response.json(bootstrapWire(pair));
+  };
+  const record = (path: string, init?: RequestInit) => {
+    const token = new Headers(init?.headers).get("X-LLMRelay-Session");
+    const cookie = cookieJar?.cookie ?? null;
+    const accepted = path === "/api/bootstrap" || !cookieJar || token === cookieJar.record.api_token;
+    requests.push({ path, token, cookie, accepted, method: init?.method, body: typeof init?.body === "string" ? init.body : undefined });
+    return accepted;
+  };
+  const refuse = () => Response.json({ error: "browser session required" }, {
+    status: 401,
+    headers: cookieJar ? { "X-LLMRelay-Session-Cookie-Id": cookieJar.record.cookie_name } : undefined,
+  });
+
+  storage.removeItem(sessionTokenKey);
+  for (const [key] of previousCache) storage.removeItem(key);
+  storage.setItem(sessionJournalKey, sessionJournal);
+  installStorageLocks(undefined);
+  protocolFixtureResponder = async (init) => {
+    if (!record("/api/protocol", init)) return refuse();
+    return (await respond("/api/protocol", init)) ?? protocolFixture(undefined, cookieJar?.instanceId);
+  };
+  globalThis.fetch = async (input, init) => {
+    const path = String(input);
+    if (!record(path, init)) {
+      const response = refuse();
+      if (heldRefusal?.path === path) await heldRefusal.until;
+      return response;
+    }
+    const response = respond(path, init);
+    if (response) return await response;
+    if (path === "/api/bootstrap") {
+      return Response.json({ authenticated: true, api_token: sessionToken });
+    }
+    const incarnation = cookieJar?.instanceId ?? "test-instance";
+    if (path === "/api/state") return Response.json(snapshotAt(incarnation, "1"));
+    if (path.startsWith("/api/state/wait?")) {
+      return Response.json({ outcome: "unchanged", incarnation, revision: "1" });
+    }
+    throw new Error(`Unexpected session request: ${path}`);
+  };
+  try {
+    await run({
+      client,
+      requests,
+      storage,
+      headers,
+      clearCookies,
+      refuse,
+      holdRefusal: (path, until) => { heldRefusal = { path, until }; },
+      exchange: (target = client) => {
+        window.history.replaceState({}, "", "/#bootstrap=launch-secret");
+        return target.bootstrap();
+      },
+      reply: (callback) => { respond = callback; },
+    });
+  } finally {
+    globalThis.fetch = previousFetch;
+    protocolFixtureResponder = previousResponder;
+    window.history.replaceState({}, "", previousUrl);
+    if (cookieDescriptor) Object.defineProperty(document, "cookie", cookieDescriptor);
+    else Reflect.deleteProperty(document, "cookie");
+    clearCookies();
+    if (locksDescriptor) Object.defineProperty(navigator, "locks", locksDescriptor);
+    else Reflect.deleteProperty(navigator, "locks");
+    if (storageDescriptor) Object.defineProperty(window, "localStorage", storageDescriptor);
+    else Reflect.deleteProperty(window, "localStorage");
+    if (previousToken === null) storage.removeItem(sessionTokenKey);
+    else storage.setItem(sessionTokenKey, previousToken);
+    for (const key of sessionCacheKeys(storage)) storage.removeItem(key);
+    for (const [key, value] of previousCache) {
+      if (value !== null) storage.setItem(key, value);
+    }
+    if (previousJournal === null) storage.removeItem(sessionJournalKey);
+    else storage.setItem(sessionJournalKey, previousJournal);
+  }
+}
+
+Deno.test("Bootstrap persists the cookie pair for protocol, state and state wait", () =>
+  withSessionFixture("bootstrap", async ({ client, requests, storage, exchange, headers, reply }) => {
+    const pair = sessionPair("a");
+    reply((path) => path === "/api/bootstrap" ? headers(pair) : undefined);
+    await exchange();
+    check(storage.getItem(sessionTokenKey) === JSON.stringify(pair.record), "bootstrap did not persist the pair");
+    check(window.location.hash === "", "bootstrap left the launch token in the URL");
+    await client.getState();
+    const waited = await client.waitForState(
+      { incarnation: "test-instance", revision: "1" },
+      { waitMs: 100, requestMs: 1_000 },
+      new AbortController().signal,
+    );
+    const [bootstrap, protocol, state, ...afterState] = requests;
+    check(bootstrap?.path === "/api/bootstrap" &&
+      bootstrap.method === "POST" && bootstrap.token === null,
+    "bootstrap required a paired token");
+    check(protocol?.path === "/api/protocol" && state?.path === "/api/state" &&
+      afterState.at(-1)?.path.startsWith("/api/state/wait?") && waited.outcome === "unchanged",
+    "state or state wait was not dispatched");
+    checkAcceptedSession(requests.slice(1), pair);
+  }));
+
+Deno.test("A fresh observer uses the shared cookie pair without bootstrapping", () =>
+  withSessionFixture("observer", async ({ client, requests, storage, headers }) => {
+    const pair = sessionPair("a");
+    headers(pair);
+    storage.setItem(sessionTokenKey, JSON.stringify(pair.record));
+    await client.getState();
+    check(requests.map(({ path }) => path).join("|") === "/api/protocol|/api/state",
+      "the observer bootstrapped again");
+    checkAcceptedSession(requests, pair);
+  }));
+
+Deno.test("Legacy bootstrap and raw shared tokens work only without an active pair cookie", () =>
+  withSessionFixture("legacy", async ({ client, requests, storage, exchange, headers }) => {
+    await exchange();
+    check(storage.getItem(sessionTokenKey) === sessionToken, "legacy bootstrap did not store its raw token");
+    const observer = await loadSessionClient("legacy-observer");
+    await observer.getState();
+    check(requests.slice(1).every(({ token }) => token === sessionToken), "legacy raw token was not sent");
+    headers(sessionPair("b"));
+    const error = await client.getState().catch((cause: unknown) => cause);
+    check(error instanceof client.ApiError && error.status === 401 && requests.at(-1)?.token === null,
+      "an active pair cookie allowed a legacy raw header");
+  }));
+
+Deno.test("A delayed 401 preserves a newer tab token and the recovery journal", () =>
+  withSessionFixture("delayed-401", async ({ client, requests, storage, exchange, headers, refuse, reply }) => {
+    const older = sessionPair("a");
+    const newer = sessionPair("b");
+    reply((path) => path === "/api/bootstrap" ? headers(older) : undefined);
+    await exchange();
+    const delayed = pendingSessionResponse<Response>();
+    const dispatched = pendingSessionResponse<void>();
+    reply((path) => {
+      if (path !== "/api/state") return;
+      dispatched.finish();
+      return delayed.promise;
+    });
+    const request = client.getState().catch((error: unknown) => error);
+    try {
+      await Promise.race([
+        dispatched.promise,
+        request.then(() => { throw new Error("the old state request did not dispatch"); }),
+      ]);
+      checkAcceptedSession(requests.slice(1), older);
+      headers(newer);
+      storage.setItem(sessionTokenKey, JSON.stringify(newer.record));
+      const mutations: string[] = [];
+      Object.defineProperty(window, "localStorage", {
+        configurable: true,
+        value: {
+          getItem: storage.getItem.bind(storage),
+          setItem: (key: string) => mutations.push(key),
+          removeItem: (key: string) => mutations.push(key),
+          clear: () => mutations.push("clear"),
+        },
+      });
+      reply((path) => path === "/api/state" ? refuse() : undefined);
+      delayed.finish(refuse());
+      const error = await request;
+      check(error instanceof client.ApiError && error.status === 401, "the 401 did not surface");
+      check(requests.length === 4 && requests.at(-1)?.path === "/api/state" &&
+        requests.at(-1)?.token === newer.record.api_token, "the refused request did not retry exactly once");
+      check(mutations.length === 0 && storage.getItem(sessionTokenKey) === JSON.stringify(newer.record) &&
+        storage.getItem(sessionJournalKey) === sessionJournal, "the delayed refusal touched shared storage");
+      reply(() => undefined);
+      await client.getState();
+      const next = requests.slice(-2);
+      check(next.map(({ path }) => path).join("|") === "/api/protocol|/api/state",
+        "the next request did not renegotiate");
+      checkAcceptedSession(next, newer);
+    } finally {
+      delayed.finish(refuse());
+      await request;
+    }
+  }));
+
+Deno.test("Reversed Set-Cookie headers select the matching pair in either body order", async () => {
+  for (const firstBody of ["a", "b"]) {
+    await withSessionFixture("reverse-headers-" + firstBody, async (fixture) => {
+      const { client, requests, storage, exchange, headers, reply } = fixture;
+      const other = await loadSessionClient("reverse-headers-peer-" + firstBody);
+      const a = sessionPair("a");
+      const b = sessionPair("b");
+      const aHeaders = pendingSessionResponse<void>();
+      const bBody = pendingSessionResponse<string>();
+      let calls = 0;
+      reply((path) => {
+        if (path !== "/api/bootstrap") return;
+        return ++calls === 1
+          ? aHeaders.promise.then(() => headers(a))
+          : headers(b, () => bBody.promise);
+      });
+      const first = exchange();
+      const second = exchange(other);
+      try {
+        check(calls === 2 && document.cookie.includes(sessionCookieName + "=" + b.record.session_id),
+          "client B's headers did not arrive before client A's");
+        if (firstBody === "b") {
+          bBody.finish(JSON.stringify(bootstrapWire(b)));
+          await second;
+        }
+        aHeaders.finish();
+        await first;
+        bBody.finish(JSON.stringify(bootstrapWire(b)));
+        await second;
+        check(storage.getItem(sessionTokenKey) === JSON.stringify(a.record),
+          "the stored pair did not match the last Set-Cookie headers");
+        const beforeReads = requests.length;
+        await client.getState();
+        await other.getState();
+        checkAcceptedSession(requests.slice(beforeReads), a);
+      } finally {
+        aHeaders.finish();
+        bBody.finish(JSON.stringify(bootstrapWire(b)));
+        await Promise.allSettled([first, second]);
+      }
+    });
+  }
+});
+
+Deno.test("Without Web Locks a stale pointer write cannot hide the active session from a fresh observer", async () => {
+  for (const race of ["token", "pointer"]) {
+    await withSessionFixture("storage-race-" + race, async ({ requests, storage, exchange, headers, reply }) => {
+      const other = await loadSessionClient("storage-race-peer-" + race);
+      const a = sessionPair("a");
+      const b = sessionPair("b");
+      const deferredPointer: { commit?: () => void } = {};
+      Object.defineProperty(window, "localStorage", {
+        configurable: true,
+        value: {
+          getItem: storage.getItem.bind(storage),
+          setItem: (key: string, value: string) => {
+            if (race === "token" && key === sessionCacheKey(a)) {
+              // Model B committing while A's first write is in flight.
+              headers(b);
+              storage.setItem(sessionCacheKey(b), b.record.api_token);
+              storage.setItem(sessionTokenKey, JSON.stringify(b.record));
+            }
+            if (race === "pointer" && key === sessionTokenKey && value === JSON.stringify(a.record)) {
+              deferredPointer.commit = () => storage.setItem(key, value);
+              return;
+            }
+            storage.setItem(key, value);
+          },
+        },
+      });
+      reply((path) => path === "/api/bootstrap" ? headers(a) : undefined);
+      await exchange();
+      if (race === "pointer") {
+        reply((path) => path === "/api/bootstrap" ? headers(b) : undefined);
+        await exchange(other);
+        check(deferredPointer.commit, "A did not pass the tag recheck before the pointer write");
+        deferredPointer.commit?.();
+      }
+      const expectedPointer = race === "pointer" ? a : b;
+      check(storage.getItem(sessionTokenKey) === JSON.stringify(expectedPointer.record) &&
+        storage.getItem(sessionCacheKey(a)) === a.record.api_token &&
+        storage.getItem(sessionCacheKey(b)) === b.record.api_token,
+      "the write interleaving lost a per-session token or bypassed the tag recheck");
+      const observer = await loadSessionClient("storage-race-observer-" + race);
+      const beforeRead = requests.length;
+      await observer.getState();
+      checkAcceptedSession(requests.slice(beforeRead), b);
+    });
+  }
+});
+
+Deno.test("Open and fresh observers recover the serving instance from a 401 after a stale pointer write", () =>
+  withSessionFixture("instance-refusal", async ({ client, requests, storage, exchange, headers, reply }) => {
+    const a = sessionPair("a", "llmrelay_sid_aaaaaaaaaaaaaaaa");
+    const b = sessionPair("b", "llmrelay_sid_bbbbbbbbbbbbbbbb");
+    const aWriter = await loadSessionClient("instance-refusal-a-writer");
+    const bWriter = await loadSessionClient("instance-refusal-b-writer");
+    headers(b);
+    storage.setItem(sessionCacheKey(b), b.record.api_token);
+    for (const id of ["c", "d", "e", "f", "0", "1", "2"]) {
+      const inactive = sessionPair(id);
+      storage.setItem(sessionCacheKey(inactive), inactive.record.api_token);
+    }
+    headers(a);
+    storage.setItem(sessionTokenKey, JSON.stringify(a.record));
+    check(sessionCacheKeys(storage).length === 8 && sessionCacheKeys(storage)[0] === sessionCacheKey(b),
+      "B was not first in a full cache");
+    await client.getState();
+    await client.getState();
+    checkAcceptedSession(requests, a);
+
+    const deferredPointer: { commit?: () => void } = {};
+    const mutations: string[] = [];
+    Object.defineProperty(window, "localStorage", {
+      configurable: true,
+      value: {
+        get length() { return storage.length; },
+        key: storage.key.bind(storage),
+        getItem: storage.getItem.bind(storage),
+        setItem: (key: string, value: string) => {
+          mutations.push(key);
+          if (key === sessionTokenKey && value === JSON.stringify(a.record)) {
+            deferredPointer.commit = () => storage.setItem(key, value);
+          } else {
+            storage.setItem(key, value);
+          }
+        },
+        removeItem: (key: string) => {
+          mutations.push(key);
+          storage.removeItem(key);
+        },
+        clear: () => mutations.push("clear"),
+      },
+    });
+    reply((path) => path === "/api/bootstrap" ? headers(a) : undefined);
+    await exchange(aWriter);
+    check(sessionCacheKeys(storage).length === 8 &&
+      storage.getItem(sessionCacheKey(b)) === b.record.api_token,
+    "A evicted B's active token while pruning the full cache");
+    reply((path) => path === "/api/bootstrap" ? headers(b) : undefined);
+    await exchange(bWriter);
+    check(deferredPointer.commit, "A did not reach the pointer write before B published");
+    deferredPointer.commit?.();
+    check(document.cookie.includes(a.record.cookie_name + "=") &&
+      document.cookie.includes(b.record.cookie_name + "=") &&
+      storage.getItem(sessionTokenKey) === JSON.stringify(a.record) &&
+      storage.getItem(sessionCacheKey(b)) === b.record.api_token,
+    "the interleaving did not leave both tags and B's cache with A's pointer");
+
+    const writesBeforeRecovery = mutations.length;
+    const beforeOpen = requests.length;
+    await client.getState();
+    const open = requests.slice(beforeOpen);
+    check(open.map(({ path }) => path).join("|") === "/api/state|/api/state" &&
+      !open[0].accepted && open[0].token === a.record.api_token,
+    "the negotiated A observer did not recover through an operational 401");
+    checkAcceptedSession(open.slice(1), b);
+    const beforeRenegotiate = requests.length;
+    await client.getState();
+    const renegotiated = requests.slice(beforeRenegotiate);
+    check(renegotiated.map(({ path }) => path).join("|") === "/api/protocol|/api/state",
+      "the instance switch did not invalidate the previous protocol negotiation");
+    checkAcceptedSession(renegotiated, b);
+
+    const fresh = await loadSessionClient("instance-refusal-fresh");
+    const beforeFresh = requests.length;
+    await fresh.getState();
+    const freshRequests = requests.slice(beforeFresh);
+    check(freshRequests.map(({ path }) => path).join("|") === "/api/protocol|/api/protocol|/api/state" &&
+      !freshRequests[0].accepted && freshRequests[0].token === a.record.api_token,
+    "the fresh observer did not recover through a protocol 401");
+    checkAcceptedSession(freshRequests.slice(1), b);
+    check(mutations.length === writesBeforeRecovery &&
+      storage.getItem(sessionTokenKey) === JSON.stringify(a.record) &&
+      storage.getItem(sessionCacheKey(b)) === b.record.api_token &&
+      storage.getItem(sessionJournalKey) === sessionJournal,
+    "401 recovery modified shared storage");
+  }));
+
+Deno.test("Add project waits for a state refresh after an instance switch detected by command or protocol", async () => {
+  for (const discovery of ["command", "protocol", "command-without-cached-token"]) {
+    await withSessionFixture("mutation-switch-" + discovery, async ({ client, requests, storage, headers, reply }) => {
+      const a = sessionPair("a", "llmrelay_sid_aaaaaaaaaaaaaaaa");
+      const b = sessionPair("b", "llmrelay_sid_bbbbbbbbbbbbbbbb");
+      headers(a);
+      storage.setItem(sessionTokenKey, JSON.stringify(a.record));
+      await client.getState();
+      if (discovery !== "protocol") await client.getState();
+      checkAcceptedSession(requests, a);
+
+      headers(b);
+      if (discovery !== "command-without-cached-token") {
+        storage.setItem(sessionCacheKey(b), b.record.api_token);
+      }
+      const mutations: string[] = [];
+      Object.defineProperty(window, "localStorage", {
+        configurable: true,
+        value: {
+          getItem: storage.getItem.bind(storage),
+          setItem: (key: string) => mutations.push(key),
+          removeItem: (key: string) => mutations.push(key),
+          clear: () => mutations.push("clear"),
+        },
+      });
+      reply((path, init) => path === "/api/command"
+        ? commandFixtureResponse(JSON.parse(String(init?.body)), { state: "created", entity_id: "project-on-b" })
+        : undefined);
+      const addProject = (operationId: string) => addSessionTestProject(client, operationId);
+      const checkBlocked = (error: unknown, operationId: string) =>
+        checkInstanceSwitchRefusal(client, error, operationId);
+      const beforeMutation = requests.length;
+      checkBlocked(await addProject("before-refresh").catch((cause: unknown) => cause), "before-refresh");
+      const attempts = requests.slice(beforeMutation);
+      const expectedPaths = discovery === "protocol" ? "/api/protocol|/api/protocol" : "/api/command";
+      check(attempts.map(({ path }) => path).join("|") === expectedPaths &&
+        !attempts[0].accepted && attempts[0].token === a.record.api_token,
+      "the instance switch did not take the intended command or protocol path");
+      if (discovery === "protocol") checkAcceptedSession(attempts.slice(1), b);
+      if (discovery === "command-without-cached-token") {
+        storage.setItem(sessionCacheKey(b), b.record.api_token);
+      }
+      checkBlocked(await addProject("still-before-refresh").catch((cause: unknown) => cause), "still-before-refresh");
+      check(!requests.some(({ path, method, accepted }) =>
+        path === "/api/command" && method === "POST" && accepted
+      ), "a mutation reached B before an authoritative state refresh");
+      check(mutations.length === 0, "the refusal modified storage before refresh");
+
+      const beforeRefresh = requests.length;
+      await client.getState();
+      checkAcceptedSession(requests.slice(beforeRefresh), b);
+      const result = await addProject("after-refresh");
+      const authenticatedCommands = requests.filter(({ path, method, accepted }) =>
+        path === "/api/command" && method === "POST" && accepted
+      );
+      check(result.result.entity_id === "project-on-b" && authenticatedCommands.length === 1,
+        "a fresh user command did not succeed exactly once after refresh");
+      checkAcceptedSession(authenticatedCommands, b);
+      check(mutations.length === 0 && storage.getItem(sessionTokenKey) === JSON.stringify(a.record) &&
+        storage.getItem(sessionCacheKey(b)) === b.record.api_token &&
+        storage.getItem(sessionJournalKey) === sessionJournal,
+      "instance recovery modified shared storage");
+    });
+  }
+});
+
+Deno.test("A delayed command 401 cannot replay after the replacement instance has refreshed", () =>
+  withSessionFixture("late-command-refusal", async ({ client, requests, storage, headers, holdRefusal, reply }) => {
+    const a = sessionPair("a", "llmrelay_sid_aaaaaaaaaaaaaaaa", "instance-a");
+    const b = sessionPair("b", "llmrelay_sid_bbbbbbbbbbbbbbbb", "instance-b");
+    headers(a);
+    storage.setItem(sessionTokenKey, JSON.stringify(a.record));
+    await client.getState();
+    await client.getState();
+    headers(b);
+    storage.setItem(sessionCacheKey(b), b.record.api_token);
+    reply((path, init) => path === "/api/command" ? commandFixtureResponse(JSON.parse(String(init?.body)), { state: "created", entity_id: "project-on-b" }) : undefined);
+
+    const refusal = pendingSessionResponse<void>();
+    holdRefusal("/api/command", refusal.promise);
+    const command = addSessionTestProject(client, "delayed-command").catch((cause: unknown) => cause);
+    try {
+      const first = requests.at(-1);
+      check(first?.path === "/api/command" && first.method === "POST" && !first.accepted &&
+        first.token === a.record.api_token && first.cookie === b.cookie,
+      "the command did not reach B with A's old token before refresh");
+      const beforeRefresh = requests.length;
+      check((await client.getState()).incarnation === b.instanceId, "the state refresh did not complete on B");
+      checkAcceptedSession(requests.slice(beforeRefresh + 1), b);
+      await client.getState();
+
+      refusal.finish();
+      checkInstanceSwitchRefusal(client, await command, "delayed-command");
+      check(requests.filter(({ path }) => path === "/api/command").length === 1,
+        "the delayed refusal replayed the old command");
+      const beforeNextRead = requests.length;
+      await client.getState();
+      const nextRead = requests.slice(beforeNextRead);
+      check(nextRead.map(({ path }) => path).join("|") === "/api/state",
+        "the stale refusal invalidated B's newer negotiation");
+      checkAcceptedSession(nextRead, b);
+    } finally {
+      refusal.finish();
+      await command;
+    }
+  }));
+
+Deno.test("A stale snapshot and a current unchanged wait cannot release the instance refresh guard", () =>
+  withSessionFixture("late-state-observation", async ({ client, requests, storage, headers, reply }) => {
+    const a = sessionPair("a", "llmrelay_sid_aaaaaaaaaaaaaaaa", "instance-a");
+    const b = sessionPair("b", "llmrelay_sid_bbbbbbbbbbbbbbbb", "instance-b");
+    headers(a);
+    storage.setItem(sessionTokenKey, JSON.stringify(a.record));
+    await client.getState();
+    await client.getState();
+
+    const delayed = pendingSessionResponse<Response>();
+    reply((path) => path === "/api/state" ? delayed.promise : undefined);
+    const staleRead = client.getState();
+    try {
+      check(requests.at(-1)?.path === "/api/state", "the old state read was not dispatched");
+      checkAcceptedSession(requests.slice(-1), a);
+      headers(b);
+      storage.setItem(sessionCacheKey(b), b.record.api_token);
+      reply((path, init) => path === "/api/command" ? commandFixtureResponse(JSON.parse(String(init?.body)), { state: "created", entity_id: "project-on-b" }) : undefined);
+
+      const waitOnB = () => client.waitForState(
+        { incarnation: b.instanceId, revision: "1" },
+        { waitMs: 100, requestMs: 1_000 },
+        new AbortController().signal,
+      );
+      const unchanged = await waitOnB();
+      check(unchanged.outcome === "unchanged", "B did not return an unchanged wait");
+      checkAcceptedSession(requests.slice(-1), b);
+      checkInstanceSwitchRefusal(client,
+        await addSessionTestProject(client, "after-unchanged").catch((cause: unknown) => cause),
+        "after-unchanged");
+
+      check((await waitOnB()).outcome === "unchanged", "B's negotiation was not refreshed before the stale snapshot");
+      delayed.finish(Response.json(snapshotAt(a.instanceId, "2")));
+      check((await staleRead).incarnation === a.instanceId, "the held state response was not A's old snapshot");
+      const beforeBlocked = requests.length;
+      checkInstanceSwitchRefusal(client,
+        await addSessionTestProject(client, "after-stale-state").catch((cause: unknown) => cause),
+        "after-stale-state");
+      check(requests.length === beforeBlocked && requests.every(({ path }) => path !== "/api/command"),
+        "the stale snapshot invalidated B's negotiation or let a mutation through");
+
+      check((await client.getState()).incarnation === b.instanceId, "the fresh snapshot did not come from B");
+      const result = await addSessionTestProject(client, "after-current-state");
+      const accepted = requests.filter(({ path, method }) => path === "/api/command" && method === "POST");
+      check(result.result.entity_id === "project-on-b" && accepted.length === 1,
+        "the fresh command did not succeed exactly once after B's snapshot");
+      checkAcceptedSession(accepted, b);
+    } finally {
+      delayed.finish(Response.json(snapshotAt(a.instanceId, "2")));
+      await staleRead;
+    }
+  }));
+
+Deno.test("Mutations started before the replacement snapshot stay blocked through in-flight negotiation", () =>
+  withSessionFixture("mutation-entry-guard", async ({ client, requests, storage, headers, reply }) => {
+    const a = sessionPair("a", "llmrelay_sid_aaaaaaaaaaaaaaaa", "instance-a");
+    const b = sessionPair("b", "llmrelay_sid_bbbbbbbbbbbbbbbb", "instance-b");
+    headers(a);
+    storage.setItem(sessionTokenKey, JSON.stringify(a.record));
+    await client.getState();
+    await client.getState();
+    headers(b);
+    storage.setItem(sessionCacheKey(b), b.record.api_token);
+
+    const snapshot = pendingSessionResponse<Response>();
+    const snapshotStarted = pendingSessionResponse<void>();
+    const protocol = pendingSessionResponse<Response>();
+    const bSnapshot = () => Response.json(snapshotAt(b.instanceId, "1"));
+    const bProtocol = () => protocolFixture(undefined, b.instanceId);
+    let heldSnapshot = false;
+    let heldProtocol = false;
+    reply((path, init) => {
+      if (path === "/api/state") {
+        if (!heldSnapshot) {
+          heldSnapshot = true;
+          snapshotStarted.finish();
+          return snapshot.promise;
+        }
+        return bSnapshot();
+      }
+      if (path === "/api/protocol" && !heldProtocol) {
+        heldProtocol = true;
+        return protocol.promise;
+      }
+      if (path === "/api/command") return commandFixtureResponse(JSON.parse(String(init?.body)), { state: "created", entity_id: "project-on-b" });
+    });
+    const refresh = client.getState();
+    const pending: Promise<unknown>[] = [refresh];
+    try {
+      await Promise.race([snapshotStarted.promise, refresh.then(() => {
+        throw new Error("B's snapshot was not held after the switch");
+      })]);
+      const negotiation = client.getState();
+      pending.push(negotiation);
+      check(requests.at(-1)?.path === "/api/protocol", "B's replacement negotiation was not in flight");
+
+      const direct = addSessionTestProject(client, "pending-project").catch((cause: unknown) => cause);
+      const feature = client.openHistoryPane({ session_id: "session", transcript_epoch: "transcript" }, "pending-pane")
+        .catch((cause: unknown) => cause);
+      pending.push(direct, feature);
+      snapshot.finish(bSnapshot());
+      check((await refresh).incarnation === b.instanceId, "B's snapshot did not complete before negotiation");
+      protocol.finish(bProtocol());
+      await negotiation;
+      checkInstanceSwitchRefusal(client, await direct, "pending-project");
+      checkInstanceSwitchRefusal(client, await feature, "pending-pane");
+      check(requests.every(({ path, method }) =>
+        method !== "POST" || (path !== "/api/command" && path !== "/api/operation")
+      ), "a mutation started during refresh reached B");
+
+      const beforeFresh = requests.length;
+      const result = await addSessionTestProject(client, "fresh-project");
+      check(result.result.entity_id === "project-on-b" &&
+        requests.slice(beforeFresh).map(({ path }) => path).join("|") === "/api/command",
+      "a fresh command did not succeed after the snapshot");
+      checkAcceptedSession(requests.slice(beforeFresh), b);
+    } finally {
+      snapshot.finish(bSnapshot());
+      protocol.finish(bProtocol());
+      await Promise.allSettled(pending);
+    }
+  }));
+
+Deno.test("A stale state or protocol 401 cannot undo the replacement instance recovery", async () => {
+  for (const stalePath of ["/api/state", "/api/protocol"]) {
+    await withSessionFixture("stale-instance-hint-" + stalePath, async ({ client, requests, storage, headers, refuse, reply }) => {
+      const a = sessionPair("a", "llmrelay_sid_aaaaaaaaaaaaaaaa", "instance-a");
+      const b = sessionPair("b", "llmrelay_sid_bbbbbbbbbbbbbbbb", "instance-b");
+      headers(a);
+      storage.setItem(sessionTokenKey, JSON.stringify(a.record));
+      await client.getState();
+      await client.getState();
+
+      const discoverB = pendingSessionResponse<Response>();
+      const stale401 = pendingSessionResponse<Response>();
+      const aRefusal = refuse();
+      reply((path) => {
+        if (path.startsWith("/api/state/wait?")) return discoverB.promise;
+        if (path === stalePath) return stale401.promise;
+        if (path === "/api/state") return refuse();
+      });
+      const discovery = client.waitForState(
+        { incarnation: b.instanceId, revision: "1" },
+        { waitMs: 100, requestMs: 1_000 },
+        new AbortController().signal,
+      );
+      const pending: Promise<unknown>[] = [discovery];
+      try {
+        if (stalePath === "/api/protocol") {
+          const refused = await client.getState().catch((cause: unknown) => cause);
+          check(refused instanceof client.ApiError && refused.status === 401,
+            "the same-instance refusal did not clear A's negotiation");
+        }
+        const old = client.getState().catch((cause: unknown) => cause);
+        pending.push(old);
+        check(requests.at(-1)?.path === stalePath, "the old request was not dispatched");
+        checkAcceptedSession(requests.slice(-1), a);
+
+        headers(b);
+        storage.setItem(sessionCacheKey(b), b.record.api_token);
+        reply((path, init) => path === "/api/command" ? commandFixtureResponse(JSON.parse(String(init?.body)), { state: "created", entity_id: "project-on-b" }) : undefined);
+        discoverB.finish(refuse());
+        check((await discovery).incarnation === b.instanceId, "the read did not recover B's session");
+        check((await client.getState()).incarnation === b.instanceId, "B's snapshot did not complete");
+
+        const beforeOld = requests.length;
+        stale401.finish(aRefusal);
+        const refused = await old;
+        check(refused instanceof client.ApiError && refused.status === 401 &&
+          requests.length === beforeOld, "the old 401 caused a request or did not surface");
+        const result = await addSessionTestProject(client, "project-after-stale-refusal");
+        const afterOld = requests.slice(beforeOld);
+        check(result.result.entity_id === "project-on-b" &&
+          afterOld.map(({ path }) => path).join("|") === "/api/command",
+        "the stale hint reset B's negotiation or blocked a fresh command");
+        checkAcceptedSession(afterOld, b);
+      } finally {
+        discoverB.finish(refuse());
+        stale401.finish(aRefusal);
+        await Promise.allSettled(pending);
+      }
+    });
+  }
+});
+
+Deno.test("Prepared conversation actions cannot cross an instance switch before or during preparation", async () => {
+  for (const kind of ["submit", "with_knowledge"]) {
+    await withSessionFixture("conversation-preparation-epoch-" + kind, async ({ client, requests, storage, headers, refuse, reply }) => {
+      const a = sessionPair("a", "llmrelay_sid_aaaaaaaaaaaaaaaa", "instance-a");
+      const b = sessionPair("b", "llmrelay_sid_bbbbbbbbbbbbbbbb", "instance-b");
+      const features = [...allFeatures, "conversation_v1"];
+      const action = (id: string): import("./types").ConversationMutation => {
+        const operation = { action: "submit" as const, operation_id: id, conversation_id: "conversation", input: "Message" };
+        return kind === "with_knowledge"
+          ? {
+            action: "with_knowledge",
+            operation_id: id,
+            operation,
+            project_id: "project",
+            expected_consumer_version: 1,
+            selection: [{
+              entry_id: "entry", revision_id: "revision", expected_entry_version: 1,
+              observation_fingerprint: "observation", acknowledged_warning: false,
+            }],
+            preview_fingerprint: "preview",
+          }
+          : operation;
+      };
+      headers(a);
+      storage.setItem(sessionTokenKey, JSON.stringify(a.record));
+      reply((path) => path === "/api/protocol" ? protocolFixture(features, a.instanceId) : undefined);
+      await client.getState();
+      await client.getState();
+      const prepared = action("prepared-on-a");
+      const epochA = await client.prepareConversationMutation(prepared);
+
+      const discoverB = pendingSessionResponse<Response>();
+      const oldProtocol = pendingSessionResponse<Response>();
+      const aRefusal = refuse();
+      reply((path) => {
+        if (path.startsWith("/api/state/wait?")) return discoverB.promise;
+        if (path === "/api/state") return aRefusal;
+        if (path === "/api/protocol") return oldProtocol.promise;
+      });
+      const discovery = client.waitForState(
+        { incarnation: b.instanceId, revision: "1" },
+        { waitMs: 100, requestMs: 1_000 },
+        new AbortController().signal,
+      );
+      const pending: Promise<unknown>[] = [discovery];
+      try {
+        const refused = await client.getState().catch((cause: unknown) => cause);
+        check(refused instanceof client.ApiError && refused.status === 401,
+          "the same-instance refusal did not clear A's negotiation");
+        const held = client.prepareConversationMutation(action("held-on-a")).catch((cause: unknown) => cause);
+        pending.push(held);
+        check(requests.at(-1)?.path === "/api/protocol", "A's preparation negotiation was not held");
+        checkAcceptedSession(requests.slice(-1), a);
+
+        headers(b);
+        storage.setItem(sessionCacheKey(b), b.record.api_token);
+        reply((path) => {
+          if (path === "/api/protocol") return protocolFixture(features, b.instanceId);
+          if (path === "/api/operation") return Response.json({ result: { conversation_id: "conversation-on-b" } });
+        });
+        discoverB.finish(refuse());
+        check((await discovery).incarnation === b.instanceId, "the read did not recover B's session");
+        check((await client.getState()).incarnation === b.instanceId, "B's full refresh did not complete");
+        oldProtocol.finish(protocolFixture(features, a.instanceId));
+        checkInstanceSwitchRefusal(client, await held, "held-on-a");
+
+        const stale = await client.conversationMutate(prepared, epochA).catch((cause: unknown) => cause);
+        check(stale instanceof client.ApiError && stale.status === 401 && !stale.ambiguous &&
+          stale.message.includes("Refresh and try again."),
+        "the prepared mutation did not report an unambiguous instance switch");
+        check(requests.every(({ path }) => path !== "/api/operation"),
+          "an action prepared on A dispatched an operational request");
+
+        const fresh = action("prepared-on-b");
+        const epochB = await client.prepareConversationMutation(fresh);
+        const result = await client.conversationMutate(fresh, epochB);
+        const operations = requests.filter(({ path, method }) => path === "/api/operation" && method === "POST");
+        check(epochB > epochA && result.conversation_id === "conversation-on-b" && operations.length === 1,
+          "a fresh conversation action did not dispatch exactly once on B");
+        checkAcceptedSession(operations, b);
+      } finally {
+        discoverB.finish(refuse());
+        oldProtocol.finish(protocolFixture(features, a.instanceId));
+        await Promise.allSettled(pending);
+      }
+    });
+  }
+});
+
+Deno.test("The bootstrap Web Lock spans fetch, response body and pair publication", () =>
+  withSessionFixture("locked", async ({ client, requests, storage, exchange, headers, reply }) => {
+    const other = await loadSessionClient("locked-peer");
+    const a = sessionPair("a");
+    const b = sessionPair("b");
+    const delayedBody = pendingSessionResponse<string>();
+    const readingBody = pendingSessionResponse<void>();
+    const lockRequests: string[] = [];
+    let tail = Promise.resolve();
+    installStorageLocks({
+      request(name: string, options: { mode: string }, callback: () => Promise<void>) {
+        lockRequests.push(name + ":" + options.mode);
+        const result = tail.then(() => callback());
+        tail = result.catch(() => {});
+        return result;
+      },
+    });
+    let calls = 0;
+    reply((path) => {
+      if (path !== "/api/bootstrap") return;
+      if (++calls === 1) {
+        return headers(a, () => {
+          readingBody.finish();
+          return delayedBody.promise;
+        });
+      }
+      check(storage.getItem(sessionTokenKey) === JSON.stringify(a.record),
+        "the second fetch began before the first pair was published");
+      return headers(b);
+    });
+    const first = exchange();
+    const second = exchange(other);
+    try {
+      await Promise.race([
+        readingBody.promise,
+        first.then(() => { throw new Error("client A did not read the delayed body"); }),
+      ]);
+      check(lockRequests.join("|") === "llmrelay.bootstrap:exclusive|llmrelay.bootstrap:exclusive" &&
+        calls === 1 && requests.length === 1, "a second fetch bypassed the bootstrap lock");
+      delayedBody.finish(JSON.stringify(bootstrapWire(a)));
+      await Promise.all([first, second]);
+      check(calls === 2 && storage.getItem(sessionTokenKey) === JSON.stringify(b.record),
+        "the queued bootstrap did not publish its pair");
+      const beforeReads = requests.length;
+      await client.getState();
+      await other.getState();
+      checkAcceptedSession(requests.slice(beforeReads), b);
+    } finally {
+      delayedBody.finish(JSON.stringify(bootstrapWire(a)));
+      await Promise.allSettled([first, second]);
+    }
+  }));
+
+Deno.test("Bootstrap writes the per-session token before its pointer and keeps a quota-failed login in memory", () =>
+  withSessionFixture("atomic", async ({ client, requests, storage, exchange, headers, reply }) => {
+    const a = sessionPair("a");
+    const b = sessionPair("b");
+    const writes: [string, string][] = [];
+    let quotaExceeded = false;
+    Object.defineProperty(window, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: storage.getItem.bind(storage),
+        setItem: (key: string, value: string) => {
+          writes.push([key, value]);
+          if (quotaExceeded) throw new DOMException("Storage full", "QuotaExceededError");
+          storage.setItem(key, value);
+        },
+      },
+    });
+    reply((path) => path === "/api/bootstrap" ? headers(a) : undefined);
+    await exchange();
+    check(JSON.stringify(writes) === JSON.stringify([
+      [sessionCacheKey(a), a.record.api_token],
+      [sessionTokenKey, JSON.stringify(a.record)],
+    ]), "the successful bootstrap did not write the token before its pointer");
+    quotaExceeded = true;
+    reply((path) => path === "/api/bootstrap" ? headers(b) : undefined);
+    await exchange();
+    check(JSON.stringify(writes.slice(2)) === JSON.stringify([[sessionCacheKey(b), b.record.api_token]]) &&
+      storage.getItem(sessionTokenKey) === JSON.stringify(a.record) &&
+      storage.getItem(sessionCacheKey(a)) === a.record.api_token &&
+      storage.getItem(sessionCacheKey(b)) === null &&
+      storage.getItem(sessionJournalKey) === sessionJournal,
+    "the failed token write changed existing storage");
+    await client.getState();
+    checkAcceptedSession(requests.slice(2), b);
+  }));
+
+Deno.test("A fresh observer recovers on 401 when only the first bootstrap pointer write fails", () =>
+  withSessionFixture("pointer-quota", async ({ requests, storage, exchange, headers, reply }) => {
+    const pair = sessionPair("b", "llmrelay_sid_bbbbbbbbbbbbbbbb");
+    const mutations: string[] = [];
+    Object.defineProperty(window, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: storage.getItem.bind(storage),
+        setItem: (key: string, value: string) => {
+          mutations.push(key);
+          if (key === sessionTokenKey) throw new DOMException("Storage full", "QuotaExceededError");
+          storage.setItem(key, value);
+        },
+        removeItem: (key: string) => mutations.push(key),
+        clear: () => mutations.push("clear"),
+      },
+    });
+    reply((path) => path === "/api/bootstrap" ? headers(pair) : undefined);
+    await exchange();
+    const expectedWrites = [sessionCacheKey(pair), sessionTokenKey].join("|");
+    check(mutations.join("|") === expectedWrites && storage.getItem(sessionTokenKey) === null &&
+      storage.getItem(sessionCacheKey(pair)) === pair.record.api_token,
+    "the first login did not retain its token after the pointer write failed");
+    const fresh = await loadSessionClient("pointer-quota-fresh");
+    await fresh.getState();
+    const observer = requests.slice(1);
+    check(observer.map(({ path }) => path).join("|") === "/api/protocol|/api/protocol|/api/state" &&
+      observer[0].token === null && !observer[0].accepted,
+    "the fresh observer did not use the refusal to discover the serving cookie");
+    checkAcceptedSession(observer.slice(1), pair);
+    check(mutations.join("|") === expectedWrites && storage.getItem(sessionTokenKey) === null &&
+      storage.getItem(sessionCacheKey(pair)) === pair.record.api_token &&
+      storage.getItem(sessionJournalKey) === sessionJournal,
+    "401 recovery changed storage after the failed pointer write");
+  }));
+
+Deno.test("A damaged per-session token falls back to a valid matching pointer", () =>
+  withSessionFixture("damaged-cache", async ({ client, requests, storage, headers }) => {
+    const pair = sessionPair("A");
+    headers(pair);
+    storage.setItem(sessionCacheKey(pair), "damaged-token");
+    storage.setItem(sessionTokenKey, JSON.stringify(pair.record));
+    await client.getState();
+    check(requests.map(({ path }) => path).join("|") === "/api/protocol|/api/state",
+      "a damaged token caused an extra authentication attempt");
+    checkAcceptedSession(requests, pair);
+
+    storage.setItem(sessionTokenKey, JSON.stringify({ ...pair.record, api_token: "invalid-pointer" }));
+    const fresh = await loadSessionClient("damaged-cache-fresh");
+    const before = requests.length;
+    const error = await fresh.getState().catch((cause: unknown) => cause);
+    check(error instanceof fresh.ApiError && error.status === 401 &&
+      requests.length === before + 1 && requests.at(-1)?.token === null,
+    "a malformed tagged pointer or cache token was sent");
+  }));
+
+Deno.test("A refused 64-hex cache token retries once with the matching pointer or memory", async () => {
+  for (const source of ["pointer", "memory"]) {
+    await withSessionFixture("refused-cache-" + source, async ({ client, requests, storage, headers }) => {
+      const pair = sessionPair("a");
+      headers(pair);
+      const pointer = JSON.stringify(pair.record);
+      storage.setItem(sessionTokenKey, pointer);
+      await client.getState();
+      await client.getState();
+      if (source === "memory") storage.removeItem(sessionTokenKey);
+      const refused = "b" + pair.record.api_token.slice(1);
+      storage.setItem(sessionCacheKey(pair), refused);
+      const mutations: string[] = [];
+      Object.defineProperty(window, "localStorage", {
+        configurable: true,
+        value: {
+          getItem: storage.getItem.bind(storage),
+          setItem: (key: string) => mutations.push(key),
+          removeItem: (key: string) => mutations.push(key),
+          clear: () => mutations.push("clear"),
+        },
+      });
+      const before = requests.length;
+      await client.getState();
+      const attempts = requests.slice(before);
+      check(attempts.map(({ path }) => path).join("|") === "/api/state|/api/state" &&
+        !attempts[0].accepted && attempts[0].token === refused,
+      "the well-formed wrong token did not produce exactly one refused attempt");
+      checkAcceptedSession(attempts.slice(1), pair);
+      check(mutations.length === 0 && storage.getItem(sessionCacheKey(pair)) === refused &&
+        storage.getItem(sessionTokenKey) === (source === "pointer" ? pointer : null),
+      "selecting the replacement token modified storage");
+    });
+  }
+});
+
+Deno.test("Bootstrap bounds the per-session cache without pruning the active token", () =>
+  withSessionFixture("cache-limit", async ({ client, requests, storage, exchange, headers, reply }) => {
+    const pair = sessionPair("a");
+    storage.setItem(sessionCacheKey(pair), pair.record.api_token);
+    for (const id of ["b", "c", "d", "e", "f", "0", "1", "2"]) {
+      const old = sessionPair(id);
+      storage.setItem(sessionCacheKey(old), old.record.api_token);
+    }
+    reply((path) => path === "/api/bootstrap" ? headers(pair) : undefined);
+    await exchange();
+    check(sessionCacheKeys(storage).length === 8 &&
+      storage.getItem(sessionCacheKey(pair)) === pair.record.api_token &&
+      storage.getItem(sessionJournalKey) === sessionJournal,
+    "cache pruning removed the active token or unrelated storage");
+    await client.getState();
+    checkAcceptedSession(requests.slice(1), pair);
+  }));
+
+Deno.test("Bootstrap stops cache pruning when active cookie tags become unreadable", () =>
+  withSessionFixture("cache-pruning-cookie-error", async ({ client, requests, storage, exchange, headers, reply }) => {
+    const a = sessionPair("a", "llmrelay_sid_aaaaaaaaaaaaaaaa");
+    const b = sessionPair("b", "llmrelay_sid_bbbbbbbbbbbbbbbb");
+    headers(b);
+    storage.setItem(sessionCacheKey(b), b.record.api_token);
+    for (const id of ["c", "d", "e", "f", "0", "1", "2"]) {
+      const inactive = sessionPair(id);
+      storage.setItem(sessionCacheKey(inactive), inactive.record.api_token);
+    }
+    check(sessionCacheKeys(storage).length === 8 && sessionCacheKeys(storage)[0] === sessionCacheKey(b),
+      "B was not first in a full cache");
+
+    let failedCookieReads = 0;
+    const removals: string[] = [];
+    Object.defineProperty(window, "localStorage", {
+      configurable: true,
+      value: {
+        get length() { return storage.length; },
+        key: storage.key.bind(storage),
+        getItem: storage.getItem.bind(storage),
+        setItem: (key: string, value: string) => {
+          storage.setItem(key, value);
+          if (key === sessionCacheKey(a)) {
+            Object.defineProperty(document, "cookie", {
+              configurable: true,
+              get: () => {
+                failedCookieReads++;
+                throw new DOMException("Cookie blocked", "SecurityError");
+              },
+            });
+          }
+        },
+        removeItem: (key: string) => {
+          removals.push(key);
+          storage.removeItem(key);
+        },
+      },
+    });
+    reply((path) => path === "/api/bootstrap" ? headers(a) : undefined);
+    await exchange();
+    check(failedCookieReads > 0 && removals.length === 0 &&
+      storage.getItem(sessionCacheKey(a)) === a.record.api_token &&
+      storage.getItem(sessionCacheKey(b)) === b.record.api_token &&
+      storage.getItem(sessionTokenKey) === null,
+    "pruning or pointer publication proceeded without readable cookie tags");
+    await client.getState();
+    checkAcceptedSession(requests.slice(1), a);
+  }));
+
+Deno.test("A fresh boot replaces the old pair and a delayed old body cannot restore it", () =>
+  withSessionFixture("restart", async ({ client, requests, storage, exchange, headers, reply }) => {
+    const other = await loadSessionClient("restart-peer");
+    const old = sessionPair("a");
+    const fresh = sessionPair("b");
+    reply((path) => path === "/api/bootstrap" ? headers(old) : undefined);
+    await exchange();
+    await client.getState();
+    checkAcceptedSession(requests.slice(1), old);
+
+    const body = pendingSessionResponse<string>();
+    const started = pendingSessionResponse<void>();
+    reply((path) => path === "/api/bootstrap" ? headers(old, () => {
+      started.finish();
+      return body.promise;
+    }) : undefined);
+    const delayed = exchange();
+    try {
+      await Promise.race([
+        started.promise,
+        delayed.then(() => { throw new Error("the old response body did not pause"); }),
+      ]);
+      reply((path) => path === "/api/bootstrap" ? headers(fresh) : undefined);
+      await exchange(other);
+      check(storage.getItem(sessionTokenKey) === JSON.stringify(fresh.record),
+        "the new boot did not replace the old record");
+    } finally {
+      body.finish(JSON.stringify(bootstrapWire(old)));
+      await delayed;
+    }
+    check(storage.getItem(sessionTokenKey) === JSON.stringify(fresh.record),
+      "the delayed old-boot response restored its expired pair");
+    const beforeReads = requests.length;
+    await client.getState();
+    await other.getState();
+    checkAcceptedSession(requests.slice(beforeReads), fresh);
+  }));
+
+Deno.test("A delayed tagged bootstrap leaves shared storage alone when its cookie tag is missing", async () => {
+  for (const cookieAccess of ["empty", "unreadable"]) {
+    await withSessionFixture("missing-tag-" + cookieAccess, async ({ storage, exchange, headers, reply }) => {
+      const other = await loadSessionClient("missing-tag-peer-" + cookieAccess);
+      const old = sessionPair("a");
+      const fresh = sessionPair("b");
+      const body = pendingSessionResponse<string>();
+      const started = pendingSessionResponse<void>();
+      reply((path) => path === "/api/bootstrap" ? headers(old, () => {
+        started.finish();
+        return body.promise;
+      }) : undefined);
+      const delayed = exchange();
+      const writes: string[] = [];
+      try {
+        await Promise.race([
+          started.promise,
+          delayed.then(() => { throw new Error("the old response body did not pause"); }),
+        ]);
+        reply((path) => path === "/api/bootstrap" ? headers(fresh) : undefined);
+        await exchange(other);
+        if (cookieAccess === "empty") {
+          document.cookie = `${sessionCookieName}=; Max-Age=0; Path=/`;
+        } else {
+          Object.defineProperty(document, "cookie", {
+            configurable: true,
+            get: () => { throw new DOMException("Cookie blocked", "SecurityError"); },
+          });
+        }
+        Object.defineProperty(window, "localStorage", {
+          configurable: true,
+          value: {
+            getItem: storage.getItem.bind(storage),
+            setItem: (key: string) => writes.push(key),
+            removeItem: (key: string) => writes.push(key),
+          },
+        });
+      } finally {
+        body.finish(JSON.stringify(bootstrapWire(old)));
+        await delayed;
+      }
+      check(writes.length === 0 && storage.getItem(sessionTokenKey) === JSON.stringify(fresh.record) &&
+        storage.getItem(sessionCacheKey(fresh)) === fresh.record.api_token &&
+        storage.getItem(sessionCacheKey(old)) === null,
+      "a delayed response without positive cookie evidence changed storage");
+    });
+  }
+});
+
+Deno.test("A fresh tagged bootstrap with unreadable cookies works in memory without publishing", () =>
+  withSessionFixture("unreadable-tag", async ({ client, requests, storage, exchange, headers, reply }) => {
+    const stale = sessionPair("a");
+    const fresh = sessionPair("b");
+    storage.setItem(sessionTokenKey, JSON.stringify(stale.record));
+    const writes: string[] = [];
+    Object.defineProperty(window, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: storage.getItem.bind(storage),
+        setItem: (key: string) => writes.push(key),
+      },
+    });
+    reply((path) => {
+      if (path !== "/api/bootstrap") return;
+      const response = headers(fresh);
+      Object.defineProperty(document, "cookie", {
+        configurable: true,
+        get: () => { throw new DOMException("Cookie blocked", "SecurityError"); },
+      });
+      return response;
+    });
+    await exchange();
+    await client.getState();
+    checkAcceptedSession(requests.slice(1), fresh);
+    const observer = await loadSessionClient("unreadable-tag-observer");
+    const error = await observer.getState().catch((cause: unknown) => cause);
+    check(error instanceof observer.ApiError && error.status === 401 && requests.at(-1)?.token === null,
+      "an observer without cookie evidence sent the stored pointer's token");
+    check(writes.length === 0 && storage.getItem(sessionTokenKey) === JSON.stringify(stale.record) &&
+      storage.getItem(sessionCacheKey(fresh)) === null,
+    "the unreadable cookie allowed the fresh bootstrap to publish");
+  }));
+
+Deno.test("Recovered storage cannot displace the active in-memory cookie pair", async () => {
+  const old = sessionPair("a", "llmrelay_sid_a");
+  for (const stale of [JSON.stringify(old.record), "stale-token"]) {
+    const variant = stale === "stale-token" ? "raw" : "structured";
+    await withSessionFixture("recovered-" + variant, async (fixture) => {
+      const { client, requests, storage, exchange, headers, reply } = fixture;
+      const fresh = sessionPair("b", "llmrelay_sid_b");
+      const newer = sessionPair("c", "llmrelay_sid_b");
+      headers(old);
+      storage.setItem(sessionTokenKey, stale);
+      storage.setItem(sessionCacheKey(old), old.record.api_token);
+      let unreadable = true;
+      Object.defineProperty(window, "localStorage", {
+        configurable: true,
+        value: {
+          getItem: (key: string) => {
+            if (unreadable) throw new DOMException("Storage blocked", "SecurityError");
+            return storage.getItem(key);
+          },
+          setItem: () => { throw new DOMException("Storage full", "QuotaExceededError"); },
+        },
+      });
+      reply((path) => path === "/api/bootstrap" ? headers(fresh) : undefined);
+      await exchange();
+      await client.getState();
+      unreadable = false;
+      check(document.cookie.includes("llmrelay_sid_a=") && document.cookie.includes("llmrelay_sid_b="),
+        "both instance tags were not present during storage recovery");
+      await client.getState();
+      checkAcceptedSession(requests.slice(1), fresh);
+      check(storage.getItem(sessionTokenKey) === stale, "reading the stale record changed storage");
+      headers(newer);
+      storage.setItem(sessionTokenKey, JSON.stringify(newer.record));
+      await client.getState();
+      checkAcceptedSession(requests.slice(-1), newer);
+      unreadable = true;
+      await client.getState();
+      checkAcceptedSession(requests.slice(-1), newer);
+      check(storage.getItem(sessionJournalKey) === sessionJournal, "session handling touched the recovery journal");
+    });
+  }
+});
+
+Deno.test("Without cookie evidence a failed bootstrap write protects its in-memory token", () =>
+  withSessionFixture("legacy-storage", async ({ client, requests, storage, exchange }) => {
+    storage.setItem(sessionTokenKey, "stale-token");
+    let unreadable = true;
+    Object.defineProperty(window, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (key: string) => {
+          if (unreadable) throw new DOMException("Storage blocked", "SecurityError");
+          return storage.getItem(key);
+        },
+        setItem: () => { throw new DOMException("Storage full", "QuotaExceededError"); },
+      },
+    });
+    await exchange();
+    unreadable = false;
+    await client.getState();
+    check(requests.slice(1).every(({ token }) => token === sessionToken),
+      "an unknown storage snapshot displaced the in-memory token");
+    await exchange();
+    await client.getState();
+    check(requests.at(-1)?.token === sessionToken, "an unchanged snapshot displaced the in-memory token");
+    storage.setItem(sessionTokenKey, "changed-token");
+    await client.getState();
+    check(requests.at(-1)?.token === "changed-token", "the client missed a distinct readable snapshot");
+  }));
+
+Deno.test("Bootstrap fails closed on partial or invalid cookie pair metadata", () =>
+  withSessionFixture("invalid-pair", async ({ storage, exchange, reply }) => {
+    storage.setItem(sessionTokenKey, "previous-token");
+    for (const fields of [
+      { session_id: "a".repeat(32) },
+      { session_cookie_id_name: sessionCookieName },
+      { session_id: "", session_cookie_id_name: sessionCookieName },
+      { session_id: "a".repeat(32), session_cookie_id_name: 1 },
+      { session_id: "a".repeat(32), session_cookie_id_name: "unrelated_cookie" },
+      { session_id: "a".repeat(32), session_cookie_id_name: sessionCookieName, api_token: "damaged-token" },
+      { session_id: "a".repeat(32), session_cookie_id_name: sessionCookieName, api_token: "g".repeat(64) },
+    ]) {
+      reply(() => Response.json({ authenticated: true, api_token: sessionToken, ...fields }));
+      const error = await exchange().catch((error: unknown) => error);
+      check(error instanceof Error && error.message.includes("invalid browser session metadata") &&
+        storage.getItem(sessionTokenKey) === "previous-token",
+      "invalid pair metadata changed the stored session");
+    }
+  }));
+
+Deno.test("Bootstrap fails closed when its paired token is missing or invalid", () =>
+  withSessionFixture("bad-bootstrap", async ({ client, requests, storage, exchange, reply }) => {
+    for (const apiToken of [undefined, 123, ""]) {
+      reply(() => Response.json({ authenticated: true, api_token: apiToken }));
+      const error = await exchange().catch((error: unknown) => error);
+      check(error instanceof Error && error.message.includes("browser session token") &&
+        storage.getItem(sessionTokenKey) === null,
+      "bootstrap accepted a missing, non-string or empty token");
+    }
+    reply(() => undefined);
+    await client.getState();
+    check(requests.every(({ token }) => token === null) &&
+      storage.getItem(sessionJournalKey) === sessionJournal,
+    "a malformed bootstrap installed a token or changed recovery data");
+  }));
+
 Deno.test("M8A concurrent negotiation and incarnation reset fence descriptor cache", async () => {
   const priorFetch = globalThis.fetch;
   let incarnation = "m8a-reset-a";
   let businessCalls = 0;
-  globalThis.fetch = (async (input: string | URL | Request) => {
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     if (String(input) === "/api/state") {
       return new Response(JSON.stringify(snapshotAt(incarnation, "1")));
     }
     businessCalls++;
-    return new Response(JSON.stringify({ result: { state: "applied" } }));
+    return commandFixtureResponse(JSON.parse(String(init?.body)), { state: "applied" });
   }) as typeof fetch;
   try {
     await getState();
@@ -9038,7 +10466,7 @@ Deno.test("M8A a newer observed incarnation fences unresolved descriptor discove
       instance_id: instanceId,
       supported_features: allFeatures,
     }));
-  globalThis.fetch = (async (input: string | URL | Request) => {
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     if (String(input) === "/api/state") {
       stateCalls++;
       if (stateCalls === 2) {
@@ -9052,7 +10480,7 @@ Deno.test("M8A a newer observed incarnation fences unresolved descriptor discove
       )));
     }
     businessCalls++;
-    return new Response(JSON.stringify({ result: { state: "applied" } }));
+    return commandFixtureResponse(JSON.parse(String(init?.body)), { state: "applied" });
   }) as typeof fetch;
   try {
     await getState();
@@ -9108,12 +10536,12 @@ Deno.test("M8A an older state observation allows bounded replacement discovery",
   const priorFetch = globalThis.fetch;
   let descriptorCalls = 0;
   let businessCalls = 0;
-  globalThis.fetch = (async (input: string | URL | Request) => {
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     if (String(input) === "/api/state") {
       return new Response(JSON.stringify(snapshotAt("m8a-replaced-a", "1")));
     }
     businessCalls++;
-    return new Response(JSON.stringify({ result: { state: "applied" } }));
+    return commandFixtureResponse(JSON.parse(String(init?.body)), { state: "applied" });
   }) as typeof fetch;
   protocolFixtureResponder = () => {
     descriptorCalls++;
@@ -10888,7 +12316,8 @@ Deno.test("Markdown renders readable structure and never executes or links unsaf
     "# Plan heading",
     "",
     "Paragraph with [safe](https://example.com/docs), [bad](javascript:alert(1)),",
-    "[data](data:text/html;base64,PHNjcmlwdD4=), [other host](//evil.example/x) and [relative](docs/WORKFLOWS.md).",
+    "[data](data:text/html;base64,PHNjcmlwdD4=), [other host](//evil.example/x),",
+    "[relative](docs/WORKFLOWS.md), [root relative](/path), and [anchor](#anchor).",
     "",
     "<script>globalThis.pwned = true</script>",
     '<img src="x" onerror="globalThis.pwned = true">',
@@ -10914,7 +12343,7 @@ Deno.test("Markdown renders readable structure and never executes or links unsaf
     const links = [...root.querySelectorAll<HTMLAnchorElement>("a")];
     check(
       links.map((link) => link.getAttribute("href")).join("|") ===
-        "https://example.com/docs|docs/WORKFLOWS.md",
+        "https://example.com/docs|docs/WORKFLOWS.md|/path|#anchor",
       `unsafe links stayed clickable: ${
         links.map((link) => link.getAttribute("href"))
       }`,
@@ -10957,6 +12386,24 @@ Deno.test("Markdown renders readable structure and never executes or links unsaf
     );
   } finally {
     unmount();
+  }
+});
+
+Deno.test("Markdown URL policy rejects ASCII controls and backslash host prefixes", () => {
+  for (const control of ["\x00", "\t", "\n", "\r", "\x1f", "\x7f"]) {
+    check(
+      safeMarkdownUrl(control + "/path") === "" &&
+        safeMarkdownUrl("/pa" + control + "th") === "" &&
+        safeMarkdownUrl("/path" + control) === "",
+      "Markdown accepted a URL containing ASCII control " + JSON.stringify(control),
+    );
+  }
+  for (const url of ["//evil.example/x", "\\\\evil.example/x", "/\\evil.example/x", "\\/evil.example/x"]) {
+    check(safeMarkdownUrl(url) === "" && safeMarkdownUrl(" " + url) === "",
+      "Markdown accepted a double or mixed slash host prefix");
+  }
+  for (const url of ["https://example.com/docs", "http://example.com/docs", "/path", "#anchor"]) {
+    check(safeMarkdownUrl(" " + url + " ") === url, "Markdown rejected safe URL " + url);
   }
 });
 
@@ -11150,7 +12597,7 @@ Deno.test("Role settings edit fields keep visible labels and save all six roles 
   globalThis.fetch = (async (_input, init) => {
     if (!init?.body) return new Response("[]");
     requests.push(JSON.parse(String(init.body)));
-    return new Response(JSON.stringify({ result: { state: "requested" } }));
+    return commandFixtureResponse(requests.at(-1), { state: "requested" });
   }) as typeof fetch;
   try {
     mount(
@@ -11281,7 +12728,7 @@ Deno.test("Role requests settle only their own saved entry and replay uncertain 
       "the remounted panel did not save its own requests over the pending one",
     );
     pending[0].resolve(
-      new Response(JSON.stringify({ result: { state: "requested" } })),
+      commandFixtureResponse(first, { state: "requested" }),
     );
     await settle();
     check(
@@ -11311,9 +12758,7 @@ Deno.test("Role requests settle only their own saved entry and replay uncertain 
         replacementAgain.expected_version === resumable.version,
       "a retry after remount did not resend the exact uncertain request",
     );
-    pending[3].resolve(
-      new Response(JSON.stringify({ result: { status: "running_resumed" } })),
-    );
+    pending[3].resolve(setupLaunchReceipt(pending[3].body, "running_resumed"));
     pending[4].resolve(
       new Response(
         JSON.stringify({ error: "The requested settings were refused." }),
@@ -11339,7 +12784,7 @@ Deno.test("Role requests send nothing and keep saved requests that cannot be rea
   const requests: Record<string, unknown>[] = [];
   let respond = () =>
     Promise.resolve(
-      new Response(JSON.stringify({ result: { state: "requested" } })),
+      commandFixtureResponse(requests.at(-1), { state: "requested" }),
     );
   globalThis.fetch = (async (_input, init) => {
     if (!init?.body) return new Response("[]");
@@ -11437,7 +12882,7 @@ Deno.test("Role requests send nothing and keep saved requests that cannot be rea
     await settle();
     await saveManagerEffort("low");
     installStorageLocks(refusedLocks);
-    finish(new Response(JSON.stringify({ result: { state: "requested" } })));
+    finish(commandFixtureResponse(requests.at(-1), { state: "requested" }));
     await settle();
     installStorageLocks(storageLocks);
     check(
@@ -12514,7 +13959,7 @@ Deno.test("A waiting task shows only the exact report behind its hold and keeps 
         }));
       }
       if (init?.method === "POST") sent.push(JSON.parse(String(init.body)));
-      return new Response(JSON.stringify({ result: {} }));
+      return commandFixtureResponse(sent.at(-1), { state: "recorded" });
     }) as typeof fetch;
   const waitingAt = (contentRevision: string, attemptId = "a1"): Task => ({
     ...task,
@@ -12809,7 +14254,7 @@ Deno.test("Allow file changes is offered only for the plan shown and opens that 
   globalThis.fetch =
     (async (_input: string | URL | Request, init?: RequestInit) => {
       if (init?.method === "POST") sent.push(JSON.parse(String(init.body)));
-      return new Response(JSON.stringify({ result: {} }));
+      return commandFixtureResponse(sent.at(-1), { state: "authorized" });
     }) as typeof fetch;
   const ready: Task = {
     ...task,
@@ -15258,7 +16703,7 @@ Deno.test("Unclassified trouble help opens the exact task controls and Pause now
     if (String(input) !== "/api/command") return new Response("[]");
     const request = JSON.parse(String(init?.body));
     requests.push(request);
-    return new Response(JSON.stringify({ result: { operation_id: request.operation_id, state: "requested" } }));
+    return commandFixtureResponse(request, { state: "requested" });
   }) as typeof fetch;
   try {
     mount(<TaskDetail task={task} state={{ ...liveBase, tasks: [task], active_sessions: [managerSession] }}
@@ -15334,9 +16779,9 @@ Deno.test("An uncertain provider release remains checkable after its hold disapp
     check(requests.length === 2 && JSON.stringify(requests[1]) === captured &&
       findButton("Releasing provider hold…").disabled,
       "Explicit reconciliation changed the payload or duplicated the operation");
-    finish(new Response(JSON.stringify({ result: {
-      operation_id: requests[0].operation_id, state: "released", entity_id: hold.id,
-    } })));
+    finish(commandFixtureResponse(requests[0], {
+      entity_kind: "provider_failure_hold", state: "released", entity_id: hold.id,
+    }));
     await settle();
     check(!localStorage.getItem(key) && refreshes === 2 &&
       document.querySelector(".session-provider-release-request")?.textContent?.includes("Hold released. The agent was not restarted or sent anything") && requests.length === 2,
@@ -15820,8 +17265,10 @@ Deno.test("Provider recovery waits for settled current eligibility before a sepa
         selected_ids: [managerSession.id], queued_ids: [managerSession.id], omitted_ids: [], omitted_count: 0,
         outcomes: [{ session_id: managerSession.id, state: "queued_capacity" }] }
       : request.kind === "role_resume" || request.kind === "runtime_probe_resume"
-      ? { session_id: managerSession.id, task_id: task.id, attempt_id: "a1",
-        role_generation_id: managerSession.role_generation_id, launch: managerSession.launch,
+      ? { operation_id: request.operation_id, admission_id: request.admission_id,
+        session_id: managerSession.id, task_id: task.id, attempt_id: "a1",
+        role_generation_id: managerSession.role_generation_id,
+        launch: { provider: managerSession.provider, role: managerSession.role, model: "gpt-6.2-sol", effort: "high" },
         process: { pid: 42, process_group_id: 42, native_start_marker: "start",
           observed_started_at: "2026-10-01T15:00:00Z" }, status: resumedStatus }
       : { operation_id: request.operation_id, entity_kind: "task", entity_id: task.id,
@@ -15939,7 +17386,7 @@ Deno.test("Provider recovery waits for settled current eligibility before a sepa
     await settle();
     const unknownText = document.body.textContent ?? "";
     check(requests.length === beforeUnknown + 1 &&
-      unknownText.includes("Running or resumed state is not yet confirmed") &&
+      unknownText.includes("The operation ID is retained") &&
       !unknownText.includes("confirmed the resumed process") &&
       !unknownText.includes("verification process resumed"),
       "An unknown resume receipt claimed a resumed process");
@@ -16458,15 +17905,11 @@ Deno.test("H1 Controls and attention reach the exact failed step, and a stale re
       "a stale refusal was hidden, lost the evidence, or dropped the unrelated hold",
     );
 
-    reply = () =>
-      new Response(JSON.stringify({
-        result: {
-          entity_kind: "attempt",
-          entity_id: "a1",
-          version: 9,
-          state: "failed_step_released",
-        },
-      }));
+    reply = () => Response.json({
+      result: commandFixtureResult(requests.at(-1), {
+        entity_kind: "attempt", entity_id: "a1", version: 9, state: "failed_step_released",
+      }),
+    });
     live.waits[0].resolve(
       changedTo({
         ...held,
@@ -16533,7 +17976,7 @@ Deno.test("H1 failed-step retry waits for unknown outcomes and an exact selectio
   globalThis.fetch =
     (async (_input: string | URL | Request, init?: RequestInit) => {
       requests.push(init?.body);
-      return new Response(JSON.stringify({ result: {} }));
+      return commandFixtureResponse(JSON.parse(String(init?.body)), { state: "requested" });
     }) as typeof fetch;
   const sessionHold = {
     id: "r-session",
@@ -16912,9 +18355,7 @@ Deno.test("allowing one review uses the bounded command without starting a sessi
   globalThis.fetch =
     (async (_input: string | URL | Request, init?: RequestInit) => {
       requests.push(JSON.parse(String(init?.body)));
-      return new Response(
-        JSON.stringify({ result: { state: "review_budget_extended" } }),
-      );
+      return commandFixtureResponse(requests.at(-1), { state: "review_budget_extended" });
     }) as typeof fetch;
   try {
     mount(
@@ -17405,7 +18846,7 @@ Deno.test("Prepared task attention opens controls and Continue targets only that
   globalThis.fetch =
     (async (_input: string | URL | Request, init?: RequestInit) => {
       if (init?.body) requests.push(JSON.parse(String(init.body)));
-      return new Response(JSON.stringify({ result: { state: "continued" } }));
+      return commandFixtureResponse(requests.at(-1), { state: "continued" });
     }) as typeof fetch;
   liveEnvironment.transport = live.environment.transport;
   liveEnvironment.scheduler = live.environment.scheduler;
@@ -17563,7 +19004,7 @@ Deno.test("Draft deletion confirms once, closes on success, and explains blocked
       "pending deletion was shown as success",
     );
     finish!(
-      new Response(JSON.stringify({ result: { state: "draft_deleted" } })),
+      commandFixtureResponse(requests.at(-1), { state: "draft_deleted" }),
     );
     await settle();
     check(
@@ -17624,9 +19065,7 @@ Deno.test("Queued dependencies can be removed and added with exact task versions
   globalThis.fetch =
     (async (_input: string | URL | Request, init?: RequestInit) => {
       requests.push(JSON.parse(String(init?.body)));
-      return new Response(
-        JSON.stringify({ result: { state: "dependency_removed" } }),
-      );
+      return commandFixtureResponse(requests.at(-1), { state: "dependency_removed" });
     }) as typeof fetch;
   const show = (current: Task) => (
     <TaskDetail
@@ -17702,7 +19141,7 @@ Deno.test("F17 dependency integration refs stay with their edges after refresh",
   globalThis.fetch = (async (url, init) => {
     if (String(url) !== "/api/command") return new Response("[]");
     commands.push(JSON.parse(String(init?.body)));
-    return knowledgeJson({ result: { state: "integration_recorded" } });
+    return knowledgeJson({ result: commandFixtureResult(commands.at(-1), { state: "integration_recorded" }) });
   }) as typeof fetch;
   try {
     mount(view(queued));
@@ -17740,9 +19179,7 @@ Deno.test("Uncertain draft deletion retains the exact operation after reopening"
     (async (_input: string | URL | Request, init?: RequestInit) => {
       requests.push(JSON.parse(String(init?.body)));
       if (requests.length === 1) throw new TypeError("Connection lost");
-      return new Response(
-        JSON.stringify({ result: { state: "draft_deleted" } }),
-      );
+      return commandFixtureResponse(requests.at(-1), { state: "draft_deleted" });
     }) as typeof fetch;
   const show = () =>
     mount(
@@ -17839,7 +19276,7 @@ Deno.test("Project defaults recover empty draft roles without starting work and 
         JSON.stringify(saved.role_overrides) === JSON.stringify(inheritedRoles),
       "defaults did not copy the exact six project choices",
     );
-    finish(new Response(JSON.stringify({ result: { state: "updated" } })));
+    finish(commandFixtureResponse(requests.at(-1), { state: "updated" }));
     await settle();
     check(
       refreshes === 1 &&
@@ -17893,7 +19330,7 @@ Deno.test("Project defaults recover empty draft roles without starting work and 
       requests.at(-1)?.operation_id === uncertain.operation_id,
       "manual retry lost the exact operation identity",
     );
-    finish(new Response(JSON.stringify({ result: { state: "updated" } })));
+    finish(commandFixtureResponse(requests.at(-1), { state: "updated" }));
     await settle();
     unmount();
 
@@ -18626,6 +20063,8 @@ Deno.test("Role readiness refreshes when runtime evidence changes without changi
       } else {
         mount(card());
       }
+      await settle();
+      click("Show role preparation details");
       await settle();
       check(
         document.body.textContent?.includes(
@@ -19751,9 +21190,7 @@ Deno.test("New tasks follow the project default workflow, and draft choices bind
       if (!init?.body) return new Response("[]");
       const body = JSON.parse(String(init.body)) as Record<string, unknown>;
       bodies.push(body);
-      return body.kind === "workflow" ? workflowResult(body) : new Response(
-        JSON.stringify({ result: { entity_id: "AJ-9", version: 1 } }),
-      );
+      return body.kind === "workflow" ? workflowResult(body) : commandFixtureResponse(body, { state: "created", entity_id: "AJ-9", version: 1 });
     }) as typeof fetch;
   try {
     mount(
@@ -19868,7 +21305,7 @@ Deno.test("Main checkout creation and edits persist explicit mode without migrat
       throw new TypeError("Connection lost");
     }
     return body.kind === "workflow" ? workflowResult(body) :
-      new Response(JSON.stringify({ result: { state: "updated" } }));
+      commandFixtureResponse(body, { state: "updated" });
   }) as typeof fetch;
   try {
     for (const family of ["trip", "single_agent"] as const) {
@@ -19953,7 +21390,7 @@ Deno.test("Main checkout consent binds current scope and verification routes bot
     const body = JSON.parse(String(init.body)) as Record<string, unknown>;
     bodies.push(body);
     return body.kind === "workflow" ? workflowResult(body) :
-      new Response(JSON.stringify({ result: { state: "ready" } }));
+      commandFixtureResponse(body, { state: "ready" });
   }) as typeof fetch;
   try {
     for (const family of ["trip", "single_agent"] as const) {
@@ -20133,7 +21570,7 @@ Deno.test("Main verification evidence wait stops through one pause request and r
   globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
     if (!init?.body) return new Response("[]");
     requests.push(JSON.parse(String(init.body)));
-    return new Response(JSON.stringify({ result: { state: "control_requested" } }));
+    return commandFixtureResponse(requests.at(-1), { state: "control_requested" });
   }) as typeof fetch;
   const waiting: Task = {
     ...task, version: 7, attention: "needs_input",
@@ -20993,6 +22430,7 @@ Deno.test("Verification and replacement wait until the role's generation has set
       generation_status: "stopping",
       has_newer_generation: 0,
     })));
+    click("Show role preparation details");
     await settle();
     check(
       findButton("Prepare verification").disabled &&
@@ -21244,9 +22682,7 @@ for (const retry of ["Save draft", "Retry exact unresolved create"]) {
         if (requests.length === 1) {
           throw new TypeError("response lost after commit");
         }
-        return new Response(
-          JSON.stringify({ result: { entity_id: "AJ-original", version: 1 } }),
-        );
+        return commandFixtureResponse(body, { state: "created", entity_id: "AJ-original", version: 1 });
       }) as typeof fetch;
     const form = () => (
       <TaskForm
@@ -21312,9 +22748,7 @@ Deno.test("Audit Recipes retains a refused pending draft across remount", async 
         ? new Response(JSON.stringify({ error: "Sign in again" }), {
           status: 401,
         })
-        : new Response(
-          JSON.stringify({ result: { entity_id: "AJ-original", version: 1 } }),
-        );
+        : commandFixtureResponse(requests.at(-1), { state: "created", entity_id: "AJ-original", version: 1 });
     }) as typeof fetch;
   const form = () => (
     <Recipes
@@ -21386,8 +22820,8 @@ Deno.test("Audit Recipes settles only its exact journal entry after project swit
         body: unknown;
       }>).map((entry) => entry.body),
     );
-  const created = (id: string) =>
-    new Response(JSON.stringify({ result: { entity_id: id, version: 1 } }));
+  const created = (request: Record<string, unknown>, id: string) =>
+    commandFixtureResponse(request, { state: "created", entity_id: id, version: 1 });
   try {
     mount(recipes(projectOne));
     field("Name", "Project one profile");
@@ -21402,7 +22836,7 @@ Deno.test("Audit Recipes settles only its exact journal entry after project swit
         journal() === JSON.stringify([deferred[0].body, deferred[1].body]),
       "a project switch blocked the next project's save or it was not saved before sending",
     );
-    deferred[0].resolve(created("profile-one"));
+    deferred[0].resolve(created(deferred[0].body, "profile-one"));
     await settle();
     check(
       journal() === JSON.stringify([deferred[1].body]) &&
@@ -21417,7 +22851,7 @@ Deno.test("Audit Recipes settles only its exact journal entry after project swit
     field("Name", "Second project one profile");
     click("Save profile set");
     await settle();
-    deferred[1].resolve(created("profile-two"));
+    deferred[1].resolve(created(deferred[1].body, "profile-two"));
     await settle();
     check(
       journal() === JSON.stringify([deferred[2].body]) && refreshed.length === 0,
@@ -21434,7 +22868,7 @@ Deno.test("Audit Recipes settles only its exact journal entry after project swit
     click("Retry exact pending request");
     await settle();
     unmount();
-    deferred[3].resolve(created("profile-one-again"));
+    deferred[3].resolve(created(deferred[3].body, "profile-one-again"));
     await settle();
     check(
       JSON.stringify(deferred[3].body) === JSON.stringify(deferred[2].body) &&
@@ -21900,10 +23334,12 @@ Deno.test("Audit restored drafts retain exact workflow selections and require co
 Deno.test("Audit New task is keyboard-modal, restores focus, and refuses Escape during save", async () => {
   localStorage.clear();
   const priorEnvironment = { ...liveEnvironment };
+  let submitted: unknown;
   let respond: (response: Response) => void = noop;
   globalThis.fetch =
     (async (_input: string | URL | Request, init?: RequestInit) => {
       if (init?.body) {
+        submitted = JSON.parse(String(init.body));
         return await new Promise<Response>((resolve) => {
           respond = resolve;
         });
@@ -22001,9 +23437,7 @@ Deno.test("Audit New task is keyboard-modal, restores focus, and refuses Escape 
       "Escape closed a synchronously pending save",
     );
     respond(
-      new Response(
-        JSON.stringify({ result: { entity_id: "AJ-modal", version: 1 } }),
-      ),
+      commandFixtureResponse(submitted, { state: "created", entity_id: "AJ-modal", version: 1 }),
     );
     await settle();
     check(
@@ -22399,7 +23833,7 @@ Deno.test("Audit malformed saved task requests survive attempted saves and remou
   globalThis.fetch =
     (async (_input: string | URL | Request, init?: RequestInit) => {
       requests.push(init?.body);
-      return new Response(JSON.stringify({ result: { state: "updated" } }));
+      return commandFixtureResponse(JSON.parse(String(init?.body)), { state: "updated" });
     }) as typeof fetch;
   try {
     for (const editing of [undefined, task]) {
@@ -22479,7 +23913,7 @@ Deno.test("Audit a valid saved task edit reuses its original identity", async ()
   globalThis.fetch =
     (async (_input: string | URL | Request, init?: RequestInit) => {
       requests.push(JSON.parse(String(init?.body)));
-      return new Response(JSON.stringify({ result: { state: "updated" } }));
+      return commandFixtureResponse(requests.at(-1), { state: "updated" });
     }) as typeof fetch;
   try {
     mount(
@@ -22518,7 +23952,7 @@ Deno.test("Board Edit opens an unstarted Single agent draft with null role overr
   globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
     if (!init?.body) return new Response("[]");
     requests.push(JSON.parse(String(init.body)));
-    return new Response(JSON.stringify({ result: { state: "updated" } }));
+    return commandFixtureResponse(requests.at(-1), { state: "updated" });
   }) as typeof fetch;
   // The draft stays pinned to the older C1 while a newer C2 is approved.
   const [pinnedConfig] = singleAgentExecution.configurations;
@@ -22695,7 +24129,7 @@ for (const transition of ["single-agent", "main-checkout", "isolated-worktree"] 
       requests.push(body);
       if (requests.length === 1) throw new TypeError("response lost after commit");
       return body.kind === "workflow" ? workflowResult(body)
-        : new Response(JSON.stringify({ result: { entity_id: "original", version: 1 } }));
+        : commandFixtureResponse(body, { state: "created", entity_id: "original", version: 1 });
     }) as typeof fetch;
     const form = () => <TaskForm projects={[initialized]}
       workflowExecution={[{ ...singleAgentExecution, default_family: "trip" }]}
@@ -22756,7 +24190,7 @@ for (const action of ["exact-create", "workspace"] as const) {
       requests.push(body);
       if (action === "exact-create" && requests.length === 1) throw new TypeError("response lost after commit");
       return body.kind === "workflow" ? workflowResult(body)
-        : new Response(JSON.stringify({ result: { entity_id: "original", version: 1 } }));
+        : commandFixtureResponse(body, { state: "created", entity_id: "original", version: 1 });
     }) as typeof fetch;
     const form = () => <TaskForm projects={[initialized]} editing={editing}
       workflowExecution={[{ ...singleAgentExecution, default_family: "trip" }]}
@@ -22819,7 +24253,7 @@ for (const replay of [false, true]) {
       const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
       requests.push(body);
       if (replay && requests.length === 1) throw new TypeError("response lost after commit");
-      return new Response(JSON.stringify({ result: { entity_id: "original", version: 1 } }));
+      return commandFixtureResponse(body, { state: "created", entity_id: "original", version: 1 });
     }) as typeof fetch;
     const form = () => <TaskForm projects={[initialized]} onSaved={() => saved++} onClose={noop} />;
     try {
@@ -22885,7 +24319,7 @@ for (const action of ["create", "exact-create", "edit", "workspace"] as const) {
       const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
       requests.push(body);
       return body.kind === "workflow" ? workflowResult(body)
-        : new Response(JSON.stringify({ result: { entity_id: "original", version: 1 } }));
+        : commandFixtureResponse(body, { state: "created", entity_id: "original", version: 1 });
     }) as typeof fetch;
     try {
       mount(<TaskForm projects={[initialized]} editing={editing}
@@ -23004,7 +24438,7 @@ for (const action of ["exact-create", "workspace"] as const) {
       // The other window only autosaves fields; it neither replaces nor creates an operation.
       localStorage.setItem(key, otherDraft);
       respond(editing ? workflowResult(requests.at(-1)!)
-        : new Response(JSON.stringify({ result: { entity_id: "original", version: 1 } })));
+        : commandFixtureResponse(requests.at(-1), { state: "created", entity_id: "original", version: 1 }));
       await settle();
       const requestCount = requests.length;
       check(saved === 0 && localStorage.getItem(key) === otherDraft &&
@@ -23061,7 +24495,7 @@ Deno.test("Task windows hold a foreign unresolved create before stale submission
   globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
     requests.push(JSON.parse(String(init?.body)));
     if (requests.length === 1) return await new Promise<Response>((_resolve, reject) => { rejectOriginal = reject; });
-    return new Response(JSON.stringify({ result: { entity_id: "original-task", version: 1 } }));
+    return commandFixtureResponse(requests.at(-1), { state: "created", entity_id: "original-task", version: 1 });
   }) as typeof fetch;
   try {
     mount(form());
@@ -23219,7 +24653,7 @@ Deno.test("Task windows replay and settle each retained pre-upgrade create indep
   let saved = 0;
   globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
     requests.push(JSON.parse(String(init?.body)));
-    return new Response(JSON.stringify({ result: { entity_id: `task-${requests.length}`, version: 1 } }));
+    return commandFixtureResponse(requests.at(-1), { state: "created", entity_id: `task-${requests.length}`, version: 1 });
   }) as typeof fetch;
   const form = () => <TaskForm projects={[initialized]} onSaved={() => saved++} onClose={noop} />;
   try {
@@ -23327,7 +24761,7 @@ Deno.test("Successful completion and a peer's explicit draft replacement take tu
     peerReplace = [...b.querySelectorAll<HTMLButtonElement>("button")]
       .find((button) => button.textContent === "Replace saved draft with current form");
     interleave = true;
-    respond(new Response(JSON.stringify({ result: { entity_id: "AJ-a", version: 1 } })));
+    respond(commandFixtureResponse(requests.at(-1), { state: "created", entity_id: "AJ-a", version: 1 }));
     await settle();
     check(saved === 1 && requests.length === 1 && !interleave &&
       storage.getItem(key) === null && storage.getItem(`${key}.operation`) === null &&
@@ -23403,7 +24837,7 @@ Deno.test("Task completion keeps Finish saving locally when storage locks fail a
     installStorageLocks({
       request: () => Promise.reject(new DOMException("lock request refused", "SecurityError")),
     });
-    respond(new Response(JSON.stringify({ result: { entity_id: "AJ-saved", version: 1 } })));
+    respond(commandFixtureResponse(requests.at(-1), { state: "created", entity_id: "AJ-saved", version: 1 }));
     await settle();
     check(saved === 0 && requests.length === 1 && operation !== null &&
       localStorage.getItem(`${key}.operation`) === operation &&
@@ -23678,7 +25112,7 @@ Deno.test("Closed task forms settle requests already sent without callbacks and 
     await settle();
     check(requests.length === 1 && localStorage.getItem(`${key}.operation`) !== null, "the create was not sent");
     unmount();
-    respond(new Response(JSON.stringify({ result: { entity_id: "AJ-closed", version: 1 } })));
+    respond(commandFixtureResponse(requests[0], { state: "created", entity_id: "AJ-closed", version: 1 }));
     await settle();
     check(saved === 0 && localStorage.getItem(key) === null && localStorage.getItem(`${key}.operation`) === null &&
       localStorage.getItem(`${key}.operation.${requests[0].operation_id}`) === null,
@@ -23748,7 +25182,7 @@ for (const keepNewerEdits of [false, true]) {
       if (requests.length <= 2) return await new Promise<Response>((resolve, reject) => {
         responses.set(String(request.title), { resolve, reject });
       });
-      return new Response(JSON.stringify({ result: { entity_id: `task-${id}`, version: 1 } }));
+      return commandFixtureResponse(request, { state: "created", entity_id: `task-${id}`, version: 1 });
     }) as typeof fetch;
     try {
       mount(form());
@@ -23765,7 +25199,7 @@ for (const keepNewerEdits of [false, true]) {
         "the distinct-body interleaving did not leave pointer B with draft A");
       const retainedA = storage.getItem(`${key}.operation.${requestA.operation_id}`);
       const retainedB = storage.getItem(`${key}.operation.${requestB.operation_id}`);
-      responses.get("Window A submitted task")!.resolve(new Response(JSON.stringify({ result: { entity_id: "task-a", version: 1 } })));
+      responses.get("Window A submitted task")!.resolve(commandFixtureResponse(requestA, { state: "created", entity_id: "task-a", version: 1 }));
       responses.get("Window B submitted task")!.reject(new TypeError("response lost after commit"));
       await settle();
       check(saved === 1 && committed.size === 2 && storage.getItem(key) === draftA &&
@@ -23842,7 +25276,7 @@ for (const recoveryAction of ["Retry loading saved draft", "Replace saved draft 
       requests.push(request);
       committed.add(String(request.operation_id));
       if (requests.length === 1) throw new TypeError("response lost after commit");
-      return new Response(JSON.stringify({ result: { entity_id: "original-task", version: 1 } }));
+      return commandFixtureResponse(request, { state: "created", entity_id: "original-task", version: 1 });
     }) as typeof fetch;
     const form = (onSaved: () => void) => <TaskForm projects={[initialized]} onSaved={onSaved} onClose={noop} />;
     function Windows() {
@@ -23935,7 +25369,7 @@ Deno.test("Approval journal preserves a peer's pending request when an unmounted
     await settle();
     check(pending.length === 2, "the two views did not send their independent decisions");
     const secondBody = pending[1].body;
-    pending[0].resolve(new Response(JSON.stringify({ result: { state: "applied" } })));
+    pending[0].resolve(commandFixtureResponse(pending[0].body, { state: "applied" }));
     await settle();
     const retained = JSON.parse(localStorage.getItem(approvalJournalKey)!);
     check(retained.length === 1 && retained[0][0] === `permission:${second.id}` &&
@@ -23950,7 +25384,7 @@ Deno.test("Approval journal preserves a peer's pending request when an unmounted
     check(pending.length === 3 && JSON.stringify(pending[2].body) === JSON.stringify(secondBody) &&
       pending[2].body.expected_revision === 7,
       "the peer's ambiguous decision lost its original full body or operation ID");
-    pending[2].resolve(new Response(JSON.stringify({ result: { state: "applied" } })));
+    pending[2].resolve(commandFixtureResponse(pending[2].body, { state: "applied" }));
     await settle();
     check(localStorage.getItem(approvalJournalKey) === "[]", "the exact successful replay did not settle");
   } finally {
@@ -23968,7 +25402,7 @@ Deno.test("Approval journal retains an ambiguous identity across a definite refu
     if (requests.length === 1) throw new TypeError("Connection lost");
     return requests.length === 2
       ? new Response(JSON.stringify({ error: "The current request is stale." }), { status: 409 })
-      : new Response(JSON.stringify({ result: { state: "applied" } }));
+      : commandFixtureResponse(requests.at(-1), { state: "applied" });
   }) as typeof fetch;
   try {
     for (const revision of [3, 8, 11]) {
@@ -24015,12 +25449,12 @@ Deno.test("Approval journal settles only the exact key, ID and serialized body s
         localStorage.setItem(approvalJournalKey, JSON.stringify(entries));
       }
       const saved = localStorage.getItem(approvalJournalKey);
-      pending[offset].resolve(new Response(JSON.stringify({ result: { state: "applied" } })));
+      pending[offset].resolve(commandFixtureResponse(pending[offset].body, { state: "applied" }));
       await settle();
       check(localStorage.getItem(approvalJournalKey) === saved,
         `${replacement}: the old response deleted a different saved identity`);
       if (replacement === "new-id") {
-        pending[offset + 1].resolve(new Response(JSON.stringify({ result: { state: "applied" } })));
+        pending[offset + 1].resolve(commandFixtureResponse(pending[offset + 1].body, { state: "applied" }));
         await settle();
         check(localStorage.getItem(approvalJournalKey) === "[]", "the replacement could not settle itself");
       }
@@ -24037,7 +25471,7 @@ Deno.test("Approval journal refuses unreadable, malformed, uncoordinated or unsa
   let requests = 0;
   globalThis.fetch = (async () => {
     requests++;
-    return new Response(JSON.stringify({ result: { state: "applied" } }));
+    throw new Error("Unexpected approval request without recoverable storage");
   }) as typeof fetch;
   const validIdentity = { id: "peer-id", body: JSON.stringify({ kind: "decide_permission", request_id: "peer" }) };
   const malformed = [
@@ -24117,7 +25551,7 @@ Deno.test("Approval journal reads publication and settlement only after acquirin
     check(requests.length === 1 && JSON.parse(localStorage.getItem(approvalJournalKey)!).length === 2,
       "publication read before its lock grant and overwrote the peer's new entry");
     release = holdStorageLock(approvalJournalKey);
-    resolve(new Response(JSON.stringify({ result: { state: "applied" } })));
+    resolve(commandFixtureResponse(requests[0], { state: "applied" }));
     await settle();
     const entries = JSON.parse(localStorage.getItem(approvalJournalKey)!);
     check(entries.length === 2, "settlement wrote while a peer held the journal lock");
@@ -24147,9 +25581,9 @@ Deno.test("Approval journal preserves confirmed success when settlement cannot b
       storage.setItem(key, value);
     },
   } });
-  globalThis.fetch = (async () => {
+  globalThis.fetch = (async (_input, init) => {
     failCleanup = true;
-    return new Response(JSON.stringify({ result: { state: "applied" } }));
+    return commandFixtureResponse(JSON.parse(String(init?.body)), { state: "applied" });
   }) as typeof fetch;
   try {
     mount(<ApprovalInbox state={approvalJournalState} onSelect={noop} onChanged={() => changes++} />);
@@ -24263,7 +25697,7 @@ for (const path of [
         unmount();
         release = holdStorageLock(approvalJournalKey);
         resolve(outcome === "confirmed"
-          ? new Response(JSON.stringify({ result: { state: "applied" } }))
+          ? commandFixtureResponse(requests.at(-1)!, { state: "applied" })
           : new Response(JSON.stringify({ error: "Outcome unknown", outcome_unknown: true }), { status: 503 }));
         await settle();
         check(localStorage.getItem(approvalJournalKey) === saved, "sent settlement bypassed the shared lock");
@@ -24288,7 +25722,7 @@ Deno.test("Approval journal clears a definite refusal of a new request before a 
     requests.push(JSON.parse(String(init?.body)));
     return requests.length === 1
       ? new Response(JSON.stringify({ error: "Decision was refused before mutation." }), { status: 400 })
-      : new Response(JSON.stringify({ result: { state: "applied" } }));
+      : commandFixtureResponse(requests.at(-1), { state: "applied" });
   }) as typeof fetch;
   try {
     mount(<ApprovalInbox state={approvalJournalState} onSelect={noop} onChanged={noop} />);
@@ -24835,7 +26269,7 @@ Deno.test("task knowledge retains selection and exact recovery after refusal, in
     toggleKnowledge("I checked the task outcome."); click(retry); await settleKnowledge();
     check(writes.length === 6 && writes.slice(2).every((body) => body === writes[1]) &&
       !localStorage.getItem(key) && confirmed === 1 && refreshed === 2 &&
-      document.body.textContent?.includes("Knowledge saved."), "task replay did not confirm the exact operation once");
+      document.body.textContent?.includes("choose Queue task when ready."), "task replay did not confirm the exact operation with the Queue task label");
   } finally { unmount(); globalThis.fetch = nativeFetch; localStorage.clear(); }
 });
 
@@ -25217,6 +26651,335 @@ Deno.test("conversation knowledge start submit and steer bind original operation
   }
 });
 
+for (const seam of ["journal", "consumer"] as const) {
+  Deno.test(seam === "journal"
+    ? "Conversation delivery refuses a stale prepared action without sending its receipt"
+    : "Knowledge-backed follow-up cannot escape its entry epoch after the consumer lookup", async () => {
+    const api = await import("./api");
+    await withSessionFixture("workspace-instance-switch-" + seam, async ({
+      client, requests, storage, headers, exchange, reply, clearCookies,
+    }) => {
+      const a = sessionPair("a", "llmrelay_sid_aaaaaaaaaaaaaaaa", "workspace-instance-a");
+      const b = sessionPair("b", "llmrelay_sid_bbbbbbbbbbbbbbbb", "workspace-instance-b");
+      const features = [...allFeatures, "conversation_v1"];
+      const scope = "e".repeat(64);
+      const journalKey = `llmrelay.conversation.request.${scope}.p1`;
+      const profile: import("./types").ConversationProfile = {
+        id: "profile", project_id: "p1", execution_config_revision_id: "config",
+        model: "gpt-6.1-sol", effort: "medium", instructions: "",
+        instructions_hash: "instructions", profile_hash: "profile-hash",
+      };
+      const admission: import("./types").ConversationAdmission = {
+        id: "admission", profile_revision_id: profile.id, recorded_state: "active",
+        evidence_hash: "evidence", probe_invocation_id: "probe", live_eligibility_checked: false,
+      };
+      const conversation: import("./types").ConversationSummary = {
+        id: "conversation", project_id: "p1", admission_id: admission.id, state: "idle",
+        generation: "generation", session_id: "session", reservation_state: "running",
+        active_turn_id: null, binding_valid: true, is_probe: false, created_at: "created", updated_at: "updated",
+      };
+      const consumer = () => knowledgeJson({
+        conversation_id: conversation.id, expected_consumer_version: 9, state: conversation.state,
+        generation: conversation.generation, active_turn_id: null, binding_valid: true,
+      });
+      const heldConsumer = pendingSessionResponse<Response>();
+      let holdConsumer = false;
+      let consumerHeld = false;
+      let serving = a;
+      let releaseJournal: (() => void) | undefined;
+      const priorKeys = new Set(Array.from({ length: storage.length }, (_, index) => storage.key(index)));
+      try {
+        reply((path, init) => {
+          if (path === "/api/bootstrap") return headers(a);
+          if (path === "/api/protocol") return protocolFixture(features, serving.instanceId);
+          if (!init?.body) return;
+          const body = JSON.parse(String(init.body));
+          if (path === "/api/knowledge/read") {
+            switch (body.read.kind) {
+              case "search": return knowledgeJson([{ entry: knowledgeEntry(), title: "Exact knowledge", revision_id: "revision-approved" }]);
+              case "revision": return knowledgeJson(knowledgeRevision());
+              case "freshness": return knowledgeJson(knowledgeObservation());
+              case "conversation_consumer":
+                if (!holdConsumer) return consumer();
+                consumerHeld = true;
+                return heldConsumer.promise;
+            }
+          }
+          if (path === "/api/knowledge/preview") return knowledgeJson(knowledgePreviewFixture(body));
+          if (path !== "/api/operation") return;
+          const operation = body.operation;
+          switch (operation.action) {
+            case "workspace_identity": return knowledgeJson({ result: { project_id: "p1", storage_scope: scope } });
+            case "list": return knowledgeJson({ result: { items: [conversation], next_cursor: null } });
+            case "profiles": return knowledgeJson({ result: { items: [profile], next_cursor: null } });
+            case "admissions": return knowledgeJson({ result: { items: [admission], next_cursor: null } });
+            case "messages": return knowledgeJson({ result: { messages: [], through_sequence: 0, history_coverage: "partial" } });
+            case "detail": return knowledgeJson({ result: {
+              conversation, profile, admission, unresolved_operation: false, unresolved_operation_id: null,
+              requests: [], events: [], next_after: 0, has_more: false, history_coverage: "partial",
+            } });
+          }
+          throw new Error(`Unexpected conversation operation: ${operation.action}`);
+        });
+        await exchange();
+        await client.getState();
+        installStorageLocks(storageLocks);
+        mount(<ConversationWorkspace projectId="p1" revision="1" sourceConversationId={conversation.id}
+          onOpenSetup={noop} onOpenProviders={noop} onPromote={noop} />);
+        await settleKnowledge();
+        change(document.querySelector<HTMLTextAreaElement>("#conversation-input")!, "Hold this exact message");
+        if (seam === "consumer") {
+          click("Find approved notes");
+          await settleKnowledge();
+          click("Exact knowledge");
+          await settleKnowledge();
+          click("Prepare follow-up with knowledge");
+          await settleKnowledge();
+          click("Preview knowledge attachment");
+          await settleKnowledge();
+          toggleKnowledge("I confirm these exact included revisions");
+          holdConsumer = true;
+        } else {
+          releaseJournal = holdStorageLock(journalKey);
+        }
+        click("Send follow-up");
+        await settleKnowledge();
+        if (seam === "consumer") {
+          check(consumerHeld, "A's final consumer lookup was not paused");
+        } else {
+          check(lockQueues.get(storageLockName(journalKey))?.length === 2 && storage.getItem(journalKey) === null,
+            "the action was not paused after preparation and before journaling");
+        }
+
+        serving = b;
+        headers(b);
+        storage.setItem(sessionCacheKey(b), b.record.api_token);
+        check((await client.getState()).incarnation === b.instanceId, "B's state refresh did not complete");
+        await act(async () => {
+          if (seam === "consumer") heldConsumer.finish(consumer());
+          else {
+            releaseJournal?.();
+            releaseJournal = undefined;
+          }
+        });
+        await settleKnowledge();
+        const sends = requests.filter(({ path, body }) => {
+          if (path !== "/api/operation" || !body) return false;
+          const action = JSON.parse(body).operation?.action;
+          return action === "submit" || action === "with_knowledge" || action === "receipt";
+        });
+        check(sends.length === 0, "the stale action sent a mutation or its original request in a receipt lookup");
+        check(document.body.textContent?.includes("The local service instance changed before this action was sent."),
+          "the workspace did not surface the instance switch refusal");
+        const saved = storage.getItem(journalKey);
+        check(seam === "journal" ? saved !== null && JSON.parse(saved).status === "unknown" : saved === null,
+          "the workspace did not preserve the expected journal state");
+      } finally {
+        heldConsumer.finish(consumer());
+        releaseJournal?.();
+        unmount();
+        for (let index = storage.length - 1; index >= 0; index--) {
+          const key = storage.key(index);
+          if (key && !priorKeys.has(key) && key.includes(scope)) storage.removeItem(key);
+        }
+        clearCookies();
+        reply(() => undefined);
+        installStorageLocks(undefined);
+        await exchange();
+        await client.getState();
+      }
+    }, api);
+  });
+}
+
+Deno.test("Automatic recovery, Check request status and setup retry stay on the saved workspace epoch", async () => {
+  const api = await import("./api");
+  await withSessionFixture("saved-workspace-epoch", async ({
+    client, requests, storage, headers, exchange, reply, clearCookies,
+  }) => {
+    const a = sessionPair("a", "llmrelay_sid_aaaaaaaaaaaaaaaa", "recovery-instance-a");
+    const b = sessionPair("b", "llmrelay_sid_bbbbbbbbbbbbbbbb", "recovery-instance-b");
+    const features = [...allFeatures, "conversation_v1"];
+    const scope = "f".repeat(64);
+    const journalKey = `llmrelay.conversation.request.${scope}.p1`;
+    const previousJournal = storage.getItem(journalKey);
+    const operation = { action: "create_profile", input: {
+      effort: "medium", execution_config_revision_id: "config", instructions: "Saved private instructions",
+      model: "gpt-6.1-sol", operation_id: "saved-request", project_id: "p1",
+    } };
+    const subtle = crypto.subtle;
+    const digestDescriptor = Object.getOwnPropertyDescriptor(subtle, "digest");
+    const digest = await subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(operation.input)));
+    const hash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const journal = JSON.stringify({
+      id: operation.input.operation_id, body: JSON.stringify(operation), hash,
+      conversation: null, status: "unknown",
+    });
+    const releaseHash = pendingSessionResponse<ArrayBuffer>();
+    let hashesStarted = 0;
+    let serving = a;
+    try {
+      reply((path, init) => {
+        if (path === "/api/bootstrap") return headers(a);
+        if (path === "/api/protocol") return protocolFixture(features, serving.instanceId);
+        if (path !== "/api/operation") return;
+        const request = JSON.parse(String(init?.body)).operation;
+        if (request.action === "workspace_identity") {
+          return knowledgeJson({ result: { project_id: "p1", storage_scope: scope } });
+        }
+        if (["list", "profiles", "admissions"].includes(request.action)) {
+          return knowledgeJson({ result: { items: [], next_cursor: null } });
+        }
+        if (request.action === "receipt") {
+          return knowledgeJson({ result: {
+            operation_id: request.operation_id, request_hash: request.request_hash, found: false,
+            kind: null, delivery_state: null, conversation_id: null, generation: null,
+            profile_revision_id: null, admission_id: null, state: null, quiescence: null,
+          } });
+        }
+        throw new Error(`Unexpected conversation operation: ${request.action}`);
+      });
+      await exchange();
+      await client.getState();
+      installStorageLocks(storageLocks);
+      storage.setItem(journalKey, journal);
+      Object.defineProperty(subtle, "digest", {
+        configurable: true,
+        value: () => { hashesStarted++; return releaseHash.promise; },
+      });
+      mount(<ConversationWorkspace projectId="p1" revision="1" onOpenSetup={noop} onOpenProviders={noop} onPromote={noop} />);
+      await settleKnowledge();
+      check(hashesStarted === 1, "automatic recovery did not pause at the saved request hash");
+      const identity = requests.filter(({ path, body }) => path === "/api/operation" && body &&
+        JSON.parse(body).operation?.action === "workspace_identity");
+      check(identity.length === 1, "the workspace identity was requested more than once");
+      checkAcceptedSession(identity, a);
+      click("Check request status");
+      await settleKnowledge();
+      check(hashesStarted === 2, "Check request status did not pause at the saved request hash");
+
+      serving = b;
+      headers(b);
+      storage.setItem(sessionCacheKey(b), b.record.api_token);
+      check((await client.getState()).incarnation === b.instanceId, "B's state refresh did not complete");
+      await act(async () => { releaseHash.finish(digest); });
+      await settleKnowledge();
+      check(!requests.some(({ path, method, body }) => path === "/api/operation" &&
+        method === "POST" && body && JSON.parse(body).operation?.action === "receipt"),
+      "a saved request made it into a receipt POST after the switch");
+      check(storage.getItem(journalKey) === journal &&
+        document.body.textContent?.includes("The local service instance changed before this action was sent."),
+      "recovery did not preserve the journal and surface the instance switch");
+
+      click("Retry exact saved setup request");
+      await settleKnowledge();
+      check(hashesStarted === 2, "the stale setup retry reached request hashing");
+      check(!requests.some(({ path, method, body }) => {
+        if (path !== "/api/operation" || method !== "POST" || !body) return false;
+        const action = JSON.parse(body).operation?.action;
+        return ["create_profile", "prepare", "activate", "receipt"].includes(action);
+      }), "the stale setup retry sent a setup or receipt POST");
+      check(storage.getItem(journalKey) === journal &&
+        document.body.textContent?.includes("The local service instance changed before this action was sent."),
+      "the stale setup retry changed the saved journal or did not surface the refusal");
+    } finally {
+      if (digestDescriptor) Object.defineProperty(subtle, "digest", digestDescriptor);
+      else Reflect.deleteProperty(subtle, "digest");
+      unmount();
+      releaseHash.finish(digest);
+      await settleKnowledge();
+      if (previousJournal === null) storage.removeItem(journalKey);
+      else storage.setItem(journalKey, previousJournal);
+      clearCookies();
+      reply(() => undefined);
+      installStorageLocks(undefined);
+      await exchange();
+      await client.getState();
+    }
+  }, api);
+});
+
+Deno.test("Queued Save default workflow and Save draft refuse an instance switch before publication", async () => {
+  const api = await import("./api");
+  for (const label of ["Save default workflow", "Save draft"]) {
+    await withSessionFixture("queued-dashboard-" + label, async ({
+      client, requests, storage, headers, exchange, reply, clearCookies,
+    }) => {
+      const a = sessionPair("a", "llmrelay_sid_aaaaaaaaaaaaaaaa", "queued-instance-a");
+      const b = sessionPair("b", "llmrelay_sid_bbbbbbbbbbbbbbbb", "queued-instance-b");
+      const workflow = label === "Save default workflow";
+      const lockKey = workflow ? "llmrelay.workflow.project.p1" : "agenticjira.new-task";
+      const journalKey = workflow ? lockKey : lockKey + ".operation";
+      const relevantKey = (key: string) => key === lockKey || key.startsWith(lockKey + ".");
+      const keys = () => Array.from({ length: storage.length }, (_, index) => storage.key(index))
+        .filter((key): key is string => key !== null && relevantKey(key));
+      const previous = new Map(keys().map((key) => [key, storage.getItem(key)]));
+      let release: (() => void) | undefined;
+      let completed = 0;
+      const onCompleted = () => { completed++; };
+      const mutations = () => requests.filter(({ path, method, accepted }) =>
+        accepted && method === "POST" && (path === "/api/operation" || path === "/api/command")
+      );
+      try {
+        for (const key of keys()) storage.removeItem(key);
+        reply((path, init) => {
+          if (path === "/api/bootstrap") return headers(a);
+          if (path === "/api/operation") return workflowResult(JSON.parse(String(init?.body)));
+          if (path === "/api/command") return knowledgeJson({ result: commandFixtureResult(JSON.parse(String(init?.body)), { state: "created", entity_id: "created-task" }) });
+        });
+        await exchange();
+        await client.getState();
+        installStorageLocks(storageLocks);
+        if (workflow) {
+          mount(<ProjectSettings project={initialized} execution={singleAgentExecution} tasks={[]} onChanged={onCompleted} />);
+          act(() => choiceFor("TRIP", document.querySelector(".workflow-default")!).click());
+        } else {
+          mount(<TaskForm projects={[initialized]} onSaved={onCompleted} onClose={noop} />);
+          field("Title", "Queued draft");
+        }
+        await settleKnowledge();
+        release = holdStorageLock(lockKey);
+        click(label);
+        await settleKnowledge();
+        check((lockQueues.get(storageLockName(lockKey))?.length ?? 0) > 1 &&
+          storage.getItem(journalKey) === null, "the save did not wait for its storage lock");
+        headers(b);
+        storage.setItem(sessionCacheKey(b), b.record.api_token);
+        check((await client.getState()).incarnation === b.instanceId, "B's state refresh did not complete");
+        await act(async () => { release?.(); release = undefined; });
+        await settleKnowledge();
+        check(mutations().length === 0 && !keys().some((key) => key === journalKey || key.startsWith(journalKey + ".")),
+          "the queued click dispatched a mutation or left a saved operation");
+        check(document.body.textContent?.includes("The local service instance changed before this action was sent."),
+          "the view did not surface the instance-switch refusal");
+
+        click(label);
+        await settleKnowledge();
+        const fresh = mutations();
+        check(fresh.length === 1 && completed === 1, "the fresh click did not save exactly once");
+        checkAcceptedSession(fresh, b);
+        const body = JSON.parse(fresh[0].body!);
+        check(workflow
+          ? body.command?.kind === "set_project_workflow_default" &&
+            body.command.project_id === initialized.id && body.command.expected_version === singleAgentExecution.default_version
+          : body.kind === "create_task" && body.title === "Queued draft",
+        "the fresh click did not dispatch the intended save");
+      } finally {
+        release?.();
+        unmount();
+        await settleKnowledge();
+        for (const key of keys()) storage.removeItem(key);
+        for (const [key, value] of previous) if (value !== null) storage.setItem(key, value);
+        clearCookies();
+        reply(() => undefined);
+        installStorageLocks(undefined);
+        await exchange();
+        await client.getState();
+      }
+    }, api);
+  }
+});
+
 Deno.test("task creation with knowledge creates reachable draft before canonical preview and confirmation", async () => {
   localStorage.clear(); const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
   const created: Task = { ...task, id: "created-knowledge-draft", active_attempt: undefined, lifecycle: "backlog", version: 1, knowledge: { selection: null, preparation: null, admission_hold: null, manifests: [], preview_user_text: "HOST-CANONICAL-CREATED-TASK" } };
@@ -25232,7 +26995,7 @@ Deno.test("task creation with knowledge creates reachable draft before canonical
       if (read.kind === "freshness") return knowledgeJson(knowledgeObservation());
     }
     if (path === "/api/knowledge/preview") return knowledgeJson(knowledgePreviewFixture(body as unknown as import("./types").KnowledgePreviewRequest));
-    if (path === "/api/command" && body.kind === "create_task") return knowledgeJson({ result: { entity_kind: "task", entity_id: created.id, version: 1, state: "created" } });
+    if (path === "/api/command" && body.kind === "create_task") return knowledgeJson({ result: commandFixtureResult(body, { entity_kind: "task", entity_id: created.id, version: 1, state: "created" }) });
     if (path === "/api/command" && body.kind === "set_task_knowledge") return knowledgeJson({ result: { operation_id: body.operation_id, entity_kind: "task", entity_id: created.id, version: 2, state: "knowledge_saved" } });
     throw new Error(`Unexpected knowledge create route ${path}`);
   }) as typeof fetch;
@@ -25460,4 +27223,626 @@ registerScheduleTests({
   allFeatures, ProtocolError, ApiError, snapshotAt,
   getProtocolFixtureResponder: () => protocolFixtureResponder,
   setProtocolFixtureResponder: (responder) => { protocolFixtureResponder = responder; },
+});
+
+for (const receipt of ["unsupported", "mismatched"] as const) {
+  Deno.test(receipt === "unsupported"
+    ? "Unsupported workflow success is ambiguous and retains the exact workflow journal"
+    : "Save workspace mode retains its journal when the workflow receipt names a different operation", async () => {
+    const { submitWorkflowCommand } = await import("./api");
+    const draft: Task = { ...task, id: "unsupported-result", lifecycle: "backlog", active_attempt: undefined };
+    const key = `llmrelay.checkout.operations.${draft.id}`;
+    const build = (operation_id: string) => ({
+      kind: "verify_main_checkout" as const,
+      operation_id,
+      task_id: task.id,
+      expected_version: task.version,
+    });
+    const requests: Array<{ command: import("./types").WorkflowCommand }> = [];
+    let failure: unknown;
+    globalThis.fetch = async (input, init) => {
+      check(String(input) === "/api/operation", "unexpected workflow request");
+      requests.push(JSON.parse(String(init?.body)));
+      return receipt === "unsupported"
+        ? Response.json({ result: { state: "unsupported" } })
+        : commandFixtureResponse({ operation_id: "another-workflow-operation" }, {
+          entity_id: draft.id, version: draft.version + 1, state: "applied",
+        });
+    };
+    try {
+      try {
+        await submitWorkflowCommand(build("direct-workflow"));
+      } catch (cause) {
+        failure = cause;
+      }
+      check(failure instanceof ApiError && failure.status === 200 && failure.ambiguous &&
+        failure.operationId === "direct-workflow", "unsupported workflow result lost its error classification or nested identity");
+      mount(<WorkflowControls task={draft} execution={singleAgentExecution} onChanged={noop} />);
+      change(findSelect("Workspace mode"), "main_checkout");
+      click("Save workspace mode");
+      await settle();
+      const saved = new Map<string, { body: string; id: string }>(JSON.parse(localStorage.getItem(key) ?? "[]"));
+      const sent = requests[1]?.command;
+      const stored = saved.get("workspace");
+      check(requests.length === 2 && sent?.kind === "set_task_workflow" &&
+        stored && stored.id === sent.operation_id && stored.body === JSON.stringify({ ...sent, operation_id: "" }) &&
+        document.body.textContent?.includes("An earlier request for this action may already have been applied."),
+        "WorkflowControls did not retain the exact workspace change or show recovery guidance");
+      check(document.body.textContent?.includes("The outcome is uncertain"),
+        "the workflow error did not report an uncertain outcome");
+    } finally {
+      unmount();
+      globalThis.fetch = nativeFetch;
+      localStorage.removeItem(key);
+    }
+  });
+}
+
+Deno.test("Ambiguous transport errors preserve nested command, request, and operation identities", async () => {
+  const client = await loadSessionClient("nested-mutation-identity");
+  globalThis.fetch = async () => {
+    throw new TypeError("Response lost after dispatch");
+  };
+  try {
+    for (const wrapper of ["command", "request", "operation"] as const) {
+      const id = `nested-${wrapper}`;
+      const request = wrapper === "command"
+        ? client.submitWorkflowCommand({
+          kind: "verify_main_checkout", operation_id: id, task_id: task.id, expected_version: task.version,
+        })
+        : client.operation({ kind: "fixture_mutation", [wrapper]: { operation_id: id } });
+      const failure: unknown = await request.catch((cause: unknown) => cause);
+      check(failure instanceof client.ApiError && failure.ambiguous && failure.operationId === id,
+        `an ambiguous ${wrapper} request lost its operation ID`);
+    }
+  } finally {
+    globalThis.fetch = nativeFetch;
+  }
+});
+
+Deno.test("A pre-aborted POST read never starts protocol discovery or a business request", async () => {
+  await withSessionFixture("pre-aborted-post-read", async ({ client, requests }) => {
+    const controller = new AbortController();
+    controller.abort();
+    const failure: unknown = await client.permissionCoverage("request", 1, "pwd", "session", controller.signal)
+      .catch((cause: unknown) => cause);
+    check(failure instanceof DOMException && failure.name === "AbortError" && requests.length === 0,
+      "the pre-aborted POST read fetched or returned the wrong error");
+  });
+});
+
+Deno.test("Aborting one POST read leaves the shared protocol request available to other callers", async () => {
+  await withSessionFixture("cancel-shared-protocol-waiter", async ({ client, requests, reply }) => {
+    const descriptor = pendingSessionResponse<Response>();
+    let protocolSignal: AbortSignal | null | undefined;
+    reply((path, init) => {
+      if (path === "/api/protocol") {
+        protocolSignal = init?.signal;
+        return descriptor.promise;
+      }
+      if (path === "/api/knowledge/read") return Response.json(knowledgeEntry());
+    });
+    const first = new AbortController();
+    const second = new AbortController();
+    const cancelled = client.knowledgeRead("p1", { kind: "entry", entry_id: "first" }, first.signal)
+      .catch((cause: unknown) => cause);
+    const surviving = client.knowledgeRead("p1", { kind: "entry", entry_id: "second" }, second.signal);
+    try {
+      first.abort();
+      const failure: unknown = await cancelled;
+      check(failure instanceof DOMException && failure.name === "AbortError" &&
+        !!protocolSignal && !protocolSignal.aborted && requests.length === 1,
+        "cancelling the first waiter aborted discovery or dispatched its POST");
+      descriptor.finish(protocolFixture());
+      check((await surviving).id === knowledgeEntry().id && requests.map((request) => request.path).join() === "/api/protocol,/api/knowledge/read" &&
+        requests[1].body?.includes("second"), "the surviving caller did not use the shared descriptor");
+    } finally {
+      descriptor.finish(protocolFixture());
+      await Promise.allSettled([cancelled, surviving]);
+    }
+  });
+});
+
+Deno.test("POST read timeout and outcome-unknown responses are never ambiguous mutations", async () => {
+  await withSessionFixture("post-read-classification", async ({ client, requests, reply }) => {
+    const previousTimeout = client.transportTimeouts.read;
+    reply((path, init) => {
+      if (path !== "/api/knowledge/read") return;
+      if (String(init?.body).includes("deadline")) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+        });
+      }
+      return Response.json({ error: "Read unavailable", outcome_unknown: true }, { status: 503 });
+    });
+    try {
+      const find = (entry_id: string) => client.knowledgeRead("p1", { kind: "entry", entry_id }).catch((cause: unknown) => cause);
+      const refused: unknown = await find("refused");
+      client.transportTimeouts.read = 5;
+      const deadline: unknown = await find("deadline");
+      check(refused instanceof client.ApiError && refused.status === 503 && !refused.ambiguous &&
+        deadline instanceof client.ApiError && deadline.status === 0 && !deadline.ambiguous &&
+        requests.filter((request) => request.path === "/api/knowledge/read").length === 2,
+        "the POST read used mutation ambiguity or missed its read deadline");
+    } finally {
+      client.transportTimeouts.read = previousTimeout;
+    }
+  });
+});
+
+for (const control of ["stop", "release"] as const) {
+  Deno.test(`Session failure ${control} distinguishes refused storage, unknown delivery, and failed cleanup`, async () => {
+    const session: Session = {
+      ...managerSession,
+      id: "failure-storage-session",
+      status: "exited",
+      process_group_quiescent: true,
+      failed_session_stop: {
+        task_id: managerSession.task_id,
+        attempt_id: managerSession.attempt_id,
+        expected_task_version: task.version,
+        session_id: "failure-storage-session",
+        role_generation_id: managerSession.role_generation_id,
+        transcript_epoch: "epoch",
+        process_identity: { pid: 42, process_group_id: 42, native_start_marker: "start", observed_started_at: "2026-10-01T00:00:00Z" },
+        accepted_hook_event_id: "accepted",
+        failure_source: { source: "failure_hook", failure_hook_event_id: "failed" },
+      },
+    };
+    const hold: ProviderFailureHold = {
+      id: "failure-storage-hold",
+      task_id: session.task_id,
+      task_version: task.version,
+      attempt_id: session.attempt_id,
+      session_id: session.id,
+      role_generation_id: session.role_generation_id,
+      transcript_epoch: "epoch",
+      accepted_hook_event_id: null,
+      source: "failure_hook",
+      failure_hook_event_id: "failed",
+      kind: "billing_error",
+      cause: "Provider limit",
+      remedy: "Check the provider account.",
+      attribution: "startup_invocation",
+      created_at: "2026-10-01T00:00:00Z",
+      expires_at: null,
+    };
+    const stop = control === "stop";
+    const key = stop ? `llmrelay.failure.stop.${session.id}` : `llmrelay.failure.release.${hold.id}`;
+    const initialButton = stop ? "Stop failed session and pause task" : "Release provider hold";
+    const checkButton = stop ? "Check previous stop request" : "Check previous release request";
+    const storage = localStorage;
+    const storageDescriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage")!;
+    let blockSave = true;
+    let blockCleanup = false;
+    const sent: Array<{ operation_id: string }> = [];
+    Object.defineProperty(globalThis, "localStorage", {
+      ...storageDescriptor,
+      value: {
+        getItem: (name: string) => storage.getItem(name),
+        setItem: (name: string, value: string) => {
+          if (name === key && blockSave) throw new Error("Storage write refused");
+          storage.setItem(name, value);
+        },
+        removeItem: (name: string) => {
+          if (name === key && blockCleanup) throw new Error("Storage cleanup refused");
+          storage.removeItem(name);
+        },
+      },
+    });
+    globalThis.fetch = async (input, init) => {
+      check(String(input) === "/api/command", "unexpected session recovery request");
+      sent.push(JSON.parse(String(init?.body)));
+      if (sent.length === 1) throw new TypeError("Connection lost after dispatch");
+      return commandFixtureResponse(sent.at(-1), {
+        entity_kind: stop ? "session" : "provider_failure_hold",
+        entity_id: stop ? session.id : hold.id,
+        state: stop ? "stop_requested" : "released",
+      });
+    };
+    try {
+      mount(stop ? <FailedSessionStopNotice session={session} onChanged={noop} />
+        : <ProviderFailureHoldNotice holdId={hold.id} hold={hold} session={session} onReleased={noop} />);
+      click(initialButton);
+      await settle();
+      const copy = () => document.body.textContent ?? "";
+      check(sent.length === 0 && storage.getItem(key) === null &&
+        copy().includes("Browser storage refused to save this request. Nothing was sent.") &&
+        !copy().includes("outcome is uncertain"), "storage refusal was presented as an uncertain delivery");
+      blockSave = false;
+      click(initialButton);
+      await settle();
+      const saved = storage.getItem(key);
+      check(sent.length === 1 && saved?.includes(sent[0].operation_id) && copy().includes("outcome is uncertain"),
+        "a lost response did not retain the exact request or display uncertainty");
+      blockSave = true;
+      click(checkButton);
+      await settle();
+      check(sent.length === 1 && storage.getItem(key) === saved &&
+        copy().includes("outcome is uncertain") &&
+        copy().includes("could not update storage to check the previous request") &&
+        !copy().includes("Nothing was sent") && !findButton(checkButton).disabled,
+        "a failed recovery write hid the earlier uncertainty, lost its request, or prevented another check");
+      blockSave = false;
+      blockCleanup = true;
+      click(checkButton);
+      await settle();
+      check(sent.length === 2 && sent[0].operation_id === sent[1].operation_id && storage.getItem(key) === saved &&
+        copy().includes(stop ? "Stop requested." : "Hold released.") &&
+        copy().includes("the browser could not clear the saved request") && !copy().includes("outcome is uncertain"),
+        "confirmed server success was presented as uncertain when browser cleanup failed");
+    } finally {
+      unmount();
+      Object.defineProperty(globalThis, "localStorage", storageDescriptor);
+      storage.removeItem(key);
+      globalThis.fetch = nativeFetch;
+    }
+  });
+}
+
+Deno.test("Role preparations load on expand and abort on collapse, task change, and unmount", async () => {
+  const reads: Array<{ path: string; signal: AbortSignal }> = [];
+  globalThis.fetch = (input, init) => {
+    check(String(input).endsWith("/role-preparations") && init?.signal, "unexpected preparation request");
+    const signal = init!.signal!;
+    reads.push({ path: String(input), signal });
+    return new Promise<Response>((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+    });
+  };
+  const roles = (id: string) => <RoleSettings task={{ ...task, id }} sessions={[]} onChanged={noop} />;
+  try {
+    mount(roles("preparation-first"));
+    await settle();
+    check(reads.length === 0 && findButton("Show role preparation details").getAttribute("aria-expanded") === "false",
+      "role preparations were fetched before expansion");
+    click("Show role preparation details");
+    await settle();
+    check(reads.length === 1 && !reads[0].signal.aborted, "expansion did not fetch preparations");
+    click("Hide role preparation details");
+    check(reads[0].signal.aborted, "collapse did not abort preparation loading");
+    click("Show role preparation details");
+    await settle();
+    rerender(roles("preparation-second"));
+    await settle();
+    check(reads.length === 2 && reads[1].signal.aborted, "task selection did not stop obsolete preparation loading");
+    click("Show role preparation details");
+    await settle();
+    unmount();
+    check(reads.length === 3 && reads[2].path.includes("preparation-second") && reads[2].signal.aborted,
+      "unmount did not abort the selected task's preparation loading");
+  } finally {
+    unmount();
+    globalThis.fetch = nativeFetch;
+  }
+});
+
+Deno.test("Conversation request history refreshes on a conversation_requests-only revision bump", async () => {
+  const previousProtocol = protocolFixtureResponder;
+  const previousFetch = globalThis.fetch;
+  const instanceId = "conversation-request-revision";
+  const profile = {
+    id: "profile", project_id: "p1", execution_config_revision_id: "config",
+    model: "gpt-6.1-sol", effort: "medium", instructions: "", instructions_hash: "instructions", profile_hash: "profile-hash",
+  };
+  const admission = {
+    id: "admission", profile_revision_id: profile.id, recorded_state: "active",
+    evidence_hash: "proof", probe_invocation_id: "probe", live_eligibility_checked: false,
+  };
+  const conversation = {
+    id: "request-history", project_id: "p1", admission_id: admission.id, state: "idle",
+    generation: "generation", session_id: "session", reservation_state: "running",
+    active_turn_id: null, binding_valid: true, is_probe: false, created_at: "2026-11-24", updated_at: "2026-11-24",
+  };
+  let requestState = "pending";
+  let detailReads = 0;
+  let workspaceReads = 0;
+  const view = (revision: string) => <ConversationWorkspace projectId="p1" revision={revision}
+    sourceConversationId={conversation.id} onOpenSetup={noop} onOpenProviders={noop} onPromote={noop} />;
+  protocolFixtureResponder = async () => protocolFixture([...allFeatures, "conversation_v1"], instanceId);
+  globalThis.fetch = async (input, init) => {
+    if (String(input) === "/api/state") return Response.json(snapshotAt(instanceId, "1"));
+    const { operation } = JSON.parse(String(init?.body));
+    switch (operation.action) {
+      case "workspace_identity":
+        workspaceReads++;
+        return Response.json({ result: { project_id: "p1", storage_scope: "f".repeat(64) } });
+      case "list":
+        return Response.json({ result: { items: [conversation], next_cursor: null } });
+      case "profiles":
+        return Response.json({ result: { items: [profile], next_cursor: null } });
+      case "admissions":
+        return Response.json({ result: { items: [admission], next_cursor: null } });
+      case "messages":
+        return Response.json({ result: { messages: [], through_sequence: 0, history_coverage: "partial" } });
+      case "detail":
+        detailReads++;
+        return Response.json({ result: {
+          conversation, profile, admission, unresolved_operation: false, unresolved_operation_id: null,
+          requests: [{ generation: conversation.generation, thread_id: "thread", turn_id: "turn", request_id: "native", method: "tool/request", state: requestState }],
+          events: [], next_after: 0, has_more: false, history_coverage: "partial",
+        } });
+      default:
+        throw new Error(`Unexpected conversation read: ${operation.action}`);
+    }
+  };
+  try {
+    await getState();
+    mount(view("1"));
+    await settleKnowledge();
+    const history = () => document.querySelector('[aria-label="Native request history"]')?.textContent;
+    check(detailReads === 1 && history()?.includes("tool/request · pending"), "initial request history was unavailable");
+    requestState = "denied";
+    rerender(view("1"));
+    await settleKnowledge();
+    check(detailReads === 1 && history()?.includes("tool/request · pending"), "an unchanged revision repeated detail work");
+    rerender(view("2"));
+    await settleKnowledge();
+    check(detailReads === 2 && workspaceReads === 1 && history()?.includes("tool/request · denied"),
+      "the request-only revision failed to update the selected conversation's request history");
+  } finally {
+    unmount();
+    globalThis.fetch = async () => Response.json(snapshotAt("test-instance", "1"));
+    protocolFixtureResponder = previousProtocol;
+    try { await getState(); } finally { globalThis.fetch = previousFetch; }
+  }
+});
+
+Deno.test("Dialog focus keeps Tab and Shift+Tab on an empty dialog container", () => {
+  function EmptyDialog() {
+    const container = useRef<HTMLElement>(null);
+    const initial = useRef<HTMLElement>(null);
+    const trapTab = useDialogFocus(container, initial, noop);
+    return <section ref={container} tabIndex={-1} role="dialog" onKeyDown={trapTab} />;
+  }
+  try {
+    mount(<><button>Behind the dialog</button><EmptyDialog /></>);
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    check(document.activeElement === dialog, "an empty dialog did not receive focus");
+    for (const shiftKey of [false, true]) {
+      const key = new KeyboardEvent("keydown", { key: "Tab", shiftKey, bubbles: true, cancelable: true });
+      act(() => dialog.dispatchEvent(key));
+      check(key.defaultPrevented && document.activeElement === dialog, "Tab was allowed to escape an empty dialog");
+    }
+  } finally {
+    unmount();
+  }
+});
+
+Deno.test("Approval decisions stay busy independently within the same inbox", async () => {
+  const pending = new Map<string, { operation_id: string; finish: (response: Response) => void }>();
+  const second = { ...pendingPermission, id: "concurrent-approval" };
+  const state = { ...approvalJournalState, permission_requests: [pendingPermission, second] };
+  globalThis.fetch = async (_input, init) => {
+    const request = JSON.parse(String(init?.body));
+    const receipt = pendingSessionResponse<Response>();
+    pending.set(request.request_id, { operation_id: request.operation_id, finish: receipt.finish });
+    return await receipt.promise;
+  };
+  const finish = (request: { operation_id: string; finish: (response: Response) => void }) =>
+    request.finish(commandFixtureResponse(request, { state: "applied" }));
+  try {
+    mount(<ApprovalInbox state={state} onSelect={noop} onChanged={noop} />);
+    const [firstCard, secondCard] = document.querySelectorAll(".approval-request.pending");
+    const approve = firstCard.querySelector<HTMLButtonElement>(".approval-actions button")!;
+    const deny = secondCard.querySelector<HTMLButtonElement>(".approval-actions button:last-child")!;
+    click("Approve once", firstCard);
+    await settle();
+    check(approve.disabled && !deny.disabled && pending.has(pendingPermission.id),
+      "one approval blocked another request or stayed clickable");
+    click("Deny", secondCard);
+    await settle();
+    check(approve.disabled && deny.disabled && pending.size === 2, "a second decision reset the first busy state");
+    finish(pending.get(second.id)!);
+    await settle();
+    check(approve.disabled && !deny.disabled, "settling the second decision cleared the first busy state");
+    finish(pending.get(pendingPermission.id)!);
+    await settle();
+    check(!approve.disabled && !deny.disabled, "confirmed approvals left their controls busy");
+  } finally {
+    for (const request of pending.values()) finish(request);
+    await settle();
+    unmount();
+    globalThis.fetch = nativeFetch;
+    localStorage.removeItem(approvalJournalKey);
+  }
+});
+
+for (const path of ["command", "operation"] as const) {
+  Deno.test(`WorkflowControls ${path} retains its journal for empty and mismatched HTTP 200 receipts`, async () => {
+    const selected: Task = { ...task, id: `receipt-${path}` };
+    const key = `llmrelay.workflow.operations.${selected.id}`;
+    const button = path === "command" ? "Run next" : "Resume the stopped session";
+    const request = (operation_id: string) => path === "command"
+      ? { kind: "control", task_id: selected.id, action: "run_next", operation_id }
+      : { kind: "role_resume", session_id: managerSession.id, prompt: "", operation_id };
+    const decision: DecisionExplanation = {
+      decision_schema: 1, reason_code: "workflow.task_attention_required", disposition: "held",
+      subject: { task_id: selected.id, attempt_id: "a1" }, observed_revision: { task_version: selected.version },
+      prerequisites: [], ownership: { owner: "human", state: "paused", binding: {} },
+      control_policy: { allowed_controls: ["run_next"] },
+    };
+    const resume: ContinuationAction = {
+      kind: "exact_resume", enabled: true, owner: "human", operation: "role_resume",
+      reason: "The session can resume.",
+      binding: { task_id: selected.id, attempt_id: "a1", session_id: managerSession.id },
+    };
+    const submitted: Record<string, unknown>[] = [];
+    let result: (sent: Record<string, unknown>) => Record<string, unknown> = () => ({});
+    let confirmed = false;
+    globalThis.fetch = async (input, init) => {
+      check(String(input) === `/api/${path}`, "unexpected WorkflowControls request");
+      const sent: Record<string, unknown> = JSON.parse(String(init?.body));
+      submitted.push(sent);
+      if (confirmed) return path === "command"
+        ? commandFixtureResponse(sent, { state: "requested" })
+        : setupLaunchReceipt(sent, "running_resumed");
+      return Response.json({ result: result(sent) });
+    };
+    let saved: string | null = null;
+    try {
+      mount(<WorkflowControls task={selected} decision={decision} actions={[resume]} onChanged={noop} />);
+      const invalidReceipts: Array<typeof result> = [
+        () => ({}),
+        () => commandFixtureResult({ operation_id: "another-operation" }, { state: "applied" }),
+      ];
+      if (path === "command") {
+        invalidReceipts.push((sent) => ({ operation_id: sent.operation_id, state: "requested" }));
+      } else {
+        const { result: launch } = await setupLaunchReceipt(request("another-operation"), "running_resumed").json() as {
+          result: Record<string, unknown>;
+        };
+        const { operation_id: _wrongId, ...missingId } = launch;
+        invalidReceipts.push(() => launch, () => missingId);
+      }
+      for (const wire of invalidReceipts) {
+        result = wire;
+        const direct = request("expected-operation");
+        const failure: unknown = await (path === "command" ? command(direct) : operation(direct))
+          .catch((cause: unknown) => cause);
+        check(failure instanceof ApiError && failure.status === 200 && failure.ambiguous &&
+          failure.operationId === direct.operation_id, "invalid success lost the expected receipt classification or identity");
+
+        click(button);
+        await settle();
+        const journal = localStorage.getItem(key);
+        const entries = JSON.parse(journal ?? "[]") as Array<[string, { id: string; body: string }]>;
+        const identity = entries[0]?.[1];
+        const sent = submitted.at(-1);
+        check(journal && entries.length === 1 && identity && sent && identity.id === sent.operation_id &&
+          JSON.stringify({ ...JSON.parse(identity.body), operation_id: identity.id }) === JSON.stringify(sent) &&
+          (saved === null || journal === saved) &&
+          document.body.textContent?.includes("The operation ID is retained") &&
+          !document.body.textContent.includes("The service has recorded the request") &&
+          !document.body.textContent.includes("Request recorded."),
+          "invalid success erased, replaced, or falsely confirmed the saved request");
+        saved = journal;
+      }
+      confirmed = true;
+      click(button);
+      await settle();
+      check(localStorage.getItem(key) === "[]" && submitted[1].operation_id === submitted.at(-1)?.operation_id,
+        "a valid receipt did not settle the same saved operation");
+    } finally {
+      unmount();
+      globalThis.fetch = nativeFetch;
+      localStorage.removeItem(key);
+    }
+  });
+}
+
+Deno.test("Cmux browser operations reject malformed outcome shapes with their original operation ID", async () => {
+  const { viewCmuxSurface, setCmuxKeyboardControl, discardUnknownCmuxSurface } = await import("./api");
+  const invokeDiscard = () => discardUnknownCmuxSurface("session", "surface", "discard");
+  const pending = { state: "pending", message: "Pending" };
+  const discarded = { state: "failed", message: "Discarded", retry_available: true };
+  const surface = persistentSurface("surface", { surface_state: "retired", attachment_state: "failed" });
+  const invalid = [
+    { id: "view", invoke: () => viewCmuxSurface("session", "view"), result: pending },
+    { id: "keyboard", invoke: () => setCmuxKeyboardControl("session", "surface", 1, 0, "acquire", "keyboard"), result: pending },
+    { id: "discard", invoke: invokeDiscard, result: { ...pending, retry_available: false } },
+    { id: "discard", invoke: invokeDiscard, result: discarded },
+    { id: "discard", invoke: invokeDiscard, result: { ...discarded, surface: { ...surface, id: "other-surface" } } },
+    { id: "discard", invoke: invokeDiscard, result: { ...discarded, surface, state: "pending" } },
+    { id: "discard", invoke: invokeDiscard, result: { ...discarded, surface, recorded_output: { frames: [], next_sequence: 0, has_more: false } } },
+  ];
+  try {
+    for (const { id, invoke, result } of invalid) {
+      globalThis.fetch = async () => Response.json({ result });
+      const failure: unknown = await invoke().catch((cause: unknown) => cause);
+      check(failure instanceof ApiError && failure.status === 200 && failure.ambiguous &&
+        failure.operationId === id, "malformed cmux outcome lost the request identity");
+    }
+    globalThis.fetch = async () => Response.json({ result: { ...discarded, surface, recorded_output: null } });
+    check((await invokeDiscard()).surface?.id === surface.id, "discard rejected the retired surface's matching receipt");
+  } finally {
+    globalThis.fetch = nativeFetch;
+  }
+});
+
+Deno.test("TaskDetail settles an exact check run replay when the stored refusal is terminal", async () => {
+  const checking: Task = {
+    ...task,
+    id: "check-preflight-replay",
+    active_attempt: { ...task.active_attempt!, phase: "checks", candidate_hash: "candidate" },
+  };
+  const selection: TripTaskVerification = {
+    ...approvalJournalCheck,
+    authorization: {
+      ...approvalJournalCheck.authorization,
+      authorized: true,
+      state: "approved_once",
+    },
+  };
+  const key = `llmrelay.task.operations.${checking.id}`;
+  const reason = "The approved check no longer matches the recorded candidate.";
+  const sent: Array<Record<string, unknown>> = [];
+  const unprovenRejections = [
+    { label: "explicitly unproven", fields: (id: unknown) => ({ operation_id: id, proven_nondelivery: false }) },
+    { label: "legacy receipt without proof", fields: (id: unknown) => ({ operation_id: id }) },
+    { label: "proof for another operation", fields: () => ({ operation_id: "different-operation", proven_nondelivery: true }) },
+    { label: "proof without an operation ID", fields: () => ({ proven_nondelivery: true }) },
+  ];
+  globalThis.fetch = async (input, init) => {
+    if (String(input) !== "/api/operation" || !init?.body) return Response.json([]);
+    const request: Record<string, unknown> = JSON.parse(String(init.body));
+    check(request.kind === "check_run", "the Checks tab issued an unexpected operation");
+    sent.push(request);
+    if (sent.length === 1) throw new TypeError("The preflight response was lost");
+    if (sent.length === 2) return Response.json({ error: "The service could not check this request yet." }, { status: 409 });
+    const unproven = unprovenRejections[sent.length - 3];
+    return Response.json({
+      result: {
+        state: "rejected",
+        reason,
+        ...(unproven ? unproven.fields(request.operation_id) : {
+          operation_id: request.operation_id,
+          proven_nondelivery: true,
+        }),
+      },
+    });
+  };
+  const view = () => <TaskDetail task={checking}
+    state={{ ...liveBase, tasks: [checking], trip_task_verification: [selection] }}
+    onClose={noop} onChanged={noop} onOpenSetup={noop} />;
+  try {
+    mount(view());
+    click("Checks");
+    click("Run the approved check");
+    await settle();
+    const saved = localStorage.getItem(key);
+    const entries = JSON.parse(saved ?? "[]") as Array<[string, { id: string; body: string }]>;
+    check(entries.length === 1 && entries[0][0] === `check_run:a1:${selection.check_id}` &&
+      entries[0][1].id === sent[0]?.operation_id, "the lost preflight response did not retain its exact request");
+
+    mount(view());
+    click("Checks");
+    click("Run the approved check");
+    await settle();
+    check(sent.length === 2 && localStorage.getItem(key) === saved,
+      "a non-terminal refusal settled the earlier unknown outcome");
+
+    for (const { label } of unprovenRejections) {
+      const count = sent.length;
+      click("Run the approved check");
+      await settle();
+      check(sent.length === count + 1 && localStorage.getItem(key) === saved &&
+        document.querySelector('[role="alert"].error-notice pre')?.textContent === reason,
+        `${label} changed the saved request or lost the refusal reason`);
+    }
+
+    click("Run the approved check");
+    await settle();
+    const banner = document.querySelector('[role="alert"].error-notice');
+    act(() => banner?.querySelector<HTMLElement>("summary")?.click());
+    check(sent.length === unprovenRejections.length + 3 &&
+      sent.every((request) => JSON.stringify(request) === JSON.stringify(sent[0])) &&
+      localStorage.getItem(key) === "[]" &&
+      banner?.querySelector("details[open] pre")?.textContent === reason,
+      "the stored terminal refusal did not settle the same request and display its reason");
+  } finally {
+    unmount();
+    globalThis.fetch = nativeFetch;
+    localStorage.removeItem(key);
+  }
 });

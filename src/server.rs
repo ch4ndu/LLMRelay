@@ -14,8 +14,8 @@ use crate::store::Store;
 use anyhow::{anyhow, bail, Context, Result};
 use axum::body::Body;
 use axum::extract::rejection::QueryRejection;
-use axum::extract::{Path as AxumPath, Query, Request, State};
-use axum::http::{header, HeaderMap, HeaderName, StatusCode};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderName, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -23,19 +23,18 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
-#[cfg(target_os = "macos")]
-use std::process::{Child, Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering as AtomicOrdering},
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
+use subtle::{Choice, ConstantTimeEq};
 use tokio::net::TcpListener;
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
@@ -47,8 +46,13 @@ const MAX_STATE_WAITERS: usize = 64;
 const MAX_INCARNATION_BYTES: usize = 128;
 const DEFAULT_STATE_WAIT_MILLIS: u64 = 25_000;
 const STATE_WAIT_MILLIS: RangeInclusive<u64> = 1_000..=25_000;
+const SESSION_HEADER: &str = "x-llmrelay-session";
+const SESSION_COOKIE_ID_HEADER: &str = "x-llmrelay-session-cookie-id";
+const MAX_BROWSER_SESSIONS: usize = 64;
 const MAX_SESSION_COOKIE_VALUE_BYTES: usize = 256;
 const MAX_RUNTIME_BINDINGS_RESPONSE_BYTES: usize = 1024 * 1024;
+const FOUNDATION_HTML: &[u8] = include_bytes!("../resources/foundation.html");
+const FOUNDATION_SCRIPT_HASH: &str = "M3FozmdV2ADs48JBK4/oXK4FeuXYmWzZrC/+l6Ye23c=";
 
 #[derive(Clone)]
 struct WebState {
@@ -57,16 +61,39 @@ struct WebState {
     boot_id: String,
     allowed_hosts: Vec<String>,
     session_cookie: String,
-    browser_sessions: Arc<Mutex<HashSet<String>>>,
+    session_cookie_id_name: String,
+    browser_sessions: Arc<Mutex<VecDeque<BrowserSession>>>,
     shutdown: watch::Receiver<bool>,
     state_waiters: Arc<Semaphore>,
 }
 
-/// Browsers scope cookies by host but not port, so each data directory names
-/// its own session cookie; the canonical root is stable and not secret.
-fn browser_session_cookie_name(data_dir: &std::path::Path) -> String {
+struct BrowserSession {
+    cookie_hash: [u8; 32],
+    api_token_hash: [u8; 32],
+}
+
+impl BrowserSession {
+    fn new(cookie: &str, api_token: &str) -> Self {
+        Self {
+            cookie_hash: Sha256::digest(cookie.as_bytes()).into(),
+            api_token_hash: Sha256::digest(api_token.as_bytes()).into(),
+        }
+    }
+
+    fn matches(&self, presented: &Self) -> Choice {
+        self.cookie_hash.ct_eq(&presented.cookie_hash)
+            & self.api_token_hash.ct_eq(&presented.api_token_hash)
+    }
+}
+
+/// Browsers scope cookies by host but not port, so both names use the data directory's prefix.
+fn browser_session_cookie_names(data_dir: &std::path::Path) -> (String, String) {
     let digest = hex::encode(Sha256::digest(data_dir.as_os_str().as_encoded_bytes()));
-    format!("agenticjira_session_{}", &digest[..20])
+    let prefix = &digest[..20];
+    (
+        format!("llmrelay_session_{prefix}"),
+        format!("llmrelay_sid_{prefix}"),
+    )
 }
 
 /// Snapshot served by both `/api/state` and state waits. `incarnation` is the
@@ -756,9 +783,12 @@ pub(crate) async fn serve_locked(
     println!("Role socket: {}", paths.role_socket.display());
 
     let clean_dashboard_url = record.address.clone();
-    let bootstrap_url = bootstrap.map(|token| format!("{}/#bootstrap={}", record.address, token));
+    let bootstrap_url = bootstrap
+        .map(|token| auth::dashboard_bootstrap_url(&record.address, &token, None, false))
+        .transpose()?;
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let (session_cookie, session_cookie_id_name) = browser_session_cookie_names(&paths.root);
     let web_state = WebState {
         app: app.clone(),
         instance_id: instance_id.clone(),
@@ -767,8 +797,9 @@ pub(crate) async fn serve_locked(
             format!("127.0.0.1:{}", bound.port()),
             format!("localhost:{}", bound.port()),
         ],
-        session_cookie: browser_session_cookie_name(&paths.root),
-        browser_sessions: Arc::new(Mutex::new(HashSet::new())),
+        session_cookie,
+        session_cookie_id_name,
+        browser_sessions: Arc::new(Mutex::new(VecDeque::new())),
         shutdown: shutdown_rx.clone(),
         state_waiters: Arc::new(Semaphore::new(MAX_STATE_WAITERS)),
     };
@@ -923,10 +954,8 @@ pub(crate) async fn serve_locked(
         if !background {
             let token = app.bootstrap.issue()?;
             println!("Automatic browser opening disabled by --no-open.");
-            println!(
-                "Manual dashboard login: {}/#bootstrap={token}",
-                record.address
-            );
+            let url = auth::dashboard_bootstrap_url(&record.address, &token, None, false)?;
+            println!("Manual dashboard login: {url}");
         } else {
             println!(
                 "Dashboard: {} (use Open dashboard to authenticate)",
@@ -1145,74 +1174,54 @@ fn web_router(web_state: WebState) -> Router {
         ));
     Router::new()
         .route("/", get(index))
-        .route("/api/bootstrap", post(bootstrap_session))
+        .route(
+            "/api/bootstrap",
+            post(bootstrap_session).layer(DefaultBodyLimit::max(4 * 1024)),
+        )
         .route("/api/protocol", get(api_protocol))
         .merge(operational)
         .route("/{*asset}", get(asset))
         .fallback(not_found)
+        .layer(middleware::from_fn_with_state(web_state.clone(), guard_api))
         .with_state(web_state)
 }
 
 async fn open_default_browser(url: &str) -> Result<()> {
     let url = url.to_owned();
-    tokio::task::spawn_blocking(move || open_browser_blocking(&url)).await?
+    tokio::task::spawn_blocking(move || auth::open_browser_blocking(&url)).await?
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn open_browser_blocking(url: &str) -> Result<()> {
-    let mut child = Command::new("/usr/bin/open")
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("launch /usr/bin/open")?;
-    let deadline = Instant::now() + std::time::Duration::from_secs(3);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if status.success() {
-                    return Ok(());
-                }
-                bail!("/usr/bin/open exited with {status}")
-            }
-            Ok(None) => {}
-            Err(error) => {
-                if let Err(cleanup_error) = terminate_and_reap_browser_opener(&mut child) {
-                    bail!(
-                        "wait for /usr/bin/open failed ({error}); cleanup also failed: {cleanup_error:#}"
-                    )
-                }
-                return Err(error).context("wait for /usr/bin/open");
-            }
-        }
-        if Instant::now() >= deadline {
-            if let Err(cleanup_error) = terminate_and_reap_browser_opener(&mut child) {
-                bail!("/usr/bin/open timed out and cleanup also failed: {cleanup_error:#}")
-            }
-            bail!("/usr/bin/open did not finish within 3 seconds")
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
+async fn guard_api(State(state): State<WebState>, request: Request, next: Next) -> Response {
+    if !request.uri().path().starts_with("/api/") {
+        return next.run(request).await;
     }
-}
-
-#[cfg(target_os = "macos")]
-fn terminate_and_reap_browser_opener(child: &mut Child) -> Result<()> {
-    let kill_error = child.kill().err();
-    match child.wait() {
-        Ok(_) => Ok(()),
-        Err(wait_error) => match kill_error {
-            Some(kill_error) => Err(anyhow!(
-                "could not terminate /usr/bin/open ({kill_error}) or reap it ({wait_error})"
-            )),
-            None => Err(wait_error).context("reap /usr/bin/open"),
-        },
+    let bootstrap = request.method() == Method::POST && request.uri().path() == "/api/bootstrap";
+    let headers = request.headers();
+    let authority_matches = request.uri().authority().is_none_or(|authority| {
+        request.uri().scheme_str() == Some("http")
+            && single_header(headers, header::HOST) == Ok(Some(authority.as_str()))
+    });
+    let admitted = if !authority_matches {
+        Err((StatusCode::FORBIDDEN, "invalid request authority").into_response())
+    } else if bootstrap {
+        check_origin(&state, headers, true)
+    } else {
+        require_browser(&state, headers)
+    };
+    let mut response = match admitted {
+        Ok(()) => next.run(request).await,
+        Err(response) => response,
+    };
+    for (name, value) in [
+        (header::CACHE_CONTROL, "no-store"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::REFERRER_POLICY, "no-referrer"),
+    ] {
+        response
+            .headers_mut()
+            .insert(name, header::HeaderValue::from_static(value));
     }
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn open_browser_blocking(_url: &str) -> Result<()> {
-    bail!("automatic browser opening is supported only on macOS")
+    response
 }
 
 async fn index(State(state): State<WebState>, headers: HeaderMap) -> Response {
@@ -1234,12 +1243,16 @@ async fn asset(
 }
 
 fn embedded_response(path: &str) -> Response {
-    let Some((_, bytes, content_type)) =
+    let Some(&(_, bytes, content_type)) =
         embedded::ASSETS.iter().find(|(route, _, _)| *route == path)
     else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
-    let mut response = Response::new(Body::from(*bytes));
+    embedded_asset_response(bytes, content_type)
+}
+
+fn embedded_asset_response(bytes: &'static [u8], content_type: &str) -> Response {
+    let mut response = Response::new(Body::from(bytes));
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         content_type.parse().expect("generated asset content type"),
@@ -1254,8 +1267,17 @@ fn embedded_response(path: &str) -> Response {
         header::HeaderName::from_static("x-agenticjira-asset-identity"),
         embedded::ASSET_IDENTITY.parse().unwrap(),
     );
-    response.headers_mut().insert(header::CONTENT_SECURITY_POLICY,
-        "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; font-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'".parse().unwrap());
+    let script_sources = if bytes == FOUNDATION_HTML {
+        format!("'self' 'sha256-{FOUNDATION_SCRIPT_HASH}'")
+    } else {
+        "'self'".to_owned()
+    };
+    response.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        format!("default-src 'none'; script-src {script_sources}; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; font-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+            .parse()
+            .unwrap(),
+    );
     response
 }
 
@@ -1275,9 +1297,26 @@ async fn bootstrap_session(
             .into_response();
     }
     let session = auth::issue_secret();
-    let session_hash = crate::auth::hash_secret(&session);
+    let credentials = tokio::task::spawn_blocking(|| -> Result<(String, String)> {
+        use std::io::Read;
+        let api_token = auth::issue_api_token()?;
+        let mut tag = [0_u8; 16];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut tag)?;
+        Ok((api_token, hex::encode(tag)))
+    })
+    .await;
+    let Ok(Ok((api_token, session_id))) = credentials else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "browser authentication unavailable",
+        )
+            .into_response();
+    };
     if let Ok(mut sessions) = state.browser_sessions.lock() {
-        sessions.insert(session_hash);
+        if sessions.len() == MAX_BROWSER_SESSIONS {
+            sessions.pop_front();
+        }
+        sessions.push_back(BrowserSession::new(&session, &api_token));
     } else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1285,8 +1324,14 @@ async fn bootstrap_session(
         )
             .into_response();
     }
-    let mut response = Json(serde_json::json!({"authenticated": true})).into_response();
-    response.headers_mut().insert(
+    let mut response = Json(serde_json::json!({
+        "authenticated": true,
+        "api_token": api_token,
+        "session_id": session_id,
+        "session_cookie_id_name": state.session_cookie_id_name,
+    }))
+    .into_response();
+    response.headers_mut().append(
         header::SET_COOKIE,
         format!(
             "{}={session}; HttpOnly; SameSite=Strict; Path=/",
@@ -1295,15 +1340,21 @@ async fn bootstrap_session(
         .parse()
         .unwrap(),
     );
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        format!(
+            "{}={session_id}; SameSite=Strict; Path=/",
+            state.session_cookie_id_name
+        )
+        .parse()
+        .unwrap(),
+    );
     response
 }
 
 async fn health(State(state): State<WebState>, headers: HeaderMap) -> Response {
-    if let Err(response) = check_origin(&state, &headers, true) {
+    if let Err(response) = require_browser(&state, &headers) {
         return response;
-    }
-    if !has_browser_session(&state, &headers) {
-        return (StatusCode::UNAUTHORIZED, "browser session required").into_response();
     }
     Json(serde_json::json!({"status": "running", "instance_id": state.instance_id, "boot_id": state.boot_id, "dashboard": "embedded", "asset_identity":embedded::ASSET_IDENTITY})).into_response()
 }
@@ -2760,7 +2811,15 @@ fn checked_operation_error_response(
 fn require_browser(state: &WebState, headers: &HeaderMap) -> std::result::Result<(), Response> {
     check_origin(state, headers, true)?;
     if !has_browser_session(state, headers) {
-        return Err((StatusCode::UNAUTHORIZED, "browser session required").into_response());
+        let mut response = (StatusCode::UNAUTHORIZED, "browser session required").into_response();
+        response.headers_mut().insert(
+            SESSION_COOKIE_ID_HEADER,
+            state
+                .session_cookie_id_name
+                .parse()
+                .expect("generated session cookie name"),
+        );
+        return Err(response);
     }
     Ok(())
 }
@@ -2815,51 +2874,58 @@ async fn not_found() -> impl IntoResponse {
     (StatusCode::NOT_FOUND, "not found")
 }
 
+fn single_header(headers: &HeaderMap, name: HeaderName) -> std::result::Result<Option<&str>, ()> {
+    let all = headers.get_all(name);
+    let mut values = all.iter();
+    match (values.next(), values.next()) {
+        (None, _) => Ok(None),
+        (Some(value), None) => value.to_str().map(Some).map_err(|_| ()),
+        (Some(_), Some(_)) => Err(()),
+    }
+}
+
 fn check_origin(
     state: &WebState,
     headers: &HeaderMap,
-    require_origin_if_present: bool,
+    check_fetch_site: bool,
 ) -> std::result::Result<(), Response> {
-    let host = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok());
-    if !host.is_some_and(|host| state.allowed_hosts.iter().any(|allowed| allowed == host)) {
-        return Err((StatusCode::FORBIDDEN, "invalid Host header").into_response());
-    }
-    if let Some(origin) = headers
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok())
-    {
-        let valid = state
-            .allowed_hosts
-            .iter()
-            .any(|host| origin == format!("http://{host}"));
-        if !valid {
-            return Err((StatusCode::FORBIDDEN, "invalid Origin header").into_response());
+    let invalid = |name| (StatusCode::FORBIDDEN, name).into_response();
+    let host = single_header(headers, header::HOST)
+        .ok()
+        .flatten()
+        .filter(|host| state.allowed_hosts.iter().any(|allowed| allowed == host))
+        .ok_or_else(|| invalid("invalid Host header"))?;
+    let origin =
+        single_header(headers, header::ORIGIN).map_err(|_| invalid("invalid Origin header"))?;
+    let site = single_header(headers, HeaderName::from_static("sec-fetch-site"))
+        .map_err(|_| invalid("invalid Sec-Fetch-Site header"))?;
+    if let Some(origin) = origin {
+        if origin.strip_prefix("http://") != Some(host) {
+            return Err(invalid("invalid Origin header"));
         }
-    } else if require_origin_if_present
-        && headers.contains_key(HeaderName::from_static("sec-fetch-site"))
-    {
-        let site = headers
-            .get(HeaderName::from_static("sec-fetch-site"))
-            .and_then(|value| value.to_str().ok());
-        if !matches!(site, Some("same-origin") | Some("none")) {
-            return Err((StatusCode::FORBIDDEN, "cross-site request rejected").into_response());
-        }
+    } else if check_fetch_site && !matches!(site, None | Some("same-origin" | "none")) {
+        return Err(invalid("cross-site request rejected"));
     }
     Ok(())
 }
 
 fn has_browser_session(state: &WebState, headers: &HeaderMap) -> bool {
-    let Some(value) = instance_session_cookie(&state.session_cookie, headers) else {
+    let (Some(cookie), Ok(Some(api_token))) = (
+        instance_session_cookie(&state.session_cookie, headers),
+        single_header(headers, HeaderName::from_static(SESSION_HEADER)),
+    ) else {
         return false;
     };
-    let hash = hex::encode(Sha256::digest(value.as_bytes()));
-    state
-        .browser_sessions
-        .lock()
-        .map(|sessions| sessions.contains(&hash))
-        .unwrap_or(false)
+    if api_token.len() != 64 || !api_token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return false;
+    }
+    let presented = BrowserSession::new(cookie, api_token);
+    state.browser_sessions.lock().is_ok_and(|sessions| {
+        let matched = sessions.iter().fold(Choice::from(0), |matched, session| {
+            matched | session.matches(&presented)
+        });
+        bool::from(matched)
+    })
 }
 
 /// The one value of this instance's cookie. An unreadable Cookie header or a
@@ -3406,15 +3472,21 @@ mod web_operation_tests {
 
     fn browser_state(app: Application) -> (WebState, HeaderMap, watch::Sender<bool>) {
         let browser_secret = "server-boundary-browser-session";
-        let browser_hash = hex::encode(Sha256::digest(browser_secret.as_bytes()));
+        let api_token = "ab".repeat(32);
         let (shutdown_tx, shutdown) = watch::channel(false);
+        let (session_cookie, session_cookie_id_name) =
+            browser_session_cookie_names(&app.paths.root);
         let state = WebState {
             boot_id: app.service_boot_id().to_owned(),
-            session_cookie: browser_session_cookie_name(&app.paths.root),
+            session_cookie,
+            session_cookie_id_name,
             app,
             instance_id: "server-boundary-instance".to_owned(),
             allowed_hosts: vec!["server-boundary.test".to_owned()],
-            browser_sessions: Arc::new(Mutex::new(HashSet::from([browser_hash]))),
+            browser_sessions: Arc::new(Mutex::new(VecDeque::from([BrowserSession::new(
+                browser_secret,
+                &api_token,
+            )]))),
             shutdown,
             state_waiters: Arc::new(Semaphore::new(MAX_STATE_WAITERS)),
         };
@@ -3427,6 +3499,7 @@ mod web_operation_tests {
             header::COOKIE,
             HeaderValue::from_str(&format!("{}={browser_secret}", state.session_cookie)).unwrap(),
         );
+        headers.insert(SESSION_HEADER, HeaderValue::from_str(&api_token).unwrap());
         (state, headers, shutdown_tx)
     }
 
@@ -3438,6 +3511,35 @@ mod web_operation_tests {
         .await
         .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn embedded_pages_disallow_forms_and_pin_the_foundation_script() {
+        use base64::Engine;
+
+        let dashboard = embedded_response("/");
+        let foundation = embedded_asset_response(FOUNDATION_HTML, "text/html; charset=utf-8");
+        for response in [&dashboard, &foundation] {
+            assert_eq!(response.status(), StatusCode::OK);
+            let policy = response.headers()[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap();
+            assert!(policy
+                .split(';')
+                .any(|directive| directive.trim() == "form-action 'none'"));
+        }
+
+        let html = std::str::from_utf8(FOUNDATION_HTML).unwrap();
+        let (_, script_and_tail) = html.split_once("<script>").unwrap();
+        let (script, _) = script_and_tail.split_once("</script>").unwrap();
+        let digest = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(script));
+        let script_policy = format!("script-src 'self' 'sha256-{digest}'");
+        let policy = foundation.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(policy
+            .split(';')
+            .any(|directive| directive.trim() == script_policy));
     }
 
     #[tokio::test]
@@ -5050,6 +5152,7 @@ updated: 2026-01-01T00:00:00Z
             .unwrap();
         let (state, headers, _shutdown) = browser_state(app.clone());
         let cookie = headers[header::COOKIE].to_str().unwrap().to_owned();
+        let session_header = headers[SESSION_HEADER].to_str().unwrap().to_owned();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server =
@@ -5059,7 +5162,7 @@ updated: 2026-01-01T00:00:00Z
         let checks = tokio::spawn(async move {
             let request = |method: &str, path: &str, declaration: &str, body: &str, cookie: &str| {
                 let request = format!(
-                    "{method} {path} HTTP/1.1\r\nHost: server-boundary.test\r\nCookie: {cookie}\r\n{declaration}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+                    "{method} {path} HTTP/1.1\r\nHost: server-boundary.test\r\nCookie: {cookie}\r\nX-LLMRelay-Session: {session_header}\r\n{declaration}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
                 );
                 async move {
                     let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
@@ -5217,18 +5320,24 @@ updated: 2026-01-01T00:00:00Z
     }
 
     #[tokio::test]
-    async fn browser_sessions_authenticate_only_their_own_instance_cookie() {
+    async fn browser_sessions_authenticate_only_their_issued_pair() {
         let (first_root, first_app, _, _) = server_test_application();
         let (second_root, second_app, _, _) = server_test_application();
         let (first, mut anonymous, _) = browser_state(first_app);
         let (second, _, _) = browser_state(second_app);
         anonymous.remove(header::COOKIE);
+        anonymous.remove(SESSION_HEADER);
         assert_ne!(first.session_cookie, second.session_cookie);
+        assert_ne!(first.session_cookie_id_name, second.session_cookie_id_name);
         for state in [&first, &second] {
-            assert!(state.session_cookie.starts_with("agenticjira_session_"));
+            let prefix = state
+                .session_cookie
+                .strip_prefix("llmrelay_session_")
+                .unwrap();
+            assert_eq!(prefix.len(), 20);
             assert_eq!(
-                state.session_cookie.len(),
-                "agenticjira_session_".len() + 20
+                state.session_cookie_id_name,
+                format!("llmrelay_sid_{prefix}")
             );
         }
         let bootstrap = |state: WebState| {
@@ -5239,48 +5348,73 @@ updated: 2026-01-01T00:00:00Z
                     bootstrap_session(State(state), anonymous, Json(BootstrapRequest { token }))
                         .await;
                 assert_eq!(response.status(), StatusCode::OK);
-                response.headers()[header::SET_COOKIE]
-                    .to_str()
+                let cookie = response
+                    .headers()
+                    .get_all(header::SET_COOKIE)
+                    .iter()
+                    .find_map(|header| {
+                        let value = header.to_str().ok()?;
+                        value.starts_with("llmrelay_session_").then_some(value)
+                    })
                     .unwrap()
-                    .to_owned()
+                    .to_owned();
+                let data = knowledge_response_json(response).await;
+                assert_eq!(data["authenticated"], true);
+                let api_token = data["api_token"].as_str().unwrap();
+                assert_eq!(api_token.len(), 64);
+                assert!(api_token.bytes().all(|byte| byte.is_ascii_hexdigit()));
+                (cookie, api_token.to_owned())
             }
         };
-        let first_set = bootstrap(first.clone()).await;
-        let second_set = bootstrap(second.clone()).await;
+        let (first_set, first_token) = bootstrap(first.clone()).await;
+        let (second_set, second_token) = bootstrap(second.clone()).await;
+        let (fresh_set, fresh_token) = bootstrap(first.clone()).await;
+        let (fresh_cookie, _) = fresh_set.split_once("; ").unwrap();
         let (first_cookie, attributes) = first_set.split_once("; ").unwrap();
         assert_eq!(attributes, "HttpOnly; SameSite=Strict; Path=/");
         let (name, secret) = first_cookie.split_once('=').unwrap();
         assert_eq!(name, first.session_cookie);
         let (second_cookie, _) = second_set.split_once("; ").unwrap();
         assert!(second_cookie.starts_with(&format!("{}=", second.session_cookie)));
-        let presenting = |cookies: &[String]| {
+        let presenting = |cookies: &[String], token: &str| {
             let mut headers = anonymous.clone();
+            headers.insert(SESSION_HEADER, HeaderValue::from_str(token).unwrap());
             for cookie in cookies {
                 headers.append(header::COOKIE, HeaderValue::from_str(cookie).unwrap());
             }
             headers
         };
-        let both = presenting(&[format!("{first_cookie}; {second_cookie}")]);
-        assert!(has_browser_session(&first, &both));
-        assert!(has_browser_session(&second, &both));
+        let both = [first_cookie.to_owned(), second_cookie.to_owned()];
         assert!(has_browser_session(
             &first,
-            &presenting(&[format!("theme=dark; {first_cookie}")])
+            &presenting(&both, &first_token)
+        ));
+        assert!(has_browser_session(
+            &second,
+            &presenting(&both, &second_token)
+        ));
+        assert!(!has_browser_session(
+            &second,
+            &presenting(&both, &first_token)
+        ));
+        assert!(!has_browser_session(
+            &first,
+            &presenting(&both, &fresh_token)
+        ));
+        assert!(has_browser_session(
+            &first,
+            &presenting(&[fresh_cookie.to_owned()], &fresh_token)
         ));
         for refused in [
             vec![first_cookie.to_owned()],
             vec![format!("{}={secret}", second.session_cookie)],
-            vec![format!("agenticjira_session={secret}")],
+            vec![format!("llmrelay_session={secret}")],
         ] {
-            assert!(
-                !has_browser_session(&second, &presenting(&refused)),
-                "{refused:?}"
-            );
+            assert!(!has_browser_session(
+                &second,
+                &presenting(&refused, &second_token)
+            ));
         }
-        assert!(!has_browser_session(
-            &first,
-            &presenting(&[format!("agenticjira_session={secret}")])
-        ));
         for refused in [
             vec![format!("{first_cookie}; {first_cookie}")],
             vec![first_cookie.to_owned(), first_cookie.to_owned()],
@@ -5293,11 +5427,11 @@ updated: 2026-01-01T00:00:00Z
             )],
         ] {
             assert!(
-                !has_browser_session(&first, &presenting(&refused)),
+                !has_browser_session(&first, &presenting(&refused, &first_token)),
                 "{refused:?}"
             );
         }
-        let mut unreadable = presenting(&[first_cookie.to_owned()]);
+        let mut unreadable = presenting(&[first_cookie.to_owned()], &first_token);
         unreadable.append(
             header::COOKIE,
             HeaderValue::from_bytes(b"theme=\xff").unwrap(),
@@ -5305,6 +5439,197 @@ updated: 2026-01-01T00:00:00Z
         assert!(!has_browser_session(&first, &unreadable));
         let _ = std::fs::remove_dir_all(first_root);
         let _ = std::fs::remove_dir_all(second_root);
+    }
+
+    #[tokio::test]
+    async fn api_router_requires_session_pairs_and_sets_security_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn exchange(
+            address: SocketAddr,
+            method: &str,
+            path: &str,
+            headers: &[u8],
+            body: &str,
+        ) -> String {
+            let mut request = format!("{method} {path} HTTP/1.1\r\n").into_bytes();
+            request.extend_from_slice(headers);
+            request.extend_from_slice(
+                format!(
+                    "Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            stream.write_all(&request).await.unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).await.unwrap();
+            String::from_utf8(response).unwrap()
+        }
+
+        fn assert_response(response: &str, status: u16) {
+            let headers = response
+                .split_once("\r\n\r\n")
+                .unwrap()
+                .0
+                .to_ascii_lowercase();
+            assert!(
+                headers.starts_with(&format!("http/1.1 {status} ")),
+                "{response}"
+            );
+            for header in [
+                "\r\ncache-control: no-store",
+                "\r\nx-content-type-options: nosniff",
+                "\r\nreferrer-policy: no-referrer",
+            ] {
+                assert!(headers.contains(header), "{response}");
+            }
+        }
+
+        fn advertised_cookie_name(response: &str) -> Option<&str> {
+            response.split_once("\r\n\r\n")?.0.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case(SESSION_COOKIE_ID_HEADER)
+                    .then_some(value.trim())
+            })
+        }
+
+        let (root, app, _, _) = server_test_application();
+        let (mut state, _, _shutdown) = browser_state(app.clone());
+        state.allowed_hosts = vec!["localhost:1234".into(), "127.0.0.1:1234".into()];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server =
+            tokio::spawn(async move { axum::serve(listener, web_router(state)).await.unwrap() });
+        let checks = tokio::spawn(async move {
+            let host = b"Host: localhost:1234\r\n";
+            let token = app.bootstrap.issue().unwrap();
+            let body = serde_json::json!({"token":token}).to_string();
+            let oversized = format!("{body}{}", " ".repeat(4 * 1024));
+            assert_response(
+                &exchange(address, "POST", "/api/bootstrap", host, &oversized).await,
+                413,
+            );
+            let response = exchange(address, "POST", "/api/bootstrap", host, &body).await;
+            assert_response(&response, 200);
+            let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+            let cookies: Vec<_> = headers
+                .lines()
+                .filter_map(|line| line.strip_prefix("set-cookie: "))
+                .collect();
+            assert_eq!(cookies.len(), 2);
+            let cookie = cookies
+                .iter()
+                .find(|cookie| cookie.starts_with("llmrelay_session_"))
+                .unwrap()
+                .strip_suffix("; HttpOnly; SameSite=Strict; Path=/")
+                .unwrap();
+            let (cookie_name, _) = cookie.split_once('=').unwrap();
+            let prefix = cookie_name.strip_prefix("llmrelay_session_").unwrap();
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["authenticated"], true);
+            let tag_name = body["session_cookie_id_name"].as_str().unwrap();
+            assert_eq!(tag_name, format!("llmrelay_sid_{prefix}"));
+            let session_id = body["session_id"].as_str().unwrap();
+            assert_eq!(session_id.len(), 32);
+            assert!(session_id
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
+            let tag_cookie = format!("{tag_name}={session_id}");
+            let tag_header = format!("{tag_cookie}; SameSite=Strict; Path=/");
+            assert!(cookies.contains(&tag_header.as_str()));
+            let api_token = body["api_token"].as_str().unwrap();
+            let declaration = serde_json::json!({
+                "generation":1,"client_kind":"browser","required_features":["http_operational_v1"]
+            });
+            let base = format!(
+                "Host: localhost:1234\r\nCookie: theme=dark\r\nCookie: {tag_cookie}; {cookie}\r\nX-LLMRelay-Protocol: {declaration}\r\n"
+            );
+            let tag_only = format!(
+                "Host: localhost:1234\r\nCookie: {tag_cookie}\r\nX-LLMRelay-Session: {api_token}\r\nX-LLMRelay-Protocol: {declaration}\r\n"
+            );
+            let paired = format!("{base}X-LLMRelay-Session: {api_token}\r\n");
+            let next_bootstrap = serde_json::json!({"token":app.bootstrap.issue().unwrap()});
+            let next_response = exchange(
+                address,
+                "POST",
+                "/api/bootstrap",
+                host,
+                &next_bootstrap.to_string(),
+            )
+            .await;
+            assert_response(&next_response, 200);
+            let next_body: serde_json::Value =
+                serde_json::from_str(next_response.split_once("\r\n\r\n").unwrap().1).unwrap();
+            let next_tag = next_body["session_id"].as_str().unwrap();
+            assert_ne!(next_tag, session_id);
+            assert_eq!(next_body["session_cookie_id_name"], tag_name);
+            let next_token = next_body["api_token"].as_str().unwrap();
+            let mismatched = format!("{base}X-LLMRelay-Session: {next_token}\r\n");
+            for path in ["/api/protocol", "/api/health", "/api/state"] {
+                for headers in [&base, &mismatched, &tag_only] {
+                    let response = exchange(address, "GET", path, headers.as_bytes(), "").await;
+                    assert_response(&response, 401);
+                    assert_eq!(advertised_cookie_name(&response), Some(tag_name));
+                }
+                assert_response(
+                    &exchange(address, "GET", path, paired.as_bytes(), "").await,
+                    200,
+                );
+            }
+            let different_tag =
+                paired.replace(tag_cookie.as_str(), &format!("{tag_name}={next_tag}"));
+            assert_response(
+                &exchange(address, "GET", "/api/health", different_tag.as_bytes(), "").await,
+                200,
+            );
+            let exact_origin = format!("{paired}Origin: http://localhost:1234\r\n");
+            assert_response(
+                &exchange(address, "GET", "/api/health", exact_origin.as_bytes(), "").await,
+                200,
+            );
+            for origin in [
+                "https://localhost:1234",
+                "http://127.0.0.1:1234",
+                "http://localhost:1235",
+            ] {
+                let headers = format!("{base}Origin: {origin}\r\n");
+                let response =
+                    exchange(address, "GET", "/api/health", headers.as_bytes(), "").await;
+                assert_response(&response, 403);
+                assert_eq!(advertised_cookie_name(&response), None);
+            }
+            let bad_host = b"Host: unrecognized.test:1234\r\n";
+            let response = exchange(address, "GET", "/api/health", bad_host, "").await;
+            assert_response(&response, 403);
+            assert_eq!(advertised_cookie_name(&response), None);
+            for malformed in [
+                &b"Host: localhost:1234\r\n"[..],
+                b"Host: \xff\r\n",
+                b"Origin: \xff\r\n",
+                b"Origin: http://localhost:1234\r\nOrigin: http://localhost:1234\r\n",
+                b"Sec-Fetch-Site: \xff\r\n",
+                b"Sec-Fetch-Site: same-origin\r\nSec-Fetch-Site: same-origin\r\n",
+            ] {
+                let mut headers = paired.as_bytes().to_vec();
+                if malformed == b"Host: \xff\r\n" {
+                    headers.drain(..host.len());
+                }
+                headers.extend_from_slice(malformed);
+                let response = exchange(address, "GET", "/api/health", &headers, "").await;
+                assert!(
+                    response.starts_with("HTTP/1.1 403") || response.starts_with("HTTP/1.1 400"),
+                    "{response}"
+                );
+                assert_eq!(advertised_cookie_name(&response), None);
+            }
+        });
+        let result = checks.await;
+        server.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(root);
+        result.unwrap();
     }
 
     async fn invoke_operation(

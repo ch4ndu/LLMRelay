@@ -4,7 +4,8 @@ use sha2::{Digest, Sha256};
 use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_PORT: u16 = 4317;
@@ -198,14 +199,85 @@ fn short_socket_directory(root: &Path) -> PathBuf {
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    atomic_write_mode(path, bytes, None)
+}
+
+pub fn atomic_write_mode(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
     let parent = path.parent().context("file has no parent directory")?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
     fs::create_dir_all(parent)?;
     let temporary = parent.join(format!(
         ".{}.{}.tmp",
         path.file_name().unwrap_or_default().to_string_lossy(),
         uuid::Uuid::new_v4()
     ));
-    fs::write(&temporary, bytes).with_context(|| format!("write {}", temporary.display()))?;
-    fs::rename(&temporary, path).with_context(|| format!("publish {}", path.display()))?;
-    Ok(())
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    if let Some(mode) = mode {
+        options.mode(mode);
+    }
+    let mut file = options
+        .open(&temporary)
+        .with_context(|| format!("create {}", temporary.display()))?;
+    let staged = (|| -> Result<()> {
+        if let Some(mode) = mode {
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    let published = staged
+        .with_context(|| format!("write and sync {}", temporary.display()))
+        .and_then(|()| {
+            fs::rename(&temporary, path).with_context(|| format!("publish {}", path.display()))
+        });
+    if let Err(error) = published {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    fs::File::open(parent).and_then(|dir| dir.sync_all()).with_context(|| {
+        format!("{} was published, but syncing its parent directory failed; durability is uncertain", path.display())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_write_preserves_mode_and_replaces_by_rename() -> Result<()> {
+        let root = env::temp_dir().join(format!("llmrelay-atomic-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root)?;
+        let path = root.join("state");
+        atomic_write_mode(&path, b"old", Some(0o600))?;
+        let mut old = fs::File::open(&path)?;
+        assert_eq!(old.metadata()?.mode() & 0o777, 0o600);
+        atomic_write_mode(&path, b"current", Some(0o555))?;
+        assert_eq!(fs::metadata(&path)?.mode() & 0o777, 0o555);
+        assert_eq!(fs::read(&path)?, b"current");
+        let mut previous = Vec::new();
+        std::io::Read::read_to_end(&mut old, &mut previous)?;
+        assert_eq!(previous, b"old");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_write_cleans_temporary_file_when_rename_fails() -> Result<()> {
+        let root = env::temp_dir().join(format!("llmrelay-atomic-{}", uuid::Uuid::new_v4()));
+        let path = root.join("existing-directory");
+        fs::create_dir_all(&path)?;
+        let error = atomic_write(&path, b"unpublished").unwrap_err();
+        assert!(error.to_string().contains("publish"));
+        assert!(path.is_dir());
+        assert_eq!(fs::read_dir(&root)?.count(), 1);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 }

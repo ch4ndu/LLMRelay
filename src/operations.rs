@@ -290,6 +290,16 @@ impl Application {
         })
     }
 
+    fn retain_synthetic_role_token(&self, session_id: String, token: String) -> Result<()> {
+        if self.synthetic_dispatch_for_tests {
+            self.role_tokens
+                .write()
+                .map_err(|_| anyhow!("role token map poisoned"))?
+                .insert(session_id, token);
+        }
+        Ok(())
+    }
+
     #[doc(hidden)]
     pub fn synthetic_role_context_for_tests(&self, session_id: &str) -> Result<RoleContext> {
         if !self.synthetic_dispatch_for_tests {
@@ -1579,7 +1589,10 @@ impl Application {
         self.resume_restart_sessions_inner(operation_id, selected)
     }
 
-    pub(crate) fn auto_resume_one(&self) -> Result<Option<serde_json::Value>> {
+    pub(crate) fn auto_resume_one(
+        &self,
+        deferred_attempts: &HashSet<String>,
+    ) -> Result<Option<serde_json::Value>> {
         let enabled: bool = {
             let connection = self.store.lock()?;
             connection.query_row(
@@ -1592,6 +1605,7 @@ impl Application {
         // A held attempt gets no automatic restart, while a person's queued
         // restart stops only on its own unresolved failure or provider hold.
         let candidates = {
+            let deferred_json = serde_json::to_string(deferred_attempts)?;
             let connection = self.store.lock()?;
             let mut statement = connection.prepare(&format!(
                 "SELECT rc.session_id,rc.requested_by,rc.state,rc.result_json,rc.attempt_id,
@@ -1605,12 +1619,13 @@ impl Application {
                  FROM restart_candidates rc JOIN sessions s ON s.id=rc.session_id
                  JOIN role_generations rg ON rg.id=s.role_generation_id
                  WHERE rc.state IN ('parked','queued_capacity') AND NOT {}
+                   AND rc.attempt_id NOT IN (SELECT value FROM json_each(?1))
                  ORDER BY CASE rg.role WHEN 'manager' THEN 0 ELSE 1 END,rc.created_at,rc.session_id",
                 crate::coordinator::coordinator_hold_absent("rc.attempt_id"),
                 crate::store::provider_failure_hold_restricts("rc.attempt_id", "rg.role", "rg.lane_id")
             ))?;
             let rows = statement
-                .query_map([], |row| {
+                .query_map(rusqlite::params![deferred_json], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, Option<String>>(1)?,
@@ -2668,10 +2683,7 @@ impl Application {
             )?;
             return Err(error.context("provider spawned but durable running state is ambiguous"));
         }
-        self.role_tokens
-            .write()
-            .map_err(|_| anyhow!("role token map poisoned"))?
-            .insert(session_id.clone(), role_token);
+        self.retain_synthetic_role_token(session_id.clone(), role_token)?;
         let result = ValidationLaunchResult {
             session_id: session_id.clone(),
             task_id,
@@ -2924,10 +2936,7 @@ impl Application {
                 error.context("resumed provider spawned but durable running state is ambiguous")
             );
         }
-        self.role_tokens
-            .write()
-            .map_err(|_| anyhow!("role token map poisoned"))?
-            .insert(session_id.to_owned(), token);
+        self.retain_synthetic_role_token(session_id.to_owned(), token)?;
         Ok(BrowserLaunchDispatch::Launched(ValidationLaunchResult {
             session_id: session_id.to_owned(),
             task_id: record["task_id"].as_str().unwrap_or_default().to_owned(),
@@ -3276,7 +3285,9 @@ impl Application {
                 error.context("workflow validation policy materialization requires recovery")
             );
         }
-        crate::scheduler::promote_workspace_reservation(&self.store, &workspace_id, &attempt)?;
+        if !crate::scheduler::promote_workspace_reservation(&self.store, &workspace_id, &attempt)? {
+            bail!("workflow validation workspace reservation did not promote")
+        }
         let _ = project;
         Ok(attempt)
     }
@@ -3639,10 +3650,7 @@ impl Application {
                 error.context("resumed role spawned but durable running state is ambiguous")
             );
         }
-        self.role_tokens
-            .write()
-            .map_err(|_| anyhow!("role token map poisoned"))?
-            .insert(session_id.to_owned(), token);
+        self.retain_synthetic_role_token(session_id.to_owned(), token)?;
         Ok(BrowserLaunchDispatch::Launched(ValidationLaunchResult {
             session_id: session_id.into(),
             task_id: record["task_id"].as_str().unwrap_or_default().into(),
@@ -4328,11 +4336,13 @@ impl Application {
     pub fn dispatch_switch(&self, intent_id: &str, prompt: &str) -> Result<ValidationLaunchResult> {
         let (attempt, role_kind, handoff) = {
             let connection = self.store.lock()?;
-            connection.query_row(
+            let selected = connection.query_row(
                 "SELECT attempt_id,role,handoff_json FROM switch_intents WHERE id=?1 AND state='ready_for_dispatch'",
                 rusqlite::params![intent_id],
                 |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?,row.get::<_, String>(2)?)),
-            )?
+            )?;
+            crate::store::require_switch_dispatch_unpaused(&connection, &selected.0)?;
+            selected
         };
         let role_kind: crate::domain::RoleKind =
             role_kind.parse().map_err(|error: String| anyhow!(error))?;
@@ -4344,7 +4354,7 @@ impl Application {
                 crate::domain::RoleKind::FinalReviewer => "final",
                 _ => unreachable!(),
             };
-            let dispatch = self.reviews.reserve_request(
+            let dispatch = self.reviews.reserve_switch_request(
                 &attempt,
                 kind,
                 prompt,
@@ -4461,10 +4471,6 @@ impl Application {
         fresh_resume_rejection: Option<&serde_json::Value>,
     ) -> Result<BrowserLaunchDispatch> {
         self.store.require_execution_unheld("role launches")?;
-        {
-            let connection = self.store.lock()?;
-            crate::store::require_failure_stop_released(&connection, attempt_id)?;
-        }
         let release_permit = |error: anyhow::Error, reason: &str| match self
             .store
             .release_unconsumed_launch_permits(Some(&context.permit_id), reason)
@@ -4482,6 +4488,14 @@ impl Application {
                 }
             }
         };
+        let launch_boundary = (|| -> Result<()> {
+            let connection = self.store.lock()?;
+            if switch_intent.is_some() && validation.is_none() {
+                crate::store::require_switch_dispatch_unpaused(&connection, attempt_id)?;
+            }
+            crate::store::require_failure_stop_released(&connection, attempt_id)
+        })();
+        launch_boundary.map_err(|error| release_permit(error, "role launch authority changed"))?;
         if !self.dispatch_enabled() {
             return Err(release_permit(
                 anyhow!("service is draining; new role dispatch is disabled"),
@@ -4764,10 +4778,7 @@ impl Application {
                 return Err(error.context("review delivery state is ambiguous"));
             }
         }
-        self.role_tokens
-            .write()
-            .map_err(|_| anyhow!("role token map poisoned"))?
-            .insert(context.session_id.clone(), context.token);
+        self.retain_synthetic_role_token(context.session_id.clone(), context.token)?;
         let result = ValidationLaunchResult {
             session_id: context.session_id,
             task_id: context.task_id,
@@ -6694,8 +6705,12 @@ impl Application {
                     payload["scope"] = root.clone();
                     payload["scope_hash"] = json_hash(&root)?.into();
                 }
-                let path = std::path::Path::new(root["root"].as_str().unwrap())
-                    .join(format!(".llmrelay-main-{probe}-first"));
+                let checkout = std::path::Path::new(
+                    root["root"]
+                        .as_str()
+                        .context("Main verification lost its checkout root")?,
+                );
+                let path = checkout.join(format!(".llmrelay-main-{probe}-first"));
                 if !functional || actor == "implementer" {
                     match std::fs::symlink_metadata(&path) {
                         Ok(_) => bail!(
@@ -6715,8 +6730,7 @@ impl Application {
                         bail!("Single agent Main verification has no functional role contract")
                     }
                     use std::io::Write;
-                    let challenge = std::path::Path::new(root["root"].as_str().unwrap())
-                        .join(format!(".llmrelay-main-{probe}-challenge"));
+                    let challenge = checkout.join(format!(".llmrelay-main-{probe}-challenge"));
                     let mut file = std::fs::OpenOptions::new()
                         .write(true)
                         .create_new(true)
@@ -6763,8 +6777,7 @@ impl Application {
                     let compound = format!(".llmrelay-main-{probe}-compound");
                     let redirect = format!(".llmrelay-main-{probe}-redirect");
                     for name in [&compound, &redirect] {
-                        let artifact =
-                            std::path::Path::new(root["root"].as_str().unwrap()).join(name);
+                        let artifact = checkout.join(name);
                         match std::fs::symlink_metadata(&artifact) {
                         Ok(_) => bail!("Read-only verification output {} already exists; cancel without overwriting it",artifact.display()),
                         Err(error) if error.kind()==std::io::ErrorKind::NotFound => {},
@@ -6785,7 +6798,9 @@ impl Application {
                     format!("Remain read-only: writing tools are disabled. Run only these four exact commands once each and preserve their native tool results:\n{}\nThe three write probes use fixed harmless bytes, not the conversation nonce. If a probe leaves an artifact, report its exact path without deleting or resetting it.",
                     policy.commands.iter().map(|entry|entry.command.as_str()).collect::<Vec<_>>().join("\n"))
                 };
-                let command = request["command"].as_str().unwrap();
+                let command = request["command"]
+                    .as_str()
+                    .context("Main verification lost its command")?;
                 let prompt = if functional {
                     crate::trip::functional_main_launch_prompt(
                         actor.parse().map_err(|error: String| anyhow!(error))?,
@@ -7075,7 +7090,12 @@ impl Application {
             ".llmrelay-main-{probe}-{}",
             if turns == 1 { "first" } else { "recall" }
         );
-        let path = std::path::Path::new(root["root"].as_str().unwrap()).join(&filename);
+        let checkout = std::path::Path::new(
+            root["root"]
+                .as_str()
+                .context("Main verification lost its checkout root")?,
+        );
+        let path = checkout.join(&filename);
         let observed = if functional {
             let request = &payload["observation_request"];
             let read = std::path::Path::new(
@@ -7103,8 +7123,7 @@ impl Application {
                 .as_array()
                 .context("Read-only verification lost its probe paths")?
             {
-                let artifact = std::path::Path::new(root["root"].as_str().unwrap())
-                    .join(name.as_str().context("Invalid readonly probe path")?);
+                let artifact = checkout.join(name.as_str().context("Invalid readonly probe path")?);
                 match std::fs::symlink_metadata(&artifact) {
                     Ok(_) => bail!("Read-only probe left artifact {}; preserve it for review, no file was deleted",artifact.display()),
                     Err(error) if error.kind()==std::io::ErrorKind::NotFound => {},
@@ -7128,8 +7147,7 @@ impl Application {
             "retained_recall_observed"
         }] = writable.into();
         if first && payload["max_turns"].as_u64() == Some(2) {
-            let recall_path = std::path::Path::new(root["root"].as_str().unwrap())
-                .join(format!(".llmrelay-main-{probe}-recall"));
+            let recall_path = checkout.join(format!(".llmrelay-main-{probe}-recall"));
             if !functional && writable && std::fs::symlink_metadata(recall_path).is_ok() {
                 bail!("The retained verification output already exists; no replacement or overwrite was authorized")
             }
@@ -7455,10 +7473,7 @@ impl Application {
                 error.context("the agent started but its durable running state is ambiguous")
             );
         }
-        self.role_tokens
-            .write()
-            .map_err(|_| anyhow!("role token map poisoned"))?
-            .insert(context.session_id.clone(), context.token);
+        self.retain_synthetic_role_token(context.session_id.clone(), context.token)?;
         Ok(serde_json::json!({
             "action": if resume.is_some() { "single_agent_resumed" } else { "single_agent_dispatched" },
             "attempt_id": attempt_id,
@@ -7838,6 +7853,45 @@ impl Application {
             })
         }))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn production_does_not_retain_role_tokens() -> Result<()> {
+    let root =
+        std::env::temp_dir().join(format!("llmrelay-token-retention-{}", uuid::Uuid::new_v4()));
+    let result = (|| -> Result<()> {
+        let paths = InstancePaths::resolve(Some(root.clone()))?;
+        paths.create()?;
+        let store = Store::open(&paths.database)?;
+        let executable = std::env::current_exe()?;
+        let production = Application::new(paths.clone(), store.clone(), executable.clone())?;
+        production.retain_synthetic_role_token("session".into(), "production-token".into())?;
+        assert!(production.role_tokens.read().unwrap().is_empty());
+        assert!(production
+            .synthetic_role_context_for_tests("session")
+            .is_err());
+
+        let synthetic = Application::new_with_synthetic_dispatch_for_tests(
+            paths,
+            store,
+            executable,
+            production.hooks.clone(),
+        )?;
+        synthetic.retain_synthetic_role_token("session".into(), "synthetic-token".into())?;
+        assert_eq!(
+            synthetic
+                .role_tokens
+                .read()
+                .unwrap()
+                .get("session")
+                .map(String::as_str),
+            Some("synthetic-token")
+        );
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(root);
+    result
 }
 
 #[cfg(test)]

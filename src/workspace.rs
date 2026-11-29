@@ -25,7 +25,10 @@ pub fn inspect(path: &Path) -> Result<RepositoryInfo> {
         root.join(common)
     })
     .canonicalize()?;
-    let head = git(&root, &["rev-parse", "HEAD"])?;
+    let head = git(
+        &root,
+        &["rev-parse", "--verify", "--end-of-options", "HEAD"],
+    )?;
     let branch = git(&root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
     let dirty = !git(
         &root,
@@ -48,6 +51,7 @@ pub fn create_detached_worktree(
     destination: &Path,
     base: &str,
 ) -> Result<()> {
+    validate_git_path(destination)?;
     require_no_gitlinks(&repository.root, &[base])?;
     if destination.exists() {
         bail!(
@@ -59,17 +63,17 @@ pub fn create_detached_worktree(
         .parent()
         .context("worktree destination has no parent")?;
     std::fs::create_dir_all(parent)?;
-    git(
-        &repository.root,
-        &["cat-file", "-e", &format!("{base}^{{commit}}")],
-    )?;
+    resolve_commit(repository, base)?;
     command(
         &repository.root,
         &[
             "worktree",
             "add",
             "--detach",
-            &destination.to_string_lossy(),
+            "--",
+            destination
+                .to_str()
+                .context("worktree destination must be UTF-8")?,
             base,
         ],
     )?;
@@ -85,17 +89,16 @@ pub fn create_detached_worktree(
 pub(crate) struct GitlinksUnsupported;
 
 pub(crate) fn require_no_gitlinks(root: &Path, revisions: &[&str]) -> Result<()> {
-    let inventories = std::iter::once(vec!["ls-files", "--stage", "-z"]).chain(
+    for revision in revisions {
+        validate_git_ref(revision)?;
+    }
+    let inventories = std::iter::once(vec!["ls-files", "--stage", "-z", "--"]).chain(
         revisions
             .iter()
-            .map(|revision| vec!["ls-tree", "-r", "-z", *revision]),
+            .map(|revision| vec!["ls-tree", "-r", "-z", *revision, "--"]),
     );
     for arguments in inventories {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(arguments)
-            .output()?;
+        let output = workspace_git_command(root)?.args(arguments).output()?;
         if !output.status.success() {
             bail!("Could not inspect the repository for Git submodules; preparation and snapshot verification cannot continue.")
         }
@@ -290,20 +293,23 @@ pub(crate) fn prepare(
 }
 
 pub fn resolve_commit(repository: &RepositoryInfo, git_ref: &str) -> Result<String> {
-    if git_ref.trim().is_empty() {
-        bail!("integration ref cannot be blank")
-    }
+    validate_git_ref(git_ref)?;
     git(
         &repository.root,
-        &["rev-parse", &format!("{git_ref}^{{commit}}")],
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{git_ref}^{{commit}}"),
+        ],
     )
 }
 
 pub fn is_ancestor(repository: &RepositoryInfo, ancestor: &str, descendant: &str) -> Result<bool> {
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(&repository.root)
-        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+    validate_git_ref(ancestor)?;
+    validate_git_ref(descendant)?;
+    let status = workspace_git_command(&repository.root)?
+        .args(["merge-base", "--is-ancestor", "--", ancestor, descendant])
         .status()?;
     match status.code() {
         Some(0) => Ok(true),
@@ -313,9 +319,9 @@ pub fn is_ancestor(repository: &RepositoryInfo, ancestor: &str, descendant: &str
 }
 
 pub fn tree_entry(repository: &RepositoryInfo, commit: &str, path: &str) -> Result<Option<String>> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(&repository.root)
+    validate_git_ref(commit)?;
+    validate_git_path(Path::new(path))?;
+    let output = workspace_git_command(&repository.root)?
         .args(["ls-tree", commit, "--", path])
         .output()?;
     if !output.status.success() {
@@ -327,7 +333,7 @@ pub fn tree_entry(repository: &RepositoryInfo, commit: &str, path: &str) -> Resu
 
 /// The commit currently checked out at `root`.
 pub fn head(root: &Path) -> Result<String> {
-    git(root, &["rev-parse", "HEAD"])
+    git(root, &["rev-parse", "--verify", "--end-of-options", "HEAD"])
 }
 
 /// The bytes of each path in `revision`, or `None` when the commit has no blob
@@ -358,96 +364,193 @@ fn read_committed_files(
     paths: &[&str],
     max_output_bytes: Option<usize>,
 ) -> Result<Option<Vec<Option<Vec<u8>>>>> {
-    use std::io::{Read, Write};
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["cat-file", "--batch"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .with_context(|| format!("run git cat-file in {}", root.display()))?;
-    {
-        // The request list is small enough for the pipe buffer, so it is
-        // written completely before any output is read.
-        let mut stdin = child.stdin.take().context("git cat-file stdin")?;
-        for path in paths {
-            if path.contains('\n') {
-                bail!("committed path contains a newline")
-            }
-            writeln!(stdin, "{revision}:{path}")?;
+    validate_git_ref(revision)?;
+    for path in paths {
+        validate_git_path(Path::new(path))?;
+    }
+    read_git_batch(
+        root,
+        paths.iter().map(|path| format!("{revision}:{path}")),
+        max_output_bytes,
+        None,
+    )
+}
+
+pub(crate) fn snapshot_blobs(
+    root: &Path,
+    objects: &[(&str, &str)],
+    file_limit: usize,
+    total_limit: usize,
+) -> Result<Vec<Option<Vec<u8>>>> {
+    read_git_batch(
+        root,
+        objects.iter().map(|&(oid, _)| oid.to_owned()),
+        None,
+        Some((objects, file_limit, total_limit)),
+    )?
+    .context("unbounded Git batch response exceeded its bound")
+}
+
+struct GitBatchChild(std::process::Child);
+
+impl Drop for GitBatchChild {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
         }
     }
-    let mut output = Vec::new();
-    let mut stdout = child.stdout.take().context("git cat-file stdout")?;
-    match max_output_bytes {
-        None => {
-            stdout.read_to_end(&mut output)?;
+}
+
+fn read_git_batch(
+    root: &Path,
+    requests: impl IntoIterator<Item = String>,
+    max_output_bytes: Option<usize>,
+    snapshot_limits: Option<(&[(&str, &str)], usize, usize)>,
+) -> Result<Option<Vec<Option<Vec<u8>>>>> {
+    use std::io::{BufRead, Read, Write};
+    let mut child = GitBatchChild(
+        workspace_git_command(root)?
+            .args(["cat-file", "--batch"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .with_context(|| format!("run git cat-file in {}", root.display()))?,
+    );
+    let mut stdin = child.0.stdin.take().context("git cat-file stdin")?;
+    let stdout = child.0.stdout.take().context("git cat-file stdout")?;
+    let mut stdout = std::io::BufReader::new(stdout);
+    let mut total_output = 0_usize;
+    let mut total_blob_bytes = 0_usize;
+    let mut files = Vec::new();
+    let mut header = Vec::new();
+    // Read each response before issuing the next request, so neither pipe can
+    // fill while Git is waiting for the other pipe to drain.
+    for (index, request) in requests.into_iter().enumerate() {
+        writeln!(stdin, "{request}")?;
+        header.clear();
+        let header_bound = max_output_bytes
+            .map(|limit| limit.saturating_sub(total_output).saturating_add(1))
+            .unwrap_or_else(|| request.len().saturating_add(128));
+        let count = (&mut stdout)
+            .take(header_bound as u64)
+            .read_until(b'\n', &mut header)?;
+        total_output = total_output.saturating_add(count);
+        if max_output_bytes.is_some_and(|limit| total_output > limit) {
+            return Ok(None);
         }
-        Some(limit) => {
-            let limit_u64 = u64::try_from(limit).context("git cat-file read bound")?;
-            (&mut stdout)
-                .take(limit_u64.saturating_add(1))
-                .read_to_end(&mut output)?;
-            if output.len() > limit {
-                drop(stdout);
-                let killed = child.kill();
-                child.wait()?;
-                killed.context("stop git cat-file at its read bound")?;
-                return Ok(None);
-            }
-        }
-    }
-    drop(stdout);
-    if !child.wait()?.success() {
-        bail!("git cat-file failed in {}", root.display())
-    }
-    let mut files = Vec::with_capacity(paths.len());
-    let mut cursor = 0;
-    for _ in paths {
-        let end = output[cursor..]
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map(|offset| cursor + offset)
-            .context("git cat-file output ended early")?;
-        let header = std::str::from_utf8(&output[cursor..end])?;
-        cursor = end + 1;
-        // Absent objects echo the request, which may itself contain spaces.
+        let header = header
+            .strip_suffix(b"\n")
+            .context("truncated git cat-file header")?;
+        let header = std::str::from_utf8(header)?;
         if header.ends_with(" missing") || header.ends_with(" ambiguous") {
             files.push(None);
             continue;
         }
-        let fields = header.split(' ').collect::<Vec<_>>();
-        let [_, kind, size] = fields.as_slice() else {
+        let mut fields = header.split(' ');
+        let (Some(_), Some(kind), Some(size), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
             bail!("unexpected git cat-file header")
         };
         let size: usize = size.parse()?;
-        let end = cursor
-            .checked_add(size)
-            .context("git cat-file object size is out of range")?;
-        let content = output
-            .get(cursor..end)
-            .context("git cat-file object was truncated")?;
-        files.push((*kind == "blob").then(|| content.to_vec()));
-        cursor = end + 1;
+        total_output = total_output.saturating_add(size).saturating_add(1);
+        if max_output_bytes.is_some_and(|limit| total_output > limit) {
+            return Ok(None);
+        }
+        if let Some((objects, file_limit, total_limit)) = snapshot_limits {
+            let (_, path) = objects.get(index).context("missing snapshot batch path")?;
+            if size > file_limit {
+                bail!("integration blob exceeds 10 MiB: {path}")
+            }
+            total_blob_bytes = total_blob_bytes.saturating_add(size);
+            if total_blob_bytes > total_limit {
+                bail!("snapshot exceeds 100 MiB bound")
+            }
+        }
+        let mut content = Vec::new();
+        let read = (&mut stdout).take(size as u64).read_to_end(&mut content)?;
+        if read != size {
+            bail!("git cat-file object was truncated")
+        }
+        let mut newline = [0_u8];
+        stdout.read_exact(&mut newline)?;
+        if newline != [b'\n'] {
+            bail!("git cat-file object has no terminator")
+        }
+        files.push((kind == "blob").then_some(content));
+    }
+    drop(stdin);
+    if !child.0.wait()?.success() {
+        bail!("git cat-file failed in {}", root.display())
     }
     Ok(Some(files))
 }
 
 pub fn commit_exists(repository: &RepositoryInfo, commit: &str) -> Result<bool> {
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(&repository.root)
-        .args(["cat-file", "-e", &format!("{commit}^{{commit}}")])
-        .status()?;
-    Ok(status.success())
+    validate_git_ref(commit)?;
+    let output = workspace_git_command(&repository.root)?
+        .args([
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{commit}^{{commit}}"),
+        ])
+        .output()?;
+    Ok(output.status.success())
+}
+
+fn validate_git_ref(value: &str) -> Result<()> {
+    if value.trim().is_empty() || unsafe_git_operand(value.as_bytes()) {
+        bail!("invalid Git revision")
+    }
+    Ok(())
+}
+
+fn validate_git_path(path: &Path) -> Result<()> {
+    let value = path.as_os_str().as_encoded_bytes();
+    if value.is_empty() || unsafe_git_operand(value) {
+        bail!("invalid Git path")
+    }
+    Ok(())
+}
+
+fn unsafe_git_operand(value: &[u8]) -> bool {
+    value.starts_with(b"-")
+        || value
+            .iter()
+            .any(|&byte| matches!(byte, b'\0' | b'\r' | b'\n'))
+}
+
+pub(crate) fn workspace_git_command(cwd: &Path) -> Result<Command> {
+    let inherited = std::env::vars_os();
+    git_command_with_env(cwd, inherited.map(|(key, _)| key))
+}
+
+fn git_command_with_env(
+    cwd: &Path,
+    inherited: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<Command> {
+    validate_git_path(cwd)?;
+    let mut command = Command::new("git");
+    for key in inherited.filter(|key| key.as_encoded_bytes().starts_with(b"GIT_")) {
+        command.env_remove(key);
+    }
+    command.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "protocol.ext.allow=never",
+    ]);
+    command.arg("-C").arg(cwd);
+    Ok(command)
 }
 
 fn git(cwd: &Path, arguments: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(cwd)
+    let output = workspace_git_command(cwd)?
         .args(arguments)
         .output()
         .with_context(|| format!("run git {} in {}", arguments.join(" "), cwd.display()))?;
@@ -469,6 +572,46 @@ fn command(cwd: &Path, arguments: &[&str]) -> Result<()> {
 mod preparation_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn workspace_git_strips_overrides_and_disables_external_execution_hooks() {
+        use std::ffi::OsStr;
+
+        let command = git_command_with_env(
+            Path::new("."),
+            ["GIT_DIR", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "HOME"]
+                .into_iter()
+                .map(Into::into),
+        )
+        .unwrap();
+        let env = command
+            .get_envs()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        for key in ["GIT_DIR", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0"] {
+            assert_eq!(env.get(OsStr::new(key)), Some(&None));
+        }
+        assert!(!env.contains_key(OsStr::new("HOME")));
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "protocol.ext.allow=never",
+                "-C",
+                ".",
+            ]
+            .map(OsStr::new)
+        );
+        for operand in ["-option", "name\0tail", "name\rtail", "name\ntail"] {
+            assert!(validate_git_ref(operand).is_err());
+            assert!(validate_git_path(Path::new(operand)).is_err());
+        }
+        assert!(validate_git_ref("refs/heads/main").is_ok());
+        assert!(validate_git_path(Path::new("directory/file with spaces")).is_ok());
+    }
 
     #[test]
     fn borrowed_checkout_preserves_dirty_baseline_and_refuses_scope_drift() {

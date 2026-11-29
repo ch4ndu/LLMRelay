@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ApiError,
+  assertMutationEpoch,
+  captureMutationEpoch,
   command,
   getGuidanceReauthorization,
+  isInstanceSwitchRefusal,
   operationId,
   recoveryJournalChanged,
 } from "../api";
@@ -207,6 +210,13 @@ function GuidanceRecoveryPanel(
     let { request, saved } = current;
     const signal = approvalContext.current.signal;
     const mounted = lifetime.current.signal;
+    let mutationEpoch: number;
+    try {
+      mutationEpoch = captureMutationEpoch(request?.operation_id);
+    } catch (cause) {
+      if (!signal.aborted) setError(cause instanceof Error ? cause.message : String(cause));
+      return;
+    }
     if (replay) {
       if (!request || checked !== saved) return;
     } else {
@@ -238,6 +248,7 @@ function GuidanceRecoveryPanel(
       setError("");
       try {
         const published = await withStorageLock(storageKey, () => {
+          assertMutationEpoch(mutationEpoch, approval.operation_id);
           const latest = readApproval(storageKey, task.id);
           if (latest.request || latest.error) return latest;
           localStorage.setItem(storageKey, serialized);
@@ -251,8 +262,10 @@ function GuidanceRecoveryPanel(
           });
           return;
         }
-      } catch {
-        if (!signal.aborted) setError("Browser storage could not save this instruction approval for recovery. The approval was not sent.");
+      } catch (cause) {
+        if (!signal.aborted) setError(isInstanceSwitchRefusal(cause) && cause instanceof Error
+          ? cause.message
+          : "Browser storage could not save this instruction approval for recovery. The approval was not sent.");
         return;
       } finally {
         approvalsInFlight.delete(storageKey);
@@ -270,7 +283,7 @@ function GuidanceRecoveryPanel(
     let replaced = false;
     let failure = "";
     try {
-      await command(request);
+      await command(request, false, mutationEpoch);
       confirmed = true;
       clearSaved = true;
     } catch (cause) {

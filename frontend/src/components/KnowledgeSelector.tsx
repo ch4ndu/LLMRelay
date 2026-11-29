@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ApiError,
+  assertMutationEpoch,
+  captureMutationEpoch,
   command,
   knowledgePreview,
   knowledgeRead,
@@ -545,7 +547,9 @@ export function TaskKnowledgePanel(
     setError("");
     setChecked(false);
     try {
+      const mutationEpoch = captureMutationEpoch(request.operation_id);
       await withStorageLock(key, () => {
+        assertMutationEpoch(mutationEpoch, request.operation_id);
         const existing = localStorage.getItem(key);
         if (replay ? existing !== body : existing !== null) {
           throw new Error("The task knowledge journal changed. Refresh the task and check the saved request.");
@@ -554,7 +558,7 @@ export function TaskKnowledgePanel(
       });
       journaled = true;
       if (current()) setPending(request);
-      const result = await command(request);
+      const result = await command(request, false, mutationEpoch);
       accepted = true;
       await removeExact();
       journaled = false;
@@ -703,8 +707,9 @@ export function TaskKnowledgePanel(
           )}
           {savedVersion !== undefined && (
             <p role="status">
-              Knowledge saved. Review the task's current version and choose Make
-              Ready explicitly when ready.
+              {draft
+                ? "Knowledge saved. Review the task's current version and choose Queue task when ready."
+                : "Knowledge saved for the next run."}
             </p>
           )}
         </>

@@ -41,7 +41,7 @@ fn conversation_guidance(
     saved: &str,
 ) -> Result<(String, String)> {
     use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     #[derive(serde::Deserialize)]
     struct SavedConfiguration {
         schema: u64,
@@ -70,12 +70,7 @@ fn conversation_guidance(
         .context("Conversation repository must be a UTF-8 path")?;
     let mut guidance = Vec::new();
     let mut content = String::new();
-    let mut paths = std::collections::BTreeSet::new();
-    for ancestor in root.ancestors() {
-        for name in ["AGENTS.md", "CLAUDE.md"] {
-            paths.insert(ancestor.join(name));
-        }
-    }
+    let paths = ["AGENTS.md", "CLAUDE.md"].map(|name| root.join(name));
     let mut committed = std::collections::BTreeMap::new();
     for record in &configured.guidance {
         let relative = &record.path;
@@ -102,8 +97,8 @@ fn conversation_guidance(
     } else {
         Some(crate::workspace::inspect(root)?)
     };
-    // Ancestor instructions are native working-tree inputs; selected guidance
-    // is separately bound to approved committed bytes, even at the same path.
+    // The supplied root is the repository boundary. Selected guidance is
+    // separately bound to approved committed bytes, even at the same path.
     let sources = paths.into_iter().map(|path| (path, None)).chain(
         committed
             .into_iter()
@@ -142,14 +137,17 @@ fn conversation_guidance(
         } else {
             match std::fs::OpenOptions::new()
                 .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(&path)
             {
                 Ok(file) => {
                     let metadata = file.metadata()?;
-                    if !metadata.is_file() || metadata.len() > 256 * 1024 {
+                    if !metadata.is_file()
+                        || metadata.uid() != unsafe { libc::geteuid() }
+                        || metadata.len() > 256 * 1024
+                    {
                         bail!(
-                            "Conversation guidance is not a bounded regular file: {}",
+                            "Conversation guidance must be a bounded regular file owned by the service user: {}",
                             path.display()
                         )
                     }
@@ -468,7 +466,7 @@ impl Application {
                     return Ok(receipt);
                 }
                 self.supervisor.require_conversation_reader_settled(&conversation_id)?;
-                self.store.conversation_reconcile_quiescence(
+                self.supervisor.reconcile_conversation_quiescence(
                     &operation_id,
                     &request,
                     &conversation_id,
@@ -490,7 +488,7 @@ impl Application {
                 {
                     bail!("Conversation identity changed. Create a new conversation under fresh admission.")
                 }
-                let (result, thread) = self.store.conversation_reserve_resume(
+                let (result, thread) = self.supervisor.reserve_conversation_resume(
                     &operation_id,
                     &request,
                     &conversation_id,
@@ -789,6 +787,43 @@ mod tests {
     use crate::store::Store;
     use anyhow::{Context, Result};
     use std::path::Path;
+
+    #[test]
+    fn conversation_guidance_rejects_fifo_and_symlink_and_stops_at_repository() -> Result<()> {
+        use std::ffi::CString;
+        use std::os::unix::fs::symlink;
+
+        let parent = std::env::temp_dir().join(format!(
+            "llmrelay-guidance-boundary-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let repository = parent.join("repository");
+        std::fs::create_dir_all(&repository)?;
+        let result = (|| -> Result<()> {
+            let saved = serde_json::json!({"schema":1,"base_revision":"base","guidance":[]});
+            let saved = saved.to_string();
+            let ancestor = parent.join("AGENTS.md");
+            std::fs::write(&ancestor, "outside repository instructions")?;
+            let guidance = repository.join("AGENTS.md");
+            std::fs::write(&guidance, "repository instructions")?;
+            let (_, text) = conversation_guidance(&repository, "base", &saved)?;
+            assert!(text.contains("repository instructions"));
+            assert!(!text.contains("outside repository instructions"));
+
+            std::fs::remove_file(&guidance)?;
+            symlink(&ancestor, &guidance)?;
+            assert!(conversation_guidance(&repository, "base", &saved).is_err());
+            std::fs::remove_file(&guidance)?;
+            let path = CString::new(guidance.as_os_str().as_encoded_bytes())?;
+            let status = unsafe { libc::mkfifo(path.as_ptr(), 0o600) };
+            assert_eq!(status, 0);
+            let error = conversation_guidance(&repository, "base", &saved).unwrap_err();
+            assert!(error.to_string().contains("bounded regular file"));
+            Ok(())
+        })();
+        std::fs::remove_dir_all(parent)?;
+        result
+    }
 
     #[test]
     fn conversation_guidance_consumes_saved_configuration_and_committed_identity() -> Result<()> {

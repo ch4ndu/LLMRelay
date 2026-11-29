@@ -580,16 +580,38 @@ fn read_position(
         .map_err(|error| anyhow!("{error} Apply again to refresh the comparison."))
 }
 
-fn read_tasks(connection: &Connection) -> Result<Vec<ComparisonTask>> {
-    let mut statement = connection.prepare(
+fn read_tasks(
+    connection: &Connection,
+    query: &WorkflowComparisonQuery,
+) -> Result<Vec<ComparisonTask>> {
+    let mut sql = String::from(
         "SELECT t.id,t.project_id,t.created_at,t.lifecycle,t.archived_at IS NOT NULL,
-                t.id IN (SELECT task_id FROM attempts),
+                EXISTS(SELECT 1 FROM attempts a WHERE a.task_id=t.id),
                 EXISTS(SELECT 1 FROM task_recipe_bindings b WHERE b.task_id=t.id)
          FROM tasks t JOIN projects p ON p.id=t.project_id
-         WHERE p.internal_purpose IS NULL ORDER BY t.id",
-    )?;
+         WHERE p.internal_purpose IS NULL",
+    );
+    let mut filters = Vec::new();
+    if let Some(project) = query.project_id.as_deref() {
+        sql.push_str(" AND t.project_id=?");
+        filters.push(project);
+    }
+    if let Some(workflow) = query.workflow.as_deref() {
+        // Match the historical fallback in usage_workflow_family. Keep all runs of selected tasks.
+        sql.push_str(
+            " AND EXISTS(SELECT 1 FROM attempts a
+                LEFT JOIN workflow_run_bindings b ON b.attempt_id=a.id
+                WHERE a.task_id=t.id AND
+                  COALESCE(b.family, CASE WHEN a.workflow_version IN (
+                    ?, 'trip-explorer-0.11.0-llmrelay-1', 'trip-explorer-0.9.0-llmrelay-1', 'trip-v1'
+                  ) THEN 'trip' END)=?)",
+        );
+        filters.extend([crate::trip::WORKFLOW_ID, workflow]);
+    }
+    sql.push_str(" ORDER BY t.id");
+    let mut statement = connection.prepare(&sql)?;
     let rows = statement
-        .query_map([], |row| {
+        .query_map(rusqlite::params_from_iter(filters), |row| {
             let task = ComparisonTask {
                 id: row.get(0)?,
                 project: row.get(1)?,
@@ -1987,7 +2009,7 @@ pub fn workflow_comparisons(
         bail!("Invalid comparison page. Apply again.");
     }
     let snapshot = bounded_cursor(incarnation, revision, &filters, Vec::new())?;
-    let tasks = read_tasks(&transaction)?;
+    let tasks = read_tasks(&transaction, &query)?;
     let units = select_units(&tasks, &query)?;
     let mut buckets = BTreeMap::<String, Vec<&ComparisonUnit<'_>>>::new();
     for unit in &units {
@@ -2130,7 +2152,7 @@ pub fn comparison_evidence(
     if request.cursor.is_some() && last.len() != 1 {
         bail!("Invalid evidence page. Apply again.");
     }
-    let tasks = read_tasks(&transaction)?;
+    let tasks = read_tasks(&transaction, &query)?;
     let units = select_units(&tasks, &query)?;
     let mut selected = units
         .iter()
@@ -2564,6 +2586,81 @@ mod comparison_query_tests {
     }
 
     #[test]
+    fn comparison_sql_filters_preserve_legacy_dates_mixed_units_and_evidence() -> Result<()> {
+        let store = dataset()?;
+        {
+            let connection = store.lock()?;
+            connection.execute(
+                "UPDATE attempts SET workflow_version='trip-v1' WHERE id='a3'",
+                [],
+            )?;
+            connection.execute_batch(
+                "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+                   VALUES('excluded','Excluded','/other','other','base','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+                 INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+                   VALUES('other-task','excluded','Other task','backlog','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');",
+            )?;
+        }
+        let base = WorkflowComparisonQuery {
+            project_id: Some("p".into()),
+            workflow: Some("trip".into()),
+            group_by: ComparisonDimension::Provider,
+            ..Default::default()
+        };
+        let old_selection = read_tasks(&*store.lock()?, &WorkflowComparisonQuery::default())?;
+        for (cohort, date, unit, runs) in [
+            (ComparisonCohort::Task, "2026-01-01", "t", vec!["a1", "a2"]),
+            (ComparisonCohort::Run, "2026-01-04", "a3", vec!["a3"]),
+        ] {
+            let query = WorkflowComparisonQuery {
+                cohort,
+                start_date: Some(date.into()),
+                end_date: Some(date.into()),
+                ..base.clone()
+            };
+            let filtered = read_tasks(&*store.lock()?, &query)?;
+            assert!(filtered
+                .iter()
+                .all(|task| task.project == "p" && task.id != "never"));
+            let before = select_units(&old_selection, &query)?;
+            let after = select_units(&filtered, &query)?;
+            let expected = before.iter().find(|selected| selected.id == unit).unwrap();
+            let actual = after.iter().find(|selected| selected.id == unit).unwrap();
+            assert_eq!(
+                before
+                    .iter()
+                    .map(|selected| selected.id)
+                    .collect::<Vec<_>>(),
+                after.iter().map(|selected| selected.id).collect::<Vec<_>>()
+            );
+            assert_eq!(actual.group, expected.group);
+            assert_eq!(
+                actual
+                    .runs
+                    .iter()
+                    .map(|run| run.id.as_str())
+                    .collect::<Vec<_>>(),
+                runs
+            );
+            let page = workflow_comparisons(&store, query.clone(), "instance")?;
+            assert_eq!(page.total_selected_units, before.len());
+            let evidence = comparison_evidence(
+                &store,
+                ComparisonEvidenceQuery {
+                    selection: serde_json::to_string(&query)?,
+                    snapshot: page.snapshot,
+                    group: actual.group.clone(),
+                    metric: ComparisonEvidenceMetric::Outcome,
+                    cursor: None,
+                },
+                "instance",
+            )?;
+            assert!(evidence.rows.iter().any(|row| row.unit_id == unit));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn comparison_dataset_keeps_whole_units_and_reduces_selected_reruns() -> Result<()> {
         let store = dataset()?;
         let query = WorkflowComparisonQuery {
@@ -2811,7 +2908,7 @@ mod comparison_query_tests {
             "UPDATE workflow_run_bindings SET family='single_agent' WHERE attempt_id='a1'",
             [],
         )?;
-        let unknown_initial = read_tasks(&*store.lock()?)?;
+        let unknown_initial = read_tasks(&*store.lock()?, &WorkflowComparisonQuery::default())?;
         let initial = unknown_initial
             .iter()
             .flat_map(|t| &t.runs)

@@ -2,6 +2,9 @@ import { ErrorNotice } from "./ErrorNotice";
 import { useEffect, useRef, useState } from "react";
 import {
   ApiError,
+  assertMutationEpoch,
+  captureMutationEpoch,
+  isInstanceSwitchRefusal,
   command,
   operation,
   operationId as newOperationId,
@@ -30,6 +33,7 @@ import {
 } from "../types";
 import { withStorageLock } from "../storageCoordination";
 
+type WorkflowSubmitOptions = { keepUnresolved?: boolean; mutationEpoch?: number };
 type StoredIdentity = { body: string; id: string };
 // Native storage events reach other windows. This also updates controls in this window.
 const workflowJournalChanged = "llmrelay:workflow-journal-changed";
@@ -106,7 +110,7 @@ export interface WorkflowCommandRunner {
   submit: (
     key: string,
     build: (operationId: string) => WorkflowCommand,
-    options?: { keepUnresolved?: boolean },
+    options?: WorkflowSubmitOptions,
   ) => Promise<WorkflowCommandResult | undefined>;
   /** The stored request whose outcome is still unknown, if any. */
   unresolved: (key: string) => { body: string } | undefined;
@@ -255,13 +259,20 @@ export function useWorkflowCommands(
     build: (operationId: string) => WorkflowCommand,
     keepUnresolved: boolean,
     signal: AbortSignal,
+    mutationEpoch: number,
   ) => {
     const body = JSON.stringify(build(""));
     const publication = await withStorageLock(
       storageKey,
-      () => publish(key, body, keepUnresolved),
+      () => {
+        assertMutationEpoch(mutationEpoch);
+        return publish(key, body, keepUnresolved);
+      },
       signal,
-    ).catch((): JournalPublication => ({ kind: "uncoordinated" }));
+    ).catch((cause): JournalPublication => {
+      if (isInstanceSwitchRefusal(cause)) throw cause;
+      return { kind: "uncoordinated" };
+    });
     if (publication?.kind === "send") notifyJournalChange();
     // An identity published just before the panel closed stays retained;
     // replaying it later is safe because it was never sent.
@@ -289,7 +300,7 @@ export function useWorkflowCommands(
     const { identity, replayingUnresolved } = publication;
     markReviewed(key, undefined);
     try {
-      const result = await submitWorkflowCommand(build(identity.id));
+      const result = await submitWorkflowCommand(build(identity.id), mutationEpoch);
       await settle(key, identity);
       notifyJournalChange();
       if (signal.aborted) return undefined;
@@ -311,7 +322,7 @@ export function useWorkflowCommands(
   const submit = async (
     key: string,
     build: (operationId: string) => WorkflowCommand,
-    options: { keepUnresolved?: boolean } = {},
+    options: WorkflowSubmitOptions = {},
   ) => {
     if (inFlight.current) return undefined;
     const signal = lifecycle.current.signal;
@@ -320,12 +331,18 @@ export function useWorkflowCommands(
     uncertainError.current = undefined;
     setError("");
     try {
+      const mutationEpoch = options.mutationEpoch ?? captureMutationEpoch();
       return await publishAndSend(
         key,
         build,
         options.keepUnresolved === true,
         signal,
+        mutationEpoch,
       );
+    } catch (cause) {
+      if (!isInstanceSwitchRefusal(cause)) throw cause;
+      if (!signal.aborted && cause instanceof Error) setError(cause.message);
+      return undefined;
     } finally {
       if (!signal.aborted) {
         inFlight.current = false;

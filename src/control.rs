@@ -303,6 +303,7 @@ impl ControlResponse {
 }
 
 pub struct ControlConnection {
+    instance_id: String,
     reader: Option<BufReader<OwnedReadHalf>>,
     writer: Option<OwnedWriteHalf>,
 }
@@ -375,9 +376,10 @@ impl ControlConnection {
         let generation = descriptor
             .get("generation")
             .and_then(serde_json::Value::as_u64);
-        let instance = descriptor
+        let instance_id = descriptor
             .get("instance_id")
-            .and_then(serde_json::Value::as_str);
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
         let version = descriptor
             .get("server_version")
             .and_then(serde_json::Value::as_str);
@@ -386,7 +388,7 @@ impl ControlConnection {
             .and_then(serde_json::Value::as_array);
         if response.get("ok") != Some(&serde_json::Value::Bool(true))
             || generation != Some(protocol::GENERATION as u64)
-            || !instance.is_some_and(|value| !value.is_empty())
+            || instance_id.is_empty()
             || !version.is_some_and(|value| !value.is_empty())
             || !features.is_some_and(|values| {
                 values.iter().all(serde_json::Value::is_string)
@@ -402,9 +404,14 @@ impl ControlConnection {
             );
         }
         Ok(Self {
+            instance_id: instance_id.to_owned(),
             reader: Some(reader),
             writer: Some(writer),
         })
+    }
+
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
     }
 
     pub async fn request(&mut self, request: &ControlRequest) -> Result<ControlResponse> {
@@ -961,7 +968,7 @@ async fn serve_connection(
             protocol::validate(&hello.declaration, hello.declaration.client_kind)?;
             Ok(hello.declaration)
         });
-        let _negotiated = match negotiation {
+        let negotiated = match negotiation {
             Ok(declaration) => {
                 let kind = declaration.client_kind;
                 let instance_id = instance.get("instance_id").and_then(serde_json::Value::as_str).unwrap_or_default();
@@ -993,8 +1000,12 @@ async fn serve_connection(
                     break;
                 }
             };
+            if !control_request_allowed(negotiated.client_kind, &request) {
+                write_control_response(writer, &ControlResponse::failure(anyhow!("Attachment clients may only use attachment requests"))).await?;
+                continue;
+            }
             if matches!(&request, ControlRequest::AttentionSnapshot | ControlRequest::OpenDashboard { .. } | ControlRequest::PairCmux | ControlRequest::StopInstalled { .. })
-                && (_negotiated.client_kind != ClientKind::HumanCli || !_negotiated.required_features.iter().any(|feature| feature == protocol::NATIVE_COMPANION_FEATURE)) {
+                && (negotiated.client_kind != ClientKind::HumanCli || !negotiated.required_features.iter().any(|feature| feature == protocol::NATIVE_COMPANION_FEATURE)) {
                 write_control_response(writer, &ControlResponse::failure(anyhow!("This request requires native_companion_v1 negotiation"))).await?;
                 continue;
             }
@@ -1141,28 +1152,21 @@ fn dispatch(
                 .context("Current dashboard address is unavailable")?;
             let token = app.bootstrap.issue()?;
             connection.native_peer(app)?;
-            let mut url = format!("{clean}/#bootstrap={token}");
-            if let Some(activation) = activation.filter(|_| {
-                matches!(
-                    &resolved,
-                    Some(crate::domain::DesktopTarget::Current { .. })
-                )
-            }) {
-                use base64::Engine;
-                url.push_str("&activation=");
-                url.push_str(
-                    &base64::engine::general_purpose::URL_SAFE_NO_PAD
-                        .encode(serde_json::to_vec(&activation)?),
-                );
-            } else if resolved.is_some() {
-                url.push_str("&desktop_stale=1");
-            }
-            crate::server::open_browser_blocking(&url).context(
+            use crate::domain::DesktopTarget;
+            let current = matches!(&resolved, Some(DesktopTarget::Current { .. }));
+            let stale = matches!(&resolved, Some(DesktopTarget::Stale { .. }));
+            let url = crate::auth::dashboard_bootstrap_url(
+                clean,
+                &token,
+                activation.as_ref().filter(|_| current),
+                stale,
+            )?;
+            crate::auth::open_browser_blocking(&url).context(
                 "The browser could not be opened; use Open dashboard again for a fresh login",
             )?;
             ControlResponse::success(
                 serde_json::json!({"instance_key":app.paths.root_key(),"opened":true,"url":clean,
-                "message":if matches!(&resolved, Some(crate::domain::DesktopTarget::Stale { .. })) { "That attention episode changed. Opened the dashboard without selecting a replacement." } else { "Opened the dashboard." }}),
+                "message":if stale { "That attention episode changed. Opened the dashboard without selecting a replacement." } else { "Opened the dashboard." }}),
             )
         }
         ControlRequest::RestartPreview => ControlResponse::success(app.restart_preview()?),
@@ -1851,6 +1855,22 @@ fn dispatch(
     }
 }
 
+fn control_request_allowed(kind: ClientKind, request: &ControlRequest) -> bool {
+    kind != ClientKind::Attachment
+        || matches!(
+            request,
+            ControlRequest::Attach { .. }
+                | ControlRequest::AttachmentTranscript { .. }
+                | ControlRequest::AttachmentRenew { .. }
+                | ControlRequest::AttachmentControlSync
+                | ControlRequest::AttachmentSendInput { .. }
+                | ControlRequest::AttachmentResize { .. }
+                | ControlRequest::AttachmentDetach
+                | ControlRequest::CmuxAttachmentFailed { .. }
+                | ControlRequest::CmuxSessionSurfaceFailed { .. }
+        )
+}
+
 fn blocking_control_request(request: &ControlRequest) -> bool {
     match request {
         ControlRequest::Attach { .. }
@@ -1984,7 +2004,7 @@ fn remove_stale_socket(path: &Path) -> Result<()> {
 #[cfg(target_os = "macos")]
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct AuditToken {
+pub(crate) struct AuditToken {
     values: [u32; 8],
 }
 
@@ -1998,7 +2018,7 @@ struct PeerAdmissionProof {
 #[cfg(target_os = "macos")]
 impl PeerAdmissionProof {
     fn revalidate_after_inventory(&mut self) -> Result<()> {
-        validate_audit_token_live(&mut self.audit_token)
+        self.audit_token.validate_live()
     }
 }
 
@@ -2028,60 +2048,66 @@ extern "C" {
 }
 
 #[cfg(target_os = "macos")]
-fn peer_admission(stream: &UnixStream) -> Result<PeerAdmissionProof> {
-    let mut token = AuditToken { values: [0; 8] };
-    let mut length = std::mem::size_of::<AuditToken>() as libc::socklen_t;
-    let result = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_LOCAL,
-            libc::LOCAL_PEERTOKEN,
-            &mut token as *mut _ as *mut libc::c_void,
-            &mut length,
-        )
-    };
-    if result != 0 {
-        return Err(std::io::Error::last_os_error()).context("read control peer audit token");
+impl AuditToken {
+    pub(crate) fn from_stream(stream: &UnixStream) -> Result<Self> {
+        let mut token = Self { values: [0; 8] };
+        let mut length = std::mem::size_of::<Self>() as libc::socklen_t;
+        let result = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERTOKEN,
+                (&mut token as *mut Self).cast(),
+                &mut length,
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error()).context("read peer audit token");
+        }
+        if length as usize != std::mem::size_of::<Self>() {
+            bail!("peer audit token has an unexpected size")
+        }
+        Ok(token)
     }
-    if length as usize != std::mem::size_of::<AuditToken>() {
-        bail!("control peer audit token has an unexpected size")
+
+    pub(crate) fn same_user_pid(self) -> Result<u32> {
+        let pid = unsafe { audit_token_to_pid(self) };
+        let version = unsafe { audit_token_to_pidversion(self) };
+        if unsafe { audit_token_to_euid(self) } != unsafe { libc::geteuid() } {
+            bail!("socket requires a kernel-authenticated same-user peer")
+        }
+        if pid <= 0 || version <= 0 {
+            bail!("peer audit token has no usable PID/version identity")
+        }
+        Ok(pid as u32)
     }
-    let pid = unsafe { audit_token_to_pid(token) };
-    let pid_version = unsafe { audit_token_to_pidversion(token) };
-    if unsafe { audit_token_to_euid(token) } != unsafe { libc::geteuid() } {
-        bail!("human control requires a kernel-authenticated same-user peer")
+
+    pub(crate) fn validate_live(mut self) -> Result<()> {
+        let mut path = [0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        let length = unsafe {
+            proc_pidpath_audittoken(&mut self, path.as_mut_ptr().cast(), path.len() as u32)
+        };
+        if length <= 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("kernel validation of peer audit token");
+        }
+        Ok(())
     }
-    if pid <= 0 || pid_version <= 0 {
-        bail!("control peer audit token has no usable PID/version identity")
-    }
-    validate_audit_token_live(&mut token)?;
-    let native_start_marker = crate::supervisor::native_start_marker(pid as u32)?;
-    // The second kernel validation rejects an exit/reuse race during the
-    // inventory-start capture; two PID reads alone would not bind the peer.
-    validate_audit_token_live(&mut token)?;
-    let identity = PeerProcessIdentity::new(pid as u32, native_start_marker)
-        .map_err(|error| anyhow!(error))?;
-    Ok(PeerAdmissionProof {
-        identity,
-        audit_token: token,
-    })
 }
 
 #[cfg(target_os = "macos")]
-fn validate_audit_token_live(token: &mut AuditToken) -> Result<()> {
-    let mut path = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    let length = unsafe {
-        proc_pidpath_audittoken(
-            token as *mut AuditToken,
-            path.as_mut_ptr().cast(),
-            path.len() as u32,
-        )
-    };
-    if length <= 0 {
-        return Err(std::io::Error::last_os_error())
-            .context("kernel validation of control peer audit token");
-    }
-    Ok(())
+fn peer_admission(stream: &UnixStream) -> Result<PeerAdmissionProof> {
+    let audit_token = AuditToken::from_stream(stream)?;
+    let pid = audit_token.same_user_pid()?;
+    audit_token.validate_live()?;
+    let native_start_marker = crate::supervisor::native_start_marker(pid)?;
+    audit_token.validate_live()?;
+    let identity =
+        PeerProcessIdentity::new(pid, native_start_marker).map_err(anyhow::Error::msg)?;
+    Ok(PeerAdmissionProof {
+        identity,
+        audit_token,
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -2234,10 +2260,61 @@ mod tests {
             ControlRequest::AttachmentResize { rows: 24, cols: 80 },
             ControlRequest::AttachmentDetach,
         ];
-        assert!(requests
-            .iter()
-            .all(|request| !blocking_control_request(request)));
+        assert!(requests.iter().all(|request| {
+            !blocking_control_request(request)
+                && control_request_allowed(ClientKind::Attachment, request)
+        }));
+        let (root, _app, binding) = control_test_application();
+        for request in [
+            ControlRequest::CmuxAttachmentFailed {
+                route_id: "route".into(),
+                binding: binding.clone(),
+            },
+            ControlRequest::CmuxSessionSurfaceFailed {
+                surface_route_id: "surface".into(),
+                binding,
+                binding_revision: 1,
+            },
+        ] {
+            assert!(control_request_allowed(ClientKind::Attachment, &request));
+        }
+        for request in [
+            ControlRequest::Status,
+            ControlRequest::Stop { drain: false },
+        ] {
+            assert!(!control_request_allowed(ClientKind::Attachment, &request));
+            assert!(control_request_allowed(ClientKind::HumanCli, &request));
+        }
         assert!(blocking_control_request(&ControlRequest::Status));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_peer_token_rejects_wrong_uid_invalid_pid_and_stale_generation() {
+        let path = std::env::temp_dir().join(format!("aj-peer-{}", uuid::Uuid::new_v4().simple()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let client = UnixStream::connect(&path).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let token = AuditToken::from_stream(&server).unwrap();
+        assert_eq!(token.same_user_pid().unwrap(), std::process::id());
+        token.validate_live().unwrap();
+        let mut wrong_user = token;
+        wrong_user.values[1] ^= 1;
+        assert!(wrong_user.same_user_pid().is_err());
+        let mut invalid_pid = token;
+        invalid_pid.values[5] = 0;
+        assert!(invalid_pid.same_user_pid().is_err());
+        let mut invalid_version = token;
+        invalid_version.values[7] = 0;
+        assert!(invalid_version.same_user_pid().is_err());
+        let mut stale = token;
+        stale.values[7] = if token.values[7] == 1 { 2 } else { 1 };
+        assert_eq!(stale.same_user_pid().unwrap(), std::process::id());
+        assert!(stale.validate_live().is_err());
+        drop(client);
     }
 
     #[tokio::test]
@@ -2845,6 +2922,7 @@ mod tests {
             let (server_reader, mut server_writer) = server.into_split();
             let (client_reader, client_writer) = client.into_split();
             let mut client = ControlConnection {
+                instance_id: "fixture".into(),
                 reader: Some(BufReader::new(client_reader)),
                 writer: Some(client_writer),
             };
@@ -2945,6 +3023,7 @@ mod tests {
             accepted
         );
         let client = client.unwrap();
+        assert_eq!(client.instance_id(), "fixture");
         assert!(close_on_exec(
             client.writer.as_ref().unwrap().as_ref().as_raw_fd()
         ));
@@ -3167,7 +3246,7 @@ mod tests {
         assert!(serde_json::from_slice::<serde_json::Value>(&descriptor).unwrap()["ok"] == true);
         for _ in 0..3 {
             client_writer
-                .write_all(b"{\"kind\":\"status\"}\n")
+                .write_all(b"{\"kind\":\"stop\",\"drain\":false}\n")
                 .await
                 .unwrap();
             let mut response = Vec::new();
@@ -3175,10 +3254,11 @@ mod tests {
                 .read_until(b'\n', &mut response)
                 .await
                 .unwrap();
-            assert!(
-                serde_json::from_slice::<ControlResponse>(&response)
-                    .unwrap()
-                    .ok
+            let response: serde_json::Value = serde_json::from_slice(&response).unwrap();
+            assert_eq!(response["ok"], false);
+            assert_eq!(
+                response["error"],
+                "Attachment clients may only use attachment requests"
             );
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }

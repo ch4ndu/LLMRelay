@@ -1,6 +1,6 @@
 use super::{
     hold_conversation_in, json_hash, parse_value, session_capacity_available,
-    settle_conversation_disconnect_in, Store,
+    settle_conversation_disconnect_in, settle_conversation_probe_in, Store,
 };
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
@@ -1458,16 +1458,33 @@ impl Store {
         if let Some(receipt) = conversation_receipt_in(&tx, operation, request)? {
             return Ok(receipt);
         }
-        let current: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM conversations c
-             JOIN conversation_reservations r ON r.conversation_id=c.id
-             WHERE c.id=?1 AND c.generation=?2 AND r.session_id=?3)",
-            params![id, generation, session],
-            |r| r.get(0),
-        )?;
-        if !current {
+        let unresolved_probe: Option<bool> = tx
+            .query_row(
+                "SELECT (
+                    (s.status='recovery_required' AND s.launch_state='spawning'
+                     AND s.process_identity_json IS NULL)
+                    OR (s.launch_state='started' AND s.process_identity_json IS NOT NULL)
+                 ) AND EXISTS(
+                    SELECT 1 FROM conversation_admissions a
+                    JOIN provider_validation_invocations i ON i.id=a.probe_invocation_id
+                    JOIN provider_validation_batches b ON b.id=i.batch_id
+                    WHERE a.id=c.admission_id AND a.state='probing'
+                      AND i.id=c.id AND i.batch_id=c.id
+                      AND (i.state IN ('reserved','running','cancel_requested')
+                           OR (i.state='delivery_unknown' AND i.finished_at IS NULL))
+                      AND b.state IN ('running','cancel_requested')
+                 )
+                 FROM conversations c JOIN conversation_reservations r ON r.conversation_id=c.id
+                 JOIN sessions s ON s.id=r.session_id AND s.conversation_id=c.id
+                   AND s.transcript_epoch=c.generation
+                 WHERE c.id=?1 AND c.generation=?2 AND s.id=?3",
+                params![id, generation, session],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(unresolved_probe) = unresolved_probe else {
             bail!("Conversation ownership changed during quiescence inspection")
-        }
+        };
         let uncertain: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM conversation_operations WHERE conversation_id=?1
              AND kind!='disconnect_idle' AND state IN ('reserved','sending','bound','unknown'))",
@@ -1508,6 +1525,9 @@ impl Store {
                 session
             ],
         )?;
+        if unresolved_probe {
+            settle_conversation_probe_in(&tx, id, None, &now)?;
+        }
         tx.execute(
             "UPDATE recovery_records SET state='resolved',resolved_at=?1,updated_at=?1
              WHERE session_id=?2 AND state='attention_required'

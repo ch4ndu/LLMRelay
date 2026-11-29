@@ -50,12 +50,15 @@ at dispatch. Managed agent processes and their descendants cannot use that
 bridge. Pairing captures a separate exact cmux process generation; it does not
 weaken foreground ancestry checks or grant access through cmux's endpoint policy.
 
-Browser opening issues a single-use, 60-second pending credential. A new pending
-credential preserves existing browser cookies. The background service does not
-print credentials, and the browser immediately removes sign-in and navigation
-metadata from the fragment, including failed exchanges. Notification activation
-must pass both native and authenticated browser checks for the same immutable
-attention episode. It grants navigation only, never workflow authority.
+Browser opening issues a single-use, 60-second pending credential and, on macOS,
+hands the URL to Launch Services in-process (`LSOpenCFURLRef`) rather than
+passing the bootstrap secret through a child-process command line (`argv`) or a
+temporary file. A new pending credential preserves existing browser sessions.
+The background service does not print credentials, and the browser immediately
+removes sign-in and navigation metadata from the fragment, including failed
+exchanges. Notification activation must pass both native and authenticated
+browser checks for the same immutable attention episode. It grants navigation
+only, never workflow authority.
 
 Service installation uses private per-user owned files, exact generation records
 and instance/lifecycle locking. Cleanup requires positive process quiescence,
@@ -95,15 +98,24 @@ otherwise unchanged ordinary resume binding.
 ## Recovery and decision authority
 
 Each service data directory uses its own browser-session cookie name, derived
-from its canonical instance path. Two services on the same hostname can therefore
-keep independent logins even though browser cookies do not distinguish ports.
-The name is not a secret or an authorization token: its value is still checked
-against that service's boot-specific session secret. The old generic cookie and
-another instance's cookie do not authenticate the service. Host and Origin
-validation, HttpOnly, SameSite and cookie-path restrictions remain required.
+from its canonical instance path, paired with a 32-byte per-session API token
+returned by `POST /api/bootstrap` and sent via `X-LLMRelay-Session` (plus a
+companion non-HttpOnly `llmrelay_sid_*` cookie holding only an opaque pair tag,
+never a secret or credential, so same-origin tabs always match the browser's
+active `HttpOnly` cookie with its paired token). Because browser cookies do not
+distinguish loopback ports, operational `/api/*`, `/api/protocol`, and
+`/api/health` routes require the exact issued `(cookie, X-LLMRelay-Session)`
+pair rather than cookie-only authentication; the frontend stores the paired
+record atomically in origin-scoped `localStorage` and leaves it untouched on
+`401` so a delayed refusal in one tab cannot erase a fresh sign-in in another
+tab. Host and exact `(scheme, host, port)` Origin validation,
+duplicate/non-UTF-8 header rejection, `HttpOnly`, `SameSite=Strict`,
+cookie-path restrictions, and `Cache-Control: no-store` /
+`X-Content-Type-Options: nosniff` / `Referrer-Policy: no-referrer` API headers
+remain required.
 
-Dashboard state waits use the same browser cookie, Host and Origin checks as
-ordinary state reads. Their service-identity/revision cursor is presentation
+Dashboard state waits use the same paired browser session, Host and Origin
+checks as ordinary state reads. Their service-identity/revision cursor is presentation
 metadata, not approval or execution authority. Responses use the existing
 redacted state projection. Waits are capped at 64; backing database reads retain
 their capacity slot after cancellation until the read finishes. Shutdown closes
@@ -255,9 +267,12 @@ provided by this milestone.
 
 Restoring a snapshot invalidates old credentials, permission rules and launch/
 resume authority before service execution becomes available. A durable hold
-survives restarts until verified reconciliation and explicit offline release.
-Missing inventory requires positive OS reboot evidence, never operator assertion.
-Release preserves paused work. See [database operations](OPERATIONS.md#database-restore-points).
+survives restarts until verified reconciliation and explicit offline release;
+restored provider-validation sessions require explicit offline settlement via
+`llmrelay database settle-provider-validation --record-id <ID>` after verified
+process quiescence and never accept model proof. Missing inventory requires
+positive OS reboot evidence, never operator assertion. Release preserves paused
+work. See [database operations](OPERATIONS.md#database-restore-points).
 
 ## Bundled provider compatibility
 

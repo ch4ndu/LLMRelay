@@ -1,10 +1,10 @@
 import { KnowledgeSelector } from "./KnowledgeSelector";
 import { KnowledgeManifestDetail, SaveKnowledgeSource } from "./Knowledge";
 import type { KnowledgeConfirmation, KnowledgeConversationOperation, KnowledgePreviewRequest, KnowledgeSelection } from "../types";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   conversationMutate, conversationMutationIsCurrent,
-  conversationRead, knowledgeRead, operationId, prepareConversationMutation,
+  conversationRead, conversationReadWithEpoch, isInstanceSwitchRefusal, knowledgeRead, operationId, prepareConversationMutation,
 } from "../api";
 import type {
   ConversationAttentionTarget, ConversationPromotion, ConversationAdmission, ConversationDetail, ConversationEvent, ConversationMessages,
@@ -103,26 +103,26 @@ function submittedMessage(request: ConversationMutation) {
 }
 
 export function ConversationWorkspace(props: ConversationWorkspaceProps) {
-  const [identity, setIdentity] = useState<ConversationWorkspaceIdentity>();
+  const [workspace, setWorkspace] = useState<{ identity: ConversationWorkspaceIdentity; epoch: number }>();
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
   useEffect(() => {
     let abandoned = false;
-    setIdentity(undefined); setError("");
-    void conversationRead({ action: "workspace_identity", project_id: props.projectId }).then((result) => {
+    setWorkspace(undefined); setError("");
+    void conversationReadWithEpoch({ action: "workspace_identity", project_id: props.projectId }).then((result) => {
       if (abandoned) return;
-      if (result.project_id !== props.projectId) throw new Error("The service returned another project's workspace identity. Reload before continuing.");
-      setIdentity(result);
+      if (result.value.project_id !== props.projectId) throw new Error("The service returned another project's workspace identity. Reload before continuing.");
+      setWorkspace({ identity: result.value, epoch: result.epoch });
     }).catch((cause: unknown) => { if (!abandoned) setError(errorText(cause)); });
     return () => { abandoned = true; };
   }, [props.projectId, retry]);
-  if (!identity || identity.project_id !== props.projectId) return <section className="panel" data-attention-target={props.target ? `conversation:${props.target.conversation_id}` : undefined} tabIndex={-1}><h1>Conversations</h1>
+  if (!workspace || workspace.identity.project_id !== props.projectId) return <section className="panel" data-attention-target={props.target ? `conversation:${props.target.conversation_id}` : undefined} tabIndex={-1}><h1>Conversations</h1>
     {error ? <><ErrorNotice error={error} /><button onClick={() => setRetry((value) => value + 1)}>Retry opening conversations</button></> : <p role="status">Looking up saved requests for this project…</p>}
   </section>;
-  return <ProjectConversationWorkspace key={`${identity.storage_scope}:${identity.project_id}`} {...props} storageScope={identity.storage_scope} />;
+  return <ProjectConversationWorkspace key={`${workspace.identity.storage_scope}:${workspace.identity.project_id}`} {...props} storageScope={workspace.identity.storage_scope} workspaceEpoch={workspace.epoch} />;
 }
 
-function ProjectConversationWorkspace({ projectId, storageScope, revision, execution, onOpenSetup, onOpenProviders, onPromote, target, targetCurrent = true, onLeaveTarget, sourceConversationId }: ConversationWorkspaceProps & { storageScope: string }) {
+function ProjectConversationWorkspace({ projectId, storageScope, workspaceEpoch, revision, execution, onOpenSetup, onOpenProviders, onPromote, target, targetCurrent = true, onLeaveTarget, sourceConversationId }: ConversationWorkspaceProps & { storageScope: string; workspaceEpoch: number }) {
   const scope = `${encodeURIComponent(storageScope)}.${encodeURIComponent(projectId)}`;
   const preference = `agenticjira.conversation.${scope}`;
   // One project-wide slot also fences unknown Starts and setup actions which do
@@ -136,6 +136,9 @@ function ProjectConversationWorkspace({ projectId, storageScope, revision, execu
   const [cursors, setCursors] = useState<{ list: string | null; profiles: string | null; admissions: string | null }>({ list: null, profiles: null, admissions: null });
   const [detail, setDetail] = useState<ConversationDetail>();
   const [messages, setMessages] = useState<ConversationMessages>();
+  const events = detail?.events;
+  const history = useMemo(() => historyEntries(messages, events ?? []), [messages, events]);
+  const messagesById = useMemo(() => new Map(messages?.messages.map((message) => [message.id, message])), [messages]);
   const [journal, setJournal] = useState<Journal>();
   const [recoveryJournal, setRecoveryJournal] = useState<Journal>();
   const [retained, setRetained] = useState<Journal[]>([]);
@@ -191,11 +194,18 @@ function ProjectConversationWorkspace({ projectId, storageScope, revision, execu
   const cache = useRef<{ id: string; events: ConversationEvent[]; after: number }>({ id: "", events: [], after: 0 });
   const loadedPages = useRef({ list: 1, profiles: 1, admissions: 1 });
   const slot = (request: ConversationMutation) => request.action === "reconcile" ? `${journalKey}.reconcile` : journalKey;
-  const choose = (id: string) => { setSourceSelection({}); setMessages(undefined); setSelected(id); savePreference(preference, id || undefined); setError(""); setNotice(""); };
+  const choose = (id: string) => {
+    setSourceSelection({});
+    if (id !== currentSelection.current) setMessages(undefined);
+    setSelected(id);
+    savePreference(preference, id || undefined);
+    setError("");
+    setNotice("");
+  };
   useEffect(() => {
     const id = target?.conversation_id || sourceConversationId;
     if (id) choose(id);
-  }, [target, sourceConversationId]);
+  }, [target?.conversation_id, target?.generation, target?.request_id, target?.turn_id, target?.operation_id, sourceConversationId]);
   const requireNoLegacyJournal = () => {
     const prefix = "llmrelay.conversation.request.";
     const suffix = `.${encodeURIComponent(projectId)}`;
@@ -256,60 +266,67 @@ function ProjectConversationWorkspace({ projectId, storageScope, revision, execu
     for (const key of [journalKey, `${journalKey}.reconcile`]) {
       try {
         const saved = readJournal(key);
-        if (saved) void checkOutcome(saved).catch((cause: unknown) => { if (mounted.current) setError(errorText(cause)); });
+        if (saved) void checkOutcome(saved, workspaceEpoch).catch((cause: unknown) => { if (mounted.current) setError(errorText(cause)); });
       } catch (cause) { setJournalError(errorText(cause)); }
     }
     const changed = (event: StorageEvent) => { if (event.key?.startsWith("llmrelay.conversation.request.") || event.key === null) syncJournal(); };
     window.addEventListener("storage", changed);
     return () => { mounted.current = false; lifetime.current.abort(); window.removeEventListener("storage", changed); };
-  }, [journalKey]);
+  }, [journalKey, workspaceEpoch]);
 
   useEffect(() => {
-    let abandoned = false;
+    const controller = new AbortController();
+    const { signal } = controller;
     void Promise.all([
-      readDiscoveryPages((cursor) => conversationRead({ action: "list", project_id: projectId, cursor }), loadedPages.current.list, () => abandoned),
-      readDiscoveryPages((cursor) => conversationRead({ action: "profiles", project_id: projectId, cursor }), loadedPages.current.profiles, () => abandoned),
-      readDiscoveryPages((cursor) => conversationRead({ action: "admissions", project_id: projectId, cursor }), loadedPages.current.admissions, () => abandoned),
+      readDiscoveryPages((cursor) => conversationRead({ action: "list", project_id: projectId, cursor }, undefined, signal), loadedPages.current.list, signal),
+      readDiscoveryPages((cursor) => conversationRead({ action: "profiles", project_id: projectId, cursor }, undefined, signal), loadedPages.current.profiles, signal),
+      readDiscoveryPages((cursor) => conversationRead({ action: "admissions", project_id: projectId, cursor }, undefined, signal), loadedPages.current.admissions, signal),
     ]).then(([list, saved, recorded]) => {
-      if (abandoned) return;
+      if (signal.aborted) return;
       if (list.items.some((item) => item.project_id !== projectId) || saved.items.some((item) => item.project_id !== projectId)) throw new Error("The service returned a conversation from another project. Reload before continuing.");
       setConversations((previous) => merge(previous, list.items));
       setProfiles((previous) => merge(previous, saved.items));
       setAdmissions((previous) => merge(previous, recorded.items));
       setCursors({ list: list.next_cursor, profiles: saved.next_cursor, admissions: recorded.next_cursor });
-    }).catch((cause: unknown) => { if (!abandoned) setError(errorText(cause)); });
-    return () => { abandoned = true; };
+    }).catch((cause: unknown) => { if (!signal.aborted) setError(errorText(cause)); });
+    return () => controller.abort();
   }, [projectId, revision, refresh]);
 
   useEffect(() => {
-    let abandoned = false;
+    const controller = new AbortController();
+    const { signal } = controller;
     if (!selected) { setDetail(undefined); setMessages(undefined); setLoading(false); cache.current = { id: "", events: [], after: 0 }; return; }
     setLoading(true);
     setDetail((previous) => previous?.conversation.id === selected ? previous : undefined);
     void (async () => {
-      const assembled = await conversationRead({ action: "messages", project_id: projectId, conversation_id: selected });
-      if (abandoned) return;
+      const assembled = await conversationRead({ action: "messages", project_id: projectId, conversation_id: selected }, undefined, signal);
+      if (signal.aborted) return;
       if (assembled.messages.some((message) => message.source.conversation_id !== selected)) throw new Error("The recorded messages belong to another conversation. Sending is blocked until ownership is confirmed.");
       let saved = cache.current.id === selected ? cache.current : { id: selected, events: [], after: 0 };
       let latest: ConversationDetail | undefined;
       // Capture the Messages watermark once. 82 pages cover the backend's 4096
       // event cap; new events cannot keep this refresh running indefinitely.
       for (let page = 0; page < 82; page += 1) {
-        latest = await conversationRead({ action: "detail", project_id: projectId, conversation_id: selected, after: saved.after });
-        if (abandoned) return;
+        latest = await conversationRead({ action: "detail", project_id: projectId, conversation_id: selected, after: saved.after }, undefined, signal);
+        if (signal.aborted) return;
         if (latest.conversation.project_id !== projectId || latest.conversation.id !== selected) throw new Error("This conversation does not belong to the selected project. Choose a conversation explicitly.");
-        saved = { id: selected, events: Array.from(new Map([...saved.events, ...latest.events].map((event) => [event.sequence, event])).values()).sort((a, b) => a.sequence - b.sequence), after: latest.next_after };
+        if (latest.events.length) {
+          const events = new Map([...saved.events, ...latest.events].map((event) => [event.sequence, event]));
+          saved = { id: selected, events: [...events.values()].sort((a, b) => a.sequence - b.sequence), after: latest.next_after };
+        } else if (latest.next_after !== saved.after) {
+          saved = { ...saved, after: latest.next_after };
+        }
         if (!latest.has_more || saved.after >= assembled.through_sequence) break;
       }
-      if (!abandoned && latest) {
+      if (!signal.aborted && latest) {
         cache.current = saved;
         setDetail({ ...latest, events: saved.events }); setMessages(assembled);
         const latestAdmission = latest.admission;
         setAdmissions((previous) => merge(previous, [latestAdmission]));
       }
-    })().catch((cause: unknown) => { if (!abandoned) { setDetail(undefined); setError(errorText(cause)); } })
-      .finally(() => { if (!abandoned) setLoading(false); });
-    return () => { abandoned = true; };
+    })().catch((cause: unknown) => { if (!signal.aborted) { setDetail(undefined); setError(errorText(cause)); } })
+      .finally(() => { if (!signal.aborted) setLoading(false); });
+    return () => controller.abort();
   }, [projectId, selected, revision, refresh]);
 
   async function more(kind: "list" | "profiles" | "admissions") {
@@ -343,15 +360,15 @@ function ProjectConversationWorkspace({ projectId, storageScope, revision, execu
     });
     if (mounted.current) syncJournal();
   }
-  async function receiptFor(original: Journal): Promise<ConversationReceipt> {
+  async function receiptFor(original: Journal, epoch: number): Promise<ConversationReceipt> {
     if (await requestHash(original.request) !== original.hash) throw new Error("The saved request hash does not match. Retain the original request for inspection.");
     if (original.request.action === "create_profile" && original.request.input.project_id !== projectId) throw new Error("The retained profile belongs to another project.");
-    const receipt = await conversationRead({ action: "receipt", project_id: projectId, operation_id: original.id, original_request: original.request, request_hash: original.hash });
+    const receipt = await conversationRead({ action: "receipt", project_id: projectId, operation_id: original.id, original_request: original.request, request_hash: original.hash }, epoch);
     if (receipt.operation_id !== original.id || receipt.request_hash !== original.hash) throw new Error("The returned receipt does not match this request.");
     return receipt;
   }
-  async function checkOutcome(original: Journal) {
-    const receipt = await receiptFor(original);
+  async function checkOutcome(original: Journal, epoch: number) {
+    const receipt = await receiptFor(original, epoch);
     const success = settledReceipt(receipt, original.request);
     // Only a backend receipt with failed/refused state proves nondelivery.
     // Browser status and other failed/unknown states cannot release the fence.
@@ -366,22 +383,24 @@ function ProjectConversationWorkspace({ projectId, storageScope, revision, execu
     }
     return receipt;
   }
-  async function deliver(original: Journal) {
+  async function deliver(original: Journal, mutationEpoch: number) {
     let result: ConversationMutationResult;
     try {
-      result = await conversationMutate(original.request);
+      result = await conversationMutate(original.request, mutationEpoch);
     } catch (cause) {
       // A backend error can occur after reservation. Its receipt takes precedence
       // over HTTP status; a network error never proves nondelivery.
-      const receipt = await receiptFor(original).catch(() => undefined);
-      if (receipt?.found) { await checkOutcome(original); throw cause; }
+      if (!isInstanceSwitchRefusal(cause)) {
+        const receipt = await receiptFor(original, mutationEpoch).catch(() => undefined);
+        if (receipt?.found) { await checkOutcome(original, mutationEpoch); throw cause; }
+      }
       await updateJournal(original, (saved) => ({ ...saved, status: "unknown" }));
       throw cause;
     }
     await updateJournal(original, (saved) => ({ ...saved, status: "unknown", conversation: result.conversation_id || saved.conversation }));
     const savedProfile = result.profile;
     if (mounted.current && savedProfile?.project_id === projectId) setProfiles((previous) => merge(previous, [savedProfile]));
-    await checkOutcome(original);
+    await checkOutcome(original, mutationEpoch);
   }
   async function send(request: ConversationMutation) {
     const selectionAtSend = selected;
@@ -389,7 +408,7 @@ function ProjectConversationWorkspace({ projectId, storageScope, revision, execu
     const draft = message && drafts.get(message.draftKey);
     setBusy(true); setError(""); setNotice("");
     try {
-      await prepareConversationMutation(request);
+      const mutationEpoch = await prepareConversationMutation(request, workspaceEpoch);
       const original: Journal = { id: mutationId(request), body: JSON.stringify(request), hash: await requestHash(request), conversation: "conversation_id" in request ? request.conversation_id : request.action === "with_knowledge" && "conversation_id" in request.operation ? request.operation.conversation_id : null, status: "published", request };
       if (!mounted.current) return;
       const fresh = await withStorageLock(journalKey, () => {
@@ -411,7 +430,7 @@ function ProjectConversationWorkspace({ projectId, storageScope, revision, execu
       if (message && currentSelection.current === selectionAtSend) {
         setKnowledgeSelection([]); setKnowledgeConfirmation(undefined); setKnowledgeConsumer(undefined); setKnowledgeGeneration((value) => value + 1);
       }
-      await deliver(original);
+      await deliver(original, mutationEpoch);
     } catch (cause) { if (mounted.current && currentSelection.current === selectionAtSend) setError(errorText(cause)); }
     finally { if (mounted.current) { setBusy(false); syncJournal(); setRefresh((value) => value + 1); } }
   }
@@ -421,7 +440,7 @@ function ProjectConversationWorkspace({ projectId, storageScope, revision, execu
     try {
       const existing = knowledgeConsumer?.consumer.kind === "conversation" ? knowledgeConsumer.consumer.operation : undefined;
       const candidate: KnowledgeConversationOperation = action === "start" ? { action, operation_id: existing?.action === action ? existing.operation_id : operationId(), admission_id: admissionId, input } : action === "submit" ? { action, operation_id: existing?.action === action ? existing.operation_id : operationId(), conversation_id: selected, input } : { action, operation_id: existing?.action === action ? existing.operation_id : operationId(), conversation_id: selected, expected_turn_id: detail?.conversation.active_turn_id || "", input };
-      await prepareConversationMutation(candidate);
+      await prepareConversationMutation(candidate, workspaceEpoch);
       const consumer = action === "start" ? undefined : await knowledgeRead(projectId, { kind: "conversation_consumer", conversation_id: selected });
       if (!mounted.current || epoch !== knowledgeEpoch.current || before !== knowledgeLive.current) return;
       if (consumer && (!consumer.binding_valid || (action === "steer" && candidate.action === "steer" && candidate.expected_turn_id !== consumer.active_turn_id))) throw new Error("The conversation changed. Refresh and prepare the operation again.");
@@ -446,6 +465,7 @@ function ProjectConversationWorkspace({ projectId, storageScope, revision, execu
     const selectionBefore = knowledgeDispatchIdentity.current;
     try {
       if (action !== "start") {
+        await prepareConversationMutation(consumer.consumer.operation, workspaceEpoch);
         const currentConsumer = await knowledgeRead(projectId, { kind: "conversation_consumer", conversation_id: selected });
         if (currentConsumer.expected_consumer_version !== confirmed.request.expected_consumer_version) { setKnowledgeConfirmation(undefined); setKnowledgeConsumer(undefined); throw new Error("The conversation changed. Prepare, preview and confirm again; nothing new was sent."); }
       }
@@ -455,7 +475,7 @@ function ProjectConversationWorkspace({ projectId, storageScope, revision, execu
   }
   async function inspectPending(original: Journal) {
     setBusy(true); setError("");
-    try { await checkOutcome(original); }
+    try { await checkOutcome(original, workspaceEpoch); }
     catch (cause) { if (mounted.current) setError(errorText(cause)); }
     finally { if (mounted.current) setBusy(false); }
   }
@@ -463,13 +483,13 @@ function ProjectConversationWorkspace({ projectId, storageScope, revision, execu
     setBusy(true); setError("");
     try {
       // Saved browser evidence never authorizes moving the active fence.
-      const receipt = await receiptFor(original);
+      const receipt = await receiptFor(original, workspaceEpoch);
       if (!receipt.found || receipt.delivery_state !== "unknown" || !receipt.conversation_id ||
         !receipt.generation || !receipt.retained_uncertainty_session_id ||
         (original.conversation && original.conversation !== receipt.conversation_id)) {
         throw new Error("The service has not confirmed safe separation for this exact uncertain request. Reconcile process state and check again.");
       }
-      const owned = await conversationRead({ action: "detail", project_id: projectId, conversation_id: receipt.conversation_id, after: 0 });
+      const owned = await conversationRead({ action: "detail", project_id: projectId, conversation_id: receipt.conversation_id, after: 0 }, workspaceEpoch);
       const current = owned.conversation;
       if (current.project_id !== projectId || current.id !== receipt.conversation_id ||
         current.generation !== receipt.generation || current.session_id !== receipt.retained_uncertainty_session_id ||
@@ -507,11 +527,11 @@ function ProjectConversationWorkspace({ projectId, storageScope, revision, execu
     const selectionAtRelease = selected;
     setBusy(true);
     try {
-      const receipt = await receiptFor(original);
+      const receipt = await receiptFor(original, workspaceEpoch);
       const refused = receipt.found && receipt.state === "refused" && receipt.delivery_state === "failed";
       if (!refused && !settledReceipt(receipt, original.request)) throw new Error("The request is not safely resolved. Keep it and check its outcome.");
       if (receipt?.conversation_id) {
-        const owned = await conversationRead({ action: "detail", project_id: projectId, conversation_id: receipt.conversation_id, after: 0 });
+        const owned = await conversationRead({ action: "detail", project_id: projectId, conversation_id: receipt.conversation_id, after: 0 }, workspaceEpoch);
         if (!mounted.current) return;
         if (owned.conversation.project_id !== projectId || owned.conversation.id !== receipt.conversation_id) throw new Error("Conversation ownership could not be confirmed.");
         // Persist the eventual Start mapping before removing the project fence.
@@ -533,7 +553,7 @@ function ProjectConversationWorkspace({ projectId, storageScope, revision, execu
     if (!journal || !["create_profile", "prepare", "activate"].includes(journal.request.action)) return;
     setBusy(true);
     try {
-      await prepareConversationMutation(journal.request);
+      const mutationEpoch = await prepareConversationMutation(journal.request, workspaceEpoch);
       if (await requestHash(journal.request) !== journal.hash) throw new Error("The original request hash does not match.");
       const claimed = await withStorageLock(journalKey, () => {
         requireNoLegacyJournal();
@@ -544,7 +564,7 @@ function ProjectConversationWorkspace({ projectId, storageScope, revision, execu
       }, lifetime.current.signal);
       if (!claimed) throw new Error("Another window owns this request. Check its outcome.");
       if (!mounted.current) return;
-      await deliver(journal);
+      await deliver(journal, mutationEpoch);
     } catch (cause) { if (mounted.current) setError(errorText(cause)); }
     finally { if (mounted.current) { setBusy(false); syncJournal(); } }
   }
@@ -603,8 +623,8 @@ function ProjectConversationWorkspace({ projectId, storageScope, revision, execu
           <details><summary>Session and admission details</summary><p>Generation: {current.generation} · Session: {current.session_id || "none"} · Active turn: {current.active_turn_id || "none"} · Reservation: {current.reservation_state || "none"} · Binding: {current.binding_valid ? "valid" : "history only"}</p><p>Admission recorded as {detail.admission.recorded_state}; this is not a live readiness guarantee.</p></details>
           {(!current.binding_valid || detail.unresolved_operation || current.state === "recovery_required") && <p role="status">Recovery is required or a control is unresolved. Check the saved request and refresh. Reconcile only checks recorded process quiescence; Resume requires unchanged identity and confirmed history. A history-only conversation cannot resume.</p>}
           <ol className="conversation-history" aria-label="Recorded messages and tool summaries">
-            {historyEntries(messages, detail.events).map((entry) => {
-              const message = messages?.messages.find((item) => item.id === entry.id);
+            {history.map((entry) => {
+              const message = messagesById.get(entry.id);
               return <li key={entry.id}><strong>{entry.label}</strong><p>{entry.text}</p>{entry.incomplete && <small>Visible history; unavailable as a completed source message.</small>}
                 {message?.selectable && <SaveKnowledgeSource projectId={projectId} source={{ kind: "conversation", source: { conversation_id: current.id, messages: [{ message_id: message.id, content_hash: message.content_hash }] } }} title={message.source.kind === "user" ? "Conversation user statement" : "Conversation finding"} />}
               </li>;
@@ -675,14 +695,15 @@ function ProjectConversationWorkspace({ projectId, storageScope, revision, execu
 }
 
 function merge<T extends { id: string }>(previous: T[], incoming: T[]): T[] {
+  if (!incoming.length) return previous;
   return Array.from(new Map([...previous, ...incoming].map((item) => [item.id, item])).values());
 }
 const qualifiedProfile = (profile: ConversationProfile) => profile.model === "gpt-6.1-sol" && profile.effort === "medium";
-async function readDiscoveryPages<T>(read: (cursor: string | null) => Promise<ConversationPage<T>>, pageBudget: number, abandoned: () => boolean): Promise<ConversationPage<T>> {
+async function readDiscoveryPages<T>(read: (cursor: string | null) => Promise<ConversationPage<T>>, pageBudget: number, signal: AbortSignal): Promise<ConversationPage<T>> {
   const items: T[] = [];
   let cursor: string | null = null;
   for (let page = 0; page < pageBudget; page += 1) {
-    if (abandoned()) break;
+    if (signal.aborted) break;
     const result = await read(cursor);
     items.push(...result.items);
     cursor = result.next_cursor;

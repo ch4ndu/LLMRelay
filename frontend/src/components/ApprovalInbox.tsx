@@ -1,7 +1,10 @@
+import { createPortal } from "react-dom";
 import { ErrorNotice, TechnicalDetails } from "./ErrorNotice";
-import { type RefObject, useEffect, useMemo, useRef, useState } from "react";
+import { type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ApiError,
+  assertMutationEpoch,
+  captureMutationEpoch,
   command,
   permissionCoverage,
   reuseOperationIdentity,
@@ -236,7 +239,9 @@ export function ApprovalInbox(
   );
   const [preview, setPreview] = useState<PermissionRequest>();
   const [scope, setScope] = useState<Scope>("session");
-  const [busy, setBusy] = useState("");
+  const [busy, setBusy] = useState<Set<string>>(() => new Set());
+  const inFlight = useRef(new Set<string>());
+  const scopeOpener = useRef<HTMLButtonElement>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const inbox = useRef<HTMLElement>(null);
@@ -247,12 +252,25 @@ export function ApprovalInbox(
     return () => controller.abort();
   }, []);
 
+  const begin = (key: string) => {
+    if (inFlight.current.has(key)) return false;
+    inFlight.current.add(key);
+    setBusy(new Set(inFlight.current));
+    return true;
+  };
+  const end = (key: string, signal: AbortSignal) => {
+    inFlight.current.delete(key);
+    if (!signal.aborted) setBusy(new Set(inFlight.current));
+  };
+
   const execute = async (
     key: string,
     body: Record<string, unknown>,
     signal: AbortSignal,
   ) => {
+    const mutationEpoch = captureMutationEpoch();
     const published = await withStorageLock(operationStorageKey, () => {
+      assertMutationEpoch(mutationEpoch);
       const journal = readApprovalJournal();
       const previous = journal.get(key);
       const { id, request } = reuseOperationIdentity(previous, body);
@@ -275,7 +293,7 @@ export function ApprovalInbox(
       await command({
         ...published.request,
         operation_id: published.identity.id,
-      } as never);
+      } as never, false, mutationEpoch);
     } catch (cause) {
       // A refused replay cannot resolve the earlier request's unknown outcome.
       if (!published.unresolvedReplay &&
@@ -307,11 +325,12 @@ export function ApprovalInbox(
     lifetime?: Scope,
   ) => {
     const signal = mountLifetime.current.signal;
-    setBusy(request.id);
+    const key = `permission:${request.id}`;
+    if (!begin(key)) return;
     setError("");
     setNotice("");
     try {
-      const completed = await execute(`permission:${request.id}`, {
+      const completed = await execute(key, {
         kind: "decide_permission",
         request_id: request.id,
         expected_revision: request.revision,
@@ -320,7 +339,7 @@ export function ApprovalInbox(
         reason: "",
       }, signal);
       if (!completed || signal.aborted) return;
-      setPreview(undefined);
+      setPreview((current) => current?.id === request.id ? undefined : current);
       onChanged();
     } catch (cause) {
       if (signal.aborted) return;
@@ -337,17 +356,18 @@ export function ApprovalInbox(
         setError(cause instanceof Error ? cause.message : String(cause));
       }
     } finally {
-      if (!signal.aborted) setBusy("");
+      end(key, signal);
     }
   };
 
   const revoke = async (id: string, revision: number) => {
     const signal = mountLifetime.current.signal;
-    setBusy(id);
+    const key = `permission-rule:${id}`;
+    if (!begin(key)) return;
     setError("");
     setNotice("");
     try {
-      const completed = await execute(`permission-rule:${id}`, {
+      const completed = await execute(key, {
         kind: "revoke_permission_rule",
         rule_id: id,
         expected_revision: revision,
@@ -368,7 +388,7 @@ export function ApprovalInbox(
           : String(cause),
       );
     } finally {
-      if (!signal.aborted) setBusy("");
+      end(key, signal);
     }
   };
 
@@ -378,11 +398,12 @@ export function ApprovalInbox(
     lifetime: "once" | "family",
   ) => {
     const signal = mountLifetime.current.signal;
-    setBusy(selection.check_id);
+    const key = `check:${selection.attempt_id}:${selection.check_id}`;
+    if (!begin(key)) return;
     setError("");
     setNotice("");
     try {
-      const completed = await execute(`check:${selection.attempt_id}:${selection.check_id}`, {
+      const completed = await execute(key, {
         kind: "trip",
         action: "authorize_check",
         attempt_id: selection.attempt_id,
@@ -406,17 +427,18 @@ export function ApprovalInbox(
           : String(cause),
       );
     } finally {
-      if (!signal.aborted) setBusy("");
+      end(key, signal);
     }
   };
 
   const revokeCheck = async (id: string, revision: number) => {
     const signal = mountLifetime.current.signal;
-    setBusy(id);
+    const key = `check-rule:${id}`;
+    if (!begin(key)) return;
     setError("");
     setNotice("");
     try {
-      const completed = await execute(`check-rule:${id}`, {
+      const completed = await execute(key, {
         kind: "trip",
         action: "revoke_check_permission_rule",
         rule_id: id,
@@ -434,7 +456,7 @@ export function ApprovalInbox(
           : cause instanceof Error ? cause.message : String(cause),
       );
     } finally {
-      if (!signal.aborted) setBusy("");
+      end(key, signal);
     }
   };
 
@@ -492,8 +514,8 @@ export function ApprovalInbox(
             )}
             <ServiceCheckPermissionActions
               selection={selection}
-              busy={busy === selection.check_id ||
-                busy === selection.authorization.matching_rule?.id}
+              busy={busy.has(`check:${selection.attempt_id}:${selection.check_id}`) ||
+                busy.has(`check-rule:${selection.authorization.matching_rule?.id}`)}
               onDecision={(decision, lifetime) =>
                 decideCheck(selection, decision, lifetime)}
               onRevoke={revokeCheck}
@@ -506,12 +528,13 @@ export function ApprovalInbox(
           key={request.id}
           request={request}
           subject={subject(request)}
-          busy={busy === request.id}
+          busy={busy.has(`permission:${request.id}`)}
           onOpenTask={taskFor(request.task_id)
             ? () => onSelect(taskFor(request.task_id)!, request.session_id)
             : undefined}
           onDecide={(decision) => decide(request, decision)}
-          onAlways={() => {
+          onAlways={(opener) => {
+            scopeOpener.current = opener;
             setScope(request.family_preview?.project ? "project" : "session");
             setPreview(request);
           }}
@@ -620,7 +643,7 @@ export function ApprovalInbox(
               </small>
               {!rule.revoked_at && (
                 <button
-                  disabled={busy === rule.id}
+                  disabled={busy.has(`permission-rule:${rule.id}`)}
                   onClick={() => revoke(rule.id, rule.revision)}
                 >
                   Revoke
@@ -638,7 +661,8 @@ export function ApprovalInbox(
           request={preview}
           scope={scope}
           preview={selectedPreview}
-          busy={busy === preview.id}
+          busy={busy.has(`permission:${preview.id}`)}
+          opener={scopeOpener}
           restoreFallback={inbox}
           onScope={setScope}
           onCancel={() => setPreview(undefined)}
@@ -656,7 +680,7 @@ function PermissionRequestCard(
     busy: boolean;
     onOpenTask?: () => void;
     onDecide: (decision: "approve_once" | "deny") => void;
-    onAlways: () => void;
+    onAlways: (opener: HTMLButtonElement) => void;
   },
 ) {
   const isPending = request.actionable;
@@ -701,7 +725,7 @@ function PermissionRequestCard(
             disabled={busy ||
               (!request.family_preview?.project &&
                 !request.family_preview?.session)}
-            onClick={onAlways}
+            onClick={(event) => onAlways(event.currentTarget)}
           >
             Always approve matching actions
           </button>
@@ -873,11 +897,12 @@ const nativeResolutionLabel: Record<
 };
 
 function ScopeDialog(
-  { request, scope, preview, busy, restoreFallback, onScope, onCancel, onConfirm }: {
+  { request, scope, preview, busy, opener, restoreFallback, onScope, onCancel, onConfirm }: {
     request: PermissionRequest;
     scope: Scope;
     preview: PermissionScopePreview;
     busy: boolean;
+    opener: RefObject<HTMLButtonElement | null>;
     restoreFallback: RefObject<HTMLElement | null>;
     onScope: (scope: Scope) => void;
     onCancel: () => void;
@@ -886,7 +911,17 @@ function ScopeDialog(
 ) {
   const dialog = useRef<HTMLElement>(null);
   const lifetime = useRef<HTMLSelectElement>(null);
-  const trapTab = useDialogFocus(dialog, lifetime, onCancel, undefined, restoreFallback);
+  useLayoutEffect(() => {
+    const main = opener.current?.closest("main");
+    const background = new Set(document.querySelectorAll<HTMLElement>("[data-dashboard-background]"));
+    if (main) background.add(main);
+    const changed = [...background].filter((element) => !element.hasAttribute("inert"));
+    for (const element of changed) element.setAttribute("inert", "");
+    return () => {
+      for (const element of changed) element.removeAttribute("inert");
+    };
+  }, [opener]);
+  const trapTab = useDialogFocus(dialog, lifetime, onCancel, opener, restoreFallback);
   const [sample, setSample] = useState(request.command_display || "");
   const [coverage, setCoverage] = useState<
     import("../types").PermissionCoveragePreview
@@ -930,7 +965,7 @@ function ScopeDialog(
       ) setSampleError(cause instanceof Error ? cause.message : String(cause));
     }
   };
-  return (
+  return createPortal(
     <div className="modal-backdrop" role="presentation">
       <section
         className="modal permission-preview"
@@ -1035,6 +1070,7 @@ function ScopeDialog(
           <p>Request {request.id}</p>
         </TechnicalDetails>
       </section>
-    </div>
+    </div>,
+    document.body,
   );
 }

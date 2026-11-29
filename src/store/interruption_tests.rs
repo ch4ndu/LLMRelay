@@ -1,3 +1,4 @@
+use super::conversation::conversation_messages_in;
 use super::*;
 use crate::domain::Provider;
 use crate::{config::InstancePaths, database};
@@ -1192,8 +1193,33 @@ fn schema_49_stop_targets_reject_rebinding_duplicates_and_unrelated_attempts() {
     assert!(error.contains("occurrence attempt"), "{error}");
 }
 
+fn drop_schema_52_sql() -> String {
+    MIGRATION_052
+        .lines()
+        .filter_map(|line| {
+            let (kind, declaration) = line
+                .strip_prefix("CREATE INDEX IF NOT EXISTS ")
+                .map(|rest| ("INDEX", rest))
+                .or_else(|| {
+                    line.strip_prefix("CREATE TRIGGER ")
+                        .map(|rest| ("TRIGGER", rest))
+                })?;
+            let name = declaration.split_whitespace().next()?;
+            Some(format!("DROP {kind} IF EXISTS {name};"))
+        })
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        )
+}
+
 pub(super) fn prior_service_schema_sql(version: i64) -> String {
-    let drop_schema_51 = "DROP TABLE trip_integration_dispatch;";
+    let drop_schema_52 = drop_schema_52_sql();
+    if version == 51 {
+        return format!("{drop_schema_52} PRAGMA user_version=51;");
+    }
+    let drop_schema_51 = format!("{drop_schema_52} DROP TABLE trip_integration_dispatch;");
     if matches!(version, 49 | 50) {
         return format!("{drop_schema_51} PRAGMA user_version={version};");
     }
@@ -1649,6 +1675,169 @@ fn restorepoint_snapshots(paths: &InstancePaths) -> Vec<std::path::PathBuf> {
 }
 
 #[test]
+fn schema_52_service_upgrade_preserves_conversation_requests_and_revision() -> Result<()> {
+    let (paths, store) = restorepoint_fixture(51);
+    {
+        let connection = store.lock()?;
+        connection.execute_batch(
+            "INSERT INTO execution_config_revisions(id,project_id,revision,config_json,content_hash,approved_at,created_at)
+               VALUES('schema52-config','p',91,'{}','schema52','now','now');
+             INSERT INTO conversation_profiles(id,project_id,execution_config_revision_id,profile_json,profile_hash,created_at)
+               VALUES('schema52-profile','p','schema52-config','{}','schema52','now');
+             INSERT INTO conversation_admissions(id,profile_revision_id,identity_json,identity_hash,state,created_at,updated_at)
+               VALUES('schema52-admission','schema52-profile','{}','schema52','active','now','now');
+             INSERT INTO conversations(id,project_id,admission_id,identity_json,identity_hash,generation,native_thread_id,state,created_at,updated_at)
+               VALUES('schema52-conversation','p','schema52-admission','{}','schema52','g','thread','idle','now','now');
+             INSERT INTO conversation_requests VALUES(
+               'schema52-conversation','g','thread','turn','old-request','method','denied','now');",
+        )?;
+        assert_eq!(
+            connection.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
+            51
+        );
+    }
+    let before = read_state_revision(&*store.lock()?)?;
+    drop(store);
+    let upgraded = Store::open_service(&paths.database)?;
+    {
+        let connection = upgraded.lock()?;
+        assert_eq!(read_state_revision(&connection)?, before);
+        assert_eq!(
+            connection.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
+            52
+        );
+        assert_eq!(
+            connection.query_row(
+                "SELECT state FROM conversation_requests WHERE request_id='old-request'",
+                [],
+                |row| row.get::<_, String>(0),
+            )?,
+            "denied"
+        );
+        connection.execute(
+            "INSERT INTO conversation_requests VALUES(
+           'schema52-conversation','g','thread','turn','new-request','method','denied','now')",
+            [],
+        )?;
+        assert_eq!(read_state_revision(&connection)?, before + 1);
+        connection.execute(
+            "UPDATE conversation_requests SET state='acknowledged' WHERE request_id='new-request'",
+            [],
+        )?;
+        assert_eq!(read_state_revision(&connection)?, before + 2);
+        assert_eq!(
+            connection
+                .query_row("PRAGMA foreign_key_check", [], |_| Ok(()))
+                .optional()?,
+            None
+        );
+    }
+    drop(upgraded);
+    std::fs::remove_dir_all(paths.root)?;
+    Ok(())
+}
+
+#[test]
+fn schema_52_indexes_serve_runtime_and_history_queries() -> Result<()> {
+    let mut connection = Connection::open_in_memory()?;
+    migrate(&mut connection)?;
+    for (index, sql) in [
+        ("tasks_project_history", "SELECT id FROM tasks WHERE project_id='p' ORDER BY id"),
+        ("attempts_task_history", "SELECT id,created_at FROM attempts WHERE task_id='t' ORDER BY created_at,id"),
+        ("sessions_role_generation", "SELECT id FROM sessions WHERE role_generation_id='g'"),
+        ("hook_events_session_event", "SELECT COUNT(*) FROM hook_events WHERE session_id='s' AND event_name='UserPromptSubmit'"),
+        ("conversation_requests_recent", "SELECT generation,native_thread_id,native_turn_id,request_id,method,state FROM conversation_requests WHERE conversation_id='c' ORDER BY created_at DESC,generation,request_id LIMIT 50"),
+        ("conversation_events_turn", "SELECT payload_json FROM conversation_events WHERE conversation_id='c' AND generation='g' AND native_thread_id='thread' AND native_turn_id='turn' AND kind='turn_completed' ORDER BY sequence LIMIT 1"),
+        ("permission_requests_pending_session", "SELECT id FROM permission_requests WHERE state='pending' AND session_id='s'"),
+        ("role_generations_attempt_history", "SELECT id FROM role_generations WHERE attempt_id='a'"),
+    ] {
+        let mut statement = connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let plan = statement.query_map([], |row| row.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(plan.iter().any(|line| line.contains(index)), "{sql}: {plan:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn restore_holds_provider_validation_across_supported_schemas() {
+    for version in [38, 39, 43, 51, CURRENT_SCHEMA_VERSION] {
+        let (source, old) = if version == CURRENT_SCHEMA_VERSION {
+            let paths = restorepoint_paths();
+            let store = Store::open(&paths.database).unwrap();
+            (paths, store)
+        } else {
+            restorepoint_fixture(version)
+        };
+        if version >= 39 {
+            old.lock().unwrap().execute_batch(
+                "INSERT INTO provider_validation_batches(id,operation_id,request_hash,preview_hash,
+                     selection_json,max_fresh_calls,native_calls_authorized,state,created_at,updated_at)
+                 VALUES('batch','batch','req','preview','[]',1,1,'running','now','now');
+                 INSERT INTO provider_validation_invocations(id,batch_id,ordinal,provider,
+                     model,effort,evidence_key,state,created_at,updated_at)
+                 VALUES('invocation','batch',0,'codex','fixture','none','key','reserved','now','now');
+                 INSERT INTO sessions(id,provider,status,launch_config_json,executable_version,
+                     transcript_epoch,provider_validation_invocation_id,launch_state,created_at,updated_at)
+                 VALUES('provider-session','codex','launch_reserved','{}','fixture','epoch',
+                     'invocation','spawning','now','now');",
+            ).unwrap();
+        }
+        drop(old);
+        let snapshot = if version == CURRENT_SCHEMA_VERSION {
+            let backup = database::backup(&source, None).unwrap();
+            std::path::PathBuf::from(backup["backup"].as_str().unwrap())
+        } else {
+            let lock = database::InstanceLock::acquire(&source).unwrap();
+            let _upgraded = database::open_service_locked(&source, &lock).unwrap();
+            restorepoint_snapshots(&source).pop().unwrap()
+        };
+        assert_eq!(
+            database::verify(&snapshot).unwrap()["schema_version"],
+            version
+        );
+        let target = restorepoint_paths();
+        database::restore(&target, &snapshot).unwrap();
+        let restored = Store::open_maintenance_readonly(&target.database).unwrap();
+        assert!(restored.restore_hold().unwrap().is_some());
+        let record: Option<String> = restored
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT id FROM recovery_records WHERE session_id='provider-session'
+             AND state='attention_required'
+             AND json_extract(detail_json,'$.kind')='database_restore_provider_validation'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(record.is_some(), version >= 39);
+        if let Some(record) = record {
+            let error =
+                database::settle_restored_provider_validation(&target, &record).unwrap_err();
+            assert!(format!("{error:#}").contains("quiescence is unknown"));
+            let connection = restored.lock().unwrap();
+            assert!(connection
+                .query_row(
+                    "SELECT r.state='attention_required' AND s.status='recovery_required'
+                        AND s.exit_json IS NULL AND i.state='delivery_unknown'
+                 FROM recovery_records r JOIN sessions s ON s.id=r.session_id
+                 JOIN provider_validation_invocations i ON i.id=s.provider_validation_invocation_id
+                 WHERE r.id=?1",
+                    [&record],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap());
+        }
+        drop(restored);
+        std::fs::remove_dir_all(restorepoint_root(&source)).unwrap();
+        std::fs::remove_dir_all(source.root).unwrap();
+        std::fs::remove_dir_all(target.root).unwrap();
+    }
+}
+
+#[test]
 fn restorepoint_upgrade_restore_and_held_restart_preserve_each_prior_schema() {
     let dispatch_objects = "SELECT COUNT(*) FROM sqlite_master
         WHERE tbl_name='trip_integration_dispatch' AND type IN ('table','trigger')";
@@ -1660,7 +1849,7 @@ fn restorepoint_upgrade_restore_and_held_restart_preserve_each_prior_schema() {
                 .unwrap()
                 .query_row(dispatch_objects, [], |row| row.get::<_, i64>(0))
                 .unwrap(),
-            0
+            i64::from(version >= 51)
         );
         assert_eq!(
                 old.lock().unwrap().query_row(
@@ -1763,7 +1952,7 @@ fn restorepoint_upgrade_restore_and_held_restart_preserve_each_prior_schema() {
             snapshot_connection
                 .query_row(dispatch_objects, [], |row| row.get::<_, i64>(0))
                 .unwrap(),
-            0
+            i64::from(version >= 51)
         );
         assert_eq!(
             snapshot_connection
@@ -3509,6 +3698,7 @@ fn multi_workflow_migration_keeps_session_rows_references_and_owner_constraint()
             ),
             "Text(\"sessions_interrupt_requested_deadline,sessions_launch_state_idx,\
              sessions_one_live_conversation,sessions_one_per_validation_invocation,\
+             sessions_role_generation,\
              sessions_schedule_binding_insert,sessions_schedule_binding_update,sessions_schedule_occurrence,\
              state_revision_sessions_delete,\
              state_revision_sessions_insert,state_revision_sessions_update\")"
@@ -4032,4 +4222,49 @@ fn store_guard_wakes_waiters_only_after_a_committed_revision_advance() {
     );
     drop((store, writer, readonly));
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn unavailable_inventory_attributes_later_control_failure_to_its_selected_row() {
+    let paths = restorepoint_paths();
+    let store = Store::open(&paths.database).unwrap();
+    store.lock().unwrap().execute_batch(
+        "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+         VALUES('p','p','/tmp','fixture','base','now','now');
+         INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+         VALUES('t','p','t','in_progress','now','now');
+         INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
+         VALUES('a','t','context','planning','base',1,'running','now','now');
+         INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at)
+         VALUES('g','a','manager','codex',1,1,'running','f','now','now');
+         INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,executable_version,transcript_epoch,created_at,updated_at)
+         VALUES('s','g','codex','running','{}','fixture','e','now','now');
+         INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
+         VALUES('waiting','a','pause_now','draining',1,'{}','2026-01-01','2026-01-01'),
+               ('broken','a','unknown-control','requested',1,'{}','2026-01-02','2026-01-02');",
+    ).unwrap();
+    let app = crate::operations::Application::new(
+        paths.clone(),
+        store.clone(),
+        std::env::current_exe().unwrap(),
+    )
+    .unwrap();
+    app.supervisor
+        .fail_process_inventory_for_tests(Some("injected inventory failure"));
+    let outcome = crate::coordinator::tick(&app).unwrap();
+    assert_eq!(outcome["action"], "control_rejected", "{outcome}");
+    assert_eq!(outcome["control_id"], "broken");
+    let states: String = store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT group_concat(state, ',') FROM (SELECT state FROM controls ORDER BY id)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(states, "rejected,draining");
+    drop(app);
+    drop(store);
+    std::fs::remove_dir_all(paths.root).unwrap();
 }

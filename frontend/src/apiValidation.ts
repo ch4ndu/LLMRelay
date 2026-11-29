@@ -559,8 +559,11 @@ export const sessionGenerationIsCurrent = (value: unknown) => {
 };
 export const workflowCommandResultIsCurrent = (
   value: unknown,
+  expectedOperationId: string,
 ): value is WorkflowCommandResult =>
-  hasStrings(value, ["operation_id", "entity_kind", "entity_id", "state"]) &&
+  field(value, "operation_id") === expectedOperationId &&
+  ["operation_id", "entity_kind", "entity_id", "state"].every((key) =>
+    nonemptyString(field(value, key))) &&
   (field(value, "version") === null ||
     Number.isSafeInteger(field(value, "version")));
 // Absent from older services; when present every part must be current.

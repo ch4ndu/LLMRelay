@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ApiError,
+  assertMutationEpoch,
+  captureMutationEpoch,
   historySearch,
   knowledgeCommand,
   knowledgeCommandIsCurrent,
@@ -128,7 +130,10 @@ function useKnowledgeMutation(
     setError("");
     setChecked(undefined);
     try {
+      const operationId = request.kind === "mutate" ? request.request.operation_id : request.operation_id;
+      const mutationEpoch = captureMutationEpoch(operationId);
       await withStorageLock(key, () => {
+        assertMutationEpoch(mutationEpoch, operationId);
         if (!current()) return;
         const existing = localStorage.getItem(key);
         if (replay ? existing !== body : existing !== null) {
@@ -143,7 +148,7 @@ function useKnowledgeMutation(
         return;
       }
       notify();
-      const result = await knowledgeCommand(request);
+      const result = await knowledgeCommand(request, mutationEpoch);
       accepted = true;
       const removed = await removeExact();
       journaled = false;

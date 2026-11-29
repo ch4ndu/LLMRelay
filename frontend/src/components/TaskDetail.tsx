@@ -11,6 +11,8 @@ import {
 } from "react";
 import {
   ApiError,
+  assertMutationEpoch,
+  captureMutationEpoch,
   command,
   operation,
   reuseOperationIdentity,
@@ -632,7 +634,8 @@ export function TaskDetail(
     key: string,
     body: Record<string, unknown>,
     interaction: boolean,
-    send: (request: never) => Promise<unknown> = command,
+    send: (request: never, mutationEpoch: number) => Promise<unknown> =
+      (request, mutationEpoch) => command(request, false, mutationEpoch),
     savedRequest?: TaskCommandIdentity,
   ) => {
     const signal = requestLifetime.current.signal;
@@ -648,7 +651,9 @@ export function TaskDetail(
       setInteractionBusy(true);
     }
     try {
+      const mutationEpoch = captureMutationEpoch(savedRequest?.id);
       const publish = () => {
+        assertMutationEpoch(mutationEpoch, savedRequest?.id);
         const journal = readTaskJournal(operationStorageKey);
         const prior = journal.get(key);
         if (savedRequest) {
@@ -700,11 +705,10 @@ export function TaskDetail(
         await send({
           ...published.request,
           operation_id: published.identity.id,
-        } as never);
+        } as never, mutationEpoch);
       } catch (cause) {
-        // Refusing a replay cannot settle the original request's unknown outcome.
-        if (key && !published.unresolvedReplay &&
-          cause instanceof ApiError && !cause.ambiguous) {
+        if (key && cause instanceof ApiError && !cause.ambiguous &&
+          (!published.unresolvedReplay || cause.terminalRefusal)) {
           try {
             await settle();
           } catch {
@@ -1734,7 +1738,7 @@ export function TaskDetail(
                   key,
                   JSON.parse(saved.body) as Record<string, unknown>,
                   true,
-                  command,
+                  undefined,
                   saved,
                 )}
             >

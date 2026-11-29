@@ -2288,17 +2288,9 @@ fn classify_family(
     let executable = argv
         .first()
         .ok_or_else(|| anyhow!("empty commands cannot become reusable rules"))?;
-    if executable.contains('=') && !executable.contains('/') {
-        bail!("environment assignments or prefixes cannot become reusable rules")
-    }
-    let basename = Path::new(executable)
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or(executable);
-    if is_interpreter_or_wrapper(basename) {
-        bail!("shell, interpreter, environment, or privilege wrappers cannot become reusable rules")
-    }
+    require_family_executable(executable)?;
     let (kind, value, canonical) = resolve_executable(executable, &context.workspace)?;
+    require_family_executable(&canonical)?;
     let display_family = if kind == "project_relative" {
         format!("./{value} with all arguments")
     } else {
@@ -2359,13 +2351,7 @@ pub(crate) fn service_check_family(
         bail!("exact shell commands remain exact-only and cannot become reusable families")
     }
     let executable = executable.ok_or_else(|| anyhow!("structured check executable is missing"))?;
-    let basename = Path::new(executable)
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or(executable);
-    if is_interpreter_or_wrapper(basename) {
-        bail!("shell, interpreter, environment, or privilege wrappers remain exact-only")
-    }
+    require_family_executable(executable)?;
     let (project_id, root, identity, worktree): (String, String, String, String) = connection
         .query_row(
             "SELECT p.id,p.repository_path,p.repository_identity,w.path
@@ -2391,6 +2377,7 @@ pub(crate) fn service_check_family(
     }
     let (kind, value, canonical) =
         resolve_executable_in_root(executable, &execution_cwd, &worktree)?;
+    require_family_executable(&canonical)?;
     let display_family = if kind == "project_relative" {
         format!("./{value} with all arguments")
     } else {
@@ -2453,60 +2440,147 @@ pub(crate) fn matching_service_check_rule(
     }))
 }
 
-fn is_interpreter_or_wrapper(basename: &str) -> bool {
-    if [
-        "sh",
-        "bash",
-        "zsh",
-        "fish",
-        "dash",
-        "ksh",
-        "csh",
-        "tcsh",
-        "env",
-        "sudo",
-        "command",
-        "builtin",
-        "nohup",
-        "python",
-        "pythonw",
-        "pypy",
-        "node",
-        "nodejs",
-        "deno",
-        "bun",
-        "ruby",
-        "perl",
-        "php",
-        "lua",
-        "luajit",
-        "rscript",
-        "R",
-        "julia",
-        "java",
-        "groovy",
-        "scala",
-        "kotlin",
-        "swift",
-        "pwsh",
-        "powershell",
-        "osascript",
-    ]
-    .contains(&basename)
+fn executable_basename(executable: &str) -> &str {
+    Path::new(executable)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or(executable)
+}
+
+fn invalid_shell_character(character: char) -> bool {
+    (character.is_ascii_control() && character != '\t')
+        || (!character.is_ascii() && character.is_whitespace())
+}
+
+fn require_family_executable(executable: &str) -> Result<()> {
+    if executable.contains('=')
+        || executable.starts_with('~')
+        || executable.chars().any(invalid_shell_character)
     {
+        bail!("unsafe executable spelling remains exact-only")
+    }
+    if is_interpreter_or_wrapper(&executable_basename(executable).to_ascii_lowercase()) {
+        bail!("shell, interpreter, environment, or privilege wrappers remain exact-only")
+    }
+    let path = Path::new(executable);
+    if path.is_absolute() && is_configured_shell(path) {
+        bail!("the configured shell remains exact-only")
+    }
+    Ok(())
+}
+
+fn is_configured_shell(canonical: &Path) -> bool {
+    std::env::var_os("SHELL")
+        .and_then(|shell| std::fs::canonicalize(shell).ok())
+        .as_deref()
+        == Some(canonical)
+}
+
+fn is_shell(basename: &str) -> bool {
+    matches!(
+        basename,
+        "sh" | "bash"
+            | "zsh"
+            | "dash"
+            | "ash"
+            | "ksh"
+            | "csh"
+            | "tcsh"
+            | "fish"
+            | "mksh"
+            | "yash"
+            | "nu"
+            | "pwsh"
+            | "powershell"
+    )
+}
+
+fn is_interpreter_or_wrapper(basename: &str) -> bool {
+    let unversioned = basename.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    is_shell(unversioned)
+        || matches!(
+            unversioned,
+            "env"
+                | "nohup"
+                | "nice"
+                | "timeout"
+                | "stdbuf"
+                | "setsid"
+                | "xargs"
+                | "sudo"
+                | "doas"
+                | "su"
+                | "exec"
+                | "eval"
+                | "command"
+                | "builtin"
+                | "python"
+                | "pythonw"
+                | "pypy"
+                | "node"
+                | "nodejs"
+                | "deno"
+                | "bun"
+                | "ruby"
+                | "perl"
+                | "php"
+                | "lua"
+                | "luajit"
+                | "awk"
+                | "gawk"
+                | "mawk"
+                | "nawk"
+                | "sed"
+                | "osascript"
+                | "swift"
+                | "expect"
+                | "tclsh"
+                | "wish"
+                | "guile"
+                | "rscript"
+                | "r"
+                | "julia"
+                | "java"
+                | "groovy"
+                | "scala"
+                | "kotlin"
+                | "open"
+                | "launchctl"
+                | "arch"
+                | "caffeinate"
+                | "script"
+                | "find"
+                | "ssh"
+                | "scp"
+                | "rsync"
+                | "tar"
+                | "zip"
+                | "unzip"
+        )
+        || [
+            "python", "pythonw", "pypy", "ruby", "perl", "php", "lua", "node", "nodejs",
+        ]
+        .into_iter()
+        .any(|prefix| {
+            basename
+                .strip_prefix(prefix)
+                .is_some_and(|suffix| suffix.as_bytes().first().is_some_and(u8::is_ascii_digit))
+        })
+}
+
+fn is_shell_invocation(executable: &str) -> bool {
+    if is_shell(&executable_basename(executable).to_ascii_lowercase()) {
         return true;
     }
-    [
-        "python", "pythonw", "pypy", "ruby", "perl", "php", "lua", "node", "nodejs",
-    ]
-    .into_iter()
-    .any(|prefix| {
-        basename.strip_prefix(prefix).is_some_and(|suffix| {
-            suffix
-                .chars()
-                .next()
-                .is_some_and(|character| character.is_ascii_digit())
-        })
+    if !Path::new(executable).is_absolute() {
+        return false;
+    }
+    std::fs::canonicalize(executable).is_ok_and(|canonical| {
+        canonical
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| is_shell(&name.to_ascii_lowercase()))
+            || is_configured_shell(&canonical)
     })
 }
 
@@ -2540,30 +2614,31 @@ fn command_argv(
                         .ok_or_else(|| anyhow!("command argv contains a non-string value"))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            if argv.len() == 3
-                && matches!(argv[1].as_str(), "-c" | "-lc")
-                && allowed_shell(&argv[0])?
+            if let Some(shell) = argv
+                .first()
+                .filter(|executable| is_shell_invocation(executable))
             {
-                let parsed = simple_argv(&argv[2])?;
-                if parsed.first().is_some_and(|value| {
-                    ["sh", "bash", "zsh"].contains(
-                        &Path::new(value)
-                            .file_name()
-                            .and_then(|part| part.to_str())
-                            .unwrap_or(value),
-                    )
-                }) {
+                let [_, flag, script] = argv.as_slice() else {
+                    bail!("shell argv remains exact-only outside a three-argument invocation")
+                };
+                if !matches!(flag.as_str(), "-c" | "-lc") || !allowed_shell(shell) {
+                    bail!("shell argv requires a trusted absolute shell and -c or -lc")
+                }
+                let parsed = simple_argv(script)?;
+                if parsed
+                    .first()
+                    .is_some_and(|value| is_shell_invocation(value))
+                {
                     bail!("nested interpreter chains cannot become reusable rules")
                 }
-                Ok((parsed, Some(argv[2].clone())))
-            } else if argv.iter().any(|value| {
-                value
-                    .chars()
-                    .any(|character| matches!(character, '\n' | '\r' | '\0'))
-            }) {
-                bail!("multiline or NUL-containing argv cannot become a reusable rule")
+                Ok((parsed, Some(script.clone())))
+            } else if argv
+                .iter()
+                .any(|value| value.chars().any(invalid_shell_character))
+            {
+                bail!("control characters or Unicode whitespace cannot become a reusable rule")
             } else {
-                Ok((argv.clone(), None))
+                Ok((argv, None))
             }
         }
         _ => bail!("provider command shape is not supported for reusable matching"),
@@ -2849,12 +2924,8 @@ fn validate_call_cwd(input: &serde_json::Value, expected: &Path) -> Result<()> {
 }
 
 fn simple_argv(script: &str) -> Result<Vec<String>> {
-    if script.is_empty()
-        || script
-            .chars()
-            .any(|character| matches!(character, '\n' | '\r' | '\0'))
-    {
-        bail!("multiline, empty, or NUL-containing shell input cannot become a reusable rule")
+    if script.is_empty() || script.chars().any(invalid_shell_character) {
+        bail!("control characters, Unicode whitespace, or empty shell input cannot become a reusable rule")
     }
     let mut argv = Vec::new();
     let mut word = String::new();
@@ -2863,6 +2934,9 @@ fn simple_argv(script: &str) -> Result<Vec<String>> {
     let mut started = false;
     for character in script.chars() {
         if escaped {
+            if quote == Some('"') && !matches!(character, '"' | '\\' | '$' | '`') {
+                word.push('\\');
+            }
             word.push(character);
             started = true;
             escaped = false;
@@ -2897,11 +2971,14 @@ fn simple_argv(script: &str) -> Result<Vec<String>> {
                 escaped = true;
                 started = true;
             }
-            _ if character.is_whitespace() => {
+            _ if matches!(character, ' ' | '\t') => {
                 if started {
                     argv.push(std::mem::take(&mut word));
                     started = false;
                 }
+            }
+            _ if argv.is_empty() && matches!(character, '~' | '#' | '!' | '^' | '=') => {
+                bail!("unquoted shell syntax in the executable remains exact-only")
             }
             _ if matches!(
                 character,
@@ -2938,19 +3015,31 @@ fn simple_argv(script: &str) -> Result<Vec<String>> {
     if argv.is_empty() {
         bail!("empty command cannot become a reusable rule")
     }
+    if argv[0].contains('=') {
+        bail!("an executable containing an assignment marker remains exact-only")
+    }
     Ok(argv)
 }
 
-fn allowed_shell(value: &str) -> Result<bool> {
-    let canonical = std::fs::canonicalize(value).ok();
-    let installed = std::env::var_os("SHELL").and_then(|value| std::fs::canonicalize(value).ok());
-    let allowed = ["/bin/sh", "/bin/bash", "/bin/zsh"]
-        .into_iter()
-        .filter_map(|value| std::fs::canonicalize(value).ok())
-        .collect::<Vec<_>>();
-    Ok(canonical.as_ref().is_some_and(|candidate| {
-        installed.as_ref() == Some(candidate) || allowed.contains(candidate)
-    }))
+fn allowed_shell(value: &str) -> bool {
+    if !matches!(value, "/bin/sh" | "/bin/bash" | "/bin/zsh") {
+        return false;
+    }
+    std::fs::canonicalize(value).is_ok_and(|path| {
+        matches!(
+            path.to_str(),
+            Some(
+                "/bin/sh"
+                    | "/bin/bash"
+                    | "/bin/zsh"
+                    | "/bin/dash"
+                    | "/usr/bin/sh"
+                    | "/usr/bin/bash"
+                    | "/usr/bin/zsh"
+                    | "/usr/bin/dash"
+            ),
+        )
+    })
 }
 
 fn resolve_executable(value: &str, cwd: &Path) -> Result<(String, String, String)> {
@@ -3299,6 +3388,138 @@ mod tests {
                 "{command}"
             );
         }
+    }
+
+    #[test]
+    fn versioned_interpreters_and_configured_shell_remain_exact_only() {
+        use super::{classify_family, service_check_family, validate_exact_action, RequestContext};
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        const FIXTURE_ROOT: &str = "LLMRELAY_PERMISSION_SHELL_FIXTURE_ROOT";
+        if let Some(root) = std::env::var_os(FIXTURE_ROOT) {
+            let root = std::path::PathBuf::from(root);
+            let context = RequestContext {
+                native_session_id: "fixture".into(),
+                workspace: root.clone(),
+                registered_root: root.clone(),
+                repository_identity: "fixture".into(),
+                policy_fingerprint: "fixture".into(),
+            };
+            let connection = rusqlite::Connection::open_in_memory().unwrap();
+            for (name, reason) in [
+                ("wish8.5", "wrappers remain exact-only"),
+                ("tclsh8.6", "wrappers remain exact-only"),
+                ("customsh", "the configured shell remains exact-only"),
+            ] {
+                let input = serde_json::json!({"command":format!("./{name} --version")});
+                let error =
+                    classify_family(Provider::Codex, "implementer", "shell", &input, &context)
+                        .unwrap_err();
+                assert!(error.to_string().contains(reason), "{name}: {error:#}");
+                validate_exact_action(Provider::Codex, "shell", &input).unwrap();
+
+                let executable = root.join(name);
+                let error = service_check_family(
+                    &connection,
+                    "fixture",
+                    "structured_argv",
+                    executable.to_str(),
+                    ".",
+                )
+                .unwrap_err();
+                assert!(error.to_string().contains(reason), "{name}: {error:#}");
+            }
+            return;
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("llmrelay-shell-family-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        for name in ["wish8.5", "tclsh8.6", "customsh"] {
+            let path = root.join(name);
+            std::fs::write(&path, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let configured = root.join("configured-shell");
+        symlink(root.join("customsh"), &configured).unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(format!(
+                "{module}::versioned_interpreters_and_configured_shell_remain_exact_only"
+            ))
+            .env(FIXTURE_ROOT, &root)
+            .env("SHELL", configured)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn unsafe_provider_commands_remain_exact_only() {
+        use super::{classify_family, validate_exact_action, RequestContext};
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = std::env::temp_dir().join(format!("llmrelay-families-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        for name in ["PYTHON3", "Env", "fish", "cargo", "git", "npm"] {
+            let path = root.join(name);
+            std::fs::write(&path, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        symlink(root.join("PYTHON3"), root.join("launcher")).unwrap();
+        let context = RequestContext {
+            native_session_id: "fixture".into(),
+            workspace: root.clone(),
+            registered_root: root.clone(),
+            repository_identity: "fixture".into(),
+            policy_fingerprint: "fixture".into(),
+        };
+        let denied = [
+            serde_json::json!({"command":"./PYTHON3 --version"}),
+            serde_json::json!({"argv":["./Env", "--version"]}),
+            serde_json::json!({"command":"./launcher --version"}),
+            serde_json::json!({"argv":["/bin/sh", "-c", "echo hi", "x"]}),
+            serde_json::json!({"argv":["sh", "-c", "./cargo"]}),
+            serde_json::json!({"argv":[root.join("fish"), "-c", "./cargo"]}),
+            serde_json::json!({"command":"~/run"}),
+            serde_json::json!({"command":"./cargo\u{00a0}check"}),
+            serde_json::json!({"command":"./cargo\u{2000}check"}),
+            serde_json::json!({"command":"./cargo\u{000b}check"}),
+            serde_json::json!({"command":"VAR=/path"}),
+            serde_json::json!({"command":"\"VAR=/path\""}),
+            serde_json::json!({"command":"./run#suffix"}),
+            serde_json::json!({"command":"./run!suffix"}),
+            serde_json::json!({"command":"./run^suffix"}),
+        ];
+        for input in denied {
+            assert!(
+                validate_exact_action(Provider::Codex, "shell", &input).is_ok(),
+                "{input}"
+            );
+            assert!(
+                classify_family(Provider::Codex, "implementer", "shell", &input, &context).is_err(),
+                "{input}"
+            );
+        }
+        for command in ["./cargo\tcheck", "./git status", "./npm --version"] {
+            let input = serde_json::json!({"command":command});
+            assert!(
+                classify_family(Provider::Codex, "implementer", "shell", &input, &context).is_ok(),
+                "{input}"
+            );
+        }
+        let shell = serde_json::json!({"argv":["/bin/sh", "-c", "./cargo check"]});
+        assert!(classify_family(Provider::Codex, "implementer", "shell", &shell, &context).is_ok());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -763,13 +763,15 @@ llmrelay database --data-dir <ABSOLUTE_INSTANCE_PATH> check
 llmrelay database --data-dir <ABSOLUTE_INSTANCE_PATH> backup
 llmrelay database --data-dir <ABSOLUTE_INSTANCE_PATH> verify <BACKUP_DIRECTORY>
 llmrelay database --data-dir <ABSOLUTE_INSTANCE_PATH> restore <BACKUP_DIRECTORY>
+llmrelay database --data-dir <ABSOLUTE_INSTANCE_PATH> settle-provider-validation --record-id <RECORD_ID>
 llmrelay database --data-dir <ABSOLUTE_INSTANCE_PATH> release-hold
 ```
 
 Inspection, integrity checks and sanitized export do not create or migrate a
-missing database. Backup, restore and hold release require exclusive instance
-ownership: stop the service first and wait for drain to finish. A command refuses
-if the instance lock is held; it does not stop the service for you.
+missing database. Backup, restore, restored provider-validation settlement and
+hold release require exclusive instance ownership: stop the service first and
+wait for drain to finish. A command refuses if the instance lock is held; it
+does not stop the service for you.
 
 Backup defaults to a private sibling directory named `<instance-directory>.backups`.
 `backup --backup-dir <ABSOLUTE_DIRECTORY>` selects another private location outside
@@ -878,9 +880,20 @@ repair. Restoring the data does not promise that a failing migration will succee
 or launch a compatible older executable.
 
 Resolve the reported process, claim, check and external-reference prerequisites,
-stop the host, and run `release-hold` offline. Success leaves projects and work
-paused: resuming normal work is a separate explicit action and requires current
-authority. Release does not restore old approvals or launch agents.
+stop the host, and run `release-hold` offline. Restored provider-validation
+sessions (schema 39+) — both active sessions and exited sessions whose
+invocations are still unsettled — receive `database_restore_provider_validation`
+recovery records and are settled offline per record via
+`llmrelay database --data-dir <ABSOLUTE_INSTANCE_PATH> settle-provider-validation --record-id <RECORD_ID>`;
+settlement verifies local process quiescence (or a verified post-launch reboot),
+marks only that session `exited` (`sessions.status='exited'`) and its
+invocation `failed` (`provider_validation_invocations.state='failed'`) without
+recording any `provider_observations` model proof, finishes only that
+invocation's batch once all its checks are settled, and refuses pre-launch
+reservations (`launch_state='reserved'`) or missing process/boot identity.
+Success on `release-hold` leaves projects and work paused: resuming normal work
+is a separate explicit action and requires current authority. Release does not
+restore old approvals or launch agents.
 
 The dashboard shows one instance restore-hold explanation with exact recorded
 session, claim, check, freeze and recovery blockers, plus affected-task links.

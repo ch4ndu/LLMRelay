@@ -7,13 +7,14 @@ import remarkGfm from "remark-gfm";
  * without a link.
  */
 export function safeMarkdownUrl(value: string): string {
+  if (/[\u0000-\u001f\u007f]/.test(value)) return "";
   const url = value.trim();
+  // Browsers treat backslashes as slashes in web URLs.
+  if (/^[\\/]{2}/.test(url)) return "";
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(url)?.[1]?.toLowerCase();
-  if (scheme === undefined) {
-    // Protocol-relative URLs name another host, so they are not relative.
-    return url.startsWith("//") ? "" : url;
-  }
-  return ["http", "https", "mailto"].includes(scheme) ? url : "";
+  return scheme === undefined || ["http", "https", "mailto"].includes(scheme)
+    ? url
+    : "";
 }
 
 const components: Components = {

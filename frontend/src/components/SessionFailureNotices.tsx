@@ -40,6 +40,11 @@ type ProviderHoldReleaseCommand = Command & {
   expected_task_version: number;
 };
 
+const storageRefused = "Browser storage refused to save this request. Nothing was sent. Restore access to browser storage before trying again.";
+const recoveryStorageRefused = "The browser could not update storage to check the previous request. The earlier request's outcome is still uncertain. Restore access to browser storage and check the same request again.";
+const cleanupFailed = "The service confirmed the outcome, but the browser could not clear the saved request.";
+const refusedCleanupFailed = "The request was refused, but the browser could not clear the saved request.";
+
 const releaseStoragePrefix = "llmrelay.failure.release.";
 
 function pendingReleaseMatches(
@@ -102,6 +107,7 @@ export function FailedSessionStopNotice({ session, onChanged }: { session: Sessi
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [details, setDetails] = useState("");
+  const [storageError, setStorageError] = useState("");
   const [uncertain, setUncertain] = useState(!!request.current);
   const [finished, setFinished] = useState(false);
   const bindingKey = JSON.stringify(session.failed_session_stop);
@@ -115,13 +121,21 @@ export function FailedSessionStopNotice({ session, onChanged }: { session: Sessi
       ? { kind: "stop_failed_session", ...session.failed_session_stop, operation_id: operationId() }
       : undefined);
     if (!captured) return;
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(captured));
+    } catch (cause) {
+      setStorageError(reconciling ? recoveryStorageRefused : storageRefused);
+      setDetails(cause instanceof Error ? cause.message : String(cause));
+      return;
+    }
     request.current = captured;
     inFlight.current = true;
     setBusy(true);
     setMessage("Checking the stop request and the session's exit…");
     setDetails("");
+    setStorageError("");
+    let settled: "confirmed" | "refused" | undefined;
     try {
-      localStorage.setItem(storageKey, JSON.stringify(captured));
       const response = await command(captured);
       const state = response.result.state;
       if (response.result.operation_id !== captured.operation_id || typeof state !== "string" || !["stop_requested", "stop_already_requested", "stop_recovery_required"].includes(state)) {
@@ -133,8 +147,7 @@ export function FailedSessionStopNotice({ session, onChanged }: { session: Sessi
       setDetails(JSON.stringify(response.result.detail ?? null));
       setUncertain(false);
       setFinished(true);
-      localStorage.removeItem(storageKey);
-      request.current = undefined;
+      settled = "confirmed";
     } catch (cause) {
       const ambiguous = reconciling || !(cause instanceof ApiError) || cause.ambiguous;
       setMessage(ambiguous
@@ -143,11 +156,18 @@ export function FailedSessionStopNotice({ session, onChanged }: { session: Sessi
       setDetails(cause instanceof Error ? cause.message : String(cause));
       setUncertain(ambiguous);
       if (!ambiguous) {
-        localStorage.removeItem(storageKey);
-        request.current = undefined;
+        settled = "refused";
         setFinished(true);
       }
     } finally {
+      if (settled) {
+        try {
+          localStorage.removeItem(storageKey);
+          request.current = undefined;
+        } catch {
+          setStorageError(settled === "confirmed" ? cleanupFailed : refusedCleanupFailed);
+        }
+      }
       inFlight.current = false;
       setBusy(false);
       onChanged();
@@ -166,7 +186,8 @@ export function FailedSessionStopNotice({ session, onChanged }: { session: Sessi
     <div className="session-failure-stop" role="status">
       <p>Stop signals only this failed session and pauses automatic task advancement until Continue or Run next. Other active agents may finish their current work.</p>
       {currentMessage && <p>{currentMessage}</p>}
-      {uncertain && currentMessage !== message && <p>{message}</p>}
+      {uncertain && message && currentMessage !== message && <p>{message}</p>}
+      {storageError && <p role="status">{storageError}</p>}
       {(uncertain || (!finished && session.failed_session_stop)) && (
         <button disabled={busy} onClick={() => void stop()}>
           {busy ? "Checking stop and exit…" : uncertain ? "Check previous stop request" : "Stop failed session and pause task"}
@@ -197,18 +218,21 @@ export function ProviderFailureHoldNotice(
   const inFlight = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [storageError, setStorageError] = useState("");
   const [uncertain, setUncertain] = useState(!!request.current);
   const [outcome, setOutcome] = useState<ProviderFailureHoldRelease | "refused">();
   useEffect(() => {
     if (!request.current) {
       setOutcome(undefined);
       setError("");
+      setStorageError("");
     }
   }, [hold?.task_version]);
   const stopped = session.status === "exited" &&
     (session.process_group_quiescent === true || session.process_group_quiescent === 1);
   const release = async () => {
     if (inFlight.current || outcome || (!request.current && (!hold || !stopped))) return;
+    const reconciling = !!request.current;
     const captured: ProviderHoldReleaseCommand | undefined = request.current ?? (hold ? {
       kind: "release_provider_failure_hold",
       operation_id: operationId(),
@@ -219,12 +243,20 @@ export function ProviderFailureHoldNotice(
       expected_task_version: hold.task_version,
     } : undefined);
     if (!captured) return;
+    setStorageError("");
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(captured));
+    } catch (cause) {
+      setStorageError(reconciling ? recoveryStorageRefused : storageRefused);
+      setError(cause instanceof Error ? cause.message : String(cause));
+      return;
+    }
     request.current = captured;
     inFlight.current = true;
     setBusy(true);
     setError("");
+    let settled: ProviderFailureHoldRelease | "refused" | undefined;
     try {
-      localStorage.setItem(storageKey, JSON.stringify(captured));
       const response = await command(captured);
       const state = releaseOutcomes.find((value) =>
         value === response.result.state
@@ -234,26 +266,29 @@ export function ProviderFailureHoldNotice(
           "The service returned an unsupported provider hold result. Refresh the dashboard and check the hold before retrying.",
         );
       }
-      localStorage.removeItem(storageKey);
-      request.current = undefined;
-      setUncertain(false);
-      setOutcome(state);
-      onReleased();
+      settled = state;
     } catch (cause) {
       // Release rejection is receipt-first; stop commands can fail after commit.
       const refused = cause instanceof ApiError && cause.status === 409 &&
         cause.operationId === captured.operation_id && !cause.ambiguous;
       setUncertain(!refused);
-      if (refused) {
-        localStorage.removeItem(storageKey);
-        request.current = undefined;
-        setOutcome("refused");
-      }
+      if (refused) settled = "refused";
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
+      if (settled) {
+        setUncertain(false);
+        setOutcome(settled);
+        try {
+          localStorage.removeItem(storageKey);
+          request.current = undefined;
+        } catch {
+          setStorageError(settled === "refused" ? refusedCleanupFailed : cleanupFailed);
+        }
+      }
       inFlight.current = false;
       setBusy(false);
     }
+    if (settled && settled !== "refused") onReleased();
   };
   const releaseNotice = <>
     {outcome
@@ -266,6 +301,7 @@ export function ProviderFailureHoldNotice(
         </button>
       </div>}
     {uncertain && <p role="status">The release outcome is uncertain. Refresh, then check the same request; refresh sends no release or resume.</p>}
+    {storageError && <p role="status">{storageError}</p>}
     {error && <ErrorNotice error={error} />}
     {request.current && <TechnicalDetails><pre>{JSON.stringify(request.current, null, 2)}</pre></TechnicalDetails>}
   </>;

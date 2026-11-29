@@ -1397,10 +1397,14 @@ impl Listeners {
                     let mut connection =
                         ControlConnection::connect_for_kind(&app.paths.control_socket, kind)
                             .await?;
-                    let response = connection.request(&ControlRequest::Status).await?;
-                    if response.result["instance"]["instance_id"].as_str()
-                        != Some(self.instance_id.as_str())
-                    {
+                    let instance_matches = if kind == ClientKind::HumanCli {
+                        let response = connection.request(&ControlRequest::Status).await?;
+                        response.result["instance"]["instance_id"].as_str()
+                            == Some(self.instance_id.as_str())
+                    } else {
+                        connection.instance_id() == self.instance_id.as_str()
+                    };
+                    if !instance_matches {
                         bail!("control handshake returned a different diagnostic instance")
                     }
                     Ok::<_, anyhow::Error>(connection)

@@ -4,7 +4,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 # Only verify.sh writes the receipt after its complete matrix succeeds.
 python3 - "$root" "${1:-compile}" <<'PY'
-import hashlib, json, os, pathlib, plistlib, platform, shutil, subprocess, sys, time
+import hashlib, json, os, pathlib, plistlib, platform, shutil, subprocess, sys, tempfile, time
 root = pathlib.Path(sys.argv[1]).resolve()
 mode = sys.argv[2]
 if mode not in ('prepare', 'compile', 'receipt', 'validate'):
@@ -25,7 +25,14 @@ def digest(path):
 def inputs():
     files = []
     for folder in ('src', 'tests', 'migrations', 'resources', 'frontend/src', 'frontend/dist', 'macos', 'scripts', 'docs', '.cargo'):
-        files.extend(path for path in (root / folder).rglob('*') if path.is_file() or path.is_symlink())
+        directory = root / folder
+        for path in directory.rglob('*'):
+            if folder == 'scripts' and (
+                path.name.endswith('.pyc') or '__pycache__' in path.relative_to(directory).parent.parts
+            ):
+                continue
+            if path.is_file() or path.is_symlink():
+                files.append(path)
     for name in ('Cargo.toml', 'Cargo.lock', 'build.rs', 'rust-toolchain.toml', 'README.md', 'RESEARCH_AND_PLAN.md', 'THIRD_PARTY_NOTICES.md', 'frontend/package.json', 'frontend/deno.json', 'frontend/deno.lock', 'frontend/index.html', 'frontend/vite.config.ts', 'frontend/tsconfig.json'):
         if (root / name).exists(): files.append(root / name)
     return {str(path.relative_to(root)): digest(path) for path in sorted(set(files))}
@@ -100,10 +107,17 @@ elif mode == 'receipt':
     receipt = {'schema': 1, 'verified_at': time.time(), 'root': str(root), 'candidate': candidate,
         'source_build_config': source, 'build_configuration': build_config, 'bundle': str(bundle.relative_to(root)),
         'artifacts': {str(path.relative_to(root)): digest(path) for path in products}}
-    temporary = receipt_path.with_suffix('.pending')
-    with temporary.open('x') as output:
-        json.dump(receipt, output, sort_keys=True); output.flush(); os.fsync(output.fileno())
-    os.replace(temporary, receipt_path)
+    output = tempfile.NamedTemporaryFile(mode='w', dir=receipt_path.parent,
+        prefix='verification-', suffix='.pending', delete=False)
+    temporary = pathlib.Path(output.name)
+    try:
+        with output:
+            json.dump(receipt, output, sort_keys=True)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, receipt_path)
+    finally:
+        temporary.unlink(missing_ok=True)
     fd = os.open(receipt_path.parent, os.O_RDONLY)
     try: os.fsync(fd)
     finally: os.close(fd)

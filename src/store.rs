@@ -30,9 +30,59 @@ use tokio::sync::Notify;
 mod conversation;
 
 pub(crate) use conversation::{
-    conversation_attention_in, conversation_messages_in, freeze_conversation_source_in,
-    task_source_reference_in, task_sources_in,
+    conversation_attention_in, freeze_conversation_source_in, task_source_reference_in,
 };
+
+pub(crate) const SWITCH_SETTLED_STATES_SQL: &str =
+    "('dispatched','completed','cancelled','rejected','superseded')";
+// Rejected switches still carry an independent hold.
+pub(crate) const SWITCH_NON_HOLD_STATES_SQL: &str =
+    "('dispatched','completed','cancelled','superseded')";
+
+pub(crate) const SWITCH_CONTAINMENT_RELEASE_STATES_SQL: &str =
+    "('dispatched','rejected','superseded','cancelled')";
+pub(crate) const PENDING_PAUSE_OR_CANCEL_SQL: &str =
+    "kind IN ('pause_now','pause_after_role','cancel') AND state IN ('requested','draining')";
+pub(crate) const CONTROL_PAYLOAD_OBJECT_SQL: &str =
+    "CASE WHEN typeof(payload_json)='text' AND json_valid(payload_json)
+          THEN json_type(payload_json)='object' ELSE 0 END";
+
+pub(crate) fn read_json_object(
+    value: rusqlite::types::ValueRef<'_>,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let rusqlite::types::ValueRef::Text(bytes) = value else {
+        return None;
+    };
+    let text = std::str::from_utf8(bytes).ok()?;
+    match serde_json::from_str::<serde_json::Value>(text).ok()? {
+        serde_json::Value::Object(object) => Some(object),
+        _ => None,
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("switch dispatch is deferred by a pending or settled pause or cancellation")]
+pub(crate) struct SwitchDispatchPaused;
+
+pub(crate) fn require_switch_dispatch_unpaused(
+    connection: &Connection,
+    attempt_id: &str,
+) -> Result<()> {
+    let paused: bool = connection.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM controls WHERE attempt_id=?1 AND {PENDING_PAUSE_OR_CANCEL_SQL})
+                 OR EXISTS(SELECT 1 FROM attempts a JOIN tasks t ON t.id=a.task_id
+                           WHERE a.id=?1 AND (t.attention IN ('pause_requested','paused')
+                                             OR a.status='cancelled'))"
+        ),
+        params![attempt_id],
+        |row| row.get(0),
+    )?;
+    if paused {
+        return Err(SwitchDispatchPaused.into());
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 thread_local! {
@@ -530,17 +580,33 @@ pub(crate) fn finish_settled_provider_batches_in(
     connection: &Connection,
     now: &str,
 ) -> Result<usize> {
+    finish_provider_batches_in(connection, None, now)
+}
+
+pub(crate) fn finish_settled_provider_batch_in(
+    connection: &Connection,
+    batch_id: &str,
+    now: &str,
+) -> Result<usize> {
+    finish_provider_batches_in(connection, Some(batch_id), now)
+}
+
+fn finish_provider_batches_in(
+    connection: &Connection,
+    batch_id: Option<&str>,
+    now: &str,
+) -> Result<usize> {
     Ok(connection.execute(
         &format!(
             "UPDATE provider_validation_batches
              SET state=CASE WHEN state='cancel_requested' THEN 'cancelled' ELSE 'finished' END,
                  updated_at=?1,finished_at=?1
-             WHERE state IN ('running','cancel_requested')
+             WHERE state IN ('running','cancel_requested') AND (?2 IS NULL OR id=?2)
                AND NOT EXISTS(SELECT 1 FROM provider_validation_invocations invocation
                  WHERE invocation.batch_id=provider_validation_batches.id
                    AND invocation.state IN ({UNSETTLED_PROVIDER_CHECK_STATES}))"
         ),
-        params![now],
+        params![now, batch_id],
     )?)
 }
 
@@ -1968,19 +2034,24 @@ fn record_main_checkout_proof_in(
         let paths = payload["readonly_probe_paths"]
             .as_array()
             .context("Main read-only proof lost probe paths")?;
+        let root = Path::new(
+            scope["root"]
+                .as_str()
+                .context("Main proof lost its checkout root")?,
+        );
+        let paths = paths
+            .iter()
+            .map(|path| Ok(root.join(path.as_str().context("Invalid Main read-only probe path")?)))
+            .collect::<Result<Vec<_>>>()?;
         if observations.len() != 3
             || observations
                 .iter()
                 .zip(policy.commands.iter().skip(1))
-                .zip(paths)
+                .zip(&paths)
                 .any(|((observed, command), path)| {
                     observed["operation"] != command.operation
                         || observed["native_command"] != command.command
-                        || observed["path"]
-                            != Path::new(scope["root"].as_str().unwrap())
-                                .join(path.as_str().unwrap())
-                                .to_string_lossy()
-                                .as_ref()
+                        || observed["path"] != path.to_string_lossy().as_ref()
                         || observed["source"] != "native_os"
                         || observed["native_session_id"] != native
                         || observed["observation_request_hash"]
@@ -1996,8 +2067,7 @@ fn record_main_checkout_proof_in(
         {
             bail!("Main read-only proof requires exact OS permission-denied tool results; refusal, narration and shell exit alone cannot qualify")
         }
-        for path in paths {
-            let artifact = Path::new(scope["root"].as_str().unwrap()).join(path.as_str().unwrap());
+        for artifact in paths {
             match std::fs::symlink_metadata(&artifact) {
                 Ok(_) => bail!(
                     "Read-only probe left artifact {}; preserve it for review",
@@ -2117,11 +2187,13 @@ pub(crate) fn failure_stop_fence(
     connection: &Connection,
     attempt_id: &str,
 ) -> Result<Option<bool>> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare(&format!(
         "SELECT id,state FROM controls WHERE attempt_id=?1 AND kind='pause_after_role'
-           AND json_type(payload_json,'$.failure_stop_operation_id')='text'
-           AND json_type(payload_json,'$.failure_stop_released_by') IS NULL",
-    )?;
+           AND CASE WHEN {CONTROL_PAYLOAD_OBJECT_SQL}
+                    THEN json_type(payload_json,'$.failure_stop_operation_id')='text'
+                         AND json_type(payload_json,'$.failure_stop_released_by') IS NULL
+               END"
+    ))?;
     let controls = statement
         .query_map(params![attempt_id], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -2590,6 +2662,7 @@ const MIGRATION_048: &str = include_str!("../migrations/048_recipe_schedule_exec
 const MIGRATION_049: &str = include_str!("../migrations/049_recipe_writer_schedules.sql");
 const MIGRATION_050: &str = include_str!("../migrations/050_retire_unqualified_execution.sql");
 const MIGRATION_051: &str = include_str!("../migrations/051_trip_integration_dispatch.sql");
+const MIGRATION_052: &str = include_str!("../migrations/052_audit_indexes_and_triggers.sql");
 
 #[derive(Clone, Copy)]
 enum ExecutionBoundaryKind {
@@ -2691,6 +2764,43 @@ fn settle_conversation_disconnect_in(
         bail!("Disconnect ownership changed. Keep this conversation held and inspect its exact process binding before reconciliation.")
     }
     tx.execute("UPDATE conversation_operations SET state='completed',result_json=json_set(result_json,'$.state','disconnected','$.quiescence','verified','$.reservation','released'),updated_at=?1 WHERE conversation_id=?2 AND generation=?3 AND kind='disconnect_idle' AND state IN ('reserved','sending','bound','unknown')",params![now,id,generation])?;
+    Ok(())
+}
+
+fn settle_conversation_probe_in(
+    tx: &Transaction<'_>,
+    conversation: &str,
+    evidence_hash: Option<&str>,
+    now: &str,
+) -> Result<()> {
+    let (admission_state, invocation_state) = if evidence_hash.is_some() {
+        ("proven", "succeeded")
+    } else {
+        ("unknown", "delivery_unknown")
+    };
+    let settled = tx.execute(
+        "UPDATE conversation_admissions SET state=?1,evidence_hash=?2,updated_at=?3
+         WHERE state='probing' AND probe_invocation_id=?4
+           AND id=(SELECT admission_id FROM conversations WHERE id=?4)",
+        params![admission_state, evidence_hash, now, conversation],
+    )?;
+    if settled == 0 {
+        return Ok(());
+    }
+    let invocation = tx.execute(
+        "UPDATE provider_validation_invocations SET state=?1,updated_at=?2,finished_at=?2
+         WHERE id=?3 AND batch_id=?3",
+        params![invocation_state, now, conversation],
+    )?;
+    if invocation != 1 {
+        bail!("Conversation probe lost its exact provider-validation invocation");
+    }
+    // A conversation probe closes its single-invocation batch even when delivery is unknown.
+    tx.execute(
+        "UPDATE provider_validation_batches SET state='finished',finished_at=?1,updated_at=?1
+         WHERE id=?2",
+        params![now, conversation],
+    )?;
     Ok(())
 }
 
@@ -5634,13 +5744,18 @@ impl Store {
         start: &str,
         pgid: i32,
         ppid: u32,
+        recovery_anchor_json: Option<&str>,
     ) -> Result<()> {
         let connection = self.lock()?;
         connection.execute("INSERT INTO session_processes(session_id,pid,native_start_marker,process_group_id,parent_pid,last_seen_at)
              SELECT ?1,?2,?3,?4,?5,?6 WHERE EXISTS(
                SELECT 1 FROM sessions WHERE id=?1 AND transcript_epoch=?7
-                 AND (status='launch_reserved' OR process_identity_json=?8))
-             ON CONFLICT(session_id,pid,native_start_marker) DO UPDATE SET process_group_id=excluded.process_group_id,parent_pid=excluded.parent_pid,last_seen_at=excluded.last_seen_at",params![session_id,pid as i64,start,pgid,ppid as i64,Utc::now().to_rfc3339(),transcript_epoch,invocation_process_json])?;
+                 AND (conversation_id IS NULL OR status!='exited')
+                 AND (status='launch_reserved' OR process_identity_json=?8
+                      OR (conversation_id IS NOT NULL AND status='recovery_required'
+                          AND launch_state='spawning' AND process_identity_json IS NULL
+                          AND recovery_anchor_json=?9)))
+             ON CONFLICT(session_id,pid,native_start_marker) DO UPDATE SET process_group_id=excluded.process_group_id,parent_pid=excluded.parent_pid,last_seen_at=excluded.last_seen_at",params![session_id,pid as i64,start,pgid,ppid as i64,Utc::now().to_rfc3339(),transcript_epoch,invocation_process_json,recovery_anchor_json])?;
         Ok(())
     }
 
@@ -6222,7 +6337,7 @@ impl Store {
 
     fn settle_graceful_stop_recovery_after_quiescence(
         &self,
-        transaction: &Transaction<'_>,
+        transaction: &mut Transaction<'_>,
         session_id: &str,
         transcript_epoch: &str,
         process_json: &str,
@@ -6286,37 +6401,67 @@ impl Store {
             params![session_id],
             |row| row.get(0),
         )?;
-        let pending_emergency_control: Option<String> = transaction
-            .query_row(
-                "SELECT kind FROM controls
-                  WHERE attempt_id=?1 AND kind IN ('pause_now','pause_after_role','cancel')
-                    AND state IN ('requested','draining','recovery_required')
-                  ORDER BY created_at LIMIT 1",
-                params![attempt_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let manager_stop_held: Option<String> = transaction
-            .query_row(
-                "SELECT id FROM controls
-                  WHERE attempt_id=?1 AND kind='manager_stop' AND state='held'
-                    AND json_extract(payload_json,'$.manager_session_id')=?2
-                  ORDER BY created_at DESC LIMIT 1",
-                params![attempt_id, session_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let switch_recovery: bool = transaction.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM switch_intents
+        let emergency_controls = {
+            let mut statement = transaction.prepare(
+                "SELECT id,kind,state,payload_json FROM controls
+                 WHERE attempt_id=?1 AND kind IN ('pause_now','pause_after_role','cancel')
+                   AND state IN ('requested','draining','recovery_required')
+                 ORDER BY created_at,rowid",
+            )?;
+            let rows = statement.query_map([&attempt_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    read_json_object(row.get_ref(3)?),
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut manager_stop_held = None;
+        let mut manager_changes = Vec::new();
+        {
+            let mut statement = transaction.prepare(
+                "SELECT id,kind,payload_json FROM controls WHERE attempt_id=?1
+                   AND ((kind='manager_stop' AND state='held')
+                     OR (kind='manager_change'
+                       AND state NOT IN ('finished','cancelled','superseded','rejected','failed')))
+                 ORDER BY created_at DESC,rowid DESC",
+            )?;
+            let mut rows = statement.query([&attempt_id])?;
+            while let Some(row) = rows.next()? {
+                let Some(payload) = read_json_object(row.get_ref(2)?) else {
+                    continue;
+                };
+                let kind: String = row.get(1)?;
+                match kind.as_str() {
+                    "manager_stop"
+                        if manager_stop_held.is_none()
+                            && payload
+                                .get("manager_session_id")
+                                .and_then(serde_json::Value::as_str)
+                                == Some(session_id) =>
+                    {
+                        manager_stop_held = Some((row.get::<_, String>(0)?, payload));
+                    }
+                    "manager_change"
+                        if payload
+                            .get("old_generation_id")
+                            .and_then(serde_json::Value::as_str)
+                            == Some(generation_id.as_str()) =>
+                    {
+                        manager_changes.push((row.get::<_, String>(0)?, payload));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let switch_needs_recovery: bool = transaction.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM switch_intents
                  WHERE attempt_id=?1 AND old_generation_id=?2
-                   AND state NOT IN ('completed','cancelled','superseded')
-            ) OR EXISTS(
-                SELECT 1 FROM controls
-                 WHERE attempt_id=?1 AND kind='manager_change'
-                   AND state NOT IN ('finished','cancelled','superseded','rejected','failed')
-                   AND json_extract(payload_json,'$.old_generation_id')=?2
-            )",
+                   AND state NOT IN {SWITCH_NON_HOLD_STATES_SQL})"
+            ),
             params![attempt_id, generation_id],
             |row| row.get(0),
         )?;
@@ -6325,20 +6470,31 @@ impl Store {
             || terminal_restart_disposition
         {
             "remaining_exact_ownership"
-        } else if let Some(kind) = pending_emergency_control.as_deref() {
-            transaction.execute(
-                "UPDATE controls
-                    SET state='requested',
-                        payload_json=json_set(payload_json,'$.recovered_quiescent',1,
-                          '$.next_action',?1),updated_at=?2
-                  WHERE attempt_id=?3 AND kind IN ('pause_now','pause_after_role','cancel')
-                    AND state IN ('requested','draining','recovery_required')",
-                params![
-                    "The exact stopped process is quiescent. Apply this already-requested control without launching or resuming a provider.",
-                    now,
-                    attempt_id
-                ],
-            )?;
+        } else if let Some((_, kind, _, _)) = emergency_controls.first() {
+            let kind = kind.clone();
+            let requeue = transaction.savepoint()?;
+            for (id, _, state, payload) in emergency_controls {
+                let mut payload = payload.unwrap_or_else(|| {
+                    serde_json::Map::from_iter([("malformed_payload".into(), true.into())])
+                });
+                payload.insert("recovered_quiescent".into(), true.into());
+                payload.insert(
+                    "next_action".into(),
+                    "The exact stopped process is quiescent. Apply this already-requested control without launching or resuming a provider.".into(),
+                );
+                let changed = requeue.execute(
+                    "UPDATE controls SET state='requested',payload_json=?1,updated_at=?2
+                     WHERE id=?3 AND attempt_id=?4 AND state=?5",
+                    params![serde_json::to_string(&payload)?, now, id, attempt_id, state],
+                )?;
+                if changed != 1 {
+                    // Roll back only the requeue batch, preserving the verified exit.
+                    requeue.finish()?;
+                    return Ok(());
+                }
+            }
+            requeue.commit()?;
+            let kind = kind.as_str();
             transaction.execute(
                 "UPDATE claims SET state='running',updated_at=?1
                   WHERE attempt_id=?2 AND state='unknown'",
@@ -6369,18 +6525,18 @@ impl Store {
                 "cancel" => "cancel_pending",
                 _ => "control_pending",
             }
-        } else if let Some(control_id) = manager_stop_held {
+        } else if let Some((control_id, mut payload)) = manager_stop_held {
+            payload.extend([
+                ("quiescent".into(), true.into()),
+                ("recovered_quiescent".into(), 1.into()),
+                ("native_resume_forbidden".into(), 1.into()),
+                ("resume_fence_generation_id".into(), generation_id.as_str().into()),
+                ("next_action".into(), "Manager is verified stopped. Continue manager releases only this hold; Change manager requires a new current authority decision.".into()),
+            ]);
             transaction.execute(
-                "UPDATE controls SET payload_json=json_set(payload_json,'$.quiescent',1,
-                         '$.recovered_quiescent',1,'$.native_resume_forbidden',1,
-                         '$.resume_fence_generation_id',?2,'$.next_action',?1),updated_at=?3
-                  WHERE id=?4 AND kind='manager_stop' AND state='held'",
-                params![
-                    "Manager is verified stopped. Continue manager releases only this hold; Change manager requires a new current authority decision.",
-                    generation_id,
-                    now,
-                    control_id
-                ],
+                "UPDATE controls SET payload_json=?1,updated_at=?2
+                 WHERE id=?3 AND kind='manager_stop' AND state='held'",
+                params![serde_json::to_string(&payload)?, now, control_id],
             )?;
             transaction.execute(
                 "UPDATE claims SET state='running',updated_at=?1
@@ -6397,37 +6553,45 @@ impl Store {
                 params![now, task_id],
             )?;
             "manager_stop_quiescent"
-        } else if switch_recovery {
-            transaction.execute(
-                "UPDATE switch_intents SET state='rejected',
-                         handoff_json=json_set(handoff_json,'$.recovery_failure',?1,
-                           '$.native_resume_forbidden',1,'$.resume_fence_generation_id',?2),updated_at=?3
-                  WHERE attempt_id=?4 AND old_generation_id=?5
-                    AND state NOT IN ('completed','cancelled','rejected')",
-                params![
-                    "The old generation stopped after exact recovery; submit a corrected current switch rather than dispatching from this recovered intent.",
-                    generation_id,
-                    now,
-                    attempt_id,
-                    generation_id
-                ],
-            )?;
-            transaction.execute(
-                "UPDATE controls SET state='failed',
-                         payload_json=json_set(payload_json,'$.failure',?1,'$.next_action',?2,
-                           '$.native_resume_forbidden',1,'$.resume_fence_generation_id',?3),updated_at=?4
-                  WHERE attempt_id=?5 AND kind='manager_change'
-                    AND state NOT IN ('finished','cancelled','superseded','rejected','failed')
-                    AND json_extract(payload_json,'$.old_generation_id')=?6",
-                params![
-                    "The old manager stopped after exact recovery.",
-                    "Submit a corrected manager change with the current task version; this recovery never dispatches a replacement automatically.",
-                    generation_id,
-                    now,
-                    attempt_id,
-                    generation_id
-                ],
-            )?;
+        } else if switch_needs_recovery || !manager_changes.is_empty() {
+            let switches = {
+                let mut statement = transaction.prepare(&format!(
+                    "SELECT id,handoff_json FROM switch_intents
+                     WHERE attempt_id=?1 AND old_generation_id=?2
+                       AND state NOT IN {SWITCH_SETTLED_STATES_SQL}"
+                ))?;
+                let rows = statement.query_map(params![attempt_id, generation_id], |row| {
+                    Ok((row.get::<_, String>(0)?, read_json_object(row.get_ref(1)?)))
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (id, handoff) in switches {
+                let mut handoff = handoff.unwrap_or_else(|| {
+                    serde_json::Map::from_iter([("malformed_handoff".into(), true.into())])
+                });
+                handoff.extend([
+                    ("recovery_failure".into(), "The old generation stopped after exact recovery; submit a corrected current switch rather than dispatching from this recovered intent.".into()),
+                    ("native_resume_forbidden".into(), 1.into()),
+                    ("resume_fence_generation_id".into(), generation_id.as_str().into()),
+                ]);
+                transaction.execute(
+                    "UPDATE switch_intents SET state='rejected',handoff_json=?1,updated_at=?2
+                     WHERE id=?3",
+                    params![serde_json::to_string(&handoff)?, now, id],
+                )?;
+            }
+            for (id, mut payload) in manager_changes {
+                payload.extend([
+                    ("failure".into(), "The old manager stopped after exact recovery.".into()),
+                    ("next_action".into(), "Submit a corrected manager change with the current task version; this recovery never dispatches a replacement automatically.".into()),
+                    ("native_resume_forbidden".into(), 1.into()),
+                    ("resume_fence_generation_id".into(), generation_id.as_str().into()),
+                ]);
+                transaction.execute(
+                    "UPDATE controls SET state='failed',payload_json=?1,updated_at=?2 WHERE id=?3",
+                    params![serde_json::to_string(&payload)?, now, id],
+                )?;
+            }
             transaction.execute(
                 "UPDATE claims SET state='running',updated_at=?1
                   WHERE attempt_id=?2 AND state='unknown'",
@@ -6583,6 +6747,63 @@ impl Store {
         )
     }
 
+    pub(crate) fn record_failed_conversation_cleanup(
+        &self,
+        conversation: &str,
+        session_id: &str,
+        transcript_epoch: &str,
+        anchor: &crate::domain::ProcessGenerationAnchor,
+        exit: &serde_json::Value,
+    ) -> Result<bool> {
+        if anchor.native_start_marker.is_empty() || exit["process_group_quiescent"] != true {
+            bail!("Failed conversation cleanup requires an exact generation and proven process quiescence");
+        }
+        let anchor_json = serde_json::to_string(anchor)?;
+        let now = Utc::now().to_rfc3339();
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE sessions SET status='exited',launch_state='finished',desired_running=0,
+                 capture_state='complete',exit_json=json_set(?1,'$.failed_spawn_cleanup',json('true')),
+                 updated_at=?2
+             WHERE id=?3 AND conversation_id=?4 AND transcript_epoch=?5
+               AND status='recovery_required' AND launch_state='spawning'
+               AND process_identity_json IS NULL AND recovery_anchor_json=?6
+               AND EXISTS(SELECT 1 FROM conversations c JOIN conversation_reservations r
+                   ON r.conversation_id=c.id WHERE c.id=?4 AND c.generation=?5
+                   AND c.state='recovery_required' AND r.session_id=?3 AND r.state='unknown')",
+            params![exit.to_string(), now, session_id, conversation, transcript_epoch,
+                anchor_json],
+        )?;
+        if changed == 0 {
+            let already_settled: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions s JOIN conversation_reservations r
+                    ON r.session_id=s.id AND r.conversation_id=s.conversation_id
+                 WHERE s.id=?1 AND s.conversation_id=?2 AND s.transcript_epoch=?3
+                   AND s.recovery_anchor_json=?4 AND s.process_identity_json IS NULL
+                   AND s.status='exited' AND s.launch_state='finished' AND r.state='released'
+                   AND json_extract(s.exit_json,'$.process_group_quiescent')=1)",
+                params![session_id, conversation, transcript_epoch, anchor_json],
+                |row| row.get(0),
+            )?;
+            if !already_settled {
+                return Ok(false);
+            }
+        } else {
+            let released = tx.execute(
+                "UPDATE conversation_reservations SET state='released',updated_at=?1
+                 WHERE conversation_id=?2 AND session_id=?3 AND state='unknown'",
+                params![now, conversation, session_id],
+            )?;
+            if released != 1 {
+                bail!("Conversation reservation changed before recording failed startup cleanup");
+            }
+        }
+        settle_conversation_probe_in(&tx, conversation, None, &now)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub(crate) fn update_session_observed_exit(
         &self,
         session_id: &str,
@@ -6609,7 +6830,8 @@ impl Store {
     ) -> Result<bool> {
         let now = Utc::now().to_rfc3339();
         let mut connection = self.lock()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut transaction =
+            connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior_stop: Option<(String, Option<String>)> = transaction
             .query_row(
                 "SELECT status,interrupt_requested_at FROM sessions
@@ -6694,17 +6916,20 @@ impl Store {
             transaction.execute("UPDATE conversation_reservations SET state='released',updated_at=?1 WHERE conversation_id=?2 AND session_id=?3",params![now,id,session_id])?;
             transaction.execute("UPDATE sessions SET status='exited',capture_state='complete',updated_at=?1 WHERE id=?2",params![now,session_id])?;
             transaction.execute("UPDATE conversation_requests SET state='expired' WHERE conversation_id=?1 AND state='denied'",[&id])?;
-            let probe:Option<String>=transaction.query_row("SELECT id FROM conversation_admissions WHERE probe_invocation_id=?1 AND state='probing'",[&id],|r|r.get(0)).optional()?;
-            if let Some(admission) = probe {
+            let probe: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM conversation_admissions WHERE probe_invocation_id=?1 AND state='probing')",[&id],|r|r.get(0))?;
+            if probe {
                 let success:bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM conversation_events WHERE conversation_id=?1 AND kind='turn_completed' AND json_extract(payload_json,'$.status')='completed')",[&id],|r|r.get(0))?;
                 let authorized:bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM provider_validation_invocations v JOIN provider_validation_batches b ON b.id=v.batch_id WHERE v.id=?1 AND v.state='running' AND b.state='running')",[&id],|r|r.get(0))?;
                 let success = success && !unresolved && authorized;
                 let evidence = json_hash(
                     &serde_json::json!({"conversation_id":id,"identity":transaction.query_row::<String,_,_>("SELECT identity_hash FROM conversations WHERE id=?1",[&id],|r|r.get(0))?,"exit":exit,"native_turn_completed":success}),
                 )?;
-                transaction.execute("UPDATE conversation_admissions SET state=?1,evidence_hash=?2,updated_at=?3 WHERE id=?4",params![if success{"proven"}else{"unknown"},if success{Some(evidence)}else{None},now,admission])?;
-                transaction.execute("UPDATE provider_validation_invocations SET state=?1,updated_at=?2,finished_at=?2 WHERE id=?3",params![if success{"succeeded"}else{"delivery_unknown"},now,id])?;
-                transaction.execute("UPDATE provider_validation_batches SET state='finished',finished_at=?1,updated_at=?1 WHERE id=?2",params![now,id])?;
+                settle_conversation_probe_in(
+                    &transaction,
+                    &id,
+                    success.then_some(evidence.as_str()),
+                    &now,
+                )?;
             }
             transaction.commit()?;
             return Ok(true);
@@ -6738,7 +6963,7 @@ impl Store {
             &now,
         )?;
         self.settle_graceful_stop_recovery_after_quiescence(
-            &transaction,
+            &mut transaction,
             session_id,
             transcript_epoch,
             process_json,
@@ -7975,6 +8200,9 @@ impl Store {
              JOIN workspaces w ON w.attempt_id=si.attempt_id
              WHERE si.id=?1 AND si.state='ready_for_dispatch' AND w.state='ready'",
             params![intent_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?,row.get(8)?,row.get(9)?,row.get(10)?,row.get(11)?)))?;
+        if !validation_dispatch {
+            require_switch_dispatch_unpaused(&transaction, &attempt_id)?;
+        }
         let setup_permit_id: Option<String> = None;
         crate::trip::require_attempt_ready(&transaction, &attempt_id, setup_permit_id.as_deref())?;
         if workflow_version != crate::workflow_resources::WORKFLOW_VERSION
@@ -8414,10 +8642,13 @@ impl Store {
         if main && config.role == RoleKind::Implementer && context.lane_id != "default" {
             bail!("Main checkout permits only the default writing lane")
         }
-        require_failure_stop_released(&transaction, &attempt_id)?;
         let permit:Option<(bool,Option<String>,String,Option<String>)>=transaction.query_row("SELECT validation_dispatch,setup_permit_id,lane_id,switch_intent_id FROM launch_permits WHERE id=?1 AND attempt_id=?2 AND role=?3 AND settings_revision=?4 AND state='issued'",params![context.permit_id,attempt_id,config.role.to_string(),context.settings_revision],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional()?;
         let (validation_dispatch, setup_permit_id, permit_lane_id, switch_intent) =
             permit.ok_or_else(|| anyhow!("role launch permit is stale or already consumed"))?;
+        if switch_intent.is_some() && !validation_dispatch {
+            require_switch_dispatch_unpaused(&transaction, &attempt_id)?;
+        }
+        require_failure_stop_released(&transaction, &attempt_id)?;
         if permit_lane_id != context.lane_id {
             bail!("role launch lane changed after permit issuance")
         }
@@ -15349,7 +15580,7 @@ fn existing_schedule_reservation_in(
     Ok(true)
 }
 
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 51;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 52;
 
 /// Reads the durable state cursor. It is committed state only when the
 /// connection is in autocommit mode.
@@ -15361,8 +15592,8 @@ pub(crate) fn read_state_revision(connection: &Connection) -> rusqlite::Result<i
 
 /// The prior schemas an existing database may be migrated from at service
 /// start. Every other non-current version is left unchanged and refused.
-pub(crate) const SERVICE_UPGRADABLE_SCHEMA_VERSIONS: [i64; 20] = [
-    31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50,
+pub(crate) const SERVICE_UPGRADABLE_SCHEMA_VERSIONS: [i64; 21] = [
+    31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51,
 ];
 
 pub(crate) fn require_maintenance_schema(connection: &Connection) -> Result<i64> {
@@ -16038,6 +16269,14 @@ fn migrate(connection: &mut Connection) -> Result<()> {
         transaction
             .commit()
             .context("commit integration dispatch binding migration")?;
+    }
+    if version <= 51 {
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute_batch(MIGRATION_052)?;
+        transaction.pragma_update(None, "user_version", 52)?;
+        transaction
+            .commit()
+            .context("commit audit indexes and triggers migration")?;
     }
     Ok(())
 }
@@ -18340,7 +18579,7 @@ impl ObservationPass<'_> {
                              OR EXISTS(SELECT 1 FROM rework_intents rw WHERE rw.new_attempt_id=a.id
                                AND rw.state NOT IN ('completed','cancelled','failed'))
                              OR EXISTS(SELECT 1 FROM switch_intents si WHERE si.attempt_id=a.id
-                               AND si.state NOT IN ('completed','cancelled','superseded'))),
+                               AND si.state NOT IN {SWITCH_NON_HOLD_STATES_SQL})),
                             EXISTS(SELECT 1 FROM audit_events other JOIN sessions other_session ON other_session.id=other.entity_id
                               WHERE other.event_code='session.resume.rejected' AND other.entity_kind='session'
                                 AND json_extract(other.detail_json,'$.attempt_id')=a.id AND other.id!=e.id
@@ -19264,7 +19503,7 @@ fn reconcile_accepted_resume_turn(
     } else if authority.attempt_status != "needs_input" {
         Some("attempt_not_waiting_on_resume")
     } else if transaction.query_row(
-        "SELECT EXISTS(SELECT 1 FROM controls c WHERE c.attempt_id=?1
+        &format!("SELECT EXISTS(SELECT 1 FROM controls c WHERE c.attempt_id=?1
              AND c.kind!='transition_proposal'
              AND c.state NOT IN ('finished','cancelled','superseded','rejected','failed','abandoned'))
            OR EXISTS(SELECT 1 FROM restart_candidates rc WHERE rc.attempt_id=?1
@@ -19274,7 +19513,7 @@ fn reconcile_accepted_resume_turn(
            OR EXISTS(SELECT 1 FROM rework_intents rw WHERE rw.new_attempt_id=?1
              AND rw.state NOT IN ('completed','cancelled','failed'))
            OR EXISTS(SELECT 1 FROM switch_intents si WHERE si.attempt_id=?1
-             AND si.state NOT IN ('completed','cancelled','superseded'))",
+             AND si.state NOT IN {SWITCH_NON_HOLD_STATES_SQL})"),
         params![authority.attempt_id],
         |row| row.get::<_, bool>(0),
     )? {
@@ -19592,11 +19831,11 @@ fn settle_completed_review_exit(
         detail_json=json_set(detail_json,'$.verification',json(?2)) WHERE id=?3",
         params![now,serde_json::json!({"source":"completed_review_positive_exit","process_group_quiescent":true,"transcript_epoch":epoch}).to_string(),recovery])?;
     let independent_hold: bool = transaction.query_row(
-        "SELECT EXISTS(SELECT 1 FROM recovery_records WHERE state='attention_required' AND (attempt_id=?1 OR id='database-restore-hold'))
+        &format!("SELECT EXISTS(SELECT 1 FROM recovery_records WHERE state='attention_required' AND (attempt_id=?1 OR id='database-restore-hold'))
           OR EXISTS(SELECT 1 FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id WHERE g.attempt_id=?1 AND s.status='recovery_required')
           OR EXISTS(SELECT 1 FROM controls WHERE attempt_id=?1 AND state NOT IN ('finished','cancelled','superseded','rejected','failed','abandoned') AND NOT (kind='transition_proposal' AND state='proposed'))
-          OR EXISTS(SELECT 1 FROM switch_intents WHERE attempt_id=?1 AND state NOT IN ('completed','cancelled','rejected','superseded'))
-          OR EXISTS(SELECT 1 FROM restart_candidates WHERE attempt_id=?1 AND state NOT IN ('resumed','released_fresh_dispatch','cancelled'))",
+          OR EXISTS(SELECT 1 FROM switch_intents WHERE attempt_id=?1 AND state NOT IN {SWITCH_SETTLED_STATES_SQL})
+          OR EXISTS(SELECT 1 FROM restart_candidates WHERE attempt_id=?1 AND state NOT IN ('resumed','released_fresh_dispatch','cancelled'))"),
         params![attempt], |row| row.get(0),
     )?;
     if !independent_hold {
@@ -19950,7 +20189,7 @@ fn eligible_stopped_turn(
                      AND NOT (control.kind='transition_proposal' AND control.state='proposed'))
                  AND NOT EXISTS(SELECT 1 FROM switch_intents switch
                    WHERE switch.attempt_id=bounded_turn.attempt_id
-                     AND switch.state NOT IN ('completed','cancelled','rejected','superseded'))
+                     AND switch.state NOT IN {SWITCH_SETTLED_STATES_SQL})
                  AND NOT EXISTS(SELECT 1 FROM restart_candidates restart
                    WHERE restart.attempt_id=bounded_turn.attempt_id
                      AND restart.state NOT IN ('resumed','released_fresh_dispatch','cancelled'))

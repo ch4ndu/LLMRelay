@@ -37,6 +37,77 @@ use std::{
     sync::{Arc, Barrier, Mutex, OnceLock},
 };
 
+#[test]
+fn internal_launch_preserves_exit_anchor_when_provider_receives_group_sigint() -> anyhow::Result<()>
+{
+    use agenticjira::domain::LaunchHandshake;
+    use std::time::{Duration, Instant};
+
+    struct Launcher(std::process::Child);
+    impl Drop for Launcher {
+        fn drop(&mut self) {
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                unsafe { libc::killpg(self.0.id() as libc::pid_t, libc::SIGKILL) };
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    let root =
+        std::env::temp_dir().join(format!("llmrelay-launch-signal-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root)?;
+    let anchor = root.join("process.json");
+    let mut launcher = Launcher(
+        Command::new(env!("CARGO_BIN_EXE_llmrelay"))
+            .args(["internal-launch", "--anchor"])
+            .arg(&anchor)
+            .args(["--executable", "/bin/sleep", "--", "20"])
+            .spawn()?,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (leader, provider) = loop {
+        if let Ok(bytes) = std::fs::read(&anchor) {
+            if let LaunchHandshake::ProviderSpawned { leader, provider } =
+                serde_json::from_slice(&bytes)?
+            {
+                break (leader, provider);
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "launcher did not publish its spawn anchor"
+        );
+        assert!(launcher.0.try_wait()?.is_none());
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(leader.pid, launcher.0.id());
+    assert_ne!(provider.pid, leader.pid);
+    assert_eq!(provider.process_group_id, leader.process_group_id);
+    let signalled = unsafe { libc::killpg(leader.process_group_id, libc::SIGINT) };
+    assert_eq!(signalled, 0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = launcher.0.try_wait()? {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "launcher did not reap its interrupted child"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(128));
+    let receipt = serde_json::from_slice::<LaunchHandshake>(&std::fs::read(&anchor)?)?;
+    assert!(matches!(
+        receipt,
+        LaunchHandshake::ProviderExited { leader: found_leader, provider: found_provider, exit_code: None, signal: Some(libc::SIGINT) }
+            if found_leader == leader && found_provider == provider
+    ));
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 #[path = "support/provider_cli.rs"]
 mod provider_cli;
 
@@ -1233,7 +1304,7 @@ fn m4a_restore_session_check_and_claim_recovery_never_resurrects_work() {
         "implementer",
         "restore-generation",
         "restore-session",
-        "running",
+        "interrupt_requested",
     );
     let prior_boot = m4a_prior_boot_identity();
     let anchor = serde_json::json!({
@@ -1246,7 +1317,8 @@ fn m4a_restore_session_check_and_claim_recovery_never_resurrects_work() {
     source.execute("UPDATE projects SET repository_path='/tmp'", []);
     source.execute(
         "UPDATE sessions SET recovery_root_pid=429496729,recovery_process_group_id=429496729,
-           recovery_anchor_json=?1,launch_boot_identity=?2 WHERE id='restore-session'",
+           recovery_anchor_json=?1,launch_boot_identity=?2,desired_running=1,
+           interrupt_requested_at='2026-01-01T00:00:00Z' WHERE id='restore-session'",
         params![&anchor, &prior_boot],
     );
     source.execute(
@@ -1263,14 +1335,213 @@ fn m4a_restore_session_check_and_claim_recovery_never_resurrects_work() {
            '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
         [],
     );
+    source.execute_batch(
+        "INSERT INTO provider_validation_batches(id,operation_id,request_hash,preview_hash,selection_json,
+             max_fresh_calls,native_calls_authorized,state,created_at,updated_at)
+         VALUES('checks','checks','req','preview','[]',2,1,'running','now','now'),
+               ('sibling','sibling','req','preview','[]',1,1,'running','now','now');
+         INSERT INTO provider_validation_invocations(id,batch_id,ordinal,provider,model,effort,evidence_key,state,created_at,updated_at)
+         VALUES('interrupted','checks',0,'codex','fixture','none','a','cancel_requested','now','now'),
+               ('exited','checks',1,'codex','fixture','none','b','delivery_unknown','now','now'),
+               ('unrelated','sibling',0,'codex','fixture','none','c','failed','now','now');
+         INSERT INTO sessions(id,provider,status,launch_config_json,executable_version,transcript_epoch,
+             provider_validation_invocation_id,launch_state,desired_running,exit_json,created_at,updated_at)
+         VALUES('provider-interrupted','codex','interrupt_requested','{}','fixture','pa','interrupted','started',1,NULL,'now','now'),
+               ('provider-exited','codex','exited','{}','fixture','pb','exited','finished',0,
+                 '{\"process_group_quiescent\":false}','now','now');",
+    );
+    source.execute(
+        "UPDATE sessions SET recovery_anchor_json=?1,launch_boot_identity=?2
+         WHERE provider_validation_invocation_id IS NOT NULL",
+        params![anchor, prior_boot],
+    );
+    source.execute_batch(
+        "INSERT INTO recovery_records(id,state,detail_json,created_at,updated_at)
+         VALUES('old-provider-record','attention_required',
+                 '{\"kind\":\"database_restore_provider_validation\",\"operation_id\":\"old\"}','now','now'),
+               ('old-conversation-record','attention_required',
+                 '{\"kind\":\"database_restore_conversation\",\"operation_id\":\"old\"}','now','now');",
+    );
     let mut source_paths = m4a_paths("process-recovery-source");
     source_paths.database = source.database.clone();
     source_paths.state = source.root.clone();
+    source.execute(
+        "UPDATE sessions SET launch_state='reserved' WHERE id='provider-interrupted'",
+        [],
+    );
+    let reserved_backup = m4a_backup_path(&database::backup(&source_paths, None).unwrap());
+    source.execute(
+        "UPDATE sessions SET launch_state='started' WHERE id='provider-interrupted'",
+        [],
+    );
+
+    let settle_cli = |target: &InstancePaths, record: &str| {
+        Command::new(env!("CARGO_BIN_EXE_llmrelay"))
+            .arg("database")
+            .arg("--data-dir")
+            .arg(&target.root)
+            .args(["settle-provider-validation", "--record-id", record])
+            .output()
+            .unwrap()
+    };
+    let reserved_target = m4a_paths("process-recovery-reserved-target");
+    database::restore(&reserved_target, &reserved_backup).unwrap();
+    let reserved_snapshot = || -> (String, String) {
+        Connection::open(&reserved_target.database).unwrap().query_row(
+            "SELECT r.id,json_array(r.state,r.detail_json,r.resolved_at,r.updated_at,
+                     s.status,s.launch_state,s.desired_running,s.exit_json,s.updated_at,
+                     s.launch_boot_identity,s.recovery_anchor_json,
+                     i.state,i.failure_reason,i.result_hash,i.finished_at,i.updated_at,
+                     (SELECT revision FROM state_revision WHERE singleton=1))
+             FROM recovery_records r JOIN sessions s ON s.id=r.session_id
+             JOIN provider_validation_invocations i ON i.id=s.provider_validation_invocation_id
+             WHERE s.id='provider-interrupted'
+               AND s.launch_state='reserved' AND s.launch_boot_identity=?1 AND s.recovery_anchor_json=?2
+               AND r.state='attention_required' AND i.state='delivery_unknown'
+               AND json_extract(r.detail_json,'$.kind')='database_restore_provider_validation'",
+            params![prior_boot, anchor],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap()
+    };
+    let before = reserved_snapshot();
+    let refused = settle_cli(&reserved_target, &before.0);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains(
+        "a restored pre-launch reservation cannot prove that no launch followed the backup"
+    ));
+    assert_eq!(reserved_snapshot(), before);
+
     let backup = m4a_backup_path(&database::backup(&source_paths, None).unwrap());
     let target = m4a_paths("process-recovery-target");
     database::restore(&target, &backup).unwrap();
-    let restored = Store::open(&target.database).unwrap();
+    let connection = Connection::open(&target.database).unwrap();
+    assert_eq!(connection.query_row(
+        "SELECT COUNT(*) FROM recovery_records
+         WHERE id IN ('old-provider-record','old-conversation-record') AND state='resolved_superseded'",
+        [], |row| row.get::<_, i64>(0),
+    ).unwrap(), 2);
+    let session_recovery =
+        |session: &str, kind: &str| -> String {
+            connection.query_row(
+            "SELECT id FROM recovery_records WHERE session_id=?1 AND state='attention_required'
+             AND json_extract(detail_json,'$.kind')=?2",
+            [session, kind],
+            |row| row.get(0),
+        ).unwrap()
+        };
+    for session in ["restore-session", "provider-interrupted"] {
+        assert!(connection
+            .query_row(
+                "SELECT status='recovery_required' AND desired_running=0 FROM sessions WHERE id=?1",
+                [session],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap());
+    }
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT launch_state FROM sessions WHERE id='provider-interrupted'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+        "started",
+    );
+    let role_record = session_recovery("restore-session", "database_restore_session");
+    let provider_records = ["provider-exited", "provider-interrupted"]
+        .map(|session| session_recovery(session, "database_restore_provider_validation"));
+    drop(connection);
+    assert!(database::release_hold(&target).is_err());
 
+    Connection::open(&target.database)
+        .unwrap()
+        .execute(
+            "UPDATE provider_validation_batches SET state='running',finished_at=NULL
+                        WHERE id='sibling'",
+            [],
+        )
+        .unwrap();
+    let settle = |record: &str| {
+        let output = settle_cli(&target, record);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    // A connection kept open across CLI processes can retain a stale WAL view.
+    let batch_state = |batch: &str| {
+        Connection::open(&target.database)
+            .unwrap()
+            .query_row(
+                "SELECT state FROM provider_validation_batches WHERE id=?1",
+                [batch],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+    };
+    let state_revision = || {
+        Connection::open(&target.database)
+            .unwrap()
+            .query_row(
+                "SELECT revision FROM state_revision WHERE singleton=1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    for (index, record) in provider_records.iter().enumerate() {
+        let prior_revision = state_revision();
+        let result = settle(record);
+        assert_eq!(result["already_settled"], false);
+        assert_eq!(result["batch_id"], "checks");
+        let settled_revision = state_revision();
+        assert!(settled_revision > prior_revision);
+        assert_eq!(settle(record)["already_settled"], true);
+        assert_eq!(state_revision(), settled_revision);
+        assert_eq!(batch_state("checks"), ["running", "finished"][index]);
+        assert_eq!(batch_state("sibling"), "running");
+    }
+    let connection = Connection::open(&target.database).unwrap();
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM sessions s JOIN provider_validation_invocations i
+           ON s.provider_validation_invocation_id=i.id
+         WHERE s.status='exited' AND s.desired_running=0 AND i.state='failed'
+           AND i.failure_reason LIKE '%delivery unknown%'
+           AND json_extract(s.exit_json,'$.process_group_quiescent')=1
+           AND json_extract(s.exit_json,'$.restored_settlement')=1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        2
+    );
+    for (table, expected, filter) in [
+        ("provider_observations", 0, "1"),
+        (
+            "audit_events",
+            2,
+            "event_code='database.restore.provider_validation_settled'",
+        ),
+    ] {
+        assert_eq!(
+            connection
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE {filter}"),
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            expected
+        );
+    }
+    drop(connection);
+
+    let restored = Store::open(&target.database).unwrap();
     let version = |path: &PathBuf| {
         Connection::open(path)
             .unwrap()
@@ -1299,7 +1570,7 @@ fn m4a_restore_session_check_and_claim_recovery_never_resurrects_work() {
             operation_id: "restore-session-recovery".into(),
             task_id: "t".into(),
             attempt_id: "a".into(),
-            recovery_id: Connection::open(&target.database).unwrap().query_row("SELECT id FROM recovery_records WHERE session_id='restore-session' AND state='attention_required' LIMIT 1", [], |row| row.get::<_, String>(0)).unwrap(),
+            recovery_id: role_record,
             session_id: Some("restore-session".into()),
             expected_version: version(&target.database),
             decision: "confirm_quiescent".into(),
@@ -1339,7 +1610,21 @@ fn m4a_restore_session_check_and_claim_recovery_never_resurrects_work() {
         "held:paused"
     );
     drop(connection);
-    database::release_hold(&target).unwrap();
+    assert_eq!(
+        database::release_hold(&target).unwrap()["restore_hold"],
+        false
+    );
+    assert_eq!(
+        Connection::open(&target.database)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM provider_observations", [], |row| row
+                .get::<_, i64>(
+                0
+            ),)
+            .unwrap(),
+        0,
+    );
+    std::fs::remove_dir_all(reserved_target.root).unwrap();
 }
 
 #[test]
@@ -1489,6 +1774,104 @@ fn m4a_restore_hold_checks_recorded_check_members_outside_a_vacant_group() {
     }
     std::fs::remove_dir_all(empty_backup.parent().unwrap()).unwrap();
     std::fs::remove_dir_all(empty.root).unwrap();
+}
+
+#[test]
+fn m4a_restore_hold_checks_exited_displaced_provider_session_members() {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    let source = m4a_paths("displaced-provider-old-backup");
+    drop(Store::open(&source.database).unwrap());
+    let backup = m4a_backup_path(&database::backup(&source, None).unwrap());
+
+    let mut member = Command::new("/bin/cat")
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = member.id();
+    let output = Command::new("/bin/ps")
+        .args(["-axo", "pid=,pgid=,lstart="])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let inventory = recovery::parse_process_inventory(&output.stdout).unwrap();
+    let (_, pgid, marker) = inventory.iter().find(|(id, _, _)| *id == pid).unwrap();
+    let original_group = 2_000_000_000_i32;
+    assert!(!inventory
+        .iter()
+        .any(|(id, group, _)| { *id == original_group as u32 || *group == original_group }));
+    let boot = agenticjira::supervisor::system_boot_identity().unwrap();
+    let anchor = serde_json::json!({
+        "pid":original_group,"process_group_id":original_group,
+        "native_start_marker":"absent-provider-leader","boot_identity":boot,
+    });
+    let mut displaced_targets = Vec::new();
+    for exit_json in [
+        r#"{"process_group_quiescent":false}"#,
+        r#"{"process_group_quiescent":1}"#,
+        r#"{"process_group_quiescent":1.0}"#,
+    ] {
+        let target = m4a_paths("displaced-provider-live-member");
+        drop(Store::open(&target.database).unwrap());
+        let connection = Connection::open(&target.database).unwrap();
+        connection.execute_batch(
+            "INSERT INTO provider_validation_batches(id,operation_id,request_hash,preview_hash,
+                 selection_json,max_fresh_calls,native_calls_authorized,state,created_at,updated_at)
+             VALUES('batch','batch','request','preview','[]',1,1,'running','now','now');
+             INSERT INTO provider_validation_invocations(id,batch_id,ordinal,provider,model,effort,
+                 evidence_key,state,created_at,updated_at)
+             VALUES('invocation','batch',0,'codex','fixture','none','key','delivery_unknown','now','now');",
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO sessions(id,provider,status,launch_config_json,executable_version,transcript_epoch,
+                 provider_validation_invocation_id,launch_state,exit_json,recovery_anchor_json,
+                 recovery_process_group_id,launch_boot_identity,created_at,updated_at)
+             VALUES('displaced-provider','codex','exited','{}','fixture','epoch','invocation','finished',
+                 ?1,?2,?3,?4,'now','now')",
+            params![exit_json, anchor.to_string(), original_group, boot],
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO session_processes(session_id,pid,native_start_marker,process_group_id,parent_pid,last_seen_at)
+             VALUES('displaced-provider',?1,?2,?3,?4,'now')",
+            params![pid, marker, pgid, std::process::id()],
+        ).unwrap();
+        drop(connection);
+
+        database::restore(&target, &backup).unwrap();
+        let journal = m4a_read_journal(&target);
+        let sessions = journal["inventory"]["evidence"]["sessions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(sessions.len(), 1, "{exit_json}");
+        assert_eq!(sessions[0]["id"], "displaced-provider");
+        assert_eq!(sessions[0]["status"], "exited");
+        assert_eq!(
+            sessions[0]["recorded_processes"],
+            serde_json::json!([[pid, marker, pgid]])
+        );
+        let error = database::release_hold(&target).unwrap_err();
+        let detail = format!("{error:#}");
+        assert!(
+            detail.contains("displaced-provider")
+                && detail.contains("process identities remain live"),
+            "{exit_json}: {detail}"
+        );
+        assert_eq!(m4a_read_journal(&target)["phase"], "completed");
+        displaced_targets.push(target);
+    }
+    drop(member.stdin.take());
+    assert!(member.wait().unwrap().success());
+    for target in displaced_targets {
+        assert_eq!(
+            database::release_hold(&target).unwrap()["restore_hold"],
+            false
+        );
+        std::fs::remove_dir_all(target.root).unwrap();
+    }
+    std::fs::remove_dir_all(backup.parent().unwrap()).unwrap();
+    std::fs::remove_dir_all(source.root).unwrap();
 }
 
 #[test]
@@ -2505,6 +2888,41 @@ impl Fixture {
         assert_eq!(output(&path, &["log", "-1", "--format=%B"]).trim(), "base");
         path
     }
+}
+
+#[test]
+fn workspace_git_validates_operands_across_repository_commands() {
+    use agenticjira::workspace;
+
+    let fixture = Fixture::new("workspace-git-boundary");
+    let root = fixture.repository("repository").canonicalize().unwrap();
+    let repository = workspace::inspect(&root).unwrap();
+    assert_eq!(
+        workspace::resolve_commit(&repository, "HEAD").unwrap(),
+        repository.head
+    );
+    assert!(workspace::is_ancestor(&repository, "HEAD", "HEAD").unwrap());
+    assert!(workspace::commit_exists(&repository, "HEAD").unwrap());
+    assert!(workspace::tree_entry(&repository, "HEAD", "fixture.txt")
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        workspace::committed_files(&root, "HEAD", &["fixture.txt", "missing"]).unwrap(),
+        vec![Some(b"base\n".to_vec()), None]
+    );
+
+    for operand in ["-operand", "HEAD\0tail", "HEAD\rtail", "HEAD\ntail"] {
+        assert!(workspace::resolve_commit(&repository, operand).is_err());
+        assert!(workspace::is_ancestor(&repository, "HEAD", operand).is_err());
+        assert!(workspace::commit_exists(&repository, operand).is_err());
+        assert!(workspace::tree_entry(&repository, operand, "fixture.txt").is_err());
+        assert!(workspace::tree_entry(&repository, "HEAD", operand).is_err());
+        assert!(workspace::committed_files(&root, operand, &["fixture.txt"]).is_err());
+        assert!(workspace::committed_files(&root, "HEAD", &[operand]).is_err());
+    }
+    let destination = fixture.root.join("detached");
+    workspace::create_detached_worktree(&repository, &destination, &repository.head).unwrap();
+    assert_eq!(workspace::head(&destination).unwrap(), repository.head);
 }
 
 impl Drop for Fixture {
@@ -3862,6 +4280,55 @@ fn runtime_capacity_rejection_preserves_unspent_authorization() {
         "failed",
         "actual launch failures still require a fresh scope"
     );
+}
+
+#[test]
+fn startup_reconciliation_leaves_interrupted_setup_and_runtime_fixture_workspaces_alone() {
+    let (setup, _, setup_id) = authorized_setup_probe_fixture("startup-setup-fixture");
+    let (runtime, _, _, admission) = authorized_runtime_fixture("startup-runtime-fixture");
+    for (fixture, producer, binding) in [
+        (
+            &setup,
+            "SELECT discovery_attempt_id FROM trip_setup_operations WHERE id=?1",
+            &setup_id,
+        ),
+        (
+            &runtime,
+            "SELECT attempt_id FROM trip_runtime_probes WHERE admission_id=?1 AND role='manager'",
+            &admission,
+        ),
+    ] {
+        let attempt: String = fixture
+            .connection()
+            .query_row(producer, [binding], |row| row.get(0))
+            .unwrap();
+        fixture.execute("UPDATE attempts SET status='held' WHERE id=?1", [&attempt]);
+        fixture.execute(
+            "UPDATE tasks SET lifecycle='validation'
+             WHERE id=(SELECT task_id FROM attempts WHERE id=?1)",
+            [&attempt],
+        );
+        fixture.execute(
+            "UPDATE workspaces SET state='reserved',policy_json='{}' WHERE attempt_id=?1",
+            [&attempt],
+        );
+        fixture.assert_scalar::<i64>(
+            &format!("SELECT COUNT(*) FROM claims WHERE attempt_id='{attempt}'"),
+            0,
+        );
+        assert!(scheduler(fixture, fixture.root.join("artifacts"))
+            .reconcile_unknown()
+            .unwrap()
+            .is_empty());
+        fixture.assert_scalar::<String>(
+            &format!("SELECT state FROM workspaces WHERE attempt_id='{attempt}'"),
+            "reserved".into(),
+        );
+        fixture.assert_scalar::<i64>(
+            &format!("SELECT COUNT(*) FROM recovery_records WHERE attempt_id='{attempt}'"),
+            0,
+        );
+    }
 }
 
 fn authorized_runtime_fixture(name: &str) -> (Fixture, InstancePaths, String, String) {
@@ -15027,10 +15494,11 @@ fn session_recovery_workspace_reservation_reconciles_or_cancels_the_complete_tup
             "SELECT active_config_revision_id FROM trip_project_state WHERE project_id='{project}'"
         ));
         let profile_capability = format!("{name}-workspace-recovery-capability");
+        let capability_key = format!("{name}-fixture-capability-key");
         fixture.execute(
             "INSERT INTO capabilities(id,provider,executable_version,role,mode,config_hash,status,evidence_reference,gaps_json,checked_at,proof_json)
-             VALUES(?1,'claude','fixture','implementer','interactive_pty','fixture-capability-key','supported','fixture','[]','2026-01-01T00:00:00Z','{}')",
-            params![profile_capability],
+             VALUES(?1,'claude','fixture','implementer','interactive_pty',?2,'supported','fixture','[]','2026-01-01T00:00:00Z','{}')",
+            params![profile_capability, capability_key],
         );
         for role in [
             "manager",
@@ -15042,8 +15510,8 @@ fn session_recovery_workspace_reservation_reconciles_or_cancels_the_complete_tup
         ] {
             fixture.execute(
                 "INSERT INTO trip_attempt_profiles(attempt_id,role,settings_revision,activation_id,source,profile_json,profile_hash,project_config_revision_id,project_configuration_hash,adapter_name,adapter_hash,capability_id,capability_key,capability_proof_hash,bound_at)
-                 VALUES(?1,?2,1,NULL,'fixture','{}','fixture-profile',?3,'configuration','fixture','fixture',?4,'fixture-capability-key','fixture-proof','2026-01-01T00:00:00Z')",
-                params![attempt_id, role, profile_config_revision, profile_capability],
+                 VALUES(?1,?2,1,NULL,'fixture','{}','fixture-profile',?3,'configuration','fixture','fixture',?4,?5,'fixture-proof','2026-01-01T00:00:00Z')",
+                params![attempt_id, role, profile_config_revision, profile_capability, capability_key],
             );
         }
         fixture.execute(
@@ -15072,7 +15540,7 @@ fn session_recovery_workspace_reservation_reconciles_or_cancels_the_complete_tup
                 "adapter":"fixture",
                 "adapter_hash":"fixture",
                 "capability_id":profile_capability.clone(),
-                "capability_key":"fixture-capability-key",
+                "capability_key":capability_key,
                 "capability_proof_hash":"fixture-proof"
             })
         })
@@ -15106,6 +15574,114 @@ fn session_recovery_workspace_reservation_reconciles_or_cancels_the_complete_tup
         );
         (task_id, attempt_id, workspace_id, workspace_path)
     };
+    let startup = Fixture::new("workspace-startup-isolation");
+    let (missing_task, missing_attempt, missing_workspace, _) =
+        reserve_workspace(&startup, "missing-claim");
+    startup.execute("DELETE FROM claims WHERE attempt_id=?1", [&missing_attempt]);
+    let (_, malformed_attempt, malformed_workspace, _) =
+        reserve_workspace(&startup, "malformed-policy");
+    let (_, valid_attempt, valid_workspace, _) = reserve_workspace(&startup, "valid-sibling");
+    startup.execute_batch(
+        "UPDATE workspaces SET state='reserved';
+         UPDATE attempts SET status='workspace_reserved';
+         UPDATE claims SET state='reserved';
+         UPDATE workspaces SET policy_json='{\"workspace_mode\":\"bad-mode\"}'
+           WHERE id='malformed-policy-workspace';",
+    );
+    assert_eq!(
+        scheduler(&startup, startup.root.join("artifacts"))
+            .reconcile_unknown()
+            .unwrap(),
+        vec![valid_attempt.clone()],
+    );
+    startup.assert_scalar::<String>(
+        &format!("SELECT state FROM claims WHERE attempt_id='{malformed_attempt}'"),
+        "unknown".into(),
+    );
+    startup.assert_scalar::<String>(
+        &format!(
+            "SELECT json_extract(detail_json,'$.kind') FROM recovery_records
+                  WHERE attempt_id='{malformed_attempt}' AND state='attention_required'"
+        ),
+        "workspace_reservation".into(),
+    );
+    startup.assert_scalar::<String>(
+        &format!("SELECT state FROM workspaces WHERE id='{malformed_workspace}'"),
+        "recovery_required".into(),
+    );
+    startup.assert_scalar::<String>(
+        &format!("SELECT w.state||':'||a.status||':'||t.attention
+                  FROM workspaces w JOIN attempts a ON a.id=w.attempt_id JOIN tasks t ON t.id=a.task_id
+                  WHERE w.id='{missing_workspace}' AND a.id='{missing_attempt}' AND t.id='{missing_task}'"),
+        "recovery_required:needs_recovery:needs_recovery".into(),
+    );
+    startup.assert_scalar::<i64>(
+        &format!("SELECT COUNT(*) FROM audit_events WHERE entity_id='{missing_workspace}'
+                  AND event_code='workspace.reservation.missing_claim' AND json_extract(detail_json,'$.reason') LIKE '%claim%'"),
+        1,
+    );
+    startup.assert_scalar::<i64>(
+        &format!("SELECT COUNT(*) FROM recovery_records WHERE attempt_id='{missing_attempt}'"),
+        0,
+    );
+    startup.assert_scalar::<String>(
+        &format!("SELECT state FROM workspaces WHERE id='{valid_workspace}'"),
+        "ready".into(),
+    );
+
+    startup.execute(
+        "UPDATE workspaces SET policy_json='{' WHERE id=?1",
+        [&malformed_workspace],
+    );
+    assert!(scheduler(&startup, startup.root.join("artifacts"))
+        .reconcile_unknown()
+        .unwrap()
+        .is_empty());
+    startup.assert_scalar::<i64>(
+        &format!("SELECT COUNT(*) FROM recovery_records WHERE attempt_id='{malformed_attempt}'
+                  AND state='attention_required' AND json_extract(detail_json,'$.reason') LIKE '%EOF%'"),
+        1,
+    );
+    startup.assert_scalar::<i64>(
+        &format!(
+            "SELECT COUNT(*) FROM audit_events WHERE entity_id='{missing_workspace}'
+                  AND event_code='workspace.reservation.missing_claim'"
+        ),
+        1,
+    );
+
+    for (invalid_policy, expected_reason) in [
+        ("X'deadbeef'", "%expected TEXT%"),
+        ("CAST(X'deadbeef' AS TEXT)", "%not valid UTF-8%"),
+    ] {
+        startup.execute_batch(&format!(
+            "UPDATE workspaces SET policy_json={invalid_policy} WHERE id='{malformed_workspace}';
+             UPDATE workspaces SET state='reserved' WHERE id='{valid_workspace}';
+             UPDATE attempts SET status='workspace_reserved' WHERE id='{valid_attempt}';
+             UPDATE claims SET state='reserved' WHERE attempt_id='{valid_attempt}';",
+        ));
+        assert_eq!(
+            scheduler(&startup, startup.root.join("artifacts"))
+                .reconcile_unknown()
+                .unwrap(),
+            vec![valid_attempt.clone()],
+        );
+        startup.assert_scalar::<String>(
+            &format!("SELECT state FROM workspaces WHERE id='{valid_workspace}'"),
+            "ready".into(),
+        );
+        startup.assert_scalar::<i64>(
+            &format!(
+                "SELECT COUNT(*) FROM recovery_records r JOIN claims c ON c.attempt_id=r.attempt_id
+                 WHERE r.attempt_id='{malformed_attempt}' AND r.state='attention_required'
+                   AND c.state='unknown' AND json_extract(r.detail_json,'$.kind')='workspace_reservation'
+                   AND json_extract(r.detail_json,'$.observed_filesystem.stage')='startup_policy'
+                   AND json_extract(r.detail_json,'$.reason') LIKE '{expected_reason}'"
+            ),
+            1,
+        );
+    }
+
     let mark_workspace_recovery =
         |fixture: &Fixture, task_id: &str, attempt_id: &str, workspace_id: &str| {
             fixture.execute(
@@ -18479,10 +19055,54 @@ fn trip_disjoint_lanes_keep_independent_credentials_and_require_quiescence() {
             .map(|value| serde_json::from_str(&value).unwrap())
             .unwrap();
         let agent_claimed_output_hash = sha256(lane.as_bytes());
-        let yield_result = agenticjira::trip::yield_lane(
-            &fixture.store, &context,
-            &serde_json::json!({"source_hashes": sources, "changed_paths": [], "agent_claimed_output_hash": agent_claimed_output_hash}),
-        ).unwrap();
+        let receipt = serde_json::json!({
+            "source_hashes":sources,
+            "changed_paths":[],
+            "agent_claimed_output_hash":agent_claimed_output_hash,
+        });
+        if lane == "lane_a" {
+            let mut stale_credentials = context.clone();
+            stale_credentials.credential_id = "unknown-credential".into();
+            let mut stale_session = context.clone();
+            stale_session.session_id = "unknown-session".into();
+            let mut stale_epoch = context.clone();
+            stale_epoch.transcript_epoch = "old-epoch".into();
+            let mut stale_generation = context.clone();
+            stale_generation.role_generation_id = "old-generation".into();
+            let mut stale_attempt = context.clone();
+            stale_attempt.attempt_id = "other-attempt".into();
+            let mut stale_lane = context.clone();
+            stale_lane.lane_id = "other-lane".into();
+            for stale in [
+                stale_credentials,
+                stale_session,
+                stale_epoch,
+                stale_generation,
+                stale_attempt,
+                stale_lane,
+            ] {
+                let error =
+                    agenticjira::trip::yield_lane(&fixture.store, &stale, &receipt).unwrap_err();
+                assert!(format!("{error:#}").contains("lane yield authority is stale"));
+            }
+            fixture.execute(
+                "UPDATE role_credentials SET revoked_at='2026-01-01' WHERE id=?1",
+                params![context.credential_id],
+            );
+            let error =
+                agenticjira::trip::yield_lane(&fixture.store, &context, &receipt).unwrap_err();
+            assert!(format!("{error:#}").contains("lane yield authority is stale"));
+            fixture.assert_scalar(
+                "SELECT state || ':' || receipt_json FROM implementation_lanes WHERE lane_key='lane_a'",
+                "active:{}".to_owned(),
+            );
+            fixture.execute(
+                "UPDATE role_credentials SET revoked_at=NULL WHERE id=?1",
+                params![context.credential_id],
+            );
+        }
+        let yield_result =
+            agenticjira::trip::yield_lane(&fixture.store, &context, &receipt).unwrap();
         if lane == "lane_a" {
             assert_ne!(
                 agent_claimed_output_hash,
@@ -18795,6 +19415,68 @@ fn trip_disjoint_lanes_keep_independent_credentials_and_require_quiescence() {
     let exported = String::from_utf8_lossy(&std::fs::read(archive).unwrap()).into_owned();
     assert!(!exported.contains("SERVICE-CHECK-EXPORT-SENTINEL"));
     assert!(exported.contains("shell-check") && exported.contains("exact_command_hash"));
+
+    let worktree = plan.workspace_path.canonicalize().unwrap();
+    for wrapper in ["PYTHON3", "Env", "fish", "wish8.5", "tclsh8.6"] {
+        std::fs::copy("/usr/bin/true", worktree.join(wrapper)).unwrap();
+    }
+    std::os::unix::fs::symlink(worktree.join("PYTHON3"), worktree.join("launcher")).unwrap();
+    for (index, (executable, arguments, reason)) in [
+        ("./PYTHON3", "[]", "remain exact-only"),
+        ("./Env", "[]", "remain exact-only"),
+        ("./wish8.5", "[]", "remain exact-only"),
+        ("./tclsh8.6", "[]", "remain exact-only"),
+        ("./launcher", "[]", "symlink"),
+        ("/bin/sh", r#"["-c","echo hi","x"]"#, "remain exact-only"),
+        ("./fish", r#"["-c","echo hi"]"#, "remain exact-only"),
+        ("~/run", "[]", "unsafe executable spelling"),
+        ("./run\u{00a0}more", "[]", "unsafe executable spelling"),
+        ("VAR=/path", "[]", "unsafe executable spelling"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fixture.execute(
+            "UPDATE trip_verification_checks SET command_kind='structured_argv',executable=?1,
+             arguments_json=?2,shell_command=NULL WHERE id='shell-check'",
+            params![executable, arguments],
+        );
+        let verification = current_verification("shell-check");
+        assert!(
+            verification["authorization"]["family_preview"].is_null(),
+            "{executable}"
+        );
+        let authorize = |lifetime: &str| TripHumanAction::AuthorizeCheck {
+            attempt_id: plan.attempt_id.clone(),
+            check_id: "shell-check".into(),
+            selected_revision: 1,
+            exact_command_hash: verification["exact_command_hash"].as_str().unwrap().into(),
+            scope_hash: verification["scope_hash"].as_str().unwrap().into(),
+            decision: "approved".into(),
+            lifetime: lifetime.into(),
+        };
+        let error = execute_trip(
+            &fixture,
+            &paths,
+            &format!("reject-unsafe-check-family-{index}"),
+            &authorize("family"),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains(reason),
+            "{executable}: {error:#}"
+        );
+        execute_trip(
+            &fixture,
+            &paths,
+            &format!("approve-unsafe-check-once-{index}"),
+            &authorize("once"),
+        )
+        .unwrap();
+        assert!(checks
+            .selected_authorized(&plan.attempt_id, "shell-check")
+            .unwrap());
+    }
 }
 
 #[test]
@@ -20350,6 +21032,7 @@ fn exercise_reviewed_parallel_lane_integration(dispatch_case: IntegrationDispatc
         }
         IntegrationDispatchCase::Uncertain => {
             drop(parallel_app);
+            drop_schema_52_objects(&parallel.connection());
             parallel.execute_batch(
                 "DROP TABLE trip_integration_dispatch;
                  PRAGMA user_version=50;",
@@ -21721,7 +22404,7 @@ fn scheduled_intake_bounds_missed_fires_and_deduplicates() {
     restore_schema_47_schedule_storage(&fixture);
     assert!(Store::open_current_readonly(&fixture.database).is_err());
     let upgraded = Store::open(&fixture.database).unwrap();
-    fixture.assert_scalar("PRAGMA user_version", 51_i64);
+    fixture.assert_scalar("PRAGMA user_version", 52_i64);
     fixture.assert_scalar(
         "SELECT json_array(schedule_id,scheduled_for_utc,recipe_revision_id,outcome,task_id,
          reason,missed_first_utc,missed_last_utc,missed_count,created_at) FROM recipe_schedule_fires",
@@ -50832,7 +51515,7 @@ const CONVERSATION_CURSOR_TABLES: [(&str, bool, bool, bool); 9] = [
     ("conversation_reservations", false, false, false),
     ("conversation_operations", true, true, false),
     ("conversation_events", true, false, false),
-    ("conversation_requests", false, false, false),
+    ("conversation_requests", true, true, false),
 ];
 
 const KNOWLEDGE_CURSOR_TABLES: [(&str, &str, bool, bool); 7] = [
@@ -51162,6 +51845,7 @@ fn state_revision_ignores_liveness_progress_but_tracks_identity_and_revocation()
                 "member-start",
                 4242,
                 parent_pid,
+                None,
             )
             .unwrap()
     };
@@ -51309,7 +51993,7 @@ fn state_revision_migration_registers_schema_29_and_readonly_open_refuses_schema
         .contains("unsupported database schema version 28"));
 
     let migrated = Store::open(&fixture.database).unwrap();
-    fixture.assert_scalar("PRAGMA user_version", 51_i64);
+    fixture.assert_scalar("PRAGMA user_version", 52_i64);
     let migrated_triggers = connection
         .prepare(
             "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'state_revision_%' ORDER BY name",
@@ -51351,7 +52035,7 @@ fn recipe_migration_upgrades_genuine_schema_29_and_readonly_refuses_it() {
         .unwrap();
     assert!(Store::open_current_readonly(&fixture.database).is_err());
     let upgraded = Store::open(&fixture.database).unwrap();
-    fixture.assert_scalar("PRAGMA user_version", 51_i64);
+    fixture.assert_scalar("PRAGMA user_version", 52_i64);
     assert_eq!(workflow::state(&upgraded).unwrap().schema, 8);
     fixture.assert_scalar::<i64>(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='recipe_schedule_fires'",
@@ -60005,7 +60689,7 @@ fn final_repair_recheck_reviewer_exit_without_result_closes_through_the_coordina
 #[test]
 fn final_repair_recheck_migration_keeps_the_historical_sixth_ordinary_review() {
     let fixture = final_repair_recheck_fixture("final-repair-recheck-migration");
-    fixture.assert_scalar("PRAGMA user_version", 51_i64);
+    fixture.assert_scalar("PRAGMA user_version", 52_i64);
     let ledger = fixture.scalar::<String>(FINAL_REPAIR_LEDGER);
     restore_schema_47_schedule_storage(&fixture);
     fixture.execute_batch(&format!(
@@ -60014,7 +60698,7 @@ fn final_repair_recheck_migration_keeps_the_historical_sixth_ordinary_review() {
     restore_schema_30_recipe_tables(&fixture);
     assert!(Store::open_current_readonly(&fixture.database).is_err());
     let upgraded = Store::open(&fixture.database).unwrap();
-    fixture.assert_scalar("PRAGMA user_version", 51_i64);
+    fixture.assert_scalar("PRAGMA user_version", 52_i64);
     fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM final_repair_rechecks", 0);
     assert_eq!(fixture.scalar::<String>(FINAL_REPAIR_LEDGER), ledger);
     fixture.assert_scalar::<String>(FINAL_REPAIR_CODE_BUDGET, "6:6".into());
@@ -60792,11 +61476,30 @@ fn stale_restart_candidate_cancellation_refuses_live_sessions_and_pending_admiss
 
 const MIGRATION_031_SQL: &str = include_str!("../migrations/031_final_repair_recheck.sql");
 
+fn drop_schema_52_objects(connection: &Connection) {
+    for line in include_str!("../migrations/052_audit_indexes_and_triggers.sql").lines() {
+        let declaration = line
+            .strip_prefix("CREATE INDEX IF NOT EXISTS ")
+            .map(|rest| ("INDEX", rest))
+            .or_else(|| {
+                line.strip_prefix("CREATE TRIGGER ")
+                    .map(|rest| ("TRIGGER", rest))
+            });
+        if let Some((kind, declaration)) = declaration {
+            let name = declaration.split_whitespace().next().unwrap();
+            connection
+                .execute_batch(&format!("DROP {kind} IF EXISTS {name};"))
+                .unwrap();
+        }
+    }
+}
+
 fn restore_schema_47_schedule_storage(fixture: &Fixture) {
     let connection = fixture.connection();
     connection
         .execute_batch("PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE;")
         .unwrap();
+    drop_schema_52_objects(&connection);
     for declaration in include_str!("../migrations/049_recipe_writer_schedules.sql")
         .split("CREATE TRIGGER ")
         .skip(1)
@@ -61133,7 +61836,7 @@ fn normal_final_repair_migration_keeps_every_receipt_and_rolls_back_whole() {
     fixture.assert_scalar("PRAGMA user_version", 31_i64);
 
     let upgraded = Store::open(&fixture.database).unwrap();
-    fixture.assert_scalar("PRAGMA user_version", 51_i64);
+    fixture.assert_scalar("PRAGMA user_version", 52_i64);
     assert_eq!(fixture.scalar::<String>(SCHEMA_31_RECEIPT_ROWS), rows);
     assert_eq!(fixture.scalar::<String>(FINAL_REPAIR_LEDGER), ledger);
     fixture.assert_scalar::<String>(
@@ -64578,6 +65281,17 @@ fn an_exited_unanswered_reviewer_gets_recovery_without_another_provider_call() {
             "UPDATE role_generations SET status='exited' WHERE id=?1",
             params![launched.role_generation_id],
         );
+        fixture.execute(
+            "INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at)
+             VALUES('prior-reviewer',?1,'code_reviewer','codex',0,1,'replaced','prior','2026-01-01','2026-01-01')",
+            params![plan.attempt_id],
+        );
+        fixture.execute(
+            "INSERT INTO switch_intents(id,attempt_id,role,old_generation_id,new_generation_id,
+                requested_settings_revision,handoff_json,state,created_at,updated_at)
+             VALUES('reviewer-switch',?1,'code_reviewer','prior-reviewer',?2,1,'{}','dispatched','2026-01-01','2026-01-01')",
+            params![plan.attempt_id, launched.role_generation_id],
+        );
         // Unknown descendants and stale candidates never open this route.
         fixture.execute(
             "UPDATE sessions SET exit_json='{}' WHERE id=?1",
@@ -67791,4 +68505,1269 @@ fn trip_plan_carry_distinguishes_material_knowledge_change_from_freshness_reackn
         );
         fixture.assert_scalar(&format!("SELECT json_extract(manifest_json,'$.preview.block') FROM knowledge_manifests WHERE attempt_id='{}'", child.entity_id), preview.block);
     }
+}
+
+#[test]
+fn quiescent_manager_stop_is_idle_and_allows_later_control_and_claim() {
+    let fixture = Fixture::new("quiescent-manager-stop");
+    seed_attempt(&fixture, "awaiting_plan_approval");
+    seed_session(
+        &fixture,
+        "a",
+        "manager",
+        "manager",
+        "stopped-manager",
+        "recovery_required",
+    );
+    fixture.execute_batch(
+        "UPDATE tasks SET attention='needs_recovery' WHERE id='t';
+         UPDATE attempts SET status='needs_recovery' WHERE id='a';
+         UPDATE sessions SET process_identity_json='{\"fixture\":true}',launch_state='delivery_unknown' WHERE id='stopped-manager';
+         INSERT INTO recovery_records(id,session_id,attempt_id,state,process_identity_json,detail_json,created_at,updated_at)
+         VALUES('manager-recovery','stopped-manager','a','attention_required','{\"fixture\":true}',
+                '{\"kind\":\"graceful_stop_deadline\",\"role_generation_id\":\"manager\",\"transcript_epoch\":\"e\"}',
+                '2026-01-01','2026-01-01');
+         INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
+         VALUES('manager-hold','a','manager_stop','held',1,
+                '{\"manager_session_id\":\"stopped-manager\",\"signal_state\":\"requested\"}','2026-01-01','2026-01-01');",
+    );
+    assert!(fixture
+        .store
+        .update_session_exit(
+            "stopped-manager",
+            "e",
+            r#"{"fixture":true}"#,
+            r#"{"process_group_quiescent":true}"#,
+        )
+        .unwrap());
+    fixture.assert_scalar(
+        "SELECT json_type(payload_json,'$.quiescent') FROM controls WHERE id='manager-hold'",
+        "true".to_owned(),
+    );
+    fixture.assert_scalar(
+        "SELECT json_extract(detail_json,'$.next_disposition') FROM recovery_records WHERE id='manager-recovery'",
+        "manager_stop_quiescent".to_owned(),
+    );
+    let app = synthetic_coordinator(&fixture);
+    let hold =
+        "SELECT json_array(state,payload_json,updated_at) FROM controls WHERE id='manager-hold'";
+    let before: String = fixture.scalar(hold);
+    let waiting = agenticjira::coordinator::tick(&app).unwrap();
+    assert_ne!(waiting["action"], "manager_stop_quiescent", "{waiting}");
+    fixture.assert_scalar(hold, before.clone());
+
+    let steady_revision: i64 = fixture.scalar("SELECT revision FROM state_revision");
+    let waiting = agenticjira::coordinator::tick(&app).unwrap();
+    assert_ne!(waiting["action"], "manager_stop_quiescent", "{waiting}");
+    fixture.assert_scalar("SELECT revision FROM state_revision", steady_revision);
+    fixture.assert_scalar(hold, before.clone());
+
+    fixture.execute_batch(
+        "INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
+         VALUES('later-control','a','pause_after_role','requested',1,'{}','2026-01-02','2026-01-02');",
+    );
+    let paused = agenticjira::coordinator::tick(&app).unwrap();
+    assert_eq!(paused["action"], "paused", "{paused}");
+    assert_eq!(paused["control_id"], "later-control");
+
+    let project = add_project(&fixture, fixture.repository("later-repo"), "later-project");
+    let task = create_task(&fixture, &project, "later-task", 1);
+    let claimed = agenticjira::coordinator::tick(&app).unwrap();
+    assert_eq!(claimed["action"], "workspace_created", "{claimed}");
+    assert_eq!(claimed["task_id"], task);
+    fixture.assert_scalar(hold, before);
+}
+
+#[test]
+fn malformed_manager_stop_payloads_fail_without_blocking_later_controls() {
+    let fixture = Fixture::new("malformed-manager-controls");
+    seed_attempt(&fixture, "awaiting_plan_approval");
+    fixture.execute_batch(
+        "INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
+         VALUES('invalid-json','a','manager_stop','held',1,'{','2026-01-01','2026-01-01'),
+               ('non-object','a','manager_stop','held',1,'[]','2026-01-02','2026-01-02'),
+               ('non-text','a','manager_stop','held',1,x'7b7d','2026-01-03','2026-01-03'),
+               ('non-utf8','a','manager_stop','held',1,CAST(x'7b226b223a22ff227d' AS TEXT),'2026-01-04','2026-01-04'),
+               ('unpaired-surrogate','a','manager_stop','held',1,'{\"bad\":\"\\ud800\"}','2026-01-05','2026-01-05'),
+               ('later-control','a','pause_after_role','requested',1,'{}','2026-01-06','2026-01-06');",
+    );
+    let app = Application::new(
+        instance_paths(&fixture),
+        fixture.store.clone(),
+        std::env::current_exe().unwrap(),
+    )
+    .unwrap();
+    for id in [
+        "invalid-json",
+        "non-object",
+        "non-text",
+        "non-utf8",
+        "unpaired-surrogate",
+    ] {
+        let failed = agenticjira::coordinator::tick(&app).unwrap();
+        assert_eq!(failed["action"], "manager_control_failed", "{failed}");
+        assert_eq!(failed["control_id"], id);
+        let (state, payload): (String, String) = fixture
+            .connection()
+            .query_row(
+                "SELECT state,payload_json FROM controls WHERE id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "failed");
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(payload["malformed_payload"], true);
+        assert!(payload["failure"].is_string());
+        assert_eq!(
+            payload["next_action"],
+            "Submit a fresh manager control with the current task version."
+        );
+    }
+    let paused = agenticjira::coordinator::tick(&app).unwrap();
+    assert_eq!(paused["action"], "paused", "{paused}");
+    assert_eq!(paused["control_id"], "later-control");
+}
+
+#[test]
+fn later_control_failure_dispositions_the_selected_control_only() {
+    let fixture = Fixture::new("selected-control-failure");
+    seed_attempt(&fixture, "awaiting_plan_approval");
+    seed_session(
+        &fixture,
+        "a",
+        "explorer",
+        "active-explorer",
+        "active-session",
+        "running",
+    );
+    fixture.execute_batch(
+        "INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
+         VALUES('passive','a','pause_after_role','draining',1,'{}','2026-01-01','2026-01-01');",
+    );
+    let app = Application::new(
+        instance_paths(&fixture),
+        fixture.store.clone(),
+        std::env::current_exe().unwrap(),
+    )
+    .unwrap();
+    let passive =
+        "SELECT json_array(state,payload_json,updated_at) FROM controls WHERE id='passive'";
+    let before: String = fixture.scalar(passive);
+    let waiting = agenticjira::coordinator::tick(&app).unwrap();
+    assert_eq!(waiting["action"], "draining_control", "{waiting}");
+    assert_eq!(waiting["control_id"], "passive");
+    fixture.execute_batch(
+        "INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
+         VALUES('broken','a','unknown-control','requested',1,'{}','2026-01-02','2026-01-02');",
+    );
+    let rejected = agenticjira::coordinator::tick(&app).unwrap();
+    assert_eq!(rejected["action"], "control_rejected", "{rejected}");
+    assert_eq!(rejected["control_id"], "broken");
+    fixture.assert_scalar(
+        "SELECT state FROM controls WHERE id='broken'",
+        "rejected".to_owned(),
+    );
+    fixture.assert_scalar(
+        "SELECT entity_id FROM audit_events WHERE event_code='control.dispositioned_after_failure'",
+        "broken".to_owned(),
+    );
+    fixture.assert_scalar(passive, before);
+}
+
+#[test]
+fn waiting_switch_does_not_block_a_later_quiescent_switch() {
+    let fixture = Fixture::new("waiting-switch");
+    seed_attempt(&fixture, "awaiting_plan_approval");
+    seed_session(
+        &fixture,
+        "a",
+        "explorer",
+        "waiting-generation",
+        "waiting-session",
+        "exited",
+    );
+    seed_session(
+        &fixture,
+        "a",
+        "plan_reviewer",
+        "stopped-generation",
+        "stopped-session",
+        "exited",
+    );
+    fixture.execute_batch(
+        "UPDATE sessions SET exit_json='{}' WHERE id='waiting-session';
+         INSERT INTO switch_intents(id,attempt_id,role,old_generation_id,requested_settings_revision,handoff_json,state,created_at,updated_at)
+         VALUES('waiting-switch','a','explorer','waiting-generation',2,'{}','stopping_old','2026-01-01','2026-01-01'),
+               ('later-switch','a','plan_reviewer','stopped-generation',2,'{}','stopping_old','2026-01-02','2026-01-02');",
+    );
+    let app = Application::new(
+        instance_paths(&fixture),
+        fixture.store.clone(),
+        std::env::current_exe().unwrap(),
+    )
+    .unwrap();
+    let advanced = agenticjira::coordinator::tick(&app).unwrap();
+    assert_eq!(advanced["action"], "switch_old_quiescent", "{advanced}");
+    assert_eq!(advanced["result"]["intent_id"], "later-switch");
+    fixture.assert_scalar(
+        "SELECT state || ':' || updated_at FROM switch_intents WHERE id='waiting-switch'",
+        "stopping_old:2026-01-01".to_owned(),
+    );
+}
+
+#[test]
+fn graceful_stop_recovery_preserves_settled_switch_history() {
+    for unreadable_switch in [false, true] {
+        let fixture = Fixture::new("graceful-switch-history");
+        seed_attempt(&fixture, "implementation");
+        seed_session(
+            &fixture,
+            "a",
+            "implementer",
+            "old-writer",
+            "old-session",
+            "recovery_required",
+        );
+        fixture.execute_batch(
+            "UPDATE tasks SET attention='needs_recovery' WHERE id='t';
+             UPDATE attempts SET status='needs_recovery' WHERE id='a';
+             UPDATE sessions SET process_identity_json='{\"fixture\":true}',launch_state='delivery_unknown' WHERE id='old-session';
+             INSERT INTO recovery_records(id,session_id,attempt_id,state,process_identity_json,detail_json,created_at,updated_at)
+             VALUES('graceful','old-session','a','attention_required','{\"fixture\":true}',
+                    '{\"kind\":\"graceful_stop_deadline\",\"role_generation_id\":\"old-writer\",\"transcript_epoch\":\"e\"}',
+                    '2026-01-01','2026-01-01');
+             INSERT INTO switch_intents(id,attempt_id,role,old_generation_id,requested_settings_revision,handoff_json,state,created_at,updated_at)
+             VALUES('dispatched','a','implementer','old-writer',2,'{}','dispatched','2026-01-01','2026-01-01'),
+                   ('rejected','a','implementer','old-writer',3,'{}','rejected','2026-01-02','2026-01-02'),
+                   ('superseded','a','implementer','old-writer',4,'{}','superseded','2026-01-03','2026-01-03');
+             INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
+             VALUES('stop-invalid','a','manager_stop','held',1,'{','2026-01-01','2026-01-01'),
+                   ('stop-blob','a','manager_stop','held',1,x'7b','2026-01-01','2026-01-01'),
+                   ('change-invalid','a','manager_change','waiting_safe_boundary',1,'{','2026-01-01','2026-01-01'),
+                   ('change-blob','a','manager_change','waiting_safe_boundary',1,x'7b','2026-01-01','2026-01-01'),
+                   ('stop-non-utf8','a','manager_stop','held',1,
+                    CAST('{\"manager_session_id\":\"old-session\",\"note\":\"' || x'ff' || '\"}' AS TEXT),
+                    '2026-01-02','2026-01-02'),
+                   ('change-non-utf8','a','manager_change','waiting_safe_boundary',1,
+                    CAST('{\"old_generation_id\":\"old-writer\",\"note\":\"' || x'ff' || '\"}' AS TEXT),
+                    '2026-01-02','2026-01-02');",
+        );
+        if unreadable_switch {
+            fixture.execute_batch(
+                "INSERT INTO switch_intents(id,attempt_id,role,old_generation_id,requested_settings_revision,
+                                            handoff_json,state,created_at,updated_at)
+                 VALUES('unreadable-switch','a','implementer','old-writer',5,x'ff','stopping_old',
+                        '2026-01-04','2026-01-04');",
+            );
+        }
+        let history = "SELECT json_group_array(row) FROM (
+            SELECT json_array(id,state,handoff_json,updated_at) AS row
+            FROM switch_intents WHERE id IN ('dispatched','rejected','superseded') ORDER BY id)";
+        let before: String = fixture.scalar(history);
+        let controls = "SELECT json_group_array(entry) FROM (
+            SELECT json_array(id,state,typeof(payload_json),hex(payload_json),updated_at) AS entry
+            FROM controls ORDER BY id)";
+        let controls_before: String = fixture.scalar(controls);
+        assert!(fixture
+            .store
+            .update_session_exit(
+                "old-session",
+                "e",
+                r#"{"fixture":true}"#,
+                r#"{"process_group_quiescent":true}"#,
+            )
+            .unwrap());
+        fixture.assert_scalar(
+            "SELECT json_extract(detail_json,'$.next_disposition') FROM recovery_records WHERE id='graceful'",
+            "switch_rejected_after_quiescence".to_owned(),
+        );
+        fixture.assert_scalar("SELECT COUNT(*) FROM restart_candidates", 0_i64);
+        fixture.assert_scalar(history, before);
+        fixture.assert_scalar(controls, controls_before);
+        fixture.assert_scalar(
+            "SELECT status || ':' || json_type(exit_json,'$.process_group_quiescent')
+             FROM sessions WHERE id='old-session'",
+            "exited:true".to_owned(),
+        );
+        if unreadable_switch {
+            let (switch_state, handoff, session_status): (String, String, String) = fixture
+                .connection()
+                .query_row(
+                    "SELECT si.state,si.handoff_json,s.status FROM switch_intents si
+                     JOIN sessions s ON s.role_generation_id=si.old_generation_id
+                     WHERE si.id='unreadable-switch'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(switch_state, "rejected");
+            assert_eq!(session_status, "exited");
+            let handoff: serde_json::Value = serde_json::from_str(&handoff).unwrap();
+            assert!(handoff["recovery_failure"].is_string());
+            assert_eq!(handoff["malformed_handoff"], true);
+            assert_eq!(handoff["resume_fence_generation_id"], "old-writer");
+        }
+    }
+}
+
+#[test]
+fn freeze_publication_fails_closed_when_target_update_is_ignored() {
+    let fixture = Fixture::new("freeze-missing-target");
+    let (_, task, plan) = new_task(&fixture, "p", "t");
+    seed_session(
+        &fixture,
+        &plan.attempt_id,
+        "implementer",
+        "writer",
+        "writer-session",
+        "exited",
+    );
+    fixture.execute(
+        "UPDATE role_generations SET status='exited' WHERE id='writer'",
+        [],
+    );
+    fixture.execute(
+        "UPDATE role_settings SET effective_generation_id='writer' WHERE task_id=?1 AND role='implementer'",
+        params![task],
+    );
+    fixture.execute_batch(
+        "CREATE TRIGGER ignore_freeze_publication BEFORE UPDATE OF state ON freeze_intents
+         WHEN NEW.state='complete' BEGIN SELECT RAISE(IGNORE); END;",
+    );
+    let review = ReviewService::new(fixture.store.clone(), fixture.root.join("artifacts"));
+    let error = review.freeze(&plan.attempt_id, "checkpoint").unwrap_err();
+    assert!(format!("{error:#}").contains("freeze intent changed before snapshot publication"));
+    fixture.assert_scalar(
+        "SELECT COUNT(*) FROM snapshots WHERE kind='checkpoint'",
+        0_i64,
+    );
+    fixture.assert_scalar(
+        "SELECT state FROM freeze_intents WHERE kind='checkpoint'",
+        "abandoned".to_owned(),
+    );
+}
+
+#[test]
+fn workspace_retry_rolls_back_promotion_when_receipt_finalization_fails() {
+    let (fixture, repository) = single_agent_fixture("atomic-workspace-publication");
+    let setup = admitted_single_agent_project(&fixture, &repository);
+    let (task, version) = single_agent_task(&fixture, &setup);
+    make_ready(&fixture, &task, version).unwrap();
+    let paths = instance_paths(&fixture);
+    let plan = claim(&fixture, paths.artifacts.clone());
+    rewind_workspace_publication(&fixture, &plan, true);
+    let app = Application::new_with_synthetic_compatibility_for_tests(
+        paths,
+        fixture.store.clone(),
+        std::env::current_exe().unwrap(),
+        test_hooks(&fixture),
+    )
+    .unwrap();
+    let failed = app.scheduler.synthetic_workspace_retry_interleaving_for_tests(
+        "atomic-retry",
+        &task,
+        &plan.attempt_id,
+        &plan.workspace_id,
+        workspace_recovery_state(&fixture, &plan)["task"]["version"].as_i64().unwrap(),
+        || fixture.execute_batch(
+            "CREATE TRIGGER abort_workspace_publication BEFORE UPDATE OF result_json ON operation_receipts
+             WHEN OLD.operation_id='atomic-retry'
+               AND json_extract(NEW.result_json,'$.state')='workspace_reservation_recovered'
+               AND EXISTS(SELECT 1 FROM workspaces WHERE id=json_extract(NEW.result_json,'$.entity_id') AND state='ready')
+             BEGIN SELECT RAISE(ABORT,'injected workspace receipt failure'); END;",
+        ),
+    ).unwrap();
+    assert_eq!(failed.state, "workspace_recovery_required");
+    assert!(failed.detail["reason"]
+        .as_str()
+        .unwrap()
+        .contains("injected workspace receipt failure"));
+    let after = workspace_recovery_state(&fixture, &plan);
+    assert_eq!(after["claim"]["state"], "unknown");
+    assert_eq!(after["workspace"]["state"], "recovery_required");
+    assert_eq!(after["attempt"]["status"], "needs_recovery");
+    fixture.assert_scalar(
+        "SELECT json_extract(result_json,'$.state') FROM operation_receipts WHERE operation_id='atomic-retry'",
+        "workspace_recovery_required".to_owned(),
+    );
+    fixture.assert_scalar(
+        "SELECT COUNT(*) FROM recovery_records WHERE state='resolved_workspace_verified'",
+        0_i64,
+    );
+}
+
+#[test]
+fn restore_keeps_dispatched_and_completed_switch_history() {
+    let source = Fixture::new("restore-switch-history");
+    seed_attempt(&source, "implementation");
+    seed_session(
+        &source,
+        "a",
+        "implementer",
+        "old-writer",
+        "old-session",
+        "exited",
+    );
+    source.execute_batch(
+        "UPDATE projects SET repository_path='/tmp';
+         UPDATE role_generations SET status='replaced' WHERE id='old-writer';
+         INSERT INTO switch_intents(id,attempt_id,role,old_generation_id,requested_settings_revision,handoff_json,state,created_at,updated_at)
+         VALUES('dispatched','a','implementer','old-writer',2,'{}','dispatched','2026-01-01','2026-01-01'),
+               ('completed','a','implementer','old-writer',3,'{}','completed','2026-01-02','2026-01-02'),
+               ('pending','a','implementer','old-writer',4,'{}','ready_for_dispatch','2026-01-03','2026-01-03');",
+    );
+    let mut source_paths = m4a_paths("switch-history-source");
+    source_paths.database = source.database.clone();
+    source_paths.state = source.root.clone();
+    let backup = m4a_backup_path(&database::backup(&source_paths, None).unwrap());
+    let target = m4a_paths("switch-history-target");
+    database::restore(&target, &backup).unwrap();
+    let history: String = Connection::open(&target.database).unwrap().query_row(
+        "SELECT group_concat(history, ',') FROM (
+            SELECT state || ':' || CASE WHEN state='cancelled' THEN '' ELSE updated_at END AS history
+            FROM switch_intents ORDER BY id)",
+        [],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(
+        history,
+        "completed:2026-01-02,dispatched:2026-01-01,cancelled:"
+    );
+}
+
+#[test]
+fn dispatched_switch_releases_its_coordinator_failure_hold() {
+    let fixture = Fixture::new("dispatched-switch-hold");
+    seed_attempt(&fixture, "awaiting_plan_approval");
+    seed_session(
+        &fixture,
+        "a",
+        "explorer",
+        "old-explorer",
+        "old-session",
+        "exited",
+    );
+    fixture.execute_batch(
+        "UPDATE role_generations SET status='replaced' WHERE id='old-explorer';
+         INSERT INTO switch_intents(id,attempt_id,role,old_generation_id,requested_settings_revision,handoff_json,state,created_at,updated_at)
+         VALUES('historical-switch','a','explorer','old-explorer',1,'{}','completed','2025-01-01','2025-01-01'),
+               ('settled-switch','a','explorer','old-explorer',2,'{}','dispatched','2026-01-01','2026-01-01');
+         INSERT INTO recovery_records(id,attempt_id,state,detail_json,created_at,updated_at)
+         VALUES('historical-failure','a','attention_required',
+                '{\"kind\":\"coordinator_failure\",\"operation\":\"role_switch\",\"causal_identity\":{\"switch_intent_id\":\"historical-switch\"}}',
+                '2025-01-01','2025-01-01'),
+               ('switch-failure','a','attention_required',
+                '{\"kind\":\"coordinator_failure\",\"operation\":\"role_switch\",\"causal_identity\":{\"switch_intent_id\":\"settled-switch\"}}',
+                '2026-01-01','2026-01-01');",
+    );
+    let app = Application::new(
+        instance_paths(&fixture),
+        fixture.store.clone(),
+        std::env::current_exe().unwrap(),
+    )
+    .unwrap();
+    let released = agenticjira::coordinator::tick(&app).unwrap();
+    assert_eq!(
+        released["action"], "coordinator_failure_released",
+        "{released}"
+    );
+    assert_eq!(released["recovery_id"], "switch-failure");
+    assert_eq!(released["outcome"], "switch_dispatched");
+    fixture.assert_scalar(
+        "SELECT state FROM switch_intents WHERE id='settled-switch'",
+        "dispatched".to_owned(),
+    );
+    let next_tick = agenticjira::coordinator::tick(&app).unwrap();
+    assert_ne!(
+        next_tick["action"], "coordinator_failure_released",
+        "{next_tick}"
+    );
+    fixture.assert_scalar(
+        "SELECT state FROM recovery_records WHERE id='historical-failure'",
+        "attention_required".to_owned(),
+    );
+}
+
+#[test]
+fn waiting_manager_stop_does_not_block_a_later_manager_control() {
+    let fixture = Fixture::new("waiting-manager-stop");
+    seed_attempt(&fixture, "awaiting_plan_approval");
+    seed_session(
+        &fixture,
+        "a",
+        "manager",
+        "stopping",
+        "stopping-manager",
+        "exited",
+    );
+    seed_session(
+        &fixture,
+        "a",
+        "manager",
+        "stopped",
+        "stopped-manager",
+        "exited",
+    );
+    fixture.execute_batch(
+        "UPDATE sessions SET exit_json='{}' WHERE id='stopping-manager';
+         INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
+         VALUES('waiting-stop','a','manager_stop','held',1,
+                '{\"manager_session_id\":\"stopping-manager\",\"signal_state\":\"requested\"}','2026-01-01','2026-01-01'),
+               ('later-stop','a','manager_stop','held',1,
+                '{\"manager_session_id\":\"stopped-manager\"}','2026-01-02','2026-01-02');",
+    );
+    let app = Application::new(
+        instance_paths(&fixture),
+        fixture.store.clone(),
+        std::env::current_exe().unwrap(),
+    )
+    .unwrap();
+    let settled = agenticjira::coordinator::tick(&app).unwrap();
+    assert_eq!(settled["action"], "manager_stop_quiescent", "{settled}");
+    assert_eq!(settled["control_id"], "later-stop");
+    let waiting = agenticjira::coordinator::tick(&app).unwrap();
+    assert_eq!(
+        waiting["action"], "manager_stop_waiting_for_quiescence",
+        "{waiting}"
+    );
+    assert_eq!(waiting["control_id"], "waiting-stop");
+    fixture.assert_scalar(
+        "SELECT updated_at FROM controls WHERE id='waiting-stop'",
+        "2026-01-01".to_owned(),
+    );
+}
+
+#[test]
+fn dispatched_switch_still_fences_old_generation_native_resume() {
+    let fixture = Fixture::new("dispatched-switch-resume-fence");
+    seed_attempt(&fixture, "implementation");
+    seed_session(
+        &fixture,
+        "a",
+        "implementer",
+        "old-writer",
+        "old-session",
+        "exited",
+    );
+    fixture.execute_batch(
+        "UPDATE role_generations SET status='replaced' WHERE id='old-writer';
+         INSERT INTO switch_intents(id,attempt_id,role,old_generation_id,requested_settings_revision,handoff_json,state,created_at,updated_at)
+         VALUES('dispatched','a','implementer','old-writer',2,'{}','dispatched','2026-01-01','2026-01-01');",
+    );
+    let error = fixture
+        .store
+        .reserve_role_resume(
+            "old-session",
+            "next-epoch",
+            &launch(RoleKind::Implementer, "old", fixture.root.clone()),
+            "old-resume-token",
+        )
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("fenced by an active exact-generation switch"));
+    fixture.assert_scalar("SELECT COUNT(*) FROM resume_invocations", 0_i64);
+}
+
+#[test]
+fn draining_pause_defers_only_its_own_ready_switch() {
+    let fixture = Fixture::new("draining-pause-switch");
+    let (_, paused_task, paused_plan) = new_task(&fixture, "paused-project", "paused-task");
+    let project = add_project(
+        &fixture,
+        fixture.repository("unrelated-repo"),
+        "unrelated-project",
+    );
+    let task = create_task(&fixture, &project, "unrelated-task", 1);
+    let plan = claim(&fixture, fixture.root.join("artifacts"));
+    assert_eq!(plan.task_id, task);
+    seed_session(
+        &fixture,
+        &paused_plan.attempt_id,
+        "explorer",
+        "active-explorer",
+        "active-session",
+        "running",
+    );
+    for (id, old, session, plan, task, timestamp) in [
+        (
+            "paused-switch",
+            "paused-old-manager",
+            "paused-old-session",
+            &paused_plan,
+            &paused_task,
+            "2026-01-01",
+        ),
+        (
+            "unrelated-switch",
+            "other-old-manager",
+            "other-old-session",
+            &plan,
+            &task,
+            "2026-01-02",
+        ),
+    ] {
+        seed_session(
+            &fixture,
+            &plan.attempt_id,
+            "manager",
+            old,
+            session,
+            "exited",
+        );
+        fixture.execute(
+            "UPDATE role_generations SET status='replaced' WHERE id=?1",
+            params![old],
+        );
+        fixture.execute(
+            "INSERT INTO switch_intents(id,attempt_id,role,old_generation_id,requested_settings_revision,
+                                        handoff_json,state,created_at,updated_at,config_json)
+             SELECT ?1,?2,'manager',?3,revision,'{}','ready_for_dispatch',?4,?4,config_json
+             FROM role_settings WHERE task_id=?5 AND role='manager' AND revision=1",
+            params![id, plan.attempt_id, old, timestamp, task],
+        );
+    }
+    let reserved = fixture
+        .store
+        .switched_role_launch_context("paused-switch")
+        .unwrap();
+    let launch = prepared_launch(&fixture, &reserved, RoleKind::Manager, "replacement");
+    fixture.execute(
+        "INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
+         VALUES('draining-pause',?1,'pause_after_role','draining',1,'{}','2026-01-01','2026-01-01')",
+        params![paused_plan.attempt_id],
+    );
+    let refused = fixture
+        .store
+        .reserve_role_invocation(&reserved, &launch)
+        .unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("switch dispatch is deferred"),
+        "{refused:#}"
+    );
+    fixture
+        .store
+        .release_unconsumed_launch_permits(Some(&reserved.permit_id), "test pause")
+        .unwrap();
+    let app = synthetic_coordinator(&fixture);
+    let advanced = agenticjira::coordinator::tick(&app).unwrap();
+    assert_eq!(advanced["action"], "switch_dispatched", "{advanced}");
+    assert_eq!(advanced["intent_id"], "unrelated-switch");
+    fixture.assert_scalar(
+        "SELECT state || ':' || updated_at FROM switch_intents WHERE id='paused-switch'",
+        "ready_for_dispatch:2026-01-01".to_owned(),
+    );
+    fixture.assert_scalar(
+        "SELECT state FROM controls WHERE id='draining-pause'",
+        "draining".to_owned(),
+    );
+}
+
+#[test]
+fn unreadable_switch_handoffs_are_isolated_to_dispatch() {
+    let fixture = Fixture::new("unreadable-switch-handoffs");
+    seed_attempt(&fixture, "awaiting_plan_approval");
+    seed_session(
+        &fixture,
+        "a",
+        "explorer",
+        "old-good",
+        "good-session",
+        "exited",
+    );
+    seed_session(
+        &fixture,
+        "a",
+        "plan_reviewer",
+        "old-unused",
+        "unused-session",
+        "exited",
+    );
+    fixture.execute_batch(
+        "INSERT INTO switch_intents(id,attempt_id,role,old_generation_id,requested_settings_revision,
+                                    handoff_json,state,created_at,updated_at)
+         VALUES('good-switch','a','explorer','old-good',2,'{}','stopping_old','2026-01-01','2026-01-01'),
+               ('unused-handoff','a','plan_reviewer','old-unused',2,x'ff','stopping_old','2026-01-02','2026-01-02'),
+               ('blob-handoff','a','explorer','old-good',3,x'7b7d','ready_for_dispatch','2026-01-03','2026-01-03'),
+               ('invalid-text-handoff','a','explorer','old-good',4,CAST(x'ff' AS TEXT),'ready_for_dispatch','2026-01-04','2026-01-04');",
+    );
+    let app = synthetic_coordinator(&fixture);
+    for id in ["good-switch", "unused-handoff"] {
+        let advanced = agenticjira::coordinator::tick(&app).unwrap();
+        assert_eq!(advanced["action"], "switch_old_quiescent", "{advanced}");
+        assert_eq!(advanced["result"]["intent_id"], id);
+        assert_eq!(
+            fixture.connection().execute(
+                "UPDATE switch_intents SET state='completed' WHERE id=?1 AND state='ready_for_dispatch'",
+                params![id],
+            ).unwrap(),
+            1,
+        );
+    }
+    for id in ["blob-handoff", "invalid-text-handoff"] {
+        let rejected = agenticjira::coordinator::tick(&app).unwrap();
+        assert_eq!(rejected["action"], "switch_rejected", "{rejected}");
+        assert_eq!(rejected["intent_id"], id);
+        assert!(rejected["reason"]
+            .as_str()
+            .unwrap()
+            .contains("handoff is not UTF-8 text"));
+    }
+    fixture.assert_scalar(
+        "SELECT group_concat(entity_id, ',') FROM (
+            SELECT entity_id FROM audit_events WHERE event_code='switch.dispositioned_after_failure' ORDER BY rowid)",
+        "blob-handoff,invalid-text-handoff".to_owned(),
+    );
+}
+
+#[test]
+fn stale_control_failure_preserves_a_winning_quiescence_update() {
+    let fixture = Fixture::new("stale-control-failure");
+    seed_attempt(&fixture, "awaiting_plan_approval");
+    fixture.execute_batch(
+        "UPDATE attempts SET candidate_hash='retry-candidate' WHERE id='a';
+         INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
+         VALUES('retry-control','a','retry','requested',1,'{}','2026-01-01','2026-01-01');
+         INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,created_at)
+         VALUES('retry-check','a','retry-candidate','/usr/bin/true','[]','/tmp','launch_failed','2026-01-01');
+         CREATE TRIGGER quiescence_wins_before_failure BEFORE UPDATE ON check_runs
+         WHEN OLD.id='retry-check'
+         BEGIN
+             UPDATE controls
+                SET payload_json=json_set(payload_json,'$.recovered_quiescent',1),
+                    updated_at='2026-01-02'
+              WHERE id='retry-control';
+             SELECT RAISE(FAIL,'injected failure after the recovery update');
+         END;",
+    );
+    let app = synthetic_coordinator(&fixture);
+    let tick = agenticjira::coordinator::tick(&app).unwrap();
+    assert_ne!(tick["action"], "control_rejected", "{tick}");
+    fixture.assert_scalar(
+        "SELECT json_array(state,json_extract(payload_json,'$.recovered_quiescent'),
+                           json_type(payload_json,'$.malformed_payload'),updated_at)
+         FROM controls WHERE id='retry-control'",
+        r#"["requested",1,null,"2026-01-02"]"#.to_owned(),
+    );
+    fixture.assert_scalar(
+        "SELECT COUNT(*) FROM audit_events WHERE event_code='control.dispositioned_after_failure'",
+        0_i64,
+    );
+}
+
+#[test]
+fn graceful_stop_recovery_requeues_cancel_with_malformed_payload() {
+    use rusqlite::types::Value;
+
+    for (case, payload) in [
+        ("invalid-text", Value::Text("{".into())),
+        ("blob", Value::Blob(b"{}".to_vec())),
+        ("array", Value::Text("[]".into())),
+        ("ignored-update", Value::Text("{".into())),
+    ] {
+        let fixture = Fixture::new(&format!("graceful-cancel-{case}"));
+        seed_attempt(&fixture, "planning");
+        seed_session(
+            &fixture,
+            "a",
+            "manager",
+            "cancel-generation",
+            "cancel-session",
+            "recovery_required",
+        );
+        fixture.execute_batch(
+            "UPDATE tasks SET attention='needs_recovery' WHERE id='t';
+             UPDATE attempts SET status='needs_recovery' WHERE id='a';
+             UPDATE sessions SET process_identity_json='{\"fixture\":true}',launch_state='delivery_unknown'
+             WHERE id='cancel-session';
+             INSERT INTO recovery_records(id,session_id,attempt_id,state,process_identity_json,detail_json,created_at,updated_at)
+             VALUES('graceful','cancel-session','a','attention_required','{\"fixture\":true}',
+                    '{\"kind\":\"graceful_stop_deadline\",\"role_generation_id\":\"cancel-generation\",\"transcript_epoch\":\"e\"}',
+                    '2026-01-01','2026-01-01');",
+        );
+        fixture.execute(
+            "INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
+             VALUES('cancel-control','a','cancel','recovery_required',1,?1,'2026-01-01','2026-01-01')",
+            params![payload],
+        );
+        let emergency_batch = "SELECT json_group_array(entry) FROM (
+            SELECT json_array(id,state,typeof(payload_json),hex(payload_json),updated_at) AS entry
+            FROM controls WHERE id IN ('pause-control','cancel-control') ORDER BY created_at)";
+        let batch_before = if case == "ignored-update" {
+            fixture.execute_batch(
+                "INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
+                 VALUES('pause-control','a','pause_now','recovery_required',1,'{\"original\":\"pause\"}',
+                        '2025-12-31','2025-12-31');
+                 CREATE TRIGGER ignore_cancel_requeue BEFORE UPDATE OF state ON controls
+                 WHEN OLD.id='cancel-control' AND NEW.state='requested'
+                 BEGIN SELECT RAISE(IGNORE); END;",
+            );
+            Some(fixture.scalar::<String>(emergency_batch))
+        } else {
+            None
+        };
+
+        assert!(fixture
+            .store
+            .update_session_exit(
+                "cancel-session",
+                "e",
+                r#"{"fixture":true}"#,
+                r#"{"process_group_quiescent":true}"#,
+            )
+            .unwrap());
+        fixture.assert_scalar(
+            "SELECT status || ':' || json_type(exit_json,'$.process_group_quiescent')
+             FROM sessions WHERE id='cancel-session'",
+            "exited:true".to_owned(),
+        );
+        if let Some(batch_before) = batch_before {
+            fixture.assert_scalar(emergency_batch, batch_before);
+            fixture.assert_scalar(
+                "SELECT state || ':' || COALESCE(json_extract(detail_json,'$.next_disposition'),'')
+                 FROM recovery_records WHERE id='graceful'",
+                "attention_required:".to_owned(),
+            );
+            continue;
+        }
+        fixture.assert_scalar(
+            "SELECT state || ':' || json_extract(detail_json,'$.next_disposition')
+             FROM recovery_records WHERE id='graceful'",
+            "resolved_graceful_stop_quiescent:cancel_pending".to_owned(),
+        );
+        fixture.assert_scalar(
+            "SELECT state FROM controls WHERE id='cancel-control'",
+            "requested".to_owned(),
+        );
+        let payload: String =
+            fixture.scalar("SELECT payload_json FROM controls WHERE id='cancel-control'");
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(payload["recovered_quiescent"], true, "{case}");
+        assert_eq!(payload["malformed_payload"], true, "{case}");
+        assert!(payload["next_action"].is_string(), "{case}");
+
+        let app = synthetic_coordinator(&fixture);
+        let tick = agenticjira::coordinator::tick(&app).unwrap();
+        assert_eq!(tick["action"], "cancel", "{case}: {tick}");
+        assert_eq!(tick["control_id"], "cancel-control", "{case}");
+        fixture.assert_scalar(
+            "SELECT state FROM controls WHERE id='cancel-control'",
+            "finished".to_owned(),
+        );
+        fixture.assert_scalar(
+            "SELECT status FROM attempts WHERE id='a'",
+            "cancelled".to_owned(),
+        );
+    }
+}
+
+#[test]
+fn stale_continue_restart_refusal_preserves_graceful_stop_timeout() {
+    let fixture = Fixture::new("stale-continue-restart-refusal").with_synthetic_claude();
+    seed_attempt(&fixture, "planning");
+    seed_session(
+        &fixture,
+        "a",
+        "manager",
+        "parked-generation",
+        "parked-session",
+        "exited",
+    );
+    fixture.execute_batch(
+        "UPDATE tasks SET attention='restart_parked',version=2 WHERE id='t';
+         UPDATE attempts SET status='restart_parked' WHERE id='a';
+         UPDATE sessions SET exit_json='{}' WHERE id='parked-session';
+         INSERT INTO restart_candidates(session_id,attempt_id,task_id,source,state,reason,created_at,updated_at)
+         VALUES('parked-session','a','t','planned_shutdown','parked','fixture','2026-01-01','2026-01-01');
+         INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
+         VALUES('continue-control','a','continue','requested',1,'{}','2026-01-01','2026-01-01');",
+    );
+    let app = Application::new_with_synthetic_compatibility_for_tests(
+        instance_paths(&fixture),
+        fixture.store.clone(),
+        std::env::current_exe().unwrap(),
+        test_hooks(&fixture),
+    )
+    .unwrap();
+    let persisted = "SELECT json_array(c.state,c.payload_json,c.updated_at,a.status,a.updated_at,
+                                      t.attention,t.updated_at,t.version)
+        FROM controls c JOIN attempts a ON a.id=c.attempt_id JOIN tasks t ON t.id=a.task_id
+        WHERE c.id='continue-control'";
+    let mut timeout_snapshot = None;
+    let refused = agenticjira::coordinator::synthetic_continue_restart_refusal_for_tests(
+        &app,
+        "continue-control",
+        || {
+            fixture.execute_batch(
+                "BEGIN IMMEDIATE;
+                 UPDATE attempts SET status='needs_recovery',updated_at='2026-01-02' WHERE id='a';
+                 UPDATE tasks SET attention='needs_recovery',version=3,updated_at='2026-01-02' WHERE id='t';
+                 UPDATE controls SET state='recovery_required',updated_at='2026-01-02',
+                    payload_json='{\"failure\":\"graceful stop timed out\",\"next_action\":\"Retry graceful stop or force stop the exact managed process after identity verification.\"}'
+                 WHERE id='continue-control';
+                 COMMIT;",
+            );
+            timeout_snapshot = Some(fixture.scalar::<String>(persisted));
+        },
+    )
+    .unwrap();
+    assert!(refused.is_none(), "{refused:?}");
+    fixture.assert_scalar(
+        persisted,
+        timeout_snapshot.expect("restart hold release must fail"),
+    );
+    fixture.assert_scalar(
+        "SELECT state FROM restart_candidates WHERE session_id='parked-session'",
+        "parked".to_owned(),
+    );
+}
+
+#[test]
+fn draining_pause_fences_its_attempt_while_another_attempt_advances() {
+    let fixture = Fixture::new("coordinator-same-attempt-wait-fence").with_synthetic_claude();
+    let (_, task_a, attempt_a) = new_task(&fixture, "fenced-project", "fenced-task");
+    authorize_ordinary_implementation(&fixture, &attempt_a);
+    let mut paths = instance_paths(&fixture);
+    paths.role_socket = fixture.root.join("role.sock");
+    let app = Application::new_with_synthetic_compatibility_for_tests(
+        paths,
+        fixture.store.clone(),
+        std::env::current_exe().unwrap(),
+        test_hooks(&fixture),
+    )
+    .unwrap();
+    let session = (0..4)
+        .find_map(|_| {
+            let tick = app.coordinator_tick().unwrap();
+            (tick["action"] == "implementer_dispatched")
+                .then(|| tick["session_id"].as_str().unwrap().to_owned())
+        })
+        .expect("the implementer is dispatched");
+    let implementer = app.synthetic_role_context_for_tests(&session).unwrap();
+    manager_report(
+        &fixture,
+        &implementer,
+        "fenced-candidate",
+        "candidate_ready",
+        serde_json::json!({}),
+    );
+    let session_state = || {
+        fixture
+            .connection()
+            .query_row(
+                "SELECT json_array(status,interrupt_requested_at) FROM sessions WHERE id=?1",
+                [&session],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+    };
+    let before = session_state();
+    assert_eq!(before, r#"["running",null]"#);
+    let version = fixture.scalar::<i64>(&format!("SELECT version FROM tasks WHERE id='{task_a}'"));
+    workflow::execute(
+        &fixture.store,
+        &HumanCommand::Control {
+            operation_id: "fenced-pause".into(),
+            task_id: task_a,
+            expected_version: version,
+            action: "pause_after_role".into(),
+            payload: serde_json::json!({}),
+        },
+    )
+    .unwrap();
+
+    let project_b = add_project_with_provider(
+        &fixture,
+        fixture.repository("other-repo"),
+        "other-project",
+        Provider::Claude,
+    );
+    let task_b = create_task_with_roles(
+        &fixture,
+        &project_b,
+        "other-task",
+        1,
+        roles_for(Provider::Claude),
+    );
+    let claimed = app.coordinator_tick().unwrap();
+    assert_eq!(claimed["action"], "workspace_created", "{claimed}");
+    assert_eq!(claimed["task_id"], task_b);
+    assert_eq!(session_state(), before);
+
+    let dispatched = app.coordinator_tick().unwrap();
+    assert_eq!(dispatched["action"], "manager_dispatched", "{dispatched}");
+    assert_eq!(dispatched["attempt_id"], claimed["attempt_id"]);
+    assert_eq!(session_state(), before);
+
+    let waiting = app.coordinator_tick().unwrap();
+    assert_eq!(waiting["action"], "draining_control", "{waiting}");
+    assert_eq!(waiting["attempt_id"], attempt_a.attempt_id);
+    assert_eq!(session_state(), before);
+    fixture.assert_scalar(
+        "SELECT COUNT(*) FROM role_results
+         WHERE operation_id='fenced-candidate' AND consumed_at IS NULL",
+        1_i64,
+    );
+}
+
+#[test]
+fn deferred_blockers_do_not_fill_the_stale_report_batch() {
+    let fixture = Fixture::new("deferred-stale-report-batch");
+    seed_attempt(&fixture, "awaiting_plan_approval");
+    fixture.execute_batch(
+        "INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+         VALUES('task-b','p','Independent task','in_progress','2026-01-02','2026-01-02');
+         INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,
+             status,scope_hash,configuration_hash,workflow_version,workflow_hash,
+             upstream_source_hash,overlay_hash,legacy_migration_required,created_at,updated_at)
+         SELECT 'attempt-b','task-b','context-b',phase,base_revision,configuration_revision,
+             status,scope_hash,configuration_hash,workflow_version,workflow_hash,
+             upstream_source_hash,overlay_hash,legacy_migration_required,'2026-01-02','2026-01-02'
+         FROM attempts WHERE id='a';",
+    );
+    seed_session(
+        &fixture,
+        "a",
+        "explorer",
+        "deferred-explorer",
+        "deferred-session",
+        "running",
+    );
+    seed_session(
+        &fixture,
+        "attempt-b",
+        "explorer",
+        "independent-explorer",
+        "independent-session",
+        "running",
+    );
+    make_effective(&fixture, "explorer", "deferred-explorer");
+    fixture.execute_batch(
+        "INSERT INTO role_settings(id,task_id,role,revision,config_json,effective_generation_id,created_at)
+         SELECT 'independent-setting','task-b',role,revision,config_json,'independent-explorer',created_at
+         FROM role_settings WHERE task_id='t' AND role='explorer';
+         INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
+         VALUES('deferred-pause','a','pause_after_role','draining',1,'{}','2026-01-01','2026-01-01');
+         WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<205)
+         INSERT INTO role_results(id,operation_id,session_id,role_generation_id,outcome,
+             summary,evidence_json,metadata_json,created_at)
+         SELECT 'deferred-'||n,'deferred-'||n,'deferred-session','deferred-explorer',
+             CASE n%2 WHEN 0 THEN 'blocked' ELSE 'needs_input' END,
+             'Deferred report','[]','{}','2026-01-01'
+         FROM ids;
+         INSERT INTO role_results(id,operation_id,session_id,role_generation_id,outcome,
+             summary,evidence_json,metadata_json,created_at)
+         VALUES('old-independent-report','old-independent-report','independent-session',
+                'independent-explorer','needs_input','Older question','[]','{}','2026-01-02'),
+               ('new-independent-report','new-independent-report','independent-session',
+                'independent-explorer','blocked','Current blocker','[]','{}','2026-01-02');",
+    );
+    fixture.assert_scalar(
+        "SELECT COUNT(*) FROM role_results WHERE role_generation_id='deferred-explorer'
+         AND rowid < (SELECT rowid FROM role_results WHERE id='old-independent-report')",
+        205_i64,
+    );
+    let app = Application::new(
+        instance_paths(&fixture),
+        fixture.store.clone(),
+        std::env::current_exe().unwrap(),
+    )
+    .unwrap();
+    let retired = app.coordinator_tick().unwrap();
+    assert_eq!(retired["action"], "stale_reports_superseded", "{retired}");
+    assert_eq!(
+        retired["result_ids"],
+        serde_json::json!(["old-independent-report"]),
+    );
+    fixture.assert_scalar(
+        "SELECT COUNT(*) FROM role_results
+         WHERE role_generation_id='deferred-explorer' AND consumed_at IS NULL",
+        205_i64,
+    );
+    fixture.assert_scalar(
+        "SELECT COUNT(*) FROM role_results
+         WHERE id='new-independent-report' AND consumed_at IS NULL",
+        1_i64,
+    );
+    fixture.assert_scalar(
+        "SELECT state FROM controls WHERE id='deferred-pause'",
+        "draining".to_owned(),
+    );
+}
+
+#[test]
+fn waiting_manager_stop_preserves_its_queued_restart_while_another_attempt_resumes() {
+    let fixture = Fixture::new("waiting-manager-stop-restart");
+    let repository = fixture.repository("restart-repository");
+    seed_attempt(&fixture, "planning");
+    fixture.execute_batch(
+        "UPDATE tasks SET attention='restart_parked' WHERE id='t';
+         UPDATE attempts SET status='restart_parked' WHERE id='a';
+         INSERT INTO tasks(id,project_id,title,lifecycle,attention,created_at,updated_at)
+         VALUES('task-b','p','Independent task','in_progress','restart_parked','2026-01-02','2026-01-02');
+         INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,
+             status,scope_hash,configuration_hash,workflow_version,workflow_hash,
+             upstream_source_hash,overlay_hash,legacy_migration_required,created_at,updated_at)
+         SELECT 'attempt-b','task-b','context-b',phase,base_revision,configuration_revision,
+             status,scope_hash,configuration_hash,workflow_version,workflow_hash,
+             upstream_source_hash,overlay_hash,legacy_migration_required,'2026-01-02','2026-01-02'
+         FROM attempts WHERE id='a';",
+    );
+    seed_session(
+        &fixture,
+        "a",
+        "manager",
+        "stopping-generation",
+        "stopping-session",
+        "exited",
+    );
+    fixture.execute_batch(
+        "UPDATE sessions SET exit_json='{}' WHERE id='stopping-session';
+         INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
+         VALUES('waiting-stop','a','manager_stop','held',1,
+                '{\"manager_session_id\":\"stopping-session\",\"signal_state\":\"requested\"}',
+                '2026-01-01','2026-01-01');",
+    );
+
+    let mut paths = instance_paths(&fixture);
+    paths.role_socket = fixture.root.join("role.sock");
+    let hooks = test_hooks(&fixture);
+    let executable = std::env::current_exe().unwrap();
+    let prompt = "Queued restart fixture";
+    let invocation_input = serde_json::json!({
+        "prompt":prompt,
+        "prompt_hash":agenticjira::store::json_hash(&prompt).unwrap(),
+        "review_request_id":null,
+        "workflow_version":workflow_resources::WORKFLOW_VERSION,
+        "workflow_hash":workflow_resources::workflow_hash(),
+        "role_prompt_hash":workflow_resources::prompt_hash(RoleKind::Manager),
+    })
+    .to_string();
+    for (attempt, task, generation, session, created_at) in [
+        (
+            "a",
+            "t",
+            "queued-generation-a",
+            "queued-session-a",
+            "2026-01-01T00:00:00Z",
+        ),
+        (
+            "attempt-b",
+            "task-b",
+            "queued-generation-b",
+            "queued-session-b",
+            "2026-01-02T00:00:00Z",
+        ),
+    ] {
+        seed_session(&fixture, attempt, "manager", generation, session, "exited");
+        let launch = providers::prepare_role_launch(
+            Provider::Codex,
+            RoleKind::Manager,
+            "gpt-5.6-sol",
+            "high",
+            &repository,
+            prompt,
+            &paths.role_socket,
+            "fixture-role-token",
+            generation,
+            session,
+            None,
+            &hooks,
+            &executable,
+        )
+        .unwrap()
+        .config;
+        seed_supported_restart_identity(
+            &fixture,
+            session,
+            &format!("capability-{session}"),
+            &launch,
+        );
+        fixture.execute(
+            "INSERT INTO role_settings(id,task_id,role,revision,config_json,effective_generation_id,created_at)
+             VALUES(?1,?2,'manager',1,?3,?4,?5)",
+            params![
+                format!("setting-{session}"),
+                task,
+                serde_json::to_string(&role_override(Provider::Codex)).unwrap(),
+                generation,
+                created_at,
+            ],
+        );
+        fixture.execute(
+            "UPDATE role_generations SET status='exited' WHERE id=?1",
+            params![generation],
+        );
+        fixture.execute(
+            "UPDATE sessions SET desired_running=1,launch_state='finished',native_session_id=?1,
+                    invocation_input_json=?2,prompt_hash=?3,workflow_version=?4,workflow_hash=?5
+             WHERE id=?6",
+            params![
+                format!("native-{session}"),
+                invocation_input,
+                workflow_resources::prompt_hash(RoleKind::Manager),
+                workflow_resources::WORKFLOW_VERSION,
+                workflow_resources::workflow_hash(),
+                session,
+            ],
+        );
+        fixture.execute(
+            "INSERT INTO restart_candidates(session_id,attempt_id,task_id,source,state,reason,
+                 requested_by,result_json,created_at,updated_at)
+             VALUES(?1,?2,?3,'planned_shutdown','queued_capacity','fixture','human',?4,?5,?5)",
+            params![
+                session,
+                attempt,
+                task,
+                queued_restart_result_json(
+                    &format!("batch-{session}"),
+                    session,
+                    0,
+                    1,
+                    Some(created_at)
+                ),
+                created_at,
+            ],
+        );
+    }
+
+    let queued_a = "SELECT json_array(state,reason,requested_by,result_json,updated_at)
+                    FROM restart_candidates WHERE session_id='queued-session-a'";
+    let before = fixture.scalar::<String>(queued_a);
+    assert_restart_accounting(
+        &fixture.database,
+        "queued-session-a",
+        "queued_capacity:batch-queued-session-a:queued:0:1:preserved",
+    );
+    let app = Application::new_with_synthetic_dispatch_for_tests(
+        paths,
+        fixture.store.clone(),
+        executable,
+        hooks,
+    )
+    .unwrap();
+
+    let advanced = app.coordinator_tick().unwrap();
+    assert_eq!(advanced["action"], "auto_resume", "{advanced}");
+    assert_eq!(
+        advanced["result"]["outcomes"][0]["session_id"],
+        "queued-session-b"
+    );
+    assert_eq!(
+        advanced["result"]["outcomes"][0]["state"], "resumed",
+        "{advanced}"
+    );
+    fixture.assert_scalar(queued_a, before.clone());
+    assert_restart_accounting(
+        &fixture.database,
+        "queued-session-b",
+        "resumed:batch-queued-session-b:completed:0:1:preserved",
+    );
+
+    let waiting = app.coordinator_tick().unwrap();
+    assert_eq!(
+        waiting["action"], "manager_stop_waiting_for_quiescence",
+        "{waiting}"
+    );
+    assert_eq!(waiting["control_id"], "waiting-stop");
+    fixture.assert_scalar(queued_a, before);
 }

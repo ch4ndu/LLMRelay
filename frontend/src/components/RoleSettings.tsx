@@ -2,9 +2,12 @@ import { ErrorNotice, TechnicalDetails } from "./ErrorNotice";
 import { useEffect, useRef, useState } from "react";
 import {
   ApiError,
+  assertMutationEpoch,
+  captureMutationEpoch,
   command,
   getRolePreparations,
   getState,
+  isInstanceSwitchRefusal,
   operation,
   reuseOperationIdentity,
   type StableOperationIdentity,
@@ -703,7 +706,8 @@ const publishRoleRequest = (
   } catch {
     throw new Error(roleRequestsUnreadable);
   }
-  const stable = reuseOperationIdentity(requests.get(key), request);
+  const previous = requests.get(key);
+  const stable = reuseOperationIdentity(previous, request);
   const identity = { body: JSON.stringify(stable.request), id: stable.id };
   requests.set(key, identity);
   try {
@@ -711,7 +715,7 @@ const publishRoleRequest = (
   } catch {
     throw new Error(roleRequestUnsaved);
   }
-  return { identity, request: stable.request };
+  return { identity, request: stable.request, replayingUnresolved: previous?.id === identity.id };
 };
 
 // Another window may have replaced this key's entry since it was published,
@@ -780,11 +784,15 @@ export function RoleSettings(
   const runSavedRequest = async (
     key: string,
     request: Record<string, unknown>,
-    send: (body: Record<string, unknown>) => Promise<unknown>,
+    send: (body: Record<string, unknown>, mutationEpoch: number) => Promise<unknown>,
   ) => {
+    const mutationEpoch = captureMutationEpoch();
     const published = await withStorageLock(
       operationStorageKey,
-      () => publishRoleRequest(operationStorageKey, key, request),
+      () => {
+        assertMutationEpoch(mutationEpoch);
+        return publishRoleRequest(operationStorageKey, key, request);
+      },
     ).catch((cause: unknown) => {
       throw cause instanceof StorageLockUnavailableError
         ? new Error(roleRequestsUncoordinated)
@@ -803,20 +811,21 @@ export function RoleSettings(
       const result = await send({
         ...published.request,
         operation_id: identity.id,
-      });
+      }, mutationEpoch);
       await settle();
       return result;
     } catch (cause) {
-      if (!(cause instanceof ApiError && cause.ambiguous)) await settle();
+      if (!(cause instanceof ApiError && cause.ambiguous) &&
+        !(published.replayingUnresolved && isInstanceSwitchRefusal(cause))) await settle();
       throw cause;
     }
   };
   const runBrowserOperation = (
     key: string,
     request: Record<string, unknown> & { kind: string },
-  ) => runSavedRequest(key, request, (body) => operation(body as never));
+  ) => runSavedRequest(key, request, (body, mutationEpoch) => operation(body as never, mutationEpoch));
   const runCommand = (key: string, request: Record<string, unknown>) =>
-    runSavedRequest(key, request, (body) => command(body as never));
+    runSavedRequest(key, request, (body, mutationEpoch) => command(body as never, false, mutationEpoch));
   const projectRoles =
     project?.settings.roles && typeof project.settings.roles === "object"
       ? project.settings.roles as Partial<Record<Role, RoleConfig>>
@@ -853,14 +862,16 @@ export function RoleSettings(
         ),
       ]
       : [];
-  const preparationRevisionKey = ROLES.map((role) => settings(role)[0]).map(
+  const [preparationTask, setPreparationTask] = useState<string>();
+  const preparationExpanded = !terminal && !singleAgent && preparationTask === task.id;
+  const preparationRevisionKey = preparationExpanded ? ROLES.map((role) => settings(role)[0]).map(
     (requested) =>
       requested
         ? `${requested.role}:${requested.revision}:${requested.config.provider}:${requested.config.model}:${requested.config.effort}`
         : "none",
-  ).join("|");
+  ).join("|") : "";
   const [preparations, setPreparations] = useState<RolePreparation[]>([]);
-  const preparationEvidenceKey = JSON.stringify({
+  const preparationEvidenceKey = preparationExpanded ? JSON.stringify({
     configuration: project?.settings.trip_config_revision_id,
     capabilities: capabilities.map((item) => [
       item.provider,
@@ -893,31 +904,32 @@ export function RoleSettings(
           probe.published_at,
         ]),
       ]),
-  });
+  }) : "";
   const [preparationError, setPreparationError] = useState("");
+  const [preparationLoading, setPreparationLoading] = useState(false);
   const [preparationRefresh, setPreparationRefresh] = useState(0);
   useEffect(() => {
-    if (terminal || singleAgent) {
-      setPreparations([]);
-      setPreparationError("");
-      return;
-    }
-    let cancelled = false;
     setPreparations([]);
     setPreparationError("");
-    void getRolePreparations(task.id).then((values) => {
-      if (!cancelled) setPreparations(values);
+    if (!preparationExpanded) {
+      setPreparationLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    setPreparationLoading(true);
+    void getRolePreparations(task.id, controller.signal).then((values) => {
+      if (!controller.signal.aborted) {
+        setPreparations(values);
+        setPreparationLoading(false);
+      }
     }).catch((cause) => {
-      if (!cancelled) {
-        setPreparationError(
-          cause instanceof Error ? cause.message : String(cause),
-        );
+      if (!controller.signal.aborted) {
+        setPreparationError(cause instanceof Error ? cause.message : String(cause));
+        setPreparationLoading(false);
       }
     });
-    return () => {
-      cancelled = true;
-    };
-  }, [task.id, task.version, preparationRevisionKey, preparationEvidenceKey, preparationRefresh, terminal, singleAgent]);
+    return () => controller.abort();
+  }, [task.id, task.version, preparationRevisionKey, preparationEvidenceKey, preparationRefresh, preparationExpanded]);
   const refresh = () => {
     setPreparationRefresh((value) => value + 1);
     onChanged();
@@ -1071,10 +1083,10 @@ export function RoleSettings(
   };
   const prepareRuntime = async (role: Role, revision: number) => {
     if (!project) return;
-    const preparation = preparations.find((item) =>
+    const preparation = preparationExpanded ? preparations.find((item) =>
       item.task_id === task.id && item.role === role &&
       item.requested_revision === revision
-    );
+    ) : undefined;
     const projectScoped = preparation?.task_profile_source ===
       "project_default";
     try {
@@ -1229,6 +1241,18 @@ export function RoleSettings(
           {defaultsNotice && <p role="status">{defaultsNotice}</p>}
         </div>
       )}
+      {!terminal && (
+        <button
+          type="button"
+          aria-expanded={preparationExpanded}
+          onClick={() => {
+            setPreparationLoading(!preparationExpanded);
+            setPreparationTask(preparationExpanded ? undefined : task.id);
+          }}
+        >
+          {preparationExpanded ? "Hide role preparation details" : "Show role preparation details"}
+        </button>
+      )}
       <div className="role-list">
         {ROLES.map((role) => {
           const revisions = settings(role);
@@ -1254,13 +1278,15 @@ export function RoleSettings(
             ? config
             : requested?.config || task.role_overrides?.[role] ||
               projectRoles[role];
-          const preparation = value && requested && preparations.find((item) =>
-            item.task_id === task.id && item.role === role &&
-            item.requested_revision === requested.revision &&
-            item.config.provider === value.provider &&
-            item.config.model === value.model &&
-            item.config.effort === value.effort
-          );
+          const preparation = preparationExpanded && value && requested
+            ? preparations.find((item) =>
+              item.task_id === task.id && item.role === role &&
+              item.requested_revision === requested.revision &&
+              item.config.provider === value.provider &&
+              item.config.model === value.model &&
+              item.config.effort === value.effort
+            )
+            : undefined;
           const currentProof = preparation?.status === "supported" &&
               preparation.qualification_contract === "functional-v2" &&
               preparation.capability_key
@@ -1296,8 +1322,15 @@ export function RoleSettings(
                 restriction.role === role,
             )
             : undefined;
+          const preparationStatusPending = !preparationExpanded || preparationLoading;
+          const preparationAvailable = !preparationStatusPending && !!preparation;
+          const showPreparationHint = !terminal && !singleAgent &&
+            editing !== role && preparationStatusPending &&
+            ((value?.provider === "codex" && role === "implementer") ||
+              pendingReplacement || (requested && !matchesActivated));
           const productionRestriction = value?.provider === "codex" &&
-              role === "implementer" && !currentProof
+              role === "implementer" && !currentProof &&
+              (editing === role || !preparationStatusPending)
             ? preparation
               ? {
                 provider: value.provider,
@@ -1511,6 +1544,15 @@ export function RoleSettings(
                   Role change: {String(intent.state).replaceAll("_", " ")}
                 </small>
               )}
+              {showPreparationHint && (
+                <div className="hint">
+                  <small>
+                    {preparationExpanded
+                      ? "Loading exact role preparation status…"
+                      : "Role preparation details hidden. Expand to inspect exact verification status."}
+                  </small>
+                </div>
+              )}
               {productionRestriction && (
                 <div className="hint">
                   <span className={`badge ${productionRestriction.status}`}>
@@ -1549,7 +1591,7 @@ export function RoleSettings(
                   )}
                 </small>
               )}
-              {!currentProof && value && capabilities.some((item) =>
+              {preparationAvailable && !currentProof && value && capabilities.some((item) =>
                 item.provider === value.provider && item.role === role &&
                 item.proof !== undefined &&
                 item.proof.qualification_contract === undefined
@@ -1670,7 +1712,8 @@ export function RoleSettings(
                   </small>
                 </div>
               )}
-              {!terminal && pendingReplacement && !replacementEligible && (
+              {!terminal && pendingReplacement && !replacementEligible &&
+                (editing === role || preparationAvailable) && (
                 <small className="badge waiting">
                   The requested change is not active yet:{" "}
                   {matchesActivated || taskActivated
@@ -1684,6 +1727,7 @@ export function RoleSettings(
                 </small>
               )}
               {!terminal && requested && !matchesActivated && !taskActivated &&
+                (editing === role || preparationAvailable) &&
                 (
                   currentProof
                     ? (

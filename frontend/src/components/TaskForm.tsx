@@ -2,7 +2,7 @@ import { ErrorNotice } from "./ErrorNotice";
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { KnowledgeSelector, TaskKnowledgePanel } from "./KnowledgeSelector";
 import type { KnowledgeSelection } from "../types";
-import { ApiError, getState, command, operationId, submitWorkflowCommand } from "../api";
+import { ApiError, assertMutationEpoch, captureMutationEpoch, getState, command, isInstanceSwitchRefusal, operationId, submitWorkflowCommand } from "../api";
 import { ModelSelector } from "./ModelSelector";
 import { useDialogFocus } from "../useDialogFocus";
 import { UncertainRequestNotice, useWorkflowCommands } from "./WorkflowControls";
@@ -1055,8 +1055,11 @@ export function TaskForm(
     const operation = { body: serialized, id };
     const record = JSON.stringify(operation);
     pendingOperation.current = operation;
+    let replayingUnresolved = !!unresolved;
     try {
       if (editing) {
+        const currentOperation = localStorage.getItem(operationKey);
+        replayingUnresolved = currentOperation !== null && matchesStoredOperation(currentOperation, operation);
         localStorage.setItem(operationKey, record);
       } else {
         localStorage.setItem(retainedOperationKey(id), record);
@@ -1080,23 +1083,24 @@ export function TaskForm(
       setError(message);
       return undefined;
     }
-    return { operation, replayingUnresolved: !!unresolved, storedDraft: lastStoredDraft.current };
+    return { operation, replayingUnresolved, storedDraft: lastStoredDraft.current };
   };
   const sendTaskRequest = async (
     body: TaskRequest,
     published: PublishedTaskRequest,
     submittedDraft: TaskDraft,
     form: AbortSignal,
+    mutationEpoch: number,
   ) => {
     const { operation } = published;
     let taskId: string | undefined;
     try {
       if ("selection" in body) {
-        const result = await submitWorkflowCommand({ ...body, operation_id: operation.id });
+        const result = await submitWorkflowCommand({ ...body, operation_id: operation.id }, mutationEpoch);
         if (result.entity_kind !== "task") throw new ApiError("The service returned a different entity for this task create. Keep the exact request and reconcile its outcome.", 0, operation.id, true);
         taskId = result.entity_id;
       } else {
-        const response = await command({ ...body, operation_id: operation.id });
+        const response = await command({ ...body, operation_id: operation.id }, false, mutationEpoch);
         if (typeof response.result.entity_id === "string") taskId = response.result.entity_id;
         if (!editing && submittedDraft.knowledgeSelection?.length && !taskId) throw new ApiError("The draft response did not identify the created task. Refresh and check the exact create outcome before continuing.", 0, operation.id, true);
       }
@@ -1104,6 +1108,14 @@ export function TaskForm(
       const message = cause instanceof Error ? cause.message : String(cause);
       if (editing) {
         setError(message);
+        if (isInstanceSwitchRefusal(cause) && !published.replayingUnresolved) {
+          pendingOperation.current = undefined;
+          await withStorageLock(key, () => {
+            removeStoredValue(operationKey, JSON.stringify(operation));
+          }).catch(() => {
+            // Keep the exact record if storage becomes unavailable.
+          });
+        }
       } else if (published.replayingUnresolved || (cause instanceof ApiError && cause.ambiguous)) {
         changeUnresolved(operation);
         setError(`${message} ${retainedCreateNote}`);
@@ -1165,13 +1177,20 @@ export function TaskForm(
       }
       : createRequest(ready);
     try {
-      const published = await withStorageLock(key, () => publishTaskRequest(body), signal).catch(() => {
+      const mutationEpoch = captureMutationEpoch();
+      const published = await withStorageLock(key, () => {
+        assertMutationEpoch(mutationEpoch);
+        return publishTaskRequest(body);
+      }, signal).catch((cause) => {
+        if (isInstanceSwitchRefusal(cause)) throw cause;
         setError(unsentLockMessage);
         return undefined;
       });
       // A request published just before the form closed stays retained and
       // unsent; it is recovered later through its exact identity.
-      if (published && !signal.aborted) await sendTaskRequest(body, published, submittedDraft, signal);
+      if (published && !signal.aborted) await sendTaskRequest(body, published, submittedDraft, signal, mutationEpoch);
+    } catch (cause) {
+      if (!signal.aborted) setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       saveGuard.current = false;
       setSaving(false);
@@ -1205,18 +1224,22 @@ export function TaskForm(
     const preserveEditedDraft = JSON.stringify(currentRequest) !==
       submittedOperation.body;
     try {
-      const retained = await withStorageLock(key, () => retainReplay(submittedOperation), signal);
+      const mutationEpoch = captureMutationEpoch(submittedOperation.id);
+      const retained = await withStorageLock(key, () => {
+        assertMutationEpoch(mutationEpoch, submittedOperation.id);
+        return retainReplay(submittedOperation);
+      }, signal);
       if (!retained || signal.aborted) return;
       let taskId: string | undefined;
       if ("selection" in request) {
         const result = await submitWorkflowCommand({
           ...request,
           operation_id: submittedOperation.id,
-        });
+        }, mutationEpoch);
         if (result.entity_kind !== "task") throw new ApiError("The saved create returned a different entity. Keep its exact request and check the outcome.", 0, submittedOperation.id, true);
         taskId = result.entity_id;
       } else {
-        await command({ ...request, operation_id: submittedOperation.id });
+        await command({ ...request, operation_id: submittedOperation.id }, false, mutationEpoch);
       }
       await finishSavingLocally({
         taskId,
@@ -1251,8 +1274,13 @@ export function TaskForm(
     const { signal } = lifecycle.current;
     const submittedDraft = draft;
     try {
+      const mutationEpoch = captureMutationEpoch();
       // The draft lock is released before the journal lock is requested.
-      const owned = await withStorageLock(key, confirmWorkspaceOwnership, signal).catch(() => {
+      const owned = await withStorageLock(key, () => {
+        assertMutationEpoch(mutationEpoch);
+        return confirmWorkspaceOwnership();
+      }, signal).catch((cause) => {
+        if (isInstanceSwitchRefusal(cause)) throw cause;
         setError(unsentLockMessage);
         return undefined;
       });
@@ -1273,10 +1301,12 @@ export function TaskForm(
               ? { reviewer_profile_revision_id: editing.workflow.reviewer_profile_revision_id } : {}),
           } : {}),
         },
-      }));
+      }), { mutationEpoch });
       if (result) {
         await finishSavingLocally({ draft: submittedDraft, storedDraft: owned.storedDraft, preserveDraft: true }, signal);
       }
+    } catch (cause) {
+      if (!signal.aborted) setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       saveGuard.current = false;
     }

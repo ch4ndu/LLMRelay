@@ -1098,7 +1098,7 @@ fn resume_failure_has_independent_hold(
     verification_id: Option<&str>,
 ) -> Result<bool> {
     Ok(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM controls c WHERE c.attempt_id=?1
+        &format!("SELECT EXISTS(SELECT 1 FROM controls c WHERE c.attempt_id=?1
              AND (?2 IS NULL OR c.id!=?2) AND c.kind!='transition_proposal'
              AND c.state NOT IN ('finished','cancelled','superseded','rejected','failed','abandoned'))
            OR EXISTS(SELECT 1 FROM restart_candidates WHERE attempt_id=?1
@@ -1107,7 +1107,7 @@ fn resume_failure_has_independent_hold(
            OR EXISTS(SELECT 1 FROM rework_intents WHERE new_attempt_id=?1
              AND state NOT IN ('completed','cancelled','failed'))
            OR EXISTS(SELECT 1 FROM switch_intents WHERE attempt_id=?1
-             AND state NOT IN ('completed','cancelled','superseded'))",
+             AND state NOT IN {switch_non_hold})", switch_non_hold = crate::store::SWITCH_NON_HOLD_STATES_SQL),
         params![attempt_id, verification_id],
         |row| row.get(0),
     )?)
@@ -7222,7 +7222,7 @@ pub(crate) fn report_reminder_binding(
                AND NOT EXISTS(SELECT 1 FROM recovery_records r WHERE r.state='attention_required'
                  AND (r.attempt_id=a.id OR r.id='database-restore-hold'))
                AND NOT EXISTS(SELECT 1 FROM switch_intents sw WHERE sw.attempt_id=a.id
-                 AND sw.state NOT IN ('completed','cancelled','rejected'))
+                 AND sw.state NOT IN {switch_settled})
                AND NOT EXISTS(SELECT 1 FROM restart_candidates restart WHERE restart.attempt_id=a.id
                  AND restart.state IN ('pending_reconciliation','admitting'))
                AND NOT EXISTS(SELECT 1 FROM permission_requests pr JOIN sessions ps ON ps.id=pr.session_id
@@ -7242,7 +7242,8 @@ pub(crate) fn report_reminder_binding(
                  AND freeze.state IN ('reserved','capturing','recovery_required'))
                AND NOT EXISTS(SELECT 1 FROM rework_intents rework WHERE rework.new_attempt_id=a.id
                  AND rework.state IN ('reserved','materializing','recovery_required'))",
-            crate::permissions::ACTIONABLE_REQUEST_SQL
+            crate::permissions::ACTIONABLE_REQUEST_SQL,
+            switch_settled = crate::store::SWITCH_SETTLED_STATES_SQL
         ),
         params![session_id, guidance_id, crate::trip::WORKFLOW_ID,
             crate::workflow_resources::workflow_hash(), crate::trip::PACKAGE_VERSION,
@@ -7394,7 +7395,7 @@ pub(crate) fn failed_session_stop_binding(
     session_id: &str,
 ) -> Result<Option<FailedSessionStopBinding>> {
     let row: Option<(String, String, i64, String, String, String)> = connection.query_row(
-        "SELECT t.id,a.id,t.version,g.id,s.transcript_epoch,s.process_identity_json
+        &format!("SELECT t.id,a.id,t.version,g.id,s.transcript_epoch,s.process_identity_json
          FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
          JOIN attempts a ON a.id=g.attempt_id JOIN tasks t ON t.id=a.task_id
          WHERE s.id=?1 AND s.status='running' AND s.launch_state='started'
@@ -7414,7 +7415,7 @@ pub(crate) fn failed_session_stop_binding(
                  AND c.state NOT IN ('finished','cancelled','superseded','rejected'))
            AND NOT EXISTS(SELECT 1 FROM recovery_records r WHERE r.attempt_id=a.id AND r.state='attention_required')
            AND NOT EXISTS(SELECT 1 FROM switch_intents sw WHERE sw.attempt_id=a.id
-                 AND sw.state NOT IN ('completed','cancelled','rejected'))",
+                 AND sw.state NOT IN {switch_settled})", switch_settled = crate::store::SWITCH_SETTLED_STATES_SQL),
         params![session_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)),
     ).optional()?;
     let Some((
@@ -13802,6 +13803,17 @@ pub(crate) fn require_single_agent_workspace_recovery(
     connection: &Connection,
     attempt_id: &str,
 ) -> Result<()> {
+    let task_id = require_single_agent_workspace_recovery_state(connection, attempt_id)?;
+    if let Some(problem) = single_agent_guidance_problem(connection, &task_id)? {
+        bail!("{problem}")
+    }
+    Ok(())
+}
+
+pub(crate) fn require_single_agent_workspace_recovery_state(
+    connection: &Connection,
+    attempt_id: &str,
+) -> Result<String> {
     require_supported_attempt_execution(connection, attempt_id)?;
     let definition =
         crate::workflow_resources::single_agent_definition(run_preset(connection, attempt_id)?)?;
@@ -13877,10 +13889,7 @@ pub(crate) fn require_single_agent_workspace_recovery(
     {
         bail!("Single agent workspace recovery no longer matches its pinned task, configuration or profile admission")
     }
-    if let Some(problem) = single_agent_guidance_problem(connection, &task_id)? {
-        bail!("{problem}")
-    }
-    Ok(())
+    Ok(task_id)
 }
 
 /// Records a claimed attempt's immutable Single agent run: definition,

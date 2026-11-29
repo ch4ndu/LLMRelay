@@ -4,7 +4,7 @@ pub mod codex_app_server;
 #[cfg(test)]
 mod native_qualification;
 
-use crate::config::{atomic_write, InstancePaths};
+use crate::config::{atomic_write_mode, InstancePaths};
 use crate::domain::{
     CapabilityIdentity, ExecutableFingerprint, LaunchConfig, Provider, RoleKind,
     ROLE_RESULT_REPORT_CONTRACT,
@@ -13,8 +13,7 @@ use anyhow::{bail, Context, Result};
 use portable_pty::CommandBuilder;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -233,8 +232,7 @@ pub fn install_hook_assets(paths: &InstancePaths, executable: &Path) -> Result<H
         "#!/bin/sh\nexec {} hook --provider \"${{AGENTICJIRA_PROVIDER:?missing AGENTICJIRA_PROVIDER}}\" \"$@\"\n",
         shell_quote(&executable.to_string_lossy())
     );
-    atomic_write(&runner, runner_body.as_bytes())?;
-    fs::set_permissions(&runner, fs::Permissions::from_mode(0o555))?;
+    atomic_write_mode(&runner, runner_body.as_bytes(), Some(0o555))?;
 
     let hook_command = shell_quote(&runner.to_string_lossy());
     let mut reviewer_hooks = serde_json::Map::new();
@@ -287,8 +285,7 @@ pub fn install_hook_assets(paths: &InstancePaths, executable: &Path) -> Result<H
     });
     let settings_bytes = serde_json::to_vec_pretty(&settings)?;
     let claude_settings = paths.hooks.join("claude-reviewer-settings.json");
-    atomic_write(&claude_settings, &settings_bytes)?;
-    fs::set_permissions(&claude_settings, fs::Permissions::from_mode(0o444))?;
+    atomic_write_mode(&claude_settings, &settings_bytes, Some(0o444))?;
     let implementer_settings_bytes = serde_json::to_vec_pretty(&json!({
         "env": {"DISABLE_AUTOUPDATER":"1","DISABLE_UPDATES":"1"},
         "permissions": {
@@ -299,10 +296,10 @@ pub fn install_hook_assets(paths: &InstancePaths, executable: &Path) -> Result<H
         "hooks":implementer_hooks
     }))?;
     let claude_implementer_settings = paths.hooks.join("claude-implementer-settings.json");
-    atomic_write(&claude_implementer_settings, &implementer_settings_bytes)?;
-    fs::set_permissions(
+    atomic_write_mode(
         &claude_implementer_settings,
-        fs::Permissions::from_mode(0o444),
+        &implementer_settings_bytes,
+        Some(0o444),
     )?;
 
     let codex_definition = json!({
@@ -314,11 +311,11 @@ pub fn install_hook_assets(paths: &InstancePaths, executable: &Path) -> Result<H
         "trust": "native Codex hook trust; no bypass"
     });
     let codex_definition_path = paths.hooks.join("codex-reviewer-hooks.json");
-    atomic_write(
+    atomic_write_mode(
         &codex_definition_path,
         &serde_json::to_vec_pretty(&codex_definition)?,
+        Some(0o444),
     )?;
-    fs::set_permissions(&codex_definition_path, fs::Permissions::from_mode(0o444))?;
 
     let mut codex_digest = Sha256::new();
     codex_digest.update(runner_body.as_bytes());
@@ -762,18 +759,13 @@ pub(crate) fn checkout_launch_scope(
         std::env::var_os("HOME")
             .context("Native credential protection requires the account home")?,
     );
-    let codex_home = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".codex"));
-    let claude_home = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".claude"));
-    for path in [
-        codex_home,
-        claude_home,
-        home.join(".claude.json"),
-        role_socket.with_file_name("control.sock"),
-    ] {
+    for path in credential_protection_paths(
+        &home,
+        std::env::var_os("CODEX_HOME").map(PathBuf::from),
+        std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from),
+    )
+    .chain(std::iter::once(role_socket.with_file_name("control.sock")))
+    {
         roots.insert(canonical_protection_path(&path)?);
     }
     if roots.contains(&repository.root) {
@@ -805,6 +797,21 @@ pub(crate) fn checkout_launch_scope(
         "helper_admission":{"mode":helper_metadata.mode(),"uid":helper_metadata.uid(),"links":helper_metadata.nlink()},
         "repository_inventory_hash":crate::store::json_hash(&inventory)?}),
     )
+}
+
+fn credential_protection_paths(
+    home: &Path,
+    codex_override: Option<PathBuf>,
+    claude_override: Option<PathBuf>,
+) -> impl Iterator<Item = PathBuf> {
+    [
+        home.join(".codex"),
+        home.join(".claude"),
+        home.join(".claude.json"),
+    ]
+    .into_iter()
+    .chain(codex_override)
+    .chain(claude_override)
 }
 
 fn canonical_protection_path(path: &Path) -> Result<PathBuf> {
@@ -1763,14 +1770,15 @@ fn replace_bounded_paths(value: &str, paths: &[(String, String)]) -> String {
 fn normalize_path_ending(value: &mut String, suffix: &str, replacement: &str) {
     while let Some(end) = value.find(suffix) {
         let start = value[..end]
-            .rfind(|character: char| {
+            .char_indices()
+            .rfind(|&(_, character)| {
                 character == '\"'
                     || character == '\''
                     || character == '='
                     || character == '{'
                     || character.is_whitespace()
             })
-            .map(|index| index + 1)
+            .map(|(index, character)| index + character.len_utf8())
             .unwrap_or(0);
         value.replace_range(start..end + suffix.len(), replacement);
     }
@@ -1915,6 +1923,36 @@ pub fn role_channel_instructions(role: RoleKind, executable: &Path, socket: &Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_path_ending_preserves_multibyte_whitespace() {
+        let mut detail = "résumé /目录/bin/python3 and 'λ/bin/python3'".to_owned();
+        normalize_path_ending(&mut detail, "/bin/python3", "<python>");
+        assert_eq!(detail, "résumé <python> and '<python>'");
+    }
+
+    #[test]
+    fn checkout_scope_protects_default_and_overridden_provider_paths() {
+        let home = Path::new("/home/fixture");
+        let codex_override = PathBuf::from("/overrides/codex");
+        let claude_override = PathBuf::from("/overrides/claude");
+        let paths = credential_protection_paths(
+            home,
+            Some(codex_override.clone()),
+            Some(claude_override.clone()),
+        )
+        .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            paths,
+            std::collections::BTreeSet::from([
+                home.join(".codex"),
+                home.join(".claude"),
+                home.join(".claude.json"),
+                codex_override,
+                claude_override,
+            ])
+        );
+    }
 
     #[test]
     fn main_checkout_observation_request_uses_connect_for_protected_sockets() {

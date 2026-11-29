@@ -93,7 +93,7 @@ export function registerScheduleTests({
     globalThis.fetch = async (_url, init) => {
       const body = JSON.parse(String(init?.body)); commands.push(body);
       if (body.kind === "stop_recipe_schedule_occurrence" && stopLost) { stopLost = false; throw new TypeError("Stop receipt lost"); }
-      return body.kind === "pause_recipe_schedule" ? knowledgeJson({ result: { entity_id: schedule.id, version: 7, state: "paused" } }) : scheduleReceiptFixture(body);
+      return body.kind === "pause_recipe_schedule" ? knowledgeJson({ result: { operation_id: body.operation_id, entity_kind: "recipe_schedule", entity_id: schedule.id, version: 7, state: "paused" } }) : scheduleReceiptFixture(body);
     };
     try {
       mount(scheduleView(schedule, noop, (id) => opened.push(id)));

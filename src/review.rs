@@ -62,7 +62,7 @@ pub(crate) fn unanswered_ordinary_review(
     attempt_id: &str,
 ) -> Result<Option<UnansweredReview>> {
     connection.query_row(
-        "SELECT r.id,s.id,g.id,s.transcript_epoch,COALESCE(s.native_session_id,'')=''
+        &format!("SELECT r.id,s.id,g.id,s.transcript_epoch,COALESCE(s.native_session_id,'')=''
          FROM attempts a JOIN tasks t ON t.id=a.task_id
          JOIN review_requests r ON r.attempt_id=a.id AND r.delivery_state='delivered' AND r.verdict IS NULL
            AND ((a.phase='code_review' AND r.review_kind='code' AND r.candidate_hash=a.candidate_hash)
@@ -81,10 +81,10 @@ pub(crate) fn unanswered_ordinary_review(
              AND result.role_generation_id=g.id AND json_extract(result.metadata_json,'$.review_request_id')=r.id)
            AND NOT EXISTS(SELECT 1 FROM recovery_records WHERE attempt_id=a.id AND state='attention_required')
            AND NOT EXISTS(SELECT 1 FROM restart_candidates WHERE attempt_id=a.id AND state NOT IN ('resumed','released_fresh_dispatch','cancelled'))
-           AND NOT EXISTS(SELECT 1 FROM switch_intents WHERE attempt_id=a.id AND state NOT IN ('completed','cancelled','rejected','superseded'))
+           AND NOT EXISTS(SELECT 1 FROM switch_intents WHERE attempt_id=a.id AND state NOT IN {switch_settled})
            AND NOT EXISTS(SELECT 1 FROM controls WHERE attempt_id=a.id AND state NOT IN ('finished','cancelled','superseded','rejected','failed','abandoned')
              AND NOT (kind='transition_proposal' AND state='proposed'))
-         ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1",
+         ORDER BY r.created_at DESC,r.rowid DESC LIMIT 1", switch_settled = crate::store::SWITCH_SETTLED_STATES_SQL),
         params![attempt_id], |row| Ok(UnansweredReview {
             attempt_id: attempt_id.into(), request_id: row.get(0)?, session_id: row.get(1)?,
             generation_id: row.get(2)?, transcript_epoch: row.get(3)?, missing_native_history: row.get(4)?,
@@ -745,7 +745,14 @@ impl ReviewService {
                 params![hash, now, attempt_id],
             )?;
         }
-        transaction.execute("UPDATE freeze_intents SET state='complete',result_snapshot_id=?1,updated_at=?2 WHERE id=?3 AND state='capturing'",params![persisted_id,now,freeze_id])?;
+        if transaction.execute(
+            "UPDATE freeze_intents SET state='complete',result_snapshot_id=?1,updated_at=?2
+             WHERE id=?3 AND state='capturing'",
+            params![persisted_id, now, freeze_id],
+        )? != 1
+        {
+            bail!("freeze intent changed before snapshot publication")
+        }
         transaction.commit()?;
         Ok(
             serde_json::json!({"snapshot_id":persisted_id,"kind":kind,"manifest_hash":hash,"manifest":manifest}),
@@ -902,6 +909,27 @@ impl ReviewService {
         prompt: &str,
         handoff: serde_json::Value,
     ) -> Result<ReviewDispatch> {
+        self.reserve_request_inner(attempt_id, kind, prompt, handoff, false)
+    }
+
+    pub(crate) fn reserve_switch_request(
+        &self,
+        attempt_id: &str,
+        kind: &str,
+        prompt: &str,
+        handoff: serde_json::Value,
+    ) -> Result<ReviewDispatch> {
+        self.reserve_request_inner(attempt_id, kind, prompt, handoff, true)
+    }
+
+    fn reserve_request_inner(
+        &self,
+        attempt_id: &str,
+        kind: &str,
+        prompt: &str,
+        handoff: serde_json::Value,
+        switch_dispatch: bool,
+    ) -> Result<ReviewDispatch> {
         let role = match kind {
             "plan" => crate::domain::RoleKind::PlanReviewer,
             "code" => crate::domain::RoleKind::CodeReviewer,
@@ -917,6 +945,9 @@ impl ReviewService {
         }
         let mut connection = self.store.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if switch_dispatch {
+            crate::store::require_switch_dispatch_unpaused(&transaction, attempt_id)?;
+        }
         let candidate:Option<String>=transaction.query_row("SELECT CASE WHEN ?1='plan' THEN plan_hash ELSE candidate_hash END FROM attempts WHERE id=?2",params![kind,attempt_id],|row|row.get(0))?;
         let candidate = candidate.ok_or_else(|| anyhow!("review candidate is not frozen"))?;
         let existing=transaction.query_row(

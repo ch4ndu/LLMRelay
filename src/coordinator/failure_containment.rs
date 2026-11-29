@@ -212,7 +212,8 @@ pub(super) fn record_coordinator_failure(
 /// The terminal outcome recorded for a held step's exact subject, or NULL.
 /// Operations not listed record no subject that can reach one, so their holds
 /// wait for a person.
-const HELD_SUBJECT_OUTCOME: &str = "CASE
+fn held_subject_outcome_sql() -> String {
+    format!("CASE
       WHEN json_extract(r.detail_json,'$.operation') IN
         ('retired_role_interrupt','setup_first_turn_stop','setup_stop_timeout',
          'codex_stop_reconciliation','guidance_delivery')
@@ -233,7 +234,7 @@ const HELD_SUBJECT_OUTCOME: &str = "CASE
       WHEN json_extract(r.detail_json,'$.operation')='role_switch'
       THEN (SELECT 'switch_' || si.state FROM switch_intents si
           WHERE si.id=json_extract(r.detail_json,'$.causal_identity.switch_intent_id')
-            AND si.state IN ('rejected','superseded','cancelled'))
+            AND si.state IN {switch_settled})
       WHEN json_extract(r.detail_json,'$.operation')='auto_resume'
       THEN (SELECT 'restart_' || rc.state FROM restart_candidates rc
           WHERE rc.session_id=json_extract(r.detail_json,'$.causal_identity.session_id')
@@ -241,7 +242,8 @@ const HELD_SUBJECT_OUTCOME: &str = "CASE
       WHEN json_extract(r.detail_json,'$.operation')='rework_materialization'
       THEN (SELECT 'rework_' || ri.state FROM rework_intents ri
           WHERE ri.new_attempt_id=r.attempt_id AND ri.state IN ('completed','cancelled','failed'))
-    END";
+    END", switch_settled = crate::store::SWITCH_CONTAINMENT_RELEASE_STATES_SQL)
+}
 
 /// Releases one held step whose exact subject has reached a terminal outcome,
 /// once nothing the attempt started is unsettled. Only that record changes:
@@ -255,11 +257,12 @@ pub(super) fn release_one_settled_hold(
     let held: Vec<(String, String, String, String, Option<String>)> = {
         let mut statement = transaction.prepare(&format!(
             "SELECT r.id,r.attempt_id,a.task_id,json_extract(r.detail_json,'$.operation'),
-                    {HELD_SUBJECT_OUTCOME}
+                    {held_subject_outcome}
              FROM recovery_records r JOIN attempts a ON a.id=r.attempt_id
              WHERE r.state='attention_required' AND r.session_id IS NULL
                AND json_extract(r.detail_json,'$.kind')='coordinator_failure'
-             ORDER BY r.created_at,r.rowid"
+             ORDER BY r.created_at,r.rowid",
+            held_subject_outcome = held_subject_outcome_sql(),
         ))?;
         let rows = statement
             .query_map([], |row| {

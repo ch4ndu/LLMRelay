@@ -1219,7 +1219,12 @@ pub(crate) fn read_only_profile_boundary(
             settings_revision: revision,
         });
     }
-    const FENCES: &[(&str, &str)] = &[
+    let switch_pending = format!(
+        "SELECT EXISTS(SELECT 1 FROM switch_intents WHERE attempt_id=?1 AND role=?2
+                       AND state NOT IN {})",
+        crate::store::SWITCH_SETTLED_STATES_SQL,
+    );
+    let fences: &[(&str, &str)] = &[
         ("role_session_live",
          "SELECT EXISTS(SELECT 1 FROM role_generations WHERE attempt_id=?1 AND role=?2
             AND status IN ('launch_reserved','running','stopping'))"),
@@ -1233,9 +1238,7 @@ pub(crate) fn read_only_profile_boundary(
         ("review_in_flight",
          "SELECT EXISTS(SELECT 1 FROM review_requests WHERE attempt_id=?1 AND review_kind=?3
             AND delivery_state IN ('launching','delivered','ambiguous'))"),
-        ("switch_pending",
-         "SELECT EXISTS(SELECT 1 FROM switch_intents WHERE attempt_id=?1 AND role=?2
-            AND state NOT IN ('completed','cancelled','rejected','superseded'))"),
+        ("switch_pending", &switch_pending),
         ("permission_pending",
          "SELECT EXISTS(SELECT 1 FROM permission_requests WHERE attempt_id=?1
             AND consumed_at IS NULL AND delivery_state NOT IN ('expired','not_delivered')
@@ -1270,7 +1273,7 @@ pub(crate) fn read_only_profile_boundary(
             AND status IN ('launch_reserved','running','stopping'))"),
     ];
     let values: [&dyn rusqlite::ToSql; 3] = [&attempt_id, &role_name, &kind];
-    for (reason, sql) in FENCES {
+    for (reason, sql) in fences {
         // Each fence binds the leading parameters it uses.
         let mut statement = connection.prepare(sql)?;
         let used = statement.parameter_count();
@@ -12649,6 +12652,42 @@ fn git_null_paths(root: &Path, arguments: &[&str]) -> Result<BTreeSet<String>> {
     Ok(paths)
 }
 
+fn require_current_lane_implementer_authority(
+    connection: &Connection,
+    context: &RoleContext,
+) -> Result<()> {
+    let current: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM role_credentials rc
+           JOIN role_generations rg ON rg.id=rc.role_generation_id
+           JOIN sessions s ON s.role_generation_id=rg.id
+           JOIN attempts a ON a.id=rg.attempt_id
+           JOIN implementation_lanes l ON l.id=rg.lane_id AND l.attempt_id=a.id
+           JOIN lane_generations lg ON lg.lane_id=l.id AND lg.effective_generation_id=rg.id
+           WHERE rc.id=?1 AND rc.revoked_at IS NULL AND s.id=?2
+             AND s.transcript_epoch=?3 AND s.status='running' AND s.lane_id=l.id
+             AND rg.id=?4 AND rg.status='running' AND rg.role='implementer'
+             AND a.id=?5 AND a.status NOT IN ('cancelled','done','failed')
+             AND l.id=?6 AND l.state='active'
+             AND s.id=(SELECT latest.id FROM sessions latest WHERE latest.role_generation_id=rg.id
+                       ORDER BY latest.created_at DESC,latest.rowid DESC LIMIT 1)
+             AND a.id=(SELECT latest.id FROM attempts latest WHERE latest.task_id=a.task_id
+                       ORDER BY latest.created_at DESC,latest.rowid DESC LIMIT 1))",
+        params![
+            context.credential_id,
+            context.session_id,
+            context.transcript_epoch,
+            context.role_generation_id,
+            context.attempt_id,
+            context.lane_id,
+        ],
+        |row| row.get(0),
+    )?;
+    if !current {
+        bail!("lane yield authority is stale")
+    }
+    Ok(())
+}
+
 pub fn yield_lane(
     store: &Store,
     context: &RoleContext,
@@ -12688,16 +12727,14 @@ pub fn yield_lane(
     let now = Utc::now().to_rfc3339();
     let mut connection = store.lock()?;
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    require_current_lane_implementer_authority(&tx, context)?;
     require_attempt_ready(&tx, &context.attempt_id, None)?;
-    let (owned_json,protected_json,expected_sources,state,effective):(String,String,String,String,Option<String>)=tx.query_row(
-        "SELECT l.owned_paths_json,l.protected_paths_json,l.source_hashes_json,l.state,g.effective_generation_id
-         FROM implementation_lanes l JOIN lane_generations g ON g.lane_id=l.id
-         WHERE l.id=?1 AND l.attempt_id=?2",
-        params![context.lane_id,context.attempt_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?))
+    let (owned_json, protected_json, expected_sources): (String, String, String) = tx.query_row(
+        "SELECT owned_paths_json,protected_paths_json,source_hashes_json
+         FROM implementation_lanes WHERE id=?1 AND attempt_id=?2",
+        params![context.lane_id, context.attempt_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    if state != "active" || effective.as_deref() != Some(context.role_generation_id.as_str()) {
-        bail!("lane yield authority is stale")
-    }
     let owned: Vec<String> = serde_json::from_str(&owned_json)?;
     let protected: Vec<String> = serde_json::from_str(&protected_json)?;
     if source_hashes != &serde_json::from_str::<serde_json::Value>(&expected_sources)? {
@@ -12715,10 +12752,14 @@ pub fn yield_lane(
             bail!("lane changed a path outside its exact ownership: {path}")
         }
     }
-    tx.execute(
-        "UPDATE implementation_lanes SET state='yielded',yielded_at=?1,receipt_json=?2,updated_at=?1 WHERE id=?3 AND state='active'",
-        params![now,input.to_string(),context.lane_id],
+    let changed = tx.execute(
+        "UPDATE implementation_lanes SET state='yielded',yielded_at=?1,receipt_json=?2,updated_at=?1
+         WHERE id=?3 AND attempt_id=?4 AND state='active'",
+        params![now, input.to_string(), context.lane_id, context.attempt_id],
     )?;
+    if changed != 1 {
+        bail!("lane yield target changed before persistence")
+    }
     tx.commit()?;
     Ok(
         serde_json::json!({"lane_id":context.lane_id,"state":"yielded","agent_claimed_output_hash":agent_claimed_output_hash,"manager_integration_required":true}),
@@ -15467,27 +15508,43 @@ fn committed_hash_cache() -> &'static std::sync::Mutex<HashMap<String, Option<St
 
 fn committed_hashes(root: &Path, revision: &str, paths: &[&str]) -> Result<Vec<Option<String>>> {
     let key = |path: &str| format!("{}\0{revision}\0{path}", root.display());
-    let mut cache = committed_hash_cache()
-        .lock()
-        .map_err(|_| anyhow!("committed file cache poisoned"))?;
+    let mut hashes = {
+        let cache = committed_hash_cache()
+            .lock()
+            .map_err(|_| anyhow!("committed file cache poisoned"))?;
+        paths
+            .iter()
+            .map(|path| cache.get(&key(path)).cloned())
+            .collect::<Vec<_>>()
+    };
     let missing = paths
         .iter()
-        .copied()
-        .filter(|path| !cache.contains_key(&key(path)))
+        .zip(&hashes)
+        .filter_map(|(&path, hash)| hash.is_none().then_some(path))
         .collect::<Vec<_>>();
     if !missing.is_empty() {
+        let files = crate::workspace::committed_files(root, revision, &missing)?;
+        let calculated = files
+            .iter()
+            .map(|bytes| bytes.as_deref().map(sha256))
+            .collect::<Vec<_>>();
+        let mut cache = committed_hash_cache()
+            .lock()
+            .map_err(|_| anyhow!("committed file cache poisoned"))?;
         if cache.len() > 50_000 {
             cache.clear();
         }
-        let files = crate::workspace::committed_files(root, revision, &missing)?;
-        for (path, bytes) in missing.iter().zip(files) {
-            cache.insert(key(path), bytes.as_deref().map(sha256));
+        for ((path, hash), value) in paths
+            .iter()
+            .zip(hashes.iter_mut())
+            .filter(|(_, hash)| hash.is_none())
+            .zip(calculated)
+        {
+            cache.insert(key(path), value.clone());
+            *hash = Some(value);
         }
     }
-    Ok(paths
-        .iter()
-        .map(|path| cache.get(&key(path)).cloned().flatten())
-        .collect())
+    Ok(hashes.into_iter().map(Option::flatten).collect())
 }
 
 /// Explains why a new task in this project would fail to get its workflow

@@ -9,13 +9,14 @@ use crate::transcript::{self, TranscriptSink};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{Duration, Utc};
 use portable_pty::{native_pty_system, MasterPty, PtySize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::fs::MetadataExt;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::time::{Duration as StdDuration, Instant};
 
 const SERVICE_STOP_SETTLING_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 pub(crate) const GRACEFUL_STOP_SECONDS: i64 = 30;
@@ -103,7 +104,7 @@ enum AttachedReconciliation {
     /// root's descendants could not be inventoried and only ambiguity was
     /// recorded.
     Complete {
-        attached: bool,
+        inventory_observed: bool,
         unavailable: Option<anyhow::Error>,
     },
     /// A live root could not be inventoried; later roots and interrupt
@@ -119,35 +120,264 @@ struct SessionHandle {
     group_leader: ProcessGenerationAnchor,
     child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
     input: Mutex<Box<dyn Write + Send>>,
+    conversation_input: Mutex<Option<VecDeque<PendingConversationWrite>>>,
     io_boundary: Mutex<()>,
     known_members: Mutex<HashMap<u32, String>>,
     first_stop_requested_at: Mutex<Option<std::time::Instant>>,
     codex_helper_image: Option<Mutex<Option<ExecutableFingerprint>>>,
     codex_helper_identity: Mutex<Option<NativeHelperIdentity>>,
     reader_pending: Arc<AtomicBool>,
+    launch_anchor_cleanup_pending: AtomicBool,
     _master: Mutex<Option<Box<dyn MasterPty + Send>>>,
 }
 
 impl SessionHandle {
+    fn awaiting_anchor_cleanup(&self) -> bool {
+        self.launch_anchor_cleanup_pending.load(Ordering::Acquire)
+    }
+
     fn conversation_reader_pending(&self) -> bool {
         matches!(&self.owner, SessionOwner::Conversation(_))
             && self.reader_pending.load(Ordering::Acquire)
     }
 }
 
-fn write_conversation_frame(handle: &SessionHandle, value: &serde_json::Value) -> Result<()> {
+const CONVERSATION_WRITE_TIMEOUT: StdDuration = StdDuration::from_secs(10);
+const CONVERSATION_OPERATION_TIMEOUT: StdDuration = StdDuration::from_secs(600);
+
+struct ReaderPending(Arc<AtomicBool>);
+
+impl Drop for ReaderPending {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct ConversationInput<'a>(&'a SessionHandle);
+
+impl Drop for ConversationInput<'_> {
+    fn drop(&mut self) {
+        let mut input = self
+            .0
+            .conversation_input
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *input = None;
+    }
+}
+
+struct PendingConversationWrite {
+    bytes: Vec<u8>,
+    written: usize,
+    deadline: Instant,
+    method: Option<String>,
+    id: Option<String>,
+    delivered: mpsc::Sender<()>,
+}
+
+impl PendingConversationWrite {
+    fn write_available(&mut self, input: &mut impl Write) -> Result<bool> {
+        if Instant::now() >= self.deadline {
+            bail!("Conversation input delivery deadline elapsed")
+        }
+        match input.write(&self.bytes[self.written..]) {
+            Ok(0) => bail!("Conversation input pipe closed during delivery"),
+            Ok(count) => {
+                self.written += count;
+                Ok(self.written == self.bytes.len())
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error).context("write native conversation input"),
+        }
+    }
+
+    fn confirm_delivery(
+        self,
+        deadlines: &mut ConversationTurnDeadlines,
+        now: Instant,
+    ) -> Result<()> {
+        if self.method.is_some() {
+            let operation = self
+                .id
+                .context("Conversation turn frame has no operation ID")?;
+            deadlines.0.insert(
+                operation,
+                ConversationTurnDeadline {
+                    at: now + CONVERSATION_OPERATION_TIMEOUT,
+                    turn: None,
+                },
+            );
+        }
+        let _ = self.delivered.send(());
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct ConversationTurnDeadlines(HashMap<String, ConversationTurnDeadline>);
+
+struct ConversationTurnDeadline {
+    at: Instant,
+    turn: Option<String>,
+}
+
+impl ConversationTurnDeadlines {
+    fn next(&self) -> Option<Instant> {
+        self.0.values().map(|deadline| deadline.at).min()
+    }
+
+    fn check_elapsed(
+        &mut self,
+        store: &Store,
+        conversation: &str,
+        generation: &str,
+        now: Instant,
+    ) -> Result<()> {
+        if self.next().is_none_or(|next| now < next) {
+            return Ok(());
+        }
+        let connection = store.lock()?;
+        let mut pending = connection.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM conversation_operations
+             WHERE operation_id=?1 AND conversation_id=?2 AND generation=?3
+             AND state IN ('sending','bound'))",
+        )?;
+        for (operation, deadline) in &self.0 {
+            if now >= deadline.at
+                && pending.query_row(
+                    rusqlite::params![operation, conversation, generation],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                bail!("Conversation turn deadline elapsed")
+            }
+        }
+        self.0.retain(|_, deadline| now < deadline.at);
+        Ok(())
+    }
+
+    fn acknowledge(
+        &mut self,
+        store: &Store,
+        conversation: &str,
+        generation: &str,
+        operation: &str,
+    ) -> Result<()> {
+        let Some(deadline) = self.0.get_mut(operation) else {
+            return Ok(());
+        };
+        let (state, turn): (String, Option<String>) = store.lock()?.query_row(
+            "SELECT state,native_turn_id FROM conversation_operations
+             WHERE operation_id=?1 AND conversation_id=?2 AND generation=?3",
+            rusqlite::params![operation, conversation, generation],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if state == "bound" {
+            deadline.turn = turn;
+        } else if state != "sending" {
+            self.0.remove(operation);
+        }
+        Ok(())
+    }
+
+    fn complete(&mut self, turn: &str) {
+        self.0
+            .retain(|_, deadline| deadline.turn.as_deref() != Some(turn));
+    }
+}
+
+fn queue_conversation_frame(
+    handle: &SessionHandle,
+    value: &serde_json::Value,
+) -> Result<mpsc::Receiver<()>> {
     let mut bytes = serde_json::to_vec(value)?;
     if bytes.len() > crate::providers::codex_app_server::MAX_FRAME_BYTES {
         bail!("Conversation input frame exceeds its limit")
     }
     bytes.push(b'\n');
     let mut input = handle
-        .input
+        .conversation_input
         .lock()
         .map_err(|_| anyhow!("Conversation input lock unavailable"))?;
-    input.write_all(&bytes)?;
-    input.flush()?;
+    let input = input.as_mut().context("Conversation input closed")?;
+    if input.len() >= 8 {
+        bail!("Conversation input queue reached its limit")
+    }
+    let (delivered, receipt) = mpsc::channel();
+    input.push_back(PendingConversationWrite {
+        bytes,
+        written: 0,
+        deadline: Instant::now() + CONVERSATION_WRITE_TIMEOUT,
+        method: value["method"]
+            .as_str()
+            .filter(|method| method.starts_with("turn/"))
+            .map(str::to_owned),
+        id: value["id"].as_str().map(str::to_owned),
+        delivered,
+    });
+    Ok(receipt)
+}
+
+fn set_nonblocking(fd: &impl AsRawFd) -> std::io::Result<()> {
+    let fd = fd.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
     Ok(())
+}
+
+fn poll_conversation_pipes(
+    stdout: libc::c_int,
+    stdin: Option<libc::c_int>,
+    deadline: Option<Instant>,
+) -> Result<[libc::c_short; 2]> {
+    let mut descriptors = [
+        libc::pollfd {
+            fd: stdout,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: stdin.unwrap_or(-1),
+            events: libc::POLLOUT,
+            revents: 0,
+        },
+    ];
+    // Incoming work can be queued while only the provider's output is armed.
+    let wake_at = deadline.map_or_else(
+        || Instant::now() + StdDuration::from_millis(50),
+        |deadline| deadline.min(Instant::now() + StdDuration::from_millis(50)),
+    );
+    loop {
+        let remaining = wake_at.saturating_duration_since(Instant::now());
+        let ms = remaining.as_nanos().div_ceil(1_000_000) as libc::c_int;
+        if unsafe { libc::poll(descriptors.as_mut_ptr(), 2, ms) } >= 0 {
+            return Ok([descriptors[0].revents, descriptors[1].revents]);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error).context("poll conversation pipes");
+        }
+        if Instant::now() >= wake_at {
+            return Ok([0, 0]);
+        }
+    }
+}
+
+fn conversation_network_disabled(sandbox: &serde_json::Value) -> bool {
+    sandbox["type"] == "readOnly"
+        && matches!(
+            sandbox.get("networkAccess"),
+            None | Some(serde_json::Value::Bool(false))
+        )
 }
 
 struct StartupCapture {
@@ -886,6 +1116,7 @@ impl Supervisor {
                 &provider.native_start_marker,
                 provider.process_group_id,
                 root_pid,
+                None,
             )?;
             self.store
                 .update_session_running(session, generation, &process_json)?;
@@ -893,18 +1124,7 @@ impl Supervisor {
                 .stdin
                 .take()
                 .context("Conversation input pipe is unavailable")?;
-            #[cfg(test)]
-            {
-                let flags = unsafe { libc::fcntl(input.as_raw_fd(), libc::F_GETFL) };
-                if flags < 0
-                    || unsafe {
-                        libc::fcntl(input.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK)
-                    } < 0
-                {
-                    return Err(std::io::Error::last_os_error())
-                        .context("bound diagnostic pipe writes");
-                }
-            }
+            set_nonblocking(&input).context("configure conversation input")?;
             let stdout = child
                 .stdout
                 .take()
@@ -923,7 +1143,7 @@ impl Supervisor {
         let make_handle = |child: std::process::Child,
                            leader: ProcessGenerationAnchor,
                            process: ProcessIdentity,
-                           input: Box<dyn Write + Send>,
+                           conversation_input,
                            known| {
             Arc::new(SessionHandle {
                 session_id: session.into(),
@@ -932,26 +1152,28 @@ impl Supervisor {
                 process,
                 group_leader: leader.clone(),
                 child: Mutex::new(Box::new(child)),
-                input: Mutex::new(input),
+                input: Mutex::new(Box::new(std::io::sink())),
+                conversation_input: Mutex::new(conversation_input),
                 io_boundary: Mutex::new(()),
                 known_members: Mutex::new(known),
                 first_stop_requested_at: Mutex::new(None),
                 codex_helper_image: None,
                 codex_helper_identity: Mutex::new(None),
                 reader_pending: Arc::clone(&reader_pending),
+                launch_anchor_cleanup_pending: AtomicBool::new(false),
                 _master: Mutex::new(None),
             })
         };
-        let (stdout, mut stderr) = match setup {
+        let (input, stdout, mut stderr) = match setup {
             Ok((leader, provider, process, input, stdout, stderr, mut sessions)) => {
                 let known = HashMap::from([
                     (root_pid, leader.native_start_marker.clone()),
                     (provider.pid, provider.native_start_marker.clone()),
                 ]);
-                let handle = make_handle(child, leader, process, Box::new(input), known);
+                let handle = make_handle(child, leader, process, Some(VecDeque::new()), known);
                 reader_pending.store(true, Ordering::Release);
                 sessions.insert(session.into(), handle);
-                (stdout, stderr)
+                (input, stdout, stderr)
             }
             Err(error) => {
                 let start = root_start.unwrap_or_default();
@@ -972,12 +1194,7 @@ impl Supervisor {
                     (root_pid, start.clone()),
                     (process.pid, process.native_start_marker.clone()),
                 ]);
-                let input: Box<dyn Write + Send> = child
-                    .stdin
-                    .take()
-                    .map(|input| Box::new(input) as Box<dyn Write + Send>)
-                    .unwrap_or_else(|| Box::new(std::io::sink()));
-                let handle = make_handle(child, leader.clone(), process, input, known);
+                let handle = make_handle(child, leader.clone(), process, None, known);
                 // Restore the map's single-entry insertion invariant while its
                 // exclusive guard is held, keeping exact stop/drain usable.
                 let mut sessions = self
@@ -1024,7 +1241,8 @@ impl Supervisor {
                 loop {
                     match stderr.read(&mut buffer) {
                         Ok(0) => break,
-                        Ok(_) => {},
+                        Ok(_) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => {
                             let _ = diagnostic_supervisor.store.conversation_hold_generation(
                                 &diagnostic_conversation,
@@ -1037,7 +1255,8 @@ impl Supervisor {
                     }
                 }
             });
-        if started.is_err() {
+        if let Err(error) = started {
+            tracing::error!(session_id = %session, %error, "Conversation diagnostic reader could not start");
             let _ = self.store.conversation_hold(
                 conversation,
                 "Conversation diagnostics could not be drained.",
@@ -1054,7 +1273,9 @@ impl Supervisor {
         let start = std::thread::Builder::new()
             .name(format!("conversation-stdout-{session}"))
             .spawn(move || {
+                let _pending = ReaderPending(reader_completion);
                 supervisor.run_conversation_reader(
+                    input,
                     stdout,
                     &tracked_session,
                     &conversation_id,
@@ -1063,9 +1284,9 @@ impl Supervisor {
                     &prepared,
                     resume_thread.as_deref(),
                 );
-                reader_completion.store(false, Ordering::Release);
             });
-        if start.is_err() {
+        if let Err(error) = start {
+            tracing::error!(session_id = %session, %error, "Conversation output reader could not start");
             let _ = self
                 .store
                 .conversation_hold(conversation, "Conversation output reader could not start.");
@@ -1086,11 +1307,29 @@ impl Supervisor {
         effort: &str,
     ) -> Result<()> {
         let handle = self.handle(session)?;
-        let _boundary = handle
-            .io_boundary
-            .lock()
-            .map_err(|_| anyhow!("Conversation I/O unavailable"))?;
-        self.verify_process(&handle)?;
+        let receipt =
+            self.queue_conversation_turn(&handle, conversation, generation, operation, effort)?;
+        if receipt.recv().is_err() {
+            self.store.conversation_hold_generation(
+                conversation,
+                generation,
+                "The message may have been delivered; it will not be sent again.",
+            )?;
+            bail!("Conversation message delivery is unknown. Inspect before retrying.")
+        }
+        Ok(())
+    }
+
+    fn queue_conversation_turn(
+        &self,
+        handle: &SessionHandle,
+        conversation: &str,
+        generation: &str,
+        operation: &str,
+        effort: &str,
+    ) -> Result<mpsc::Receiver<()>> {
+        let _boundary = conversation_io_boundary(handle)?;
+        self.verify_process(handle)?;
         if handle.owner != SessionOwner::Conversation(conversation.into())
             || handle.transcript_epoch != generation
         {
@@ -1110,14 +1349,14 @@ impl Supervisor {
                 None
             },
         );
-        if write_conversation_frame(&handle, &frame).is_err() {
-            self.store.conversation_hold(
+        queue_conversation_frame(handle, &frame).or_else(|error| {
+            self.store.conversation_hold_generation(
                 conversation,
+                generation,
                 "The message may have been delivered; it will not be sent again.",
             )?;
-            bail!("Conversation message delivery is unknown. Inspect before retrying.")
-        }
-        Ok(())
+            Err(error.context("Conversation message delivery is unknown. Inspect before retrying."))
+        })
     }
 
     pub(crate) fn interrupt_conversation(
@@ -1142,7 +1381,11 @@ impl Supervisor {
             self.store
                 .conversation_interrupt_send_intent(conversation, generation, operation)?
         {
-            write_conversation_frame(&handle, &frame)?;
+            let receipt = queue_conversation_frame(&handle, &frame)?;
+            drop(_boundary);
+            receipt
+                .recv()
+                .context("Conversation interrupt ended before delivery")?;
             return Ok(true);
         }
         Ok(false)
@@ -1248,17 +1491,11 @@ impl Supervisor {
         }});
         pending.insert(key, None);
         drop(pending);
-        let mut bytes = serde_json::to_vec(&frame)?;
-        if bytes.len() > crate::providers::codex_app_server::MAX_FRAME_BYTES {
-            bail!("Diagnostic request exceeds the input bound")
-        }
-        bytes.push(b'\n');
-        let mut input = handle
-            .input
-            .try_lock()
-            .map_err(|_| anyhow!("Diagnostic input busy"))?;
-        input.write_all(&bytes)?;
-        input.flush()?;
+        let receipt = queue_conversation_frame(&handle, &frame)?;
+        drop(_boundary);
+        receipt
+            .recv()
+            .context("Diagnostic input ended before delivery")?;
         Ok(
             serde_json::json!({"session_id":session,"generation":generation,"rpc_id":rpc,
             "process":handle.process,"group":handle.group_leader}),
@@ -1348,6 +1585,7 @@ impl Supervisor {
 
     fn run_conversation_reader(
         &self,
+        mut input: std::process::ChildStdin,
         stdout: std::process::ChildStdout,
         session: &str,
         conversation: &str,
@@ -1358,6 +1596,7 @@ impl Supervisor {
     ) {
         if self
             .read_conversation(
+                &mut input,
                 stdout,
                 session,
                 conversation,
@@ -1379,6 +1618,7 @@ impl Supervisor {
 
     fn read_conversation(
         &self,
+        input: &mut std::process::ChildStdin,
         mut stdout: std::process::ChildStdout,
         session: &str,
         conversation: &str,
@@ -1389,19 +1629,15 @@ impl Supervisor {
     ) -> Result<()> {
         use crate::providers::codex_app_server::{self as adapter, Projection};
         let handle = self.handle(session)?;
+        let _close_input = ConversationInput(&handle);
         let initialize_id = uuid::Uuid::new_v4().to_string();
         let thread_id = uuid::Uuid::new_v4().to_string();
         let history_id = uuid::Uuid::new_v4().to_string();
-        write_conversation_frame(&handle, &adapter::initialize(&initialize_id))?;
-        // SAFETY: stdout owns this descriptor throughout configuration and polling.
-        let flags = unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_GETFL) };
-        if flags < 0
-            || unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) }
-                < 0
-        {
-            return Err(std::io::Error::last_os_error()).context("configure conversation output");
-        }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        set_nonblocking(input).context("configure conversation input")?;
+        set_nonblocking(&stdout).context("configure conversation output")?;
+        queue_conversation_frame(&handle, &adapter::initialize(&initialize_id))?;
+        let startup_deadline = Instant::now() + CONVERSATION_OPERATION_TIMEOUT;
+        let mut turn_deadlines = ConversationTurnDeadlines::default();
         let mut pending = Vec::new();
         let mut buffer = [0_u8; 8192];
         let mut initialized = false;
@@ -1411,26 +1647,86 @@ impl Supervisor {
         let mut awaiting_ack: HashMap<String, Vec<PendingEvent>> = HashMap::new();
         let mut buffered_count = 0;
         loop {
-            if std::time::Instant::now() >= deadline {
-                bail!("Conversation runtime limit reached")
+            let now = Instant::now();
+            if !bound && now >= startup_deadline {
+                bail!("Conversation startup deadline elapsed")
             }
-            let mut poll = libc::pollfd {
-                fd: stdout.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let polled = unsafe { libc::poll(&mut poll, 1, 1000) };
-            if polled < 0 {
-                return Err(std::io::Error::last_os_error()).context("poll conversation output");
+            turn_deadlines.check_elapsed(&self.store, conversation, generation, now)?;
+            let write_deadline = handle
+                .conversation_input
+                .lock()
+                .map_err(|_| anyhow!("Conversation input lock unavailable"))?
+                .as_ref()
+                .context("Conversation input closed")?
+                .front()
+                .map(|frame| frame.deadline);
+            let timeout = [
+                (!bound).then_some(startup_deadline),
+                turn_deadlines.next(),
+                write_deadline,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            if write_deadline.is_some_and(|deadline| now >= deadline) {
+                bail!("Conversation input delivery deadline elapsed")
             }
-            if polled == 0 {
+            let ready = poll_conversation_pipes(
+                stdout.as_raw_fd(),
+                write_deadline.map(|_| input.as_raw_fd()),
+                timeout,
+            )?;
+            if ready[1] != 0 && ready[0] & libc::POLLHUP == 0 {
+                let _boundary = conversation_io_boundary(&handle)?;
+                let stopping = handle
+                    .first_stop_requested_at
+                    .lock()
+                    .map_err(|_| anyhow!("Conversation stop state unavailable"))?;
+                let current: bool = self.store.lock()?.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM conversations WHERE id=?1 AND generation=?2
+                      AND binding_valid=1 AND state NOT IN ('history_only','recovery_required'))",
+                    rusqlite::params![conversation, generation],
+                    |row| row.get(0),
+                )?;
+                if stopping.is_some() || !current {
+                    bail!("Conversation stopped before input delivery completed")
+                }
+                let mut outgoing = handle
+                    .conversation_input
+                    .lock()
+                    .map_err(|_| anyhow!("Conversation input lock unavailable"))?;
+                let queue = outgoing.as_mut().context("Conversation input closed")?;
+                let frame = queue.front_mut().context("No pending conversation frame")?;
+                if frame.write_available(input)? {
+                    let frame = queue
+                        .pop_front()
+                        .context("No completed conversation frame")?;
+                    frame.confirm_delivery(&mut turn_deadlines, Instant::now())?;
+                }
+            }
+            if ready[0] == 0 {
                 continue;
             }
             match stdout.read(&mut buffer) {
                 Ok(0) => {
+                    let _boundary = conversation_io_boundary(&handle)?;
+                    let undelivered = handle
+                        .conversation_input
+                        .lock()
+                        .map_err(|_| anyhow!("Conversation input lock unavailable"))?
+                        .take()
+                        .is_some_and(|queue| !queue.is_empty());
                     if pending.is_empty() {
-                        self.store
-                            .conversation_transport_closed(conversation, generation)?;
+                        if undelivered {
+                            self.store.conversation_hold_generation(
+                                conversation,
+                                generation,
+                                "The native transport closed before input delivery completed.",
+                            )?;
+                        } else {
+                            self.store
+                                .conversation_transport_closed(conversation, generation)?;
+                        }
                     } else {
                         self.store
                             .conversation_transport_truncated(conversation, generation)?;
@@ -1439,7 +1735,14 @@ impl Supervisor {
                     return Ok(());
                 }
                 Ok(count) => pending.extend_from_slice(&buffer[..count]),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue
+                }
                 Err(error) => return Err(error.into()),
             }
             while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
@@ -1448,7 +1751,21 @@ impl Supervisor {
                 if self.route_diagnostic_command(session, generation, &frame)? {
                     continue;
                 }
-                match adapter::project(&frame)? {
+                let projection = adapter::project(&frame)?;
+                if let Projection::Response { id, .. } = &projection {
+                    let awaiting_delivery = handle
+                        .conversation_input
+                        .lock()
+                        .map_err(|_| anyhow!("Conversation input lock unavailable"))?
+                        .as_ref()
+                        .is_some_and(|queue| {
+                            queue.iter().any(|frame| frame.id.as_ref() == Some(id))
+                        });
+                    if awaiting_delivery {
+                        bail!("Native response arrived before its request was delivered")
+                    }
+                }
+                match projection {
                     Projection::Response {
                         id,
                         result: _,
@@ -1458,17 +1775,17 @@ impl Supervisor {
                             bail!("Native initialization was rejected")
                         }
                         initialized = true;
-                        write_conversation_frame(
+                        queue_conversation_frame(
                             &handle,
                             &serde_json::json!({"method":"initialized"}),
                         )?;
                         if let Some(thread) = resume_thread {
-                            write_conversation_frame(
+                            queue_conversation_frame(
                                 &handle,
                                 &serde_json::json!({"id":history_id,"method":"thread/read","params":{"threadId":thread,"includeTurns":true}}),
                             )?;
                         } else {
-                            write_conversation_frame(
+                            queue_conversation_frame(
                                 &handle,
                                 &adapter::thread_request(&thread_id, prepared, None),
                             )?;
@@ -1483,7 +1800,7 @@ impl Supervisor {
                         validated_history = self
                             .store
                             .conversation_validate_history(conversation, &result["thread"])?;
-                        write_conversation_frame(
+                        queue_conversation_frame(
                             &handle,
                             &adapter::thread_request(&thread_id, prepared, resume_thread),
                         )?;
@@ -1501,10 +1818,7 @@ impl Supervisor {
                                 != Some(prepared.identity.profile.effort.as_str())
                             || result["cwd"].as_str() != prepared.identity.repository_root.to_str()
                             || result["approvalPolicy"].as_str() != Some("never")
-                            || result["sandbox"]["type"].as_str() != Some("readOnly")
-                            || result["sandbox"]["networkAccess"]
-                                .as_bool()
-                                .unwrap_or(false)
+                            || !conversation_network_disabled(&result["sandbox"])
                         {
                             bail!("Native thread settings do not match the admitted conversation identity")
                         }
@@ -1524,8 +1838,8 @@ impl Supervisor {
                                 operation,
                             )?;
                         } else {
-                            self.send_conversation(
-                                session,
+                            self.queue_conversation_turn(
+                                &handle,
                                 conversation,
                                 generation,
                                 operation,
@@ -1541,6 +1855,7 @@ impl Supervisor {
                             &result,
                             failed,
                         )?;
+                        turn_deadlines.acknowledge(&self.store, conversation, generation, &id)?;
                         if let Some(events) = awaiting_ack.remove(&id) {
                             buffered_count -= events.len();
                             for (thread, turn, kind, payload) in events {
@@ -1552,6 +1867,9 @@ impl Supervisor {
                                     kind,
                                     &payload,
                                 )?;
+                                if let ("turn_completed", Some(turn)) = (kind, turn.as_deref()) {
+                                    turn_deadlines.complete(turn);
+                                }
                             }
                         }
                     }
@@ -1595,6 +1913,9 @@ impl Supervisor {
                                 kind,
                                 &payload,
                             )?;
+                            if let ("turn_completed", Some(turn)) = (kind, turn.as_deref()) {
+                                turn_deadlines.complete(turn);
+                            }
                         }
                     }
                     Projection::Deny {
@@ -1612,7 +1933,7 @@ impl Supervisor {
                             &id,
                             &method,
                         )?;
-                        write_conversation_frame(&handle, &response)?;
+                        queue_conversation_frame(&handle, &response)?;
                     }
                     Projection::Ignore | Projection::Event { .. } => {}
                 }
@@ -1754,7 +2075,7 @@ impl Supervisor {
         let anchor_root = self.transcripts_root.join(".launch-anchors");
         std::fs::create_dir_all(&anchor_root).map_err(SpawnFailure::proven)?;
         let anchor_path = anchor_root.join(format!("{session_id}-{transcript_epoch}.json"));
-        match std::fs::remove_file(&anchor_path) {
+        match remove_launch_anchor(&anchor_path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(SpawnFailure::proven(error)),
@@ -2133,6 +2454,7 @@ impl Supervisor {
             &native_start_marker,
             process_group_id,
             leader_anchor.pid,
+            None,
         ) {
             return Err(self.classify_spawn_failure(
                 &mut startup_capture,
@@ -2153,12 +2475,14 @@ impl Supervisor {
             group_leader: leader_anchor.clone(),
             child: Mutex::new(child),
             input: Mutex::new(writer),
+            conversation_input: Mutex::new(None),
             io_boundary: Mutex::new(()),
             known_members: Mutex::new(known_members),
             first_stop_requested_at: Mutex::new(None),
             codex_helper_image,
             codex_helper_identity: Mutex::new(None),
             reader_pending: Arc::new(AtomicBool::new(true)),
+            launch_anchor_cleanup_pending: AtomicBool::new(false),
             _master: Mutex::new(Some(pair.master)),
         });
         match self.sessions.write() {
@@ -2207,6 +2531,7 @@ impl Supervisor {
         let capture_handle = Arc::clone(&handle);
         startup_capture.drain_available();
         if let Err(error) = std::thread::Builder::new().name(format!("pty-{session_id}")).spawn(move || {
+            let _pending = ReaderPending(Arc::clone(&capture_handle.reader_pending));
             let mut buffer = vec![0_u8; 16 * 1024];
             let mut sink_failed = false;
             let mut capture_complete = false;
@@ -2231,6 +2556,7 @@ impl Supervisor {
                         }
                     },
                     Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(error) => {
                         if let Err(store_error) = store.record_capture_failure(&tracked_session, &tracked_epoch, &format!("PTY read failure: {error}")) {
                             tracing::error!(session_id = %tracked_session, error = %store_error, "capture failure persistence also failed");
@@ -2265,7 +2591,6 @@ impl Supervisor {
                     Err(error) => tracing::error!(session_id = %tracked_session, error = %error, "capture completion persistence failed"),
                 }
             }
-            capture_handle.reader_pending.store(false, Ordering::Release);
         }) {
             if let Ok(mut sessions) = self.sessions.write() {
                 sessions.remove(session_id);
@@ -2301,7 +2626,7 @@ impl Supervisor {
         }
         // The accepted reader is now the sole consumer of this PTY stream.
         drop(startup_capture.reader.take());
-        let _ = std::fs::remove_file(&anchor_path);
+        let _ = remove_launch_anchor(&anchor_path);
         Ok(process)
     }
 
@@ -2480,7 +2805,8 @@ impl Supervisor {
             .read()
             .map_err(|_| anyhow!("Supervisor session map unavailable"))?;
         if sessions.values().any(|handle| {
-            matches!(&handle.owner, SessionOwner::Conversation(id) if id == conversation)
+            !handle.awaiting_anchor_cleanup()
+                && matches!(&handle.owner, SessionOwner::Conversation(id) if id == conversation)
                 && handle.conversation_reader_pending()
         }) {
             bail!("This conversation is still processing its final output. Refresh and try again after it settles.")
@@ -2488,16 +2814,145 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Persists the same exits and ambiguity as `reconcile`. With nothing
-    /// attached it reads the table once, since no attached read proved it readable.
+    pub(crate) fn reconcile_conversation_quiescence(
+        &self,
+        operation: &str,
+        request: &serde_json::Value,
+        conversation: &str,
+    ) -> Result<serde_json::Value> {
+        let Some(handle) = self.attached_conversation_handle(conversation)? else {
+            return self
+                .store
+                .conversation_reconcile_quiescence(operation, request, conversation);
+        };
+        let _boundary = conversation_io_boundary(&handle)?;
+        let child_reaped = self.verify_attached_conversation_quiescence(&handle)?;
+        let result =
+            self.store
+                .conversation_reconcile_quiescence(operation, request, conversation)?;
+        if child_reaped && self.conversation_handle_settled(&handle)? {
+            self.remove_settled_handle(&handle)?;
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn reserve_conversation_resume(
+        &self,
+        operation: &str,
+        request: &serde_json::Value,
+        conversation: &str,
+        identity: &crate::providers::codex_app_server::ConversationNativeIdentity,
+    ) -> Result<(serde_json::Value, String)> {
+        let handle = self.attached_conversation_handle(conversation)?;
+        // Keep the old generation locked through replacement of its reservation.
+        let _boundary = handle
+            .as_ref()
+            .map(|handle| {
+                handle
+                    .io_boundary
+                    .lock()
+                    .map_err(|_| anyhow!("session I/O boundary poisoned"))
+            })
+            .transpose()?;
+        if let Some(handle) = &handle {
+            self.verify_attached_conversation_quiescence(handle)?;
+        }
+        self.store
+            .conversation_reserve_resume(operation, request, conversation, identity)
+    }
+
+    fn attached_conversation_handle(
+        &self,
+        conversation: &str,
+    ) -> Result<Option<Arc<SessionHandle>>> {
+        let (session, generation): (Option<String>, String) = self.store.lock()?.query_row(
+            "SELECT r.session_id,c.generation FROM conversations c
+             LEFT JOIN conversation_reservations r ON r.conversation_id=c.id WHERE c.id=?1",
+            [conversation],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let Some(session) = session else {
+            return Ok(None);
+        };
+        let Some(handle) = self.attached_handle(&session)? else {
+            return Ok(None);
+        };
+        if !matches!(&handle.owner, SessionOwner::Conversation(id) if id == conversation)
+            || handle.transcript_epoch != generation
+        {
+            bail!("The attached conversation generation changed before quiescence inspection");
+        }
+        Ok(Some(handle))
+    }
+
+    fn verify_attached_conversation_quiescence(&self, handle: &SessionHandle) -> Result<bool> {
+        if handle.conversation_reader_pending() {
+            bail!("This conversation is still processing its final output. Refresh and try again after it settles.");
+        }
+        let child_reaped = handle
+            .child
+            .lock()
+            .map_err(|_| anyhow!("provider child lock poisoned"))?
+            .try_wait()?
+            .is_some();
+        if !self.conversation_handle_settled(handle)? {
+            self.sync_conversation_members(handle)?;
+            if !child_reaped {
+                bail!("The attached conversation child is still running");
+            }
+        }
+        Ok(child_reaped)
+    }
+
+    fn sync_conversation_members(&self, handle: &SessionHandle) -> Result<()> {
+        if handle.process.native_start_marker.is_empty() {
+            bail!("The attached conversation process generation is unknown");
+        }
+        let inventory = self
+            .process_inventory()
+            .context("inspect attached conversation processes before settling quiescence")?;
+        self.observe_members(handle, &inventory)?;
+        if !self.remaining_members(handle, &inventory)?.is_empty() {
+            bail!("The attached conversation still has live process members");
+        }
+        Ok(())
+    }
+
+    fn conversation_handle_settled(&self, handle: &SessionHandle) -> Result<bool> {
+        let SessionOwner::Conversation(conversation) = &handle.owner else {
+            return Ok(false);
+        };
+        Ok(self.store.lock()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions s
+             WHERE s.id=?1 AND s.conversation_id=?2 AND s.transcript_epoch=?3
+               AND s.recovery_anchor_json=?4
+               AND (s.process_identity_json IS NULL OR s.process_identity_json=?5)
+               AND s.status='exited' AND s.launch_state='finished'
+               AND json_type(s.exit_json,'$.process_group_quiescent')='true'
+               AND NOT EXISTS(SELECT 1 FROM conversation_reservations r
+                 WHERE r.conversation_id=s.conversation_id AND r.session_id=s.id
+                   AND r.state!='released'))",
+            rusqlite::params![
+                handle.session_id,
+                conversation,
+                handle.transcript_epoch,
+                serde_json::to_string(&handle.group_leader)?,
+                serde_json::to_string(&handle.process)?
+            ],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Persists the same exits and ambiguity as `reconcile` and verifies inventory
+    /// even when no attached handle could be checked.
     pub(crate) fn reconcile_inventory(&self) -> Result<ProcessInventory> {
         Ok(match self.reconcile_attached()? {
             AttachedReconciliation::Complete {
-                attached: true,
+                inventory_observed: true,
                 unavailable: None,
             } => ProcessInventory::Observed,
             AttachedReconciliation::Complete {
-                attached: false,
+                inventory_observed: false,
                 unavailable: None,
             } => match self.process_inventory() {
                 Ok(_) => ProcessInventory::Observed,
@@ -2549,6 +3004,14 @@ impl Supervisor {
         };
         let mut active = Vec::new();
         for handle in self.handles()? {
+            let _boundary = conversation_io_boundary(&handle)?;
+            if handle.awaiting_anchor_cleanup() || self.conversation_handle_settled(&handle)? {
+                continue;
+            }
+            if handle.process.native_start_marker.is_empty() {
+                active.push(handle.session_id.clone());
+                continue;
+            }
             self.observe_members(&handle, &inventory)?;
             if !self.remaining_members(&handle, &inventory)?.is_empty() {
                 active.push(handle.session_id.clone());
@@ -2595,21 +3058,74 @@ impl Supervisor {
     fn reconcile_attached(&self) -> Result<AttachedReconciliation> {
         self.store.reconcile_exited_runtime_probes()?;
         let mut unavailable = None;
-        let handles = self.handles()?;
-        let attached = !handles.is_empty();
-        for handle in handles {
-            if handle.process.native_start_marker.is_empty() {
-                bail!("Startup process identity is unavailable; child ownership remains held")
-            }
-            let child_exit = handle
-                .child
-                .lock()
-                .map_err(|_| anyhow!("provider child lock poisoned"))?
-                .try_wait()?;
+        let mut inventory_observed = false;
+        let mut observed = Vec::new();
+        for handle in self.handles_including_anchor_cleanup()? {
+            let boundary = if matches!(&handle.owner, SessionOwner::Conversation(_)) {
+                match handle.io_boundary.try_lock() {
+                    Ok(boundary) => Some(boundary),
+                    Err(std::sync::TryLockError::WouldBlock) => continue,
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        bail!("session I/O boundary poisoned")
+                    }
+                }
+            } else {
+                None
+            };
+            let exit = if handle.awaiting_anchor_cleanup() {
+                None
+            } else {
+                Some(
+                    handle
+                        .child
+                        .lock()
+                        .map_err(|_| anyhow!("provider child lock poisoned"))?
+                        .try_wait(),
+                )
+            };
+            drop(boundary);
+            observed.push((handle, exit));
+        }
+        let mut pass_inventory = None;
+        for (handle, observed_exit) in observed {
             let conversation = matches!(&handle.owner, SessionOwner::Conversation(_));
-            let inventory = match self.process_inventory() {
+            let _conversation_boundary = if conversation {
+                match handle.io_boundary.try_lock() {
+                    Ok(boundary) => Some(boundary),
+                    Err(std::sync::TryLockError::WouldBlock) => continue,
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        bail!("session I/O boundary poisoned")
+                    }
+                }
+            } else {
+                None
+            };
+            if handle.awaiting_anchor_cleanup() {
+                self.remove_settled_handle(&handle)?;
+                continue;
+            }
+            let Some(child_exit) = observed_exit else {
+                continue;
+            };
+            if handle.process.native_start_marker.is_empty() {
+                // Reaping the owned child cannot prove descendant absence without its generation.
+                if let Err(error) = child_exit {
+                    tracing::error!(session_id = %handle.session_id, %error, "Could not poll held startup child");
+                }
+                continue;
+            }
+            let child_exit = child_exit?;
+            if self.conversation_handle_settled(&handle)? {
+                if child_exit.is_some() && !handle.conversation_reader_pending() {
+                    self.remove_settled_handle(&handle)?;
+                }
+                continue;
+            }
+            let inventory = match pass_inventory.get_or_insert_with(|| self.process_inventory()) {
                 Ok(inventory) => inventory,
                 Err(error) => {
+                    let error: anyhow::Error =
+                        ProcessInventoryUnavailable(anyhow!("{error:#}")).into();
                     let Some(status) = child_exit.as_ref() else {
                         return Ok(AttachedReconciliation::LiveRootUnverified(error));
                     };
@@ -2623,11 +3139,9 @@ impl Supervisor {
                             .lock()
                             .map_err(|_| anyhow!("session stop-state lock poisoned"))?,
                         std::time::Instant::now(),
-                    ) && self.store.session_json(&handle.session_id)?["status"].as_str()
-                        != Some("recovery_required")
-                    {
-                        self.store.mark_session_delivery_ambiguous(
-                            &handle.session_id,
+                    ) {
+                        self.mark_attached_exit_ambiguous(
+                            &handle,
                             &format!(
                                 "provider root exited with status {status:?} while exact descendant inventory was unavailable: {error:#}"
                             ),
@@ -2637,18 +3151,25 @@ impl Supervisor {
                     continue;
                 }
             };
-            self.observe_members(&handle, &inventory)?;
+            inventory_observed = true;
+            self.observe_members(&handle, inventory)?;
             if let Some(status) = child_exit {
                 // The last stdout frame can settle a request even after the wrapper exits.
                 if handle.conversation_reader_pending() {
                     continue;
                 }
-                let remaining = self.remaining_members(&handle, &inventory)?;
+                let remaining = self.remaining_members(&handle, inventory)?;
                 if remaining.is_empty() {
-                    let _boundary = handle
-                        .io_boundary
-                        .lock()
-                        .map_err(|_| anyhow!("session I/O boundary poisoned"))?;
+                    let _boundary = if conversation {
+                        None
+                    } else {
+                        Some(
+                            handle
+                                .io_boundary
+                                .lock()
+                                .map_err(|_| anyhow!("session I/O boundary poisoned"))?,
+                        )
+                    };
                     let process_json = serde_json::to_string(&handle.process)?;
                     let output_tail = (!status.success())
                         .then(|| {
@@ -2662,32 +3183,36 @@ impl Supervisor {
                             .flatten()
                         })
                         .flatten();
+                    let exit = serde_json::json!({
+                        "status": format!("{status:?}"), "observed_at": Utc::now().to_rfc3339(),
+                        "success": status.success(), "code": status.exit_code(),
+                        "output_tail": output_tail,
+                        "structured_result_required": true, "process_group_quiescent": true
+                    });
                     let recorded = self.store.update_session_observed_exit(
                         &handle.session_id,
                         &handle.transcript_epoch,
                         &process_json,
-                        &serde_json::json!({
-                            "status": format!("{status:?}"), "observed_at": Utc::now().to_rfc3339(),
-                            "success": status.success(), "code": status.exit_code(),
-                            "output_tail": output_tail,
-                            "structured_result_required": true, "process_group_quiescent": true
-                        })
-                        .to_string(),
+                        &exit.to_string(),
                     )?;
+                    let failed_spawn_cleaned = match &handle.owner {
+                        SessionOwner::Conversation(id) if !recorded => {
+                            self.store.record_failed_conversation_cleanup(
+                                id,
+                                &handle.session_id,
+                                &handle.transcript_epoch,
+                                &handle.group_leader,
+                                &exit,
+                            )?
+                        }
+                        _ => false,
+                    };
                     if (recorded && conversation)
+                        || failed_spawn_cleaned
                         || (!handle.reader_pending.load(Ordering::Acquire)
                             && self.session_capture_settled(&handle, &process_json)?)
                     {
-                        let mut sessions = self
-                            .sessions
-                            .write()
-                            .map_err(|_| anyhow!("Supervisor session map unavailable"))?;
-                        if sessions
-                            .get(&handle.session_id)
-                            .is_some_and(|current| Arc::ptr_eq(current, &handle))
-                        {
-                            sessions.remove(&handle.session_id);
-                        }
+                        self.remove_settled_handle(&handle)?;
                     }
                 } else if service_stop_is_settling(
                     *handle
@@ -2697,11 +3222,9 @@ impl Supervisor {
                     std::time::Instant::now(),
                 ) {
                     continue;
-                } else if self.store.session_json(&handle.session_id)?["status"].as_str()
-                    != Some("recovery_required")
-                {
-                    self.store.mark_session_delivery_ambiguous(
-                        &handle.session_id,
+                } else {
+                    self.mark_attached_exit_ambiguous(
+                        &handle,
                         &format!(
                             "provider root exited with status {status:?} while {} exact recorded descendant generation(s) remained live",
                             remaining.len()
@@ -2712,9 +3235,80 @@ impl Supervisor {
         }
         self.reconcile_interrupt_deadlines()?;
         Ok(AttachedReconciliation::Complete {
-            attached,
+            inventory_observed,
             unavailable,
         })
+    }
+
+    fn mark_attached_exit_ambiguous(&self, handle: &SessionHandle, reason: &str) -> Result<()> {
+        let session = self.store.session_json(&handle.session_id)?;
+        if !matches!(
+            session["status"].as_str(),
+            Some("exited" | "recovery_required")
+        ) && !self.conversation_handle_settled(handle)?
+        {
+            self.store
+                .mark_session_delivery_ambiguous(&handle.session_id, reason)?;
+        }
+        Ok(())
+    }
+
+    fn remove_settled_handle(&self, handle: &Arc<SessionHandle>) -> Result<()> {
+        let conversation = matches!(&handle.owner, SessionOwner::Conversation(_));
+        let anchor = self.transcripts_root.join(".launch-anchors").join(format!(
+            "{}-{}.json",
+            handle.session_id, handle.transcript_epoch
+        ));
+        let directory_lock = if conversation {
+            {
+                let sessions = self
+                    .sessions
+                    .read()
+                    .map_err(|_| anyhow!("Supervisor session map unavailable"))?;
+                if !sessions
+                    .get(&handle.session_id)
+                    .is_some_and(|current| Arc::ptr_eq(current, handle))
+                {
+                    return Ok(());
+                }
+                handle
+                    .launch_anchor_cleanup_pending
+                    .store(true, Ordering::Release);
+            }
+            match crate::cli::try_lock_launch_anchor_directory(&anchor) {
+                Ok(lock) => Some(lock),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) => {
+                    tracing::warn!(session_id = %handle.session_id, path = %anchor.display(), %error,
+                        "Could not lock settled conversation launch anchor; cleanup will retry");
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
+        let mut sessions = self
+            .sessions
+            .write()
+            .map_err(|_| anyhow!("Supervisor session map unavailable"))?;
+        if !sessions
+            .get(&handle.session_id)
+            .is_some_and(|current| Arc::ptr_eq(current, handle))
+        {
+            return Ok(());
+        }
+        if let Some(_lock) = directory_lock {
+            if let Err(error) = std::fs::remove_file(&anchor) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(session_id = %handle.session_id, path = %anchor.display(), %error,
+                        "Could not remove settled conversation launch anchor; cleanup will retry");
+                    return Ok(());
+                }
+            }
+        }
+        sessions.remove(&handle.session_id);
+        Ok(())
     }
 
     fn session_capture_settled(&self, handle: &SessionHandle, process_json: &str) -> Result<bool> {
@@ -2730,12 +3324,7 @@ impl Supervisor {
 
     fn reconcile_interrupt_deadlines(&self) -> Result<()> {
         for receipt in self.store.interrupt_deadline_candidates()? {
-            let attached = self
-                .sessions
-                .read()
-                .map_err(|_| anyhow!("supervisor session map poisoned"))?
-                .get(&receipt.session_id)
-                .cloned();
+            let attached = self.attached_handle(&receipt.session_id)?;
             if let Some(handle) = attached {
                 if self.verify_process(&handle).is_ok() {
                     self.store.mark_interrupt_deadline_recovery(
@@ -2790,12 +3379,7 @@ impl Supervisor {
         &self,
         receipt: &crate::store::SetupRetainedFirstTurnStopTimeoutReceipt,
     ) -> Result<SetupRetainedFirstTurnStopTimeoutOutcome> {
-        let attached = self
-            .sessions
-            .read()
-            .map_err(|_| anyhow!("supervisor session map poisoned"))?
-            .get(&receipt.session_id)
-            .cloned();
+        let attached = self.attached_handle(&receipt.session_id)?;
         if let Some(handle) =
             attached.filter(|handle| setup_stop_timeout_receipt_matches_handle(receipt, handle))
         {
@@ -3598,7 +4182,10 @@ impl Supervisor {
             .sessions
             .read()
             .map_err(|_| anyhow!("session registry poisoned"))?;
-        let Some(handle) = sessions.get(&binding.session_id) else {
+        let Some(handle) = sessions
+            .get(&binding.session_id)
+            .filter(|handle| !handle.awaiting_anchor_cleanup())
+        else {
             let process = binding
                 .process
                 .as_ref()
@@ -3906,18 +4493,21 @@ impl Supervisor {
         }
     }
 
-    pub fn validate_role_peer(
+    pub(crate) fn validate_role_peer(
         &self,
         session_id: &str,
         role_generation_id: &str,
-        peer_pid: u32,
+        role_peer: crate::task_cli::RolePeer,
     ) -> Result<RolePeerProvenance> {
         let handle = self.handle(session_id)?;
         if !handle.owner.is_role_generation(role_generation_id) {
             bail!("session {session_id} is attached to a different role generation")
         }
+        let peer_pid = role_peer.pid();
+        role_peer.revalidate()?;
+        let peer_start = native_start_marker(peer_pid)?;
         let inventory = process_inventory()?;
-        self.observe_members(&handle, &inventory)?;
+        role_peer.revalidate()?;
         let by_pid = inventory
             .iter()
             .map(|process| (process.pid, process))
@@ -3926,6 +4516,10 @@ impl Supervisor {
             .get(&peer_pid)
             .copied()
             .ok_or_else(|| anyhow!("role peer PID {peer_pid} is absent from process inventory"))?;
+        if !same_process_start(&peer.start, &peer_start) {
+            bail!("role peer changed before ancestry validation")
+        }
+        self.observe_members(&handle, &inventory)?;
         let mut current = peer_pid;
         let mut visited = HashSet::new();
         let mut rooted = false;
@@ -3986,6 +4580,12 @@ impl Supervisor {
     }
 
     fn handles(&self) -> Result<Vec<Arc<SessionHandle>>> {
+        let mut handles = self.handles_including_anchor_cleanup()?;
+        handles.retain(|handle| !handle.awaiting_anchor_cleanup());
+        Ok(handles)
+    }
+
+    fn handles_including_anchor_cleanup(&self) -> Result<Vec<Arc<SessionHandle>>> {
         Ok(self
             .sessions
             .read()
@@ -4006,6 +4606,7 @@ impl Supervisor {
             .read()
             .map_err(|_| anyhow!("supervisor session map poisoned"))?
             .get(session_id)
+            .filter(|handle| !handle.awaiting_anchor_cleanup())
             .cloned())
     }
 
@@ -4135,14 +4736,14 @@ impl Supervisor {
         role_generation_id: &str,
     ) -> Result<Option<bool>> {
         Ok(self
-            .sessions
-            .read()
-            .map_err(|_| anyhow!("supervisor session map poisoned"))?
-            .get(session_id)
+            .attached_handle(session_id)?
             .map(|handle| handle.owner.is_role_generation(role_generation_id)))
     }
 
     fn verify_process(&self, handle: &SessionHandle) -> Result<()> {
+        if handle.awaiting_anchor_cleanup() {
+            bail!("session {} has already settled", handle.session_id);
+        }
         let observed = native_start_marker(handle.process.pid)?;
         if !same_process_start(&observed, &handle.process.native_start_marker) {
             bail!(
@@ -4163,6 +4764,9 @@ impl Supervisor {
     }
 
     fn observe_members(&self, handle: &SessionHandle, inventory: &[ProcessInfo]) -> Result<()> {
+        if handle.awaiting_anchor_cleanup() {
+            return Ok(());
+        }
         let mut known = handle
             .known_members
             .lock()
@@ -4197,6 +4801,9 @@ impl Supervisor {
             .collect::<Vec<_>>();
         drop(known);
         let invocation_process_json = serde_json::to_string(&handle.process)?;
+        let recovery_anchor_json = matches!(&handle.owner, SessionOwner::Conversation(_))
+            .then(|| serde_json::to_string(&handle.group_leader))
+            .transpose()?;
         for process in observed {
             self.store.record_session_process(
                 &handle.session_id,
@@ -4206,6 +4813,7 @@ impl Supervisor {
                 &process.start,
                 process.pgid,
                 process.ppid,
+                recovery_anchor_json.as_deref(),
             )?;
         }
         Ok(())
@@ -4216,6 +4824,9 @@ impl Supervisor {
         handle: &SessionHandle,
         inventory: &[ProcessInfo],
     ) -> Result<Vec<ProcessInfo>> {
+        if handle.awaiting_anchor_cleanup() {
+            return Ok(Vec::new());
+        }
         let known = handle
             .known_members
             .lock()
@@ -4231,6 +4842,19 @@ impl Supervisor {
             .cloned()
             .collect())
     }
+}
+
+fn conversation_io_boundary(
+    handle: &SessionHandle,
+) -> Result<Option<std::sync::MutexGuard<'_, ()>>> {
+    matches!(&handle.owner, SessionOwner::Conversation(_))
+        .then(|| {
+            handle
+                .io_boundary
+                .lock()
+                .map_err(|_| anyhow!("session I/O boundary poisoned"))
+        })
+        .transpose()
 }
 
 fn attachment_matches_handle(binding: &AttachmentBinding, handle: &SessionHandle) -> bool {
@@ -4434,14 +5058,19 @@ fn process_executable_path(pid: u32) -> Result<std::path::PathBuf> {
     bail!("executable-path inspection is unsupported for PID {pid} on this platform")
 }
 
+fn remove_launch_anchor(path: &std::path::Path) -> std::io::Result<()> {
+    let _lock = crate::cli::lock_launch_anchor_directory(path)?;
+    std::fs::remove_file(path)
+}
+
 pub(crate) fn native_start_marker(pid: u32) -> Result<String> {
-    let output = Command::new("/bin/ps")
-        .args(["-o", "lstart=", "-p", &pid.to_string()])
-        .output()?;
-    if !output.status.success() {
-        bail!("could not inspect start identity for PID {pid}")
-    }
-    let marker = String::from_utf8(output.stdout)?.trim().to_owned();
+    let output = bounded_ps_output(
+        Command::new("/bin/ps").args(["-o", "lstart=", "-p", &pid.to_string()]),
+        StdDuration::from_secs(2),
+        4096,
+    )
+    .with_context(|| format!("inspect start identity for PID {pid}"))?;
+    let marker = String::from_utf8(output)?.trim().to_owned();
     if marker.is_empty() {
         bail!("PID {pid} has no observable start identity")
     }
@@ -4453,19 +5082,85 @@ fn process_inventory() -> Result<Vec<ProcessInfo>> {
 }
 
 fn read_process_inventory() -> Result<Vec<ProcessInfo>> {
-    let output = Command::new("/bin/ps")
-        .args(["-axo", "pid=,ppid=,pgid=,lstart=,comm="])
-        .output()?;
-    if !output.status.success() {
-        bail!("could not inspect process inventory")
+    let bytes = bounded_ps_output(
+        Command::new("/bin/ps").args(["-axo", "pid=,ppid=,pgid=,lstart=,comm="]),
+        StdDuration::from_secs(2),
+        4 * 1024 * 1024,
+    )?;
+    parse_supervisor_process_inventory(&bytes)
+}
+
+fn bounded_ps_output(command: &mut Command, timeout: StdDuration, limit: usize) -> Result<Vec<u8>> {
+    use std::process::Stdio;
+    let deadline = Instant::now() + timeout;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("start process inspection")?;
+    let result = (|| -> Result<Vec<u8>> {
+        let mut stdout = child
+            .stdout
+            .take()
+            .context("missing process inspection pipe")?;
+        set_nonblocking(&stdout)?;
+        let mut output = Vec::new();
+        let mut buffer = [0_u8; 8192];
+        let mut eof = false;
+        loop {
+            if Instant::now() >= deadline {
+                bail!("process inspection deadline elapsed")
+            }
+            if !eof {
+                match stdout.read(&mut buffer) {
+                    Ok(0) => eof = true,
+                    Ok(count) => {
+                        if output.len().saturating_add(count) > limit {
+                            bail!("process inspection output exceeded its limit")
+                        }
+                        output.extend_from_slice(&buffer[..count]);
+                        continue;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            if let Some(status) = child.try_wait()? {
+                if !status.success() {
+                    bail!("process inspection failed: {status}")
+                }
+                if eof {
+                    return Ok(output);
+                }
+            }
+            std::thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(StdDuration::from_millis(5)),
+            );
+        }
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
+    result
+}
+
+fn parse_supervisor_process_inventory(bytes: &[u8]) -> Result<Vec<ProcessInfo>> {
     let mut processes = Vec::new();
-    for line in String::from_utf8(output.stdout)?
+    for line in String::from_utf8_lossy(bytes)
         .lines()
         .filter(|line| !line.trim().is_empty())
     {
         let fields = line.split_whitespace().collect::<Vec<_>>();
-        if fields.len() < 9 {
+        if fields.len() < 9
+            || fields[..8]
+                .iter()
+                .any(|field| field.contains(char::REPLACEMENT_CHARACTER))
+        {
             bail!("process inventory contained a malformed row")
         }
         let (Ok(pid), Ok(ppid), Ok(pgid)) =
@@ -4617,6 +5312,233 @@ fn newly_spawned_service_descendants(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completed_turn_deadline_cannot_expire_partially_written_follow_up() -> Result<()> {
+        let store = Store::open(std::path::Path::new(":memory:"))?;
+        store.lock()?.execute_batch(
+            "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+               VALUES('p','p','/fixture','repo','base','now','now');
+             INSERT INTO execution_config_revisions(id,project_id,revision,config_json,content_hash,approved_at,created_at)
+               VALUES('e','p',1,'{}','config','now','now');
+             INSERT INTO conversation_profiles(id,project_id,execution_config_revision_id,profile_json,profile_hash,created_at)
+               VALUES('pr','p','e','{}','profile','now');
+             INSERT INTO conversation_admissions(id,profile_revision_id,identity_json,identity_hash,state,created_at,updated_at)
+               VALUES('a','pr','{}','identity','active','now','now');
+             INSERT INTO conversations(id,project_id,admission_id,identity_json,identity_hash,generation,native_thread_id,state,created_at,updated_at)
+               VALUES('c','p','a','{}','identity','g','thread','starting','now','now');
+             INSERT INTO conversation_operations(operation_id,actor_key,request_hash,kind,conversation_id,
+                 generation,native_thread_id,state,input_json,created_at,updated_at)
+               VALUES('first','human_control','first','start','c','g','thread','sending','{}','now','now');",
+        )?;
+        let frame = |id: &str| {
+            let (delivered, receipt) = mpsc::channel();
+            let frame = PendingConversationWrite {
+                bytes: b"x\n".to_vec(),
+                written: 0,
+                deadline: Instant::now() + CONVERSATION_WRITE_TIMEOUT,
+                method: Some("turn/start".into()),
+                id: Some(id.into()),
+                delivered,
+            };
+            (frame, receipt)
+        };
+        let mut deadlines = ConversationTurnDeadlines::default();
+        let now = Instant::now();
+        let (mut first, _) = frame("first");
+        assert!(first.write_available(&mut std::io::sink())?);
+        first.confirm_delivery(&mut deadlines, now)?;
+        let old_deadline = deadlines.next().context("first turn deadline missing")?;
+        store.conversation_response(
+            "c",
+            "g",
+            "first",
+            &serde_json::json!({"turn":{"id":"t1"}}),
+            false,
+        )?;
+        deadlines.acknowledge(&store, "c", "g", "first")?;
+        let terminal = serde_json::json!({"status":"completed"});
+        store.conversation_event("c", "g", "thread", Some("t1"), "turn_completed", &terminal)?;
+        deadlines.complete("t1");
+        assert!(deadlines.next().is_none());
+
+        let before_old_deadline = old_deadline - StdDuration::from_millis(1);
+        deadlines.check_elapsed(&store, "c", "g", before_old_deadline)?;
+        store.lock()?.execute(
+            "INSERT INTO conversation_operations(operation_id,actor_key,request_hash,kind,conversation_id,
+                 generation,native_thread_id,state,input_json,created_at,updated_at)
+               VALUES('second','human_control','second','submit','c','g','thread','sending','{}','now','now')",
+            [],
+        )?;
+        let (mut second, receipt) = frame("second");
+        let mut first_byte = [0_u8; 1];
+        let mut partial_output = &mut first_byte[..];
+        assert!(!second.write_available(&mut partial_output)?);
+        assert_eq!(receipt.try_recv(), Err(mpsc::TryRecvError::Empty));
+        let after_old_deadline = old_deadline + StdDuration::from_millis(1);
+        deadlines.check_elapsed(&store, "c", "g", after_old_deadline)?;
+        deadlines.0.insert(
+            "first".into(),
+            ConversationTurnDeadline {
+                at: old_deadline,
+                turn: None,
+            },
+        );
+        deadlines.check_elapsed(&store, "c", "g", after_old_deadline)?;
+        assert!(deadlines.next().is_none());
+        assert_eq!(receipt.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert!(second.write_available(&mut std::io::sink())?);
+        second.confirm_delivery(&mut deadlines, after_old_deadline)?;
+        assert_eq!(receipt.try_recv(), Ok(()));
+        assert_eq!(
+            deadlines.next(),
+            Some(after_old_deadline + CONVERSATION_OPERATION_TIMEOUT)
+        );
+
+        store.conversation_response(
+            "c",
+            "g",
+            "second",
+            &serde_json::json!({"turn":{"id":"t2"}}),
+            false,
+        )?;
+        deadlines.acknowledge(&store, "c", "g", "second")?;
+        store.conversation_event("c", "g", "thread", Some("t2"), "turn_completed", &terminal)?;
+        deadlines.complete("t2");
+        assert!(deadlines.next().is_none());
+        let connection = store.lock()?;
+        assert_eq!(
+            connection.query_row(
+                "SELECT state FROM conversation_operations WHERE operation_id='second'",
+                [],
+                |row| row.get::<_, String>(0),
+            )?,
+            "completed"
+        );
+        assert_eq!(
+            connection.query_row("SELECT state FROM conversations WHERE id='c'", [], |row| {
+                row.get::<_, String>(0)
+            },)?,
+            "idle"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn conversation_sandbox_requires_read_only_and_boolean_false_or_absent_network() {
+        use serde_json::json;
+        for sandbox in [
+            json!({"type":"readOnly"}),
+            json!({"type":"readOnly","networkAccess":false}),
+        ] {
+            assert!(conversation_network_disabled(&sandbox));
+        }
+        for sandbox in [
+            json!({"type":"readOnly","networkAccess":true}),
+            json!({"type":"readOnly","networkAccess":"false"}),
+            json!({"type":"readOnly","networkAccess":0}),
+            json!({"type":"readOnly","networkAccess":null}),
+            json!({"type":"workspaceWrite","networkAccess":false}),
+        ] {
+            assert!(!conversation_network_disabled(&sandbox), "{sandbox}");
+        }
+    }
+
+    #[test]
+    fn conversation_backpressure_keeps_stdout_readable_and_partial_delivery_ambiguous() -> Result<()>
+    {
+        use std::fs::File;
+        use std::os::fd::FromRawFd;
+
+        fn pipe() -> Result<(File, File)> {
+            let mut descriptors = [-1; 2];
+            if unsafe { libc::pipe(descriptors.as_mut_ptr()) } < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(unsafe {
+                (
+                    File::from_raw_fd(descriptors[0]),
+                    File::from_raw_fd(descriptors[1]),
+                )
+            })
+        }
+
+        let (_native_stdin, mut input) = pipe()?;
+        let (mut output, mut native_stdout) = pipe()?;
+        set_nonblocking(&input)?;
+        let (delivered, receipt) = mpsc::channel();
+        let mut pending = PendingConversationWrite {
+            bytes: vec![b'x'; 2 * 1024 * 1024],
+            written: 0,
+            deadline: Instant::now() + StdDuration::from_secs(2),
+            method: None,
+            id: None,
+            delivered,
+        };
+        assert!(!pending.write_available(&mut input)?);
+        assert!(pending.written > 0);
+        assert!(!pending.write_available(&mut input)?);
+        assert_eq!(receipt.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        native_stdout.write_all(b"progress")?;
+        let deadline = Instant::now() + StdDuration::from_millis(50);
+        pending.deadline = deadline;
+        let readiness =
+            poll_conversation_pipes(output.as_raw_fd(), Some(input.as_raw_fd()), Some(deadline))?;
+        assert_ne!(readiness[0] & libc::POLLIN, 0);
+        assert_eq!(readiness[1], 0);
+        let mut bytes = [0; 8];
+        output.read_exact(&mut bytes)?;
+        assert_eq!(&bytes, b"progress");
+        while Instant::now() < deadline {
+            let readiness = poll_conversation_pipes(
+                output.as_raw_fd(),
+                Some(input.as_raw_fd()),
+                Some(deadline),
+            )?;
+            assert_eq!(readiness, [0, 0]);
+        }
+        assert!(pending
+            .write_available(&mut input)
+            .unwrap_err()
+            .to_string()
+            .contains("deadline"));
+        drop(pending);
+        assert_eq!(receipt.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        Ok(())
+    }
+
+    #[test]
+    fn process_inventory_keeps_start_marker_when_command_is_non_utf8() -> Result<()> {
+        let rows = parse_supervisor_process_inventory(
+            b"27 1 27 Mon Jan  5 09:08:07 2026 /tmp/na\xffme\n",
+        )?;
+        assert_eq!(rows[0].start, "Mon Jan 5 09:08:07 2026");
+        assert_eq!(rows[0].command, "/tmp/na\u{fffd}me");
+        assert!(parse_supervisor_process_inventory(
+            b"27 1 27 M\xffn Jan  5 09:08:07 2026 /tmp/command\n",
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn process_inspection_bounds_runtime_and_output() {
+        let timeout = bounded_ps_output(
+            Command::new("/bin/sleep").arg("5"),
+            StdDuration::from_millis(50),
+            32,
+        )
+        .unwrap_err();
+        assert!(timeout.to_string().contains("deadline"));
+        let overflow = bounded_ps_output(
+            Command::new("/bin/sh").args(["-c", "printf 123456789"]),
+            StdDuration::from_secs(2),
+            8,
+        )
+        .unwrap_err();
+        assert!(overflow.to_string().contains("output exceeded"));
+    }
 
     #[test]
     fn schedule_stop_rejects_stale_epoch_and_same_pid_with_changed_native_start() {
@@ -4986,6 +5908,626 @@ exit 23
     }
 
     #[test]
+    fn contended_launch_anchor_cleanup_leaves_sibling_lookup_available() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "llmrelay-anchor-contention-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let anchors = root.join(".launch-anchors");
+        std::fs::create_dir_all(&anchors)?;
+        let anchor = anchors.join("settled-epoch.json");
+        std::fs::write(&anchor, b"anchor")?;
+        let supervisor =
+            Supervisor::new(Store::open(std::path::Path::new(":memory:"))?, root.clone());
+        let make_handle = |session: &str, owner| {
+            Arc::new(SessionHandle {
+                session_id: session.into(),
+                owner,
+                transcript_epoch: "epoch".into(),
+                process: ProcessIdentity {
+                    pid: 42,
+                    process_group_id: 42,
+                    native_start_marker: "fixture".into(),
+                    observed_started_at: "now".into(),
+                },
+                group_leader: ProcessGenerationAnchor {
+                    pid: 42,
+                    process_group_id: 42,
+                    native_start_marker: "fixture".into(),
+                    boot_identity: "fixture".into(),
+                },
+                child: Mutex::new(Box::new(RunningChild {
+                    kill_count: Arc::new(Default::default()),
+                })),
+                input: Mutex::new(Box::new(std::io::sink())),
+                conversation_input: Mutex::new(None),
+                io_boundary: Mutex::new(()),
+                known_members: Mutex::new(HashMap::new()),
+                first_stop_requested_at: Mutex::new(None),
+                codex_helper_image: None,
+                codex_helper_identity: Mutex::new(None),
+                reader_pending: Arc::new(AtomicBool::new(false)),
+                launch_anchor_cleanup_pending: AtomicBool::new(false),
+                _master: Mutex::new(None),
+            })
+        };
+        let settled = make_handle("settled", SessionOwner::Conversation("c".into()));
+        let sibling = make_handle("sibling", SessionOwner::RoleGeneration("g".into()));
+        {
+            let mut sessions = supervisor.sessions.write().unwrap();
+            sessions.insert("settled".into(), Arc::clone(&settled));
+            sessions.insert("sibling".into(), sibling);
+        }
+        let lock = crate::cli::lock_launch_anchor_directory(&anchor)?;
+        let (send, receive) = mpsc::channel();
+        let worker = supervisor.clone();
+        let owned = Arc::clone(&settled);
+        let cleanup = std::thread::spawn(move || {
+            send.send((|| -> Result<_> {
+                worker.remove_settled_handle(&owned)?;
+                Ok((
+                    owned.awaiting_anchor_cleanup(),
+                    worker.attached_handle("sibling")?.is_some(),
+                ))
+            })())
+            .unwrap();
+        });
+        let observed = receive.recv_timeout(StdDuration::from_secs(1));
+        let anchor_present = anchor.is_file();
+        drop(lock);
+        cleanup.join().unwrap();
+        assert_eq!(observed??, (true, true));
+        assert!(anchor_present);
+        supervisor.remove_settled_handle(&settled)?;
+        assert!(!anchor.exists());
+        let sessions = supervisor.sessions.read().unwrap();
+        assert!(!sessions.contains_key("settled"));
+        assert!(sessions.contains_key("sibling"));
+        drop(sessions);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn failed_conversation_startup_reconciles_without_blocking_siblings() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Stdio;
+
+        for (marker_known, operator_launch_state, obstruct_anchor, reservation_replaced) in [
+            (false, None, false, false),
+            (true, None, false, false),
+            (true, Some("spawning"), false, false),
+            (true, Some("spawning"), false, true),
+            (true, Some("started"), false, false),
+            (true, None, true, false),
+        ] {
+            let operator_first = operator_launch_state.is_some();
+            let started = operator_launch_state == Some("started");
+            let root = std::env::temp_dir().join(format!(
+                "llmrelay-failed-conversation-{}",
+                uuid::Uuid::new_v4()
+            ));
+            let paths = crate::config::InstancePaths::resolve(Some(root.clone())).unwrap();
+            paths.create().unwrap();
+            let anchors = paths.transcripts.join(".launch-anchors");
+            std::fs::create_dir_all(&anchors).unwrap();
+            let store = Store::open(&paths.database).unwrap();
+            store.lock().unwrap().execute_batch(
+                "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+                   VALUES('p','p','/fixture','repo','base','now','now');
+                 INSERT INTO execution_config_revisions(id,project_id,revision,config_json,content_hash,approved_at,created_at)
+                   VALUES('e','p',1,'{}','config','now','now');
+                 INSERT INTO conversation_profiles(id,project_id,execution_config_revision_id,profile_json,profile_hash,created_at)
+                   VALUES('pr','p','e','{}','profile','now');
+                 INSERT INTO conversation_admissions(id,profile_revision_id,identity_json,identity_hash,state,created_at,updated_at)
+                   VALUES('admission','pr','{}','identity','active','now','now');
+                 INSERT INTO conversations(id,project_id,admission_id,identity_json,identity_hash,generation,state,created_at,updated_at)
+                   VALUES('c','p','admission','{}','identity','epoch','recovery_required','now','now');
+                 INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+                   VALUES('t','p','t','in_progress','now','now');
+                 INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
+                   VALUES('a','t','context','implementation','base',1,'running','now','now');
+                 INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at)
+                   VALUES('sibling-g','a','manager','codex',1,1,'running','authority','now','now'),
+                         ('overdue-g','a','implementer','codex',1,1,'running','authority','now','now');
+                 INSERT INTO sessions(id,conversation_id,role_generation_id,provider,status,launch_config_json,
+                     executable_version,transcript_epoch,launch_state,interrupt_requested_at,created_at,updated_at)
+                   VALUES('failed','c',NULL,'codex','recovery_required','{}','fixture','epoch','spawning',NULL,'now','now'),
+                         ('sibling',NULL,'sibling-g','codex','running','{}','fixture','epoch','started',NULL,'now','now'),
+                         ('overdue',NULL,'overdue-g','codex','interrupt_requested','{}','fixture','epoch','started',
+                           '2000-01-01T00:00:00Z','now','now');
+                 INSERT INTO conversation_reservations(conversation_id,session_id,repository_identity,state,created_at,updated_at)
+                   VALUES('c','failed','repo','unknown','now','now');",
+            ).unwrap();
+
+            if operator_first || obstruct_anchor {
+                store.lock().unwrap().execute_batch(
+                    "INSERT INTO provider_validation_batches(id,operation_id,request_hash,preview_hash,selection_json,
+                         max_fresh_calls,native_calls_authorized,state,created_at,updated_at)
+                     VALUES('c','c','request','preview','[]',1,1,'running','now','now'),
+                           ('unrelated','unrelated','request','preview','[]',1,1,'running','now','now');
+                     INSERT INTO provider_validation_invocations(id,batch_id,ordinal,provider,model,effort,
+                         evidence_key,state,created_at,updated_at)
+                     VALUES('c','c',0,'codex','fixture','none','key','reserved','now','now');
+                     UPDATE conversation_admissions SET state='probing',probe_invocation_id='c'
+                     WHERE id='admission';",
+                ).unwrap();
+            }
+
+            let app = crate::operations::Application::new(
+                paths,
+                store.clone(),
+                std::env::current_exe().unwrap(),
+            )
+            .unwrap();
+            let supervisor = &app.supervisor;
+            let attach = |session: &str, owner, start_known, wait_before_reconcile| {
+                let mut child = Command::new("/bin/cat")
+                    .process_group(0)
+                    .stdin(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let pid = child.id();
+                let start = if start_known {
+                    native_start_marker(pid).unwrap()
+                } else {
+                    String::new()
+                };
+                let process = ProcessIdentity {
+                    pid,
+                    process_group_id: pid as i32,
+                    native_start_marker: start.clone(),
+                    observed_started_at: Utc::now().to_rfc3339(),
+                };
+                let anchor = ProcessGenerationAnchor {
+                    pid,
+                    process_group_id: pid as i32,
+                    native_start_marker: start.clone(),
+                    boot_identity: system_boot_identity().unwrap(),
+                };
+                drop(child.stdin.take());
+                if wait_before_reconcile {
+                    child.wait().unwrap();
+                }
+                if session == "failed" {
+                    store
+                        .lock()
+                        .unwrap()
+                        .execute(
+                            "UPDATE sessions SET recovery_anchor_json=?1 WHERE id=?2",
+                            rusqlite::params![serde_json::to_string(&anchor).unwrap(), session],
+                        )
+                        .unwrap();
+                    if started {
+                        let connection = store.lock().unwrap();
+                        connection
+                            .execute(
+                                "UPDATE sessions SET launch_state='started',process_identity_json=?1
+                             WHERE id=?2",
+                                rusqlite::params![serde_json::to_string(&process).unwrap(), session],
+                            )
+                            .unwrap();
+                        connection
+                            .execute(
+                                "UPDATE provider_validation_invocations SET state='running' WHERE id='c'",
+                                [],
+                            )
+                            .unwrap();
+                    }
+                } else {
+                    store
+                        .lock()
+                        .unwrap()
+                        .execute(
+                            "UPDATE sessions SET process_identity_json=?1 WHERE id=?2",
+                            rusqlite::params![serde_json::to_string(&process).unwrap(), session],
+                        )
+                        .unwrap();
+                }
+                supervisor.sessions.write().unwrap().insert(
+                    session.into(),
+                    Arc::new(SessionHandle {
+                        session_id: session.into(),
+                        owner,
+                        transcript_epoch: "epoch".into(),
+                        process,
+                        group_leader: anchor,
+                        child: Mutex::new(Box::new(child)),
+                        input: Mutex::new(Box::new(std::io::sink())),
+                        conversation_input: Mutex::new(None),
+                        io_boundary: Mutex::new(()),
+                        known_members: Mutex::new(HashMap::from([(pid, start)])),
+                        first_stop_requested_at: Mutex::new(None),
+                        codex_helper_image: None,
+                        codex_helper_identity: Mutex::new(None),
+                        reader_pending: Arc::new(AtomicBool::new(false)),
+                        launch_anchor_cleanup_pending: AtomicBool::new(false),
+                        _master: Mutex::new(None),
+                    }),
+                );
+                pid
+            };
+            let failed = attach(
+                "failed",
+                SessionOwner::Conversation("c".into()),
+                marker_known,
+                operator_first,
+            );
+            attach(
+                "sibling",
+                SessionOwner::RoleGeneration("sibling-g".into()),
+                true,
+                true,
+            );
+            let overdue_identity = ProcessIdentity {
+                pid: 429496729,
+                process_group_id: 429496729,
+                native_start_marker: "unverified".into(),
+                observed_started_at: "2000-01-01T00:00:00Z".into(),
+            };
+            store
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE sessions SET process_identity_json=?1 WHERE id='overdue'",
+                    [serde_json::to_string(&overdue_identity).unwrap()],
+                )
+                .unwrap();
+            let anchor_file = anchors.join("failed-epoch.json");
+            if obstruct_anchor {
+                std::fs::create_dir(&anchor_file).unwrap();
+                std::fs::write(anchor_file.join("obstruction"), "fixture").unwrap();
+            } else {
+                std::fs::write(&anchor_file, "{}").unwrap();
+            }
+            if marker_known && !operator_first && !obstruct_anchor {
+                let busy = supervisor.attached_handle("failed").unwrap().unwrap();
+                busy.child.lock().unwrap().wait().unwrap();
+                let held_state = || -> String {
+                    store.lock().unwrap().query_row(
+                        "SELECT json_array(s.status,s.updated_at,s.exit_json,r.state,r.updated_at)
+                         FROM sessions s JOIN conversation_reservations r ON r.session_id=s.id
+                         WHERE s.id='failed'",
+                        [],
+                        |row| row.get(0),
+                    ).unwrap()
+                };
+                let before = held_state();
+                std::thread::scope(|scope| {
+                    let (send, receive) = std::sync::mpsc::channel();
+                    let boundary = busy.io_boundary.lock().unwrap();
+                    scope.spawn(move || {
+                        let _ = send.send(supervisor.reconcile_attached());
+                    });
+                    let completed = receive.recv_timeout(std::time::Duration::from_secs(10));
+                    drop(boundary);
+                    assert!(matches!(
+                        completed
+                            .expect("reconciliation blocked on conversation I/O")
+                            .unwrap(),
+                        AttachedReconciliation::Complete {
+                            unavailable: None,
+                            ..
+                        }
+                    ));
+                });
+                assert!(Arc::ptr_eq(
+                    &supervisor.attached_handle("failed").unwrap().unwrap(),
+                    &busy,
+                ));
+                assert_eq!(held_state(), before);
+                assert!(anchor_file.is_file());
+                assert_eq!(store.session_json("sibling").unwrap()["status"], "exited");
+                assert_eq!(
+                    store.session_json("overdue").unwrap()["status"],
+                    "recovery_required"
+                );
+            }
+            let assert_probe_outcome = || {
+                let probe_outcome: (String, String, String, bool, bool, i64) = store
+                    .lock()
+                    .unwrap()
+                    .query_row(
+                        "SELECT a.state,i.state,b.state,b.finished_at IS NOT NULL,
+                            (SELECT state='running' AND updated_at='now' AND finished_at IS NULL
+                             FROM provider_validation_batches WHERE id='unrelated'),
+                            (SELECT COUNT(*) FROM provider_observations)
+                         FROM conversation_admissions a
+                         JOIN provider_validation_invocations i ON i.id=a.probe_invocation_id
+                         JOIN provider_validation_batches b ON b.id=i.batch_id
+                         WHERE a.id='admission' AND a.evidence_hash IS NULL",
+                        [],
+                        |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                                row.get(5)?,
+                            ))
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(
+                    probe_outcome,
+                    (
+                        "unknown".to_owned(),
+                        "delivery_unknown".to_owned(),
+                        "finished".to_owned(),
+                        true,
+                        true,
+                        0,
+                    ),
+                );
+            };
+            let operator_exit = operator_launch_state.map(|launch_state| {
+                let (stored_launch_state, has_identity, invocation_state): (String, bool, String) =
+                    store
+                        .lock()
+                        .unwrap()
+                        .query_row(
+                            "SELECT s.launch_state,s.process_identity_json IS NOT NULL,i.state
+                         FROM sessions s JOIN conversations c ON c.id=s.conversation_id
+                         JOIN conversation_admissions a ON a.id=c.admission_id
+                         JOIN provider_validation_invocations i ON i.id=a.probe_invocation_id
+                         WHERE s.id='failed' AND a.state='probing'",
+                            [],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        )
+                        .unwrap();
+                assert_eq!(stored_launch_state, launch_state);
+                assert_eq!(has_identity, started);
+                assert_eq!(
+                    invocation_state,
+                    if started { "running" } else { "reserved" }
+                );
+                if !started {
+                    let mut descendant = Command::new("/bin/cat")
+                        .process_group(0)
+                        .stdin(Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    let pid = descendant.id();
+                    let marker = native_start_marker(pid).unwrap();
+                    let handle = supervisor.attached_handle("failed").unwrap().unwrap();
+                    assert_ne!(pid as i32, handle.process.process_group_id);
+                    handle
+                        .known_members
+                        .lock()
+                        .unwrap()
+                        .insert(pid, marker.clone());
+                    let error = app
+                        .conversation_operation(
+                            crate::providers::codex_app_server::ConversationOperation::Reconcile {
+                                operation_id: "operator-live-descendant".into(),
+                                conversation_id: "c".into(),
+                            },
+                        )
+                        .unwrap_err();
+                    assert!(
+                        error.to_string().contains("still has live process members"),
+                        "{error:#}"
+                    );
+                    assert!(store.lock().unwrap().query_row(
+                        "SELECT EXISTS(SELECT 1 FROM session_processes WHERE session_id='failed'
+                           AND pid=?1 AND native_start_marker=?2 AND process_group_id=?1)",
+                        rusqlite::params![pid, marker],
+                        |row| row.get::<_, bool>(0),
+                    ).unwrap());
+                    let error = store
+                        .conversation_reconcile_quiescence(
+                            "store-live-descendant",
+                            &serde_json::json!({"conversation_id":"c"}),
+                            "c",
+                        )
+                        .unwrap_err();
+                    assert!(
+                        format!("{error:#}").contains("process identities remain live"),
+                        "{error:#}"
+                    );
+                    assert!(store
+                        .lock()
+                        .unwrap()
+                        .query_row(
+                            "SELECT s.status='recovery_required' AND s.exit_json IS NULL
+                             AND r.state='unknown' AND a.state='probing' AND i.state='reserved'
+                             AND b.state='running'
+                         FROM sessions s JOIN conversation_reservations r ON r.session_id=s.id
+                         JOIN conversations c ON c.id=r.conversation_id
+                         JOIN conversation_admissions a ON a.id=c.admission_id
+                         JOIN provider_validation_invocations i ON i.id=a.probe_invocation_id
+                         JOIN provider_validation_batches b ON b.id=i.batch_id
+                         WHERE s.id='failed'",
+                            [],
+                            |row| row.get::<_, bool>(0),
+                        )
+                        .unwrap());
+                    drop(descendant.stdin.take());
+                    assert!(descendant.wait().unwrap().success());
+                }
+                let result = store
+                    .conversation_reconcile_quiescence(
+                        "operator-reconcile",
+                        &serde_json::json!({"conversation_id":"c"}),
+                        "c",
+                    )
+                    .unwrap();
+                assert_eq!(result["reservation"], "released");
+                assert_probe_outcome();
+                assert!(supervisor.attached_handle("failed").unwrap().is_some());
+                assert!(anchor_file.is_file());
+                store.session_json("failed").unwrap()["exit"].clone()
+            });
+            if reservation_replaced {
+                store.lock().unwrap().execute_batch(
+                    "INSERT INTO sessions(id,conversation_id,provider,status,launch_config_json,
+                         executable_version,transcript_epoch,created_at,updated_at)
+                     VALUES('resumed','c','codex','launch_reserved','{}','fixture','new-epoch','now','now');
+                     UPDATE conversations SET generation='new-epoch',state='reserved' WHERE id='c';
+                     UPDATE conversation_reservations SET session_id='resumed',state='reserved'
+                     WHERE conversation_id='c' AND session_id='failed' AND state='released';",
+                ).unwrap();
+            }
+            let reuse = (operator_first && !started).then(|| {
+                let inventory = supervisor.process_inventory().unwrap();
+                let unrelated = inventory
+                    .into_iter()
+                    .find(|process| process.pid == std::process::id())
+                    .unwrap();
+                let mut sessions = supervisor.sessions.write().unwrap();
+                let handle = sessions.get_mut("failed").unwrap();
+                assert!(!handle.awaiting_anchor_cleanup());
+                Arc::get_mut(handle).unwrap().process.process_group_id = unrelated.pgid;
+                (Arc::clone(handle), unrelated.pid)
+            });
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                assert!(matches!(
+                    supervisor.reconcile_attached().unwrap(),
+                    AttachedReconciliation::Complete {
+                        unavailable: None,
+                        ..
+                    }
+                ));
+                if unsafe { libc::getpgid(failed as i32) } == -1 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "failed child was never reaped"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(store.session_json("sibling").unwrap()["status"], "exited");
+            assert_eq!(
+                store.session_json("overdue").unwrap()["status"],
+                "recovery_required"
+            );
+            if obstruct_anchor {
+                assert!(anchor_file.is_dir());
+                assert_eq!(store.session_json("failed").unwrap()["status"], "exited");
+                assert_probe_outcome();
+                let inventory = supervisor.process_inventory().unwrap();
+                let unrelated = inventory
+                    .iter()
+                    .find(|process| process.pid == std::process::id())
+                    .unwrap();
+                {
+                    let mut sessions = supervisor.sessions.write().unwrap();
+                    let handle = Arc::get_mut(sessions.get_mut("failed").unwrap()).unwrap();
+                    // Model numeric PGID reuse without waiting for the OS to recycle one.
+                    handle.process.process_group_id = unrelated.pgid;
+                }
+                assert!(supervisor.attached_handle("failed").unwrap().is_none());
+                assert!(supervisor
+                    .handles()
+                    .unwrap()
+                    .iter()
+                    .all(|handle| handle.session_id != "failed"));
+                assert!(supervisor
+                    .attached_session_ids()
+                    .unwrap()
+                    .iter()
+                    .all(|id| id != "failed"));
+                assert!(supervisor.active_session_ids().unwrap().is_empty());
+                let drain = app.drain_status().unwrap();
+                assert_eq!(drain["active"], serde_json::json!([]));
+                assert_eq!(drain["quiescent"], true);
+                {
+                    let sessions = supervisor.sessions.read().unwrap();
+                    let handle = sessions.get("failed").unwrap();
+                    assert!(handle.awaiting_anchor_cleanup());
+                    assert!(!handle
+                        .known_members
+                        .lock()
+                        .unwrap()
+                        .contains_key(&unrelated.pid));
+                }
+                assert!(anchor_file.is_dir());
+                std::fs::remove_dir_all(&anchor_file).unwrap();
+                std::fs::write(&anchor_file, "{}").unwrap();
+                assert!(matches!(
+                    supervisor.reconcile_attached().unwrap(),
+                    AttachedReconciliation::Complete {
+                        unavailable: None,
+                        ..
+                    }
+                ));
+            }
+            if let Some(exit) = operator_exit {
+                assert_probe_outcome();
+                assert_eq!(store.session_json("failed").unwrap()["exit"], exit);
+            }
+            if let Some((handle, unrelated_pid)) = reuse {
+                assert!(!supervisor.sessions.read().unwrap().contains_key("failed"));
+                assert!(!anchor_file.exists());
+                assert!(!handle
+                    .known_members
+                    .lock()
+                    .unwrap()
+                    .contains_key(&unrelated_pid));
+                assert!(!store.lock().unwrap().query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session_processes WHERE session_id='failed' AND pid=?1)",
+                    [unrelated_pid],
+                    |row| row.get::<_, bool>(0),
+                ).unwrap());
+                if reservation_replaced {
+                    let drain = app.drain_status().unwrap();
+                    assert_eq!(drain["active"], serde_json::json!(["resumed"]));
+                    assert_eq!(drain["quiescent"], false);
+                    store.lock().unwrap().execute_batch(
+                        "UPDATE sessions SET status='exited',launch_state='finished',
+                             exit_json=json_object('process_group_quiescent',json('true')) WHERE id='resumed';
+                         UPDATE conversation_reservations SET state='released' WHERE session_id='resumed';
+                         UPDATE conversations SET state='idle' WHERE id='c';",
+                    ).unwrap();
+                }
+                assert_eq!(app.drain_status().unwrap()["quiescent"], true);
+            }
+            let removed = !supervisor.sessions.read().unwrap().contains_key("failed");
+            assert_eq!(removed, marker_known);
+            assert_eq!(anchor_file.exists(), !marker_known);
+            let connection = store.lock().unwrap();
+            let outcome: (String, String, String, Option<bool>) = connection.query_row(
+                "SELECT c.state,r.state,s.status,json_extract(s.exit_json,'$.failed_spawn_cleanup')
+                 FROM conversations c JOIN conversation_reservations r ON r.conversation_id=c.id
+                 JOIN sessions s ON s.conversation_id=c.id WHERE c.id='c' AND s.id='failed'",
+                [],
+                |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+            ).unwrap();
+            assert_eq!(
+                outcome.0,
+                if operator_first {
+                    "idle"
+                } else {
+                    "recovery_required"
+                }
+            );
+            if marker_known {
+                assert_eq!(
+                    (outcome.1.as_str(), outcome.2.as_str(), outcome.3),
+                    ("released", "exited", (!operator_first).then_some(true))
+                );
+                assert!(connection.query_row(
+                    "SELECT json_extract(exit_json,'$.process_group_quiescent') FROM sessions WHERE id='failed'",
+                    [], |row| row.get::<_, bool>(0),
+                ).unwrap());
+            } else {
+                assert_eq!(
+                    (outcome.1.as_str(), outcome.2.as_str(), outcome.3),
+                    ("unknown", "recovery_required", None)
+                );
+            }
+            drop(connection);
+            drop(app);
+            drop(store);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
     fn conversation_reader_distinguishes_complete_and_truncated_eof() {
         use crate::providers::codex_app_server::{
             ConversationNativeIdentity, ConversationOperation, ConversationProfileRevision,
@@ -4994,10 +6536,12 @@ exit 23
         use std::os::unix::process::CommandExt;
         use std::process::Stdio;
 
-        for (mode, delivery, terminal) in [
-            ("complete", "completed", true),
-            ("partial", "unknown", false),
-            ("partial-tail", "completed", true),
+        for (mode, delivery, terminal, operator_first, resume_first) in [
+            ("complete", "completed", true, false, false),
+            ("partial", "unknown", false, false, false),
+            ("partial-tail", "completed", true, false, false),
+            ("partial", "unknown", false, true, false),
+            ("complete", "completed", true, false, true),
         ] {
             let root =
                 std::env::temp_dir().join(format!("llmrelay-transport-{}", uuid::Uuid::new_v4()));
@@ -5022,8 +6566,8 @@ exit 23
                    VALUES('a','pr','{}','identity','active','now','now');
                  INSERT INTO conversations(id,project_id,admission_id,identity_json,identity_hash,generation,state,created_at,updated_at)
                    VALUES('c','p','a','{}','identity','g','reserved','now','now');
-                 INSERT INTO sessions(id,conversation_id,provider,status,launch_config_json,executable_version,transcript_epoch,created_at,updated_at)
-                   VALUES('s','c','codex','running','{}','fixture','g','now','now');
+                 INSERT INTO sessions(id,conversation_id,provider,status,launch_config_json,executable_version,transcript_epoch,launch_state,created_at,updated_at)
+                   VALUES('s','c','codex','running','{}','fixture','g','started','now','now');
                  INSERT INTO conversation_reservations(conversation_id,session_id,repository_identity,state,created_at,updated_at)
                    VALUES('c','s','repo','running','now','now');
                  INSERT INTO conversation_operations(operation_id,actor_key,request_hash,kind,conversation_id,
@@ -5032,6 +6576,18 @@ exit 23
                          ('input','human_control','input','start','c','g',NULL,NULL,'reserved','{\"message\":\"fixture\"}','now','now'),
                          ('other','human_control','other','interrupt','c','g','thread',NULL,'sending','{}','now','now');",
             ).unwrap();
+            if operator_first {
+                store.lock().unwrap().execute_batch(
+                    "INSERT INTO provider_validation_batches(id,operation_id,request_hash,preview_hash,selection_json,
+                         max_fresh_calls,native_calls_authorized,state,created_at,updated_at)
+                     VALUES('c','c','request','preview','[]',1,1,'running','now','now'),
+                           ('unrelated','unrelated','request','preview','[]',1,1,'running','now','now');
+                     INSERT INTO provider_validation_invocations(id,batch_id,ordinal,provider,model,effort,
+                         evidence_key,state,created_at,updated_at)
+                     VALUES('c','c',0,'codex','fixture','none','key','running','now','now');
+                     UPDATE conversation_admissions SET state='probing',probe_invocation_id='c' WHERE id='a';",
+                ).unwrap();
+            }
             let prepared = PreparedConversation {
                 identity: ConversationNativeIdentity {
                     executable: image("/bin/sh"),
@@ -5133,12 +6689,14 @@ exec /bin/sleep 5
                 process,
                 group_leader,
                 child: Mutex::new(Box::new(child)),
-                input: Mutex::new(Box::new(input)),
+                input: Mutex::new(Box::new(std::io::sink())),
+                conversation_input: Mutex::new(Some(VecDeque::new())),
                 io_boundary: Mutex::new(()),
                 first_stop_requested_at: Mutex::new(None),
                 codex_helper_image: None,
                 codex_helper_identity: Mutex::new(None),
                 reader_pending: Arc::new(AtomicBool::new(true)),
+                launch_anchor_cleanup_pending: AtomicBool::new(false),
                 _master: Mutex::new(None),
             });
             supervisor
@@ -5146,7 +6704,12 @@ exec /bin/sleep 5
                 .write()
                 .unwrap()
                 .insert("s".into(), Arc::clone(&handle));
-            supervisor.run_conversation_reader(stdout, "s", "c", "g", "input", &prepared, None);
+            let anchors = supervisor.transcripts_root.join(".launch-anchors");
+            std::fs::create_dir_all(&anchors).unwrap();
+            let anchor_file = anchors.join("s-g.json");
+            std::fs::write(&anchor_file, "{}").unwrap();
+            supervisor
+                .run_conversation_reader(input, stdout, "s", "c", "g", "input", &prepared, None);
             assert!(
                 handle.first_stop_requested_at.lock().unwrap().is_some(),
                 "{mode}"
@@ -5157,6 +6720,116 @@ exec /bin/sleep 5
             );
             handle.child.lock().unwrap().wait().unwrap();
             crate::recovery::verify_session_quiescent(&store, "s").unwrap();
+            if resume_first {
+                handle.reader_pending.store(false, Ordering::Release);
+                *handle.first_stop_requested_at.lock().unwrap() = None;
+                let identity = &prepared.identity;
+                let identity_hash =
+                    crate::store::json_hash(&serde_json::to_value(identity).unwrap()).unwrap();
+                {
+                    let connection = store.lock().unwrap();
+                    connection.execute(
+                        "UPDATE conversations SET identity_hash=?1,state='idle',native_thread_id='thread'
+                         WHERE id='c'",
+                        [&identity_hash],
+                    ).unwrap();
+                    connection
+                        .execute(
+                            "UPDATE conversation_admissions SET identity_hash=?1 WHERE id='a'",
+                            [&identity_hash],
+                        )
+                        .unwrap();
+                }
+                let reservation =
+                    || -> (String, String, String) {
+                        store.lock().unwrap().query_row(
+                        "SELECT r.session_id,r.state,s.status FROM conversation_reservations r
+                         JOIN sessions s ON s.id=r.session_id WHERE r.conversation_id='c'",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    ).unwrap()
+                    };
+                let before = reservation();
+                let request = serde_json::to_value(ConversationOperation::Resume {
+                    operation_id: "resume-before-reconciliation".into(),
+                    conversation_id: "c".into(),
+                })
+                .unwrap();
+                let (resumed, thread) = std::thread::scope(|scope| {
+                    let boundary = handle.io_boundary.lock().unwrap();
+                    let (started, ready) = std::sync::mpsc::channel();
+                    let (send, receive) = std::sync::mpsc::channel();
+                    scope.spawn(move || {
+                        started.send(()).unwrap();
+                        let _ = send.send(supervisor.reserve_conversation_resume(
+                            "resume-before-reconciliation",
+                            &request,
+                            "c",
+                            identity,
+                        ));
+                    });
+                    ready
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .unwrap();
+                    assert!(matches!(
+                        receive.recv_timeout(std::time::Duration::from_millis(250)),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    ));
+                    assert_eq!(reservation(), before);
+                    drop(boundary);
+                    receive
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .unwrap()
+                        .unwrap()
+                });
+                assert_eq!(thread, "thread");
+                assert!(handle.io_boundary.try_lock().is_ok());
+                let new_reservation = reservation();
+                assert_eq!(resumed["session_id"], new_reservation.0);
+                assert_ne!(new_reservation.0, before.0);
+                assert_eq!(new_reservation.1, "reserved");
+                assert_eq!(new_reservation.2, "launch_reserved");
+                let old_exit = store.session_json("s").unwrap()["exit"].to_string();
+                assert!(supervisor.conversation_handle_settled(&handle).unwrap());
+
+                supervisor
+                    .fail_process_inventory_for_tests(Some("inventory unavailable after resume"));
+                // Reach the inventory-failure branch with an exited session lacking boolean proof.
+                store.lock().unwrap().execute(
+                    "UPDATE sessions SET exit_json=json_set(exit_json,'$.process_group_quiescent',1)
+                     WHERE id='s'",
+                    [],
+                ).unwrap();
+                assert!(!supervisor.conversation_handle_settled(&handle).unwrap());
+                assert!(matches!(
+                    supervisor.reconcile_attached().unwrap(),
+                    AttachedReconciliation::Complete {
+                        unavailable: Some(_),
+                        ..
+                    }
+                ));
+                assert_eq!(store.session_json("s").unwrap()["status"], "exited");
+                assert_eq!(reservation(), new_reservation);
+                assert!(anchor_file.is_file());
+
+                store
+                    .lock()
+                    .unwrap()
+                    .execute("UPDATE sessions SET exit_json=?1 WHERE id='s'", [&old_exit])
+                    .unwrap();
+                assert!(matches!(
+                    supervisor.reconcile_attached().unwrap(),
+                    AttachedReconciliation::Complete {
+                        unavailable: None,
+                        ..
+                    }
+                ));
+                assert!(!supervisor.sessions.read().unwrap().contains_key("s"));
+                assert!(!anchor_file.exists());
+                assert_eq!(reservation(), new_reservation);
+                std::fs::remove_dir_all(&root).unwrap();
+                continue;
+            }
             let manual_recovery = || {
                 [
                     ConversationOperation::Reconcile {
@@ -5178,6 +6851,53 @@ exec /bin/sleep 5
                     "{mode}: {error}"
                 );
             }
+            if operator_first {
+                let truncation_reason: String = store
+                    .lock()
+                    .unwrap()
+                    .query_row(
+                        "SELECT i.failure_reason FROM provider_validation_invocations i
+                         JOIN provider_validation_batches b ON b.id=i.batch_id
+                         JOIN conversation_admissions a ON a.probe_invocation_id=i.id
+                         WHERE i.id='c' AND i.state='delivery_unknown' AND i.finished_at IS NULL
+                           AND b.state='running' AND a.state='probing'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(truncation_reason.contains("middle of a frame"));
+                handle.reader_pending.store(false, Ordering::Release);
+                let reconciled = store
+                    .conversation_reconcile_quiescence(
+                        "reconcile-truncated-probe",
+                        &serde_json::json!({"conversation_id":"c"}),
+                        "c",
+                    )
+                    .unwrap();
+                assert_eq!(reconciled["reservation"], "released");
+                assert!(store.lock().unwrap().query_row(
+                    "SELECT a.state='unknown' AND a.evidence_hash IS NULL
+                         AND i.state='delivery_unknown' AND i.finished_at IS NOT NULL
+                         AND i.failure_reason=?1 AND b.state='finished' AND b.finished_at IS NOT NULL
+                         AND EXISTS(SELECT 1 FROM provider_validation_batches
+                                    WHERE id='unrelated' AND state='running'
+                                      AND updated_at='now' AND finished_at IS NULL)
+                         AND NOT EXISTS(SELECT 1 FROM provider_observations)
+                     FROM conversation_admissions a
+                     JOIN provider_validation_invocations i ON i.id=a.probe_invocation_id
+                     JOIN provider_validation_batches b ON b.id=i.batch_id
+                     WHERE a.id='a' AND i.id='c' AND b.id='c'",
+                    [&truncation_reason],
+                    |row| row.get::<_, bool>(0),
+                ).unwrap());
+                assert!(supervisor.attached_handle("s").unwrap().is_some());
+                assert!(anchor_file.is_file());
+                supervisor.reconcile().unwrap();
+                assert!(!supervisor.sessions.read().unwrap().contains_key("s"));
+                assert!(!anchor_file.exists());
+                std::fs::remove_dir_all(&root).unwrap();
+                continue;
+            }
             supervisor.reconcile().unwrap();
             assert_eq!(
                 store.session_json("s").unwrap()["status"],
@@ -5187,9 +6907,11 @@ exec /bin/sleep 5
                 store.conversation_active_sessions().unwrap(),
                 vec!["s".to_owned()]
             );
+            assert!(anchor_file.exists());
             handle.reader_pending.store(false, Ordering::Release);
             supervisor.reconcile().unwrap();
             assert!(supervisor.handles().unwrap().is_empty());
+            assert!(!anchor_file.exists());
             let session = store.session_json("s").unwrap();
             assert_eq!(session["status"], "exited");
             assert_eq!(session["exit"]["app_stop_requested"], true);
@@ -5605,6 +7327,7 @@ exec /bin/sleep 5
                     kill_count: kill_count.clone(),
                 })),
                 input: Mutex::new(Box::new(std::io::sink())),
+                conversation_input: Mutex::new(None),
                 io_boundary: Mutex::new(()),
                 known_members: Mutex::new(HashMap::from([(42, "fixture-start".into())])),
                 first_stop_requested_at: Mutex::new(Some(
@@ -5613,6 +7336,7 @@ exec /bin/sleep 5
                 codex_helper_image: None,
                 codex_helper_identity: Mutex::new(None),
                 reader_pending: Arc::new(AtomicBool::new(false)),
+                launch_anchor_cleanup_pending: AtomicBool::new(false),
                 _master: Mutex::new(Some(pty.master)),
             }),
         );
@@ -5639,12 +7363,14 @@ exec /bin/sleep 5
                     kill_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 })),
                 input: Mutex::new(Box::new(std::io::sink())),
+                conversation_input: Mutex::new(None),
                 io_boundary: Mutex::new(()),
                 known_members: Mutex::new(HashMap::from([(43, "unrelated-start".into())])),
                 first_stop_requested_at: Mutex::new(None),
                 codex_helper_image: None,
                 codex_helper_identity: Mutex::new(None),
                 reader_pending: Arc::new(AtomicBool::new(false)),
+                launch_anchor_cleanup_pending: AtomicBool::new(false),
                 _master: Mutex::new(Some(unrelated_pty.master)),
             }),
         );
@@ -5848,12 +7574,14 @@ exec /bin/sleep 5
                 kill_count: kill_count.clone(),
             })),
             input: Mutex::new(Box::new(std::io::sink())),
+            conversation_input: Mutex::new(None),
             io_boundary: Mutex::new(()),
             known_members: Mutex::new(HashMap::from([(42, "fixture-start".into())])),
             first_stop_requested_at: Mutex::new(None),
             codex_helper_image: None,
             codex_helper_identity: Mutex::new(None),
             reader_pending: Arc::new(AtomicBool::new(false)),
+            launch_anchor_cleanup_pending: AtomicBool::new(false),
             _master: Mutex::new(Some(pty.master)),
         });
         app.supervisor
@@ -6060,6 +7788,7 @@ exec /bin/sleep 5
                         group_leader: anchor,
                         child: Mutex::new(child),
                         input: Mutex::new(pty.master.take_writer().unwrap()),
+                        conversation_input: Mutex::new(None),
                         io_boundary: Mutex::new(()),
                         known_members: Mutex::new(HashMap::from([(
                             pid,
@@ -6069,6 +7798,7 @@ exec /bin/sleep 5
                         codex_helper_image: None,
                         codex_helper_identity: Mutex::new(None),
                         reader_pending: Arc::new(AtomicBool::new(false)),
+                        launch_anchor_cleanup_pending: AtomicBool::new(false),
                         _master: Mutex::new(Some(pty.master)),
                     }),
                 );
@@ -7634,6 +9364,7 @@ exec /bin/sleep 5
                         kill_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                     })),
                     input: Mutex::new(Box::new(std::fs::File::create(&terminal_input).unwrap())),
+                    conversation_input: Mutex::new(None),
                     io_boundary: Mutex::new(()),
                     known_members: Mutex::new(HashMap::from([(
                         pid,
@@ -7643,6 +9374,7 @@ exec /bin/sleep 5
                     codex_helper_image: None,
                     codex_helper_identity: Mutex::new(None),
                     reader_pending: Arc::new(AtomicBool::new(false)),
+                    launch_anchor_cleanup_pending: AtomicBool::new(false),
                     _master: Mutex::new(Some(pty.master)),
                 }),
             );
@@ -8333,6 +10065,7 @@ exec /bin/sleep 5
                     kill_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 })),
                 input: Mutex::new(Box::new(std::fs::File::create(&terminal_input).unwrap())),
+                conversation_input: Mutex::new(None),
                 io_boundary: Mutex::new(()),
                 known_members: Mutex::new(HashMap::from([(
                     pid,
@@ -8342,6 +10075,7 @@ exec /bin/sleep 5
                 codex_helper_image: None,
                 codex_helper_identity: Mutex::new(None),
                 reader_pending: Arc::new(AtomicBool::new(false)),
+                launch_anchor_cleanup_pending: AtomicBool::new(false),
                 _master: Mutex::new(Some(pty.master)),
             }),
         );

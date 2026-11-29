@@ -25,17 +25,156 @@
       const bootstrap = fragment.get("bootstrap");
       const detail = document.getElementById("detail");
       const state = document.getElementById("state");
+      const sessionKey = "llmrelay.api_token";
+      const sessionKeyPrefix = sessionKey + ".";
+      let memorySession = null;
+      const nonemptyString = value => typeof value === "string" && value.length > 0;
+      const isCookieTagName = value => typeof value === "string" && value.startsWith("llmrelay_sid_") && value.length > 13;
+      const isSessionToken = value => typeof value === "string" && /^[0-9a-f]{64}$/i.test(value);
+      function readCookie(name) {
+        try {
+          const prefix = name + "=";
+          const cookie = document.cookie.split(";")
+            .map(part => part.trimStart())
+            .find(part => part.startsWith(prefix));
+          return cookie?.slice(prefix.length) || null;
+        } catch {
+          return null;
+        }
+      }
+      function activeCookieSids() {
+        const sids = new Set();
+        for (const cookie of document.cookie.split(";")) {
+          const separator = cookie.indexOf("=");
+          if (separator < 0) continue;
+          const name = cookie.slice(0, separator).trim();
+          const value = cookie.slice(separator + 1);
+          if (isCookieTagName(name) && nonemptyString(value)) sids.add(value);
+        }
+        return sids;
+      }
+      function readStoredPointer() {
+        try {
+          const record = JSON.parse(localStorage.getItem(sessionKey));
+          if (record && isCookieTagName(record.cookie_name) &&
+              nonemptyString(record.session_id) && isSessionToken(record.api_token)) {
+            return record;
+          }
+        } catch {}
+        return null;
+      }
+      function tokenForTag(cookieName, sid, pointer, excludeToken) {
+        try {
+          const token = localStorage.getItem(sessionKeyPrefix + sid);
+          if (isSessionToken(token) && token !== excludeToken) return token;
+        } catch {}
+        if (pointer?.cookie_name === cookieName && pointer.session_id === sid &&
+            pointer.api_token !== excludeToken) {
+          return pointer.api_token;
+        }
+        if (memorySession?.cookie_name === cookieName && memorySession.session_id === sid &&
+            isSessionToken(memorySession.api_token) && memorySession.api_token !== excludeToken) {
+          return memorySession.api_token;
+        }
+        return null;
+      }
+      function currentToken() {
+        const pointer = readStoredPointer();
+        const cookieName = memorySession?.cookie_name ?? pointer?.cookie_name;
+        const activeSid = cookieName ? readCookie(cookieName) : null;
+        if (activeSid === null) {
+          return memorySession?.cookie_name === cookieName && isSessionToken(memorySession?.api_token)
+            ? memorySession.api_token : null;
+        }
+        return tokenForTag(cookieName, activeSid, pointer);
+      }
+      function pruneSessionKeys(sid) {
+        const keys = [];
+        for (let index = 0; index < localStorage.length; index++) {
+          const key = localStorage.key(index);
+          if (key?.startsWith(sessionKeyPrefix)) keys.push(key);
+        }
+        let excess = keys.length - 8;
+        for (const key of keys) {
+          if (excess <= 0) break;
+          const candidateSid = key.slice(sessionKeyPrefix.length);
+          if (candidateSid === sid || activeCookieSids().has(candidateSid)) continue;
+          localStorage.removeItem(key);
+          excess--;
+        }
+      }
+      async function bootstrapSession() {
+        const response = await fetch("/api/bootstrap", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ token: bootstrap })
+        });
+        if (!response.ok) throw new Error(`bootstrap failed (${response.status})`);
+        const data = await response.json();
+        if (!data || !isSessionToken(data.api_token) || !nonemptyString(data.session_id) ||
+            !isCookieTagName(data.session_cookie_id_name)) {
+          throw new Error("bootstrap response has invalid session credentials");
+        }
+        const cookieName = data.session_cookie_id_name;
+        const sid = data.session_id;
+        const active = readCookie(cookieName);
+        if (active !== null && active !== sid) {
+          memorySession = {
+            cookie_name: cookieName,
+            session_id: active,
+            api_token: tokenForTag(cookieName, active, readStoredPointer())
+          };
+          return;
+        }
+        memorySession = {
+          cookie_name: cookieName,
+          session_id: sid,
+          api_token: data.api_token
+        };
+        if (active !== sid) return;
+        try {
+          localStorage.setItem(sessionKeyPrefix + sid, data.api_token);
+        } catch {
+          return;
+        }
+        try { pruneSessionKeys(sid); } catch {}
+        if (readCookie(cookieName) === sid) {
+          try { localStorage.setItem(sessionKey, JSON.stringify(memorySession)); } catch {}
+        }
+      }
+      function fetchHealth(apiToken) {
+        const headers = {
+          "x-llmrelay-protocol": JSON.stringify({
+            generation: 1, client_kind: "browser", required_features: ["http_operational_v1"]
+          })
+        };
+        if (apiToken) headers["X-LLMRelay-Session"] = apiToken;
+        return fetch("/api/health", { credentials: "same-origin", headers });
+      }
       async function start() {
         if (bootstrap) {
           history.replaceState(null, "", location.pathname + location.search);
-          const response = await fetch("/api/bootstrap", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ token: bootstrap })
-          });
-          if (!response.ok) throw new Error(`bootstrap failed (${response.status})`);
+          if (navigator.locks?.request) {
+            await navigator.locks.request("llmrelay.bootstrap", bootstrapSession);
+          } else {
+            await bootstrapSession();
+          }
         }
-        const response = await fetch("/api/health", { credentials: "same-origin" });
+        const firstToken = currentToken();
+        let response = await fetchHealth(firstToken);
+        if (response.status === 401) {
+          const advertised = response.headers.get("X-LLMRelay-Session-Cookie-Id")?.trim();
+          if (isCookieTagName(advertised)) {
+            const sid = readCookie(advertised);
+            if (sid !== null) {
+              const recovered = tokenForTag(advertised, sid, readStoredPointer(), firstToken);
+              if (recovered) {
+                memorySession = { cookie_name: advertised, session_id: sid, api_token: recovered };
+                response = await fetchHealth(recovered);
+              }
+            }
+          }
+        }
         if (!response.ok) throw new Error(`health check failed (${response.status})`);
         const health = await response.json();
         state.textContent = "Local service is running";

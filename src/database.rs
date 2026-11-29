@@ -860,6 +860,116 @@ pub fn release_hold(paths: &InstancePaths) -> Result<serde_json::Value> {
     }))
 }
 
+pub(crate) fn settle_restored_provider_validation(
+    paths: &InstancePaths,
+    record_id: &str,
+) -> Result<serde_json::Value> {
+    let _lock = InstanceLock::acquire(paths)?;
+    let journal = read_journal(paths)?.context("no database restore hold exists")?;
+    if journal.phase != RestorePhase::Completed {
+        bail!("database restore {} is not complete", journal.operation_id)
+    }
+    validate_restore_file_bindings(paths, &journal)?;
+    let store = Store::open_maintenance_writable(&paths.database)?;
+    let snapshot =
+        |connection: &Connection| -> Result<(String, String, String, String, String, String)> {
+            if require_maintenance_schema(connection)? < 39 {
+                bail!("this backup schema has no provider-validation sessions");
+            }
+            if matching_restore_hold_state_in(connection, &journal)?.as_deref()
+                != Some("attention_required")
+            {
+                bail!("the durable restore hold does not match the current restore journal");
+            }
+            connection
+            .query_row(
+                "SELECT r.state,s.id,i.id,b.id,s.launch_state,
+                    json_array(r.detail_json,r.process_identity_json,r.updated_at,
+                        s.transcript_epoch,s.status,s.process_identity_json,
+                        s.recovery_root_pid,s.recovery_process_group_id,s.recovery_anchor_json,
+                        s.launch_boot_identity,s.desired_running,s.exit_json,s.updated_at,
+                        i.state,i.updated_at,i.finished_at,i.failure_reason,i.result_hash,
+                        b.state,b.updated_at,b.finished_at,
+                        (SELECT json_group_array(json_array(pid,native_start_marker,process_group_id))
+                         FROM (SELECT pid,native_start_marker,process_group_id FROM session_processes
+                               WHERE session_id=s.id ORDER BY pid,native_start_marker)))
+                 FROM recovery_records r JOIN sessions s ON s.id=r.session_id
+                 JOIN provider_validation_invocations i ON i.id=s.provider_validation_invocation_id
+                 JOIN provider_validation_batches b ON b.id=i.batch_id
+                 WHERE r.id=?1 AND r.attempt_id IS NULL
+                   AND json_extract(r.detail_json,'$.kind')='database_restore_provider_validation'
+                   AND json_extract(r.detail_json,'$.operation_id')=?2
+                   AND json_extract(r.detail_json,'$.invocation_id')=i.id
+                   AND json_extract(r.detail_json,'$.batch_id')=b.id
+                   AND r.process_identity_json IS s.process_identity_json",
+                rusqlite::params![record_id, journal.operation_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+            )
+            .optional()?
+            .with_context(|| format!("provider-validation recovery record {record_id} does not match this restore and session"))
+        };
+    let observed = {
+        let connection = store.lock()?;
+        snapshot(&connection)?
+    };
+    let (state, session, invocation, batch, launch_state, _) = &observed;
+    let result = |already_settled| {
+        serde_json::json!({
+            "record_id":record_id,"operation_id":journal.operation_id,
+            "session_id":session,"invocation_id":invocation,"batch_id":batch,
+            "state":"resolved_quiescent","already_settled":already_settled,
+        })
+    };
+    if state == "resolved_quiescent" {
+        return Ok(result(true));
+    }
+    if state != "attention_required" {
+        bail!("provider-validation recovery record {record_id} is {state}");
+    }
+    if launch_state == "reserved" {
+        bail!("Cannot settle provider-validation record {record_id}: a restored pre-launch reservation cannot prove that no launch followed the backup");
+    }
+    let evidence = crate::recovery::verify_session_quiescent(&store, session).with_context(|| {
+        format!("Cannot settle provider-validation record {record_id}. Stop the recorded process generation and retry, or retry after a verified reboot if the backup recorded its launch boot. If both identities are missing, use a backup with durable process evidence.")
+    })?;
+    let now = Utc::now().to_rfc3339();
+    let exit = serde_json::json!({
+        "observed_at":now,"process_group_quiescent":true,"restored_settlement":true,
+        "verification":evidence,
+    });
+    let mut connection = store.lock()?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if snapshot(&tx)? != observed {
+        bail!(
+            "provider-validation recovery record {record_id} changed during process verification"
+        );
+    }
+    tx.execute(
+        "UPDATE sessions SET status='exited',desired_running=0,launch_state='finished',
+             interrupt_requested_at=NULL,exit_json=?1,updated_at=?2 WHERE id=?3",
+        rusqlite::params![exit.to_string(), now, session],
+    )?;
+    tx.execute(
+        "UPDATE provider_validation_invocations SET state='failed',result_hash=NULL,
+             failure_reason='Database restore left provider delivery unknown. Local process quiescence was verified; no model result was accepted.',
+             updated_at=?1,finished_at=?1 WHERE id=?2 AND batch_id=?3",
+        rusqlite::params![now, invocation, batch],
+    )?;
+    crate::store::finish_settled_provider_batch_in(&tx, batch, &now)?;
+    tx.execute(
+        "UPDATE recovery_records SET state='resolved_quiescent',resolved_at=?1,updated_at=?1,
+             detail_json=json_set(detail_json,'$.settlement',json(?2)) WHERE id=?3",
+        rusqlite::params![now, exit.to_string(), record_id],
+    )?;
+    tx.execute(
+        "INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
+         VALUES(?1,?2,'human','database.restore.provider_validation_settled','session',?3,?4,?5)",
+        rusqlite::params![uuid::Uuid::new_v4().to_string(), journal.operation_id, session, exit.to_string(), now],
+    )?;
+    tx.commit()?;
+    Ok(result(false))
+}
+
 pub(crate) fn restore_prerequisites(
     connection: &Connection,
     observe_external: bool,
@@ -1080,7 +1190,8 @@ fn establish_restore_hold(paths: &InstancePaths, journal: &RestoreJournal) -> Re
          WHERE id!=?2 AND state='attention_required'
            AND json_extract(detail_json,'$.kind') IN (
              'database_restore_session','database_restore_check',
-             'database_restore_claim','database_restore_freeze','database_restore_preparation')
+             'database_restore_claim','database_restore_freeze','database_restore_preparation',
+             'database_restore_conversation','database_restore_provider_validation')
            AND COALESCE(json_extract(detail_json,'$.operation_id'),'')!=?3",
         rusqlite::params![now, HOLD_ID, journal.operation_id],
     )?;
@@ -1089,7 +1200,7 @@ fn establish_restore_hold(paths: &InstancePaths, journal: &RestoreJournal) -> Re
          SELECT ?1 || ':session:' || s.id,s.id,rg.attempt_id,'attention_required',s.process_identity_json,
                 json_object('kind','database_restore_session','operation_id',?1,'automatic_signal',0),?2,?2
          FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id
-         WHERE s.status IN ('launch_reserved','launching','running','recovery_required')",
+         WHERE s.status IN ('launch_reserved','launching','running','interrupt_requested','recovery_required')",
         rusqlite::params![journal.operation_id, now],
     )?;
     if require_maintenance_schema(&tx)? >= 48 {
@@ -1219,7 +1330,7 @@ fn establish_restore_hold(paths: &InstancePaths, journal: &RestoreJournal) -> Re
            AND NOT EXISTS(
              SELECT 1 FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id
              WHERE rg.attempt_id=c.attempt_id
-               AND (s.status IN ('launch_reserved','launching','running','recovery_required')
+               AND (s.status IN ('launch_reserved','launching','running','interrupt_requested','recovery_required')
                  OR EXISTS(SELECT 1 FROM recovery_records r
                    WHERE r.id=?1 || ':session:' || s.id AND r.session_id=s.id
                      AND r.state='attention_required')))
@@ -1235,7 +1346,12 @@ fn establish_restore_hold(paths: &InstancePaths, journal: &RestoreJournal) -> Re
          FROM freeze_intents freeze WHERE freeze.state IN ('reserved','capturing','recovery_required')",
         rusqlite::params![journal.operation_id, now],
     )?;
-    tx.execute("UPDATE sessions SET status='recovery_required',desired_running=0,updated_at=?1 WHERE status IN ('launch_reserved','launching','running')", [&now])?;
+    tx.execute(
+        "UPDATE sessions SET status='recovery_required',desired_running=0,updated_at=?1
+         WHERE role_generation_id IS NOT NULL
+           AND status IN ('launch_reserved','launching','running','interrupt_requested')",
+        [&now],
+    )?;
     tx.execute("UPDATE check_runs SET status='recovery_required' WHERE status IN ('launch_reserved','running','launch_ambiguous')", [])?;
     tx.execute("UPDATE claims SET state='unknown',updated_at=?1 WHERE state IN ('reserved','launching','running','stopping')", [&now])?;
     tx.execute("UPDATE attempts SET status='needs_recovery',updated_at=?1 WHERE id IN (SELECT attempt_id FROM recovery_records WHERE state='attention_required' AND attempt_id IS NOT NULL)", [&now])?;
@@ -1312,7 +1428,13 @@ fn establish_restore_hold(paths: &InstancePaths, journal: &RestoreJournal) -> Re
         "UPDATE controls SET state='cancelled',updated_at=?1 WHERE state='requested'",
         [&now],
     )?;
-    tx.execute("UPDATE switch_intents SET state='cancelled',updated_at=?1 WHERE state NOT IN ('finished','cancelled','superseded','rejected')", [&now])?;
+    tx.execute(
+        &format!(
+            "UPDATE switch_intents SET state='cancelled',updated_at=?1 WHERE state NOT IN {}",
+            crate::store::SWITCH_SETTLED_STATES_SQL,
+        ),
+        [&now],
+    )?;
     tx.execute("UPDATE rework_intents SET state='failed',result_json=json_set(result_json,'$.restore_hold','database restore invalidated prior transition authority'),updated_at=?1 WHERE state NOT IN ('completed','failed','cancelled') AND COALESCE(json_extract(result_json,'$.restore_preparation.operation_id'),'')!=?2", rusqlite::params![now,journal.operation_id])?;
     tx.execute("UPDATE trip_setup_permits SET state='revoked',consumed_at=COALESCE(consumed_at,?1) WHERE state='issued'", [&now])?;
     tx.execute("UPDATE trip_runtime_admissions SET state='failed',failure_reason='database restore invalidated prior runtime authority',updated_at=?1 WHERE state IN ('pending_approval','authorized','running','awaiting_publication')", [&now])?;
@@ -1321,6 +1443,23 @@ fn establish_restore_hold(paths: &InstancePaths, journal: &RestoreJournal) -> Re
     tx.execute("UPDATE cmux_session_surfaces SET surface_state='lost',attachment_state='ended',actual_input_state='lost',last_error='database restore invalidated prior presentation binding',updated_at=?1 WHERE surface_state IN ('opening','open','unknown')", [&now])?;
     tx.execute("UPDATE cmux_task_workspaces SET state='retired',last_error='database restore invalidated prior workspace binding',updated_at=?1 WHERE state IN ('opening','open','unknown')", [&now])?;
     if require_maintenance_schema(&tx)? >= 39 {
+        tx.execute(
+            "INSERT OR IGNORE INTO recovery_records(id,session_id,attempt_id,state,
+                 process_identity_json,detail_json,created_at,updated_at)
+             SELECT ?1||':provider_validation:'||s.id,s.id,NULL,'attention_required',
+                 s.process_identity_json,json_object('kind','database_restore_provider_validation',
+                     'operation_id',?1,'invocation_id',i.id,'batch_id',i.batch_id,'automatic_signal',0),?2,?2
+             FROM sessions s JOIN provider_validation_invocations i ON s.provider_validation_invocation_id=i.id
+             WHERE s.status IN ('launch_reserved','launching','running','interrupt_requested','recovery_required')
+                OR i.state IN ('reserved','running','cancel_requested','delivery_unknown')",
+            rusqlite::params![journal.operation_id, now],
+        )?;
+        tx.execute(
+            "UPDATE sessions SET status='recovery_required',desired_running=0,updated_at=?1
+             WHERE provider_validation_invocation_id IS NOT NULL
+               AND status IN ('launch_reserved','launching','running','interrupt_requested')",
+            [&now],
+        )?;
         tx.execute(
             "UPDATE workflow_check_authorizations SET consumed_at=COALESCE(consumed_at,?1)",
             [&now],
@@ -1371,7 +1510,7 @@ fn establish_restore_hold(paths: &InstancePaths, journal: &RestoreJournal) -> Re
             "UPDATE sessions SET status='recovery_required',
              launch_error='Restored conversation history cannot authorize signalling or resuming its old native process.',
              desired_running=0,updated_at=?1 WHERE conversation_id IS NOT NULL
-             AND status IN ('launch_reserved','running','interrupt_requested','recovery_required')",
+             AND status IN ('launch_reserved','launching','running','interrupt_requested','recovery_required')",
             [&now],
         )?;
     }
@@ -1451,9 +1590,28 @@ fn displaced_inventory(paths: &InstancePaths) -> Result<DisplacedInventory> {
 }
 
 fn capture_inventory(connection: &Connection) -> Result<serde_json::Value> {
+    let unsettled_provider_sessions = if require_maintenance_schema(connection)? >= 39 {
+        "OR (s.status='exited' AND COALESCE(json_type(s.exit_json,'$.process_group_quiescent'),'')!='true'
+             AND EXISTS(SELECT 1 FROM provider_validation_invocations i
+                        WHERE i.id=s.provider_validation_invocation_id
+                          AND i.state IN ('reserved','running','cancel_requested','delivery_unknown')))"
+    } else {
+        ""
+    };
     let sessions = collect_json_rows(
         connection,
-        "SELECT json_object('kind','session','id',id,'status',status,'process_identity',process_identity_json,'recovery_process_group_id',recovery_process_group_id,'recovery_anchor',recovery_anchor_json,'launch_boot_identity',launch_boot_identity,'native_session_id',native_session_id) FROM sessions WHERE status IN ('launch_reserved','launching','running','interrupt_requested','recovery_required')",
+        &format!(
+            "SELECT json_object('kind','session','id',s.id,'status',s.status,
+                'process_identity',s.process_identity_json,
+                'recovery_process_group_id',s.recovery_process_group_id,
+                'recovery_anchor',s.recovery_anchor_json,'launch_boot_identity',s.launch_boot_identity,
+                'native_session_id',s.native_session_id,
+                'recorded_processes',json((SELECT json_group_array(json_array(pid,native_start_marker,process_group_id))
+                  FROM session_processes WHERE session_id=s.id)))
+             FROM sessions s
+             WHERE s.status IN ('launch_reserved','launching','running','interrupt_requested','recovery_required')
+               {unsettled_provider_sessions}"
+        ),
     )?;
     let checks = collect_json_rows(
         connection,
@@ -1551,25 +1709,26 @@ fn verify_displaced_inventory(
                 .map(serde_json::from_str::<crate::domain::ProcessGenerationAnchor>)
                 .transpose()
                 .with_context(|| format!("parse displaced {kind} generation anchor {id}"))?;
-            let check_processes = entry
+            let recorded_processes = entry
                 .get("recorded_processes")
-                .filter(|_| category == "checks")
+                .filter(|_| matches!(category, "sessions" | "checks"))
                 .map(Vec::<(u32, String, i32)>::deserialize)
                 .transpose()
-                .with_context(|| format!("parse displaced check process identities {id}"))?;
-            let check_processes_missing = category == "checks" && check_processes.is_none();
-            let recorded = check_processes.unwrap_or_else(|| {
-                process
-                    .as_ref()
-                    .map(|process| {
-                        vec![(
-                            process.pid,
-                            process.native_start_marker.clone(),
-                            process.process_group_id,
-                        )]
-                    })
-                    .unwrap_or_default()
-            });
+                .with_context(|| format!("parse displaced {kind} process identities {id}"))?;
+            let check_processes_missing = category == "checks" && recorded_processes.is_none();
+            let mut recorded = recorded_processes.unwrap_or_default();
+            if category != "checks" || check_processes_missing {
+                if let Some(process) = &process {
+                    let root = (
+                        process.pid,
+                        process.native_start_marker.clone(),
+                        process.process_group_id,
+                    );
+                    if !recorded.contains(&root) {
+                        recorded.push(root);
+                    }
+                }
+            }
             let group = entry["recovery_process_group_id"]
                 .as_i64()
                 .and_then(|value| i32::try_from(value).ok())
@@ -2211,6 +2370,13 @@ fn matching_restore_hold_state(
     let store = Store::open_maintenance_readonly(&paths.database)
         .context("open installed database to verify restore hold operation binding")?;
     let connection = store.lock()?;
+    matching_restore_hold_state_in(&connection, journal)
+}
+
+fn matching_restore_hold_state_in(
+    connection: &Connection,
+    journal: &RestoreJournal,
+) -> Result<Option<String>> {
     let quarantine_text = journal.quarantine.to_string_lossy();
     let quarantine: &str = quarantine_text.as_ref();
     connection

@@ -913,7 +913,7 @@ export function App() {
   const dialogOpen = !!selected || !!form;
   return (
     <div className={`app-shell${menuOpen ? " menu-open" : ""}`}>
-      <aside className="sidebar" inert={dialogOpen}>
+      <aside className="sidebar" data-dashboard-background inert={dialogOpen}>
         <div className="brand">
           <span className="logo" aria-hidden="true">lr</span>
           <div>
@@ -1019,7 +1019,7 @@ export function App() {
           </footer>
         </div>
       </aside>
-      <main className="content" inert={dialogOpen}>
+      <main className="content" data-dashboard-background inert={dialogOpen}>
         <header className="topbar">
           <div className="topbar-title">
             {state.projects.find((v) => v.id === project)?.display_name ||
