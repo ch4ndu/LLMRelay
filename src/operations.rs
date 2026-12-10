@@ -7580,6 +7580,7 @@ fn provider_name(provider: crate::domain::Provider) -> &'static str {
     match provider {
         crate::domain::Provider::Codex => "Codex",
         crate::domain::Provider::Claude => "Claude Code",
+        crate::domain::Provider::Agy => "Google Antigravity",
     }
 }
 
@@ -7625,6 +7626,9 @@ impl Application {
             (Err(reason), _) => Err(reason.clone()),
             (Ok(installation), crate::domain::Provider::Codex) => {
                 codex_observation_account(scope, &installation.executable_version)
+            }
+            (Ok(_), crate::domain::Provider::Agy) => {
+                Err("Use Check AGY status to inspect the normal CLI sign-in.".to_owned())
             }
             (Ok(_), crate::domain::Provider::Claude) => {
                 Ok(providers::claude::inspect_observation_account())

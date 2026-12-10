@@ -1,3 +1,4 @@
+import { providerLabel } from "../types";
 import { ErrorNotice, TechnicalDetails } from "./ErrorNotice";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -316,7 +317,7 @@ export function ProviderFailureHoldNotice(
   return (
     <div className="session-provider-hold warning" role="status">
       <strong>{roleLabel(session.role)} is on hold after a provider error</strong>
-      <p>{session.provider === "codex" ? "Codex" : "Claude"} · {session.launch.model || "Model not recorded"} · {stopped
+      <p>{providerLabel(session.provider)} · {session.launch.model || "Model not recorded"} · {stopped
         ? "Invocation stopped; provider hold remains."
         : session.status === "interrupt_requested"
         ? "Stopping; exit is not yet confirmed."

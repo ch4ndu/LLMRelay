@@ -126,6 +126,8 @@ struct SessionHandle {
     first_stop_requested_at: Mutex<Option<std::time::Instant>>,
     codex_helper_image: Option<Mutex<Option<ExecutableFingerprint>>>,
     codex_helper_identity: Mutex<Option<NativeHelperIdentity>>,
+    role_mcp_helper: Mutex<Option<RoleMcpHelper>>,
+    agy_turn: Mutex<Option<crate::providers::agy_launch::RoleSession>>,
     reader_pending: Arc<AtomicBool>,
     launch_anchor_cleanup_pending: AtomicBool,
     _master: Mutex<Option<Box<dyn MasterPty + Send>>>,
@@ -560,6 +562,12 @@ fn setup_stop_timeout_receipt_matches_handle(
 struct NativeHelperIdentity {
     pid: u32,
     native_start_marker: String,
+}
+
+#[derive(Clone, Debug)]
+struct RoleMcpHelper {
+    identity: NativeHelperIdentity,
+    keyboard_returned: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1159,6 +1167,8 @@ impl Supervisor {
                 first_stop_requested_at: Mutex::new(None),
                 codex_helper_image: None,
                 codex_helper_identity: Mutex::new(None),
+                role_mcp_helper: Mutex::new(None),
+                agy_turn: Mutex::new(None),
                 reader_pending: Arc::clone(&reader_pending),
                 launch_anchor_cleanup_pending: AtomicBool::new(false),
                 _master: Mutex::new(None),
@@ -2055,6 +2065,61 @@ impl Supervisor {
                 requested_owner.id()
             )));
         }
+        let mut managed = None;
+        let native_launch;
+        let launch = if launch.provider == Provider::Agy {
+            let record = self
+                .store
+                .session_json(session_id)
+                .map_err(SpawnFailure::proven)?;
+            let actor = crate::domain::ExecutionActor::from_key(
+                record["role"].as_str().unwrap_or_default(),
+            )
+            .map_err(SpawnFailure::proven)?;
+            let root = self
+                .transcripts_root
+                .parent()
+                .ok_or_else(|| SpawnFailure::proven("Missing AGY instance root"))?;
+            let prompt = launch
+                .environment
+                .iter()
+                .find(|(k, _)| k == "LLMRELAY_AGY_PROMPT")
+                .ok_or_else(|| SpawnFailure::proven("Missing reserved AGY prompt"))?
+                .1
+                .clone();
+            let prior = launch
+                .arguments
+                .windows(2)
+                .find(|pair| pair[0] == "--conversation")
+                .map(|pair| pair[1].as_str());
+            let scope = self
+                .store
+                .agy_session_scope(session_id, transcript_epoch, prior.is_some())
+                .map_err(SpawnFailure::proven)?;
+            let role = crate::providers::agy_launch::prepare(
+                launch,
+                root,
+                session_id,
+                transcript_epoch,
+                actor,
+                scope,
+                prompt,
+                prior,
+            )
+            .map_err(SpawnFailure::proven)?;
+            let role = managed.insert(role);
+            native_launch = ProviderProcess {
+                provider: Provider::Agy,
+                executable: std::path::Path::new("/usr/bin/sandbox-exec"),
+                arguments: &role.arguments,
+                environment: &role.environment,
+                cwd: &role.session.workspace,
+                supervision_executable: launch.supervision_executable,
+            };
+            &native_launch
+        } else {
+            launch
+        };
         let transcript =
             TranscriptSink::create(&self.transcripts_root, session_id, transcript_epoch)
                 .map_err(SpawnFailure::proven)?;
@@ -2481,6 +2546,8 @@ impl Supervisor {
             first_stop_requested_at: Mutex::new(None),
             codex_helper_image,
             codex_helper_identity: Mutex::new(None),
+            role_mcp_helper: Mutex::new(None),
+            agy_turn: Mutex::new(managed.map(|m| m.session)),
             reader_pending: Arc::new(AtomicBool::new(true)),
             launch_anchor_cleanup_pending: AtomicBool::new(false),
             _master: Mutex::new(Some(pair.master)),
@@ -3558,6 +3625,14 @@ impl Supervisor {
             &binding.role_generation_id,
             &expires_at,
         )?;
+        if let Some(helper) = handle
+            .role_mcp_helper
+            .lock()
+            .map_err(|_| anyhow!("role helper state poisoned"))?
+            .as_mut()
+        {
+            helper.keyboard_returned = false;
+        }
         Ok((secret, expires_at))
     }
 
@@ -3642,6 +3717,14 @@ impl Supervisor {
             &expires_at,
             &uuid::Uuid::new_v4().to_string(),
         )?;
+        if let Some(helper) = handle
+            .role_mcp_helper
+            .lock()
+            .map_err(|_| anyhow!("role helper state poisoned"))?
+            .as_mut()
+        {
+            helper.keyboard_returned = false;
+        }
         Ok((secret, expires_at))
     }
 
@@ -4547,6 +4630,363 @@ impl Supervisor {
             managed_root_start_marker: handle.process.native_start_marker.clone(),
             state: "managed_process_group_untrusted_payload".to_owned(),
         })
+    }
+
+    /// Called only after the authenticated role IPC peer and its ancestry have been checked.
+    pub(crate) fn record_role_tool_inventory(
+        &self,
+        binding: (&str, &str, &str),
+        peer: &RolePeerProvenance,
+        executable: &std::path::Path,
+        catalog: &[String],
+    ) -> Result<()> {
+        let (session, generation, epoch) = binding;
+        let handle = self.handle(session)?;
+        if !handle.owner.is_role_generation(generation)
+            || handle.transcript_epoch != epoch
+            || handle.process.pid != peer.managed_root_pid
+            || !same_process_start(
+                &handle.process.native_start_marker,
+                &peer.managed_root_start_marker,
+            )
+            || process_executable_path(peer.peer_pid)?.canonicalize()?
+                != executable.canonicalize()?
+            || !same_process_start(
+                &native_start_marker(peer.peer_pid)?,
+                &peer.peer_start_marker,
+            )
+        {
+            bail!("role tools must be listed by the current managed LLMRelay helper")
+        }
+        if let Some(turn) = handle
+            .agy_turn
+            .lock()
+            .map_err(|_| anyhow!("AGY turn state poisoned"))?
+            .as_ref()
+        {
+            if !turn.matches_inventory(catalog) {
+                bail!("AGY role helper listed tools outside the reserved inventory");
+            }
+        } else if !catalog.is_empty() {
+            bail!("AGY role inventory requires a managed AGY session");
+        }
+        let mut listed = handle
+            .role_mcp_helper
+            .lock()
+            .map_err(|_| anyhow!("role helper state poisoned"))?;
+        let identity = NativeHelperIdentity {
+            pid: peer.peer_pid,
+            native_start_marker: peer.peer_start_marker.clone(),
+        };
+        if listed.as_ref().is_none_or(|h| h.identity != identity) {
+            *listed = Some(RoleMcpHelper {
+                identity,
+                keyboard_returned: false,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn agy_directory(
+        &self,
+        session: &str,
+        epoch: &str,
+        query: crate::providers::agy_directory::Query,
+    ) -> Result<serde_json::Value> {
+        let handle = self.handle(session)?;
+        anyhow::ensure!(handle.transcript_epoch == epoch, "AGY invocation changed");
+        let (root, checkout, protected) = handle
+            .agy_turn
+            .lock()
+            .map_err(|_| anyhow!("AGY turn state poisoned"))?
+            .as_ref()
+            .context("AGY turn unavailable")?
+            .directory_scope()?;
+        crate::providers::agy_directory::list(&root, &checkout, &protected, query)
+    }
+
+    pub(crate) fn agy_role_credential(
+        &self,
+        session: &str,
+        peer: crate::task_cli::RolePeer,
+        executable: &std::path::Path,
+    ) -> Result<String> {
+        let handle = self.handle(session)?;
+        let SessionOwner::RoleGeneration(generation) = &handle.owner else {
+            bail!("Expected an AGY role session")
+        };
+        self.validate_role_peer(session, generation, peer.clone())?;
+        if process_executable_path(peer.pid())?.canonicalize()? != executable.canonicalize()? {
+            bail!("AGY role operations require the managed LLMRelay helper")
+        }
+        peer.revalidate()?;
+        let state = handle
+            .agy_turn
+            .lock()
+            .map_err(|_| anyhow!("AGY turn state poisoned"))?;
+        Ok(state
+            .as_ref()
+            .context("AGY session is unavailable")?
+            .credential
+            .clone())
+    }
+
+    pub(crate) fn agy_hook(
+        &self,
+        bound: &crate::domain::HookInvocation,
+        peer: &RolePeerProvenance,
+        payload: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let handle = self.handle(&bound.session_id)?;
+        if handle.transcript_epoch != bound.transcript_epoch
+            || !handle.owner.is_role_generation(&bound.role_generation_id)
+        {
+            bail!("AGY invocation changed during hook delivery");
+        }
+        let mut turn = handle
+            .agy_turn
+            .lock()
+            .map_err(|_| anyhow!("AGY turn state poisoned"))?;
+        let turn = turn.as_mut().context("AGY session is unavailable")?;
+        let event = payload["hookEventName"]
+            .as_str()
+            .context("Missing native AGY event")?;
+        let matched = payload["conversationId"].as_str() == Some(turn.native_id.as_str())
+            && payload["cwd"].as_str() == turn.workspace.to_str()
+            && payload["modelName"].as_str() == Some(turn.model.as_str());
+        let listed = handle
+            .role_mcp_helper
+            .lock()
+            .map_err(|_| anyhow!("role helper state poisoned"))?
+            .clone();
+        let returned = listed.is_some_and(|helper| {
+            helper.keyboard_returned
+                && native_start_marker(helper.identity.pid).is_ok_and(|start| {
+                    same_process_start(&start, &helper.identity.native_start_marker)
+                })
+        });
+        if event == "PreInvocation" {
+            if !matched || turn.conversation_mismatch {
+                turn.conversation_mismatch = true;
+                self.store
+                    .record_agy_hook(bound, peer, payload, matched, None, false, None)?;
+                return Ok(serde_json::json!({"terminationBehavior":"terminate"}));
+            }
+            if returned
+                && turn.submitted
+                && !turn.accepted
+                && payload["invocationNum"] == 0
+                && payload["lastUserInput"] == turn.marker
+            {
+                let prompt = turn
+                    .prompt
+                    .as_deref()
+                    .context("AGY prompt already consumed")?;
+                self.store
+                    .record_agy_hook(bound, peer, payload, true, Some(prompt), true, None)?;
+                let prompt = turn.prompt.take().context("AGY prompt already consumed")?;
+                turn.accepted = true;
+                return Ok(serde_json::json!({"injectSteps":[{"userMessage":prompt}]}));
+            }
+            if !returned || !turn.accepted || payload["lastUserInput"] == turn.marker {
+                return Ok(serde_json::json!({"terminationBehavior":"terminate"}));
+            }
+        }
+        let active = matched && !turn.conversation_mismatch && returned && turn.accepted;
+        let permitted =
+            (event == "PreToolUse").then(|| active && turn.allows_tool(&payload["toolCall"]));
+        self.store
+            .record_agy_hook(bound, peer, payload, matched, None, active, permitted)?;
+        if let Some(allowed) = permitted {
+            return Ok(serde_json::json!({"decision": if allowed { "allow" } else { "deny" }}));
+        }
+        Ok(serde_json::json!({}))
+    }
+
+    pub(crate) fn require_returned_role_helper(
+        &self,
+        (session, generation, epoch): (&str, &str, &str),
+        peer: &RolePeerProvenance,
+        tool: &str,
+    ) -> Result<()> {
+        let handle = self.handle(session)?;
+        if handle
+            .agy_turn
+            .lock()
+            .map_err(|_| anyhow!("AGY turn state poisoned"))?
+            .as_ref()
+            .is_some_and(|turn| {
+                !turn.accepted
+                    || turn.conversation_mismatch
+                    || !turn.tools.iter().any(|allowed| allowed == tool)
+            })
+        {
+            bail!("AGY has not accepted the task in the expected conversation")
+        }
+        let listed = handle
+            .role_mcp_helper
+            .lock()
+            .map_err(|_| anyhow!("role helper state poisoned"))?;
+        let current = listed.as_ref().is_some_and(|helper| {
+            helper.keyboard_returned
+                && helper.identity.pid == peer.peer_pid
+                && same_process_start(
+                    &helper.identity.native_start_marker,
+                    &peer.peer_start_marker,
+                )
+        });
+        if !current
+            || !handle.owner.is_role_generation(generation)
+            || handle.transcript_epoch != epoch
+            || handle.process.pid != peer.managed_root_pid
+            || !same_process_start(
+                &handle.process.native_start_marker,
+                &peer.managed_root_start_marker,
+            )
+        {
+            bail!("Open /mcp in the current AGY terminal, close the panel and return keyboard control to LLMRelay before using role tools")
+        }
+        Ok(())
+    }
+
+    pub(crate) fn role_tool_inventory_status(&self, session: &str) -> Result<Option<&'static str>> {
+        let Some(handle) = self.attached_handle(session)? else {
+            return Ok(None);
+        };
+        let Some(helper) = handle
+            .role_mcp_helper
+            .lock()
+            .map_err(|_| anyhow!("role helper state poisoned"))?
+            .clone()
+        else {
+            return Ok(None);
+        };
+        let inventory = process_inventory()?;
+        let live = inventory.iter().any(|process| {
+            process.pid == helper.identity.pid
+                && same_process_start(&process.start, &helper.identity.native_start_marker)
+        });
+        Ok(Some(if !live {
+            "disconnected"
+        } else if helper.keyboard_returned {
+            "keyboard_returned"
+        } else {
+            "listed"
+        }))
+    }
+
+    pub(crate) fn inspect_agy_startup(
+        &self,
+        session: &str,
+        epoch: &str,
+        inventory: Option<&str>,
+    ) -> Result<&'static str> {
+        let stage = self.agy_startup_status(session, epoch, inventory)?;
+        let (status, released, accepted, turn_error): (String, bool, bool, bool) = self.store.lock()?.query_row(
+            "WITH observed AS (
+               SELECT h.rowid AS sequence,h.event_name,h.payload_json FROM sessions s JOIN hook_events h ON h.session_id=s.id AND h.role_generation_id=s.role_generation_id
+               WHERE s.id=?1 AND s.transcript_epoch=?2 AND h.native_session_id=s.native_session_id AND h.provider='agy'
+                 AND h.event_name IN ('PreInvocation','Stop') AND json_extract(h.payload_json,'$.epoch')=?2
+             ) SELECT s.status,EXISTS(SELECT 1 FROM observed WHERE event_name='PreInvocation' AND json_extract(payload_json,'$.task_release')=1),
+               EXISTS(SELECT 1 FROM observed WHERE event_name='PreInvocation' AND json_extract(payload_json,'$.task_accepted')=1),
+               COALESCE((SELECT event_name='Stop' AND json_extract(payload_json,'$.terminationReason')='ERROR'
+                 FROM observed WHERE json_extract(payload_json,'$.matched')=1 ORDER BY sequence DESC LIMIT 1),0)
+             FROM sessions s WHERE s.id=?1 AND s.provider='agy' AND s.transcript_epoch=?2",
+            rusqlite::params![session,epoch], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        Ok(match status.as_str() {
+            "running" if turn_error && stage != Some("conversation_mismatch") => {
+                "native_turn_error"
+            }
+            "running" if stage == Some("task_released") && accepted => "task_accepted",
+            "running" => stage.unwrap_or("session_unattached"),
+            "exited" if released => "exited_after_task_release",
+            "exited" => "exited_before_task_release",
+            "launch_reserved" => "starting",
+            "launch_failed" => "launch_failed",
+            "interrupt_requested" => "stopping",
+            "recovery_required" => "recovery_required",
+            _ => "unknown_session_state",
+        })
+    }
+
+    fn agy_startup_status(
+        &self,
+        session: &str,
+        epoch: &str,
+        inventory: Option<&str>,
+    ) -> Result<Option<&'static str>> {
+        let Some(handle) = self.attached_handle(session)? else {
+            return Ok(None);
+        };
+        if handle.transcript_epoch != epoch {
+            return Ok(None);
+        }
+        let turn = handle
+            .agy_turn
+            .lock()
+            .map_err(|_| anyhow!("AGY turn state poisoned"))?;
+        Ok(turn.as_ref().map(|turn| match inventory {
+            _ if turn.conversation_mismatch => "conversation_mismatch",
+            Some("disconnected") => "reconnect_role_tools",
+            Some("listed") => "return_keyboard",
+            Some("keyboard_returned") if turn.accepted => "task_released",
+            Some("keyboard_returned") => "waiting_for_native_turn",
+            _ => "waiting_for_role_tools",
+        }))
+    }
+
+    /// Record an explicit human handback for this helper generation. Disconnect,
+    /// EOF, lease expiry and guidance cleanup use release_attachment_input.
+    pub(crate) fn return_operator_input(
+        &self,
+        binding: &AttachmentBinding,
+        lease: &str,
+    ) -> Result<()> {
+        let handle = self.attachment_handle(binding, None)?;
+        let _io = handle
+            .io_boundary
+            .lock()
+            .map_err(|_| anyhow!("session I/O boundary poisoned"))?;
+        self.verify_attachment_binding_locked(&handle, binding, None)?;
+        let mut listed = handle
+            .role_mcp_helper
+            .lock()
+            .map_err(|_| anyhow!("role helper state poisoned"))?;
+        let Some(helper) = listed.as_mut() else {
+            return self.store.release_input_lease(&binding.session_id, lease);
+        };
+        self.store.verify_input_lease(
+            &binding.session_id,
+            lease,
+            &serde_json::to_string(&binding.process)?,
+            &binding.role_generation_id,
+        )?;
+        self.store.release_input_lease(&binding.session_id, lease)?;
+        if !native_start_marker(helper.identity.pid)
+            .is_ok_and(|start| same_process_start(&start, &helper.identity.native_start_marker))
+        {
+            *listed = None;
+            bail!("The AGY role helper disconnected. Reattach and open /mcp to reconnect it before returning keyboard control.");
+        }
+        helper.keyboard_returned = true;
+        drop(listed);
+        let mut agy = handle
+            .agy_turn
+            .lock()
+            .map_err(|_| anyhow!("AGY turn state poisoned"))?;
+        if let Some(turn) = agy.as_mut().filter(|turn| !turn.submitted) {
+            // A failed or partial PTY write is ambiguous. Never replay the marker.
+            turn.submitted = true;
+            let mut input = handle
+                .input
+                .lock()
+                .map_err(|_| anyhow!("PTY input lock poisoned"))?;
+            input.write_all(turn.marker.as_bytes())?;
+            input.flush()?;
+            input.write_all(b"\r")?;
+            input.flush()?;
+        }
+        Ok(())
     }
 
     pub fn process_group_members(&self, session_id: &str) -> Result<Vec<serde_json::Value>> {
@@ -5946,6 +6386,8 @@ exit 23
                 first_stop_requested_at: Mutex::new(None),
                 codex_helper_image: None,
                 codex_helper_identity: Mutex::new(None),
+                role_mcp_helper: Mutex::new(None),
+                agy_turn: Mutex::new(None),
                 reader_pending: Arc::new(AtomicBool::new(false)),
                 launch_anchor_cleanup_pending: AtomicBool::new(false),
                 _master: Mutex::new(None),
@@ -6140,6 +6582,8 @@ exit 23
                         first_stop_requested_at: Mutex::new(None),
                         codex_helper_image: None,
                         codex_helper_identity: Mutex::new(None),
+                        role_mcp_helper: Mutex::new(None),
+                        agy_turn: Mutex::new(None),
                         reader_pending: Arc::new(AtomicBool::new(false)),
                         launch_anchor_cleanup_pending: AtomicBool::new(false),
                         _master: Mutex::new(None),
@@ -6309,12 +6753,13 @@ exit 23
                         error.to_string().contains("still has live process members"),
                         "{error:#}"
                     );
-                    assert!(store.lock().unwrap().query_row(
-                        "SELECT EXISTS(SELECT 1 FROM session_processes WHERE session_id='failed'
-                           AND pid=?1 AND native_start_marker=?2 AND process_group_id=?1)",
-                        rusqlite::params![pid, marker],
-                        |row| row.get::<_, bool>(0),
-                    ).unwrap());
+                    let recorded_start: String = store.lock().unwrap().query_row(
+                        "SELECT native_start_marker FROM session_processes WHERE session_id='failed'
+                           AND pid=?1 AND process_group_id=?1",
+                        [pid],
+                        |row| row.get(0),
+                    ).unwrap();
+                    assert!(same_process_start(&recorded_start, &marker));
                     let error = store
                         .conversation_reconcile_quiescence(
                             "store-live-descendant",
@@ -6695,6 +7140,8 @@ exec /bin/sleep 5
                 first_stop_requested_at: Mutex::new(None),
                 codex_helper_image: None,
                 codex_helper_identity: Mutex::new(None),
+                role_mcp_helper: Mutex::new(None),
+                agy_turn: Mutex::new(None),
                 reader_pending: Arc::new(AtomicBool::new(true)),
                 launch_anchor_cleanup_pending: AtomicBool::new(false),
                 _master: Mutex::new(None),
@@ -7335,6 +7782,8 @@ exec /bin/sleep 5
                 )),
                 codex_helper_image: None,
                 codex_helper_identity: Mutex::new(None),
+                role_mcp_helper: Mutex::new(None),
+                agy_turn: Mutex::new(None),
                 reader_pending: Arc::new(AtomicBool::new(false)),
                 launch_anchor_cleanup_pending: AtomicBool::new(false),
                 _master: Mutex::new(Some(pty.master)),
@@ -7369,6 +7818,8 @@ exec /bin/sleep 5
                 first_stop_requested_at: Mutex::new(None),
                 codex_helper_image: None,
                 codex_helper_identity: Mutex::new(None),
+                role_mcp_helper: Mutex::new(None),
+                agy_turn: Mutex::new(None),
                 reader_pending: Arc::new(AtomicBool::new(false)),
                 launch_anchor_cleanup_pending: AtomicBool::new(false),
                 _master: Mutex::new(Some(unrelated_pty.master)),
@@ -7580,6 +8031,8 @@ exec /bin/sleep 5
             first_stop_requested_at: Mutex::new(None),
             codex_helper_image: None,
             codex_helper_identity: Mutex::new(None),
+            role_mcp_helper: Mutex::new(None),
+            agy_turn: Mutex::new(None),
             reader_pending: Arc::new(AtomicBool::new(false)),
             launch_anchor_cleanup_pending: AtomicBool::new(false),
             _master: Mutex::new(Some(pty.master)),
@@ -7797,6 +8250,8 @@ exec /bin/sleep 5
                         first_stop_requested_at: Mutex::new(None),
                         codex_helper_image: None,
                         codex_helper_identity: Mutex::new(None),
+                        role_mcp_helper: Mutex::new(None),
+                        agy_turn: Mutex::new(None),
                         reader_pending: Arc::new(AtomicBool::new(false)),
                         launch_anchor_cleanup_pending: AtomicBool::new(false),
                         _master: Mutex::new(Some(pty.master)),
@@ -9373,6 +9828,8 @@ exec /bin/sleep 5
                     first_stop_requested_at: Mutex::new(None),
                     codex_helper_image: None,
                     codex_helper_identity: Mutex::new(None),
+                    role_mcp_helper: Mutex::new(None),
+                    agy_turn: Mutex::new(None),
                     reader_pending: Arc::new(AtomicBool::new(false)),
                     launch_anchor_cleanup_pending: AtomicBool::new(false),
                     _master: Mutex::new(Some(pty.master)),
@@ -10074,6 +10531,8 @@ exec /bin/sleep 5
                 first_stop_requested_at: Mutex::new(None),
                 codex_helper_image: None,
                 codex_helper_identity: Mutex::new(None),
+                role_mcp_helper: Mutex::new(None),
+                agy_turn: Mutex::new(None),
                 reader_pending: Arc::new(AtomicBool::new(false)),
                 launch_anchor_cleanup_pending: AtomicBool::new(false),
                 _master: Mutex::new(Some(pty.master)),

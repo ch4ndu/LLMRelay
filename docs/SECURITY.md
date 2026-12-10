@@ -32,6 +32,32 @@ to their providers under your account's terms.
 The rest of this guide is technical reference for exact restrictions, supported
 versions and recovery decisions.
 
+### Google Antigravity accounts and workflow roles
+
+As checked December 5, 2026, section 6 permits third-party UIs to use the
+unmodified Antigravity runtime through supported interfaces, including ACP,
+headless CLI delegation and custom MCP tools. This covers the intended design
+for a Single agent task or any of the six TRIP roles. Each user signs in with
+their own CLI. AGY runs the delegated task and chooses its tool actions.
+LLMRelay can coordinate roles, request human approvals and collect their reports.
+Using personal credentials outside AGY, modifying or bypassing its runtime,
+using it as a raw inference backend, and pooling or reselling entitlements
+across users are prohibited. [Antigravity terms, §6](https://antigravity.google/terms/)
+and [Google's headless CLI FAQ](https://antigravity.google/docs/faq/#can-i-use-antigravity-cli-headless-mode-from-another-harness-or-share-accounts).
+
+For individual accounts, users are responsible for authorizing agent access and
+supervising production use. Review Google's interaction-data terms before sending
+repository content, especially confidential material. Google names separate
+administrator agreements for business, team, Cloud and Workspace access. Selecting
+a third-party main model also brings that model's terms into scope.
+[Antigravity terms, introduction and §§3–5, 8](https://antigravity.google/terms/).
+
+AGY loads user-installed hooks in interactive sessions. The reader and writer checks used the existing hooks and normal CLI account. Global hook removal is not a prerequisite.
+
+The current app offers a prompt-free installation and sign-in check. See the
+[macOS role qualification results](provider-qualification-20261011.md#december-5-2026-antigravity-workflow-roles)
+for the execution restrictions.
+
 History search, exact historical source reads and usage comparisons require an
 authenticated browser and the `history_insights_v1` feature declaration. Every
 read preserves the ordinary-project visibility boundary. Historical sources use

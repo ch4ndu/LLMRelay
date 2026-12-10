@@ -2,7 +2,7 @@
 
 LLMRelay is a local app for giving development tasks to coding agents and following their work in a browser. You describe the change, choose how the work should be done, answer questions or permission requests, and review the result before accepting it.
 
-It uses the Codex or Claude Code command-line tools already installed on your Mac, with your existing accounts. You can use **only Codex, only Claude, or a mixture**; you do not need both providers. Model calls use your account's allowance. The dashboard runs locally, but the selected coding tool still communicates with its provider.
+LLMRelay uses your existing CLI sign-in on your Mac. TRIP roles can use Codex, Claude Code, or Google Antigravity (AGY), individually or in combination. AGY 1.5.25 requires a successful project check for each selected role in an isolated worktree. Model calls use your account’s allowance and go through the selected CLI.
 
 ## Choose how you want to work
 
@@ -13,7 +13,7 @@ A **workflow** is the sequence of steps a task follows.
 | **Single agent** | One agent works on the task, submits a result, and runs any checks you selected. You review and accept it or request changes. | A small fix, a focused change, or your first task. No TRIP installation is needed. |
 | **TRIP** | Separate agent sessions plan, implement and review the change. You approve the plan and implementation, then review the final result. | A larger change where you want a structured plan and independent reviews. |
 
-Both workflows are implemented. Single-agent execution has native verification records for Codex and Claude. Complete TRIP tasks have also reached acceptance using only Codex and only Claude. Exact Claude Code 2.1.325 supports the Single agent writer only with Opus 5.5 at high effort in an isolated worktree; see the [qualified scope and evidence limits](docs/provider-qualification-20261011.md#claude-21325-single-agent-writer). Your own project profiles still need fresh matching setup checks before they can run.
+Both workflows are implemented. Single-agent execution has native verification records for Codex, Claude Code, and AGY. For AGY, use `gemini-4-neon-high` with high effort in an isolated worktree. Complete TRIP tasks have also reached acceptance using only Codex and only Claude. Exact Claude Code 2.1.325 supports the Single agent writer only with Opus 5.5 at high effort in an isolated worktree; see the [qualified scope and evidence limits](docs/provider-qualification-20261011.md#claude-21325-single-agent-writer). Your own project profiles still need fresh matching setup checks before they can run.
 
 Recipes and draft schedules support TRIP and the ordinary Single agent writer. The unqualified Repository research and Build and review presets, and automatic recipe execution, are retired. Historical records remain readable. Codex and Claude provider support remains available under their qualified contracts. Custom workflow editing is not available.
 
@@ -21,7 +21,7 @@ A separate read-only conversation runtime has experimental split-evidence qualif
 
 ## Start LLMRelay
 
-You need macOS, Git, and an installed, signed-in Codex or Claude Code CLI. A CLI is a program you run in a terminal. Rust and Deno are needed only if you [build LLMRelay from source](docs/BUILDING.md).
+You need macOS, Git, and an installed CLI signed in to the provider you selected. A CLI is a program you run in a terminal. Rust and Deno are needed only if you [build LLMRelay from source](docs/BUILDING.md).
 
 Extract the local package, then run:
 

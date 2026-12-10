@@ -66,6 +66,14 @@ pub(crate) fn guidance_submission(
                 .map_err(|error| GuidanceNotDeliverable(format!("{error:#}")))?
         }
         Ok(crate::domain::Provider::Codex) => body.to_owned(),
+        Ok(crate::domain::Provider::Agy) => {
+            if body.trim_start().starts_with('/')
+                || body.chars().any(|c| c.is_control() && c != '\n')
+            {
+                return Err(GuidanceNotDeliverable("AGY terminal guidance must be literal text without a leading slash command or terminal controls".into()).into());
+            }
+            body.to_owned()
+        }
         Err(_) => {
             return Err(GuidanceNotDeliverable(format!(
                 "guidance delivery is undefined for provider {provider}"

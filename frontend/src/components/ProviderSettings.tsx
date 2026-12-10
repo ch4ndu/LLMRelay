@@ -17,6 +17,7 @@ import type {
 } from "../types";
 import { ErrorNotice, TechnicalDetails } from "./ErrorNotice";
 import { ModelSelector } from "./ModelSelector";
+import { AgyInstallationCheck } from "./AgyInstallationCheck";
 
 export interface ProviderSettingsProps {
   /** `AppState.provider_validation`; absent from older services. */
@@ -502,6 +503,7 @@ export function ProviderSettings(
           <TechnicalDetails><p>Inspection {currentPreview.preview_hash}</p></TechnicalDetails>
         </section>
       )}
+      <AgyInstallationCheck />
       {pendingStart && !resolvedStart && !startBusy && (
         <div className="warning" role="status">
           <p>

@@ -26,6 +26,21 @@ pub struct RoleRequest {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RoleOperation {
     Context,
+    /// Inspect only the role bound to the live credential and process. This
+    /// lets an MCP client connect before a person submits the first task prompt.
+    ContextRole,
+    /// Private MCP transport observation. This never submits a prompt or changes workflow state.
+    McpToolsListed,
+    AgyToolsListed {
+        names: Vec<String>,
+    },
+    AgyHook {
+        payload: serde_json::Value,
+    },
+    McpTool {
+        name: String,
+        arguments: serde_json::Value,
+    },
     ContextIndex,
     ContextPage {
         cursor: String,
@@ -259,6 +274,10 @@ async fn handle(
     let request: RoleRequest = serde_json::from_str(&line)?;
     let operation_kind = match &request.operation {
         RoleOperation::Context => "context",
+        RoleOperation::ContextRole => "context_role",
+        RoleOperation::McpToolsListed | RoleOperation::AgyToolsListed { .. } => "mcp_tools_listed",
+        RoleOperation::AgyHook { .. } => "agy_hook",
+        RoleOperation::McpTool { .. } => "mcp_tool",
         RoleOperation::ContextIndex => "context_index",
         RoleOperation::ContextPage { .. } => "context_page",
         RoleOperation::Report { .. } => "report",
@@ -379,6 +398,8 @@ async fn validate_request_peer(
     app: &Application,
     credential: &str,
     peer: RolePeer,
+    catalog: Option<Vec<String>>,
+    attended_tool: Option<String>,
 ) -> Result<(ExecutionContext, RolePeerProvenance)> {
     let initial = app.store.execution_context(credential)?;
     let (session_id, generation_id, _, _) = role_invocation(&initial);
@@ -414,6 +435,12 @@ async fn validate_request_peer(
         let provenance = app
             .supervisor
             .validate_role_peer(invocation.0, invocation.1, peer)?;
+        if let Some(catalog) = catalog {
+            app.supervisor.record_role_tool_inventory((invocation.0, invocation.1, invocation.3), &provenance, app.executable_path(), &catalog)?;
+        }
+        if let Some(tool) = attended_tool {
+            app.supervisor.require_returned_role_helper((invocation.0, invocation.1, invocation.3), &provenance, &tool)?;
+        }
         Ok((context, provenance))
     })
     .await
@@ -433,6 +460,8 @@ async fn dispatch_single_agent(
 ) -> Result<serde_json::Value> {
     match request.operation {
         RoleOperation::Context => app.store.single_agent_context_payload(&context),
+        RoleOperation::McpToolsListed | RoleOperation::AgyToolsListed { .. } => Ok(serde_json::Value::Null),
+        RoleOperation::ContextRole => Ok(serde_json::json!("single_agent")),
         RoleOperation::Report { report } => app.store.save_single_agent_result(&context, &report),
         RoleOperation::Hook { envelope } => {
             app.store
@@ -462,12 +491,97 @@ async fn dispatch_single_agent(
 }
 
 async fn dispatch(
-    request: RoleRequest,
+    mut request: RoleRequest,
     app: &Application,
     peer: RolePeer,
     connection_nonce: &str,
 ) -> Result<serde_json::Value> {
-    let (context, provenance) = validate_request_peer(app, &request.credential, peer).await?;
+    let agy_connection = request
+        .credential
+        .strip_prefix("agy-role-")
+        .map(str::to_owned);
+    if let Some(session) = &agy_connection {
+        uuid::Uuid::parse_str(session)?;
+        let supervisor = app.supervisor.clone();
+        let executable = app.executable_path().to_owned();
+        let peer_copy = peer.clone();
+        let session = session.clone();
+        let permit = Arc::clone(&app.blocking_operations).acquire_owned().await?;
+        request.credential = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            supervisor.agy_role_credential(&session, peer_copy, &executable)
+        })
+        .await??;
+    }
+    let (context, provenance) = validate_request_peer(
+        app,
+        &request.credential,
+        peer,
+        match &request.operation {
+            RoleOperation::McpToolsListed => Some(Vec::new()),
+            RoleOperation::AgyToolsListed { names } => Some(names.clone()),
+            _ => None,
+        },
+        match &request.operation {
+            RoleOperation::McpTool { name, .. } => Some(name.clone()),
+            _ => None,
+        },
+    )
+    .await?;
+    let provider = match &context {
+        ExecutionContext::Trip(c) => c.provider,
+        ExecutionContext::SingleAgent(c) => c.provider,
+    };
+    if provider == crate::domain::Provider::Agy {
+        let (session, _, _, _) = role_invocation(&context);
+        if agy_connection.as_deref() != Some(session) {
+            bail!("AGY requires a managed role connection")
+        }
+        if let RoleOperation::McpTool { name, arguments } = &request.operation {
+            if let Some(query) = crate::providers::agy_directory::query(name, arguments)? {
+                let supervisor = app.supervisor.clone();
+                let (session, _, _, epoch) = role_invocation(&context);
+                let (session, epoch) = (session.to_owned(), epoch.to_owned());
+                let permit = Arc::clone(&app.blocking_operations).acquire_owned().await?;
+                return tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    supervisor.agy_directory(&session, &epoch, query)
+                })
+                .await?;
+            }
+        }
+        match &request.operation {
+            RoleOperation::AgyHook { payload } => {
+                let bound: crate::domain::HookInvocation = match &context {
+                    ExecutionContext::Trip(c) => c.into(),
+                    ExecutionContext::SingleAgent(c) => c.into(),
+                };
+                let supervisor = app.supervisor.clone();
+                let payload = payload.clone();
+                let permit = Arc::clone(&app.blocking_operations).acquire_owned().await?;
+                return tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    supervisor.agy_hook(&bound, &provenance, &payload)
+                })
+                .await?;
+            }
+            RoleOperation::AgyToolsListed { .. }
+            | RoleOperation::ContextRole
+            | RoleOperation::McpTool { .. } => {}
+            _ => bail!("AGY accepts only native hook and scoped MCP operations"),
+        }
+    }
+    if let RoleOperation::McpTool { name, arguments } = &request.operation {
+        let role = match &context {
+            ExecutionContext::Trip(context) => context.role.to_string(),
+            ExecutionContext::SingleAgent(_) => "single_agent".to_owned(),
+        };
+        request.operation = if provider == crate::domain::Provider::Agy {
+            crate::providers::agy_role_tools::reserved_operation(name, arguments)?
+        } else {
+            crate::providers::agy_role_tools::attended_operation(&role, name, arguments)?
+        };
+    }
     let context = match context {
         ExecutionContext::Trip(context) => context,
         ExecutionContext::SingleAgent(context) => {
@@ -477,6 +591,13 @@ async fn dispatch(
     };
     match request.operation {
         RoleOperation::Context => app.role_context_payload(&context),
+        RoleOperation::AgyHook { .. } | RoleOperation::McpTool { .. } => {
+            bail!("Unexpected native role operation")
+        }
+        RoleOperation::McpToolsListed | RoleOperation::AgyToolsListed { .. } => {
+            Ok(serde_json::Value::Null)
+        }
+        RoleOperation::ContextRole => Ok(serde_json::json!(context.role.to_string())),
         RoleOperation::ContextIndex => app.role_context_delivery_payload(&context, None),
         RoleOperation::ContextPage { cursor } => {
             app.role_context_delivery_payload(&context, Some(&cursor))
@@ -572,6 +693,7 @@ fn remove_stale_socket(path: &Path) -> Result<()> {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct RolePeer {
     pid: u32,
     #[cfg(target_os = "macos")]

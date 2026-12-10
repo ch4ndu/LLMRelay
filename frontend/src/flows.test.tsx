@@ -4391,6 +4391,85 @@ Deno.test("Project Setup retains the exact request until a matching receipt conf
   }
 });
 
+Deno.test("Project Setup assigns the native AGY adapter to every configurable agent role", () => {
+  const setup: TripSetupState = {
+    setup_operation_id: "agy-adapter-selection", project_id: initialized.id,
+    state: "draft", target_inventory: {}, final_files: [], agents_file: {},
+    installation_source_binding_complete: false, installation_source_binding_reason: "draft",
+    selected_profiles: [], probe_receipts: [], sessions: [], runtime_admissions: [],
+    created_at: "", updated_at: "",
+  };
+  const project = { ...initialized, trip: { ...initialized.trip!, readiness: "setup_in_progress" as const } };
+  try {
+    mount(<ProjectSetup project={project} setup={setup} onChanged={noop} onViewSession={cmuxFixture} />);
+    const stage = [...document.querySelectorAll<HTMLButtonElement>(".setup-stage-nav button")]
+      .find((button) => button.querySelector("strong")?.textContent === "Agents");
+    if (!stage) throw new Error("Missing Agents stage");
+    act(() => stage.click());
+    const selectors = [...document.querySelectorAll("label")].filter((label) =>
+      label.firstChild?.textContent === "Adapter"
+    ).map((label) => label.querySelector("select")!);
+    check(selectors.length === ROLES.length - 1, "Each agent profile should offer an adapter");
+    for (const selector of selectors) {
+      const option = [...selector.options].find((item) => item.value === "llmrelay_agy");
+      check(!!option && !option.disabled, "Native AGY adapter is unavailable");
+      act(() => {
+        selector.value = "llmrelay_agy";
+        selector.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      const provider = [...selector.closest("fieldset")!.querySelectorAll("label")]
+        .find((label) => label.firstChild?.textContent === "Provider")?.querySelector("input");
+      check(provider?.value === "agy", "Selecting AGY must bind the provider to this role");
+    }
+  } finally {
+    unmount();
+    localStorage.clear();
+  }
+});
+
+Deno.test("AGY session feedback follows the selected invocation across keyboard handback", async () => {
+  const access = {
+    routes: {}, discarding: {}, routeFor: () => undefined, view: cmuxFixture,
+    take: () => Promise.resolve(), release: () => Promise.resolve(), discard: () => Promise.resolve(), close: noop, refresh: noop,
+  };
+  const show = (epoch: string) => <SessionTree sessions={[{ ...managerSession, provider: "agy", transcript_epoch: epoch }]}
+    access={access} setupProjectId={() => undefined} onOpenSetup={noop} />;
+  const paths: string[] = [];
+  let stage = "return_keyboard";
+  const original = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    paths.push(String(input));
+    return Response.json({ stage });
+  };
+  try {
+    mount(show("fresh"));
+    click("Check AGY session status");
+    await settle();
+    check(document.body.textContent?.includes("release keyboard control"), "AGY handback action missing");
+    stage = "task_released";
+    click("Check AGY session status");
+    await settle();
+    check(document.body.textContent?.includes("LLMRelay released the task"), "AGY task release missing");
+    stage = "native_turn_error";
+    click("Check AGY session status");
+    await settle();
+    check(document.body.textContent?.includes("Choose View output to see AGY’s message"), "AGY turn error recovery missing");
+    rerender(show("resume"));
+    check(!document.body.textContent?.includes("its latest turn ended with an error"), "carried an earlier AGY error into resume");
+    check(!document.body.textContent?.includes("LLMRelay released the task"), "carried fresh startup status into resume");
+    stage = "waiting_for_role_tools";
+    click("Check AGY session status");
+    await settle();
+    const feedback = document.querySelector("[role=status]")?.textContent;
+    check(feedback?.includes(`run/agy/${managerSession.id}`) && feedback.includes("again on resume")
+      && feedback.includes("/mcp") && paths.at(-1)?.endsWith("/resume/startup"),
+      "resumed AGY session did not explain the manual tool step");
+  } finally {
+    unmount();
+    globalThis.fetch = original;
+  }
+});
+
 async function verifySetupAuthorizationRecovery(settledBy: "matching receipt" | "terminal refusal") {
   const key = `llmrelay.trip.operations.${initialized.id}`;
   const authorizationLabel = "Authorize affected profile probes and exact unchanged reuse";
@@ -6459,10 +6538,10 @@ Deno.test("T15 role control and human review dispatch exact authority without fa
             policy: "up to four occupied invocations",
             occupied_global: 3,
             global_processes: 4,
-            occupied_by_provider: { codex: 2, claude: 1 },
+            occupied_by_provider: { codex: 2, claude: 1, agy: 0 },
             active_invocations_per_provider: 2,
             occupied_managers: 2,
-            occupied_managers_by_provider: { codex: 1, claude: 1 },
+            occupied_managers_by_provider: { codex: 1, claude: 1, agy: 0 },
             managers_per_provider: 1,
             issued_reservations: 0,
           },
@@ -6474,9 +6553,11 @@ Deno.test("T15 role control and human review dispatch exact authority without fa
         "global 3/4",
         "Codex 2/2",
         "Claude 1/2",
+        "Antigravity 0/2",
         "reserved 0",
         "Codex managers 1/1",
         "Claude managers 1/1",
+        "Antigravity managers 0/1",
       ]
     ) {
       if (!document.body.textContent?.includes(truthful)) {
@@ -21887,7 +21968,7 @@ Deno.test("Project Single agent settings show the service's probe blocker and se
     click("Add an agent profile");
     check(![...editor().querySelectorAll("label")].some((label) => label.textContent?.startsWith("Purpose")), "retired profile creation purposes remained selectable");
     const providerSelect = [...editor().querySelectorAll("label")].find((label) => label.textContent?.trim().startsWith("Provider"))?.querySelector("select");
-    check(!!providerSelect && [...providerSelect.options].map((option) => option.value).join() === "codex,claude", "profile editor lost a provider");
+    check(!!providerSelect && [...providerSelect.options].map((option) => option.value).join() === "codex,claude,agy", "profile editor lost a workflow provider");
     change(editorField("Name"), "Reviewer");
     change(editorField("Profile exact model"), "gpt-6.1-sol");
     change(editorField("Instructions for the agent"), "Review carefully.");
@@ -21955,6 +22036,52 @@ Deno.test("Project Single agent settings show the service's probe blocker and se
     unmount();
     globalThis.fetch = nativeFetch;
     localStorage.clear();
+  }
+});
+
+Deno.test("Providers checks AGY only on request and distinguishes installation from runtime eligibility", async () => {
+  const path = "/api/providers/agy/installation";
+  const requests: string[] = [];
+  let reply: unknown;
+  globalThis.fetch = (async (input, init) => {
+    requests.push(String(input));
+    check(String(input).endsWith(path) && (init?.method ?? "GET") === "GET", "unexpected provider request");
+    return new Response(JSON.stringify(reply));
+  }) as typeof fetch;
+  try {
+    mount(<ProviderSettings validation={{ batches: [], proofs: [] }} onChanged={noop} />);
+    check(requests.length === 0, "opening the page ran AGY inspection");
+    const cases = [
+      [{ state: "unavailable" }, "service could not find or start"],
+      [{ state: "inspection_failed" }, "could not read the AGY version"],
+      [{ state: "installed", version: "1.5.25", runtime: "interactive_role_tools_observed", sign_in: "cli_available" },
+        "CLI sign-in available"],
+      [{ state: "installed", version: "1.5.20", runtime: "managed_sign_in_blocked_in_qualification", sign_in: "authentication_required" },
+        "complete sign-in there"],
+      [{ state: "installed", version: "1.5.20", runtime: "managed_sign_in_blocked_in_qualification", sign_in: "undetermined" },
+        "could not confirm CLI sign-in"],
+      [{ state: "installed", version: "1.5.21", runtime: "unqualified", sign_in: "unchecked" },
+        "no verified AGY runtime for this version"],
+      [{ state: "installed", version: "1.5.22", runtime: "ready" }, "unfamiliar AGY inspection result"],
+    ] as const;
+    for (const [data, expected] of cases) {
+      reply = data;
+      click("Check AGY status");
+      await settle();
+      const card = document.querySelector('[aria-label="Google Antigravity"]');
+      check(card?.textContent?.includes(expected), `missing AGY status: ${expected}`);
+      if (data.state === "installed" && data.runtime !== "ready") {
+        check(card?.textContent?.includes(data.version) && card.textContent.includes(
+          data.runtime === "unqualified" ? "no verified sign-in check"
+            : data.runtime === "interactive_role_tools_observed" ? "Folder trust applies to the displayed workspace"
+            : "when LLMRelay protected Keychain files"),
+          "missing version or AGY runtime qualification");
+      }
+    }
+    check(requests.length === cases.length, "AGY inspection sent extra requests");
+  } finally {
+    unmount();
+    globalThis.fetch = nativeFetch;
   }
 });
 

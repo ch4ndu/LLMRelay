@@ -309,15 +309,20 @@ impl Application {
             } else {
                 ("retained", "Do not report on this first invocation; retain the binding and challenge for the service-owned recall turn.")
             };
+            let commands = if context.provider == crate::domain::Provider::Agy {
+                serde_json::json!({"context":"context","report":"report_functional","reporting_contract":phase,"session_mode":mode})
+            } else {
+                serde_json::json!({
+                    "context":format!("{executable} role context"),
+                    "report":format!("{executable} role report --functional-v2 --operation-id=<new-safe-id> --status=passed --binding-hash=<setup_contract.binding_hash> --challenge=<exact-read-content> --session-mode={mode}"),
+                    "reporting_contract":format!("{phase} {}", crate::trip::FUNCTIONAL_REPORT_SCHEMA.replace("<exact-executable>", &executable)),
+                })
+            };
             let value = serde_json::json!({
                 "context_scope":"functional_qualification",
                 "identity":context,
                 "setup_contract":setup_contract,
-                "commands":{
-                    "context":format!("{executable} role context"),
-                    "report":format!("{executable} role report --functional-v2 --operation-id=<new-safe-id> --status=passed --binding-hash=<setup_contract.binding_hash> --challenge=<exact-read-content> --session-mode={mode}"),
-                    "reporting_contract":format!("{phase} {}", crate::trip::FUNCTIONAL_REPORT_SCHEMA.replace("<exact-executable>", &executable)),
-                },
+                "commands":commands,
             });
             if serde_json::to_vec(&value)?.len() > 1024 * 1024 {
                 bail!("task-scoped role context exceeds the 1 MiB response bound")

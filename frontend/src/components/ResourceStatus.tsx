@@ -1,3 +1,5 @@
+import { providerLabel, WORKFLOW_PROVIDERS } from "../types";
+
 export function ResourceStatus(
   { resources }: { resources: Record<string, unknown> },
 ) {
@@ -37,18 +39,13 @@ export function ResourceStatus(
         <p className="hint">
           {String(capacity.policy)} · global{" "}
           {String(capacity.occupied_global ?? "–")}/
-          {String(capacity.global_processes ?? "–")} · Codex{" "}
-          {String(occupied.codex ?? "–")}/
-          {String(capacity.active_invocations_per_provider ?? "–")} · Claude
-          {" "}
-          {String(occupied.claude ?? "–")}/
-          {String(capacity.active_invocations_per_provider ?? "–")} · reserved
-          {" "}
-          {String(capacity.issued_reservations ?? "–")} · Codex managers{" "}
-          {String(managers.codex ?? "–")}/
-          {String(capacity.managers_per_provider ?? "–")} · Claude managers{" "}
-          {String(managers.claude ?? "–")}/
-          {String(capacity.managers_per_provider ?? "–")}
+          {String(capacity.global_processes ?? "–")}
+          {WORKFLOW_PROVIDERS.map((provider) => (
+            <span key={provider}> · {providerLabel(provider)} {String(occupied[provider] ?? "–")}/{String(capacity.active_invocations_per_provider ?? "–")}</span>
+          ))} · reserved {String(capacity.issued_reservations ?? "–")}
+          {WORKFLOW_PROVIDERS.map((provider) => (
+            <span key={provider}> · {providerLabel(provider)} managers {String(managers[provider] ?? "–")}/{String(capacity.managers_per_provider ?? "–")}</span>
+          ))}
         </p>
       )}
       {processes.map((process) => (

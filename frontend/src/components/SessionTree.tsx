@@ -1,3 +1,4 @@
+import { providerLabel } from "../types";
 import { TechnicalDetails } from "./ErrorNotice";
 import { type HistoryPaneRequest, SessionHistory } from "./SessionHistory";
 import {
@@ -9,6 +10,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   ApiError,
   command,
+  inspectAgyStartup,
   operationId,
 } from "../api";
 import {
@@ -30,6 +32,54 @@ import {
 } from "../types";
 
 import type { SessionAccess } from "../useSessionAccess";
+
+const agyStartupMessages: Record<string, string> = {
+  starting: "LLMRelay is starting the AGY terminal.",
+  return_keyboard: "The role tools are connected. Press Esc to close the /mcp panel, then release keyboard control to send the task.",
+  reconnect_role_tools: "The role helper disconnected. Open /mcp again and check the LLMRelay tools.",
+  waiting_for_native_turn: "Keyboard control returned. LLMRelay is waiting for AGY to confirm the reserved conversation.",
+  task_released: "AGY confirmed the conversation. LLMRelay released the task to its native hook.",
+  task_accepted: "AGY started a model invocation with the exact task that LLMRelay released.",
+  native_turn_error: "AGY reported that its latest turn ended with an error. The session is still open. Choose View output to see AGY’s message and any quota reset time.",
+  conversation_mismatch: "AGY reported a different conversation, workspace, or model. Inspect the terminal before continuing.",
+  exited_before_task_release: "AGY exited before LLMRelay released the task in this invocation.",
+  exited_after_task_release: "AGY exited after LLMRelay released the task in this invocation.",
+  session_unattached: "LLMRelay has no live terminal attachment for this invocation. Inspect the session status and recorded output.",
+  stopping: "LLMRelay requested a stop and is waiting for the AGY process group to exit.",
+  recovery_required: "This AGY session needs recovery. Open task controls to inspect the recorded reason.",
+  unknown_session_state: "Refresh session status to inspect this invocation.",
+  launch_failed: "AGY could not start. Inspect the launch error for this session.",
+};
+
+function AgySessionStatus({ session, epoch }: { session: string; epoch: string }) {
+  const request = useRef<AbortController | null>(null);
+  const [message, setMessage] = useState("");
+  const [checking, setChecking] = useState(false);
+  useEffect(() => () => request.current?.abort(), []);
+  async function checkStartup() {
+    if (request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setChecking(true);
+    try {
+      const stage = await inspectAgyStartup(session, epoch, controller.signal);
+      if (!controller.signal.aborted) {
+        setMessage(stage === "waiting_for_role_tools"
+          ? `Open the AGY terminal. If it asks for trust, check that the folder ends in run/agy/${session}. AGY can ask again on resume because the role cannot save trust in your global settings. Press Esc if a welcome card is open. At “? for shortcuts”, type /mcp and press Enter.`
+          : agyStartupMessages[stage] ?? "Update LLMRelay to read this AGY session status.");
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) setMessage(error instanceof Error ? error.message : String(error));
+    } finally {
+      request.current = null;
+      if (!controller.signal.aborted) setChecking(false);
+    }
+  }
+  return <div>
+    <button type="button" disabled={checking} onClick={checkStartup}>{checking ? "Checking AGY session…" : "Check AGY session status"}</button>
+    {message && <p role="status">{message}</p>}
+  </div>;
+}
 
 export {
   type SessionAccess,
@@ -400,9 +450,12 @@ export function SessionTree(
                 {roleLabel(session.role)}
                 <span className="session-state">{state}</span>
               </strong>
+              {session.provider === "agy" && session.transcript_epoch && (
+                <AgySessionStatus key={session.transcript_epoch} session={session.id} epoch={session.transcript_epoch} />
+              )}
               <small>
                 {owner ? `${owner} · ` : ""}
-                {session.provider === "claude" ? "Claude" : "Codex"}
+                {providerLabel(session.provider)}
                 {running && " · Session open"}
                 {running && acceptedAt &&
                   ` · Latest turn accepted by the agent ${

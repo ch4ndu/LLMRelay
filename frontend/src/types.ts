@@ -6,7 +6,18 @@ export type Role =
   | "code_reviewer"
   | "final_verifier";
 export type ExecutionActor = Role | "single_agent" | "single_agent_reviewer";
-export type Provider = "codex" | "claude";
+export const WORKFLOW_PROVIDERS = ["codex", "claude", "agy"] as const;
+export type Provider = typeof WORKFLOW_PROVIDERS[number];
+export const isWorkflowProvider = (value: unknown): value is Provider =>
+  WORKFLOW_PROVIDERS.some((provider) => provider === value);
+export function providerLabel(provider: string | null | undefined): string {
+  switch (provider) {
+    case "codex": return "Codex";
+    case "claude": return "Claude";
+    case "agy": return "Antigravity";
+    default: return provider || "Agent";
+  }
+}
 export interface ProtocolDescriptor {
   generation: number;
   server_version: string;
@@ -1173,7 +1184,7 @@ export interface AgentProfileRevision {
   purpose?: ProfilePurpose;
   id: string;
   revision: number;
-  provider: ValidationProvider;
+  provider: Provider;
   model: string;
   effort: string;
   instructions_hash: string;
@@ -1240,7 +1251,7 @@ export interface ExecutionConfigurationInput {
 export interface AgentProfileInput {
   purpose?: ProfilePurpose;
   display_name: string;
-  provider: ValidationProvider;
+  provider: Provider;
   model: string;
   effort: string;
   instructions_text: string;
@@ -1376,6 +1387,14 @@ export interface WorkflowCommandResult {
   detail: Record<string, unknown>;
 }
 export type ValidationProvider = "codex" | "claude";
+export type AgyInstallation =
+  | { state: "unavailable" | "inspection_failed" }
+  | {
+    state: "installed";
+    version: string;
+    runtime: "managed_sign_in_blocked_in_qualification" | "interactive_role_tools_observed" | "unqualified";
+    sign_in: "unchecked" | "cli_available" | "authentication_required" | "undetermined";
+  };
 export interface ProviderValidationSelection {
   provider: ValidationProvider;
   model: string;

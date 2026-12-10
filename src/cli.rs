@@ -58,6 +58,11 @@ enum Command {
     #[command(hide = true)]
     InternalLaunch(InternalLaunchArgs),
     #[command(hide = true)]
+    InternalAgyHook {
+        #[arg(long)]
+        connection: PathBuf,
+    },
+    #[command(hide = true)]
     UnixConnectProbe(UnixConnectProbeArgs),
 }
 
@@ -307,6 +312,11 @@ enum CapabilityCommand {
         session: String,
         #[arg(long)]
         lease: String,
+    },
+    /// Return the keyboard from a second terminal after the AGY role tools are listed.
+    ReturnKeyboard {
+        #[arg(long)]
+        session: String,
     },
     Resize {
         #[arg(long)]
@@ -734,6 +744,14 @@ struct RoleArgs {
 
 #[derive(Debug, Subcommand)]
 enum RoleCommand {
+    /// Serve the authenticated role operations over local MCP stdio.
+    #[command(hide = true)]
+    Mcp {
+        #[arg(long = "tool")]
+        tools: Vec<String>,
+        #[arg(long)]
+        for_role: Option<String>,
+    },
     Context {
         #[arg(long, conflicts_with = "page")]
         index: bool,
@@ -1199,6 +1217,9 @@ pub async fn run(cli: Cli) -> Result<()> {
             .await
         }
         Command::Hook(args) => run_hook(args).await,
+        Command::InternalAgyHook { connection } => {
+            crate::providers::agy_launch::run_hook(&connection).await
+        }
         Command::InternalLaunch(args) => run_internal_launch(args),
         Command::UnixConnectProbe(args) => run_unix_connect_probe(args).await,
     }
@@ -1692,6 +1713,9 @@ async fn run_capability(args: CapabilityArgs) -> Result<()> {
                 lease,
             }
         }
+        CapabilityCommand::ReturnKeyboard { session } => {
+            return return_role_keyboard(&paths, &session).await;
+        }
         CapabilityCommand::Resize {
             session,
             lease,
@@ -1911,6 +1935,62 @@ fn terminal_size() -> Option<(u16, u16)> {
 }
 
 const ATTACHMENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn return_role_keyboard(paths: &InstancePaths, session: &str) -> Result<()> {
+    let record = control::request(
+        &paths.control_socket,
+        &ControlRequest::CapabilityInspect {
+            session_id: session.to_owned(),
+        },
+    )
+    .await?
+    .result;
+    match record["role_tool_inventory"].as_str() {
+        Some("keyboard_returned") => {
+            println!("LLMRelay already has keyboard control.");
+            return Ok(());
+        }
+        Some("listed") => {}
+        _ => bail!(
+            "Open /mcp in the running role terminal and wait for its LLMRelay tools to appear."
+        ),
+    }
+    let binding: AttachmentBinding = serde_json::from_value(serde_json::json!({
+        "session_id":session, "role_generation_id":record["role_generation_id"],
+        "transcript_epoch":record["transcript_epoch"], "process":record["process_identity"],
+    }))?;
+    let mut connection = control::ControlConnection::connect_for_kind(
+        &paths.control_socket,
+        crate::protocol::ClientKind::Attachment,
+    )
+    .await?;
+    // Keep the lease on this connection. An interrupted handback must follow
+    // the ordinary passive detach path and cannot release the role's task.
+    attachment_request(
+        &mut connection,
+        &ControlRequest::Attach {
+            session_id: session.to_owned(),
+            owner_id: format!("return-keyboard-{}", uuid::Uuid::new_v4()),
+            seconds: 30,
+            takeover: true,
+            view_only: false,
+            expected_binding: Some(binding),
+            cmux_route_id: None,
+            cmux_surface_route_id: None,
+            cmux_binding_revision: None,
+        },
+    )
+    .await?;
+    attachment_request(
+        &mut connection,
+        &ControlRequest::AttachmentDetach {
+            return_keyboard: true,
+        },
+    )
+    .await?;
+    println!("Returned keyboard control to LLMRelay.");
+    Ok(())
+}
 
 async fn attachment_request(
     connection: &mut control::ControlConnection,
@@ -2134,7 +2214,10 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
                 let count = read?;
                 match attachment_input_action(&input_bytes[..count], owns_input) {
                     AttachmentInputAction::Detach => {
-                        let _ = attachment_request(&mut connection, &ControlRequest::AttachmentDetach).await;
+                        let request = ControlRequest::AttachmentDetach {
+                            return_keyboard: owns_input && count == 1 && input_bytes[0] == 0x1d,
+                        };
+                        attachment_request(&mut connection, &request).await?;
                         return Ok(());
                     }
                     AttachmentInputAction::Forward => {
@@ -2159,15 +2242,15 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
                 }
             }
             _ = terminate.recv() => {
-                let _ = attachment_request(&mut connection, &ControlRequest::AttachmentDetach).await;
+                let _ = attachment_request(&mut connection, &ControlRequest::AttachmentDetach { return_keyboard: false }).await;
                 return Ok(());
             }
             _ = interrupt.recv() => {
-                let _ = attachment_request(&mut connection, &ControlRequest::AttachmentDetach).await;
+                let _ = attachment_request(&mut connection, &ControlRequest::AttachmentDetach { return_keyboard: false }).await;
                 return Ok(());
             }
             _ = hangup.recv() => {
-                let _ = attachment_request(&mut connection, &ControlRequest::AttachmentDetach).await;
+                let _ = attachment_request(&mut connection, &ControlRequest::AttachmentDetach { return_keyboard: false }).await;
                 return Ok(());
             }
         }
@@ -2190,7 +2273,9 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
                             // replacement.
                             let _ = attachment_request(
                                 &mut connection,
-                                &ControlRequest::AttachmentDetach,
+                                &ControlRequest::AttachmentDetach {
+                                    return_keyboard: false,
+                                },
                             )
                             .await;
                             return Ok(());
@@ -2564,6 +2649,15 @@ async fn run_role(args: RoleArgs) -> Result<()> {
     let credential =
         std::env::var("AGENTICJIRA_ROLE_TOKEN").context("AGENTICJIRA_ROLE_TOKEN is not set")?;
     let operation = match args.command {
+        RoleCommand::Mcp { tools, for_role } => {
+            return crate::providers::agy_role_tools::serve(
+                &socket,
+                &credential,
+                for_role.as_deref(),
+                &tools,
+            )
+            .await;
+        }
         RoleCommand::Context { index: true, .. } => RoleOperation::ContextIndex,
         RoleCommand::Context {
             page: Some(cursor), ..
@@ -2865,7 +2959,7 @@ fn env_path(name: &str) -> Result<PathBuf> {
 mod attach_input_tests {
     use super::{
         attachment_input_action, persistent_cmux_input_authority, AttachmentInputAction, Cli,
-        Command, PersistentCmuxInputAuthority,
+        Command, PersistentCmuxInputAuthority, RoleArgs, RoleCommand,
     };
     use clap::Parser;
 
@@ -2918,6 +3012,25 @@ mod attach_input_tests {
         ));
         std::fs::remove_dir_all(directory)?;
         Ok(())
+    }
+
+    #[test]
+    fn agy_qualification_helper_accepts_expected_role_and_tool_subset() {
+        let cli = Cli::try_parse_from([
+            "llmrelay",
+            "role",
+            "mcp",
+            "--for-role",
+            "implementer",
+            "--tool",
+            "context",
+            "--tool",
+            "report",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Command::Role(RoleArgs {
+            command: RoleCommand::Mcp { tools, for_role }
+        }) if tools == ["context", "report"] && for_role.as_deref() == Some("implementer")));
     }
 
     #[test]

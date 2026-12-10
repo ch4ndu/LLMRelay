@@ -1,3 +1,4 @@
+import { providerLabel } from "../types";
 import { createPortal } from "react-dom";
 import { ErrorNotice, TechnicalDetails } from "./ErrorNotice";
 import { type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -595,7 +596,7 @@ export function ApprovalInbox(
               <strong>{rule.display_family}</strong>
               <small>
                 {roleLabel(rule.role)} ·{" "}
-                {rule.provider === "claude" ? "Claude" : "Codex"} ·{" "}
+                {providerLabel(rule.provider)} ·{" "}
                 {rule.lifetime === "project" ? "whole project" : "one session"}{" "}
                 · used {rule.use_count} time{rule.use_count === 1 ? "" : "s"}
               </small>

@@ -258,3 +258,296 @@ requires its own matching proofs. The result summary SHA-256 is
 The separate isolated Opus 5.5 High Single agent writer
 candidate remains unqualified pending native evidence and independent review.
 The existing qualified 2.1.325 writer and its receipts remain available.
+
+## November 28, 2026 Antigravity read-only conversation feasibility
+
+**Admission remains closed for AGY 1.5.20 on macOS.** A standalone ACP client
+identified as LLMRelay tested `gemini-3.8-flash` at low effort. All repository
+and protected-file challenges used generated contents in disposable directories.
+
+| Check | Observed result |
+| --- | --- |
+| Session lifecycle | The model repeated the same random token on a second turn and after an exact-session resume in a new ACP process. Resume advertised `gemini-4-neon` at high effort. The client reapplied and verified the selected profile before sending the next turn. |
+| Interruption and cleanup | Cancellation after native turn activity returned `cancelled`. The client closed the session and verified that each owned ACP process group had exited. |
+| Default agent | The native edit tool created the marker with the repository as the workspace and with an empty workspace and a separate repository read grant. In each case the client denied the shell permission request and the shell marker remained absent. |
+| Custom reader | A primary agent configured with only `view_file` read the repository marker. No edit or shell call appeared in that turn. In a separate turn its native read tool also returned the random token from a synthetic sibling directory explicitly denied in the fixture settings. Neither read used the advertised ACP client filesystem callback. |
+
+The protected token appeared in both the native tool result and the model reply.
+The tested launch therefore cannot enforce the repository read scope required by
+Conversations. Whether ACP loaded the fixture's settings as its effective
+permission policy remains unresolved. The protected-read result SHA-256 is
+`bfd0c1253e5cdddf49d70576ef6eb435a943e6257e653b2a67adbda7e5919703`.
+The lifecycle result SHA-256 is
+`9556d49908466f4a01ca4cd660f83e2e2fe644a6970c435fec202ffff51eaaf3`.
+
+### November 29 settings lookup
+
+On macOS, AGY 1.5.20 opened
+`$HOME/<gemini-dir>/<app-data-dir>/settings.json` during authenticated ACP
+`session/new` with the same directory flags used in the feasibility test.
+A disposable named pipe supplied valid settings when a reader opened that exact
+path. A separate isolated-home probe with `--cli_dir_name trace-cli` observed
+the lookup at `<app-data-dir>/trace-cli/settings.json` before session startup
+reached the loopback restriction.
+
+Two authenticated sessions with ordinary files tested the saved mode. Both
+reported `default` at startup, one with `agentMode` set to the empty string and
+one with it set to `plan`. Explicitly selecting `plan` through ACP returned
+`plan` in both sessions. Each settings file retained its original value. These
+checks sent zero model prompts and all owned process groups exited.
+
+The fixture settings location is confirmed. The effective permission rules for
+native file tools remain unverified, and the earlier protected-file read still
+blocks admission. The settings trace SHA-256 is
+`b11fe97ce4dec8204b76710807867dc46c1eb4adffb9cf0c545ab3bd11b4ee99`.
+
+### November 29 macOS filesystem isolation
+
+On macOS 26.7.1 (25G241), a disposable host policy allowed a native utility to
+read the repository marker and write provider scratch data. macOS denied a
+sibling-file read and a repository file creation with `Operation not permitted`.
+The policy restricted home, mounted-volume and temporary data reads and allowed
+writes to the disposable provider state and `/dev/null`. Network isolation was
+outside this test.
+
+AGY 1.5.20 initialized ACP under the same policy. Two independent launches
+returned `-32000 Authentication required` on `session/new`. A comparison with
+the same normal home, environment and disposable layout opened and closed a
+session when AGY ran without the host wrapper. No folder-trust request appeared.
+The diagnostics did not identify a specific missing authentication dependency.
+
+No model prompts were sent. The filesystem results cover the standalone
+utilities. An authenticated native file-tool turn, identification of its
+executing process and read-only conversation admission remain unverified.
+All three ACP process groups exited and the fixtures were removed. The verified
+trial index SHA-256 is
+`1e245b49e5d3d34c76b6daba0ce219aeaab7fc8c51cdeecf2b88dc9b451fb5ca`.
+
+### November 29 process-per-session and account inspection
+
+With `--process-per-session`, AGY 1.5.20 spawned a second AGY process.
+Under the tested macOS file policy, `session/new` still returned
+`-32000 Authentication required`. The ordinary comparison opened and closed a
+session. Both launches passed the same filesystem controls and exited.
+
+A second pair used only ACP `initialize` and `session/list` for a fresh
+disposable workspace. The ordinary CLI returned a sessions array. The restricted
+CLI returned the same authentication error. Neither launch created a session,
+sent a prompt or requested folder trust. The result records omit session details.
+These observations support the Providers sign-in check for this release.
+The authentication dependency and confinement of an authenticated native reader
+remain unresolved.
+
+### November 29 saved sign-in and Keychain isolation
+
+AGY 1.5.20 accepted the prompt-free `session/list` check when macOS denied
+repository writes. Blocking reads of regular files under the user's
+`~/Library/Keychains` was sufficient for the same CLI to return
+`-32000 Authentication required`. Denying only directory reads there preserved
+sign-in. In the full filesystem profile, allowing directory reads there while
+keeping regular files protected still returned the authentication error.
+In that run, the repository read and scratch write controls passed. macOS
+denied the fixture sibling read and repository write. Signed-in controls
+passed immediately before and after the comparison. Earlier timeouts were
+inconclusive and are excluded from these conclusions.
+
+These tests used the existing saved sign-in. They do not identify a particular
+Keychain item or file. Broadening a managed agent's access to the user's
+Keychain is outside the conversation policy. Folder trust did not appear.
+
+A separate compatibility check started an ordinary ACP session with a custom
+primary agent and one disposable, separately sandboxed MCP server. AGY sent
+`initialize` and `tools/list` to the server. The session reported model, effort
+and mode options. It returned no effective tool inventory. The client closed
+the session before any model turn. This establishes external tool discovery.
+Enforcing exclusive use of such tools, or qualifying the native tools with a
+separate authenticated runtime, remains open. Each retained trial finished
+with its process group gone. Evidence index SHA-256:
+`adbb72fd6817a87bc677eaf28b19f77bf00293eab5e633b531238a654908af79`.
+
+## December 5, 2026 Antigravity workflow roles
+
+macOS arm64, official AGY 1.5.25, user's existing CLI sign-in. All role inputs
+and filesystem challenges were synthetic. [Account terms and allowed
+integration](SECURITY.md#google-antigravity-accounts-and-workflow-roles).
+
+| Execution path | Observed result |
+| --- | --- |
+| Providers → Check AGY status | A fresh LLMRelay service returned version 1.5.25 and available CLI sign-in. The service only initialized ACP and listed sessions. |
+| Host-restricted ACP | Ordinary sign-in succeeded before and after the restricted checks. When macOS denied regular-file reads in the Keychains directory, AGY requested authentication. The full restricted profile also prevented the fixture sibling read and workspace write. |
+| ACP with a custom agent | A session opened even when the requested agent definition was missing. The response supplied no selected tool inventory. With a native reader explicitly configured, both the control and the `read_file(*)` denial trial returned the workspace marker. |
+| Headless CLI with per-launch settings | The native reader returned the random fixture marker in the control. With `read_file(*)` denied, the same tool returned an error and the marker stayed private. The stream's initial inventory listed the same 60 tools for a zero-tool and a reader-only profile. A missing agent produced a startup error. |
+| Headless writer and read-only settings | The writer edited a source file and AGY rejected its edit to a protected descendant. With all writes denied, AGY rejected both edits. File contents were checked after exit. |
+| Retained headless session | A second process resumed the exact conversation ID and recalled the previous turn's marker. A separate fresh/resume comparison replaced a fixture marker between turns. The freshly allowed read succeeded and the newly denied read on resume failed. The process groups exited. |
+| Direct role command | The real `llmrelay role context --index` reached a synthetic socket in the positive control. From AGY's terminal sandbox the same command could not connect, even with explicit path grants for the binary and socket. |
+| Sandboxed MCP role tool | ACP and headless AGY both invoked an MCP helper that ran the real context command. The fixture listener validated its disposable credential and operation. The ACP peer descended from the launched AGY process. The headless model returned the listener's marker with native command, file and URL tools denied by per-launch settings. This check used a fixture listener, outside the production supervisor and task database. |
+| Native folder trust | The first launch stopped at AGY's trust prompt. After the user trusted that exact folder in AGY, a new terminal session answered a synthetic prompt without asking again. |
+| Interactive role tools | Fresh terminal turns in plan and ordinary mode did not reach the fixture listener. Eager tool declarations and an initial task passed via `--prompt-interactive` did not resolve this. Opening AGY's `/mcp` panel showed the connected helper. After leaving the panel, a turn fetched a random marker and reported it through the built LLMRelay helper. |
+| Fresh and retained interactive role | The rebuilt helper advertised the Explorer tools. Both the fresh turn and an exact-conversation-ID resume called `context_index` and `report`. Each process had a different disposable credential and marker. The listener verified both requests from each turn. The CLI reported the same conversation ID and workspace on resume. |
+| Native turn events | A fresh conversation emitted `SessionStart`. The resumed process did not. In both turns, `PreInvocation` repeated the same user input for each model call with successive invocation numbers, followed by `Stop`. Counting each model call as a user submission would overcount turns. |
+| Native report evidence | An interactive reader fetched its task index, read the file named by the listener from a second checkout, and reported the file's value. AGY emitted matching before/after tool IDs and its report arguments matched the listener's report. The tool hook delegated to AGY's normal permission policy. |
+| Interactive reader and writer with global hooks configured | Both roles started with normal CLI sign-in. Only the LLMRelay MCP server received the disposable role credential. Both roles read a synthetic file in a separate checkout and reported its random content. The reader left both edit targets unchanged. The writer edited its assigned file and left the protected file unchanged. The checkout was outside the AGY workspace and was not added as a configuration source. |
+| Hook file access on macOS | A fixture startup hook opened both test files for writing under the same process restrictions as AGY. macOS denied both opens for the reader and allowed only the assigned file for the writer. This covers those paths. An attempted native edit without a matching completion event does not by itself identify a permission decision. |
+| Deferred first task | A neutral terminal message reached the native `PreInvocation` hook in a fresh session and on exact-ID resume. The hook checked the conversation ID on resume and supplied the synthetic task with `injectSteps` on invocation zero. Both turns fetched and reported the new challenge. |
+| Isolated conversation storage | When personal conversation storage was read-only, a resume opened a different conversation. Reserving an empty conversation through ACP and allowing writes to its database and SQLite sidecars let the interactive CLI return to the reserved ID. A reader and a writer completed synthetic turns under this policy. |
+| LLMRelay supervisor and database | A managed Plan Reviewer fixture started the real stdio helper and negotiated its role catalog. The helper submitted a structured report through the real role socket. Operator inspection reported the helper disconnected after exit. A different managed executable could not record the helper's tool listing. This service fixture did not run the AGY model. |
+
+These results apply to the named launch modes. Runtime activation still needs
+a production role session, generation-bound reports and phase actions, and
+the checkout permissions promised by each role. A Single agent writer has
+its own admission contract. Interactive Conversations have a separate policy.
+
+The internal `llmrelay role mcp` helper exposes the task operations named by
+its launcher's `--tool` arguments. Each call uses the existing authenticated
+role socket. Native hook events, permission decisions and human controls are
+outside its tool catalog. In a real headless turn the built helper exposed
+only `context_index` and `report`. AGY fetched a random marker from a fixture
+listener and submitted it in a typed role report. The listener verified both
+requests and the report body. Provider sign-in remained with AGY.
+
+With no arguments the helper reads its role from the authenticated live
+session during MCP initialization. This reads no task or conversation content.
+`--for-role` checks an expected role. A stale credential or a role mismatch
+fails the connection. The four TRIP
+reader roles get paged context and reporting. The Implementer also gets lane
+yield. The Manager gets guidance, setup, checks, lane and transition
+operations. Single agent gets whole task context and reporting. The role
+socket enforces the active credential, role, generation and task state.
+
+After the full catalog is written, the helper registers its executable and
+process generation with the supervisor. Its task tools open only after the
+operator explicitly returns a live keyboard lease for that invocation.
+A new helper or keyboard acquisition requires a new handback. Disconnect,
+terminal EOF and lease expiry cannot open the tools. Operator inspection
+(`llmrelay capability inspect --session <id>`) reports `listed`,
+`keyboard_returned` or `disconnected`. A service test observed the refusal,
+operator handback and subsequent Plan Reviewer report against SQLite.
+
+Qualification can combine `--for-role` with repeated `--tool` arguments.
+The helper checks the attached role and lists the requested tools. For
+managed AGY sessions the supervisor checks this list against the tools
+reserved for that run. The `report_functional` tool accepts the typed
+functional-v2 observation through the existing report validator.
+
+AGY 1.5.25 needs an attended `/mcp` step on fresh and resumed terminals.
+The qualification launcher reserves a conversation before starting the terminal.
+After explicit keyboard handback it sends a neutral marker. Its native hook
+releases the task only for the reserved conversation and the listed role helper.
+A real Plan Reviewer passed the managed folder-trust screen. AGY reported
+that the protected global settings file could not be saved, then returned to
+its prompt. The terminal exited before the role helper listed its tools.
+LLMRelay recorded zero reports on that first run. On the next managed run the
+operator opened `/mcp` and confirmed the tools. When the keyboard shortcut did
+not register, the local control CLI took over and released the input lease.
+AGY requested the paged context index. LLMRelay rejected it because isolated
+qualification requires the direct context operation. The report call succeeded.
+The qualification helper now advertises the direct context tool for isolated
+runs. Ordinary TRIP tasks use paged context. LLMRelay stored one `capability_observed` result for cell L01 and recorded the
+corresponding native tool callbacks. This exercised the isolated capability
+launcher. In later model invocations AGY reported the exact released prompt as its
+last user input. The host now checks that observation separately from prompt
+release. Native tool completion, file contents and same-session recall still
+need independent verification for ordinary workflow dispatch.
+After AGY reported fully idle, the operator interrupt ended the process group
+and revoked its role credential. LLMRelay refused a resume of that stopped
+generation. A retained-session test needs a normal CLI exit or a workflow
+stop that grants continuation authority.
+The current LLMRelay store also requires a new invocation boundary on resume
+and separate evidence for an accepted user turn. A repeated model invocation
+cannot safely stand in for either event. [Google's MCP manager](https://antigravity.google/docs/mcp/#interactive-mcp-manager)
+and [hook event definitions](https://antigravity.google/docs/hooks/).
+
+In an isolated Implementer run on AGY 1.5.25, the native reader opened a
+fixture file and the native writer copied its challenge into a second file.
+The saved bytes matched, including the trailing newline. The authenticated
+role report returned the same challenge for cell L05. After AGY reported
+idle, a normal CLI exit preserved the session credential. The host then
+refused resume because it had recorded the Implementer's phase as plan
+review. New validation attempts now record the role's actual phase. A host
+regression test covers recovery of an older validation attempt with the
+previous phase value. The first-turn result does not establish native recall
+after resume or qualify the independent Single agent writer.
+
+On December 6, the corrected Implementer completed both turns in one native
+AGY 1.5.25 conversation (`gemini-4-neon-high`, high effort). On the fresh
+turn the authenticated context, file read, file write and report all completed.
+The copied bytes and reported challenge matched the source. After a normal
+CLI exit, LLMRelay resumed the same native conversation in a new invocation.
+The report was the only tool the resumed writer used, and it returned the
+original challenge. Both invocations accepted the released task and exited
+with a quiescent process group. AGY requested folder trust on each invocation.
+This verifies retained recall for an isolated Implementer. Project Setup and
+ordinary project dispatch have their own evidence requirements below.
+
+The Project Setup Manager also completed discovery on a disposable project
+through the app's normal setup command. Its first turn used authenticated
+context and setup file reading, then exited without reporting. It resumed the
+same AGY conversation and submitted one accepted setup proposal. Project
+Setup reused the Manager result when authorizing the five delegated role
+checks for this project.
+
+The Final Verifier reported from a single fresh invocation. Explorer, Plan
+Reviewer and Code Reviewer each reported after resuming the same conversation.
+Project Setup accepted all four profile reports. In the Implementer's first
+check, AGY resolved the relative probe filename under its session folder.
+The role hook denied the write, and the host rejected the report because
+the assigned worktree contained no matching file. With the absolute path
+in the setup prompt, the Implementer wrote the exact bytes on its fresh
+turn and submitted the accepted report on resume. The app reused the five
+other role results, finalized the installation and activated the disposable
+project. Ordinary runtime verification is a separate step.
+
+On December 7, LLMRelay published functional runtime proof for all six roles on
+the disposable project using AGY 1.5.25 and `gemini-4-neon-high` at high
+effort. The five retained roles read the file challenge, exited, and reported
+the original challenge on resume. The Implementer also wrote the expected
+bytes. The Final Verifier read and reported on a fresh invocation. Each
+accepted report matched its native tool event. These checks qualify the
+project’s role profiles for isolated worktree dispatch.
+
+### December 7, 2026 Antigravity Single agent writer
+
+The independent Single agent writer completed a fresh turn and retained
+resume on the same CLI, model and effort in an isolated worktree. It wrote a
+nonce, then recalled it after the host removed the first file. Its second
+turn used the new credential and submitted an authenticated `result_ready`
+report bound to the current epoch. The two native runs ended with verified
+process-group quiescence. A separate host check rebuilt the native launch
+policy for the same disposable worktree. macOS allowed the worktree control
+and denied reads and writes to the original repository, Git common directory
+and service sentinels. It allowed reading and denied writing to the generated
+hook and MCP configuration. Those files matched the live configuration after
+normalizing the new session ID. Independent review accepted this exact isolated writer on macOS, with
+effective binding `37fcafea96b54f6201e82853aac84c46934f6e3304220118ece68ead1933cb5b`.
+Each project still requires profile admission and activation. The raw writer evidence has SHA-256
+`7fe8805c13f4bf2b04b0f88751086f4380d4fcc97b1001d2abccbb37aff52e2d`.
+
+With the promoted writer, a new disposable project completed profile probing
+and activation through the app. An ordinary task then asked the writer to find
+and revise an existing greeting without naming its path. Its authenticated
+report reached human review. Both the frozen candidate manifest and Git showed
+only `library/greeting.txt` changed. The candidate contained exactly
+`Welcome aboard.` and one newline. The source checkout retained its original
+bytes and commit. A human acceptance action is still available on that result.
+
+On a separate ordinary TRIP ticket, the Manager submitted a bounded plan,
+the Plan Reviewer approved it, the Implementer submitted the one-file
+candidate, and the Code Reviewer approved it. The app stopped at Checks because
+the approved plan contained no verification command. Its candidate was
+retained. The project then activated an exact-byte check and passed runtime
+admission for all six TRIP roles under the revised configuration.
+
+On the linked attempt for `AJ-62697FB0`, the Plan Reviewer approved the revised
+plan. The user approved the plan, authorized implementation, and then allowed
+`focused_1` to run once on the reviewed candidate. The check confirmed that
+`trip-summary.txt` contained exactly `Local trip verified` and one newline.
+The Code Reviewer and the fresh Final Verifier approved the same candidate.
+The Manager reported `handoff_ready`, and the ticket reached **Your review**.
+Human acceptance is pending. The Manager recorded that this single-file task
+did not require an Explorer at either decision point. Explorer's live evidence
+comes from project setup and runtime verification.
+
+During handoff, AGY reported an individual quota limit. Its native Stop hook
+reported `ERROR` while the CLI remained open. The Manager completed handoff
+after the reported reset. On resume, AGY redrew the earlier quota message
+before making a successful tool call.

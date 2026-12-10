@@ -168,7 +168,10 @@ pub enum ControlRequest {
         rows: u16,
         cols: u16,
     },
-    AttachmentDetach,
+    AttachmentDetach {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        return_keyboard: bool,
+    },
     CapabilityInterrupt {
         session_id: String,
     },
@@ -1203,6 +1206,19 @@ fn dispatch(
             let mut record = app.store.session_json(&session_id)?;
             record["process_group_members"] =
                 serde_json::to_value(app.supervisor.process_group_members(&session_id)?)?;
+            let inventory = app.supervisor.role_tool_inventory_status(&session_id)?;
+            if let Some(status) = inventory {
+                record["role_tool_inventory"] = status.into();
+            }
+            if record["provider"] == "agy" {
+                let epoch = record["transcript_epoch"]
+                    .as_str()
+                    .context("Missing AGY transcript epoch")?;
+                record["agy_startup"] = app
+                    .supervisor
+                    .inspect_agy_startup(&session_id, epoch, inventory)?
+                    .into();
+            }
             ControlResponse::success(record)
         }
         ControlRequest::CapabilityTranscript {
@@ -1262,7 +1278,8 @@ fn dispatch(
             ControlResponse::success(serde_json::json!({"written": bytes.len()}))
         }
         ControlRequest::CapabilityReleaseInput { session_id, lease } => {
-            app.supervisor.release_input(&session_id, &lease)?;
+            let binding = app.supervisor.establish_attachment(&session_id)?;
+            app.supervisor.return_operator_input(&binding, &lease)?;
             ControlResponse::success(serde_json::json!({"released": true}))
         }
         ControlRequest::CapabilityResize {
@@ -1537,6 +1554,17 @@ fn dispatch(
                 ));
             }
             if directive.desired_input_state == "view_only" {
+                if directive.applied_revision != directive.desired_revision
+                    && directive.actual_input_state == "control"
+                {
+                    if let Ok((binding, lease)) = connection.lease() {
+                        if app.supervisor.return_operator_input(binding, lease).is_ok() {
+                            if let Some(attachment) = connection.attachment.as_mut() {
+                                attachment.lease = None;
+                            }
+                        }
+                    }
+                }
                 clear_connection_lease(app, connection);
                 if directive.applied_revision != directive.desired_revision
                     || directive.actual_input_state != "view_only"
@@ -1718,7 +1746,14 @@ fn dispatch(
                 serde_json::json!({"rows":rows,"cols":cols,"authority":"authenticated_human_control"}),
             )
         }
-        ControlRequest::AttachmentDetach => {
+        ControlRequest::AttachmentDetach { return_keyboard } => {
+            if return_keyboard {
+                let (binding, lease) = connection.lease()?;
+                app.supervisor.return_operator_input(binding, lease)?;
+                if let Some(attachment) = connection.attachment.as_mut() {
+                    attachment.lease = None;
+                }
+            }
             connection.release_attachment(app);
             ControlResponse::success(serde_json::json!({"detached":true,"provider_stopped":false}))
         }
@@ -1865,7 +1900,7 @@ fn control_request_allowed(kind: ClientKind, request: &ControlRequest) -> bool {
                 | ControlRequest::AttachmentControlSync
                 | ControlRequest::AttachmentSendInput { .. }
                 | ControlRequest::AttachmentResize { .. }
-                | ControlRequest::AttachmentDetach
+                | ControlRequest::AttachmentDetach { .. }
                 | ControlRequest::CmuxAttachmentFailed { .. }
                 | ControlRequest::CmuxSessionSurfaceFailed { .. }
         )
@@ -1879,7 +1914,7 @@ fn blocking_control_request(request: &ControlRequest) -> bool {
         | ControlRequest::AttachmentControlSync
         | ControlRequest::AttachmentSendInput { .. }
         | ControlRequest::AttachmentResize { .. }
-        | ControlRequest::AttachmentDetach => false,
+        | ControlRequest::AttachmentDetach { .. } => false,
         ControlRequest::Status
         | ControlRequest::AttentionSnapshot
         | ControlRequest::OpenDashboard { .. }
@@ -2258,7 +2293,9 @@ mod tests {
                 data_base64: "eA==".into(),
             },
             ControlRequest::AttachmentResize { rows: 24, cols: 80 },
-            ControlRequest::AttachmentDetach,
+            ControlRequest::AttachmentDetach {
+                return_keyboard: false,
+            },
         ];
         assert!(requests.iter().all(|request| {
             !blocking_control_request(request)
@@ -2678,7 +2715,9 @@ mod tests {
         );
 
         let detached = dispatch(
-            ControlRequest::AttachmentDetach,
+            ControlRequest::AttachmentDetach {
+                return_keyboard: false,
+            },
             &app,
             &shutdown,
             &serde_json::json!({}),

@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "provider": "agy",
+  "pack_id": "llmrelay-agy-policies",
+  "pack_revision": "2",
+  "description": "Antigravity isolated Single agent writer.",
+  "selectors": [
+    {
+      "predicate_id": "agy-1.5.25-writer",
+      "exact_version": "1.5.25",
+      "contracts": [
+        {
+          "mode": "single_agent_writer",
+          "contract_id": "agy-single-agent-writer-1-5-25",
+          "contract_revision": "agy-single-agent-writer-v1",
+          "authority": "workspace_write",
+          "session_contract": "retained",
+          "launch_revision": "llmrelay-agy-single-agent-launch-v1",
+          "native_policy_revision": "agy-single-agent-writer-v1",
+          "credential_revision": "llmrelay-single-agent-credential-v1",
+          "evidence_revision": "llmrelay-single-agent-proof-v1",
+          "required_evidence": [
+            "exact_native_policy",
+            "hook_trust",
+            "local_credential",
+            "single_agent_capability_proof"
+          ],
+          "qualification": {
+            "state": "qualified",
+            "evidence_reference": "docs/provider-qualification-20261011.md#december-7-2026-antigravity-single-agent-writer"
+          }
+        }
+      ]
+    }
+  ]
+}

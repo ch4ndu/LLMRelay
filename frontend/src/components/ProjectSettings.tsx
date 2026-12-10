@@ -1,3 +1,4 @@
+import { isWorkflowProvider, providerLabel } from "../types";
 import { ErrorNotice, TechnicalDetails } from "./ErrorNotice";
 import { useEffect, useRef, useState } from "react";
 import { ApiError, command, legacyImport, operation, operationId, recoveryJournalChanged } from "../api";
@@ -15,7 +16,7 @@ import type {
   Task,
   TripSetupState,
   TripVerificationCheck,
-  ValidationProvider,
+  Provider,
   WorkflowCommand,
   WorkflowFamily,
 } from "../types";
@@ -364,7 +365,7 @@ type ProfileDraft = {
   purpose?: ProfilePurpose;
   profile?: AgentProfile;
   display_name: string;
-  provider: ValidationProvider;
+  provider: Provider;
   model: string;
   effort: string;
   instructions_text: string;
@@ -420,7 +421,7 @@ const storedProfileCreation = (
     field(value, "project_id") !== projectId ||
     field(value, "profile_id") !== null || field(value, "expected_version") !== null ||
     typeof display_name !== "string" ||
-    (provider !== "codex" && provider !== "claude") ||
+    !isWorkflowProvider(provider) ||
     typeof model !== "string" || typeof effort !== "string" ||
     typeof instructions_text !== "string" || (purpose !== undefined && purpose !== "workspace_writer" && purpose !== "repository_reader" && purpose !== "repository_reviewer")
   ) return undefined;
@@ -535,11 +536,12 @@ function AgentProfileEditor(
           onChange={(event) =>
             setValue({
               ...value,
-              provider: event.target.value === "claude" ? "claude" : "codex",
+              provider: event.target.value as Provider,
             })}
         >
           <option value="codex">Codex</option>
           <option value="claude">Claude</option>
+          <option value="agy">Antigravity (AGY)</option>
         </select>
       </label>
       <ModelSelector
@@ -737,9 +739,7 @@ function SingleAgentProjectSettings(
             {profile.current_revision
               ? (
                 <span>
-                  {profile.current_revision.provider === "claude"
-                    ? "Claude"
-                    : "Codex"} · {profile.current_revision.model} ·{" "}
+                  {providerLabel(profile.current_revision.provider)} · {profile.current_revision.model} ·{" "}
                   {profile.current_revision.effort}
                   {" · "}{(profile.current_revision.purpose ?? "workspace_writer").replaceAll("_", " ")}
                 </span>

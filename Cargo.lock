@@ -29,6 +29,7 @@ dependencies = [
  "fs2",
  "hex",
  "libc",
+ "nix",
  "portable-pty",
  "rusqlite",
  "serde",

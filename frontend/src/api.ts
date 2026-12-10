@@ -1,4 +1,6 @@
+import { isWorkflowProvider } from "./types";
 import type {
+  AgyInstallation,
   DesktopActivation,
   DesktopTarget,
   DiagnosticsRuntimeBinding,
@@ -794,7 +796,7 @@ const currentSnapshot = (state: AppState): AppState => {
       Object.keys(item.roles).length === 6 &&
       ["manager", "explorer", "plan_reviewer", "implementer", "code_reviewer", "final_verifier"].every((role) => {
         const config = field(item.roles, role);
-        return ["codex", "claude"].includes(String(field(config, "provider"))) &&
+        return isWorkflowProvider(field(config, "provider")) &&
           typeof field(config, "model") === "string" &&
           typeof field(config, "effort") === "string";
       })
@@ -1045,6 +1047,33 @@ export const getGuidanceReauthorization = async (taskId: string) => {
   }
   return preview;
 };
+
+export async function inspectAgyStartup(session: string, epoch: string, signal: AbortSignal) {
+  const response = await json<unknown>(
+    `/api/providers/agy/sessions/${encodeURIComponent(session)}/${encodeURIComponent(epoch)}/startup`,
+    { signal, cache: "no-store" }, transportTimeouts.read,
+  );
+  const stage = field(response, "stage");
+  if (typeof stage !== "string") throw new Error("Unrecognized AGY session status.");
+  return stage;
+}
+
+export async function inspectAgyInstallation(signal: AbortSignal): Promise<AgyInstallation> {
+  const result = await json<unknown>("/api/providers/agy/installation",
+    { signal, cache: "no-store" }, 20_000);
+  const state = field(result, "state");
+  if (state === "unavailable" || state === "inspection_failed") return { state };
+  const version = field(result, "version");
+  const runtime = field(result, "runtime");
+  const sign_in = field(result, "sign_in");
+  if (state === "installed" && typeof version === "string" && /^[0-9][A-Za-z0-9.+-]{0,95}$/.test(version) &&
+    ((runtime === "unqualified" && sign_in === "unchecked") ||
+      ((runtime === "managed_sign_in_blocked_in_qualification" || runtime === "interactive_role_tools_observed") &&
+        (sign_in === "cli_available" || sign_in === "authentication_required" || sign_in === "undetermined")))) {
+    return { state, version, runtime, sign_in };
+  }
+  throw new Error("The service returned an unfamiliar AGY inspection result. Refresh after updating LLMRelay.");
+}
 
 export const getModelCatalog = (provider: Provider) =>
   json<ModelCatalog>(

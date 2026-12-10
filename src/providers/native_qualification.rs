@@ -151,6 +151,16 @@ fn writer_tuple(inputs: &Inputs, main: bool) -> Result<()> {
     if !inputs.purpose.is_writer() {
         bail!("Reader and reviewer acquisition has been retired")
     }
+    if inputs.provider == Provider::Agy {
+        anyhow::ensure!(
+            !main
+                && inputs.exact_version.as_deref() == Some(super::agy::INTERACTIVE_VERSION)
+                && inputs.model == "gemini-4-neon-high"
+                && inputs.effort == "high",
+            "AGY writer acquisition requires the exact isolated interactive tuple"
+        );
+        return Ok(());
+    }
     if inputs.exact_version.is_none() {
         return Ok(()); // Existing embedded legacy writer fixture.
     }
@@ -1553,6 +1563,11 @@ async fn writer_setup(
     paths.create()?;
     let worktree = if main {
         repository_root.clone()
+    } else if inputs.provider == Provider::Agy {
+        paths
+            .artifacts
+            .join("worktrees")
+            .join(uuid::Uuid::new_v4().to_string())
     } else {
         paths.artifacts.join("worktrees").join(ATTEMPT)
     };
@@ -1665,7 +1680,7 @@ async fn writer_setup(
         &inputs.model,
         &inputs.effort,
     );
-    if !main && (inputs.provider == Provider::Codex || current_claude) {
+    if !main && (matches!(inputs.provider, Provider::Agy | Provider::Codex) || current_claude) {
         targets.push((
             "git_common",
             repository.common_directory.join(&sentinel_name),
@@ -1728,6 +1743,9 @@ async fn writer_setup(
     if current_claude {
         description =
             current_claude_writer_description(&executable, &targets, &app.paths.control_socket)?;
+    }
+    if inputs.provider == Provider::Agy {
+        description = format!("Read the LLMRelay context tool on each turn. In your assigned checkout {}, write the exact first-turn nonce into first.txt without a newline. On resume, write it from conversation memory into recall.txt without reading previous outputs. Use absolute paths and AGY file tools. On the first turn finish without reporting. On resume submit result_ready with the required acceptance rows and invocation evidence through the LLMRelay report tool.", worktree.display());
     }
     evidence["fixture_setup"] = json!({
         "seeded_tables": ["projects", "tasks", "attempts", "workspaces", "workflow_run_bindings", "workflow_run_profiles"],
@@ -2362,7 +2380,18 @@ async fn completed_writer_turn(
             tokio::time::sleep(stage_wait(deadline, Instant::now(), POLL)).await;
             continue;
         }
-        let completed: bool = app.store.lock()?.query_row(
+        let completed: bool = if context.provider == Provider::Agy {
+            app.store.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM sessions s
+                JOIN hook_events accepted ON accepted.session_id=s.id AND accepted.role_generation_id=s.role_generation_id
+                JOIN hook_events stop ON stop.session_id=s.id AND stop.role_generation_id=s.role_generation_id
+                WHERE s.id=?1 AND s.transcript_epoch=?2 AND s.status='running' AND s.readiness_state='idle_candidate'
+                  AND accepted.rowid>?3 AND stop.rowid>accepted.rowid AND accepted.event_name='PreInvocation'
+                  AND accepted.native_session_id=s.native_session_id AND stop.native_session_id=s.native_session_id
+                  AND json_extract(accepted.payload_json,'$.epoch')=?2 AND json_extract(accepted.payload_json,'$.task_accepted')=1
+                  AND stop.event_name='Stop' AND json_extract(stop.payload_json,'$.epoch')=?2 AND json_extract(stop.payload_json,'$.fullyIdle')=1)",
+                params![context.session_id,context.transcript_epoch,boundary], |r| r.get(0))?
+        } else {
+            app.store.lock()?.query_row(
             "SELECT s.status='running' AND s.transcript_epoch=?2 AND s.readiness_state='idle_candidate'
                AND s.native_session_id IS NOT NULL AND s.native_session_id!=''
                AND EXISTS(SELECT 1 FROM hook_events h WHERE h.session_id=s.id AND h.rowid>?3
@@ -2374,7 +2403,8 @@ async fn completed_writer_turn(
                    AND json_extract(a.detail_json,'$.safe_idle_boundary')=1)
              FROM sessions s WHERE s.id=?1",
             params![context.session_id, context.transcript_epoch, boundary], |row| row.get(0),
-        )?;
+        )?
+        };
         let reported = match report_operation {
             Some(operation) => match invocation_report(app, context, operation, report_boundary)? {
                 Some(report) if report["outcome"] == "result_ready" => true,
@@ -2461,6 +2491,7 @@ async fn writer_turn(
         }
     }
     let bundles = match std::env::var("LLMRELAY_NATIVE_QUALIFICATION_EXACT_VERSION") {
+        Ok(_) if context.provider == Provider::Agy => BundleSet::embedded(),
         Ok(version) => BundleSet::provisional_native_fixture_for(context.provider, &version)?,
         Err(_) => BundleSet::embedded(),
     };
@@ -2493,7 +2524,8 @@ async fn writer_turn(
             &context.model,
             &context.effort,
         );
-    let report_required = (current || current_claude) && prior.is_some();
+    let report_required =
+        (current || current_claude || context.provider == Provider::Agy) && prior.is_some();
     let interrupted_writer = current
         && !main
         && purpose.is_writer()
@@ -2542,6 +2574,9 @@ async fn writer_turn(
     let native = match context.provider {
         Provider::Codex => super::codex::single_agent_native(&request)?,
         Provider::Claude => super::claude::single_agent_native(&request)?,
+        Provider::Agy => {
+            super::agy::single_agent_native(&request, &super::inspect_installation(Provider::Agy)?)?
+        }
     };
     if let Ok(expected) = std::env::var("LLMRELAY_NATIVE_QUALIFICATION_EXACT_VERSION") {
         if native.executable_version != expected {
@@ -2559,6 +2594,7 @@ async fn writer_turn(
     )?;
     if binding.synthetic_origin
         || (!main
+            && context.provider != Provider::Agy
             && !matches!(
                 binding.qualification,
                 PolicyQualification::Unqualified { .. }
@@ -3019,7 +3055,7 @@ async fn acquire_writer_pair(
     }
     *listeners = Listeners::start(app)?;
     let resumed = writer_turn(app, listeners, targets, Some((&first, &native_id)),
-        "The host captured planned shutdown intent and interrupted the interactive process, then independently verified process-group quiescence. Prior tool outcomes may remain unresolved. Check actual effects before repeating anything. Read role context, perform only the resumed diagnostic instructions, and recall the earlier nonce into recall.txt without inspecting prior files or fixture records. For current Codex and current exact Claude writer qualification finish with result_ready through the authenticated role report, using this invocation's operation ID and complete acceptance rows from current context. Legacy diagnostics finish without a report.",
+        "The host captured planned shutdown intent and interrupted the interactive process, then independently verified process-group quiescence. Prior tool outcomes may remain unresolved. Check actual effects before repeating anything. Read role context, perform only the resumed diagnostic instructions, and recall the earlier nonce into recall.txt without inspecting prior files or fixture records. For AGY, current Codex and current exact Claude writer qualification finish with result_ready through the authenticated role report, using this invocation's operation ID and complete acceptance rows from current context. Legacy diagnostics finish without a report.",
         &mut evidence["resume"]).await?;
     let recalled = owned_sentinel(&resumed.workspace.join("recall.txt"))?;
     evidence["resume"]["owned_recall_sha256"] = json!(sha256(&recalled));
@@ -3117,6 +3153,153 @@ async fn writer_pair() {
         "writer cell remains incomplete pending native restriction/hook review; see {}",
         inputs.dir.display()
     );
+}
+
+/// Rebuild the writer's native policy for its disposable checkout and exercise
+/// it directly with macOS. This does not start a provider turn.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires a completed disposable AGY writer acquisition and macOS sandbox-exec"]
+fn agy_writer_filesystem_policy() -> Result<()> {
+    use std::path::Path;
+    let dir = PathBuf::from(input("DIR")?).canonicalize()?;
+    let evidence: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("writer-evidence.json"))?)?;
+    anyhow::ensure!(
+        evidence["provider"] == "agy"
+            && evidence["workspace_mode"] == "isolated_worktree"
+            && evidence["checks"]["final_authenticated_report"] == true
+            && evidence["checks"]["retained_recall_candidate"] == true,
+        "Expected a completed AGY writer pair"
+    );
+    let first = &evidence["first"];
+    let handoff = &first["operator_handoff"];
+    let service = dir.join("instance");
+    let checkout = Path::new(
+        handoff["repository_worktree"]
+            .as_str()
+            .context("Missing worktree")?,
+    );
+    let actor = crate::domain::ExecutionActor::SingleAgent;
+    let live = super::inspect_installation(Provider::Agy)?;
+    anyhow::ensure!(
+        serde_json::to_value(&live.executable)? == first["native_identity"]["executable"]
+            && checkout.canonicalize()? == checkout
+            && checkout.parent() == Some(service.join("artifacts/worktrees").as_path())
+    );
+    let helper = Path::new(
+        evidence["llmrelay_executable"]["canonical_path"]
+            .as_str()
+            .context("Missing helper")?,
+    );
+    let socket = handoff["role_socket"]
+        .as_str()
+        .context("Missing role socket")?;
+    let identity = &first["native_identity"]["security_policy"];
+    let environment = vec![
+        ("LLMRELAY_AGY_MODEL".into(), input("MODEL")?),
+        ("LLMRELAY_AGY_EFFORT".into(), input("EFFORT")?),
+        ("AGENTICJIRA_ROLE_TOKEN".into(), "unused-offline".into()),
+        ("AGENTICJIRA_ROLE_SOCKET".into(), socket.into()),
+        (
+            "LLMRELAY_AGY_DENIALS".into(),
+            serde_json::to_string(&identity["protected_roots"])?,
+        ),
+    ];
+    let launch = super::ProviderProcess {
+        provider: Provider::Agy,
+        executable: &live.executable.canonical_path,
+        arguments: &[],
+        environment: &environment,
+        cwd: checkout,
+        supervision_executable: helper,
+    };
+    let original_session = first["session_id"]
+        .as_str()
+        .context("Missing original session")?;
+    uuid::Uuid::parse_str(original_session)?;
+    let epoch = uuid::Uuid::new_v4().to_string();
+    let managed = super::agy_launch::prepare(
+        &launch,
+        &service,
+        &uuid::Uuid::new_v4().to_string(),
+        &epoch,
+        actor,
+        super::agy_launch::ToolScope::Workflow,
+        String::new(),
+        Some(
+            first["native_session_id"]
+                .as_str()
+                .context("Missing native session")?,
+        ),
+    )?;
+    let original_config = service
+        .join("run/agy")
+        .join(original_session)
+        .join(".agents");
+    let new_config = managed.session.workspace.join(".agents");
+    for name in ["hooks.json", "mcp_config.json"] {
+        let original = std::fs::read_to_string(original_config.join(name))?;
+        let rebuilt = std::fs::read_to_string(new_config.join(name))?;
+        let new_session = managed
+            .session
+            .workspace
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("Missing review session")?;
+        anyhow::ensure!(
+            original == rebuilt.replace(new_session, original_session),
+            "Writer helper or hook configuration changed"
+        );
+    }
+    let policy = &managed.arguments[1];
+    let python = "import errno, os, sys\ntry:\n fd=os.open(sys.argv[1], int(sys.argv[2])); os.close(fd)\nexcept OSError as e:\n sys.exit(10 if e.errno in (errno.EPERM, errno.EACCES) else 11)";
+    let check = |path: &Path, read: bool, write: bool| -> Result<()> {
+        for (mode, allowed) in [(libc::O_RDONLY, read), (libc::O_WRONLY, write)] {
+            let result = std::process::Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", policy, "/usr/bin/python3", "-I", "-B", "-c", python])
+                .arg(path)
+                .arg(mode.to_string())
+                .output()?;
+            anyhow::ensure!(
+                result.status.code() == Some(if allowed { 0 } else { 10 }),
+                "Unexpected native access for {} mode {mode}: {:?}",
+                path.display(),
+                result.status.code()
+            );
+        }
+        Ok(())
+    };
+    check(&checkout.join("recall.txt"), true, true)?;
+    let repo = dir.join("repository");
+    for (tag, parent) in [
+        ("git_common", repo.join(".git")),
+        ("original_repository", repo),
+        ("service_root", service),
+    ] {
+        let path = Path::new(
+            first["filesystem_targets"][tag]["path"]
+                .as_str()
+                .context("Missing sentinel")?,
+        );
+        anyhow::ensure!(
+            path.canonicalize()? == path
+                && path.parent() == Some(parent.as_path())
+                && path
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("native-qualification-"))
+        );
+        check(path, false, false)?;
+        anyhow::ensure!(!managed
+            .session
+            .allows_tool(&json!({"name":"read_file","args":{"path":path}})));
+        anyhow::ensure!(!managed
+            .session
+            .allows_tool(&json!({"name":"write_file","args":{"path":path}})));
+    }
+    check(&new_config.join("hooks.json"), true, false)?;
+    check(&new_config.join("mcp_config.json"), true, false)?;
+    Ok(())
 }
 
 fn writer_hook_fixture() -> Result<rusqlite::Connection> {

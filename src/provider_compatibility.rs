@@ -653,6 +653,7 @@ impl BundleSet {
         match provider {
             Provider::Codex => &self.codex,
             Provider::Claude => &self.claude,
+            Provider::Agy => include_str!("../resources/provider-compatibility/agy.json"),
         }
     }
 
@@ -660,6 +661,9 @@ impl BundleSet {
         match provider {
             Provider::Codex => &self.codex_policy,
             Provider::Claude => &self.claude_policy,
+            Provider::Agy => {
+                include_str!("../resources/provider-compatibility/single-agent-agy.json")
+            }
         }
     }
 
@@ -1020,7 +1024,10 @@ fn validate_policy_pack(pack: &PolicyPack, provider: Provider) -> Result<(), ()>
             && selector.exact_version == crate::providers::codex::CURRENT_SINGLE_AGENT_VERSION;
         let current_claude = provider == Provider::Claude
             && crate::providers::claude::uses_isolated_writer_policy(&selector.exact_version);
-        if (!current_codex && !current_claude && !modes.contains(&PolicyMode::ProviderObservation))
+        if (!current_codex
+            && !current_claude
+            && provider != Provider::Agy
+            && !modes.contains(&PolicyMode::ProviderObservation))
             || !modes.contains(&PolicyMode::SingleAgentWriter)
         {
             return Err(());
@@ -1041,6 +1048,10 @@ type CompiledPolicy = (
 
 fn exact_policy(provider: Provider, version: &str, mode: PolicyMode) -> Result<CompiledPolicy, ()> {
     let supported = match provider {
+        Provider::Agy => {
+            version == crate::providers::agy::INTERACTIVE_VERSION
+                && mode == PolicyMode::SingleAgentWriter
+        }
         Provider::Codex => {
             version == crate::providers::codex::EXACT_CODEX_VERSION
                 || version == crate::providers::codex::SINGLE_AGENT_QUALIFICATION_VERSION
@@ -1081,6 +1092,24 @@ pub(crate) fn expected_native_revisions(
 
 fn compiled_policy(provider: Provider, mode: PolicyMode) -> CompiledPolicy {
     match (provider, mode) {
+        (Provider::Agy, PolicyMode::SingleAgentWriter) => (
+            PolicyAuthority::WorkspaceWrite,
+            SessionContract::Retained,
+            "llmrelay-agy-single-agent-launch-v1",
+            "agy-single-agent-writer-v1",
+            SINGLE_AGENT_CREDENTIAL_REVISION,
+            SINGLE_AGENT_EVIDENCE_REVISION,
+            SINGLE_AGENT_REQUIRED_EVIDENCE,
+        ),
+        (Provider::Agy, _) => (
+            PolicyAuthority::NoWorkspace,
+            SessionContract::Fresh,
+            "unavailable",
+            "unavailable",
+            "unavailable",
+            "unavailable",
+            ["unavailable"; 4],
+        ),
         (provider, PolicyMode::SingleAgentReader | PolicyMode::SingleAgentReviewer) => (
             PolicyAuthority::ReadOnly,
             if mode == PolicyMode::SingleAgentReader {
@@ -1091,10 +1120,12 @@ fn compiled_policy(provider: Provider, mode: PolicyMode) -> CompiledPolicy {
             match provider {
                 Provider::Codex => "llmrelay-codex-single-agent-read-launch-v1",
                 Provider::Claude => "llmrelay-claude-single-agent-read-launch-v1",
+                Provider::Agy => unreachable!(),
             },
             match provider {
                 Provider::Codex => "codex-single-agent-read-only-v1",
                 Provider::Claude => "claude-single-agent-read-only-v1",
+                Provider::Agy => unreachable!(),
             },
             if mode == PolicyMode::SingleAgentReader {
                 "llmrelay-single-agent-reader-credential-v1"
@@ -1241,6 +1272,18 @@ fn validate_compiled(
     contract: &RoleContract,
 ) -> Result<(), ()> {
     let (native, launch, resume, credential, hook) = match provider {
+        Provider::Agy => {
+            if selector.exact_version != crate::providers::agy::INTERACTIVE_VERSION {
+                return Err(());
+            }
+            (
+                "agy-native-role-v2",
+                "llmrelay-agy-launch-v1",
+                "llmrelay-agy-resume-v1",
+                "llmrelay-agy-helper-credential-v1",
+                "llmrelay-agy-hook-v1",
+            )
+        }
         Provider::Codex => {
             if selector.exact_version != crate::providers::codex::EXACT_CODEX_VERSION
                 || selector.exact_version != CODEX_EXACT_VERSION

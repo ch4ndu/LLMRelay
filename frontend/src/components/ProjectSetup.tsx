@@ -1,3 +1,4 @@
+import { isWorkflowProvider, providerLabel } from "../types";
 import { terminalGuidance } from "../cmuxRouting";
 import { ErrorNotice, TechnicalDetails } from "./ErrorNotice";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -86,6 +87,16 @@ const builtInAdapters: Record<string, TripAdapter> = {
   llmrelay_claude: {
     kind: "native-agent",
     provider: "claude",
+    capabilities: {
+      read_only: true,
+      workspace_write: true,
+      resume: true,
+      fresh_session: true,
+    },
+  },
+  llmrelay_agy: {
+    kind: "native-agent",
+    provider: "agy",
     capabilities: {
       read_only: true,
       workspace_write: true,
@@ -216,7 +227,7 @@ const nonemptyString = (value: unknown): value is string =>
   typeof value === "string" && value.trim().length > 0;
 const isSetupRole = (value: unknown): value is Role => ROLES.some((role) => value === role);
 const isRoleConfig = (value: unknown) =>
-  ["codex", "claude"].some((provider) => provider === field(value, "provider")) &&
+  isWorkflowProvider(field(value, "provider")) &&
   ["model", "effort"].every((key) => nonemptyString(field(value, key)));
 
 function isSetupProposal(value: unknown): boolean {
@@ -556,7 +567,7 @@ const validProfileDraft = (
   ) return false;
   const contract = fixedContract(role);
   return typeof value.adapter === "string" &&
-    ["", "codex", "claude"].includes(String(value.provider)) &&
+    ["", "codex", "claude", "agy"].includes(String(value.provider)) &&
     typeof value.model === "string" && typeof value.effort === "string" &&
     (value.service_tier === undefined || value.service_tier === null ||
       typeof value.service_tier === "string") &&
@@ -623,7 +634,7 @@ const loadPersistedSetupDraft = (scope: string) => {
       ]) || value.version !== 1 || value.scope !== scope ||
       !validSetupDraft(value.draft) || !isRecord(value.manager) ||
       !hasOnlyKeys(value.manager, ["provider", "model", "effort"]) ||
-      !["", "codex", "claude"].includes(String(value.manager.provider)) ||
+      !["", "codex", "claude", "agy"].includes(String(value.manager.provider)) ||
       typeof value.manager.model !== "string" ||
       typeof value.manager.effort !== "string" ||
       typeof value.editingRevision !== "boolean" ||
@@ -1625,11 +1636,7 @@ export function ProjectSetup({
             return (
               <div key={selection.role}>
                 <strong>
-                  {roleName(selection.role)} · {profile?.provider === "claude"
-                    ? "Claude"
-                    : profile?.provider === "codex"
-                    ? "Codex"
-                    : "not selected"}
+                  {roleName(selection.role)} · {profile?.provider ? providerLabel(profile.provider) : "not selected"}
                 </strong>
                 <p className={passed ? "success" : "hint"}>{message}</p>
                 {selection.compatibility && (trip.readiness !== "ready" &&
@@ -1723,6 +1730,7 @@ export function ProjectSetup({
                 <option value="">Choose provider</option>
                 <option value="codex">Codex</option>
                 <option value="claude">Claude</option>
+                <option value="agy">Antigravity (AGY)</option>
               </select>
             </label>
             <ModelSelector
@@ -1905,6 +1913,7 @@ export function ProjectSetup({
                         <option value="">Choose provider</option>
                         <option value="codex">Codex</option>
                         <option value="claude">Claude</option>
+                        <option value="agy">Antigravity (AGY)</option>
                       </select>
                     </label>
                     <ModelSelector
@@ -2218,6 +2227,7 @@ export function ProjectSetup({
                           <option value="">Choose provider</option>
                           <option value="codex">Codex</option>
                           <option value="claude">Claude</option>
+                          <option value="agy">Antigravity (AGY)</option>
                         </select>
                       </label>
                       <ModelSelector
@@ -2414,8 +2424,7 @@ export function ProjectSetup({
                                     updateProfile(role, {
                                       ...value,
                                       adapter: event.target.value,
-                                      provider: adapter?.provider === "codex" ||
-                                          adapter?.provider === "claude"
+                                      provider: isWorkflowProvider(adapter?.provider)
                                         ? adapter.provider
                                         : "",
                                     });
@@ -2437,9 +2446,7 @@ export function ProjectSetup({
                                           .includes(
                                             String(adapter.kind),
                                           ) &&
-                                        ["codex", "claude"].includes(
-                                          String(adapter.provider),
-                                        ) &&
+                                        isWorkflowProvider(adapter.provider) &&
                                         adapter.capabilities
                                             ?.[requiredAuthority] === true &&
                                         adapter.capabilities

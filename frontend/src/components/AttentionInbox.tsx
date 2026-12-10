@@ -1,3 +1,4 @@
+import { providerLabel } from "../types";
 import { ErrorNotice, TechnicalDetails } from "./ErrorNotice";
 import { useMemo, useState } from "react";
 import { command, operationId } from "../api";
@@ -412,7 +413,7 @@ export function AttentionInbox(
                 key={session.role_generation_id}
                 value={session.role_generation_id}
               >
-                {task.title} · {session.provider === "claude" ? "Claude" : "Codex"}
+                {task.title} · {providerLabel(session.provider)}
               </option>
             ))}
           </select>

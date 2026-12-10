@@ -8,6 +8,7 @@ use std::str::FromStr;
 pub enum Provider {
     Codex,
     Claude,
+    Agy,
 }
 
 impl fmt::Display for Provider {
@@ -15,6 +16,7 @@ impl fmt::Display for Provider {
         f.write_str(match self {
             Self::Codex => "codex",
             Self::Claude => "claude",
+            Self::Agy => "agy",
         })
     }
 }
@@ -24,9 +26,10 @@ impl FromStr for Provider {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.to_ascii_lowercase().as_str() {
             "codex" => Ok(Self::Codex),
+            "agy" => Ok(Self::Agy),
             "claude" | "claude-code" => Ok(Self::Claude),
             _ => Err(format!(
-                "unsupported provider {value:?}; expected codex or claude"
+                "unsupported provider {value:?}; expected codex, claude or agy"
             )),
         }
     }

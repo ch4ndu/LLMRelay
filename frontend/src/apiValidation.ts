@@ -1,3 +1,4 @@
+import { isWorkflowProvider } from "./types";
 import type {
   AppState,
   Command,
@@ -908,7 +909,7 @@ function scheduleAdmissionIsCurrent(value: unknown, scope: unknown): boolean {
   if (!identities.every((key) => typeof field(value, key) === "string" && !!String(field(value, key)).trim())) return false;
   const guidance = field(value, "guidance");
   return hasStrings(value, ["project_id", "repository_identity", "repository_path", "base_revision", "execution_config_revision_id", "execution_config_hash", "profile_revision_id", "profile_hash", "policy_hash", "adapter_hash", "admission_id", "prepared_scope_hash", "capability_key", "capability_id", "capability_proof_hash", "native_identity_hash"]) &&
-    ["codex", "claude"].includes(String(field(value, "provider"))) && hasNullableString(value, "effective_policy_hash") &&
+    isWorkflowProvider(field(value, "provider")) && hasNullableString(value, "effective_policy_hash") &&
     field(value, "project_id") === field(scope, "project_id") &&
     Array.isArray(guidance) && guidance.every((item) => hasStrings(item, ["path", "sha256"]) && nonnegativeInteger(field(item, "bytes")));
 }

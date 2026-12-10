@@ -1,0 +1,117 @@
+{
+  "schema": 1,
+  "provider": "agy",
+  "pack_id": "llmrelay-agy-compatibility",
+  "pack_revision": "1",
+  "description": "Antigravity interactive TRIP role compatibility candidates.",
+  "selectors": [
+    {
+      "predicate_id": "agy-1.5.25",
+      "exact_version": "1.5.25",
+      "contracts": [
+        {
+          "role": "manager",
+          "contract_id": "agy-manager",
+          "contract_revision": "agy-role-contract-v1",
+          "launch_revision": "llmrelay-agy-launch-v1",
+          "resume_revision": "llmrelay-agy-resume-v1",
+          "native_policy_revision": "agy-native-role-v2",
+          "hook_revision": "llmrelay-agy-hook-v1",
+          "credential_revision": "llmrelay-agy-helper-credential-v1",
+          "evidence_revision": "llmrelay-capability-proof-v1",
+          "required_evidence": [
+            "exact_native_policy",
+            "hook_trust",
+            "local_credential",
+            "role_capability_proof"
+          ]
+        },
+        {
+          "role": "explorer",
+          "contract_id": "agy-explorer",
+          "contract_revision": "agy-role-contract-v1",
+          "launch_revision": "llmrelay-agy-launch-v1",
+          "resume_revision": "llmrelay-agy-resume-v1",
+          "native_policy_revision": "agy-native-role-v2",
+          "hook_revision": "llmrelay-agy-hook-v1",
+          "credential_revision": "llmrelay-agy-helper-credential-v1",
+          "evidence_revision": "llmrelay-capability-proof-v1",
+          "required_evidence": [
+            "exact_native_policy",
+            "hook_trust",
+            "local_credential",
+            "role_capability_proof"
+          ]
+        },
+        {
+          "role": "plan_reviewer",
+          "contract_id": "agy-plan_reviewer",
+          "contract_revision": "agy-role-contract-v1",
+          "launch_revision": "llmrelay-agy-launch-v1",
+          "resume_revision": "llmrelay-agy-resume-v1",
+          "native_policy_revision": "agy-native-role-v2",
+          "hook_revision": "llmrelay-agy-hook-v1",
+          "credential_revision": "llmrelay-agy-helper-credential-v1",
+          "evidence_revision": "llmrelay-capability-proof-v1",
+          "required_evidence": [
+            "exact_native_policy",
+            "hook_trust",
+            "local_credential",
+            "role_capability_proof"
+          ]
+        },
+        {
+          "role": "implementer",
+          "contract_id": "agy-implementer",
+          "contract_revision": "agy-role-contract-v1",
+          "launch_revision": "llmrelay-agy-launch-v1",
+          "resume_revision": "llmrelay-agy-resume-v1",
+          "native_policy_revision": "agy-native-role-v2",
+          "hook_revision": "llmrelay-agy-hook-v1",
+          "credential_revision": "llmrelay-agy-helper-credential-v1",
+          "evidence_revision": "llmrelay-capability-proof-v1",
+          "required_evidence": [
+            "exact_native_policy",
+            "hook_trust",
+            "local_credential",
+            "role_capability_proof"
+          ]
+        },
+        {
+          "role": "code_reviewer",
+          "contract_id": "agy-code_reviewer",
+          "contract_revision": "agy-role-contract-v1",
+          "launch_revision": "llmrelay-agy-launch-v1",
+          "resume_revision": "llmrelay-agy-resume-v1",
+          "native_policy_revision": "agy-native-role-v2",
+          "hook_revision": "llmrelay-agy-hook-v1",
+          "credential_revision": "llmrelay-agy-helper-credential-v1",
+          "evidence_revision": "llmrelay-capability-proof-v1",
+          "required_evidence": [
+            "exact_native_policy",
+            "hook_trust",
+            "local_credential",
+            "role_capability_proof"
+          ]
+        },
+        {
+          "role": "final_verifier",
+          "contract_id": "agy-final_verifier",
+          "contract_revision": "agy-role-contract-v1",
+          "launch_revision": "llmrelay-agy-launch-v1",
+          "resume_revision": "llmrelay-agy-resume-v1",
+          "native_policy_revision": "agy-native-role-v2",
+          "hook_revision": "llmrelay-agy-hook-v1",
+          "credential_revision": "llmrelay-agy-helper-credential-v1",
+          "evidence_revision": "llmrelay-capability-proof-v1",
+          "required_evidence": [
+            "exact_native_policy",
+            "hook_trust",
+            "local_credential",
+            "role_capability_proof"
+          ]
+        }
+      ]
+    }
+  ]
+}

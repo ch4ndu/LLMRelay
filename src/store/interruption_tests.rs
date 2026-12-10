@@ -1215,6 +1215,37 @@ fn drop_schema_52_sql() -> String {
 }
 
 pub(super) fn prior_service_schema_sql(version: i64) -> String {
+    let prior_table = MIGRATION_039
+        .split_once("CREATE TABLE agent_profile_revisions (")
+        .unwrap()
+        .1
+        .split_once("\n);")
+        .unwrap()
+        .0;
+    let add_purpose = MIGRATION_043
+        .split_once("ALTER TABLE agent_profile_revisions ")
+        .unwrap()
+        .1
+        .split_once(';')
+        .unwrap()
+        .0;
+    let (copy, rest) = MIGRATION_053
+        .split_once("CREATE TABLE agent_profile_revisions (")
+        .unwrap();
+    let (_, restore) = rest.split_once("\n);").unwrap();
+    let schema_52 = format!(
+        "PRAGMA foreign_keys=OFF; {copy}
+            CREATE TABLE agent_profile_revisions ({prior_table});
+            ALTER TABLE agent_profile_revisions {add_purpose}; {restore}
+            PRAGMA user_version=52; PRAGMA foreign_keys=ON;"
+    );
+    if version == 52 {
+        return schema_52;
+    }
+    format!("{schema_52} {}", prior_schema_from_52(version))
+}
+
+fn prior_schema_from_52(version: i64) -> String {
     let drop_schema_52 = drop_schema_52_sql();
     if version == 51 {
         return format!("{drop_schema_52} PRAGMA user_version=51;");
@@ -1675,6 +1706,63 @@ fn restorepoint_snapshots(paths: &InstancePaths) -> Vec<std::path::PathBuf> {
 }
 
 #[test]
+fn schema_53_preserves_a_selected_writer_and_admits_agy_writers() -> Result<()> {
+    let (paths, store) = restorepoint_fixture(52);
+    let add_revision = "INSERT INTO agent_profile_revisions
+        (id,profile_id,revision,provider,adapter_id,adapter_hash,model,effort,instructions_text,
+         instructions_hash,policy_id,policy_revision,policy_hash,authority,session_contract,profile_hash,created_at,purpose)
+        VALUES (?1,'schema53-profile',?2,?3,'adapter','hash','model','high','work','hash','policy',1,'hash',
+                'workspace_write','retained','hash','now',?4)";
+    {
+        let db = store.lock()?;
+        db.execute(
+            "INSERT INTO agent_profiles(id,project_id,display_name,created_at,updated_at)
+            VALUES ('schema53-profile','p','Writer','now','now')",
+            [],
+        )?;
+        db.execute(
+            add_revision,
+            params!["old-writer", 1, "codex", "workspace_writer"],
+        )?;
+        db.execute("UPDATE agent_profiles SET current_revision_id='old-writer' WHERE id='schema53-profile'", [])?;
+        assert!(db
+            .execute(
+                add_revision,
+                params!["agy-writer", 2, "agy", "workspace_writer"]
+            )
+            .is_err());
+    }
+    let revision = read_state_revision(&*store.lock()?)?;
+    drop(store);
+    let upgraded = Store::open_service(&paths.database)?;
+    let db = upgraded.lock()?;
+    assert_eq!(read_state_revision(&db)?, revision);
+    assert_eq!(
+        db.query_row(
+            "SELECT r.provider FROM agent_profiles p JOIN agent_profile_revisions r
+        ON r.id=p.current_revision_id WHERE p.id='schema53-profile'",
+            [],
+            |r| r.get::<_, String>(0)
+        )?,
+        "codex"
+    );
+    db.execute(
+        add_revision,
+        params!["agy-writer", 2, "agy", "workspace_writer"],
+    )?;
+    assert!(db
+        .execute(
+            add_revision,
+            params!["agy-reviewer", 3, "agy", "repository_reviewer"]
+        )
+        .is_err());
+    drop(db);
+    drop(upgraded);
+    std::fs::remove_dir_all(paths.root)?;
+    Ok(())
+}
+
+#[test]
 fn schema_52_service_upgrade_preserves_conversation_requests_and_revision() -> Result<()> {
     let (paths, store) = restorepoint_fixture(51);
     {
@@ -1704,7 +1792,7 @@ fn schema_52_service_upgrade_preserves_conversation_requests_and_revision() -> R
         assert_eq!(read_state_revision(&connection)?, before);
         assert_eq!(
             connection.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?,
-            52
+            CURRENT_SCHEMA_VERSION
         );
         assert_eq!(
             connection.query_row(

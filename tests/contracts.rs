@@ -2981,6 +2981,7 @@ fn role_override(provider: Provider) -> RoleOverride {
         model: match provider {
             Provider::Codex => "gpt-5.6-sol",
             Provider::Claude => "claude-opus-4-1",
+            Provider::Agy => "gemini-4-neon-high",
         }
         .into(),
         effort: "high".into(),
@@ -6191,8 +6192,19 @@ fn assert_provider_free_setup_dispatch(role: RoleKind) {
         );
     }
     if role == RoleKind::Implementer {
+        let workspace: String = fixture
+            .connection()
+            .query_row(
+                "SELECT path FROM workspaces WHERE attempt_id=?1",
+                [&attempt],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let file = PathBuf::from(workspace).join(format!("trip-probe-{nonce}.txt"));
+        assert!(file.is_absolute());
         assert!(prompt.contains(&format!(
-            "Create trip-probe-{nonce}.txt in the empty fixture with exact content {nonce} and no trailing newline."
+            "Create the file at {} with exact content {nonce} and no trailing newline.",
+            file.display()
         )));
     } else {
         assert!(prompt.contains(
@@ -22404,7 +22416,7 @@ fn scheduled_intake_bounds_missed_fires_and_deduplicates() {
     restore_schema_47_schedule_storage(&fixture);
     assert!(Store::open_current_readonly(&fixture.database).is_err());
     let upgraded = Store::open(&fixture.database).unwrap();
-    fixture.assert_scalar("PRAGMA user_version", 52_i64);
+    fixture.assert_scalar("PRAGMA user_version", 53_i64);
     fixture.assert_scalar(
         "SELECT json_array(schedule_id,scheduled_for_utc,recipe_revision_id,outcome,task_id,
          reason,missed_first_utc,missed_last_utc,missed_count,created_at) FROM recipe_schedule_fires",
@@ -47089,6 +47101,9 @@ fn single_agent_writer_resumes_only_its_exact_retained_conversation() {
         let identity = serde_json::to_value(&fresh.identity).unwrap();
         assert_eq!(identity, serde_json::to_value(&resumed.identity).unwrap());
         match provider {
+            Provider::Agy => {
+                unreachable!("this fixture uses the two release-qualified writer profiles")
+            }
             Provider::Codex => {
                 let profile: toml::Value = fresh
                     .arguments
@@ -51993,7 +52008,7 @@ fn state_revision_migration_registers_schema_29_and_readonly_open_refuses_schema
         .contains("unsupported database schema version 28"));
 
     let migrated = Store::open(&fixture.database).unwrap();
-    fixture.assert_scalar("PRAGMA user_version", 52_i64);
+    fixture.assert_scalar("PRAGMA user_version", 53_i64);
     let migrated_triggers = connection
         .prepare(
             "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'state_revision_%' ORDER BY name",
@@ -52035,7 +52050,7 @@ fn recipe_migration_upgrades_genuine_schema_29_and_readonly_refuses_it() {
         .unwrap();
     assert!(Store::open_current_readonly(&fixture.database).is_err());
     let upgraded = Store::open(&fixture.database).unwrap();
-    fixture.assert_scalar("PRAGMA user_version", 52_i64);
+    fixture.assert_scalar("PRAGMA user_version", 53_i64);
     assert_eq!(workflow::state(&upgraded).unwrap().schema, 8);
     fixture.assert_scalar::<i64>(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='recipe_schedule_fires'",
@@ -57030,7 +57045,7 @@ fn startup_reserved_resume_restoration_rolls_back_and_retries_exact_prior_epoch(
         operation_id: "resume-launch".into(),
         cell: "L01".into(),
         provider: Provider::Codex,
-        role: RoleKind::PlanReviewer,
+        role: RoleKind::Explorer,
         project_path: repository_path.clone(),
         model: "gpt-5.6-sol".into(),
         effort: "high".into(),
@@ -57075,6 +57090,15 @@ fn startup_reserved_resume_restoration_rolls_back_and_retries_exact_prior_epoch(
             &configuration,
         )
         .unwrap();
+    fixture.assert_scalar::<String>(
+        "SELECT phase FROM attempts WHERE id='resume-attempt'",
+        "planning".into(),
+    );
+    // Pre-fix disposable launches recorded plan_review even for an Explorer.
+    fixture.execute(
+        "UPDATE attempts SET phase='plan_review' WHERE id='resume-attempt'",
+        [],
+    );
     let prior_exit = r#"{"code":0,"process_group_quiescent":true,"reason":"stopped conversation"}"#;
     let prior_anchor = serde_json::json!({
         "pid":2_000_000_000_u32,"process_group_id":2_000_000_000,
@@ -60689,7 +60713,7 @@ fn final_repair_recheck_reviewer_exit_without_result_closes_through_the_coordina
 #[test]
 fn final_repair_recheck_migration_keeps_the_historical_sixth_ordinary_review() {
     let fixture = final_repair_recheck_fixture("final-repair-recheck-migration");
-    fixture.assert_scalar("PRAGMA user_version", 52_i64);
+    fixture.assert_scalar("PRAGMA user_version", 53_i64);
     let ledger = fixture.scalar::<String>(FINAL_REPAIR_LEDGER);
     restore_schema_47_schedule_storage(&fixture);
     fixture.execute_batch(&format!(
@@ -60698,7 +60722,7 @@ fn final_repair_recheck_migration_keeps_the_historical_sixth_ordinary_review() {
     restore_schema_30_recipe_tables(&fixture);
     assert!(Store::open_current_readonly(&fixture.database).is_err());
     let upgraded = Store::open(&fixture.database).unwrap();
-    fixture.assert_scalar("PRAGMA user_version", 52_i64);
+    fixture.assert_scalar("PRAGMA user_version", 53_i64);
     fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM final_repair_rechecks", 0);
     assert_eq!(fixture.scalar::<String>(FINAL_REPAIR_LEDGER), ledger);
     fixture.assert_scalar::<String>(FINAL_REPAIR_CODE_BUDGET, "6:6".into());
@@ -61836,7 +61860,7 @@ fn normal_final_repair_migration_keeps_every_receipt_and_rolls_back_whole() {
     fixture.assert_scalar("PRAGMA user_version", 31_i64);
 
     let upgraded = Store::open(&fixture.database).unwrap();
-    fixture.assert_scalar("PRAGMA user_version", 52_i64);
+    fixture.assert_scalar("PRAGMA user_version", 53_i64);
     assert_eq!(fixture.scalar::<String>(SCHEMA_31_RECEIPT_ROWS), rows);
     assert_eq!(fixture.scalar::<String>(FINAL_REPAIR_LEDGER), ledger);
     fixture.assert_scalar::<String>(

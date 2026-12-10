@@ -1,3 +1,4 @@
+import { providerLabel } from "./types";
 import { readPreference, savePreference } from "./storagePreferences";
 import { withStorageLock } from "./storageCoordination";
 import { ErrorNotice } from "./components/ErrorNotice";
@@ -92,7 +93,7 @@ const knownProviderModels = (state: AppState) => {
   const models: Record<ValidationProvider, string[]> = { codex: [], claude: [] };
   for (const execution of state.workflow_execution ?? []) {
     for (const { current_revision: revision } of execution.profiles) {
-      if (revision) models[revision.provider].push(revision.model);
+      if (revision && revision.provider !== "agy") models[revision.provider].push(revision.model);
     }
   }
   for (const proof of state.provider_validation?.proofs ?? []) {
@@ -1269,7 +1270,7 @@ export function App() {
               {state.capabilities.map((item, index) => (
                 <div key={index}>
                   <strong>
-                    {item.provider === "claude" ? "Claude" : "Codex"} ·{" "}
+                    {providerLabel(item.provider)} ·{" "}
                     {stateLabel(String(item.role))}
                   </strong>
                   <span className={`badge ${item.status}`}>

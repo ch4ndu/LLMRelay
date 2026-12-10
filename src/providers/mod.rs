@@ -1,3 +1,8 @@
+pub(crate) mod agy;
+pub(crate) mod agy_directory;
+pub(crate) mod agy_evidence;
+pub(crate) mod agy_launch;
+pub(crate) mod agy_role_tools;
 pub mod claude;
 pub mod codex;
 pub mod codex_app_server;
@@ -48,6 +53,20 @@ pub struct PreparedLaunch {
 
 impl PreparedLaunch {
     pub(crate) fn request_prompt_hash(&self, prompt: &str) -> Result<String> {
+        if self.config.provider == Provider::Agy {
+            if self.config.argv != self.arguments
+                || self
+                    .environment
+                    .iter()
+                    .filter(|(k, _)| k == "LLMRELAY_AGY_PROMPT")
+                    .map(|(_, v)| v.as_str())
+                    .collect::<Vec<_>>()
+                    != [prompt]
+            {
+                bail!("AGY launch does not bind the exact reserved task");
+            }
+            return crate::store::json_hash(&prompt);
+        }
         let mut sockets = self
             .environment
             .iter()
@@ -138,7 +157,9 @@ impl ProviderProcess<'_> {
         command.args(self.arguments);
         command.cwd(self.cwd);
         for (key, value) in self.environment {
-            command.env(key, value);
+            if self.provider != Provider::Agy || key == "TMPDIR" {
+                command.env(key, value);
+            }
         }
         command
     }
@@ -1256,6 +1277,18 @@ pub fn prepare_single_agent_launch(
     let native = match request.provider {
         Provider::Codex => codex::single_agent_native(request)?,
         Provider::Claude => claude::single_agent_native(request)?,
+        Provider::Agy => {
+            let installation = inspect_installation(Provider::Agy)?;
+            let binding = request.bundles.resolve_policy(
+                Provider::Agy,
+                &installation.executable_version,
+                crate::provider_compatibility::PolicyMode::SingleAgentWriter,
+            )?;
+            if let Some(reason) = binding.native_calls_disabled_reason() {
+                bail!("{reason}")
+            }
+            agy::single_agent_native(request, &installation)?
+        }
     };
     let binding = request.bundles.resolve_policy(
         request.provider,
@@ -1332,15 +1365,22 @@ fn assemble_single_agent_launch(
         }
     }
     let mut arguments = native.arguments;
-    arguments.push(format!(
-        "{}\n\n{}",
-        request.prompt,
-        single_agent_channel_instructions(request.executable_path, &native.role_socket)
-    ));
     let mut recorded_arguments = arguments.clone();
-    if let Some(prompt) = recorded_arguments.last_mut() {
-        *prompt = "<single-agent-prompt>".to_owned();
-    }
+    let environment_keys = if request.provider == Provider::Agy {
+        vec!["TMPDIR"]
+    } else {
+        arguments.push(format!(
+            "{}\n\n{}",
+            request.prompt,
+            single_agent_channel_instructions(request.executable_path, &native.role_socket)
+        ));
+        recorded_arguments.push("<single-agent-prompt>".into());
+        native
+            .environment
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect()
+    };
     let mut record = json!({
         "schema": 1,
         "actor": request.purpose.slot(),
@@ -1351,7 +1391,7 @@ fn assemble_single_agent_launch(
         "effort": request.effort,
         "cwd": request.cwd,
         "argv": recorded_arguments,
-        "environment_keys": native.environment.iter().map(|(key, _)| key).collect::<Vec<_>>(),
+        "environment_keys": environment_keys,
         "native_session_id": request.native_session_id,
         "execution_policy": policy,
         "execution_policy_revision_scope": "version_independent_profile_policy",
@@ -1434,6 +1474,67 @@ pub(crate) fn prepare_role_launch_with_policies(
             bundles,
             observed_executable,
         ),
+        Provider::Agy => {
+            let (exe, version) = match observed_executable {
+                Some((path, version)) => (path.to_path_buf(), version.to_owned()),
+                None => executable_and_version(provider)?,
+            };
+            let binding = bundles.resolve(provider, &version, role)?;
+            require_provider_word("model", model)?;
+            if !matches!(effort, "low" | "medium" | "high" | "xhigh" | "max") {
+                bail!("Unknown AGY effort");
+            }
+            if !cfg!(target_os = "macos") {
+                bail!("The AGY role candidate requires macOS");
+            }
+            if runtime_probe_policy.is_some() {
+                bail!(
+                    "AGY requires functional role verification in Project Setup for this project."
+                );
+            }
+            let environment = vec![
+                (
+                    "AGENTICJIRA_ROLE_SOCKET".to_owned(),
+                    role_socket.to_string_lossy().into_owned(),
+                ),
+                ("AGENTICJIRA_ROLE_TOKEN".into(), role_token.to_owned()),
+                ("LLMRELAY_AGY_MODEL".into(), model.to_owned()),
+                ("LLMRELAY_AGY_EFFORT".into(), effort.to_owned()),
+                (
+                    "LLMRELAY_AGY_DENIALS".into(),
+                    serde_json::to_string(read_denials)?,
+                ),
+                ("LLMRELAY_AGY_PROMPT".into(), prompt.to_owned()),
+            ];
+            let mut argv = vec![
+                "--sandbox".to_owned(),
+                "--model".into(),
+                model.into(),
+                "--effort".into(),
+                effort.into(),
+            ];
+            if let Some(id) = native_session_id {
+                argv.extend([
+                    "--conversation".into(),
+                    uuid::Uuid::parse_str(id)?.to_string(),
+                ]);
+            }
+            let config=LaunchConfig{provider,role,executable:exe.canonicalize()?,executable_version:version,
+                model:model.into(),effort:effort.into(),cwd:cwd.canonicalize()?,argv:argv.clone(),
+                environment_keys:vec!["TMPDIR".into()],
+                permission_policy:"AGY interactive, attended role tools, per-conversation storage and macOS checkout restrictions".into(),
+                security_policy:json!({"qualification_contract":"functional-v2","setup_target_read_denials":read_denials,
+                    "policy_revision":"agy-native-role-v2","role_tools":agy_role_tools::role_tool_names(&role.to_string())?,
+                    "native_task_delivery":"conversation_bound_pre_invocation","native_storage":"one_reserved_database","workspace_write":role==RoleKind::Implementer}),
+                hook_revision:"llmrelay-agy-hook-v1".into(),capability_status:crate::domain::CapabilityStatus::Unverified, compatibility:Some(binding)};
+            Ok(PreparedLaunch {
+                executable: config.executable.clone(),
+                arguments: argv,
+                environment,
+                config,
+                supervision_executable: executable_path.into(),
+            })
+        }
         Provider::Claude => claude::prepare_with_bundles(
             role,
             model,
@@ -1486,11 +1587,12 @@ pub fn capability_identity(config: &LaunchConfig) -> Result<CapabilityIdentity> 
 }
 
 pub fn require_production_capability(config: &LaunchConfig) -> Result<()> {
-    require_production_role(config.provider, config.role)
-}
-
-pub fn require_production_role(provider: Provider, role: RoleKind) -> Result<()> {
-    let _ = (provider, role);
+    if config.provider == Provider::Agy {
+        if config.security_policy.get("checkout_scope").is_some() {
+            bail!("AGY Main checkout execution requires independent Main checkout qualification");
+        }
+        agy_launch::require_candidate(&capability_identity(config)?)?;
+    }
     Ok(())
 }
 
@@ -1547,6 +1649,7 @@ pub fn require_current_capability_identity_with_bundles(
     match identity.provider {
         Provider::Codex => codex::require_current_native_policy(identity, cwd),
         Provider::Claude => claude::require_current_native_policy(identity),
+        Provider::Agy => agy_launch::require_candidate(identity),
     }
 }
 
@@ -1592,8 +1695,15 @@ pub(crate) fn retain_qualification_contract(
 
 fn normalized_provider_argv(config: &LaunchConfig) -> Vec<String> {
     let mut values = config.argv.clone();
-    values.pop(); // augmented task prompt
+    if config.provider != Provider::Agy {
+        values.pop();
+    } // Codex and Claude carry the augmented task prompt in argv.
     match config.provider {
+        Provider::Agy => {
+            if let Some(i) = values.iter().position(|v| v == "--conversation") {
+                values.drain(i..(i + 2).min(values.len()));
+            }
+        }
         Provider::Codex => {
             if values.len() >= 2 && values[values.len() - 2] == "resume" {
                 values.truncate(values.len() - 2);
@@ -1794,6 +1904,7 @@ fn locate_provider_executable(provider: Provider) -> Result<PathBuf> {
     let name = match provider {
         Provider::Codex => "codex",
         Provider::Claude => "claude",
+        Provider::Agy => "agy",
     };
     let (located, path_output) = bounded_inspection(
         Command::new("/usr/bin/env").args(["which", name]),
@@ -2024,6 +2135,7 @@ mod tests {
                 match provider {
                     Provider::Codex => "--strict-config",
                     Provider::Claude => "--restricted",
+                    Provider::Agy => unreachable!("this fixture exercises argv-delivered prompts"),
                 }
                 .to_owned(),
                 format!("{first}\n\n{instructions}"),

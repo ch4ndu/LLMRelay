@@ -20,7 +20,7 @@ import type {
   UsageComparisonGroup,
   UsageGroupBy,
 } from "../types";
-import { roleLabel, ROLES } from "../types";
+import { providerLabel, roleLabel, ROLES, WORKFLOW_PROVIDERS } from "../types";
 import { ErrorNotice } from "./ErrorNotice";
 import { ObservedUsageDetails } from "./SessionTree";
 
@@ -659,7 +659,9 @@ function WorkflowComparisons({ projects, initialProjectId, tasks, onOpen, cohort
         <option value="">All presets</option><option value="single_agent">Single agent</option><option value="repository_research">Repository research</option><option value="build_and_review">Build and review</option>
       </select></label>
       <label>Provider<select value={filters.provider ?? ""} onChange={(event) => setFilters({ ...filters, provider: event.target.value || undefined })}>
-        <option value="">All providers</option><option value="codex">Codex</option><option value="claude">Claude</option>
+        <option value="">All providers</option>{WORKFLOW_PROVIDERS.map((provider) =>
+          <option key={provider} value={provider}>{providerLabel(provider)}</option>
+        )}
       </select></label>
       {exactFilters.map(({ key, label }) => <label key={key}>{label}<input maxLength={256} value={filters[key] ?? ""} onChange={(event) => setFilters({ ...filters, [key]: event.target.value || undefined })} /></label>)}
       <fieldset><legend>{cohort === "task" ? "Tasks" : "Runs"} created (UTC)</legend>

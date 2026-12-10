@@ -1,3 +1,4 @@
+import { isWorkflowProvider } from "../types";
 import { ErrorNotice } from "./ErrorNotice";
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { KnowledgeSelector, TaskKnowledgePanel } from "./KnowledgeSelector";
@@ -268,7 +269,7 @@ const pendingCreateRequest = (
         !ROLES.some((candidate) => candidate === role) ||
         !isRecord(config) ||
         Object.keys(config).sort().join() !== "effort,model,provider" ||
-        !["codex", "claude"].includes(String(config.provider)) ||
+        !isWorkflowProvider(config.provider) ||
         typeof config.model !== "string" || typeof config.effort !== "string"
       )
     ) return undefined;
@@ -1556,14 +1557,13 @@ export function TaskForm(
                             onChange={(event) =>
                               updateRole(role, {
                                 ...config,
-                                provider: event.target.value as
-                                  | "codex"
-                                  | "claude",
+                                provider: event.target.value as Provider,
                               })}
                           >
                             <option value="">Choose provider</option>
                             <option value="codex">Codex</option>
                             <option value="claude">Claude</option>
+                            <option value="agy">Antigravity (AGY)</option>
                           </select>
                           <ModelSelector
                             provider={config.provider}

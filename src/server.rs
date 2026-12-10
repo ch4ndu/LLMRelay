@@ -1139,6 +1139,11 @@ fn web_router(web_state: WebState) -> Router {
         .route("/api/state/wait", get(api_state_wait))
         .route("/api/restart-preview", get(api_restart_preview))
         .route("/api/model-catalog", get(api_model_catalog))
+        .route("/api/providers/agy/installation", get(api_agy_installation))
+        .route(
+            "/api/providers/agy/sessions/{session}/{epoch}/startup",
+            get(api_agy_startup),
+        )
         .route(
             "/api/tasks/{task_id}/role-preparations",
             get(api_role_preparations),
@@ -1552,6 +1557,40 @@ async fn api_restart_preview(State(state): State<WebState>, headers: HeaderMap) 
     }
 }
 
+async fn api_agy_startup(
+    State(state): State<WebState>,
+    AxumPath((session, epoch)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = require_browser(&state, &headers) {
+        return response;
+    }
+    let supervisor = state.app.supervisor.clone();
+    match admitted_blocking_work(state.app.blocking_operations.clone(), move || { let inventory = supervisor.role_tool_inventory_status(&session)?; supervisor.inspect_agy_startup(&session,&epoch,inventory) }).await {
+        Ok(Ok(stage)) => Json(serde_json::json!({"stage":stage})).into_response(),
+        _ => (StatusCode::SERVICE_UNAVAILABLE,Json(serde_json::json!({"error":"Cannot inspect this AGY invocation. Refresh the session and try again."}))).into_response(),
+    }
+}
+
+async fn api_agy_installation(State(state): State<WebState>, headers: HeaderMap) -> Response {
+    if let Err(response) = require_browser(&state, &headers) {
+        return response;
+    }
+    match admitted_blocking_work(
+        state.app.blocking_operations.clone(),
+        crate::providers::agy::inspect,
+    )
+    .await
+    {
+        Ok(installation) => Json(installation).into_response(),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error":"AGY inspection is unavailable. Try again."})),
+        )
+            .into_response(),
+    }
+}
+
 async fn api_model_catalog(
     State(state): State<WebState>,
     headers: HeaderMap,
@@ -1560,10 +1599,10 @@ async fn api_model_catalog(
     if let Err(response) = require_browser(&state, &headers) {
         return response;
     }
-    if !matches!(query.provider.as_str(), "codex" | "claude") {
+    if !matches!(query.provider.as_str(), "codex" | "claude" | "agy") {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({"error":"provider must be codex or claude"})),
+            Json(serde_json::json!({"error":"provider must be codex, claude or agy"})),
         )
             .into_response();
     }
@@ -5187,6 +5226,8 @@ updated: 2026-01-01T00:00:00Z
                 ("GET", "/api/state/wait?revision=invalid"),
                 ("GET", "/api/restart-preview"),
                 ("GET", "/api/model-catalog?provider=invalid"),
+                ("GET", "/api/providers/agy/installation"),
+                ("GET", "/api/providers/agy/sessions/fixture/epoch/startup"),
                 ("GET", "/api/tasks/fixture/role-preparations"),
                 ("GET", "/api/tasks/fixture/guidance-reauthorization"),
                 ("GET", "/api/diagnostics"),

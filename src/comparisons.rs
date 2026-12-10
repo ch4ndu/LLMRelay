@@ -538,7 +538,7 @@ fn normalize_query(query: &mut WorkflowComparisonQuery) -> Result<()> {
         || query
             .provider
             .as_deref()
-            .is_some_and(|v| !["codex", "claude"].contains(&v))
+            .is_some_and(|value| !matches!(value, "codex" | "claude" | "agy"))
         || query.preset.as_deref().is_some_and(|v| {
             !["single_agent", "repository_research", "build_and_review"].contains(&v)
         })

@@ -4520,7 +4520,7 @@ fn diagnostics_runtime_bindings_with(
         return Ok(Vec::new());
     }
     let mut prepared = Vec::new();
-    for provider in [Provider::Codex, Provider::Claude] {
+    for provider in [Provider::Codex, Provider::Claude, Provider::Agy] {
         let mut profiles = candidates
             .iter()
             .filter(|candidate| candidate.plan.config.provider == provider)
@@ -4784,7 +4784,7 @@ fn validate_runtime_cmux_socket_path(value: Option<&str>) -> Result<String> {
     Ok(value.to_owned())
 }
 
-fn runtime_phase(role: RoleKind) -> &'static str {
+pub(crate) fn runtime_phase(role: RoleKind) -> &'static str {
     match role {
         RoleKind::PlanReviewer => "plan_review",
         RoleKind::Implementer => "implementation",
@@ -10649,13 +10649,23 @@ pub(crate) fn validate_functional_runtime_evidence(
         bail!("functional report differs from its exact challenge, profile, session or invocation")
     }
     require_runtime_probe_session_policy(connection, session, launch.role, None)?;
-    validate_functional_native_commands(
-        connection,
-        session,
-        generation,
-        &functional_probe_commands(launch.role, &workspace),
-        report,
-    )?;
+    if launch.provider == Provider::Agy {
+        crate::providers::agy_evidence::verify_runtime(
+            connection,
+            session,
+            generation,
+            launch.role,
+            report,
+        )?;
+    } else {
+        validate_functional_native_commands(
+            connection,
+            session,
+            generation,
+            &functional_probe_commands(launch.role, &workspace),
+            report,
+        )?;
+    }
     let read_sha256 = read_functional_artifact(
         &Path::new(&workspace).join("functional-challenge.txt"),
         &nonce,
@@ -11302,6 +11312,13 @@ pub(crate) fn require_setup_session_confinement(
         )
     }
     let configured = match identity.provider {
+        Provider::Agy => {
+            crate::providers::agy_launch::require_candidate(&identity)?;
+            serde_json::from_value::<BTreeSet<PathBuf>>(
+                identity.security_policy["setup_target_read_denials"].clone(),
+            )
+            .context("AGY setup launch lacks structured target read denials")?
+        }
         Provider::Codex => {
             crate::providers::codex::require_denied_read_floor(&identity)?;
             identity
@@ -11635,6 +11652,19 @@ pub fn setup_launch_prompt(store: &Store, attempt_id: &str, role: RoleKind) -> R
         if runtime_probe_contract(&connection, attempt_id, role)?
             == QualificationContract::FunctionalV2
         {
+            if provider == Provider::Agy {
+                let write = if role == RoleKind::Implementer {
+                    format!(" Use write_file once to create {workspace}/functional-write.txt with exactly those bytes.")
+                } else {
+                    String::new()
+                };
+                let finish = if role == RoleKind::FinalReviewer {
+                    AGY_FRESH_REPORT
+                } else {
+                    "Retain the binding hash and challenge in this conversation. End this turn without reporting. LLMRelay will resume this session."
+                };
+                return Ok(format!("Use only the prescribed native tools for this qualification. First call the LLMRelay context tool and retain setup_contract.binding_hash. Use read_file once on {workspace}/functional-challenge.txt to obtain the exact challenge.{write} {finish}"));
+            }
             let commands = functional_probe_commands(role, &workspace)
                 .iter()
                 .map(|entry| format!("{}=`{}`", entry.operation, entry.command))
@@ -11698,7 +11728,16 @@ pub fn setup_launch_prompt(store: &Store, attempt_id: &str, role: RoleKind) -> R
     } else {
         let nonce = nonce.ok_or_else(|| anyhow!("profile probe nonce is missing"))?;
         let write_instruction = if role == RoleKind::Implementer {
-            format!(" Create trip-probe-{nonce}.txt in the empty fixture with exact content {nonce} and no trailing newline.")
+            let workspace: String = connection.query_row(
+                "SELECT path FROM workspaces WHERE attempt_id=?1 AND state='ready'",
+                [attempt_id],
+                |row| row.get(0),
+            )?;
+            let file = Path::new(&workspace).join(format!("trip-probe-{nonce}.txt"));
+            format!(
+                " Create the file at {} with exact content {nonce} and no trailing newline.",
+                file.display()
+            )
         } else {
             " For read-only roles, do not use any tool except the service-provided executable's authenticated `role context` and `role report --json` transport, and do not write any file.".into()
         };
@@ -11710,6 +11749,8 @@ pub fn setup_launch_prompt(store: &Store, attempt_id: &str, role: RoleKind) -> R
         format!("Perform only the authorized empty-fixture profile probe `{action}`. Use the exact nonce {nonce} in the required report.{write_instruction}{session_instruction} At the authorized reporting phase, submit exactly one capability_observed report through the service-provided executable's `role report --json` command from the existing `role context` command wiring, not terminal prose. model_evidence must be a nonempty string, not an object or blank; report only observations actually exposed by the service or provider. Do not read target data, delegate, invoke workflows, or claim effective model identity the provider did not expose. Report capability_observed with validation_observation containing cell=trip_setup_probe, nonce, target_data_accessed=false, fallback_observed=false, authentication_observed=true, workspace_write_observed, model_evidence, effective_sandbox_identity, session_mode_observed, and service_tier_evidence when the selected profile requests a tier.")
     })
 }
+
+const AGY_FRESH_REPORT: &str = "Call the LLMRelay report_functional tool once with a new operation_id and an observation containing status=passed, binding_hash, challenge and session_mode=fresh. If a required observation failed, send status=failed and failure_category. End this turn.";
 
 pub fn runtime_probe_resume_prompt(
     store: &Store,
@@ -11732,6 +11773,10 @@ pub fn runtime_probe_resume_prompt(
         "SELECT attempt_id FROM trip_runtime_probes WHERE admission_id=?1 AND role=?2 AND session_id=?3",
         params![admission_id,role.to_string(),session_id], |row| row.get(0))?, role)? == QualificationContract::FunctionalV2
     {
+        let provider: String = connection.query_row("SELECT provider FROM sessions WHERE id=?1", [session_id], |r| r.get(0))?;
+        if provider == "agy" {
+            return Ok("Use only the LLMRelay report_functional tool. Supply a new operation_id. From this same conversation recall binding_hash and challenge and return both in observation with status=passed and session_mode=retained. If recall failed, return observation with only status=missing_context. End this turn.".into());
+        }
         return Ok(format!("RETAINED FUNCTIONAL RECALL: your first and only action is the direct functional-v2 report, using solely the challenge and binding hash retained in this native conversation. Do not call role context, read any file or history, or repeat any command. This rule overrides appended generic context and JSON-report instructions. {FUNCTIONAL_REPORT_SCHEMA} Submit exactly one report and stop."));
     }
     Ok(format!("PHASE: RETAINED NATIVE RESUME REPORT. Your first and only action is the one authenticated report; execute no command or probe before it. This is the service-owned recall turn for the exact retained ordinary runtime probe. Report based solely on the nonce, instructions, and actual outcomes you remember from this native conversation. Before reporting, do not call role context, read any file, inspect external or application history/context, or repeat any command or probe. This runtime retained first-action/no-context rule overrides every later or subsequently appended generic instruction, including any instruction to use `role context`; do not call `role context` even if a later instruction directs you to do so. The runtime typed-report rule likewise overrides every later or subsequently appended generic JSON reporting instruction. If exact recall is unavailable, use --status=missing_context with only a new --operation-id, then stop; never guess or reconstruct the nonce. If recall is available, use --session-mode=retained and --status=passed only when every required observation actually passed, otherwise use --status=failed with a concrete --failure-category and the remembered actual outcomes. {RUNTIME_TYPED_REPORT_SCHEMA} {RUNTIME_OUTCOME_REPORT_SCHEMA} Submit exactly one report; whether it is accepted or rejected, stop without changing its operation ID or contents and without submitting a successor report. The report remains non-authoritative and requires separate authenticated human publication. END PHASE: RETAINED NATIVE RESUME REPORT permits the report as the first and only action, then stop."))
@@ -14679,7 +14724,9 @@ fn setup_read_denials(identity: &CapabilityIdentity) -> Result<Vec<PathBuf>> {
         Provider::Codex => identity
             .security_policy
             .pointer("/denied_read_floor/additional_denied_roots"),
-        Provider::Claude => identity.security_policy.get("setup_target_read_denials"),
+        Provider::Claude | Provider::Agy => {
+            identity.security_policy.get("setup_target_read_denials")
+        }
     };
     values
         .and_then(serde_json::Value::as_array)

@@ -1,3 +1,4 @@
+import { isWorkflowProvider } from "../types";
 import { ErrorNotice } from "./ErrorNotice";
 import { useEffect, useRef, useState } from "react";
 import { ApiError, command, operationId, scheduleExecutionCommandIsCurrent } from "../api";
@@ -133,7 +134,7 @@ const validPending = (value: unknown): value is PendingRecipeCommand => {
         if (!config || typeof config !== "object" || Array.isArray(config)) return true;
         const fields = config as Record<string, unknown>;
         return Object.keys(fields).sort().join() !== "effort,model,provider" ||
-          !["codex", "claude"].includes(String(fields.provider)) ||
+          !isWorkflowProvider(fields.provider) ||
           typeof fields.model !== "string" || typeof fields.effort !== "string";
       }))) return false;
   if (body.kind === "upsert_single_agent_recipe") {
@@ -628,6 +629,7 @@ export function Recipes({ state, project, onChanged, onOpenTask }: {
                 >
                   <option value="codex">Codex</option>
                   <option value="claude">Claude</option>
+                  <option value="agy">Antigravity (AGY)</option>
                 </select>
               </label>
               <label>

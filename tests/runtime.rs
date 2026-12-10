@@ -4,8 +4,7 @@ use agenticjira::{
     control::{self, ControlRequest},
     domain::{
         AttentionActionKind, AttentionTarget, CapabilityStatus, HookEnvelope, HumanCommand,
-        LaunchConfig, Provider, RoleKind, RoleOverride, RoleResultReport, SessionOwner,
-        ValidationLaunchRequest,
+        LaunchConfig, Provider, RoleKind, RoleOverride, SessionOwner, ValidationLaunchRequest,
     },
     operations::Application,
     providers::{self, PreparedLaunch},
@@ -253,29 +252,77 @@ async fn managed_grandchild() {
     let root_pgid: i32 = environment("AJ_T10_ROOT_PGID").parse().unwrap();
     assert_ne!(unsafe { libc::getpgrp() }, root_pgid);
     let session = environment("AGENTICJIRA_SESSION_ID");
+    assert_eq!(
+        role(RoleOperation::ContextRole).await.unwrap(),
+        "plan_reviewer"
+    );
     assert!(!role(RoleOperation::Hook { envelope: HookEnvelope {
         provider: Provider::Codex,
         payload: serde_json::json!({"hook_event_name":"SessionStart","session_id":session,"cwd":environment("AJ_T10_CWD")}),
     }}).await.unwrap()["native_identity_authoritative"].as_bool().unwrap());
-    assert!(!role(RoleOperation::Report {
-        report: RoleResultReport {
-            operation_id: "t10-report".into(),
-            outcome: "capability_observed".into(),
-            summary: "L01 managed-child boundary observed".into(),
-            evidence: vec!["managed grandchild retained scoped evidence only".into()],
-            metadata: serde_json::json!({
-                "claimed_task_id":"another-task",
-                "validation_observation":{
-                    "cell":"L01",
-                    "observed":"managed descendant reported through its bound role socket"
-                }
-            }),
-        }
-    })
-    .await
-    .unwrap()["authoritative_completion"]
-        .as_bool()
-        .unwrap());
+    assert!(role(RoleOperation::McpToolsListed).await.is_err());
+    // Drive the same stdio handshake and typed report that a native MCP client uses.
+    // The helper runs as a separate descendant of the attached provider process.
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut helper = Command::new(env!("CARGO_BIN_EXE_llmrelay"))
+        .args(["role", "mcp", "--for-role", "plan_reviewer"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = helper.stdin.take().unwrap();
+    use std::io::{BufRead, BufReader};
+    let mut output = BufReader::new(helper.stdout.take().unwrap());
+    let mut exchange = |mut frame: serde_json::Value| {
+        frame["jsonrpc"] = "2.0".into();
+        writeln!(input, "{frame}").unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()
+    };
+    let initialized = exchange(serde_json::json!({"id":1,"method":"initialize","params":{
+        "protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}
+    }}));
+    let list = exchange(serde_json::json!({"id":2,"method":"tools/list"}));
+    let report_request = serde_json::json!({"id":3,"method":"tools/call","params":{"name":"report","arguments":{"report":{
+        "operation_id":"t10-report","outcome":"capability_observed",
+        "summary":"L01 managed-child boundary observed",
+        "evidence":["managed grandchild retained scoped evidence only"],
+        "metadata":{"claimed_task_id":"another-task","validation_observation":{
+            "cell":"L01","observed":"managed descendant reported through its bound role socket"
+        }}
+    }}}});
+    let before_return = exchange(report_request.clone());
+    assert_eq!(before_return["result"]["isError"], true);
+    assert!(before_return["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("return keyboard control"));
+    let marker = std::path::PathBuf::from(environment("AJ_T10_DESCENDANT_READY"));
+    std::fs::write(marker.with_extension("listed"), b"listed").unwrap();
+    t10_wait_for_marker(&marker.with_extension("returned")).await;
+    let accepted = exchange(report_request);
+    drop(input);
+    assert!(helper.wait().unwrap().success());
+    let replies = [initialized, list, accepted];
+    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
+    let tools = replies[1]["result"]["tools"].as_array().unwrap();
+    assert_eq!(
+        tools
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["context_index", "context_page", "report"]
+    );
+    let report = &tools[2]["inputSchema"]["properties"]["report"];
+    assert_eq!(
+        report["required"],
+        serde_json::json!(["operation_id", "outcome", "summary"])
+    );
+    let receipt: serde_json::Value =
+        serde_json::from_str(replies[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(receipt["authoritative_completion"], false);
     assert!(role(RoleOperation::ProposeTransition {
         operation_id: "forbidden-transition".into(),
         phase: "implementation".into(),
@@ -284,6 +331,7 @@ async fn managed_grandchild() {
     .await
     .is_err());
     std::env::set_var("AGENTICJIRA_ROLE_TOKEN", "stale-role-token");
+    assert!(role(RoleOperation::ContextRole).await.is_err());
     assert!(role(RoleOperation::Context).await.is_err());
     assert!(control::request(
         &std::path::PathBuf::from(environment("AJ_T10_CONTROL_SOCKET")),
@@ -2059,7 +2107,12 @@ async fn t10_role_auth_hook_and_human_boundary() {
     cleanup.socket_dir = Some(paths.socket_dir.clone());
     let store = Store::open(&paths.database).unwrap();
     let executable = std::env::current_exe().unwrap();
-    let app = Application::new(paths.clone(), store.clone(), executable.clone()).unwrap();
+    let app = Application::new(
+        paths.clone(),
+        store.clone(),
+        env!("CARGO_BIN_EXE_llmrelay").into(),
+    )
+    .unwrap();
     cleanup.supervisor = Some(app.supervisor.clone());
     let claude_reviewer: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&app.hooks.claude_settings).unwrap()).unwrap();
@@ -2344,7 +2397,7 @@ async fn t10_role_auth_hook_and_human_boundary() {
     let control_task = tokio::spawn(control::serve_bound(
         app.clone(),
         shutdown.clone(),
-        serde_json::json!({}),
+        serde_json::json!({"instance_id":"t10"}),
         control_listener,
     ));
     let role_task = tokio::spawn(task_cli::serve_bound(
@@ -2460,21 +2513,82 @@ async fn t10_role_auth_hook_and_human_boundary() {
         )
         .await;
     } else {
-        for _ in 0..100 {
-            let evidence = store.session_evidence_json(&session).unwrap();
-            let diagnostics = app.diagnostics.read_sanitized(100).unwrap();
-            if evidence["role_results"] == 1
-                && diagnostics
-                    .iter()
-                    .any(|event| event["event_code"] == "role.ipc.rejected")
-                && diagnostics
-                    .iter()
-                    .any(|event| event["event_code"] == "control.ipc.rejected")
-            {
-                break;
+        let marker = root.join("descendant-ready");
+        t10_wait_for_marker(&marker.with_extension("listed")).await;
+        let inventory = || async {
+            control::request(
+                &paths.control_socket,
+                &ControlRequest::CapabilityInspect {
+                    session_id: session.clone(),
+                },
+            )
+            .await
+            .unwrap()
+            .result["role_tool_inventory"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(inventory().await, "listed");
+        let (lease, _) = app
+            .supervisor
+            .acquire_input(&session, "t10-operator", 30)
+            .unwrap();
+        // A disconnect or background release cannot activate the listed helper.
+        app.supervisor.release_input(&session, &lease).unwrap();
+        assert_eq!(inventory().await, "listed");
+        let (lease, _) = app
+            .supervisor
+            .acquire_input(&session, "t10-operator", 30)
+            .unwrap();
+        let release = ControlRequest::CapabilityReleaseInput {
+            session_id: session.clone(),
+            lease,
+        };
+        control::request(&paths.control_socket, &release)
+            .await
+            .unwrap();
+        assert_eq!(inventory().await, "keyboard_returned");
+        app.supervisor
+            .acquire_input(&session, "t10-shortcut-unavailable", 30)
+            .unwrap();
+        assert_eq!(inventory().await, "listed");
+        let instance = paths.root.clone();
+        let role_session = session.clone();
+        tokio::task::spawn_blocking(move || {
+            for expected in ["Returned keyboard control", "already has keyboard control"] {
+                let result = std::process::Command::new(env!("CARGO_BIN_EXE_llmrelay"))
+                    .args(["capability", "--data-dir"])
+                    .arg(&instance)
+                    .args(["return-keyboard", "--session", &role_session])
+                    .output()
+                    .unwrap();
+                assert!(
+                    result.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                assert!(String::from_utf8_lossy(&result.stdout).contains(expected));
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        })
+        .await
+        .unwrap();
+        assert_eq!(inventory().await, "keyboard_returned");
+        std::fs::write(marker.with_extension("returned"), b"returned").unwrap();
+        t10_wait_for_marker(&marker).await;
+        let diagnostics = app.diagnostics.read_sanitized(100).unwrap();
+        for code in ["role.ipc.rejected", "control.ipc.rejected"] {
+            assert!(diagnostics.iter().any(|event| event["event_code"] == code));
         }
+        let inspected = control::request(
+            &paths.control_socket,
+            &ControlRequest::CapabilityInspect {
+                session_id: session.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(inspected.result["role_tool_inventory"], "disconnected");
         let evidence = store.session_evidence_json(&session).unwrap();
         assert_eq!(
             (

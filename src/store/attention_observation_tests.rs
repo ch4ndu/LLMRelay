@@ -362,6 +362,100 @@ impl Drop for ObservedSession {
 }
 
 #[test]
+fn agy_release_and_native_acceptance_are_distinct_and_bound_to_the_current_epoch() -> Result<()> {
+    let fixture = ObservedSession::new("agy-native-turn");
+    let store = &fixture.store;
+    let epoch: String = {
+        let conn = store.lock()?;
+        conn.execute_batch("UPDATE role_generations SET provider='agy'; UPDATE sessions SET provider='agy',native_session_id=NULL;")?;
+        conn.execute("INSERT INTO role_credentials(id,role_generation_id,token_hash,permissions_json,created_at) VALUES('credential','g',?1,'[]','now')", [auth::hash_secret("turn-fixture")])?;
+        conn.query_row(
+            "SELECT transcript_epoch FROM sessions WHERE id='s'",
+            [],
+            |r| r.get(0),
+        )?
+    };
+    let bound = crate::domain::HookInvocation {
+        project_id: "p".into(),
+        attempt_id: "a".into(),
+        role_generation_id: "g".into(),
+        session_id: "s".into(),
+        credential_id: "credential".into(),
+        transcript_epoch: epoch.clone(),
+        provider: crate::domain::Provider::Agy,
+    };
+    let peer = RolePeerProvenance {
+        peer_pid: 4242,
+        peer_process_group_id: 4242,
+        peer_start_marker: "peer".into(),
+        managed_root_pid: 4242,
+        managed_root_start_marker: "root".into(),
+        state: "managed_process_group_untrusted_payload".into(),
+    };
+    let mut payload = serde_json::json!({"hookEventName":"PreInvocation","cwd":fixture.root,"modelName":"model",
+        "conversationId":CAPACITY_NATIVE,"invocationNum":0,"lastUserInput":"neutral marker"});
+    store.record_agy_hook(
+        &bound,
+        &peer,
+        &payload,
+        true,
+        Some("reserved task"),
+        true,
+        None,
+    )?;
+    let accepted = || -> Result<i64> {
+        Ok(store.lock()?.query_row(
+            "SELECT COUNT(*) FROM hook_events WHERE json_extract(payload_json,'$.task_accepted')=1",
+            [],
+            |r| r.get(0),
+        )?)
+    };
+    assert_eq!(accepted()?, 0);
+    payload["invocationNum"] = 1.into();
+    payload["lastUserInput"] = "other task".into();
+    store.record_agy_hook(&bound, &peer, &payload, true, None, true, None)?;
+    assert_eq!(accepted()?, 0);
+    payload["lastUserInput"] = "reserved task".into();
+    for _ in 0..2 {
+        store.record_agy_hook(&bound, &peer, &payload, true, None, true, None)?;
+    }
+    assert_eq!(accepted()?, 1);
+    let supervisor =
+        crate::supervisor::Supervisor::new(store.clone(), fixture.root.join("transcripts"));
+    let mut stop = payload.clone();
+    stop["hookEventName"] = "Stop".into();
+    stop["fullyIdle"] = true.into();
+    stop["terminationReason"] = "ERROR".into();
+    store.record_agy_hook(&bound, &peer, &stop, true, None, true, None)?;
+    assert_eq!(
+        supervisor.inspect_agy_startup("s", &epoch, None)?,
+        "native_turn_error"
+    );
+    store.record_agy_hook(&bound, &peer, &payload, true, None, true, None)?;
+    assert_ne!(
+        supervisor.inspect_agy_startup("s", &epoch, None)?,
+        "native_turn_error"
+    );
+    store
+        .lock()?
+        .execute("UPDATE sessions SET status='exited' WHERE id='s'", [])?;
+    assert_eq!(
+        supervisor.inspect_agy_startup("s", &epoch, None)?,
+        "exited_after_task_release"
+    );
+    store.lock()?.execute(
+        "UPDATE sessions SET transcript_epoch='next' WHERE id='s'",
+        [],
+    )?;
+    assert!(supervisor.inspect_agy_startup("s", &epoch, None).is_err());
+    assert_eq!(
+        supervisor.inspect_agy_startup("s", "next", None)?,
+        "exited_before_task_release"
+    );
+    Ok(())
+}
+
+#[test]
 fn comparison_timing_atomic_boundaries_replay_conflict_and_backup() {
     let session = ObservedSession::new("comparison-boundaries");
     session.execute("UPDATE sessions SET status='launch_reserved',launch_state='spawning',process_identity_json=NULL;

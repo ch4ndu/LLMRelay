@@ -5833,7 +5833,10 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
             session["observed_usage"] = serde_json::to_value(session_observed_usage(
                 &connection,
                 &session_id,
-                json_text(session, "provider") == Some("codex"),
+                json_text(session, "provider")
+                    .context("Session has no provider")?
+                    .parse()
+                    .map_err(anyhow::Error::msg)?,
                 session
                     .pointer("/native_turn/accepted_hook_event_id")
                     .and_then(serde_json::Value::as_str),
@@ -7050,14 +7053,19 @@ fn observed_usage(
 fn session_observed_usage(
     connection: &Connection,
     session_id: &str,
-    supported: bool,
+    provider: crate::domain::Provider,
     accepted_id: Option<&str>,
 ) -> Result<crate::domain::SessionObservedUsage> {
     use crate::domain::{ObservedUsage, SessionObservedUsage};
-    if !supported {
+    let unavailable_provider = match provider {
+        crate::domain::Provider::Codex => None,
+        crate::domain::Provider::Claude => Some("Claude"),
+        crate::domain::Provider::Agy => Some("AGY"),
+    };
+    if let Some(name) = unavailable_provider {
         let mut unavailable =
-            ObservedUsage::unavailable("Observed usage is not supported for Claude yet.");
-        unavailable.source = "Claude usage unavailable".into();
+            ObservedUsage::unavailable(&format!("Observed usage is not supported for {name} yet."));
+        unavailable.source = format!("{name} usage unavailable");
         return Ok(SessionObservedUsage {
             current_turn: unavailable.clone(),
             session: unavailable,
@@ -11255,15 +11263,9 @@ fn observed_fact<'a>(observation: &'a OpenObservation, key: &str) -> &'a str {
 }
 
 fn capacity_status(connection: &rusqlite::Connection) -> Result<serde_json::Value> {
-    let (occupied, codex, claude, reservations, managers, codex_managers, claude_managers): (i64, i64, i64, i64, i64, i64, i64) =
-        connection.query_row(
-            "SELECT COUNT(*),
-                    COALESCE(SUM(CASE WHEN provider='codex' THEN 1 ELSE 0 END),0),
-                    COALESCE(SUM(CASE WHEN provider='claude' THEN 1 ELSE 0 END),0),
-                    COALESCE(SUM(is_reservation),0),
-                    COALESCE(SUM(CASE WHEN role='manager' THEN 1 ELSE 0 END),0),
-                    COALESCE(SUM(CASE WHEN provider='codex' AND role='manager' THEN 1 ELSE 0 END),0),
-                    COALESCE(SUM(CASE WHEN provider='claude' AND role='manager' THEN 1 ELSE 0 END),0)
+    let mut statement = connection.prepare(
+        "SELECT provider, COUNT(*), COALESCE(SUM(is_reservation),0),
+                COUNT(CASE WHEN role='manager' THEN 1 END)
              FROM (
                SELECT s.provider AS provider,rg.role AS role,0 AS is_reservation
                FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id
@@ -11279,29 +11281,35 @@ fn capacity_status(connection: &rusqlite::Connection) -> Result<serde_json::Valu
                  AND rs.revision=lp.settings_revision
                LEFT JOIN switch_intents si ON si.id=lp.switch_intent_id
                WHERE lp.state='issued'
-             ) occupied",
-            [],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                ))
-            },
-        )?;
+             ) occupied GROUP BY provider",
+    )?;
+    let mut occupied = 0;
+    let mut reservations = 0;
+    let mut managers = 0;
+    let mut by_provider = serde_json::json!({"codex":0,"claude":0,"agy":0});
+    let mut managers_by_provider = by_provider.clone();
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let provider: Option<String> = row.get(0)?;
+        let count: i64 = row.get(1)?;
+        let manager_count: i64 = row.get(3)?;
+        occupied += count;
+        reservations += row.get::<_, i64>(2)?;
+        managers += manager_count;
+        if let Some(provider) = provider {
+            by_provider[&provider] = count.into();
+            managers_by_provider[&provider] = manager_count.into();
+        }
+    }
     Ok(serde_json::json!({
         "global_processes":4,
         "active_invocations_per_provider":2,
         "managers_per_provider":1,
         "idle_persistent_managers_count_as_invocations":true,
         "occupied_global":occupied,
-        "occupied_by_provider":{"codex":codex,"claude":claude},
+        "occupied_by_provider":by_provider,
         "occupied_managers":managers,
-        "occupied_managers_by_provider":{"codex":codex_managers,"claude":claude_managers},
+        "occupied_managers_by_provider":managers_by_provider,
         "issued_reservations":reservations,
         "policy":"up to four occupied invocations; each provider admits two, with at most one manager. Live idle managers, pending reservations, stopping sessions, and recovery-required sessions continue to occupy capacity"
     }))
@@ -12043,6 +12051,7 @@ pub(crate) fn task_checkout_scope(
             let version = match profile.provider {
                 crate::domain::Provider::Codex => crate::providers::codex::EXACT_CODEX_VERSION,
                 crate::domain::Provider::Claude => crate::providers::claude::EXACT_CLAUDE_VERSION,
+                crate::domain::Provider::Agy => crate::providers::agy::INTERACTIVE_VERSION,
             };
             let binding = crate::provider_compatibility::BundleSet::embedded().resolve(
                 profile.provider,

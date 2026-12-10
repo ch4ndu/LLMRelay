@@ -42,6 +42,7 @@ pub(crate) fn inspection(
     let version = match provider {
         Provider::Codex => crate::providers::codex::EXACT_CODEX_VERSION,
         Provider::Claude => crate::providers::claude::EXACT_CLAUDE_VERSION,
+        Provider::Agy => unreachable!("no app-wide AGY model observation"),
     };
     ProviderLocalInspection {
         provider,
@@ -64,6 +65,7 @@ pub(crate) fn inspection(
                 config_identity: serde_json::json!({"revision": "synthetic"}),
             },
             Provider::Claude => crate::providers::claude::inspect_observation_account(),
+            Provider::Agy => unreachable!("no app-wide AGY model observation"),
         }),
         policy: bundles
             .resolve_policy(provider, version, PolicyMode::ProviderObservation)

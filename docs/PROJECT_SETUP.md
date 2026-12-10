@@ -135,6 +135,68 @@ starts no provider conversation and does not establish model availability,
 project permissions or coding capability. New app-wide coding-check starts are
 unavailable; authorize and verify coding access in the selected project task.
 
+For Google Antigravity, choose **Check AGY status**. On macOS with AGY 1.5.20 or 1.5.25,
+LLMRelay checks the service account's saved CLI sign-in with a session-list
+request for an empty folder. The check does not use API keys from the environment. If AGY requests authentication, open `agy` in a terminal
+as the service account, complete sign-in there, then run the check again. An
+inconclusive check leaves the sign-in state unknown. Other versions and
+platforms show the installation result only. You can save Antigravity in project
+role settings and Single agent writer profiles. Ordinary TRIP worktree dispatch
+requires the selected role’s published project verification. For an independent Single agent writer, select `gemini-4-neon-high` with
+high effort on AGY 1.5.25, choose an isolated worktree and complete profile
+admission. Main checkout is unavailable for AGY. Both tested versions
+requested authentication when the macOS policy protected Keychain files.
+
+Folder trust belongs to AGY. If an interactive session asks you to trust a
+folder, check the displayed path and make that decision in the CLI. **Check
+AGY status** inspects the account from an empty folder and cannot tell you
+whether a project or a separate task worktree is trusted.
+
+On the Sessions screen, **Check AGY session status** inspects the displayed
+invocation. It shows when the tool list is waiting, when the keyboard can
+be returned, and when the native hook received the task release. If AGY
+reports that a turn ended with an error while the session is still open,
+choose **View output** to read the CLI's message. For a quota limit, AGY
+may also display an estimated reset time.
+
+AGY normally saves trusted folder paths in `trustedWorkspaces` in
+`~/.gemini/antigravity-cli/settings.json`. Managed roles have read-only
+access to that file because it also contains your global tool permissions.
+If AGY reports `Failed to save settings` after you trust the folder, your
+choice applies to the running process. AGY can ask again when the same
+role resumes. A different role session has its own folder.
+
+For an interactive role on AGY 1.5.25, use the managed terminal when LLMRelay reports that it is waiting for the role tools.
+
+1. If a welcome card says `esc to dismiss`, press Esc once. When you see
+   `? for shortcuts`, you are at the command prompt.
+2. Type `/mcp` and press Enter. Wait until the LLMRelay server is connected
+   and lists the role's tools.
+3. Press Esc to close the panel. Choose **Release keyboard control** or hold
+   Control and press the right bracket key (`]`) in the controlling attachment.
+
+A resumed session may need these steps again. Closing the window leaves the
+role tools waiting. Ctrl-C goes directly to AGY and can close the session
+before the role receives its task.
+
+If the shortcut has no effect, leave the role terminal open. After the tools
+appear, run `llmrelay capability return-keyboard --session <id>` from a second
+terminal. For a separate service instance, put `--data-dir <directory>`
+immediately after `capability`. This transfers the current session's input
+lease and returns control. The original terminal can keep showing its output.
+
+During qualification, `llmrelay capability inspect --session <id>` shows
+`agy_startup`. While it says `waiting_for_role_tools`, attach to the terminal
+to see AGY's own trust or setup prompt. `return_keyboard` means the role tools
+are listed. After handback, `waiting_for_native_turn` means the task is still
+held until AGY confirms the reserved conversation. `task_released` means
+LLMRelay released the task to AGY's hook. `conversation_mismatch` means AGY
+opened an unexpected conversation or workspace and LLMRelay stopped the turn.
+If the helper disconnects, open `/mcp`
+again and return the keyboard after it lists the tools.
+An `exited_before_task_release` session has ended before the host recorded
+releasing its first task. Start a fresh qualification run if this occurs.
+
 Historical batches remain visible with refresh and cancellation controls.
 **Check or close the earlier request** reconciles a saved uncertain request by
 its original identity without contacting a model. An uncertain response retains
@@ -238,7 +300,7 @@ After installation, ordinary runtime checks establish evidence for the policy us
 
 When more than one runtime verification group exists, use **Runtime verification group** to return to earlier authorized checks. A correction for one role does not hide the remaining roles in an earlier group or authorize another launch.
 
-New ordinary runtime preparations use `functional-v2` for both Codex and Claude.
+New ordinary runtime preparations use `functional-v2` for Codex, Claude and AGY.
 Select one provider for all six roles in Role Settings, or keep a mixed
 configuration. Each exact role/model/effort selection must qualify separately;
 there is no automatic switch to another provider. A live cmux diagnostic socket

@@ -2662,6 +2662,7 @@ const MIGRATION_048: &str = include_str!("../migrations/048_recipe_schedule_exec
 const MIGRATION_049: &str = include_str!("../migrations/049_recipe_writer_schedules.sql");
 const MIGRATION_050: &str = include_str!("../migrations/050_retire_unqualified_execution.sql");
 const MIGRATION_051: &str = include_str!("../migrations/051_trip_integration_dispatch.sql");
+const MIGRATION_053: &str = include_str!("../migrations/053_agy_writer_profile.sql");
 const MIGRATION_052: &str = include_str!("../migrations/052_audit_indexes_and_triggers.sql");
 
 #[derive(Clone, Copy)]
@@ -4221,6 +4222,123 @@ impl Store {
             bail!("injected interruption after role report commit")
         }
         Ok(result)
+    }
+
+    /// Record the actual AGY callback. Reserving an empty ACP conversation does
+    /// not imply that the terminal emitted SessionStart or accepted a user turn.
+    pub(crate) fn record_agy_hook(
+        &self,
+        context: &crate::domain::HookInvocation,
+        peer: &RolePeerProvenance,
+        payload: &serde_json::Value,
+        matched: bool,
+        released_prompt: Option<&str>,
+        active: bool,
+        permitted: Option<bool>,
+    ) -> Result<()> {
+        let event = payload["hookEventName"]
+            .as_str()
+            .context("Missing AGY event")?;
+        if !matches!(
+            event,
+            "SessionStart"
+                | "PreInvocation"
+                | "PreToolUse"
+                | "PostToolUse"
+                | "PostInvocation"
+                | "Stop"
+        ) {
+            bail!("Unexpected AGY hook event")
+        }
+        let native = payload["conversationId"]
+            .as_str()
+            .context("Missing AGY conversation ID")?;
+        uuid::Uuid::parse_str(native)?;
+        let mut detail = serde_json::json!({"hookEventName":event,"cwd":payload["cwd"],"conversationId":native,
+            "modelName":payload["modelName"],"invocationNum":payload["invocationNum"],"matched":matched,
+            "task_release":released_prompt.is_some(),"active_turn":active,"epoch":context.transcript_epoch});
+        if let Some(text) = payload["lastUserInput"].as_str() {
+            detail["input_hash"] = json_hash(&text)?.into();
+        }
+        if let Some(call) = payload["toolCall"].as_object() {
+            detail["toolCall"] = serde_json::json!({"id":call.get("id"),"name":call.get("name"),
+                "arguments_hash":json_hash(&call.get("args"))?});
+            detail["tool_error"] = payload["error"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+                .into();
+        }
+        if let Some(allowed) = permitted {
+            detail["allowed"] = allowed.into();
+            if allowed && payload["toolCall"]["name"] == "mcp_llmrelay_report_functional" {
+                if let Ok(report) = crate::providers::agy_role_tools::native_functional_report(
+                    &payload["toolCall"]["args"],
+                ) {
+                    detail["report_hash"] = json_hash(&report)?.into();
+                }
+            }
+        }
+        if event == "Stop" {
+            detail["fullyIdle"] = payload["fullyIdle"].clone();
+            detail["terminationReason"] = payload["terminationReason"].clone();
+        }
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions s JOIN role_credentials rc ON rc.role_generation_id=s.role_generation_id
+            JOIN role_generations rg ON rg.id=rc.role_generation_id WHERE s.id=?1 AND s.transcript_epoch=?2 AND rg.id=?3 AND rc.id=?4 AND rc.revoked_at IS NULL
+            AND rg.status='running' AND s.status='running' AND s.provider='agy' AND rg.provider='agy')",
+            params![context.session_id,context.transcript_epoch,context.role_generation_id,context.credential_id],|r|r.get(0))?;
+        if !current {
+            bail!("AGY hook belongs to an inactive role invocation");
+        }
+        if let Some(prompt) = released_prompt {
+            detail["released_input_hash"] = json_hash(&prompt)?.into();
+            let changed=tx.execute("UPDATE sessions SET native_session_id=?1,native_identity_source='managed_descendant_hook_unverified',
+                hook_trust_state='observed_unverified',updated_at=?2 WHERE id=?3 AND (native_session_id IS NULL OR native_session_id=?1)",
+                params![native,now,context.session_id])?;
+            if !matched || changed != 1 {
+                bail!("AGY conversation changed before task release");
+            }
+        }
+        let hook_id = uuid::Uuid::new_v4().to_string();
+        let accepted = if active
+            && event == "PreInvocation"
+            && payload["invocationNum"].as_u64().is_some_and(|n| n > 0)
+        {
+            tx.query_row("SELECT EXISTS(SELECT 1 FROM hook_events h WHERE h.session_id=?1 AND h.role_generation_id=?2
+                AND h.native_session_id=?3 AND h.provider='agy' AND h.event_name='PreInvocation'
+                AND json_extract(h.payload_json,'$.epoch')=?4 AND json_extract(h.payload_json,'$.task_release')=1
+                AND json_extract(h.payload_json,'$.released_input_hash')=?5)
+                AND NOT EXISTS(SELECT 1 FROM hook_events h WHERE h.session_id=?1 AND h.role_generation_id=?2
+                AND h.native_session_id=?3 AND h.provider='agy' AND h.event_name='PreInvocation'
+                AND json_extract(h.payload_json,'$.epoch')=?4 AND json_extract(h.payload_json,'$.task_accepted')=1)",
+                params![context.session_id,context.role_generation_id,native,context.transcript_epoch,detail["input_hash"].as_str()],|r| r.get::<_,bool>(0))?
+        } else {
+            false
+        };
+        if accepted {
+            detail["task_accepted"] = true.into();
+        }
+        tx.execute("INSERT INTO hook_events(id,session_id,role_generation_id,provider,event_name,native_session_id,payload_json,peer_pid,
+            peer_process_group_id,peer_start_marker,provenance_state,received_at) VALUES(?1,?2,?3,'agy',?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![hook_id,context.session_id,context.role_generation_id,
+                if matched {event} else {"UntrustedNativeEvent"},native,detail.to_string(),peer.peer_pid,peer.peer_process_group_id,
+                peer.peer_start_marker,peer.state,now])?;
+        if active {
+            let readiness = if event == "Stop" && payload["fullyIdle"] == true {
+                "idle_candidate"
+            } else {
+                "busy"
+            };
+            tx.execute("UPDATE sessions SET readiness_state=?1,updated_at=?2 WHERE id=?3 AND transcript_epoch=?4 AND native_session_id=?5",
+                params![readiness, now, context.session_id, context.transcript_epoch, native])?;
+        }
+        if accepted {
+            reconcile_accepted_resume_turn(&tx, context, &hook_id, &now)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn save_hook_event(
@@ -7084,6 +7202,84 @@ impl Store {
         .context("parse persisted invocation input")
     }
 
+    pub(crate) fn agy_session_scope(
+        &self,
+        session: &str,
+        epoch: &str,
+        resumed: bool,
+    ) -> Result<crate::providers::agy_launch::ToolScope> {
+        use crate::providers::agy_launch::ToolScope;
+        let conn = self.lock()?;
+        let (isolated, permit, cell, functional, resume_count): (bool, Option<String>, Option<String>, bool, i64) =
+            conn.query_row("SELECT a.status='capability_validation',sp.purpose,s.validation_cell,
+                COALESCE(json_extract(s.launch_config_json,'$.security_policy.qualification_contract')='functional-v2',0),s.resume_count
+                FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id JOIN attempts a ON a.id=rg.attempt_id
+                LEFT JOIN trip_setup_permits sp ON sp.id=s.setup_permit_id AND sp.attempt_id=a.id
+                  AND sp.role=rg.role AND sp.setup_operation_id=a.setup_operation_id AND sp.state='issued'
+                WHERE s.id=?1 AND s.provider='agy' AND s.transcript_epoch=?2 AND s.status='launch_reserved'",
+                params![session, epoch], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+        if resumed != (resume_count > 0) {
+            bail!("AGY resume does not match its reserved invocation");
+        }
+        match (permit.as_deref(), cell.as_deref()) {
+            (Some("runtime_probe"), Some("trip_runtime_probe")) if functional => Ok(if resumed {
+                ToolScope::FunctionalRecall
+            } else {
+                ToolScope::FunctionalFirst
+            }),
+            (Some("setup_discovery"), Some("trip_setup_discovery")) => {
+                Ok(ToolScope::SetupDiscovery)
+            }
+            (Some("profile_probe"), Some("trip_setup_probe")) => Ok(ToolScope::Isolated),
+            (None, _) if isolated => Ok(ToolScope::Isolated),
+            (None, None) => {
+                let writer: Option<(String,String)> = conn.query_row(
+                    "SELECT s.executable_version,json_extract(s.launch_config_json,'$.native_contract.policy_binding_hash')
+                     FROM sessions s JOIN execution_bindings b ON b.role_generation_id=s.role_generation_id
+                     JOIN workflow_run_profiles rp ON rp.attempt_id=b.attempt_id AND rp.slot_key=b.slot_key AND rp.policy_hash=b.policy_hash
+                     JOIN profile_admissions pa ON pa.id=rp.admission_id JOIN attempts a ON a.id=b.attempt_id
+                     WHERE s.id=?1 AND b.actor='single_agent' AND b.session_contract='retained' AND s.setup_permit_id IS NULL
+                       AND json_extract(s.launch_config_json,'$.actor')=b.actor
+                       AND json_extract(s.launch_config_json,'$.checkout_scope') IS NULL
+                       AND (pa.state='activated' OR (pa.state='pending' AND pa.probe_task_id=a.task_id))",
+                     [session], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+                if let Some((version, hash)) = writer {
+                    let policy = self.compatibility_bundles.resolve_policy(
+                        crate::domain::Provider::Agy,
+                        &version,
+                        crate::provider_compatibility::PolicyMode::SingleAgentWriter,
+                    )?;
+                    if let Some(reason) = policy.native_calls_disabled_reason() {
+                        bail!("{reason}");
+                    }
+                    if policy.synthetic_origin || policy.effective_hash != hash {
+                        bail!("AGY writer policy differs from the reserved profile");
+                    }
+                    return Ok(ToolScope::Workflow);
+                }
+                let (config,attempt,revision): (String,String,i64) = conn.query_row(
+                    "SELECT s.launch_config_json,rg.attempt_id,rg.config_revision FROM sessions s
+                     JOIN role_generations rg ON rg.id=s.role_generation_id
+                     WHERE s.id=?1 AND s.setup_permit_id IS NULL AND rg.role NOT IN ('single_agent','single_agent_reviewer')
+                       AND json_extract(s.launch_config_json,'$.security_policy.checkout_scope') IS NULL",
+                    [session], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?
+                    .context("AGY needs a qualified worktree actor for ordinary dispatch")?;
+                let config: LaunchConfig = serde_json::from_str(&config)?;
+                require_supported_capability_in(&conn, &config, &self.compatibility_bundles)?;
+                crate::trip::require_attempt_profile_launch_with_bundles(
+                    &conn,
+                    &attempt,
+                    config.role,
+                    revision,
+                    &config,
+                    &self.compatibility_bundles,
+                )?;
+                Ok(ToolScope::Workflow)
+            }
+            _ => bail!("This AGY session has no current setup or runtime permission for the requested role. Check its profile in Project Setup."),
+        }
+    }
+
     pub fn is_isolated_validation_session(&self, session_id: &str) -> Result<bool> {
         let connection = self.lock()?;
         Ok(connection.query_row("SELECT a.status='capability_validation' FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id JOIN attempts a ON a.id=rg.attempt_id WHERE s.id=?1",params![session_id],|row|row.get(0))?)
@@ -7289,7 +7485,9 @@ impl Store {
         let role_kind: RoleKind = role.parse().map_err(|error: String| anyhow!(error))?;
         let provider_kind: crate::domain::Provider =
             provider.parse().map_err(|error: String| anyhow!(error))?;
-        crate::providers::require_production_role(provider_kind, role_kind)?;
+        if provider_kind == crate::domain::Provider::Agy {
+            bail!("AGY worktree roles require native functional qualification");
+        }
         let session_config_hash = capability_key.clone().ok_or_else(|| {
             anyhow!(
                 "capability session predates frozen invocation identity; launch a fresh validation"
@@ -8122,7 +8320,6 @@ impl Store {
             }
         }
         if !validation_dispatch {
-            crate::providers::require_production_role(resolved_config.provider, role)?;
             let bound:bool=transaction.query_row("SELECT EXISTS(SELECT 1 FROM trip_attempt_profiles WHERE attempt_id=?1 AND role=?2 AND settings_revision=?3 AND json_extract(profile_json,'$.provider')=?4 AND json_extract(profile_json,'$.model')=?5 AND json_extract(profile_json,'$.effort')=?6)",params![attempt_id,role.to_string(),revision,resolved_config.provider.to_string(),resolved_config.model,resolved_config.effort],|row|row.get(0))?;
             if !bound {
                 bail!("attempt lacks an effective task-profile authority for this role")
@@ -8223,7 +8420,6 @@ impl Store {
         let role: RoleKind = role_text.parse().map_err(|error: String| anyhow!(error))?;
         let config: crate::domain::RoleOverride = serde_json::from_str(&config_json)?;
         if !validation_dispatch {
-            crate::providers::require_production_role(config.provider, role)?;
             crate::trip::require_recorded_task_profile_authority(
                 &transaction,
                 &task_id,
@@ -11466,8 +11662,8 @@ impl Store {
         )?;
         transaction.execute(
             "INSERT INTO attempts(id, task_id, context_id, phase, base_revision, configuration_revision, status, created_at, updated_at, workflow_version, workflow_hash)
-             VALUES(?1, ?2, ?3, 'plan_review', ?4, 1, 'capability_validation', ?5, ?5, ?6, ?7)",
-            params![attempt_id, task_id, context_id, base_revision, now, crate::workflow_resources::WORKFLOW_VERSION, crate::workflow_resources::workflow_hash()],
+             VALUES(?1, ?2, ?3, ?8, ?4, 1, 'capability_validation', ?5, ?5, ?6, ?7)",
+            params![attempt_id, task_id, context_id, base_revision, now, crate::workflow_resources::WORKFLOW_VERSION, crate::workflow_resources::workflow_hash(), crate::trip::runtime_phase(request.role)],
         )?;
         let launch_json = serde_json::to_string(launch)?;
         transaction.execute(
@@ -13160,7 +13356,14 @@ impl Store {
                 params![session_id,generation],
                 |row| row.get(0),
             )?;
-        if (!phase_allowed && !typed_setup_resume && !main_verification)
+        // Earlier isolated capability launches recorded plan_review for every role.
+        let isolated_placeholder_phase = attempt_status == "capability_validation"
+            && phase == "plan_review"
+            && legacy_or_runtime_validation_resume;
+        if (!phase_allowed
+            && !isolated_placeholder_phase
+            && !typed_setup_resume
+            && !main_verification)
             || (!review_current && !main_verification)
         {
             bail!("session authority, phase, review request, or process ownership changed; exact resume is blocked")
@@ -15580,7 +15783,7 @@ fn existing_schedule_reservation_in(
     Ok(true)
 }
 
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 52;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 53;
 
 /// Reads the durable state cursor. It is committed state only when the
 /// connection is in autocommit mode.
@@ -15592,8 +15795,8 @@ pub(crate) fn read_state_revision(connection: &Connection) -> rusqlite::Result<i
 
 /// The prior schemas an existing database may be migrated from at service
 /// start. Every other non-current version is left unchanged and refused.
-pub(crate) const SERVICE_UPGRADABLE_SCHEMA_VERSIONS: [i64; 21] = [
-    31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51,
+pub(crate) const SERVICE_UPGRADABLE_SCHEMA_VERSIONS: [i64; 22] = [
+    31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52,
 ];
 
 pub(crate) fn require_maintenance_schema(connection: &Connection) -> Result<i64> {
@@ -16277,6 +16480,23 @@ fn migrate(connection: &mut Connection) -> Result<()> {
         transaction
             .commit()
             .context("commit audit indexes and triggers migration")?;
+    }
+    if version <= 52 {
+        connection.pragma_update(None, "foreign_keys", "OFF")?;
+        let migrated = (|| -> Result<()> {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(MIGRATION_053)?;
+            let violation = tx
+                .query_row("PRAGMA foreign_key_check", [], |_| Ok(()))
+                .optional()?;
+            if violation.is_some() {
+                bail!("AGY writer profile migration would invalidate a foreign key");
+            }
+            tx.pragma_update(None, "user_version", 53)?;
+            tx.commit().context("commit AGY writer profile migration")
+        })();
+        restore_foreign_key_enforcement(connection)?;
+        migrated?;
     }
     Ok(())
 }
@@ -19945,7 +20165,7 @@ fn eligible_stopped_turn(
                JOIN role_credentials rc ON rc.role_generation_id=rg.id AND rc.revoked_at IS NULL
                LEFT JOIN trip_setup_permits sp ON sp.id=s.setup_permit_id
                WHERE (?1 IS NULL OR s.id=?1)
-                 AND (s.provider='codex' OR (?3 AND s.provider='claude'))
+                 AND (s.provider='codex' OR (?3 AND (s.provider='claude' OR (s.provider='agy' AND sp.purpose='runtime_probe'))))
                  AND rg.status='running' AND s.status='running'
                  AND (rg.role!='final_verifier' OR (?3 AND (s.provider='claude' OR sp.purpose='runtime_probe') AND s.resume_count=0))
                  AND s.native_session_id IS NOT NULL AND s.native_session_id!=''
@@ -19997,7 +20217,10 @@ fn eligible_stopped_turn(
                       (SELECT MAX(submit.rowid) FROM hook_events submit
                        WHERE submit.session_id=latest_stop.session_id
                          AND submit.role_generation_id=latest_stop.generation_id
-                         AND submit.event_name='UserPromptSubmit'
+                         AND (submit.event_name='UserPromptSubmit' OR (latest_stop.provider='agy'
+                           AND submit.event_name='PreInvocation' AND submit.provider='agy'
+                           AND json_extract(submit.payload_json,'$.task_release')=1
+                           AND json_extract(submit.payload_json,'$.epoch')=latest_stop.transcript_epoch))
                          AND submit.native_session_id=latest_stop.native_session_id
                          AND submit.provenance_state='managed_process_group_untrusted_payload'
                          AND submit.rowid>latest_stop.boundary
@@ -20252,6 +20475,9 @@ const SETUP_FIRST_TURN_STOP_ROWID_SQL: &str = "(SELECT MAX(stop.rowid) FROM hook
     WHERE stop.session_id=s.id AND stop.role_generation_id=rg.id AND stop.event_name='Stop'
       AND stop.native_session_id=s.native_session_id
       AND stop.provenance_state='managed_process_group_untrusted_payload'
+      AND (s.provider!='agy' OR (stop.provider='agy'
+          AND json_extract(stop.payload_json,'$.active_turn')=1 AND json_extract(stop.payload_json,'$.fullyIdle')=1
+          AND json_extract(stop.payload_json,'$.epoch')=s.transcript_epoch))
       AND stop.rowid>s.initial_hook_event_boundary_rowid)";
 
 /// The terminal notification observed from the admitted Claude release.

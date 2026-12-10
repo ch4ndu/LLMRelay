@@ -1,3 +1,4 @@
+import { isWorkflowProvider, providerLabel } from "../types";
 import { ErrorNotice, TechnicalDetails } from "./ErrorNotice";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -128,8 +129,7 @@ export const emptySingleAgentSelection = (
   check_ids: [],
 });
 
-const providerName = (provider: Provider) =>
-  provider === "claude" ? "Claude" : "Codex";
+
 
 // Configuration checks arrive as untyped records; only an ID makes one
 // selectable.
@@ -251,7 +251,7 @@ export function SingleAgentSelectionFields(
           {missingProfile && <option value={value.profile_revision_id} disabled>Saved profile revision is no longer available</option>}
           {profiles.map(({ profile, revision }) => (
             <option key={revision.id} value={revision.id}>
-              {profile.display_name} · {providerName(revision.provider)} ·{" "}
+              {profile.display_name} · {providerLabel(revision.provider)} ·{" "}
               {revision.model} · {revision.effort}
             </option>
           ))}
@@ -579,7 +579,7 @@ function SingleAgentSettings(
         <dd>
           {profile?.current_revision
             ? `${profile.display_name} · ${
-              providerName(profile.current_revision.provider)
+              providerLabel(profile.current_revision.provider)
             } · ${profile.current_revision.model} · ${profile.current_revision.effort}`
             : profileRevisionId
             ? "An earlier revision of a profile; its current settings may differ."
@@ -834,7 +834,7 @@ export function RoleSettings(
     ["backlog", "ready"].includes(task.lifecycle);
   const defaultsComplete = ROLES.every((role) => {
     const value = projectRoles[role];
-    return value && ["codex", "claude"].includes(value.provider) &&
+    return value && isWorkflowProvider(value.provider) &&
       typeof value.model === "string" && value.model.trim() &&
       typeof value.effort === "string" && value.effort.trim();
   });
@@ -1452,11 +1452,12 @@ export function RoleSettings(
                         onChange={(event) =>
                           setConfig({
                             ...value,
-                            provider: event.target.value as "codex" | "claude",
+                            provider: event.target.value as Provider,
                           })}
                       >
                         <option value="codex">Codex</option>
                         <option value="claude">Claude</option>
+                        <option value="agy">Antigravity (AGY)</option>
                       </select>
                     </label>
                     <ModelSelector
@@ -1499,7 +1500,7 @@ export function RoleSettings(
                   <>
                     <span className="role-profile">
                       {value
-                        ? `${value.provider === "claude" ? "Claude" : "Codex"} · ${value.model} · ${value.effort}`
+                        ? `${providerLabel(value.provider)} · ${value.model} · ${value.effort}`
                         : "Not configured"}
                       {pendingReplacement && (
                         <small> · requested change, not active yet</small>
