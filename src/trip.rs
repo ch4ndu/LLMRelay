@@ -11331,7 +11331,13 @@ pub(crate) fn require_setup_session_confinement(
             .context("AGY setup launch lacks structured target read denials")?
         }
         Provider::Codex => {
-            crate::providers::codex::require_denied_read_floor(&identity)?;
+            if identity.executable_version == crate::providers::codex::STRUCTURED_WRITER_VERSION {
+                crate::providers::codex::structured_writer::trip::require_current(
+                    &identity, &workspace,
+                )?;
+            } else {
+                crate::providers::codex::require_denied_read_floor(&identity)?;
+            }
             identity
                 .security_policy
                 .pointer("/permission_profile/filesystem/deny")

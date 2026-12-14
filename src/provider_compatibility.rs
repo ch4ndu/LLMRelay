@@ -1353,6 +1353,20 @@ fn validate_compiled(
                 "llmrelay-agy-hook-v1",
             )
         }
+        Provider::Codex
+            if selector.exact_version == crate::providers::codex::STRUCTURED_WRITER_VERSION =>
+        {
+            if contract.contract_revision != "codex-stdio-trip-v1" {
+                return Err(());
+            }
+            (
+                "codex-stdio-trip-policy-v1",
+                "codex-stdio-launch-v1",
+                "codex-stdio-resume-v1",
+                "codex-bridge-credential-v1",
+                crate::providers::codex::structured_writer::TRIP_TRANSPORT,
+            )
+        }
         Provider::Codex => {
             if selector.exact_version != crate::providers::codex::EXACT_CODEX_VERSION
                 || selector.exact_version != CODEX_EXACT_VERSION
@@ -1441,7 +1455,7 @@ mod tests {
     }
 
     #[test]
-    fn structured_codex_qualifies_only_the_reviewed_writer() {
+    fn structured_codex_separates_trip_from_the_reviewed_single_agent_writer() {
         let version = crate::providers::codex::STRUCTURED_WRITER_VERSION;
         let release = BundleSet::embedded();
         let fixture = BundleSet::provisional_native_fixture(version).unwrap();
@@ -1486,7 +1500,13 @@ mod tests {
                 RoleKind::CodeReviewer,
                 RoleKind::FinalReviewer,
             ] {
-                assert!(bundles.resolve(Provider::Codex, version, role).is_err());
+                let binding = bundles.resolve(Provider::Codex, version, role).unwrap();
+                assert_eq!(binding.contract_revision, "codex-stdio-trip-v1");
+                assert_ne!(binding.effective_hash, candidate.effective_hash);
+                assert_eq!(
+                    binding.session_class == SessionClass::FreshFinal,
+                    role == RoleKind::FinalReviewer
+                );
             }
         }
         assert_eq!(

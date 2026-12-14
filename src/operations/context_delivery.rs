@@ -339,6 +339,40 @@ impl Application {
         let ordinary_task = setup_contract.is_none() && !isolated_validation;
         let task:String=connection.query_row("SELECT json_object('id',id,'project_id',project_id,'title',title,'description',description,'acceptance_criteria',json(acceptance_criteria_json),'priority',priority,'lifecycle',lifecycle,'attention',attention,'version',version) FROM tasks WHERE id=?1",params![context.task_id],|row|row.get(0))?;
         let attempt:String=connection.query_row("SELECT json_object('id',id,'phase',phase,'status',status,'base_revision',base_revision,'plan_hash',plan_hash,'candidate_hash',candidate_hash,'accepted_snapshot_id',accepted_snapshot_id,'parent_attempt_id',parent_attempt_id,'scope_hash',scope_hash,'configuration_hash',configuration_hash,'workflow_version',workflow_version,'workflow_hash',workflow_hash) FROM attempts WHERE id=?1",params![context.attempt_id],|row|row.get(0))?;
+        let mut attempt: serde_json::Value = serde_json::from_str(&attempt)?;
+        if ordinary_task
+            && attempt["candidate_hash"].is_string()
+            && matches!(
+                context.role,
+                crate::domain::RoleKind::Manager
+                    | crate::domain::RoleKind::CodeReviewer
+                    | crate::domain::RoleKind::FinalReviewer
+            )
+        {
+            // Match the latest completed freeze first. Never fall back to a
+            // previous comparison when a repair yields identical file bytes.
+            let comparison: Option<String> = connection
+                .query_row(
+                    "SELECT e.detail_json FROM freeze_intents f
+                 JOIN snapshots s ON s.id=f.result_snapshot_id AND s.attempt_id=f.attempt_id
+                 LEFT JOIN audit_events e ON e.entity_kind='freeze' AND e.entity_id=f.id
+                    AND e.event_code='candidate.index.compared' AND e.actor_kind='service'
+                 WHERE f.attempt_id=?1 AND f.state='complete' AND f.kind='candidate'
+                    AND s.complete=1 AND s.manifest_hash=?2 AND s.original_base=?3
+                 ORDER BY f.rowid DESC LIMIT 1",
+                    params![
+                        context.attempt_id,
+                        attempt["candidate_hash"].as_str(),
+                        attempt["base_revision"].as_str()
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            if let Some(detail) = comparison {
+                attempt["candidate_index_comparison"] = serde_json::from_str(&detail)?;
+            }
+        }
         let plan_record: Option<(String, String)> = connection
             .query_row(
                 "SELECT s.id,s.manifest_hash FROM snapshots s
@@ -1218,7 +1252,7 @@ impl Application {
             "acknowledgement_rule":"Only a row with acknowledgement_eligible=true may be acknowledged. queued, delivery_reserved, written_awaiting_submit, and delivery_unknown do not prove native submission.",
             "server_guard":"The service still requires the exact current manager generation and correlated submitted state."
         }));
-        let mut value = serde_json::json!({"identity":context,"task":serde_json::from_str::<serde_json::Value>(&task)?,"attempt":serde_json::from_str::<serde_json::Value>(&attempt)?,"task_profiles":task_profiles.into_iter().map(|value|serde_json::from_str::<serde_json::Value>(&value)).collect::<serde_json::Result<Vec<_>>>()?,"project_policy":project_policy,"verification_catalog":verification_catalog,"selected_checks":selected_checks,"explorer_decisions":explorer_decisions,"approved_plan":plan,"active_review":current_review.map(|value|serde_json::from_str::<serde_json::Value>(&value.5)).transpose()?,"completed_final_review":completed_final_review.map(|value|serde_json::from_str::<serde_json::Value>(&value)).transpose()?,"review_feedback":feedback.into_iter().map(|value|serde_json::from_str::<serde_json::Value>(&value)).collect::<serde_json::Result<Vec<_>>>()?,"review_budgets":budgets.into_iter().map(|value|serde_json::from_str::<serde_json::Value>(&value)).collect::<serde_json::Result<Vec<_>>>()?,"check_results":checks.into_iter().map(|value|serde_json::from_str::<serde_json::Value>(&value)).collect::<serde_json::Result<Vec<_>>>()?,"guidance":guidance,"guidance_contract":guidance_contract,"setup_contract":setup_contract,"commands":commands});
+        let mut value = serde_json::json!({"identity":context,"task":serde_json::from_str::<serde_json::Value>(&task)?,"attempt":attempt,"task_profiles":task_profiles.into_iter().map(|value|serde_json::from_str::<serde_json::Value>(&value)).collect::<serde_json::Result<Vec<_>>>()?,"project_policy":project_policy,"verification_catalog":verification_catalog,"selected_checks":selected_checks,"explorer_decisions":explorer_decisions,"approved_plan":plan,"active_review":current_review.map(|value|serde_json::from_str::<serde_json::Value>(&value.5)).transpose()?,"completed_final_review":completed_final_review.map(|value|serde_json::from_str::<serde_json::Value>(&value)).transpose()?,"review_feedback":feedback.into_iter().map(|value|serde_json::from_str::<serde_json::Value>(&value)).collect::<serde_json::Result<Vec<_>>>()?,"review_budgets":budgets.into_iter().map(|value|serde_json::from_str::<serde_json::Value>(&value)).collect::<serde_json::Result<Vec<_>>>()?,"check_results":checks.into_iter().map(|value|serde_json::from_str::<serde_json::Value>(&value)).collect::<serde_json::Result<Vec<_>>>()?,"guidance":guidance,"guidance_contract":guidance_contract,"setup_contract":setup_contract,"commands":commands});
         if let Some(evidence) = current_explorer_evidence {
             value["current_explorer_evidence"] = evidence;
         }

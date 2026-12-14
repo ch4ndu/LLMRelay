@@ -94,7 +94,7 @@ impl Fixture<'_> {
                         report_hash == json_hash(&expected_report)?,
                         "Explorer recall mismatch"
                     );
-                    evidence::verify_turn(&events, expected, cwd, command, &report_hash, false)?;
+                    evidence::verify_turn(&events, expected, cwd, &[command], &report_hash, false)?;
                     served = true;
                     record["report_hash"] = report_hash.as_str().into();
                     json!({"accepted":true})
@@ -167,7 +167,14 @@ impl Fixture<'_> {
                     }
                     events.push(p);
                     if name == "Stop" {
-                        evidence::verify_turn(&events, expected, cwd, command, &report_hash, true)?;
+                        evidence::verify_turn(
+                            &events,
+                            expected,
+                            cwd,
+                            &[command],
+                            &report_hash,
+                            true,
+                        )?;
                     }
                     record["events"]
                         .as_array_mut()

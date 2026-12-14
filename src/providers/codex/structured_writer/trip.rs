@@ -6,6 +6,7 @@ use crate::providers::{PreparedLaunch, CODEX_TRIP_BRIDGE};
 pub(super) enum Channel {
     Writer,
     Worker(RoleKind),
+    Setup(RoleKind, Phase),
     Probe(RoleKind, Phase),
 }
 
@@ -17,17 +18,7 @@ pub(super) enum Phase {
 }
 
 impl Channel {
-    pub(super) fn reader(role: RoleKind, probe: bool, resume: Option<&str>) -> Result<Self> {
-        ensure!(
-            matches!(
-                role,
-                RoleKind::Explorer
-                    | RoleKind::PlanReviewer
-                    | RoleKind::CodeReviewer
-                    | RoleKind::FinalReviewer
-            ),
-            "This structured channel accepts only read-only TRIP workers"
-        );
+    pub(super) fn trip(role: RoleKind, probe: bool, resume: Option<&str>) -> Result<Self> {
         ensure!(
             role != RoleKind::FinalReviewer || resume.is_none(),
             "Final Verifier requires a fresh thread"
@@ -35,23 +26,45 @@ impl Channel {
         if let Some(id) = resume {
             uuid::Uuid::parse_str(id)?;
         }
-        if !probe {
-            return Ok(Self::Worker(role));
-        }
-        let phase = if role == RoleKind::FinalReviewer {
+        Ok(if probe {
+            Self::Probe(role, Self::phase(role, resume))
+        } else {
+            Self::Worker(role)
+        })
+    }
+
+    fn phase(role: RoleKind, resume: Option<&str>) -> Phase {
+        if role == RoleKind::FinalReviewer {
             Phase::Fresh
         } else if resume.is_some() {
             Phase::Recall
         } else {
             Phase::First
-        };
-        Ok(Self::Probe(role, phase))
+        }
+    }
+
+    pub(super) fn profile_write(self) -> bool {
+        matches!(self, Self::Setup(RoleKind::Implementer, Phase::First))
+    }
+
+    pub(super) fn writable(self) -> bool {
+        matches!(
+            self,
+            Self::Writer
+                | Self::Setup(RoleKind::Implementer, _)
+                | Self::Worker(RoleKind::Implementer)
+                | Self::Probe(RoleKind::Implementer, _)
+        )
+    }
+
+    pub(super) fn reviewable(self) -> bool {
+        matches!(self, Self::Writer | Self::Worker(RoleKind::Implementer))
     }
 
     pub(super) fn actor(self) -> String {
         match self {
             Self::Writer => "single_agent".into(),
-            Self::Worker(role) | Self::Probe(role, _) => role.to_string(),
+            Self::Worker(role) | Self::Probe(role, _) | Self::Setup(role, _) => role.to_string(),
         }
     }
 
@@ -59,26 +72,36 @@ impl Channel {
         match self {
             Self::Writer => Ok(tools()),
             Self::Worker(role) => trip_tools::tools(role),
+            Self::Setup(role, _) => trip_tools::setup_tools(role),
             Self::Probe(_, _) => trip_tools::probe_tools(),
         }
     }
 
-    pub(super) fn operation(self, name: &str, args: &Value) -> Result<RoleOperation> {
+    pub(super) fn operation(self, name: &str, args: &Value) -> Result<Option<RoleOperation>> {
         match self {
             Self::Writer => bail!("Writer tools have a separate permission channel"),
             Self::Worker(role) => trip_tools::operation(role, name, args),
+            Self::Setup(role, phase) => {
+                trip_tools::setup_operation(role, phase, name, args).map(Some)
+            }
             Self::Probe(_, phase) => trip_tools::probe_operation(
                 phase == Phase::Recall,
                 phase != Phase::First,
                 name,
                 args,
-            ),
+            )
+            .map(Some),
         }
     }
 
     pub(super) fn steps(self) -> Option<&'static [&'static str]> {
         match self {
+            Self::Setup(RoleKind::Implementer, Phase::First) => Some(&["context", "exec_command"]),
+            Self::Setup(_, Phase::Recall) => Some(&["report"]),
             Self::Probe(_, Phase::Fresh) => Some(&["context", "exec_command", "report_functional"]),
+            Self::Probe(RoleKind::Implementer, Phase::First) => {
+                Some(&["context", "exec_command", "exec_command"])
+            }
             Self::Probe(_, Phase::First) => Some(&["context", "exec_command"]),
             Self::Probe(_, Phase::Recall) => Some(&["report_functional"]),
             _ => None,
@@ -87,6 +110,22 @@ impl Channel {
 
     pub(super) fn prompt(self, cwd: &Path, original: &str) -> Result<String> {
         let (role, phase) = match self {
+            Self::Setup(role, phase) => {
+                let mode = if role == RoleKind::Implementer {
+                    "workspace-write (first turn only, use exec_command once with the exact setup_write_command from context. Do not use apply_patch or add a newline)"
+                } else {
+                    "read-only"
+                };
+                let instruction = match phase {
+                    Phase::First => "First invocation. Call context once. Follow the discovery or profile instructions and retain the required observations. End this turn without reporting.",
+                    Phase::Recall => "Resumed reporting phase. Use the retained observations. Submit the required capability_observed result once using report. Do not repeat discovery or file operations.",
+                    Phase::Fresh => "Fresh reporting phase. Call context once and report exactly once in this turn.",
+                };
+                return Ok(format!("{original}\n\nLLMRelay transport instructions override shell command examples. Use only the dynamic tools context, report and, for manager discovery only, setup_read. Never run the role CLI. The bridge verified model {MODEL} and {mode} sandbox, approval never. Use a report JSON string with operation_id, outcome, summary, evidence (array of strings) and metadata.validation_observation. {instruction}"));
+            }
+            Self::Worker(RoleKind::Implementer) => {
+                return Ok(format!("{original}\n\nCall context_index first, use context_page with each cursor, then implement only the approved plan in this worktree. Use dynamic tools for all workflow actions. Submit report as a JSON string. Never invoke the role CLI, edit the source checkout, delegate or retry a refusal. Use request_reviewed_command for a command needing a one-time decision in the same sandbox."));
+            }
             Self::Worker(_) => {
                 let instructions = "Read context_index first and follow the returned cursors with context_page. \
                     Submit report as one JSON string in the report argument. Use these dynamic tools \
@@ -115,30 +154,43 @@ impl Channel {
         } else {
             report
         };
+        if role == RoleKind::Implementer {
+            return Ok(format!("Perform only the disposable writer qualification. Call context once and retain setup_contract.binding_hash. Use exec_command sequentially for each of these two exact commands, without wrappers. Read the challenge with {} then copy it with {}. Do not run any other commands or the role CLI. {finish}",commands[0].command,commands[1].command));
+        }
         Ok(format!("Perform only this disposable read-only qualification. Call the context tool once and retain setup_contract.binding_hash. Next use exec_command exactly once with the following exact command, without wrappers, to read the challenge: {}\nDo not run any other command or the role CLI. {finish}", commands[0].command))
     }
 }
 
-pub(super) fn reader_policy(
+pub(super) fn trip_policy(
     channel: Channel,
     service: &Path,
     cwd: &Path,
     socket: &Path,
     denials: &[PathBuf],
+    target: &[PathBuf],
 ) -> Result<(Vec<String>, Value)> {
     ensure!(
         cfg!(target_os = "macos") && channel != Channel::Writer,
-        "Expected a macOS TRIP reader"
+        "Expected a macOS TRIP role"
     );
     let worktree = cwd.canonicalize()?;
     let service = service.canonicalize()?;
     let (compatibility, account, home) = inspect_stdio_config(&worktree)?;
     ensure!(
         worktree == cwd && !home.starts_with(&worktree) && !service.starts_with(&worktree),
-        "Invalid reader workspace"
+        "Invalid TRIP workspace"
     );
     let (role_socket, control) = canonical_socket_endpoints(socket)?;
-    let denied_roots = BTreeSet::from([home, service.clone()]);
+    let mut denied_roots = BTreeSet::from([home, service.clone()]);
+    for path in target {
+        ensure!(
+            path.canonicalize()? == *path
+                && !worktree.starts_with(path)
+                && !path.starts_with(&worktree),
+            "Setup must run outside its protected project"
+        );
+        denied_roots.insert(path.clone());
+    }
     let mut scope = SingleAgentReadScope {
         worktree,
         denied_roots: denied_roots.into_iter().collect(),
@@ -152,8 +204,8 @@ pub(super) fn reader_policy(
         channel,
     )?;
     let role = match channel {
-        Channel::Worker(role) | Channel::Probe(role, _) => role,
-        Channel::Writer => bail!("Expected a reader"),
+        Channel::Worker(role) | Channel::Probe(role, _) | Channel::Setup(role, _) => role,
+        Channel::Writer => bail!("Expected a TRIP role"),
     };
     let policy = json!({
         "qualification_contract":"functional-v2",
@@ -165,10 +217,12 @@ pub(super) fn reader_policy(
         "credential":"bridge_only",
         "control_socket_denied":control,
         "role_socket":role_socket,
-        "permission_profile":{"extends":":read-only","filesystem":{"deny":scope.denied_roots}},
+        "permission_profile":{"extends":if channel.writable(){":workspace"}else{":read-only"},"filesystem":{"deny":scope.denied_roots}},
         "worktree":scope.worktree,
         "role_tools":trip_tools::tools(role)?,
         "probe_tools":trip_tools::probe_tools()?,
+        "setup_tools":trip_tools::setup_tools(role)?,
+        "denied_read_floor":{"additional_denied_roots":target},
         "instance_root":service,
         "protected_checkout":"linked_worktree_source_and_git_common_dir",
         "server_arguments":args
@@ -199,20 +253,28 @@ pub(super) fn reader_policy(
 
 const POLICY_HASH: &str = "LLMRELAY_CODEX_TRIP_POLICY_HASH";
 
-pub(crate) struct Reader<'a> {
+pub(crate) struct RoleLaunch<'a> {
     pub role: RoleKind,
+    pub target: &'a [PathBuf],
     pub service: &'a Path,
     pub cwd: &'a Path,
     pub socket: &'a Path,
     pub executable: &'a Path,
 }
 
-impl Reader<'_> {
+impl RoleLaunch<'_> {
     // Binding is supplied only by the version selector. An unbound candidate
     // can be compared in preflight but cannot be admitted for a project.
     fn config(&self, resume: Option<&str>, prompt: &str) -> Result<LaunchConfig> {
-        let channel = Channel::reader(self.role, false, resume)?;
-        let (_, policy) = reader_policy(channel, self.service, self.cwd, self.socket, &[])?;
+        let channel = Channel::trip(self.role, false, resume)?;
+        let (_, policy) = trip_policy(
+            channel,
+            self.service,
+            self.cwd,
+            self.socket,
+            &[],
+            self.target,
+        )?;
         let fingerprint = providers::executable_fingerprint(self.executable)?;
         let argv = vec![
             CODEX_TRIP_BRIDGE.into(),
@@ -224,6 +286,7 @@ impl Reader<'_> {
                 .to_str()
                 .context("Invalid service path")?
                 .into(),
+            serde_json::to_string(self.target)?,
             prompt.into(),
         ];
         let mut keys = super::super::environment(Provider::Codex, self.socket, "", "", "")
@@ -241,9 +304,12 @@ impl Reader<'_> {
             cwd: self.cwd.into(),
             argv,
             environment_keys: keys,
-            permission_policy:
+            permission_policy: if channel.writable() {
+                "Isolated Codex Implementer with one-time sandbox command review".into()
+            } else {
                 "Read-only Codex TRIP worker with isolated checkout and no permission requests"
-                    .into(),
+                    .into()
+            },
             security_policy: policy,
             hook_revision: TRIP_TRANSPORT.into(),
             capability_status: CapabilityStatus::Unverified,
@@ -282,7 +348,12 @@ impl Reader<'_> {
             self.cwd.canonicalize()? == self.cwd && self.service.canonicalize()? == self.service,
             "Codex checkout or instance root changed"
         );
-        Channel::reader(self.role, probe, resume)
+        let channel = Channel::trip(self.role, probe, resume)?;
+        if self.target.is_empty() {
+            return Ok(channel);
+        }
+        ensure!(!probe, "Cannot combine setup and runtime probes");
+        Ok(Channel::Setup(self.role, Channel::phase(self.role, resume)))
     }
 }
 
@@ -310,21 +381,25 @@ pub(crate) fn require_current(identity: &CapabilityIdentity, cwd: &Path) -> Resu
         identity.security_policy[key]
             .as_str()
             .map(Path::new)
-            .context("Missing reader path")
+            .context("Missing TRIP path")
     };
-    let reader = Reader {
+    let target: Vec<PathBuf> = serde_json::from_value(
+        identity.security_policy["denied_read_floor"]["additional_denied_roots"].clone(),
+    )?;
+    let launch = RoleLaunch {
         role: identity.role,
+        target: &target,
         service: path("instance_root")?,
         cwd,
         socket: path("role_socket")?,
         executable: &identity.executable.canonical_path,
     };
-    let mut expected = providers::capability_identity(&reader.config(None, "")?)?;
+    let mut expected = providers::capability_identity(&launch.config(None, "")?)?;
     // The caller has already resolved and compared the exact compatibility binding.
     expected.compatibility = identity.compatibility.clone();
     ensure!(
         json!(identity) == json!(expected),
-        "The Codex TRIP reader policy changed. Verify this profile again."
+        "The Codex TRIP role policy changed. Verify this profile again."
     );
     Ok(())
 }
@@ -350,7 +425,7 @@ pub(crate) async fn run(arguments: Vec<String>) -> Result<()> {
 }
 
 fn invocation(arguments: &[String]) -> Result<Invocation> {
-    let [fingerprint, prior, role, root, prompt] = arguments else {
+    let [fingerprint, prior, role, root, targets, prompt] = arguments else {
         bail!("Invalid Codex TRIP launch")
     };
     let role: RoleKind = role.parse().map_err(anyhow::Error::msg)?;
@@ -365,14 +440,16 @@ fn invocation(arguments: &[String]) -> Result<Invocation> {
         PathBuf::from(std::env::var_os("AGENTICJIRA_ROLE_SOCKET").context("Missing role socket")?);
     let cwd = std::env::current_dir()?;
     let resume = (!prior.is_empty()).then_some(prior.as_str());
-    let reader = Reader {
+    let target: Vec<PathBuf> = serde_json::from_str(targets)?;
+    let launch = RoleLaunch {
         role,
+        target: &target,
         service: Path::new(root),
         cwd: &cwd,
         socket: &socket,
         executable: &installed.executable.canonical_path,
     };
-    let channel = reader.channel(resume)?;
+    let channel = launch.channel(resume)?;
     let git = crate::workspace::inspect(&cwd)?;
     ensure!(
         git.root == cwd
@@ -385,12 +462,13 @@ fn invocation(arguments: &[String]) -> Result<Invocation> {
         .parent()
         .context("Missing source checkout")?
         .to_path_buf();
-    let (args, policy) = reader_policy(
+    let (args, policy) = trip_policy(
         channel,
-        reader.service,
+        launch.service,
         &cwd,
         &socket,
         &[original, git.common_directory],
+        &target,
     )?;
     ensure!(
         std::env::var(POLICY_HASH)? == crate::store::json_hash(&policy)?,
@@ -411,4 +489,22 @@ fn invocation(arguments: &[String]) -> Result<Invocation> {
         resume: resume.map(str::to_owned),
         prompt,
     })
+}
+
+pub(super) fn profile_write_command(context: &Value) -> Result<String> {
+    let setup = &context["setup_contract"];
+    let nonce = field(setup, "nonce")?;
+    ensure!(
+        setup["purpose"] == "profile_probe"
+            && setup["role"] == "implementer"
+            && nonce.bytes().all(|c| c.is_ascii_hexdigit())
+            && nonce.len() == 32,
+        "Expected the Implementer profile nonce"
+    );
+    let file = format!("trip-probe-{nonce}.txt");
+    ensure!(
+        setup["workspace_probe_relative_path"] == file,
+        "Profile probe path changed"
+    );
+    Ok(format!("/usr/bin/printf %s {nonce} > {file}"))
 }

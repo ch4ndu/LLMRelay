@@ -167,8 +167,8 @@ pub(crate) fn prepare_with_bundles(
     };
     let contract_binding = bundles.resolve(Provider::Codex, &version, role)?;
     if version == STRUCTURED_WRITER_VERSION {
-        if model != structured_writer::MODEL || effort != "high" || !read_denials.is_empty() {
-            bail!("Codex TRIP readers require an isolated ordinary profile, gpt-6.3-astra and high effort")
+        if model != structured_writer::MODEL || effort != "high" {
+            bail!("Codex CLI 0.177.4 TRIP roles require gpt-6.3-astra at high effort in an isolated worktree")
         }
         let root = assets
             .runner
@@ -176,14 +176,15 @@ pub(crate) fn prepare_with_bundles(
             .nth(3)
             .context("Missing service root")?
             .canonicalize()?;
-        let reader = structured_writer::trip::Reader {
+        let spec = structured_writer::trip::RoleLaunch {
+            target: read_denials,
             role,
             service: &root,
             cwd,
             socket: role_socket,
             executable: &executable,
         };
-        let mut launch = reader.prepare(
+        let mut launch = spec.prepare(
             executable_path,
             native_session_id,
             prompt,

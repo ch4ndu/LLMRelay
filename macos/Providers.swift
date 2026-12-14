@@ -606,7 +606,7 @@ private func writerRequirements(_ provider: String) -> String {
     case "claude":
         return "Claude Code 2.1.325 and 2.1.346 support claude-opus-5-5 at high effort in an isolated worktree. These versions cannot run TRIP roles or write to Main checkout. Sign in through Claude Code."
     case "codex":
-        return "Codex CLI 0.177.4 supports gpt-6.3-astra at high effort in an isolated worktree. Sign in through the Codex CLI with a personal ChatGPT account. Codex CLI 0.162.1 remains supported. TRIP verification is separate."
+        return "Codex CLI 0.177.4 supports Single agent and all six TRIP roles with gpt-6.3-astra at high effort in an isolated worktree. Sign in through the Codex CLI. Verify TRIP roles in Project setup. Codex CLI 0.162.1 remains supported."
     default:
         return "The service has no known writer contract for this provider."
     }
@@ -1175,6 +1175,9 @@ func mainCheckoutIssue(_ installation: J, check: J, single: Bool) throws -> Stri
     }
     if installation["provider"] == "agy" {
         return "AGY requires a task with an isolated worktree."
+    }
+    if installation["provider"] == "codex" && installation["executable_version"] == "codex-cli 0.177.4" {
+        return "Codex CLI 0.177.4 requires a task with an isolated worktree."
     }
     if single {
         if let issue = try writerVersionIssue(installation) { return issue }

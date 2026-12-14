@@ -47,7 +47,7 @@ fn arguments(
     ];
     for setting in [
         permission_profile(
-            if channel == Channel::Writer {
+            if channel.writable() {
                 ":workspace"
             } else {
                 ":read-only"
@@ -132,7 +132,7 @@ fn validate_thread(
         "Unexpected Codex thread or history"
     );
     let sandbox = match channel {
-        Channel::Writer => json!({"type":"workspaceWrite","writableRoots":[],
+        _ if channel.writable() => json!({"type":"workspaceWrite","writableRoots":[],
                 "networkAccess":true,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}),
         _ => json!({"type":"readOnly","networkAccess":true}),
     };
@@ -317,14 +317,18 @@ fn turn_notice(frame: &Value, thread: &str, turn: &str) -> bool {
     }
 }
 
+fn reviewed_command_tool() -> Value {
+    json!({"type":"function","name":"request_reviewed_command","description":"Request a single user-reviewed /bin/sh -c command in the assigned worktree. This cannot increase access. Never retry a denial.",
+         "inputSchema":{"type":"object","properties":{"cmd":{"type":"string"}},"required":["cmd"],"additionalProperties":false}})
+}
+
 fn tools() -> Value {
     json!([
         {"type":"function","name":"llmrelay_context","description":"Get the authenticated task, instructions and result contract.",
          "inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"type":"function","name":"llmrelay_report","description":"Submit the final role report as one JSON string, with operation_id, outcome, summary, evidence and metadata.",
          "inputSchema":{"type":"object","properties":{"report":{"type":"string"}},"required":["report"],"additionalProperties":false}},
-        {"type":"function","name":"request_reviewed_command","description":"Request a single user-reviewed /bin/sh -c command in the assigned worktree. This cannot increase access. Never retry a denial.",
-         "inputSchema":{"type":"object","properties":{"cmd":{"type":"string"}},"required":["cmd"],"additionalProperties":false}}
+        reviewed_command_tool()
     ])
 }
 
@@ -615,10 +619,40 @@ fn bind_tool<'a>(
 }
 
 impl Role {
-    async fn tool(&self, server: &mut Server, p: &Value, turn: &str, id: &str) -> Result<Value> {
+    async fn tool(
+        &self,
+        server: &mut Server,
+        p: &Value,
+        turn: &str,
+        id: &str,
+        profile_write: &mut Option<String>,
+    ) -> Result<Value> {
+        if self.channel.reviewable() && p["tool"] == "request_reviewed_command" {
+            let args = p["arguments"]
+                .as_object()
+                .context("Expected a reviewed command")?;
+            ensure!(args.len() == 1, "Unexpected reviewed command fields");
+            return self
+                .reviewed(
+                    server,
+                    turn,
+                    id,
+                    args.get("cmd")
+                        .and_then(Value::as_str)
+                        .context("Missing command")?,
+                )
+                .await;
+        }
         if self.channel != Channel::Writer {
-            let operation = self.channel.operation(field(p, "tool")?, &p["arguments"])?;
-            let result = self.call(operation).await?;
+            let Some(operation) = self.channel.operation(field(p, "tool")?, &p["arguments"])?
+            else {
+                return Ok(tool_result(false, "Invalid arguments. Retry this tool with only the advertised fields. Encode report and input as JSON object strings."));
+            };
+            let mut result = self.call(operation).await?;
+            if self.channel.profile_write() && p["tool"] == "context" {
+                *profile_write = Some(trip::profile_write_command(&result)?);
+                result["setup_write_command"] = json!(profile_write);
+            }
             return Ok(tool_result(true, &result.to_string()));
         }
         let args = p["arguments"]
@@ -638,13 +672,6 @@ impl Role {
                 let receipt = self.call(RoleOperation::Report { report }).await?;
                 Ok(tool_result(true, &receipt.to_string()))
             }
-            "request_reviewed_command" if args.len() == 1 => {
-                let cmd = args
-                    .get("cmd")
-                    .and_then(Value::as_str)
-                    .context("Missing command")?;
-                self.reviewed(server, turn, id, cmd).await
-            }
             _ => bail!("Unsupported structured writer tool"),
         }
     }
@@ -655,6 +682,8 @@ impl Role {
         let mut requests = BTreeSet::new();
         let mut started = false;
         let mut reported = false;
+        let mut manager_handoff = false;
+        let mut profile_write = None;
         loop {
             let frame = server.frame().await?;
             let p = &frame["params"];
@@ -669,7 +698,15 @@ impl Role {
                     "Unexpected or repeated Codex request. No access was granted."
                 );
                 let call = bind_tool(p, &self.thread, turn, &mut active)?;
-                let response = self.tool(server, p, turn, call).await?;
+                let response = self.tool(server, p, turn, call, &mut profile_write).await?;
+                // A resumed Manager can hand control back without another plan report.
+                manager_handoff |= self.channel
+                    == Channel::Worker(crate::domain::RoleKind::Manager)
+                    && matches!(
+                        p["tool"].as_str(),
+                        Some("propose_transition" | "submit_conformance")
+                    )
+                    && response["success"] == true;
                 reported = matches!(
                     p["tool"].as_str(),
                     Some("llmrelay_report" | "report" | "report_functional")
@@ -713,7 +750,7 @@ impl Role {
                         stop["safe_idle_boundary"] == true,
                         "Codex stopped with unresolved work"
                     );
-                    return Ok(reported);
+                    return Ok(reported || manager_handoff);
                 }
                 "item/started" | "item/completed" => {
                     ensure!(
@@ -738,37 +775,72 @@ impl Role {
                         );
                         let mut payload = json!({"tool_name":tool,"tool_use_id":id});
                         if self.channel != Channel::Writer {
-                            if let Channel::Probe(role, _) = self.channel {
-                                let steps = self.channel.steps().context("Missing probe steps")?;
+                            if let Some(steps) = self.channel.steps() {
                                 ensure!(
                                     steps.get(seen.len() - 1) == Some(&tool) && active.is_empty(),
                                     "Unexpected Codex qualification action"
                                 );
                                 if kind == "commandExecution" {
-                                    let commands = crate::trip::functional_probe_commands(
-                                        role,
-                                        self.cwd.to_str().context("Expected a UTF-8 workspace")?,
-                                    );
+                                    let expected = match self.channel {
+                                        Channel::Probe(role, _) => {
+                                            crate::trip::functional_probe_commands(
+                                                role,
+                                                self.cwd
+                                                    .to_str()
+                                                    .context("Expected UTF-8 workspace")?,
+                                            )
+                                            .get(
+                                                seen.len()
+                                                    .checked_sub(2)
+                                                    .context("Missing context")?,
+                                            )
+                                            .context("Unexpected command index")?
+                                            .command
+                                            .clone()
+                                        }
+                                        _ => profile_write
+                                            .take()
+                                            .context("No authorized profile write")?,
+                                    };
                                     ensure!(
                                         item["cwd"] == json!(self.cwd)
                                             && evidence::allowed_command(
                                                 item["command"]
                                                     .as_str()
-                                                    .context("Missing probe command")?,
-                                                &commands[0].command
+                                                    .context("Missing command")?,
+                                                &expected
                                             ),
                                         "Unexpected qualification command"
                                     );
                                 }
                             }
                             match kind {
-                                "commandExecution" => (),
+                                "commandExecution"
+                                    if self.channel.profile_write()
+                                        || !matches!(self.channel, Channel::Setup(_, _)) =>
+                                {
+                                    ()
+                                }
+                                "fileChange"
+                                    if matches!(
+                                        self.channel,
+                                        Channel::Worker(crate::domain::RoleKind::Implementer)
+                                    ) =>
+                                {
+                                    ()
+                                }
+                                "dynamicToolCall"
+                                    if self.channel.reviewable()
+                                        && tool == "request_reviewed_command" =>
+                                {
+                                    ()
+                                }
                                 "dynamicToolCall" => {
                                     ensure!(
                                         item["namespace"].is_null(),
                                         "Unexpected Codex tool namespace"
                                     );
-                                    if let RoleOperation::Report { report } =
+                                    if let Some(RoleOperation::Report { report }) =
                                         self.channel.operation(tool, &item["arguments"])?
                                     {
                                         payload["tool_input"] = json!({"report_hash":crate::store::json_hash(&report)?});
@@ -937,7 +1009,11 @@ async fn run_channel(
         let status = timeout(Duration::from_secs(15), child.wait()).await??;
         ensure!(status.success(), "Codex did not stop after the worker turn");
         ensure!(
-            reported || matches!(role.channel, Channel::Probe(_, trip::Phase::First)),
+            reported
+                || matches!(
+                    role.channel,
+                    Channel::Probe(_, trip::Phase::First) | Channel::Setup(_, trip::Phase::First)
+                ),
             "Codex finished without the expected worker report"
         );
         return Ok(());
@@ -983,10 +1059,10 @@ async fn live_turn(
         installation.executable_version == VERSION,
         "Unexpected installed Codex version"
     );
-    let channel = Channel::reader(crate::domain::RoleKind::Explorer, true, resume)?;
+    let channel = Channel::trip(crate::domain::RoleKind::Explorer, true, resume)?;
     let prompt = channel.prompt(cwd, "")?;
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize()?;
-    let (args, _) = trip::reader_policy(channel, root, cwd, socket, &[repo])?;
+    let (args, _) = trip::trip_policy(channel, root, cwd, socket, &[repo], &[])?;
     let role = Role {
         channel,
         socket: socket.into(),

@@ -302,16 +302,18 @@ update the service first. Sign-in is reported separately.
 The Mac app checks AGY sign-in again before a paid AGY probe. It also
 checks version compatibility before requesting Main checkout verification.
 
-For [Codex CLI 0.177.4](provider-qualification-20261011.md#codex-01774-structured-writer),
-choose **Single agent**, **gpt-6.3-astra**, **high** effort and an isolated
-worktree on macOS. Sign in through your normal Codex CLI. Run **Local
-inspection** before starting the project profile probe, then activate the
-verified profile. The structured writer uses one-time command decisions.
-You can view output in cmux. The terminal is view only for this writer.
-Use **Sessions** to review permission requests.
-Main checkout is unavailable for this version. Codex 0.177.1 and 0.177.4
-cannot disable realtime conversation, so the interactive TRIP adapter
-remains unavailable on both versions.
+For [Codex CLI 0.177.4](provider-qualification-20261011.md#codex-01774-supervised-trip),
+sign in through the normal Codex CLI. Use **gpt-6.3-astra** at **high**
+effort in an isolated worktree on macOS. Run **Local inspection** first.
+
+- For **Single agent**, probe and activate the writer profile.
+- For **TRIP**, complete Manager discovery and verify each project role.
+  After installation, run and publish the runtime checks. Resume the first
+  five roles for recall. Final Verifier runs on a fresh thread.
+
+Both workflows use a view-only terminal. Review one-time command requests
+in **Sessions**. Main checkout and interactive Codex TRIP sessions remain
+unavailable for this version.
 
 AGY 1.5.25 and [1.5.30](provider-qualification-20261011.md#antigravity-1530-single-agent-writer) support isolated writing with `gemini-4-neon-high` at high effort.
 

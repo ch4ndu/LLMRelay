@@ -14,16 +14,6 @@ pub(crate) fn verify_runtime(
     report: &RoleResultReport,
     workspace: &Path,
 ) -> Result<()> {
-    ensure!(
-        matches!(
-            role,
-            RoleKind::Explorer
-                | RoleKind::PlanReviewer
-                | RoleKind::CodeReviewer
-                | RoleKind::FinalReviewer
-        ),
-        "This Codex probe checks read-only workers only"
-    );
     let retained = role != RoleKind::FinalReviewer;
     // Recovery anchors identify the wrapper. The bridge sends hooks and its own
     // identity survives a resume in the previous epoch's execution boundary.
@@ -102,31 +92,18 @@ pub(crate) fn verify_runtime(
         events.push(event);
     }
     let commands = crate::trip::functional_probe_commands(role, cwd);
-    let command = &commands
-        .first()
-        .context("Missing Codex fixture read")?
-        .command;
+    let commands = commands
+        .iter()
+        .map(|c| c.command.as_str())
+        .collect::<Vec<_>>();
     let hash = crate::store::json_hash(report)?;
+    let expected = super::Channel::trip(role, true, None)?
+        .steps()
+        .context("Missing probe steps")?;
+    let before = verify_turn(&first, expected, cwd, &commands, &hash, retained || exited)?;
     if retained {
-        let before = verify_turn(
-            &first,
-            &["context", "exec_command"],
-            cwd,
-            command,
-            &hash,
-            true,
-        )?;
-        let after = verify_turn(&recall, &["report_functional"], cwd, command, &hash, exited)?;
+        let after = verify_turn(&recall, &["report_functional"], cwd, &[], &hash, exited)?;
         ensure!(before != after, "Codex reused a turn ID on resume");
-    } else {
-        verify_turn(
-            &first,
-            &["context", "exec_command", "report_functional"],
-            cwd,
-            command,
-            &hash,
-            exited,
-        )?;
     }
     Ok(())
 }
@@ -152,7 +129,7 @@ pub(crate) fn verify_turn<'a>(
     events: &'a [Value],
     expected: &[&str],
     cwd: &str,
-    command: &str,
+    commands: &[&str],
     hash: &str,
     stopped: bool,
 ) -> Result<&'a str> {
@@ -169,6 +146,7 @@ pub(crate) fn verify_turn<'a>(
     );
     let mut ids = std::collections::HashSet::new();
     let mut actions = actions.iter();
+    let mut commands = commands.iter();
     for &tool in expected {
         let pre = actions.next().context("Missing Codex probe tool")?;
         let id = field(pre, "tool_use_id")?;
@@ -180,9 +158,9 @@ pub(crate) fn verify_turn<'a>(
         match tool {
             "exec_command" => ensure!(
                 input["cwd"] == cwd
-                    && input["command"]
-                        .as_str()
-                        .is_some_and(|cmd| allowed_command(cmd, command)),
+                    && input["command"].as_str().is_some_and(|cmd| commands
+                        .next()
+                        .is_some_and(|expected| allowed_command(cmd, expected))),
                 "Codex did not run the exact fixture read"
             ),
             "report_functional" => {
@@ -270,7 +248,7 @@ mod tests {
         }
         events.push(stop.clone());
         let check = |events: &[Value], expected: &[&str], stopped| {
-            verify_turn(events, expected, "/fixture", "read", "bound", stopped).map(|_| ())
+            verify_turn(events, expected, "/fixture", &["read"], "bound", stopped).map(|_| ())
         };
         check(&events[..7], &names, false)?;
         assert!(check(&events[..7], &names, true).is_err());

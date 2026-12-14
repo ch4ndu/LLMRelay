@@ -2,7 +2,7 @@
   "schema": 1,
   "provider": "codex",
   "pack_id": "llmrelay-codex-compatibility",
-  "pack_revision": "4",
+  "pack_revision": "5",
   "description": "Embedded codex provider compatibility candidates.",
   "selectors": [
     {
@@ -103,6 +103,114 @@
           "native_policy_revision": "codex-denied-read-floor-v3",
           "hook_revision": "agenticjira-hook-v3-permission-events",
           "credential_revision": "llmrelay-local-credential-v1",
+          "evidence_revision": "llmrelay-capability-proof-v1",
+          "required_evidence": [
+            "exact_native_policy",
+            "hook_trust",
+            "local_credential",
+            "role_capability_proof"
+          ]
+        }
+      ]
+    },
+    {
+      "predicate_id": "codex-stdio-0.177.4",
+      "exact_version": "codex-cli 0.177.4",
+      "contracts": [
+        {
+          "role": "manager",
+          "contract_id": "codex-stdio-manager",
+          "contract_revision": "codex-stdio-trip-v1",
+          "launch_revision": "codex-stdio-launch-v1",
+          "resume_revision": "codex-stdio-resume-v1",
+          "native_policy_revision": "codex-stdio-trip-policy-v1",
+          "hook_revision": "codex_trip_stdio_v1",
+          "credential_revision": "codex-bridge-credential-v1",
+          "evidence_revision": "llmrelay-capability-proof-v1",
+          "required_evidence": [
+            "exact_native_policy",
+            "hook_trust",
+            "local_credential",
+            "role_capability_proof"
+          ]
+        },
+        {
+          "role": "explorer",
+          "contract_id": "codex-stdio-explorer",
+          "contract_revision": "codex-stdio-trip-v1",
+          "launch_revision": "codex-stdio-launch-v1",
+          "resume_revision": "codex-stdio-resume-v1",
+          "native_policy_revision": "codex-stdio-trip-policy-v1",
+          "hook_revision": "codex_trip_stdio_v1",
+          "credential_revision": "codex-bridge-credential-v1",
+          "evidence_revision": "llmrelay-capability-proof-v1",
+          "required_evidence": [
+            "exact_native_policy",
+            "hook_trust",
+            "local_credential",
+            "role_capability_proof"
+          ]
+        },
+        {
+          "role": "plan_reviewer",
+          "contract_id": "codex-stdio-plan_reviewer",
+          "contract_revision": "codex-stdio-trip-v1",
+          "launch_revision": "codex-stdio-launch-v1",
+          "resume_revision": "codex-stdio-resume-v1",
+          "native_policy_revision": "codex-stdio-trip-policy-v1",
+          "hook_revision": "codex_trip_stdio_v1",
+          "credential_revision": "codex-bridge-credential-v1",
+          "evidence_revision": "llmrelay-capability-proof-v1",
+          "required_evidence": [
+            "exact_native_policy",
+            "hook_trust",
+            "local_credential",
+            "role_capability_proof"
+          ]
+        },
+        {
+          "role": "implementer",
+          "contract_id": "codex-stdio-implementer",
+          "contract_revision": "codex-stdio-trip-v1",
+          "launch_revision": "codex-stdio-launch-v1",
+          "resume_revision": "codex-stdio-resume-v1",
+          "native_policy_revision": "codex-stdio-trip-policy-v1",
+          "hook_revision": "codex_trip_stdio_v1",
+          "credential_revision": "codex-bridge-credential-v1",
+          "evidence_revision": "llmrelay-capability-proof-v1",
+          "required_evidence": [
+            "exact_native_policy",
+            "hook_trust",
+            "local_credential",
+            "role_capability_proof"
+          ]
+        },
+        {
+          "role": "code_reviewer",
+          "contract_id": "codex-stdio-code_reviewer",
+          "contract_revision": "codex-stdio-trip-v1",
+          "launch_revision": "codex-stdio-launch-v1",
+          "resume_revision": "codex-stdio-resume-v1",
+          "native_policy_revision": "codex-stdio-trip-policy-v1",
+          "hook_revision": "codex_trip_stdio_v1",
+          "credential_revision": "codex-bridge-credential-v1",
+          "evidence_revision": "llmrelay-capability-proof-v1",
+          "required_evidence": [
+            "exact_native_policy",
+            "hook_trust",
+            "local_credential",
+            "role_capability_proof"
+          ]
+        },
+        {
+          "role": "final_verifier",
+          "contract_id": "codex-stdio-final_verifier",
+          "contract_revision": "codex-stdio-trip-v1",
+          "launch_revision": "codex-stdio-launch-v1",
+          "resume_revision": "codex-stdio-resume-v1",
+          "native_policy_revision": "codex-stdio-trip-policy-v1",
+          "hook_revision": "codex_trip_stdio_v1",
+          "credential_revision": "codex-bridge-credential-v1",
           "evidence_revision": "llmrelay-capability-proof-v1",
           "required_evidence": [
             "exact_native_policy",

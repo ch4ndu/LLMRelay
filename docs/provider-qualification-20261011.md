@@ -193,10 +193,39 @@ result SHA-256 is
 `57fc31826dfc3e1200477e391097460ceb9e7c329a47970ce1b169d030c41e5a`.
 
 The diagnostic used a test role socket. It issued no project proof.
-Supervised project admission, ordinary work with paged context and live
-reviewer sessions still need verification. The compatibility pack keeps
-all TRIP roles disabled on this version. Manager and Implementer need
-separate launch and permission contracts.
+
+### Codex 0.177.4 supervised TRIP
+
+On December 14, 2026 the macOS service used the installed Codex CLI,
+`gpt-6.3-astra` and high effort on a disposable project. TRIP pack revision
+5 adds the `codex-stdio-trip-v1` contract alongside the interactive 0.162.1
+adapter. Each project requires its own current profile and runtime proofs.
+
+Manager discovery, profile checks, installation and all six functional
+runtime proofs passed through the service. Manager, Explorer, Plan Reviewer,
+Implementer and Code Reviewer each recalled their challenge on the retained
+thread. Implementer also produced the exact required artifact. Final
+Verifier used a fresh thread. Setup originally rejected a trailing newline
+in the writer witness. The setup bridge now checks the exact nonce and
+destination before allowing its one write.
+
+An ordinary ticket used paged context, Explorer evidence, plan review,
+explicit plan and implementation approval, an isolated writer, code review
+and a one-time service check. The Implementer resumed after a malformed
+tool call. The bridge now returns local argument errors to the same turn.
+The Manager can finish a transition or conformance turn without submitting
+a second plan.
+
+Final verification requested a separate comparison of the Git index with
+the base. The service recorded that comparison on a new freeze of the same
+candidate. The independent code recheck and a fresh Final Verifier approved
+it. The Manager handed off the exact 20-byte file for user review. All 47
+existing files retained their contents and modes. No user acceptance or
+merge was recorded. The ticket used no command permission requests. The
+Implementer approval route was checked with local contracts.
+
+The private run summary has SHA-256
+`4be127a22ce7b6fbe5ec718028fed64e15c7e5abf69d698d7a57dd912ed27664`.
 
 ## Claude 2.1.346 Single agent writer
 

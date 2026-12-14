@@ -33,20 +33,72 @@ fn decode(args: &Value) -> Result<Value> {
     Ok(decoded)
 }
 
-pub(super) fn tools(role: RoleKind) -> Result<Value> {
-    let names = agy_role_tools::role_tool_names(&role.to_string())?;
-    names.iter().map(|name| dynamic_tool(name)).collect()
+pub(super) fn setup_tools(role: RoleKind) -> Result<Value> {
+    let mut names = vec!["context", "report"];
+    if role == RoleKind::Manager {
+        names.push("setup_read");
+    }
+    names.into_iter().map(dynamic_tool).collect()
 }
 
-pub(super) fn operation(role: RoleKind, name: &str, args: &Value) -> Result<RoleOperation> {
-    let op = agy_role_tools::attended_operation(&role.to_string(), name, &decode(args)?)?;
+pub(super) fn setup_operation(
+    role: RoleKind,
+    phase: super::trip::Phase,
+    name: &str,
+    args: &Value,
+) -> Result<RoleOperation> {
+    use super::trip::Phase;
+    ensure!(
+        match name {
+            "context" => phase != Phase::Recall,
+            "report" => phase != Phase::First,
+            "setup_read" => role == RoleKind::Manager && phase == Phase::First,
+            _ => false,
+        },
+        "Tool is outside this setup invocation"
+    );
+    let operation = agy_role_tools::reserved_operation(name, &decode(args)?)?;
+    if let RoleOperation::Report { report } = &operation {
+        ensure!(
+            report.outcome == "capability_observed",
+            "Expected a profile observation"
+        );
+    }
+    Ok(operation)
+}
+
+pub(super) fn tools(role: RoleKind) -> Result<Value> {
+    let names = agy_role_tools::role_tool_names(&role.to_string())?;
+    let mut schemas = names
+        .iter()
+        .map(|name| dynamic_tool(name))
+        .collect::<Result<Vec<_>>>()?;
+    if role == RoleKind::Implementer {
+        schemas.push(super::reviewed_command_tool());
+    }
+    Ok(Value::Array(schemas))
+}
+
+// Only local argument errors for advertised worker tools are correctable
+// within the same turn. Permission checks and role IPC errors stay fatal.
+pub(super) fn operation(role: RoleKind, name: &str, args: &Value) -> Result<Option<RoleOperation>> {
+    ensure!(
+        agy_role_tools::role_tool_names(&role.to_string())?
+            .iter()
+            .any(|tool| tool == name),
+        "Tool is outside the current role"
+    );
+    let Ok(op) = decode(args).and_then(|args| agy_role_tools::reserved_operation(name, &args))
+    else {
+        return Ok(None);
+    };
     if let RoleOperation::Report { report } = &op {
         ensure!(
             report.outcome != "capability_observed",
             "Qualification reports require a reserved probe"
         );
     }
-    Ok(op)
+    Ok(Some(op))
 }
 
 // Retained threads keep the tools from thread/start. Enforce the narrower
@@ -104,15 +156,19 @@ mod tests {
                     tool["name"].as_str().unwrap()
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(names, agy_role_tools::role_tool_names(&role.to_string())?);
+            let mut expected = agy_role_tools::role_tool_names(&role.to_string())?;
+            if role == RoleKind::Implementer {
+                expected.push("request_reviewed_command".into());
+            }
+            assert_eq!(names, expected);
             assert!(matches!(
                 operation(role, "context_index", &json!({}))?,
-                RoleOperation::ContextIndex
+                Some(RoleOperation::ContextIndex)
             ));
             let cursor = format!("v1:task:0:{}:{}", "a".repeat(32), "b".repeat(32));
             let page = operation(role, "context_page", &json!({"cursor":cursor}))?;
             assert!(
-                matches!(page, RoleOperation::ContextPage { cursor: value } if value == cursor)
+                matches!(page, Some(RoleOperation::ContextPage { cursor: value }) if value == cursor)
             );
             let args = json!({"input":r#"{"lane":"one"}"#});
             assert_eq!(
@@ -126,7 +182,6 @@ mod tests {
             for forbidden in [
                 "hook",
                 "permission_request",
-                "request_reviewed_command",
                 "context",
                 "context_role",
                 "report_functional",
@@ -148,23 +203,23 @@ mod tests {
         let args = json!({"report":report.to_string()});
         let op = operation(role, "report", &args)?;
         assert!(
-            matches!(op, RoleOperation::Report { report: value } if value.metadata == report["metadata"])
+            matches!(op, Some(RoleOperation::Report { report: value }) if value.metadata == report["metadata"])
         );
-        assert!(operation(role, "report", &json!({"report":report})).is_err());
+        assert!(operation(role, "report", &json!({"report":report}))?.is_none());
         let mut probe = report.clone();
         probe["outcome"] = "capability_observed".into();
         assert!(operation(role, "report", &json!({"report":probe.to_string()})).is_err());
         report["credential"] = "extra".into();
-        assert!(operation(role, "report", &json!({"report":report.to_string()})).is_err());
-        assert!(operation(role, "context_page", &json!({"cursor":"invalid"})).is_err());
-        assert!(operation(role, "context_index", &json!({"kind":"hook"})).is_err());
+        assert!(operation(role, "report", &json!({"report":report.to_string()}))?.is_none());
+        assert!(operation(role, "context_page", &json!({"cursor":"invalid"}))?.is_none());
+        assert!(operation(role, "context_index", &json!({"kind":"hook"}))?.is_none());
         for invalid in ["[]", "null", "bad json"] {
             assert!(operation(
                 RoleKind::Manager,
                 "select_checks",
                 &json!({"input":invalid})
-            )
-            .is_err());
+            )?
+            .is_none());
         }
         Ok(())
     }

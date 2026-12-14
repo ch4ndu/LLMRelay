@@ -962,6 +962,11 @@ pub(crate) fn bind_checkout_launch(
     readonly_policy: Option<&RuntimeProbeCommandPolicy>,
 ) -> Result<()> {
     let config = &mut launch.config;
+    if config.provider == Provider::Codex
+        && config.executable_version == codex::STRUCTURED_WRITER_VERSION
+    {
+        bail!("Codex CLI 0.177.4 requires a task with an isolated worktree.")
+    }
     if config.cwd.canonicalize()?.to_str() != scope["root"].as_str() {
         bail!("Native preparation does not target the authorized Main checkout")
     }
@@ -1780,7 +1785,7 @@ fn normalized_provider_argv(config: &LaunchConfig) -> Vec<String> {
             }
         }
         Provider::Codex => {
-            if values.len() == 6
+            if values.len() == 7
                 && values[0] == CODEX_TRIP_BRIDGE
                 && uuid::Uuid::parse_str(&values[3]).is_ok()
             {

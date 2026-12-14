@@ -37342,6 +37342,60 @@ fn trusted_implementer_hooks_fixture(
 }
 
 #[test]
+fn codex_trip_implementer_reviews_only_the_exact_structured_command() {
+    use agenticjira::permissions::{begin_request, BridgeStart};
+    let (fixture, context, native, cwd) =
+        trusted_implementer_hooks_fixture("codex-trip-permission", Provider::Codex);
+    fixture.execute(
+        "UPDATE sessions SET executable_version='codex-cli 0.177.4' WHERE id=?1",
+        [&context.session_id],
+    );
+    let begin = |transport: &str, nonce: &str| {
+        let payload = serde_json::json!({
+            "transport":transport, "hook_event_name":"PermissionRequest",
+            "session_id":native, "cwd":cwd, "turn_id":"turn", "tool_use_id":nonce,
+            "hook_invocation_nonce":nonce, "tool_name":"exec_command",
+            "tool_input":{"command":"/usr/bin/true","cwd":cwd}
+        });
+        begin_request(&fixture.store, &context, &payload, "boot", nonce).unwrap()
+    };
+    let BridgeStart::Immediate(refusal) = begin("codex_app_server_v4", "wrong") else {
+        panic!("Single agent transport accepted for a TRIP role")
+    };
+    assert_eq!(response_behavior(&refusal), "deny");
+    let BridgeStart::Pending { request_id } = begin("codex_trip_stdio_v1", "once") else {
+        panic!("Implementer command did not reach review")
+    };
+    let request = workflow::state(&fixture.store)
+        .unwrap()
+        .permission_requests
+        .into_iter()
+        .find(|request| request.id == request_id)
+        .unwrap();
+    assert!(request.actionable && request.family_preview.is_null());
+    assert_eq!(request.command_display.as_deref(), Some("/usr/bin/true"));
+    decide_permission(
+        &fixture,
+        "once",
+        &request_id,
+        PermissionDecision::ApproveOnce,
+        None,
+        "",
+    );
+    assert_eq!(
+        consume_permission(
+            &fixture,
+            &request_id,
+            "boot",
+            "once",
+            "credential",
+            &context
+        ),
+        "allow"
+    );
+}
+
+#[test]
 fn claude_readonly_report_permission_is_exact_once_and_revalidated() {
     let (fixture, _, native, workspace) =
         trusted_implementer_hooks_fixture("claude-report-permission", Provider::Claude);
@@ -55763,6 +55817,13 @@ fn retry_releases_a_role_hold_without_discarding_its_accepted_candidate() {
     );
     let frozen = app.coordinator_tick().unwrap();
     assert_eq!(frozen["action"], "candidate_frozen", "{frozen}");
+    let payload = app.role_context_payload(&manager).unwrap();
+    let attempt = &payload["attempt"];
+    let comparison = &attempt["candidate_index_comparison"];
+    assert_eq!(comparison["matches_base"], true);
+    assert_eq!(comparison["candidate_hash"], attempt["candidate_hash"]);
+    assert_eq!(comparison["base_revision"], attempt["base_revision"]);
+    assert_eq!(comparison["attempt_id"], plan.attempt_id);
     // A replay of the same human request cannot repeat the release or candidate.
     workflow::execute(&fixture.store, &command).unwrap();
     for _ in 0..3 {

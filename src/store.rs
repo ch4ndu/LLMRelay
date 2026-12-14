@@ -393,6 +393,13 @@ fn provider_validation_preview_in(
                 }),
                 // Resolving one role validates the full six-role selector.
                 trip_unavailable_reason: installation.and_then(|cli| {
+                    if !cfg!(target_os = "macos")
+                        && cli.provider == Provider::Codex
+                        && cli.executable_version
+                            == crate::providers::codex::STRUCTURED_WRITER_VERSION
+                    {
+                        return Some("Codex CLI 0.177.4 TRIP roles require macOS.".into());
+                    }
                     bundles
                         .resolve(
                             inspection.provider,
@@ -14365,12 +14372,13 @@ pub(crate) fn require_codex_trip_peer(
     };
     use crate::providers::{CODEX_TRIP_BRIDGE, CODEX_WRITER_BRIDGE};
 
-    let (bridge, process, cell, cwd, root): (
+    let (bridge, process, cell, cwd, root, setup): (
         Option<bool>,
         Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
+        bool,
     ) = connection.query_row(
         "SELECT CASE WHEN executable_version=?2
             OR json_extract(launch_config_json,'$.argv[0]') IN (?3,?4)
@@ -14385,7 +14393,8 @@ pub(crate) fn require_codex_trip_peer(
             AND json_extract(launch_config_json,'$.effort') IS 'high'
           END, process_identity_json, validation_cell,
             json_extract(launch_config_json,'$.cwd'),
-            json_extract(launch_config_json,'$.security_policy.instance_root')
+            json_extract(launch_config_json,'$.security_policy.instance_root'),
+            COALESCE(json_array_length(launch_config_json,'$.security_policy.denied_read_floor.additional_denied_roots'),0)>0
          FROM sessions WHERE id=?1",
         params![
             session,
@@ -14404,6 +14413,7 @@ pub(crate) fn require_codex_trip_peer(
                 row.get(2)?,
                 row.get(3)?,
                 row.get(4)?,
+                row.get(5)?,
             ))
         },
     )?;
@@ -14421,10 +14431,15 @@ pub(crate) fn require_codex_trip_peer(
     if !matches_bridge
         || !matches!(
             role,
-            "explorer" | "plan_reviewer" | "code_reviewer" | "final_verifier"
+            "manager"
+                | "explorer"
+                | "plan_reviewer"
+                | "implementer"
+                | "code_reviewer"
+                | "final_verifier"
         )
     {
-        bail!("The Codex TRIP bridge does not match this read-only role")
+        bail!("The Codex TRIP bridge does not match this role")
     }
     let cwd = cwd.context("Missing Codex checkout")?;
     let root = root.context("Missing Codex service root")?;
@@ -14433,7 +14448,14 @@ pub(crate) fn require_codex_trip_peer(
         std::path::Path::new(&cwd),
         role,
     )?;
-    if cell.as_deref() != probe.then_some("trip_runtime_probe") {
+    let scope_matches = match (cell.as_deref(), probe, setup) {
+        (Some("trip_runtime_probe"), true, false)
+        | (None, false, false)
+        | (Some("trip_setup_probe"), false, true) => true,
+        (Some("trip_setup_discovery"), false, true) => role == "manager",
+        _ => false,
+    };
+    if !scope_matches {
         bail!("Codex worker does not match the reserved verification scope")
     }
     let process: crate::domain::ProcessIdentity =
@@ -14456,12 +14478,17 @@ pub(crate) fn require_codex_trip_peer(
         if event["transport"] != TRIP_TRANSPORT
             || event["model"] != MODEL
             || event["effort"] != "high"
-            || !matches!(
-                event["hook_event_name"].as_str(),
-                Some("SessionStart" | "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "Stop")
-            )
+            || !match event["hook_event_name"].as_str() {
+                Some(
+                    "SessionStart" | "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "Stop",
+                ) => true,
+                Some("PermissionRequest") => {
+                    role == "implementer" && cell.is_none() && event["tool_name"] == "exec_command"
+                }
+                _ => false,
+            }
         {
-            bail!("Unexpected event for the read-only Codex TRIP bridge")
+            bail!("Unexpected event for the Codex TRIP bridge")
         }
     }
     Ok(())
@@ -22256,12 +22283,14 @@ fn codex_trip_bridge_binds_hooks_and_role_requests_to_the_registered_root() -> R
                             "cwd":format!("/instance/artifacts/worktrees/{}",uuid::Uuid::new_v4()),
                             "executable_version":VERSION, "model":MODEL, "effort":"high"});
     let hook = json!({"transport":TRIP_TRANSPORT,"model":MODEL,"effort":"high","hook_event_name":"SessionStart"});
-    for role in ["manager", "implementer", "single_agent"] {
+    for role in ["single_agent", "other"] {
         launch["role"] = role.into();
         bind(VERSION, &launch)?;
         assert!(check(role, &peer, Some(&hook)).is_err());
     }
     for role in [
+        "manager",
+        "implementer",
         "plan_reviewer",
         "code_reviewer",
         "final_verifier",
@@ -22271,6 +22300,22 @@ fn codex_trip_bridge_binds_hooks_and_role_requests_to_the_registered_root() -> R
         bind(VERSION, &launch)?;
         check(role, &peer, None)?;
         check(role, &peer, Some(&hook))?;
+        let mut permission = hook.clone();
+        permission["hook_event_name"] = "PermissionRequest".into();
+        permission["tool_name"] = "exec_command".into();
+        assert_eq!(
+            check(role, &peer, Some(&permission)).is_ok(),
+            role == "implementer"
+        );
+        if role == "implementer" {
+            let mut setup = launch.clone();
+            setup["security_policy"]["denied_read_floor"] =
+                json!({"additional_denied_roots":["/project"]});
+            bind(VERSION, &setup)?;
+            db.execute("UPDATE sessions SET validation_cell='trip_setup_probe'", [])?;
+            check(role, &peer, Some(&hook))?;
+            assert!(check(role, &peer, Some(&permission)).is_err());
+        }
     }
     db.execute(
         "UPDATE sessions SET validation_cell='trip_runtime_probe'",

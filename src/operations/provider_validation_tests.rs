@@ -125,19 +125,18 @@ fn codex_check_reasons_name_the_actual_blocker_without_sign_in_advice() {
             version,
             crate::provider_compatibility::PolicyMode::SingleAgentWriter,
         );
-        let manager = bundles
-            .resolve(
-                crate::domain::Provider::Codex,
-                version,
-                crate::domain::RoleKind::Manager,
-            )
-            .unwrap_err();
+        let manager = bundles.resolve(
+            crate::domain::Provider::Codex,
+            version,
+            crate::domain::RoleKind::Manager,
+        );
         if version == providers::codex::STRUCTURED_WRITER_VERSION {
             assert!(writer.unwrap().native_calls_disabled_reason().is_none());
+            assert_eq!(manager.unwrap().contract_revision, "codex-stdio-trip-v1");
         } else {
             assert_eq!(writer.unwrap_err().explanation().message, reason);
+            assert_eq!(manager.unwrap_err().explanation().message, reason);
         }
-        assert_eq!(manager.explanation().message, reason);
     }
     assert!(!mismatch.contains("realtime conversation"));
     assert!(

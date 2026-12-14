@@ -3,6 +3,9 @@ use crate::domain::{
     PermissionNativeResolutionKind, PermissionRequestDto, PermissionRuleDto, Provider, RoleContext,
     RoleKind,
 };
+use crate::providers::codex::structured_writer::{
+    TRANSPORT as CODEX_WRITER_TRANSPORT, TRIP_TRANSPORT,
+};
 use crate::store::Store;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{Duration, Utc};
@@ -12,11 +15,17 @@ use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
+fn structured_codex_transport(payload: &serde_json::Value) -> bool {
+    matches!(
+        payload["transport"].as_str(),
+        Some(CODEX_WRITER_TRANSPORT | TRIP_TRANSPORT)
+    )
+}
+
 pub const APPLICATION_DECISION_SECONDS: i64 = 24 * 60 * 60;
 pub const PROVIDER_PERMISSION_TIMEOUT_SECONDS: u64 = APPLICATION_DECISION_SECONDS as u64 + 30;
 pub const LOCAL_PERMISSION_TIMEOUT_SECONDS: u64 = PROVIDER_PERMISSION_TIMEOUT_SECONDS + 30;
 const MAX_INPUT_BYTES: usize = 64 * 1024;
-const CODEX_WRITER_TRANSPORT: &str = "codex_app_server_v4";
 
 #[derive(Clone, Debug)]
 pub enum BridgeStart {
@@ -543,7 +552,7 @@ pub fn begin_actor_request(
         )
     } else {
         match (request_context.as_ref(), review_error.as_ref()) {
-            (Some(_), None) if payload["transport"] == CODEX_WRITER_TRANSPORT => (
+            (Some(_), None) if structured_codex_transport(payload) => (
                 None,
                 Some(
                     "For this Codex writer, review each command and approve it once or deny it."
@@ -2254,9 +2263,16 @@ fn request_context(
         )?
     };
     let structured_writer = context.provider == Provider::Codex
-        && context.actor == crate::domain::ExecutionActor::SINGLE_AGENT_KEY
         && executable_version == crate::providers::codex::STRUCTURED_WRITER_VERSION;
-    if structured_writer != (payload["transport"] == CODEX_WRITER_TRANSPORT) {
+    let expected = match context.actor.as_str() {
+        crate::domain::ExecutionActor::SINGLE_AGENT_KEY => CODEX_WRITER_TRANSPORT,
+        "implementer" => TRIP_TRANSPORT,
+        _ if structured_writer => bail!("Read-only Codex roles cannot request command approval"),
+        _ => "",
+    };
+    if (structured_writer && payload["transport"] != expected)
+        || (!structured_writer && structured_codex_transport(payload))
+    {
         bail!("Codex command transport does not match the running writer")
     }
     if structured_writer

@@ -501,6 +501,29 @@ pub fn commit_exists(repository: &RepositoryInfo, commit: &str) -> Result<bool> 
     Ok(output.status.success())
 }
 
+/// Compare Git's index with the attempt base without reading worktree bytes,
+/// running an external diff, or exposing the index to the role.
+pub(crate) fn index_matches_base(root: &Path, base: &str) -> Result<bool> {
+    validate_git_ref(base)?;
+    let output = workspace_git_command(root)?
+        .args([
+            "diff-index",
+            "--cached",
+            "--quiet",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=none",
+            base,
+            "--",
+        ])
+        .output()?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!("Git index comparison unavailable"),
+    }
+}
+
 fn validate_git_ref(value: &str) -> Result<()> {
     if value.trim().is_empty() || unsafe_git_operand(value.as_bytes()) {
         bail!("invalid Git revision")
@@ -640,6 +663,13 @@ mod preparation_tests {
         )
         .unwrap();
         let repository = inspect(&checkout).unwrap();
+        assert!(index_matches_base(&checkout, &repository.head).unwrap());
+        std::fs::write(checkout.join("tracked.txt"), b"staged only\n").unwrap();
+        command(&checkout, &["add", "tracked.txt"]).unwrap();
+        std::fs::write(checkout.join("tracked.txt"), b"committed\n").unwrap();
+        assert!(!index_matches_base(&checkout, &repository.head).unwrap());
+        command(&checkout, &["add", "tracked.txt"]).unwrap();
+        assert!(index_matches_base(&checkout, "missing-revision").is_err());
         crate::snapshot::require_artifacts_excluded(
             &repository.root,
             &repository.root.join("ignored-snapshots"),

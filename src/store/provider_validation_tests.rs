@@ -331,11 +331,10 @@ fn structured_writer_preview_separates_version_account_and_profile() {
         signed_in.installations[0].writer_requires_worktree,
         Some(true)
     );
-    assert!(signed_in.installations[0]
-        .trip_unavailable_reason
-        .as_deref()
-        .unwrap()
-        .contains("realtime conversation"));
+    assert_eq!(
+        signed_in.installations[0].trip_unavailable_reason.is_none(),
+        cfg!(target_os = "macos")
+    );
     assert!(signed_in.installations[0]
         .writer_unavailable_reason
         .is_none());

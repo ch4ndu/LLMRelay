@@ -145,7 +145,7 @@ async fn probe(base: &Path, executable: &Path, read_only: bool) -> Result<()> {
     role.set_nonblocking(true)?;
     control.set_nonblocking(true)?;
     let channel = if read_only {
-        Channel::reader(crate::domain::RoleKind::Explorer, true, None)?
+        Channel::trip(crate::domain::RoleKind::Explorer, true, None)?
     } else {
         Channel::Writer
     };
@@ -455,18 +455,32 @@ fn patch_update_requires_an_active_file_change_on_this_turn() {
 fn trip_channels_separate_worker_permissions_and_recall() -> Result<()> {
     use crate::domain::RoleKind::*;
     let id = uuid::Uuid::new_v4().to_string();
-    for role in [Manager, Implementer] {
-        assert!(Channel::reader(role, false, None).is_err());
-        assert!(Channel::reader(role, true, None).is_err());
-    }
-    for role in [Explorer, PlanReviewer, CodeReviewer, FinalReviewer] {
-        let worker = Channel::reader(role, false, None)?;
+    for role in [
+        Manager,
+        Explorer,
+        PlanReviewer,
+        Implementer,
+        CodeReviewer,
+        FinalReviewer,
+    ] {
+        let worker = Channel::trip(role, false, None)?;
         assert_eq!(worker.actor(), role.to_string());
+        assert_eq!(worker.writable(), role == Implementer);
+        assert_eq!(worker.reviewable(), role == Implementer);
+        let setup = Channel::Setup(role, trip::Phase::First);
+        assert!(!setup.reviewable());
+        assert!(setup.operation("report", &json!({})).is_err());
+        assert_eq!(
+            setup
+                .operation("setup_read", &json!({"relative_path":"README.md"}))
+                .is_ok(),
+            role == Manager
+        );
         assert!(worker
             .operation("request_reviewed_command", &json!({"cmd":"pwd"}))
             .is_err());
-        let first = Channel::reader(role, true, None)?;
-        let recall = Channel::reader(role, true, Some(&id));
+        let first = Channel::trip(role, true, None)?;
+        let recall = Channel::trip(role, true, Some(&id));
         if role == FinalReviewer {
             assert!(recall.is_err());
             assert_eq!(
@@ -502,13 +516,15 @@ async fn installed_trip_preflight() -> Result<()> {
         let socket = base.join("role.sock");
         let _listener = UnixListener::bind(&socket)?;
         for (role, probe) in [
+            (Manager, false),
+            (Implementer, false),
             (Explorer, true),
             (Explorer, false),
             (PlanReviewer, false),
             (CodeReviewer, false),
             (FinalReviewer, false),
         ] {
-            let channel = Channel::reader(role, probe, None)?;
+            let channel = Channel::trip(role, probe, None)?;
             let id = uuid::Uuid::new_v4().to_string();
             let cwd = if probe {
                 base.join("artifacts/runtime-probes")
@@ -518,16 +534,17 @@ async fn installed_trip_preflight() -> Result<()> {
                 base.join("artifacts/worktrees").join(&id)
             };
             fs::create_dir_all(&cwd)?;
-            let reader = trip::Reader {
+            let spec = trip::RoleLaunch {
+                target: &[],
                 role,
                 service: &base,
                 cwd: &cwd,
                 socket: &socket,
                 executable: &installed.executable.canonical_path,
             };
-            ensure!(reader.channel(None)? == channel);
+            ensure!(spec.channel(None)? == channel);
             let host = std::env::current_exe()?;
-            let launch = reader.prepare(
+            let launch = spec.prepare(
                 &host,
                 None,
                 "task",
@@ -542,7 +559,7 @@ async fn installed_trip_preflight() -> Result<()> {
             let mut identity = providers::capability_identity(&launch.config)?;
             trip::require_current(&identity, &cwd)?;
             if role != FinalReviewer {
-                let resumed = reader.prepare(
+                let resumed = spec.prepare(
                     &host,
                     Some(&id),
                     "recall",
@@ -555,8 +572,14 @@ async fn installed_trip_preflight() -> Result<()> {
             }
             identity.security_policy["approval"] = "on-request".into();
             ensure!(trip::require_current(&identity, &cwd).is_err());
-            let (args, _) =
-                trip::reader_policy(channel, &base, &cwd, &socket, std::slice::from_ref(&repo))?;
+            let (args, _) = trip::trip_policy(
+                channel,
+                &base,
+                &cwd,
+                &socket,
+                std::slice::from_ref(&repo),
+                &[],
+            )?;
             let mut child =
                 child_command(&installed.executable.canonical_path, &cwd, &args).spawn()?;
             let mut server = Server {
@@ -572,4 +595,26 @@ async fn installed_trip_preflight() -> Result<()> {
     .await;
     fs::remove_dir_all(&base)?;
     outcome?
+}
+
+#[test]
+fn setup_write_requires_the_reserved_implementer_nonce_and_path() -> Result<()> {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let file = format!("trip-probe-{nonce}.txt");
+    let value = json!({"setup_contract":{"nonce":nonce,"role":"implementer","purpose":"profile_probe","workspace_probe_relative_path":file}});
+    assert_eq!(
+        trip::profile_write_command(&value)?,
+        format!("/usr/bin/printf %s {nonce} > {file}")
+    );
+    for (field, wrong) in [
+        ("nonce", "x; exit"),
+        ("role", "manager"),
+        ("purpose", "runtime_probe"),
+        ("workspace_probe_relative_path", "../file"),
+    ] {
+        let mut bad = value.clone();
+        bad["setup_contract"][field] = wrong.into();
+        assert!(trip::profile_write_command(&bad).is_err());
+    }
+    Ok(())
 }

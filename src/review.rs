@@ -734,6 +734,13 @@ impl ReviewService {
             crate::snapshot::capture(&repository, Path::new(&workspace_path), &destination)?;
         self.bind_checkout_delta(attempt_id, &mut manifest)?;
         let hash = crate::snapshot::write_manifest(&manifest, &destination)?;
+        // The frozen files alone cannot show a staged-only change. Keep this
+        // observation per freeze, even when identical manifests are reused.
+        let index_matches_base = if kind == "candidate" {
+            crate::workspace::index_matches_base(Path::new(&workspace_path), &repository.head).ok()
+        } else {
+            None
+        };
         let now = Utc::now().to_rfc3339();
         let mut connection = self.store.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -775,6 +782,20 @@ impl ReviewService {
             transaction.execute(
                 "UPDATE attempts SET candidate_hash=?1,updated_at=?2 WHERE id=?3",
                 params![hash, now, attempt_id],
+            )?;
+            let evidence = serde_json::json!({
+                "attempt_id":attempt_id, "snapshot_id":persisted_id, "freeze_id":freeze_id,
+                "candidate_hash":hash, "base_revision":original_base,
+                "comparison":"Git index paths, blob IDs and modes against the attempt base at capture",
+                "matches_base":index_matches_base,
+                "status":match index_matches_base {
+                    Some(true) => "unchanged", Some(false) => "changed", None => "unavailable"
+                }
+            });
+            transaction.execute(
+                "INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
+                 VALUES(?1,?2,'service','candidate.index.compared','freeze',?2,?3,?4)",
+                params![uuid::Uuid::new_v4().to_string(),freeze_id,evidence.to_string(),now],
             )?;
         }
         if transaction.execute(
