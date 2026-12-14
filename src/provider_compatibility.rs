@@ -710,6 +710,12 @@ impl BundleSet {
                     reviewed.join(", ")
                 )
             };
+            let blocker = match (provider, mode) {
+                (Provider::Codex, PolicyMode::SingleAgentWriter) => {
+                    crate::providers::codex::interactive_blocker(version)
+                }
+                _ => None,
+            };
             return Err(CompatibilityError::Unsupported {
                 explanation: CompatibilityExplanation {
                     status: CompatibilityStatus::UnknownVersion,
@@ -722,10 +728,10 @@ impl BundleSet {
                     predicate_id: None,
                     missing_evidence: vec!["reviewed_exact_version_predicate".into()],
                     action: SafeAction::InstallSupportedProviderVersion,
-                    message: format!(
+                    message: blocker.unwrap_or_else(|| format!(
                         "Provider version {} has no reviewed contract for this mode in this LLMRelay release. {guidance}",
                         safe_version(version).as_deref().unwrap_or("(unrecognized)")
-                    ),
+                    )),
                 },
             });
         };
@@ -832,6 +838,27 @@ impl BundleSet {
             .iter()
             .filter(|selector| selector.exact_version == version);
         let Some(selector) = matches.next() else {
+            let blocker = match provider {
+                Provider::Codex => crate::providers::codex::interactive_blocker(version),
+                _ => None,
+            };
+            let message = blocker.unwrap_or_else(|| {
+                let guidance = if pack.selectors.is_empty() {
+                    "Update LLMRelay to a release supporting this provider.".into()
+                } else {
+                    let versions = pack
+                        .selectors
+                        .iter()
+                        .map(|selector| selector.exact_version.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("Use a reviewed version ({versions}) or update LLMRelay before retrying.")
+                };
+                format!(
+                    "Provider version {} has no reviewed contract in this LLMRelay release. {guidance}",
+                    safe_version(version).as_deref().unwrap_or("(unrecognized)")
+                )
+            });
             return Err(CompatibilityError::Unsupported {
                 explanation: CompatibilityExplanation {
                     status: CompatibilityStatus::UnknownVersion,
@@ -848,22 +875,7 @@ impl BundleSet {
                     } else {
                         SafeAction::InstallSupportedProviderVersion
                     },
-                    message: format!(
-                        "Provider version {} has no reviewed contract in this LLMRelay release. {}",
-                        safe_version(version).as_deref().unwrap_or("(unrecognized)"),
-                        if pack.selectors.is_empty() {
-                            "Update LLMRelay to a release supporting this provider.".into()
-                        } else {
-                            format!(
-                                "Use a reviewed version ({}) or update LLMRelay before retrying.",
-                                pack.selectors
-                                    .iter()
-                                    .map(|selector| selector.exact_version.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            )
-                        }
-                    ),
+                    message,
                 },
             });
         };

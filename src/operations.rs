@@ -7680,10 +7680,8 @@ fn codex_observation_account(
     installed_version: &str,
 ) -> std::result::Result<providers::ProviderAccountObservation, String> {
     let supported = providers::codex::EXACT_CODEX_VERSION;
-    if installed_version == "codex-cli 0.177.1" {
-        return Err(format!(
-            "LLMRelay could not verify sign-in for {installed_version}. This CLI removed the realtime conversation control required for interactive roles. The reviewed interactive version is {supported}."
-        ));
+    if let Some(reason) = providers::codex::interactive_blocker(installed_version) {
+        return Err(reason);
     }
     if installed_version != supported {
         return Err(format!(

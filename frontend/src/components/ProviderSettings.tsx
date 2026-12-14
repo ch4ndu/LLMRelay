@@ -113,9 +113,11 @@ function InstallationFacts({ installation }: { installation: ProviderInstallatio
     <article className="provider-installation">
       <strong>
         {providerName(installation.provider)} ·{" "}
-        {!installation.ready
+        {installation.authentication === "not_inspected"
+          ? "installed, sign-in not checked"
+          : !installation.ready
           ? "local setup needs attention"
-          : installation.authentication === "not_inspected" || !installation.authentication
+          : !installation.authentication
           ? "installed, sign-in not checked"
           : "installed and signed in"}
       </strong>

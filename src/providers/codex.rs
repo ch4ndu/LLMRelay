@@ -11,8 +11,11 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+#[cfg(all(test, target_os = "macos"))]
+mod structured_writer;
+
 pub const IMPLEMENTER_NATIVE_POLICY_STATUS: &str = "unknown_unattested";
-pub const IMPLEMENTER_NATIVE_POLICY_REASON: &str = "Codex Implementer requires exact current functional qualification with an owned workspace write and retained native continuity; real native approvals remain subject to authenticated human decisions and app revocation affects only app-owned rules";
+pub const IMPLEMENTER_NATIVE_POLICY_REASON: &str = "Codex Implementer requires exact current functional qualification with an owned workspace write and retained native continuity; real native approvals remain subject to authenticated user decisions and app revocation affects only app-owned rules";
 pub const DENIED_READ_FLOOR_VERSION: &str = "codex-denied-read-floor-v3";
 pub const DENIED_READ_FLOOR_PROFILE: &str = "agenticjira_role";
 pub const LEGACY_DENIED_READ_FLOOR_GAP: &str = "historical Codex configuration does not match the current canonical control-socket denied-read and restricted-proxy contract; fresh exact-version native validation is required";
@@ -22,6 +25,17 @@ pub const APPROVAL_OWNERSHIP_REVISION: &str = "codex-native-approval-ownership-v
 pub const LEGACY_MCP_COVERAGE_GAP: &str = "historical Codex configuration does not match the current exact local MCP-source coverage contract; fresh exact-version native validation is required";
 pub const LEGACY_APPROVAL_OWNERSHIP_GAP: &str = "historical Codex Implementer configuration does not match the current native approval ownership contract; fresh exact-version native validation is required";
 pub const EXACT_CODEX_VERSION: &str = "codex-cli 0.162.1";
+
+/// Only describe releases observed to ignore the realtime feature override.
+/// This is diagnostic only. Eligibility comes from the reviewed manifests.
+pub(crate) fn interactive_blocker(version: &str) -> Option<String> {
+    matches!(version, "codex-cli 0.177.1" | "codex-cli 0.177.4").then(|| {
+        format!(
+            "{version} removed the control LLMRelay uses to disable realtime conversation. Interactive roles and Single agent writing require that control. Use {EXACT_CODEX_VERSION} or update LLMRelay when a compatible release is available."
+        )
+    })
+}
+
 pub const SINGLE_AGENT_QUALIFICATION_VERSION: &str = "codex-cli 0.166.0";
 pub const CURRENT_SINGLE_AGENT_VERSION: &str = "codex-cli 0.167.0";
 pub(crate) const SOURCE_VERSION: &str = "0.162.1";

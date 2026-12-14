@@ -261,6 +261,11 @@ fn writer_inspection_checks_the_installed_version_without_contacting_a_model() {
     let bundles = BundleSet::embedded();
     for (provider, version, expected) in [
         (Provider::Codex, "codex-cli 0.177.1", Some("0.162.1")),
+        (
+            Provider::Codex,
+            "codex-cli 0.177.4",
+            Some("realtime conversation"),
+        ),
         (Provider::Claude, "2.1.346 (Claude Code)", None),
         (Provider::Claude, "2.1.347 (Claude Code)", Some("2.1.346")),
         (Provider::Claude, "2.1.325 (Claude Code)", None),
@@ -273,10 +278,20 @@ fn writer_inspection_checks_the_installed_version_without_contacting_a_model() {
         let cli = local.installation.as_mut().unwrap();
         cli.provider = provider;
         cli.executable_version = version.into();
+        if provider == Provider::Codex {
+            local.account = Err("Version check prevented account inspection".into());
+        }
         let preview =
             provider_validation_preview_in(&bundles, &[select(provider, "example")], &[local])
                 .unwrap();
         assert_eq!(preview.model_calls_required, 0);
+        if provider == Provider::Codex {
+            assert!(!preview.installations[0].ready);
+            assert_eq!(
+                preview.installations[0].authentication.as_deref(),
+                Some("not_inspected")
+            );
+        }
         let reason = preview.installations[0]
             .writer_unavailable_reason
             .as_deref();

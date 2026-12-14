@@ -22224,7 +22224,7 @@ Deno.test("Providers inspects local facts without sessions and preserves histori
           model_calls_required: 0,
           installations: providers.map((provider) => ({
             provider,
-            ready: true,
+            ready: provider === "codex",
             executable_path: `/fixture/${provider}`,
             executable_version: provider === "codex" ? "codex-cli 0.162.1" : "2.1.296",
             account_identity: provider === "codex" ? "account-1" : null,

@@ -292,8 +292,10 @@ installed CLI version and the selected model and effort with the local service.
 This check uses no model calls. If the profile is incompatible, edit it and
 repeat Local inspection. If the service cannot report profile compatibility,
 update the service first. Sign-in is reported separately.
-Codex 0.177.1 cannot disable the required realtime conversation feature.
-AGY 1.5.30 still needs reviewed evidence for fresh and resumed writer sessions.
+Codex 0.177.1 and 0.177.4 cannot disable realtime conversation. LLMRelay
+blocks interactive writing and TRIP roles on those versions before checking
+sign-in. Signing in again will not change this restriction.
+AGY 1.5.25 and [1.5.30](provider-qualification-20261011.md#antigravity-1530-single-agent-writer) support isolated writing with `gemini-4-neon-high` at high effort.
 
 Upgrading requires a fresh matching profile probe and admission. A proof for
 an earlier version cannot authorize 2.1.346. The native qualification records describe the tested

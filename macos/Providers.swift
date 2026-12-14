@@ -982,7 +982,11 @@ private struct AdmissionPanel: View {
             let warning = "Queue one disposable task in an isolated worktree. The writer can edit files there. This uses a paid model call and provides evidence only for this admission."
             facts(warning)
             if scope.project["queue_paused"].flag { facts("Pickup is paused. Manage pickup in Projects.") }
-            if !probeIssue.isEmpty { Text(verbatim: probeIssue) }
+            if !probeIssue.isEmpty {
+                Text(verbatim: probeIssue)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
             Button(checkingWriter ? "Checking writer version…" : "Check version and probe…") {
                 checkingWriter = true
                 probeIssue = ""
@@ -1174,13 +1178,15 @@ private struct InstallationFacts: View {
     let installation: J
 
     private var signIn: String {
+        if installation["authentication"] == "not_inspected" {
+            return "Installed. LLMRelay did not inspect CLI sign-in."
+        }
         guard installation["ready"].flag else { return "Local setup needs attention. Check your CLI in Terminal." }
         switch installation["authentication"].text {
         case "chatgpt_free", "chatgpt_plus", "chatgpt_pro":
             guard installation["provider"] == "codex" else { return "Sign-in unknown. Check the provider CLI in Terminal." }
             let plan = String(installation["authentication"].text.dropFirst("chatgpt_".count)).capitalized
             return "CLI sign-in confirmed · ChatGPT \(plan)"
-        case "not_inspected": return "Installed. LLMRelay did not inspect CLI sign-in."
         default: return "Sign-in unknown. Check the provider CLI in Terminal."
         }
     }

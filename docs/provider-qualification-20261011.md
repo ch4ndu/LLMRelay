@@ -88,6 +88,37 @@ managed turns.
 even with the explicit disable flag. Disabling in-app voice did not disable
 realtime conversation. Interactive eligibility remains closed.
 
+**Codex CLI 0.177.4** on December 14 also reported `realtime_conversation`
+as removed and true. With an empty temporary Codex home, both `--disable`
+and `--config features.<name>=false` disabled the other 26 tested features,
+including `in_app_voice`. The [versioned feature registry](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/features/src/lib.rs#L562-L563)
+ties terminal voice availability to platform support. This observation does
+not show an active microphone or a voice session. Interactive eligibility
+remains closed. A separate structured writer would need independent proof
+of tool restrictions, permission delivery, isolation and retained sessions.
+
+The installed 0.177.4 app server initialized over stdio with an empty home.
+It accepted an ephemeral `thread/start` with the workspace permission profile,
+user review and on-request approval. No turn was submitted. The reply reported
+workspace write access and excluded temporary roots, but its network boolean
+cannot establish the restricted proxy or socket allowlist. The existing
+conversation adapter declines write requests and remains read-only.
+
+The macOS test `providers::codex::structured_writer::local_policy` runs
+without credentials or a model turn. On 0.177.4 the default `command/exec`
+policy allowed a worktree write and a connection to the disposable role
+socket. macOS denied reads of both protected files and a write outside the
+worktree. The control listener received no connection. The test deliberately
+points speculative model connections at a closed local endpoint.
+
+A separate local experiment supplied scripted responses over loopback.
+Two successive CLI processes started and resumed the same thread, wrote
+the expected files, and each delivered an explicit escalation request.
+Both requests were declined and the outside file remained absent. This
+leaves real model behavior, LLMRelay's permission inbox, authenticated role
+reports and credential rotation unverified. The structured writer is
+test-only. Neither experiment qualifies the terminal adapter.
+
 ## Claude 2.1.346 Single agent writer
 
 Independent review on 2026-12-14 approved only Claude Code `2.1.346 (Claude Code)`,

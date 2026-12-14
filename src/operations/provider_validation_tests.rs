@@ -115,6 +115,29 @@ fn codex_check_reasons_name_the_actual_blocker_without_sign_in_advice() {
     let scope =
         std::env::temp_dir().join(format!("llmrelay-unused-scope-{}", uuid::Uuid::new_v4()));
     let mismatch = codex_observation_account(&scope, "codex-cli 0.162.0").unwrap_err();
+    let bundles = crate::provider_compatibility::BundleSet::embedded();
+    for version in ["codex-cli 0.177.1", "codex-cli 0.177.4"] {
+        let reason = codex_observation_account(&scope, version).unwrap_err();
+        assert!(reason.contains(version) && reason.contains("realtime conversation"));
+        assert!(!reason.contains("sign-in"));
+        let writer = bundles
+            .resolve_policy(
+                crate::domain::Provider::Codex,
+                version,
+                crate::provider_compatibility::PolicyMode::SingleAgentWriter,
+            )
+            .unwrap_err();
+        let manager = bundles
+            .resolve(
+                crate::domain::Provider::Codex,
+                version,
+                crate::domain::RoleKind::Manager,
+            )
+            .unwrap_err();
+        assert_eq!(writer.explanation().message, reason);
+        assert_eq!(manager.explanation().message, reason);
+    }
+    assert!(!mismatch.contains("realtime conversation"));
     assert!(
         mismatch.contains(providers::codex::EXACT_CODEX_VERSION)
             && mismatch.contains("codex-cli 0.162.0"),

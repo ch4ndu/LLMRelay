@@ -367,7 +367,17 @@ fn provider_validation_preview_in(
                 }),
                 executable_version: installation.map(|value| value.executable_version.clone()),
                 account_identity: account.and_then(|value| value.account_identity.clone()),
-                authentication: account.map(|value| value.authentication.clone()),
+                authentication: match (account, installation) {
+                    (Some(value), _) => Some(value.authentication.clone()),
+                    (None, Some(cli))
+                        if cli.provider == Provider::Codex
+                            && cli.executable_version
+                                != crate::providers::codex::EXACT_CODEX_VERSION =>
+                    {
+                        Some(crate::providers::AUTHENTICATION_NOT_INSPECTED.into())
+                    }
+                    _ => None,
+                },
                 model_calls_disabled_reason: Some(PROVIDER_CHECK_PROJECT_REQUIRED.into()),
                 writer_unavailable_reason: match &inspection.installation {
                     Err(reason) => Some(reason.clone()),
