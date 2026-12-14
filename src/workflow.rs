@@ -5287,15 +5287,20 @@ pub fn task_recovery_bindings(store: &Store, task_id: &str) -> Result<serde_json
     Ok(value)
 }
 
+fn check_desktop_revision(connection: &Connection, revision: &str) -> Result<()> {
+    if crate::store::read_state_revision(connection)?.to_string() != revision {
+        bail!("The workspace changed during the read. Refresh to see the current state.")
+    }
+    Ok(())
+}
+
 pub(crate) fn desktop_attention(
     store: &Store,
     instance_key: &str,
 ) -> Result<(String, Vec<crate::domain::DesktopAttentionEntry>)> {
     let snapshot = state(store)?;
     let connection = store.lock()?;
-    if crate::store::read_state_revision(&connection)?.to_string() != snapshot.revision {
-        bail!("Attention changed while its immutable source identities were read")
-    }
+    check_desktop_revision(&connection, &snapshot.revision)?;
     let observations = crate::store::open_attention_observations(&connection)?;
     let deferral = crate::coordinator::open_tick_deferral(&connection)?;
     let entries = snapshot
@@ -5401,6 +5406,174 @@ pub(crate) fn desktop_attention(
         })
         .collect();
     Ok((snapshot.revision, entries))
+}
+
+#[derive(serde::Serialize)]
+struct DesktopSession {
+    id: String,
+    task_id: Option<String>,
+    role: Option<String>,
+    provider: String,
+    readiness: String,
+}
+
+fn desktop_running_sessions(
+    store: &Store,
+    revision: &str,
+    visible_tasks: &HashSet<&str>,
+) -> Result<Vec<DesktopSession>> {
+    let connection = store.lock()?;
+    let mut statement = connection.prepare(
+        "SELECT s.id,a.task_id,g.role,s.provider,s.readiness_state
+         FROM sessions s
+         LEFT JOIN role_generations g ON g.id=s.role_generation_id
+         LEFT JOIN attempts a ON a.id=g.attempt_id
+         WHERE s.status='running' ORDER BY s.created_at DESC,s.id",
+    )?;
+    let sessions = statement
+        .query_map([], |row| {
+            Ok(DesktopSession {
+                id: row.get(0)?,
+                task_id: row
+                    .get::<_, Option<String>>(1)?
+                    .filter(|id| visible_tasks.contains(id.as_str())),
+                role: row.get(2)?,
+                provider: row.get(3)?,
+                readiness: row.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    check_desktop_revision(&connection, revision)?;
+    Ok(sessions)
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_running_sessions_reject_a_changed_workspace_revision() -> Result<()> {
+    let store = Store::open(std::path::Path::new(":memory:"))?;
+    let revision = state(&store)?.revision;
+    store.lock()?.execute(
+        "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+         VALUES('project','project','/project','repo','base','2026-01-01','2026-01-01')",
+        [],
+    )?;
+    let error = desktop_running_sessions(&store, &revision, &HashSet::new())
+        .err()
+        .context("accepted a stale workspace revision")?;
+    assert!(error.to_string().contains("workspace changed"));
+    Ok(())
+}
+
+fn desktop_task_progress<'a>(
+    task: &'a TaskDto,
+    decisions: &'a [DecisionExplanation],
+) -> (Option<&'a str>, Option<&'a str>) {
+    if let Some(progress) = &task.progress {
+        return (
+            Some(&progress.waiting_reason),
+            progress.next_operation.as_deref(),
+        );
+    }
+    let mut matching = decisions
+        .iter()
+        .filter(|decision| decision.subject.task_id.as_deref() == Some(task.id.as_str()));
+    let decision = match task.lifecycle.as_str() {
+        "backlog" => matching.find(|decision| decision.reason_code == "task.backlog_readiness"),
+        "ready" => matching.find(|decision| decision.reason_code.starts_with("scheduler.")),
+        _ => None,
+    };
+    let Some(decision) = decision else {
+        return (None, None);
+    };
+    let waiting = decision
+        .primary_blocker
+        .as_ref()
+        .and_then(|blocker| blocker.message.as_deref());
+    let next = decision
+        .next_action
+        .as_ref()
+        .filter(|action| action.enabled)
+        .and_then(|action| match action.operation.as_str() {
+            "make_ready" => Some("Queue task"),
+            "set_queue_paused" if action.binding.desired_queue_paused == Some(false) => {
+                Some("Resume project queue")
+            }
+            operation => next_operation_label(operation),
+        });
+    (waiting, next)
+}
+
+pub(crate) fn desktop_workspace(
+    store: &Store,
+    instance_key: &str,
+    incarnation: &str,
+) -> Result<serde_json::Value> {
+    use serde_json::json;
+    const DESCRIPTION_CHARS: usize = 8_192;
+    const MAX_WORKSPACE_BYTES: usize = 8 * 1024 * 1024;
+
+    let mut snapshot = state(store)?;
+    snapshot.tasks.retain(|task| !task.archived);
+    let visible_tasks: HashSet<_> = snapshot.tasks.iter().map(|task| task.id.as_str()).collect();
+    let sessions = desktop_running_sessions(store, &snapshot.revision, &visible_tasks)
+        .context("read running sessions for the native workspace")?;
+    let mut workspace = json!({
+        "instance_key": instance_key,
+        "incarnation": incarnation,
+        "revision": snapshot.revision,
+        "sessions": sessions,
+    });
+    workspace["projects"] = snapshot
+        .projects
+        .iter()
+        .map(|project| {
+            json!({
+                "id": project.id,
+                "name": project.display_name,
+                "path": project.repository_path,
+                "paused": project.queue_paused,
+            })
+        })
+        .collect();
+    workspace["tasks"] = snapshot
+        .tasks
+        .iter()
+        .map(|task| {
+            let mut description = task.description.chars();
+            let preview: String = description.by_ref().take(DESCRIPTION_CHARS).collect();
+            let (waiting, next) = desktop_task_progress(task, &snapshot.decisions);
+            json!({
+                "id": task.id,
+                "project_id": task.project_id,
+                "title": task.title,
+                "description": preview,
+                "truncated": description.next().is_some(),
+                "lifecycle": task.lifecycle,
+                "phase": current_task_phase(task),
+                "waiting": waiting,
+                "next": next,
+            })
+        })
+        .collect();
+    workspace["attention"] = snapshot
+        .attention
+        .iter()
+        .map(|item| {
+            let task_id = item.target.as_ref().and_then(AttentionTarget::task_id);
+            // Attention IDs can embed control, permission or invocation identifiers.
+            json!({
+                "id": hex::encode(Sha256::digest(item.id.as_bytes())),
+                "task_id": task_id.filter(|id| visible_tasks.contains(id)),
+                "title": item.title,
+                "reason": item.reason,
+                "action": item.action.label,
+            })
+        })
+        .collect();
+    if serde_json::to_vec(&workspace)?.len() > MAX_WORKSPACE_BYTES {
+        bail!("Workspace exceeds the 8 MiB limit. Open the dashboard to browse this instance.")
+    }
+    Ok(workspace)
 }
 
 pub(crate) fn desktop_episode_key(instance_key: &str, source: &serde_json::Value) -> String {
@@ -10166,14 +10339,7 @@ impl AttentionSources<'_> {
 
     fn task_item(&self, task: &TaskDto, listed: &[AttentionItem]) -> Option<AttentionItem> {
         let attempt_id = active_attempt_id(task);
-        // Acceptance and cancellation end the task but keep the attempt's last
-        // phase, which is then history rather than a pending decision.
-        let terminal = task.archived || matches!(task.lifecycle.as_str(), "done" | "cancelled");
-        let phase = task
-            .active_attempt
-            .as_ref()
-            .and_then(|attempt| json_text(attempt, "phase"))
-            .filter(|_| !terminal);
+        let phase = current_task_phase(task);
         let task_scope = || Some(AttentionTarget::Task(task_target(task)));
         let result_decision = task
             .workflow
@@ -11208,6 +11374,14 @@ fn active_attempt_id(task: &TaskDto) -> Option<&str> {
     task.active_attempt
         .as_ref()
         .and_then(|attempt| json_text(attempt, "id"))
+}
+
+fn current_task_phase(task: &TaskDto) -> Option<&str> {
+    // Acceptance and cancellation retain the attempt's last phase as history.
+    if task.archived || matches!(task.lifecycle.as_str(), "done" | "cancelled") {
+        return None;
+    }
+    json_text(task.active_attempt.as_ref()?, "phase")
 }
 
 fn native_turn_failure_explanation(kind: &str) -> (&'static str, &'static str) {

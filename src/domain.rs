@@ -290,6 +290,8 @@ pub struct ProviderInstallationDto {
     pub account_identity: Option<String>,
     pub authentication: Option<String>,
     pub model_calls_disabled_reason: Option<String>,
+    /// Exact installed version only. A matching version still needs project proof.
+    pub writer_unavailable_reason: Option<String>,
     pub guidance: Option<String>,
 }
 
@@ -305,6 +307,8 @@ pub struct ProviderCheckPreviewDto {
     pub proof_expires_at: Option<String>,
     /// Advisory only: whether the provider's local catalog lists this model.
     pub model_listed: Option<bool>,
+    /// Model and effort restrictions for this selection, separate from installation and sign-in.
+    pub writer_profile_issue: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

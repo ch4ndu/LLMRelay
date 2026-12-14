@@ -1,0 +1,638 @@
+import Foundation
+import SwiftUI
+
+enum LoginOperation: String, Decodable { case enable, disable }
+
+struct ServiceStatus: Decodable, Equatable {
+    enum Observation: String, Decodable {
+        case running, draining, offline = "offline_or_unavailable"
+    }
+
+    let instance_key: String
+    let data_dir: String
+    let incarnation: String?
+    let generation: String?
+    let installed: Bool
+    let login_enabled: Bool
+    let login_pending: LoginOperation?
+    let desired_running: Bool
+    let pending_installation: Bool
+    let observed: Observation
+
+    var online: Bool { observed != .offline }
+    var canInstall: Bool { !online && !desired_running && (pending_installation || login_pending == nil) }
+    var canStart: Bool { !online && installed && !pending_installation }
+    var canStartFresh: Bool { canInstall && !pending_installation && !login_enabled }
+    var nextLoginOperation: LoginOperation { login_pending ?? (login_enabled ? .disable : .enable) }
+    var loginActionTitle: String {
+        if let pending = login_pending { return "Finish \(pending.rawValue) start at login" }
+        return login_enabled ? "Disable start at login" : "Enable start at login"
+    }
+    var label: String {
+        switch observed {
+        case .running: return "Running"
+        case .draining: return "Draining"
+        case .offline: return installed && !desired_running ? "Stopped or unavailable" : "Offline or unavailable"
+        }
+    }
+}
+
+struct InstallationFailure: LocalizedError {
+    let title: String
+    let detail: String
+    var errorDescription: String? { "\(title). \(detail)" }
+
+    init(_ diagnostic: String) {
+        let message = diagnostic.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = "llmrelay: unsupported database schema version "
+        let parts = message.dropFirst(prefix.count).components(separatedBy: "; maintenance supports only schemas ")
+        if message.hasPrefix(prefix), parts.count == 2, let version = Int(parts[0]) {
+            title = "This database needs a different version of LLMRelay"
+            detail = "The selected folder uses database version \(version). This build supports versions \(parts[1]). Your data is unchanged. Use a compatible build to keep working with this data, or start fresh in a separate folder."
+        } else {
+            title = "Couldn’t install the service"
+            detail = message.isEmpty ? "No diagnostic was returned. Refresh status before trying again." : String(message.prefix(1200))
+        }
+    }
+}
+
+enum WorkspaceProblem: LocalizedError {
+    case configuration(String), incompatible, protocolRefused, tooLarge, invalid, changed, failed
+
+    var invalidatesStatus: Bool {
+        switch self {
+        case .incompatible, .tooLarge: return false
+        default: return true
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .configuration: return "Couldn’t open this instance"
+        case .incompatible: return "Service update needed"
+        case .protocolRefused: return "Incompatible service"
+        case .tooLarge: return "Workspace exceeds 8 MiB"
+        case .invalid: return "Invalid workspace response"
+        case .changed: return "The service changed"
+        case .failed: return "Couldn’t refresh the workspace"
+        }
+    }
+
+    var errorDescription: String? {
+        switch self {
+        case .configuration(let message): return message
+        case .incompatible: return "This service does not support the native workspace. Use Open dashboard until you can safely update the service."
+        case .protocolRefused: return "The service and this app use incompatible protocols. Use an app built for this service version."
+        case .tooLarge: return "Open the dashboard to browse the full workspace for this instance."
+        case .invalid: return "LLMRelay couldn’t verify the data for this instance. Refresh or check the service in the menu bar."
+        case .changed: return "Check the selected path and refresh. Quit and relaunch the app to select a different instance."
+        case .failed: return "Check the service status and refresh. LLMRelay will also try again automatically."
+        }
+    }
+}
+
+struct WorkspaceSnapshot: Decodable {
+    static let maxBytes = 8 * 1024 * 1024
+
+    struct Project: Decodable, Identifiable {
+        let id, name, path: String
+        let paused: Bool
+    }
+
+    struct Task: Decodable, Identifiable {
+        let id, project_id, title, description, lifecycle: String
+        let truncated: Bool
+        let phase, waiting, next: String?
+    }
+
+    struct Attention: Decodable, Identifiable {
+        let id, title, reason, action: String
+        let task_id: String?
+    }
+
+    struct Session: Decodable, Identifiable {
+        let id, provider, readiness: String
+        let task_id, role: String?
+        var name: String { role.map(displayWords) ?? "Agent session" }
+        var metadata: String { "\(displayWords(provider)) · \(displayWords(readiness))" }
+    }
+
+    let instance_key, incarnation, revision: String
+    let projects: [Project]
+    let tasks: [Task]
+    let attention: [Attention]
+    let sessions: [Session]
+    private(set) var projectByID: [String: Project] = [:]
+    private(set) var taskByID: [String: Task] = [:]
+    private(set) var projectCounts: [String: Int] = [:]
+    private(set) var attentionTasks: Set<String> = []
+
+    private enum CodingKeys: String, CodingKey {
+        case instance_key, incarnation, revision, projects, tasks, attention, sessions
+    }
+
+    static func decode(_ data: Data, instanceKey: String, incarnation: String) throws -> Self {
+        guard data.count <= maxBytes + (data.last == 10 ? 1 : 0) else { throw WorkspaceProblem.tooLarge }
+        var value: Self
+        do { value = try JSONDecoder().decode(Self.self, from: data) }
+        catch { throw WorkspaceProblem.invalid }
+        guard !instanceKey.isEmpty, value.instance_key == instanceKey,
+              !incarnation.isEmpty, value.incarnation == incarnation else { throw WorkspaceProblem.changed }
+
+        func validIDs<Item: Identifiable>(_ items: [Item]) -> Bool where Item.ID == String {
+            var ids = Set<String>()
+            return items.allSatisfy { !$0.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && ids.insert($0.id).inserted }
+        }
+        guard !value.revision.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              validIDs(value.projects), validIDs(value.tasks), validIDs(value.attention), validIDs(value.sessions),
+              value.projects.allSatisfy({ !$0.name.isEmpty && !$0.path.isEmpty }) else { throw WorkspaceProblem.invalid }
+        value.projectByID = Dictionary(uniqueKeysWithValues: value.projects.map { ($0.id, $0) })
+        for task in value.tasks {
+            let length = task.description.unicodeScalars.count
+            guard value.projectByID[task.project_id] != nil, !task.title.isEmpty, !task.lifecycle.isEmpty,
+                  length <= 8192, !task.truncated || length == 8192 else { throw WorkspaceProblem.invalid }
+            value.taskByID[task.id] = task
+            value.projectCounts[task.project_id, default: 0] += 1
+        }
+        func linked(_ id: String?) -> Bool { id.map { value.taskByID[$0] != nil } ?? true }
+        guard value.attention.allSatisfy({ linked($0.task_id) && !$0.title.isEmpty && !$0.action.isEmpty }),
+              value.sessions.allSatisfy({ linked($0.task_id) && !$0.provider.isEmpty && !$0.readiness.isEmpty })
+        else { throw WorkspaceProblem.invalid }
+        value.attentionTasks = Set(value.attention.compactMap(\.task_id))
+        return value
+    }
+}
+
+enum WorkspaceScope: Hashable {
+    case all, attention, running, project(String)
+}
+
+enum WorkspaceRow: Identifiable {
+    case task(WorkspaceSnapshot.Task), attention(WorkspaceSnapshot.Attention), session(WorkspaceSnapshot.Session)
+    enum ID: Hashable { case task(String), attention(String), session(String) }
+    var id: ID {
+        switch self {
+        case .task(let task): return .task(task.id)
+        case .attention(let item): return .attention(item.id)
+        case .session(let session): return .session(session.id)
+        }
+    }
+    var taskID: String? {
+        switch self {
+        case .task(let task): return task.id
+        case .attention(let item): return item.task_id
+        case .session(let session): return session.task_id
+        }
+    }
+}
+
+@MainActor
+final class WorkspaceModel: ObservableObject {
+    @Published var path = ""
+    @Published var status: ServiceStatus?
+    @Published var busy = false
+    @Published var notice = ""
+    @Published var installFailure: InstallationFailure?
+    @Published var searchRequested = false
+    @Published private(set) var snapshot: WorkspaceSnapshot?
+    @Published private(set) var problem: WorkspaceProblem?
+    @Published private(set) var rows: [WorkspaceRow] = []
+    @Published var selection: WorkspaceRow.ID?
+    @Published var query = "" { didSet { if query != oldValue { filterRows() } } }
+    @Published var scope: WorkspaceScope? = .all {
+        didSet {
+            guard scope != oldValue else { return }
+            selection = nil
+            filterRows()
+        }
+    }
+    var selected: WorkspaceRow? {
+        guard let selection else { return nil }
+        return rows.first { $0.id == selection }
+    }
+    var searching: Bool { !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    var project: WorkspaceSnapshot.Project? {
+        guard case .project(let id) = scope else { return nil }
+        return snapshot?.projectByID[id]
+    }
+    var heading: String {
+        switch scope ?? .all {
+        case .all: return "All tasks"
+        case .attention: return "Needs attention"
+        case .running: return "Running"
+        case .project: return project?.name ?? "Project"
+        }
+    }
+
+    func apply(_ value: WorkspaceSnapshot) {
+        if let snapshot, snapshot.instance_key != value.instance_key || snapshot.incarnation != value.incarnation {
+            clear()
+        }
+        if case .project(let id) = scope, value.projectByID[id] == nil { scope = .all }
+        if snapshot?.revision != value.revision, case .attention = selection { selection = nil }
+        let previousTask = selected?.taskID
+        problem = nil
+        snapshot = value
+        filterRows()
+        if selected?.taskID != previousTask { selection = nil }
+    }
+
+    func clear(_ problem: WorkspaceProblem? = nil) {
+        if problem?.invalidatesStatus == true { status = nil }
+        snapshot = nil
+        rows = []
+        selection = nil
+        scope = .all
+        query = ""
+        self.problem = problem
+    }
+
+    private func filterRows() {
+        guard let snapshot else { return }
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        func matches(_ strings: String?...) -> Bool {
+            term.isEmpty || strings.contains { $0?.localizedCaseInsensitiveContains(term) == true }
+        }
+        func taskMatches(_ task: WorkspaceSnapshot.Task) -> Bool {
+            matches(task.title, task.id, snapshot.projectByID[task.project_id]?.name,
+                    task.lifecycle, task.phase, task.waiting, task.next, task.description)
+        }
+        func linkedTaskMatches(_ id: String?) -> Bool {
+            id.flatMap { snapshot.taskByID[$0] }.map(taskMatches) ?? false
+        }
+        switch scope ?? .all {
+        case .attention:
+            rows = snapshot.attention.compactMap {
+                matches($0.title, $0.reason, $0.action) || linkedTaskMatches($0.task_id) ? .attention($0) : nil
+            }
+        case .running:
+            rows = snapshot.sessions.compactMap {
+                matches($0.name, $0.provider, $0.readiness, $0.id) || linkedTaskMatches($0.task_id) ? .session($0) : nil
+            }
+        case .all, .project:
+            let projectID = project?.id
+            rows = snapshot.tasks.compactMap {
+                (projectID == nil || $0.project_id == projectID) && taskMatches($0) ? .task($0) : nil
+            }
+        }
+        if selection != nil && selected == nil { selection = nil }
+    }
+}
+
+private func displayWords(_ code: String) -> String {
+    let words = code.replacingOccurrences(of: "_", with: " ")
+    return words.prefix(1).uppercased() + String(words.dropFirst())
+}
+
+enum WorkspaceAction { case refresh, dashboard, install, start, startFresh }
+
+@MainActor
+struct WorkspaceHeader: View {
+    @ObservedObject var model: WorkspaceModel
+    let send: (WorkspaceAction) -> Void
+
+    var body: some View {
+        HStack(spacing: 14) {
+            HStack(spacing: 6) {
+                Circle().fill(serviceColor).frame(width: 8, height: 8).accessibilityHidden(true)
+                Text(verbatim: model.status?.label ?? (model.problem == nil ? "Connecting" : "Unavailable"))
+                    .font(.headline)
+            }
+            Divider().frame(height: 18)
+            Text(verbatim: model.path)
+                .font(.callout).foregroundColor(.secondary).textSelection(.enabled)
+                .lineLimit(1).truncationMode(.middle).help(model.path)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if model.busy { ProgressView().controlSize(.small).accessibilityLabel("Refreshing") }
+            Button { send(.refresh) } label: { Image(systemName: "arrow.clockwise") }
+                .help("Refresh (⌘R)").accessibilityLabel("Refresh")
+            Button("Open dashboard") { send(.dashboard) }
+                .disabled(model.status?.online != true || model.busy)
+                .help("Open the dashboard in your browser for compatibility with older services.")
+        }
+        .padding(.horizontal, 16).padding(.vertical, 12)
+    }
+
+    private var serviceColor: Color {
+        switch model.status?.observed {
+        case .running: return .green
+        case .draining: return .orange
+        default: return .secondary
+        }
+    }
+}
+
+@MainActor
+struct WorkspaceView: View {
+    @ObservedObject var model: WorkspaceModel
+    @ObservedObject var desktop: DesktopModel
+    let send: (WorkspaceAction) -> Void
+    @FocusState private var searchFocused: Bool
+
+    var body: some View {
+        Group {
+            if let snapshot = model.snapshot {
+                HSplitView {
+                    sidebar(snapshot).frame(minWidth: 176, idealWidth: 208, maxWidth: 300)
+                    browser(snapshot).frame(minWidth: 246, idealWidth: 316, maxWidth: 460)
+                    if let row = model.selected {
+                        WorkspaceDetail(snapshot: snapshot, row: row, desktop: desktop)
+                            .id(row.id)
+                            .frame(minWidth: 320, maxWidth: .infinity)
+                    } else {
+                        placeholder("rectangle.split.3x1", "Select an item", "Choose a row to see its details.")
+                            .frame(minWidth: 320)
+                    }
+                }
+            } else {
+                connection
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder private var connection: some View {
+        if let problem = model.problem {
+            placeholder("exclamationmark.triangle", problem.title, problem.localizedDescription)
+        } else if let status = model.status, !status.online {
+            VStack(spacing: 16) {
+                Image(systemName: model.installFailure == nil ? "power" : "exclamationmark.triangle")
+                    .font(.largeTitle).foregroundColor(.secondary)
+                Text(verbatim: model.installFailure?.title ?? status.label).font(.title2.bold())
+                Text(verbatim: model.installFailure?.detail ?? recovery(status))
+                    .multilineTextAlignment(.center).frame(maxWidth: 480).textSelection(.enabled)
+                if status.canInstall && (!status.installed || status.pending_installation) {
+                    Button("Install dormant service") { send(.install) }
+                        .buttonStyle(.borderedProminent).disabled(model.busy)
+                } else if status.canStart {
+                    Button("Start service") { send(.start) }
+                        .buttonStyle(.borderedProminent).disabled(model.busy)
+                }
+                if model.installFailure != nil && status.canStartFresh {
+                    Button("Start fresh…") { send(.startFresh) }
+                        .disabled(model.busy || desktop.hasDraft || desktop.pending != nil)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ProgressView("Loading workspace…").frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func recovery(_ status: ServiceStatus) -> String {
+        if status.pending_installation { return "Repeat Install in the LLMRelay menu to finish the interrupted installation." }
+        if status.login_pending != nil { return "Use the LLMRelay menu bar to finish the interrupted login change." }
+        if status.desired_running { return "The service was requested but can’t be reached. Refresh or use Show diagnostics folder in the menu bar." }
+        if status.installed { return "Start the service for this instance to browse tasks and running sessions." }
+        return "Install the service for this instance, then choose Start service when ready. Installation leaves it stopped."
+    }
+
+    private func placeholder(_ symbol: String, _ title: String, _ message: String) -> some View {
+        VStack(spacing: 10) {
+            Image(systemName: symbol).font(.largeTitle).foregroundColor(.secondary).accessibilityHidden(true)
+            Text(verbatim: title).font(.title3.bold())
+            Text(verbatim: message).foregroundColor(.secondary).frame(maxWidth: 380)
+        }
+        .multilineTextAlignment(.center).padding(20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func sidebar(_ snapshot: WorkspaceSnapshot) -> some View {
+        List(selection: $model.scope) {
+            Section("Workspace") {
+                destination(.all, "All tasks", "checklist", snapshot.tasks.count)
+                destination(.attention, "Needs attention", "exclamationmark.circle", snapshot.attention.count)
+                destination(.running, "Running", "waveform.path.ecg", snapshot.sessions.count)
+            }
+            Section("Projects") {
+                if snapshot.projects.isEmpty { Text("No projects").foregroundColor(.secondary) }
+                ForEach(snapshot.projects) { project in
+                    destination(.project(project.id), project.name, project.paused ? "pause.circle" : "folder",
+                                snapshot.projectCounts[project.id, default: 0])
+                        .help(project.path)
+                        .accessibilityHint(project.paused ? "Project queue paused" : project.path)
+                        .contextMenu {
+                            projectLinks(project, snapshot)
+                        }
+                }
+            }
+        }
+        .listStyle(.sidebar)
+    }
+
+    @ViewBuilder private func projectLinks(_ project: WorkspaceSnapshot.Project, _ snapshot: WorkspaceSnapshot) -> some View {
+        Button("Project settings") {
+            desktop.openOverview(.projects, revision: snapshot.revision, project: project.id)
+        }
+        Button("Tickets") {
+            desktop.openOverview(.tickets, revision: snapshot.revision, project: project.id)
+        }
+    }
+
+    private func destination(_ scope: WorkspaceScope, _ title: String, _ symbol: String, _ count: Int) -> some View {
+        Label {
+            HStack(spacing: 4) {
+                Text(verbatim: title).lineLimit(1)
+                Spacer(minLength: 2)
+                Text(verbatim: String(count)).font(.caption.monospacedDigit()).foregroundColor(.secondary)
+            }
+        } icon: {
+            Image(systemName: symbol)
+        }
+        .accessibilityElement(children: .combine).tag(scope)
+    }
+
+    private func browser(_ snapshot: WorkspaceSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(verbatim: model.heading).font(.title2.bold()).lineLimit(2)
+                if let project = model.project {
+                    Text(verbatim: project.path).font(.caption).lineLimit(1).truncationMode(.middle)
+                        .foregroundColor(.secondary).help(project.path).textSelection(.enabled)
+                    if project.paused { Label("Queue paused", systemImage: "pause.circle").foregroundColor(.orange) }
+                    HStack { projectLinks(project, snapshot) }
+                        .controlSize(.small).disabled(desktop.state.isNull)
+                }
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").foregroundColor(.secondary).accessibilityHidden(true)
+                    TextField("Search", text: $model.query)
+                        .textFieldStyle(.plain).focused($searchFocused)
+                        .accessibilityLabel("Search this list")
+                        .onAppear { focusSearchIfRequested() }
+                        .onChange(of: model.searchRequested) { _ in focusSearchIfRequested() }
+                        .onExitCommand { model.query = "" }
+                    if !model.query.isEmpty {
+                        Button { model.query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                            .buttonStyle(.plain).foregroundColor(.secondary).accessibilityLabel("Clear search")
+                    }
+                }
+                .padding(7).background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 7))
+            }
+            .padding(14)
+            Divider()
+            if model.rows.isEmpty {
+                emptyList
+            } else {
+                List(selection: $model.selection) {
+                    ForEach(model.rows) { row in
+                        summary(row, snapshot).tag(row.id)
+                    }
+                }
+                .listStyle(.inset)
+            }
+        }
+    }
+
+    private func focusSearchIfRequested() {
+        guard model.searchRequested else { return }
+        searchFocused = true
+        model.searchRequested = false
+    }
+
+    @ViewBuilder private var emptyList: some View {
+        if model.searching {
+            placeholder("magnifyingglass", "No matches", "Try another search or clear the search field.")
+        } else if model.scope == .attention {
+            placeholder("checkmark.circle", "Nothing needs attention", "New items will appear here.")
+        } else if model.scope == .running {
+            placeholder("waveform.path.ecg", "No running sessions", "Active sessions will appear here.")
+        } else {
+            placeholder("checklist", "No tasks", "Choose Projects to set up a project or Tickets to add a task.")
+        }
+    }
+
+    @ViewBuilder private func summary(_ row: WorkspaceRow, _ snapshot: WorkspaceSnapshot) -> some View {
+        let linked = row.taskID.flatMap { snapshot.taskByID[$0] }
+        VStack(alignment: .leading, spacing: 4) {
+            switch row {
+            case .task(let task):
+                Text(verbatim: task.title).font(.headline).lineLimit(2)
+                if model.project == nil, let project = snapshot.projectByID[task.project_id] {
+                    Text(verbatim: project.name).foregroundColor(.secondary).lineLimit(1)
+                }
+                HStack(spacing: 5) {
+                    if snapshot.attentionTasks.contains(task.id) {
+                        Image(systemName: "exclamationmark.circle.fill").foregroundColor(.orange)
+                            .accessibilityLabel("Needs attention")
+                    }
+                    Text(verbatim: displayWords(task.lifecycle)).lineLimit(1)
+                    if let phase = task.phase { Text(verbatim: "· \(displayWords(phase))").lineLimit(1) }
+                }
+                .font(.caption).foregroundColor(.secondary)
+            case .attention(let item):
+                Text(verbatim: item.title).font(.headline).lineLimit(2)
+                Text(verbatim: linked?.title ?? "No linked task").lineLimit(1).foregroundColor(.secondary)
+                Text(verbatim: item.action).font(.caption).lineLimit(2)
+            case .session(let session):
+                Text(verbatim: linked?.title ?? session.name).font(.headline).lineLimit(2)
+                Text(verbatim: linked == nil ? "No linked task · \(session.id)" : session.name)
+                    .lineLimit(1).truncationMode(.middle).foregroundColor(.secondary)
+                Text(verbatim: session.metadata).font(.caption).lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 7)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+@MainActor
+private struct WorkspaceDetail: View {
+    let snapshot: WorkspaceSnapshot
+    let row: WorkspaceRow
+    @ObservedObject var desktop: DesktopModel
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                switch row {
+                case .attention(let item): attention(item)
+                case .session(let value): session(value)
+                case .task: EmptyView()
+                }
+                if let task = row.taskID.flatMap({ snapshot.taskByID[$0] }) {
+                    taskDetail(task)
+                } else {
+                    Text("No task is linked in this workspace.")
+                        .foregroundColor(.secondary)
+                }
+            }
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(24)
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+    }
+
+    @ViewBuilder private func taskDetail(_ task: WorkspaceSnapshot.Task) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let project = snapshot.projectByID[task.project_id] {
+                Label { Text(verbatim: project.name) } icon: { Image(systemName: "folder") }
+                    .foregroundColor(.secondary)
+            }
+            Text(verbatim: task.title).font(.title.bold()).accessibilityAddTraits(.isHeader)
+            Text(verbatim: task.id).font(.caption.monospaced()).foregroundColor(.secondary)
+            HStack {
+                ForEach([DesktopPage.tickets, .decisions, .history], id: \.self) { page in
+                    Button(page.rawValue.capitalized) {
+                        desktop.openOverview(page, revision: snapshot.revision, project: task.project_id, task: task.id)
+                    }
+                }
+            }.disabled(desktop.state.isNull)
+            HStack {
+                Text(verbatim: displayWords(task.lifecycle)).font(.callout.bold())
+                    .padding(.horizontal, 9).padding(.vertical, 4)
+                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                if let phase = task.phase { Text(verbatim: displayWords(phase)).foregroundColor(.secondary) }
+            }
+        }
+        ForEach(snapshot.attention.filter { $0.task_id == task.id && row.id != .attention($0.id) }) { item in
+            attention(item)
+        }
+        if let reason = task.waiting, !reason.isEmpty { field("Status reason", reason) }
+        if let next = task.next, !next.isEmpty { field("Next step", next) }
+        ForEach(snapshot.sessions.filter { $0.task_id == task.id && row.id != .session($0.id) }) { value in
+            session(value)
+        }
+        Divider()
+        field("Description", task.description.isEmpty ? "No description" : task.description)
+        if task.truncated {
+            Text("Preview limited to 8,192 characters. Open Tickets for the full description.")
+                .font(.callout).foregroundColor(.secondary)
+        }
+    }
+
+    private func field(_ title: String, _ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: title).font(.headline).accessibilityAddTraits(.isHeader)
+            Text(verbatim: text).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func attention(_ item: WorkspaceSnapshot.Attention) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Needs attention", systemImage: "exclamationmark.circle.fill").foregroundColor(.orange)
+            field(item.title, item.reason)
+            Button(item.action) {
+                desktop.openOverviewAttention(item.id, revision: snapshot.revision)
+            }.disabled(desktop.state.isNull)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading).padding(14)
+        .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func session(_ session: WorkspaceSnapshot.Session) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Running session", systemImage: "waveform.path.ecg").foregroundColor(.secondary)
+            Text(verbatim: session.name).font(.headline)
+            Text(verbatim: session.metadata)
+            Text(verbatim: session.id).font(.caption.monospaced()).foregroundColor(.secondary)
+            Button("Open session") {
+                let task = session.task_id.flatMap { snapshot.taskByID[$0] }
+                desktop.openOverview(.sessions, revision: snapshot.revision, project: task?.project_id ?? "",
+                                     task: task?.id ?? "", session: session.id)
+            }.disabled(desktop.state.isNull)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading).padding(14)
+        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+    }
+}

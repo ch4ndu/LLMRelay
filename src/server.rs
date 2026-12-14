@@ -38,6 +38,8 @@ use subtle::{Choice, ConstantTimeEq};
 use tokio::net::TcpListener;
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
+pub(crate) mod desktop;
+
 mod embedded {
     include!(concat!(env!("OUT_DIR"), "/embedded_assets.rs"));
 }
@@ -1565,11 +1567,30 @@ async fn api_agy_startup(
     if let Err(response) = require_browser(&state, &headers) {
         return response;
     }
-    let supervisor = state.app.supervisor.clone();
-    match admitted_blocking_work(state.app.blocking_operations.clone(), move || { let inventory = supervisor.role_tool_inventory_status(&session)?; supervisor.inspect_agy_startup(&session,&epoch,inventory) }).await {
-        Ok(Ok(stage)) => Json(serde_json::json!({"stage":stage})).into_response(),
-        _ => (StatusCode::SERVICE_UNAVAILABLE,Json(serde_json::json!({"error":"Cannot inspect this AGY invocation. Refresh the session and try again."}))).into_response(),
+    let permits = Arc::clone(&state.app.blocking_operations);
+    match admitted_blocking_work(permits, move || agy_startup(&state.app, &session, &epoch)).await {
+        Ok(response) => response,
+        Err(_) => agy_startup_unavailable(),
     }
+}
+
+fn agy_startup(app: &Application, session: &str, epoch: &str) -> Response {
+    let supervisor = &app.supervisor;
+    match supervisor
+        .role_tool_inventory_status(session)
+        .and_then(|inventory| supervisor.inspect_agy_startup(session, epoch, inventory))
+    {
+        Ok(stage) => Json(serde_json::json!({"stage":stage})).into_response(),
+        Err(_) => agy_startup_unavailable(),
+    }
+}
+
+fn agy_startup_unavailable() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({"error":"Cannot inspect this AGY invocation. Refresh the session and try again."})),
+    )
+        .into_response()
 }
 
 async fn api_agy_installation(State(state): State<WebState>, headers: HeaderMap) -> Response {
@@ -1599,12 +1620,8 @@ async fn api_model_catalog(
     if let Err(response) = require_browser(&state, &headers) {
         return response;
     }
-    if !matches!(query.provider.as_str(), "codex" | "claude" | "agy") {
-        return (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({"error":"provider must be codex, claude or agy"})),
-        )
-            .into_response();
+    if let Err(response) = query.validate() {
+        return response;
     }
     let permits = Arc::clone(&state.app.blocking_operations);
     match admitted_blocking_work(permits, move || {
@@ -1618,6 +1635,19 @@ async fn api_model_catalog(
             Json(serde_json::json!({"error":"The model catalog could not be read. Try again."})),
         )
             .into_response(),
+    }
+}
+
+impl ModelCatalogQuery {
+    fn validate(&self) -> Result<(), Response> {
+        if !matches!(self.provider.as_str(), "codex" | "claude" | "agy") {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({"error":"provider must be codex, claude or agy"})),
+            )
+                .into_response());
+        }
+        Ok(())
     }
 }
 
@@ -1665,17 +1695,7 @@ async fn api_role_preparations(
         return response;
     }
     let permits = Arc::clone(&state.app.blocking_operations);
-    match admitted_blocking_work(permits, move || -> Result<_> {
-        let executable = std::env::current_exe().context("resolve current LLMRelay executable")?;
-        crate::workflow::role_preparations(
-            &state.app.store,
-            &task_id,
-            &state.app.hooks,
-            &state.app.paths.role_socket,
-            &executable,
-        )
-    })
-    .await
+    match admitted_blocking_work(permits, move || read_role_preparations(&state.app, &task_id)).await
     {
         Ok(Ok(value)) => Json(value).into_response(),
         Ok(Err(error)) => (
@@ -1689,6 +1709,17 @@ async fn api_role_preparations(
         )
             .into_response(),
     }
+}
+
+fn read_role_preparations(app: &Application, task_id: &str) -> Result<Vec<serde_json::Value>> {
+    let executable = std::env::current_exe().context("resolve current LLMRelay executable")?;
+    crate::workflow::role_preparations(
+        &app.store,
+        task_id,
+        &app.hooks,
+        &app.paths.role_socket,
+        &executable,
+    )
 }
 
 async fn api_guidance_reauthorization(
@@ -1749,45 +1780,46 @@ async fn api_command(
     headers: HeaderMap,
     Json(command): Json<HumanCommand>,
 ) -> Response {
-    api_command_with_executor(state, headers, command, |app, command| {
-        match app.execute_human_command(command) {
-            Ok(value) => Json(serde_json::json!({"result":value})).into_response(),
-            Err(error) => {
-                let _ = app.diagnostics.record(
-                    "warn",
-                    "human.command.rejected",
-                    "server",
-                    "rejected",
-                    Some(command.operation_id()),
-                    serde_json::json!({"cause":format!("{error:#}")}),
+    api_command_with_executor(state, headers, command, execute_command).await
+}
+
+fn execute_command(app: &Application, command: &HumanCommand) -> Response {
+    match app.execute_human_command(command) {
+        Ok(value) => Json(serde_json::json!({"result":value})).into_response(),
+        Err(error) => {
+            let _ = app.diagnostics.record(
+                "warn",
+                "human.command.rejected",
+                "server",
+                "rejected",
+                Some(command.operation_id()),
+                serde_json::json!({"cause":format!("{error:#}")}),
+            );
+            if matches!(
+                command,
+                HumanCommand::SetTaskKnowledge { .. }
+                    | HumanCommand::PrepareNextRunKnowledge { .. }
+            ) {
+                // Rework preparation can fail after the workflow transaction commits.
+                let receipt = (|| -> Result<bool> {
+                    let hash = crate::store::json_hash(command)?;
+                    Ok(app.store.lock()?.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM operation_receipts WHERE operation_id=?1
+                         AND actor_key='human_control' AND operation_kind='human_command'
+                         AND request_hash=?2)",
+                        rusqlite::params![command.operation_id(), hash],
+                        |row| row.get(0),
+                    )?)
+                })();
+                return knowledge_mutation_error(
+                    StatusCode::CONFLICT,
+                    command.operation_id(),
+                    !matches!(receipt, Ok(false)),
                 );
-                if matches!(
-                    command,
-                    HumanCommand::SetTaskKnowledge { .. }
-                        | HumanCommand::PrepareNextRunKnowledge { .. }
-                ) {
-                    // Rework preparation can fail after the workflow transaction commits.
-                    let receipt = (|| -> Result<bool> {
-                        let hash = crate::store::json_hash(command)?;
-                        Ok(app.store.lock()?.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM operation_receipts WHERE operation_id=?1
-                             AND actor_key='human_control' AND operation_kind='human_command'
-                             AND request_hash=?2)",
-                            rusqlite::params![command.operation_id(), hash],
-                            |row| row.get(0),
-                        )?)
-                    })();
-                    return knowledge_mutation_error(
-                        StatusCode::CONFLICT,
-                        command.operation_id(),
-                        !matches!(receipt, Ok(false)),
-                    );
-                }
-                human_command_error_response(command.operation_id(), &error)
             }
+            human_command_error_response(command.operation_id(), &error)
         }
-    })
-    .await
+    }
 }
 
 fn human_command_error_response(operation_id: &str, error: &anyhow::Error) -> Response {
@@ -1811,81 +1843,10 @@ async fn api_command_with_executor(
     if let Err(response) = require_browser(&state, &headers) {
         return response;
     }
-    if matches!(
-        command,
-        HumanCommand::RequestRecipeScheduleOccurrenceStop { .. }
-    ) && !declared_features(&headers)
-        .iter()
-        .any(|feature| feature == protocol::SCHEDULE_OCCURRENCE_STOP_INTENT_FEATURE)
-    {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error":"Reload the dashboard to stop this scheduled occurrence."
-            })),
-        )
-            .into_response();
-    }
-    if matches!(
-        command,
-        HumanCommand::AuthorizeRecipeScheduleExecution { .. }
-    ) && !declared_features(&headers)
-        .iter()
-        .any(|feature| feature == protocol::SCHEDULE_EXECUTION_AUTHORIZATION_FEATURE)
-    {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error":"Reload the dashboard to review and authorize scheduled execution."
-            })),
-        )
-            .into_response();
-    }
-    let task_knowledge_command = matches!(
-        command,
-        HumanCommand::SetTaskKnowledge { .. } | HumanCommand::PrepareNextRunKnowledge { .. }
-    );
-    if task_knowledge_command
-        && !declared_features(&headers)
-            .iter()
-            .any(|feature| feature == crate::knowledge::TASK_KNOWLEDGE_FEATURE)
-    {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error":"Reload the dashboard to prepare task knowledge.",
-                "operation_id":command.operation_id(),
-                "outcome_unknown":false
-            })),
-        )
-            .into_response();
-    }
-    if matches!(command, HumanCommand::UpsertSingleAgentRecipe { .. })
-        && !declared_features(&headers)
-            .iter()
-            .any(|feature| feature == protocol::SINGLE_AGENT_PRESETS_FEATURE)
-    {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"error":"Reload the dashboard to use Single agent recipes."})),
-        )
-            .into_response();
-    }
-    if matches!(
-        command,
-        HumanCommand::AddTaskComment { .. }
-            | HumanCommand::EditGuidance { .. }
-            | HumanCommand::CancelGuidance { .. }
-    ) && !declared_features(&headers)
-        .iter()
-        .any(|f| f == protocol::TASK_INTERACTIONS_FEATURE)
-    {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"error":"Reload the dashboard to add comments."})),
-        )
-            .into_response();
-    }
+    let task_knowledge_command = match command_features(&declared_features(&headers), &command) {
+        Ok(knowledge) => knowledge,
+        Err(response) => return response,
+    };
     let permits = Arc::clone(&state.app.blocking_operations);
     let operation_id = command.operation_id().to_owned();
     match admitted_blocking_work(permits, move || execute(&state.app, &command)).await {
@@ -1911,20 +1872,91 @@ async fn api_command_with_executor(
     }
 }
 
+fn command_features(features: &[String], command: &HumanCommand) -> Result<bool, Response> {
+    if matches!(
+        command,
+        HumanCommand::RequestRecipeScheduleOccurrenceStop { .. }
+    ) && !features
+        .iter()
+        .any(|feature| feature == protocol::SCHEDULE_OCCURRENCE_STOP_INTENT_FEATURE)
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error":"Reload the dashboard to stop this scheduled occurrence."
+            })),
+        )
+            .into_response());
+    }
+    if matches!(
+        command,
+        HumanCommand::AuthorizeRecipeScheduleExecution { .. }
+    ) && !features
+        .iter()
+        .any(|feature| feature == protocol::SCHEDULE_EXECUTION_AUTHORIZATION_FEATURE)
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error":"Reload the dashboard to review and authorize scheduled execution."
+            })),
+        )
+            .into_response());
+    }
+    let task_knowledge_command = matches!(
+        command,
+        HumanCommand::SetTaskKnowledge { .. } | HumanCommand::PrepareNextRunKnowledge { .. }
+    );
+    if task_knowledge_command
+        && !features
+            .iter()
+            .any(|feature| feature == crate::knowledge::TASK_KNOWLEDGE_FEATURE)
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error":"Reload the dashboard to prepare task knowledge.",
+                "operation_id":command.operation_id(),
+                "outcome_unknown":false
+            })),
+        )
+            .into_response());
+    }
+    if matches!(command, HumanCommand::UpsertSingleAgentRecipe { .. })
+        && !features
+            .iter()
+            .any(|feature| feature == protocol::SINGLE_AGENT_PRESETS_FEATURE)
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error":"Reload the dashboard to use Single agent recipes."})),
+        )
+            .into_response());
+    }
+    if matches!(
+        command,
+        HumanCommand::AddTaskComment { .. }
+            | HumanCommand::EditGuidance { .. }
+            | HumanCommand::CancelGuidance { .. }
+    ) && !features
+        .iter()
+        .any(|f| f == protocol::TASK_INTERACTIONS_FEATURE)
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error":"Reload the dashboard to add comments."})),
+        )
+            .into_response());
+    }
+    Ok(task_knowledge_command)
+}
+
 async fn api_diagnostics(State(state): State<WebState>, headers: HeaderMap) -> Response {
     if let Err(response) = require_browser(&state, &headers) {
         return response;
     }
     let permits = Arc::clone(&state.app.blocking_operations);
-    match admitted_blocking_work(permits, move || {
-        state
-            .app
-            .diagnostics
-            .read_sanitized(500)
-            .map(|events| Json(serde_json::json!({"events":events})).into_response())
-    })
-    .await
-    {
+    match admitted_blocking_work(permits, move || read_diagnostics(&state.app)).await {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1939,6 +1971,12 @@ async fn api_diagnostics(State(state): State<WebState>, headers: HeaderMap) -> R
     }
 }
 
+fn read_diagnostics(app: &Application) -> Result<Response> {
+    app.diagnostics
+        .read_sanitized(500)
+        .map(|events| Json(serde_json::json!({"events":events})).into_response())
+}
+
 async fn api_diagnostics_runtime_bindings(
     State(state): State<WebState>,
     headers: HeaderMap,
@@ -1947,27 +1985,7 @@ async fn api_diagnostics_runtime_bindings(
         return response;
     }
     let permits = Arc::clone(&state.app.blocking_operations);
-    match admitted_blocking_work(permits, move || -> Result<_> {
-        let app = state.app;
-        let runtime = crate::trip::CapabilityRuntime::from_store(
-            &app.store,
-            app.hooks.clone(),
-            app.paths.role_socket.clone(),
-            app.executable_path().to_owned(),
-        );
-        #[derive(Serialize)]
-        struct RuntimeBindings {
-            bindings: Vec<crate::trip::DiagnosticsRuntimeBinding>,
-        }
-        let bindings = crate::trip::diagnostics_runtime_bindings(&app.store, &runtime)?;
-        let body = serde_json::to_vec(&RuntimeBindings { bindings })?;
-        if body.len() > MAX_RUNTIME_BINDINGS_RESPONSE_BYTES {
-            bail!("Runtime bindings exceed the diagnostics response size limit");
-        }
-        Ok(body)
-    })
-    .await
-    {
+    match admitted_blocking_work(permits, move || runtime_bindings_bytes(&state.app)).await {
         Ok(Ok(body)) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
         Ok(Err(error)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1982,9 +2000,32 @@ async fn api_diagnostics_runtime_bindings(
     }
 }
 
+fn runtime_bindings_bytes(app: &Application) -> Result<Vec<u8>> {
+    let runtime = crate::trip::CapabilityRuntime::from_store(
+        &app.store,
+        app.hooks.clone(),
+        app.paths.role_socket.clone(),
+        app.executable_path().to_owned(),
+    );
+    #[derive(Serialize)]
+    struct RuntimeBindings {
+        bindings: Vec<crate::trip::DiagnosticsRuntimeBinding>,
+    }
+    let bindings = crate::trip::diagnostics_runtime_bindings(&app.store, &runtime)?;
+    let body = serde_json::to_vec(&RuntimeBindings { bindings })?;
+    if body.len() > MAX_RUNTIME_BINDINGS_RESPONSE_BYTES {
+        bail!("Runtime bindings exceed the diagnostics response size limit");
+    }
+    Ok(body)
+}
+
 fn require_knowledge(state: &WebState, headers: &HeaderMap) -> Result<(), Response> {
     require_browser(state, headers)?;
-    if !declared_features(headers)
+    require_knowledge_feature(&declared_features(headers))
+}
+
+fn require_knowledge_feature(features: &[String]) -> Result<(), Response> {
+    if !features
         .iter()
         .any(|feature| feature == crate::knowledge::TASK_KNOWLEDGE_FEATURE)
     {
@@ -2075,7 +2116,11 @@ async fn knowledge_body<T: serde::de::DeserializeOwned>(
         .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, Json(serde_json::json!({
             "error":"Shorten the input or select fewer entries; knowledge requests allow at most 32 KiB."
         }))).into_response())?;
-    serde_json::from_slice(&body).map_err(|_| {
+    parse_knowledge_body(&body)
+}
+
+fn parse_knowledge_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Response> {
+    serde_json::from_slice(body).map_err(|_| {
         (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -2120,27 +2165,34 @@ async fn knowledge_work<T: Serialize>(
     .await
 }
 
+type KnowledgeBytes = Result<Vec<u8>, (anyhow::Error, bool)>;
+
 async fn knowledge_response_work(
     state: WebState,
     limit: usize,
     operation_id: Option<String>,
-    work: impl FnOnce(&Store) -> Result<Vec<u8>, (anyhow::Error, bool)> + Send + 'static,
+    work: impl FnOnce(&Store) -> KnowledgeBytes + Send + 'static,
 ) -> Response {
     let permits = Arc::clone(&state.app.blocking_operations);
-    let result = admitted_blocking_work(permits, move || {
-        let bytes = work(&state.app.store)?;
-        if bytes.len() > limit {
-            return Err((
-                anyhow::anyhow!(
+    let result = admitted_blocking_work(permits, move || work(&state.app.store)).await;
+    knowledge_response(limit, operation_id.as_deref(), result)
+}
+
+fn knowledge_response(
+    limit: usize,
+    operation_id: Option<&str>,
+    result: Result<KnowledgeBytes, BlockingWorkError>,
+) -> Response {
+    let result = match result {
+        Ok(Ok(bytes)) if bytes.len() > limit => Ok(Err((
+            anyhow!(
                 "The knowledge response is too large; narrow the search or open one exact revision"
             ),
-                true,
-            ));
-        }
-        Ok(bytes)
-    })
-    .await;
-    match (result, operation_id.as_deref()) {
+            true,
+        ))),
+        result => result,
+    };
+    match (result, operation_id) {
         (Ok(Ok(bytes)), _) => ([(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
         (Ok(Err((error, after_work))), Some(id)) => {
             // Validation and ownership errors precede commit. A failed commit or
@@ -2190,18 +2242,22 @@ async fn api_knowledge_read(State(state): State<WebState>, request: Request) -> 
         Ok(request) => request,
         Err(response) => return response,
     };
-    let limit = match &request.read {
-        KnowledgeRead::Manifest { .. } => crate::knowledge::MANIFEST_BYTES,
-        KnowledgeRead::Revision { .. } | KnowledgeRead::Source { .. } => {
-            crate::knowledge::REVISION_DETAIL_BYTES
-        }
-        _ => crate::knowledge::PREVIEW_RESPONSE_BYTES,
-    };
+    let limit = knowledge_read_limit(&request.read);
     knowledge_response_work(state, limit, None, move |store| {
         knowledge_read_bytes(store, &request.project_id, request.read, limit)
             .map_err(|error| (error, false))
     })
     .await
+}
+
+fn knowledge_read_limit(read: &KnowledgeRead) -> usize {
+    match read {
+        KnowledgeRead::Manifest { .. } => crate::knowledge::MANIFEST_BYTES,
+        KnowledgeRead::Revision { .. } | KnowledgeRead::Source { .. } => {
+            crate::knowledge::REVISION_DETAIL_BYTES
+        }
+        _ => crate::knowledge::PREVIEW_RESPONSE_BYTES,
+    }
 }
 
 fn knowledge_read_bytes(
@@ -2277,19 +2333,28 @@ async fn api_knowledge_command(State(state): State<WebState>, request: Request) 
         Ok(request) => request,
         Err(response) => return response,
     };
-    // Only the authenticated browser control path creates this actor; the wire has no actor field.
-    let actor = crate::domain::KnowledgeUserActor {
-        user_id: "human_control".into(),
-    };
-    let operation_id = match &request {
-        KnowledgeCommand::Mutate { request } => request.operation_id.clone(),
-        KnowledgeCommand::Revalidate { operation_id, .. } => operation_id.clone(),
-    };
     knowledge_response_work(
         state,
         crate::knowledge::PREVIEW_RESPONSE_BYTES,
-        Some(operation_id),
-        move |store| match request {
+        Some(request.operation_id().to_owned()),
+        move |store| request.execute(store),
+    )
+    .await
+}
+
+impl KnowledgeCommand {
+    fn operation_id(&self) -> &str {
+        match self {
+            Self::Mutate { request } => &request.operation_id,
+            Self::Revalidate { operation_id, .. } => operation_id,
+        }
+    }
+
+    fn execute(self, store: &Store) -> KnowledgeBytes {
+        let actor = crate::domain::KnowledgeUserActor {
+            user_id: "human_control".into(),
+        };
+        match self {
             KnowledgeCommand::Mutate { request } => {
                 let entry = store
                     .knowledge_mutate(&actor, &request)
@@ -2343,9 +2408,8 @@ async fn api_knowledge_command(State(state): State<WebState>, request: Request) 
                 }))
                 .map_err(|error| (error.into(), true))
             }
-        },
-    )
-    .await
+        }
+    }
 }
 
 async fn api_operation(
@@ -2356,31 +2420,8 @@ async fn api_operation(
     if let Err(response) = require_browser(&state, &headers) {
         return response;
     }
-    if let Some(feature) = operation.required_feature() {
-        if !declared_features(&headers)
-            .iter()
-            .any(|declared| declared == feature)
-        {
-            let error = protocol::ProtocolError::new(
-                "missing_required_feature",
-                Some(protocol::GENERATION),
-            );
-            return (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({"error":error.guidance,"protocol_error":error})),
-            )
-                .into_response();
-        }
-    }
-    if matches!(
-        &operation,
-        WebOperation::Conversation {
-            operation: crate::providers::codex_app_server::ConversationOperation::WithKnowledge { .. }
-        }
-    ) {
-        if let Err(response) = require_knowledge(&state, &headers) {
-            return response;
-        }
+    if let Err(response) = operation_features(&declared_features(&headers), &operation, None) {
+        return response;
     }
     let checked_operation_id = operation.checked_operation_id().map(str::to_owned);
     let permit = match Arc::clone(&state.app.blocking_operations)
@@ -2405,299 +2446,404 @@ async fn api_operation(
                 .into_response();
         }
     };
-    let blocking_state = state.clone();
-    let result = tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
+    let app = state.app.clone();
+    let worker_id = checked_operation_id.clone();
+    let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let state = blocking_state;
-        match operation {
-            WebOperation::RecipeScheduleExecutionPreview { request } =>
-                Ok(serde_json::to_value(state.app.store.recipe_schedule_execution_preview(&request)?)?),
-            WebOperation::Conversation { operation } => state.app.conversation_operation(operation),
-            WebOperation::SchedulerRunOnce => state.app.coordinator_tick(),
-            WebOperation::SnapshotFreeze {
-                attempt_id,
-                snapshot_kind,
-            } => {
-                state.app.supervisor.reconcile()?;
-                state.app.reviews.freeze(&attempt_id, &snapshot_kind)
+        let result = execute_operation(&app, &state.boot_id, operation, OperationSource::Browser);
+        web_operation_response(&app, worker_id.as_deref(), Ok(result))
+    })
+    .await;
+    result.unwrap_or_else(|error| {
+        web_operation_response(&state.app, checked_operation_id.as_deref(), Err(error))
+    })
+}
+
+fn require_feature(features: &[String], required: &str) -> Result<(), Response> {
+    require_operation_feature(features, required, None)
+}
+
+fn require_operation_feature(
+    features: &[String],
+    required: &str,
+    operation_id: Option<&str>,
+) -> Result<(), Response> {
+    if features.iter().any(|feature| feature == required) {
+        return Ok(());
+    }
+    let error =
+        protocol::ProtocolError::new("missing_required_feature", Some(protocol::GENERATION));
+    let mut body = serde_json::json!({"error":error.guidance,"protocol_error":error});
+    if let Some(id) = operation_id {
+        body["operation_id"] = id.into();
+        body["outcome_unknown"] = false.into();
+    }
+    Err((StatusCode::CONFLICT, Json(body)).into_response())
+}
+
+fn operation_features(
+    features: &[String],
+    operation: &WebOperation,
+    operation_id: Option<&str>,
+) -> Result<(), Response> {
+    if let Some(feature) = operation.required_feature() {
+        require_operation_feature(features, feature, operation_id)?;
+    }
+    if matches!(
+        operation,
+        WebOperation::Conversation {
+            operation: crate::providers::codex_app_server::ConversationOperation::WithKnowledge { .. }
+        }
+    ) {
+        require_knowledge_feature(features)?;
+    }
+    Ok(())
+}
+
+enum OperationSource {
+    Browser,
+    Desktop,
+    DesktopSession { expected_epoch: String },
+    DesktopCheck { expected_candidate_hash: String },
+    DesktopCheckpoint { expected_generation_id: String },
+}
+
+fn execute_operation(
+    app: &Application,
+    boot_id: &str,
+    operation: WebOperation,
+    source: OperationSource,
+) -> Result<serde_json::Value> {
+    let expected_epoch = match &source {
+        OperationSource::DesktopSession { expected_epoch } => Some(expected_epoch.as_str()),
+        _ => None,
+    };
+    match operation {
+        WebOperation::RecipeScheduleExecutionPreview { request } => Ok(serde_json::to_value(
+            app.store.recipe_schedule_execution_preview(&request)?,
+        )?),
+        WebOperation::Conversation { operation } => app.conversation_operation(operation),
+        WebOperation::SchedulerRunOnce => app.coordinator_tick(),
+        WebOperation::SnapshotFreeze {
+            attempt_id,
+            snapshot_kind,
+        } => {
+            app.supervisor.reconcile()?;
+            match source {
+                OperationSource::Browser => app.reviews.freeze(&attempt_id, &snapshot_kind),
+                OperationSource::DesktopCheckpoint {
+                    expected_generation_id,
+                } if snapshot_kind == "checkpoint" => app
+                    .reviews
+                    .freeze_checkpoint(&attempt_id, &expected_generation_id),
+                _ => bail!("The reviewed checkpoint source is required"),
             }
-            WebOperation::SnapshotVerify { snapshot_id } => Ok(
-                serde_json::json!({"snapshot_id":snapshot_id,"verified":state.app.reviews.verify(&snapshot_id)?}),
-            ),
-            WebOperation::RoleDispatch {
-                attempt_id,
-                role,
-                lane,
-                prompt,
-            } => Ok(serde_json::to_value(match lane {
-                Some(lane) => {
-                    if role != RoleKind::Implementer {
-                        bail!("only implementer dispatch accepts a lane")
-                    }
-                    state
-                        .app
-                        .dispatch_implementation_lane(&attempt_id, &lane, &prompt)?
+        }
+        WebOperation::SnapshotVerify { snapshot_id } => Ok(
+            serde_json::json!({"snapshot_id":snapshot_id,"verified":app.reviews.verify(&snapshot_id)?}),
+        ),
+        WebOperation::RoleDispatch {
+            attempt_id,
+            role,
+            lane,
+            prompt,
+        } => Ok(serde_json::to_value(match lane {
+            Some(lane) => {
+                if role != RoleKind::Implementer {
+                    bail!("only implementer dispatch accepts a lane")
                 }
-                None => state
-                    .app
-                    .dispatch_attempt_role(&attempt_id, role, &prompt)?,
-            })?),
-            WebOperation::TripSetupDispatch {
-                operation_id,
-                attempt_id,
-                role,
-                fresh_resume_rejection,
-            } => {
-                let result = state
-                    .app
-                    .dispatch_trip_setup_role_with_operation(
-                        &operation_id,
-                        &attempt_id,
-                        role,
-                        fresh_resume_rejection.as_ref(),
-                    )?;
-                checked_launch_result(
-                    &result,
-                    &operation_id,
-                    None,
-                    result.attempt_id == attempt_id && result.launch.role == role,
-                )
+                app.dispatch_implementation_lane(&attempt_id, &lane, &prompt)?
             }
-            WebOperation::RuntimeProbeLaunch {
-                operation_id,
-                admission_id,
+            None => app.dispatch_attempt_role(&attempt_id, role, &prompt)?,
+        })?),
+        WebOperation::TripSetupDispatch {
+            operation_id,
+            attempt_id,
+            role,
+            fresh_resume_rejection,
+        } => {
+            let result = app.dispatch_trip_setup_role_with_operation(
+                &operation_id,
+                &attempt_id,
                 role,
-            } => {
-                let result = state
-                    .app
-                    .dispatch_runtime_probe(&operation_id, &admission_id, role)?;
-                checked_launch_result(
-                    &result,
-                    &operation_id,
-                    Some(&admission_id),
-                    result.launch.role == role,
-                )
-            }
-            WebOperation::RuntimeProbeResume {
-                operation_id,
-                admission_id,
-                role,
-            } => {
-                let result = state
-                    .app
-                    .resume_runtime_probe_with_operation(&operation_id, &admission_id, role)?;
-                checked_launch_result(
-                    &result,
-                    &operation_id,
-                    Some(&admission_id),
-                    result.launch.role == role,
-                )
-            }
-            WebOperation::GuidanceDeliver { guidance_id } => {
-                state.app.roles.deliver_guidance(&guidance_id)
-            }
-            WebOperation::SwitchRoleRequest {
-                operation_id,
-                attempt_id,
-                role,
-                old_generation_id,
+                fresh_resume_rejection.as_ref(),
+            )?;
+            checked_launch_result(
+                &result,
+                &operation_id,
+                None,
+                result.attempt_id == attempt_id && result.launch.role == role,
+            )
+        }
+        WebOperation::RuntimeProbeLaunch {
+            operation_id,
+            admission_id,
+            role,
+        } => {
+            let result = app.dispatch_runtime_probe(&operation_id, &admission_id, role)?;
+            checked_launch_result(
+                &result,
+                &operation_id,
+                Some(&admission_id),
+                result.launch.role == role,
+            )
+        }
+        WebOperation::RuntimeProbeResume {
+            operation_id,
+            admission_id,
+            role,
+        } => {
+            let result =
+                app.resume_runtime_probe_with_operation(&operation_id, &admission_id, role)?;
+            checked_launch_result(
+                &result,
+                &operation_id,
+                Some(&admission_id),
+                result.launch.role == role,
+            )
+        }
+        WebOperation::GuidanceDeliver { guidance_id } => app.roles.deliver_guidance(&guidance_id),
+        WebOperation::SwitchRoleRequest {
+            operation_id,
+            attempt_id,
+            role,
+            old_generation_id,
+            settings_revision,
+            snapshot_id,
+            handoff,
+            expected_task_version,
+        } => {
+            let intent_id = app.request_role_switch(
+                &operation_id,
+                &attempt_id,
+                &role,
+                &old_generation_id,
                 settings_revision,
-                snapshot_id,
+                &snapshot_id,
                 handoff,
                 expected_task_version,
-            } => Ok(serde_json::json!({
-                "intent_id":state.app.request_role_switch(&operation_id,&attempt_id,&role,&old_generation_id,settings_revision,&snapshot_id,handoff,expected_task_version)?,"state":"stopping_old"})),
-            WebOperation::SwitchRoleFinish { intent_id } => {
-                state.app.roles.finish_switch(&intent_id)
+            )?;
+            let mut result = serde_json::json!({"intent_id":intent_id,"state":"stopping_old"});
+            if matches!(source, OperationSource::Desktop) {
+                if intent_id.trim().is_empty() {
+                    bail!("The role switch receipt has no intent ID")
+                }
+                result["operation_id"] = operation_id.into();
             }
-            WebOperation::RoleResume {
-                operation_id,
-                session_id,
-                prompt,
-            } => {
-                let result = state
-                    .app
-                    .resume_role_session_with_operation(&operation_id, &session_id, &prompt)?;
-                checked_launch_result(
-                    &result,
+            Ok(result)
+        }
+        WebOperation::SwitchRoleFinish { intent_id } => app.roles.finish_switch(&intent_id),
+        WebOperation::RoleResume {
+            operation_id,
+            session_id,
+            prompt,
+        } => {
+            let result = app.resume_role_session_at_epoch(
+                &operation_id,
+                &session_id,
+                &prompt,
+                expected_epoch,
+            )?;
+            checked_launch_result(
+                &result,
+                &operation_id,
+                None,
+                result.session_id == session_id,
+            )
+        }
+        WebOperation::RestartResume {
+            operation_id,
+            session_ids,
+        } => app.resume_restart_sessions(&operation_id, session_ids.as_deref()),
+        WebOperation::CheckRun {
+            operation_id,
+            attempt_id,
+            suite_name,
+            check_id,
+        } => match (check_id, suite_name) {
+            (Some(check), None) => match source {
+                OperationSource::DesktopCheck {
+                    expected_candidate_hash,
+                } => app.checks.run_selected_with_receipt(
                     &operation_id,
-                    None,
-                    result.session_id == session_id,
-                )
-            }
-            WebOperation::RestartResume {
-                operation_id,
-                session_ids,
-            } => state
-                .app
-                .resume_restart_sessions(&operation_id, session_ids.as_deref()),
-            WebOperation::CheckRun {
-                operation_id,
-                attempt_id,
-                suite_name,
-                check_id,
-            } => match (check_id, suite_name) {
-                (Some(check), None) => {
-                    state
-                        .app
-                        .checks
+                    &attempt_id,
+                    &check,
+                    Some(&expected_candidate_hash),
+                ),
+                OperationSource::Browser => {
+                    app.checks
                         .run_selected_browser(&operation_id, &attempt_id, &check)
                 }
-                (None, Some(suite)) => state.app.checks.run_configured(&attempt_id, &suite),
-                _ => bail!(
-                    "check run requires exactly one selected check_id; suite_name is history-only"
-                ),
+                _ => bail!("The reviewed check candidate is required"),
             },
-            WebOperation::LegacyPreview { source } => {
-                Ok(serde_json::to_value(crate::import::preview(&source)?)?)
-            }
-            WebOperation::LegacyImport {
-                operation_id,
-                project_id,
-                expected_project_version,
-                source,
-                expected_source_hash,
-            } => crate::import::apply(
-                &state.app.store,
-                &operation_id,
-                &project_id,
-                expected_project_version,
-                &source,
-                &expected_source_hash,
+            (None, Some(suite)) => app.checks.run_configured(&attempt_id, &suite),
+            _ => bail!(
+                "check run requires exactly one selected check_id; suite_name is history-only"
             ),
-            WebOperation::Transcript {
-                session_id,
-                after_epoch,
+        },
+        WebOperation::LegacyPreview { source } => {
+            Ok(serde_json::to_value(crate::import::preview(&source)?)?)
+        }
+        WebOperation::LegacyImport {
+            operation_id,
+            project_id,
+            expected_project_version,
+            source,
+            expected_source_hash,
+        } => crate::import::apply(
+            &app.store,
+            &operation_id,
+            &project_id,
+            expected_project_version,
+            &source,
+            &expected_source_hash,
+        ),
+        WebOperation::Transcript {
+            session_id,
+            after_epoch,
+            after_sequence,
+            limit_bytes,
+        } => {
+            app.store.session_json(&session_id)?;
+            Ok(serde_json::to_value(crate::transcript::read_frames(
+                &app.paths.transcripts,
+                &session_id,
+                after_epoch.as_deref(),
+                after_sequence,
+                limit_bytes.min(1024 * 1024),
+            )?)?)
+        }
+        WebOperation::CmuxView {
+            operation_id,
+            session_id,
+        } => Ok(serde_json::to_value(crate::cmux::view_at_epoch(
+            app,
+            boot_id,
+            &operation_id,
+            &session_id,
+            expected_epoch,
+        )?)?),
+        WebOperation::CmuxSetKeyboardControl {
+            operation_id,
+            session_id,
+            surface_route_id,
+            expected_binding_revision,
+            expected_control_revision,
+            action,
+        } => Ok(serde_json::to_value(crate::cmux::set_keyboard_control(
+            app,
+            boot_id,
+            &operation_id,
+            &session_id,
+            &surface_route_id,
+            expected_binding_revision,
+            expected_control_revision,
+            action,
+        )?)?),
+        WebOperation::CmuxDiscardUnknown {
+            operation_id,
+            surface_route_id,
+            session_id,
+        } => Ok(serde_json::to_value(crate::cmux::discard_unknown_surface(
+            app,
+            boot_id,
+            &operation_id,
+            &surface_route_id,
+            &session_id,
+        )?)?),
+        WebOperation::Interrupt { session_id } => {
+            app.supervisor.interrupt(&session_id)?;
+            Ok(serde_json::json!({"interrupt_requested":true}))
+        }
+        WebOperation::CapabilityRecordProof { proof } => app.store.record_capability_proof(&proof),
+        WebOperation::CapabilityRecordFunctionalProof { proof } => {
+            app.record_functional_main_checkout_proof(&proof)
+        }
+        WebOperation::HistoryPage {
+            session_id,
+            transcript_epoch,
+            after_sequence,
+            limit_bytes,
+        } => {
+            app.store.session_json(&session_id)?;
+            Ok(serde_json::to_value(crate::transcript::read_history_page(
+                &app.paths.transcripts,
+                &session_id,
+                &transcript_epoch,
                 after_sequence,
                 limit_bytes,
-            } => {
-                state.app.store.session_json(&session_id)?;
-                Ok(serde_json::to_value(crate::transcript::read_frames(
-                    &state.app.paths.transcripts,
-                    &session_id,
-                    after_epoch.as_deref(),
-                    after_sequence,
-                    limit_bytes.min(1024 * 1024),
-                )?)?)
-            }
-            WebOperation::CmuxView {
-                operation_id,
-                session_id,
-            } => Ok(serde_json::to_value(crate::cmux::view(
-                &state.app,
-                &state.boot_id,
-                &operation_id,
+            )?)?)
+        }
+        WebOperation::HistoryExportText {
+            session_id,
+            transcript_epoch,
+        } => {
+            app.store.session_json(&session_id)?;
+            let export = crate::transcript::write_history_export(
+                &app.paths.transcripts,
+                &app.paths.artifacts,
                 &session_id,
-            )?)?),
-            WebOperation::CmuxSetKeyboardControl {
-                operation_id,
-                session_id,
-                surface_route_id,
-                expected_binding_revision,
-                expected_control_revision,
-                action,
-            } => Ok(serde_json::to_value(crate::cmux::set_keyboard_control(
-                &state.app,
-                &state.boot_id,
-                &operation_id,
-                &session_id,
-                &surface_route_id,
-                expected_binding_revision,
-                expected_control_revision,
-                action,
-            )?)?),
-            WebOperation::CmuxDiscardUnknown {
-                operation_id,
-                surface_route_id,
-                session_id,
-            } => Ok(serde_json::to_value(crate::cmux::discard_unknown_surface(
-                &state.app,
-                &state.boot_id,
-                &operation_id,
-                &surface_route_id,
-                &session_id,
-            )?)?),
-            WebOperation::Interrupt { session_id } => {
-                state.app.supervisor.interrupt(&session_id)?;
-                Ok(serde_json::json!({"interrupt_requested":true}))
-            }
-            WebOperation::CapabilityRecordProof { proof } => {
-                state.app.store.record_capability_proof(&proof)
-            }
-            WebOperation::CapabilityRecordFunctionalProof { proof } => {
-                state.app.record_functional_main_checkout_proof(&proof)
-            }
-            WebOperation::HistoryPage {
-                session_id,
-                transcript_epoch,
-                after_sequence,
-                limit_bytes,
-            } => {
-                state.app.store.session_json(&session_id)?;
-                Ok(serde_json::to_value(crate::transcript::read_history_page(
-                    &state.app.paths.transcripts,
-                    &session_id,
-                    &transcript_epoch,
-                    after_sequence,
-                    limit_bytes,
-                )?)?)
-            }
-            WebOperation::HistoryExportText {
-                session_id,
-                transcript_epoch,
-            } => {
-                state.app.store.session_json(&session_id)?;
-                let export = crate::transcript::write_history_export(
-                    &state.app.paths.transcripts,
-                    &state.app.paths.artifacts,
-                    &session_id,
-                    &transcript_epoch,
-                )?;
-                Ok(serde_json::json!({
-                    "session_id": session_id,
-                    "transcript_epoch": transcript_epoch,
-                    "export_hash": export.export_hash,
-                    "high_water_sequence": export.high_water_sequence,
-                    "retention": export.retention,
-                    "text": export.text,
-                }))
-            }
-            WebOperation::HistoryPaneOpen {
-                operation_id,
-                session_id,
-                transcript_epoch,
-                acknowledged_unknown_view_id,
-            } => Ok(serde_json::to_value(crate::cmux::open_history_pane(
-                &state.app,
-                &state.boot_id,
-                &crate::store::HistoryPaneRequest {
-                    operation_id: &operation_id,
-                    session_id: &session_id,
-                    transcript_epoch: &transcript_epoch,
-                    acknowledged_unknown_view_id: acknowledged_unknown_view_id.as_deref(),
-                },
-            )?)?),
-            WebOperation::HistoryPaneViews {
-                session_id,
-                transcript_epoch,
-            } => Ok(serde_json::to_value(
-                state
-                    .app
-                    .store
-                    .history_pane_views(&session_id, &transcript_epoch)?,
-            )?),
-            WebOperation::ProviderValidationPreview { selections } => Ok(serde_json::to_value(
-                state.app.preview_provider_validation(
-                    &crate::domain::ProviderValidationPreviewRequest { selections },
-                )?,
-            )?),
-            WebOperation::ProviderValidationStart {
+                &transcript_epoch,
+            )?;
+            Ok(serde_json::json!({
+                "session_id": session_id,
+                "transcript_epoch": transcript_epoch,
+                "export_hash": export.export_hash,
+                "high_water_sequence": export.high_water_sequence,
+                "retention": export.retention,
+                "text": export.text,
+            }))
+        }
+        WebOperation::HistoryPaneOpen {
+            operation_id,
+            session_id,
+            transcript_epoch,
+            acknowledged_unknown_view_id,
+        } => Ok(serde_json::to_value(crate::cmux::open_history_pane(
+            app,
+            boot_id,
+            &crate::store::HistoryPaneRequest {
+                operation_id: &operation_id,
+                session_id: &session_id,
+                transcript_epoch: &transcript_epoch,
+                acknowledged_unknown_view_id: acknowledged_unknown_view_id.as_deref(),
+            },
+        )?)?),
+        WebOperation::HistoryPaneViews {
+            session_id,
+            transcript_epoch,
+        } => Ok(serde_json::to_value(
+            app.store
+                .history_pane_views(&session_id, &transcript_epoch)?,
+        )?),
+        WebOperation::ProviderValidationPreview { selections } => {
+            Ok(serde_json::to_value(app.preview_provider_validation(
+                &crate::domain::ProviderValidationPreviewRequest { selections },
+            )?)?)
+        }
+        WebOperation::ProviderValidationStart {
+            operation_id,
+            preview_hash,
+            selections,
+            authorize_model_calls,
+            max_model_calls,
+        } => Ok(serde_json::to_value(app.start_provider_validation(
+            &crate::domain::ProviderValidationStartRequest {
                 operation_id,
                 preview_hash,
                 selections,
                 authorize_model_calls,
                 max_model_calls,
-            } => Ok(serde_json::to_value(state.app.start_provider_validation(
+            },
+        )?)?),
+        WebOperation::ProviderValidationReconcile {
+            operation_id,
+            preview_hash,
+            selections,
+            authorize_model_calls,
+            max_model_calls,
+        } => Ok(serde_json::to_value(
+            app.reconcile_provider_validation_start(
                 &crate::domain::ProviderValidationStartRequest {
                     operation_id,
                     preview_hash,
@@ -2705,37 +2851,25 @@ async fn api_operation(
                     authorize_model_calls,
                     max_model_calls,
                 },
-            )?)?),
-            WebOperation::ProviderValidationReconcile {
-                operation_id,
-                preview_hash,
-                selections,
-                authorize_model_calls,
-                max_model_calls,
-            } => Ok(serde_json::to_value(
-                state.app.reconcile_provider_validation_start(
-                    &crate::domain::ProviderValidationStartRequest {
-                        operation_id,
-                        preview_hash,
-                        selections,
-                        authorize_model_calls,
-                        max_model_calls,
-                    },
-                )?,
-            )?),
-            WebOperation::ProviderValidationInspect { batch_id } => Ok(serde_json::to_value(
-                state.app.inspect_provider_validation(&batch_id)?,
-            )?),
-            WebOperation::ProviderValidationCancel { batch_id } => Ok(serde_json::to_value(
-                state.app.cancel_provider_validation(&batch_id)?,
-            )?),
-            WebOperation::Workflow { command } => Ok(serde_json::to_value(
-                state.app.execute_workflow_command(&command)?,
-            )?),
+            )?,
+        )?),
+        WebOperation::ProviderValidationInspect { batch_id } => Ok(serde_json::to_value(
+            app.inspect_provider_validation(&batch_id)?,
+        )?),
+        WebOperation::ProviderValidationCancel { batch_id } => Ok(serde_json::to_value(
+            app.cancel_provider_validation(&batch_id)?,
+        )?),
+        WebOperation::Workflow { command } => {
+            let result = app.execute_workflow_command(&command).map_err(|error| {
+                if matches!(source, OperationSource::Desktop) {
+                    app.desktop_workflow_error(&command, error)
+                } else {
+                    error
+                }
+            })?;
+            Ok(serde_json::to_value(result)?)
         }
-    })
-    .await;
-    web_operation_response(&state, checked_operation_id.as_deref(), result)
+    }
 }
 
 fn checked_launch_result(
@@ -2750,7 +2884,7 @@ fn checked_launch_result(
         )));
     }
     // The operation owner verifies the request before returning a successful
-    // launch or replay. These fields belong to HTTP, outside the stored result.
+    // launch or replay. The response fields are outside the stored result.
     #[derive(Serialize)]
     struct BoundLaunch<'a> {
         #[serde(flatten)]
@@ -2768,7 +2902,7 @@ fn checked_launch_result(
 }
 
 fn web_operation_response(
-    state: &WebState,
+    app: &Application,
     checked_operation_id: Option<&str>,
     result: std::result::Result<Result<serde_json::Value>, tokio::task::JoinError>,
 ) -> Response {
@@ -2798,7 +2932,7 @@ fn web_operation_response(
     match result {
         Ok(value) => Json(serde_json::json!({"result":value})).into_response(),
         Err(error) => {
-            let _ = state.app.diagnostics.record(
+            let _ = app.diagnostics.record(
                 "warn",
                 "web.operation.rejected",
                 "server",
@@ -3012,7 +3146,7 @@ fn append_startup_event(paths: &InstancePaths, record: &InstanceRecord) -> Resul
 }
 
 #[cfg(test)]
-mod web_operation_tests {
+pub(crate) mod web_operation_tests {
     use super::*;
     use crate::config::InstancePaths;
     use crate::domain::{AttachmentBinding, ProcessIdentity};
@@ -3354,7 +3488,7 @@ mod web_operation_tests {
         std::fs::remove_dir_all(destination).unwrap();
     }
 
-    fn server_test_application() -> (
+    pub(crate) fn server_test_application() -> (
         std::path::PathBuf,
         Application,
         AttachmentBinding,
@@ -3423,7 +3557,7 @@ mod web_operation_tests {
         crate::workspace::inspect(&path).unwrap()
     }
 
-    fn seed_binding(
+    pub(crate) fn seed_binding(
         app: &Application,
         role: &str,
         generation: i64,
@@ -3581,9 +3715,350 @@ mod web_operation_tests {
             .any(|directive| directive.trim() == script_policy));
     }
 
+    fn fixture_launch(root: &std::path::Path) -> crate::domain::LaunchConfig {
+        use crate::domain::{CapabilityStatus, LaunchConfig, Provider};
+        LaunchConfig {
+            provider: Provider::Codex,
+            role: RoleKind::Manager,
+            executable: "/usr/bin/true".into(),
+            executable_version: "fixture".into(),
+            model: "fixture".into(),
+            effort: "high".into(),
+            cwd: root.to_owned(),
+            argv: vec![],
+            environment_keys: vec![],
+            permission_policy: "fixture".into(),
+            security_policy: serde_json::json!({}),
+            hook_revision: "fixture".into(),
+            capability_status: CapabilityStatus::Supported,
+            compatibility: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn desktop_routes_decode_targets_and_reject_raw_controls() -> Result<()> {
+        use serde_json::{json, Value};
+        let (target, content) = tokio::task::spawn_blocking(|| -> Result<_> {
+            let (root, app, session, _) = server_test_application();
+            let send = |method: &str, path: &str, body: Value| {
+                desktop::dispatch(
+                    &app,
+                    &["desktop_target_v1".into()],
+                    control::DesktopRequest {
+                        incarnation: app.service_boot_id().into(),
+                        method: method.into(),
+                        path: path.into(),
+                        body,
+                    },
+                )
+            };
+            for path in ["/api/bootstrap", "/api/../state", "https://localhost/api/state"] {
+                assert_eq!(send("GET", path, Value::Null).status(), StatusCode::NOT_FOUND);
+            }
+            let invalid = send("GET", "/api/tasks/%2e%2e/content", Value::Null);
+            assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+            let interrupt = json!({"kind":"interrupt","session_id":session.session_id});
+            assert_eq!(send("POST", "/api/operation", interrupt).status(), StatusCode::NOT_FOUND);
+            let view = uuid::Uuid::new_v4().to_string();
+            let resume = uuid::Uuid::new_v4().to_string();
+            for input in [
+                json!({"kind":"cmux_view","operation_id":view,"session_id":session.session_id}),
+                json!({"kind":"role_resume","operation_id":resume,"session_id":session.session_id,"prompt":""}),
+                json!({"kind":"snapshot_freeze","snapshot_kind":"checkpoint","attempt_id":"attempt"}),
+                json!({"kind":"snapshot_freeze","snapshot_kind":"checkpoint","attempt_id":"attempt",
+                       "expected_generation_id":" "}),
+                json!({"kind":"snapshot_freeze","snapshot_kind":"checkpoint","attempt_id":"attempt",
+                       "expected_generation_id":"writer","operation_id":"unexpected"}),
+            ] {
+                let missing = send("POST", "/api/operation", input);
+                assert_eq!(missing.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            }
+            for kind in ["plan", "candidate", "accepted"] {
+                let mut body = json!({"kind":"snapshot_freeze","snapshot_kind":kind,"attempt_id":"attempt"});
+                assert!(serde_json::from_value::<WebOperation>(body.clone()).is_ok());
+                body["expected_generation_id"] = "writer".into();
+                assert_eq!(send("POST", "/api/operation", body).status(), StatusCode::NOT_FOUND);
+            }
+            assert_eq!(app.store.lock()?.query_row(
+                "SELECT count(*) FROM freeze_intents", [], |row| row.get::<_, i64>(0),
+            )?, 0);
+            let path = format!(
+                "/api/desktop-target?instance_key={}&attention_id=expired&episode_key=v1%3A{}",
+                app.paths.root_key(), "0".repeat(64)
+            );
+            let target = send("GET", &path, Value::Null);
+            let content = send("GET", "/api/tasks/%74ask/content", Value::Null);
+            assert_eq!(target.status(), StatusCode::OK);
+            assert_eq!(content.status(), StatusCode::OK);
+            assert_eq!(app.store.lock()?.query_row(
+                "SELECT count(*) FROM operation_receipts WHERE operation_id IN (?1,?2)",
+                params![view, resume], |row| row.get::<_, i64>(0),
+            )?, 0);
+            std::fs::remove_dir(&app.paths.socket_dir)?;
+            std::fs::remove_dir_all(root)?;
+            Ok((target, content))
+        })
+        .await??;
+        assert_eq!(knowledge_response_json(target).await["outcome"], "stale");
+        assert_eq!(
+            knowledge_response_json(content).await["attempt_id"],
+            "attempt"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn desktop_switch_replay_returns_the_exact_operation_and_intent() -> Result<()> {
+        use serde_json::json;
+
+        let (replay, conflict) = tokio::task::spawn_blocking(|| -> Result<_> {
+            let (root, app, _, _) = server_test_application();
+            let hash = crate::store::json_hash(&json!({
+                "attempt":"attempt","role":"implementer","old":"writer","revision":2,
+                "snapshot":"checkpoint","handoff":{},"expected":1
+            }))?;
+            let stored = json!({"intent_id":"intent","state":"stopping_old"});
+            app.store.lock()?.execute(
+                "INSERT INTO operation_receipts(operation_id,actor_key,operation_kind,request_hash,result_json,created_at)
+                 VALUES('switch','human_control','role_switch',?1,?2,'now')",
+                params![hash, stored.to_string()],
+            )?;
+            let mut request = control::DesktopRequest {
+                incarnation: app.service_boot_id().into(),
+                method: "POST".into(),
+                path: "/api/operation".into(),
+                body: json!({
+                    "kind":"switch_role_request","operation_id":"switch","attempt_id":"attempt",
+                    "role":"implementer","old_generation_id":"writer","settings_revision":2,
+                    "snapshot_id":"checkpoint","handoff":{},"expected_task_version":1
+                }),
+            };
+            let browser = execute_operation(
+                &app,
+                app.service_boot_id(),
+                serde_json::from_value(request.body.clone())?,
+                OperationSource::Browser,
+            )?;
+            assert_eq!(browser, stored);
+            let replay = desktop::dispatch(&app, &[], request.clone());
+            assert_eq!(replay.status(), StatusCode::OK);
+            request.body["old_generation_id"] = "replacement".into();
+            let conflict = desktop::dispatch(&app, &[], request);
+            assert_eq!(conflict.status(), StatusCode::CONFLICT);
+            std::fs::remove_dir(&app.paths.socket_dir)?;
+            std::fs::remove_dir_all(root)?;
+            Ok((replay, conflict))
+        })
+        .await??;
+        assert_eq!(
+            knowledge_response_json(replay).await["result"],
+            json!({"operation_id":"switch","intent_id":"intent","state":"stopping_old"})
+        );
+        let conflict = knowledge_response_json(conflict).await;
+        assert_eq!(conflict["operation_id"], "switch");
+        assert_eq!(conflict["outcome_unknown"], true);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn desktop_workflow_requires_its_feature_before_writing() -> Result<()> {
+        let (refused, accepted, stale, conflict) = tokio::task::spawn_blocking(|| -> Result<_> {
+            let (root, app, _, _) = server_test_application();
+            let mut request = control::DesktopRequest {
+                incarnation: app.service_boot_id().into(),
+                method: "POST".into(),
+                path: "/api/operation".into(),
+                body: serde_json::json!({"kind":"workflow","command":{
+                    "kind":"set_project_workflow_default","operation_id":uuid::Uuid::new_v4(),
+                    "project_id":"project","expected_version":0,"family":"single_agent"
+                }}),
+            };
+            let mut features = vec![
+                "native_desktop_v1".to_owned(),
+                "single_agent_presets_v1".into(),
+            ];
+            let refused = desktop::dispatch(&app, &features, request.clone());
+            assert_eq!(refused.status(), StatusCode::CONFLICT);
+            assert_eq!(
+                app.store.lock()?.query_row(
+                    "SELECT count(*) FROM project_workflow_defaults WHERE project_id='project'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?,
+                0
+            );
+            features.push("multi_workflow_v1".into());
+            let accepted = desktop::dispatch(&app, &features, request.clone());
+            assert_eq!(accepted.status(), StatusCode::OK);
+            request.body["command"]["expected_version"] = 1.into();
+            let conflict = desktop::dispatch(&app, &features, request.clone());
+            assert_eq!(conflict.status(), StatusCode::CONFLICT);
+            request.body["command"]["expected_version"] = 0.into();
+            request.body["command"]["operation_id"] = "stale".into();
+            let stale = desktop::dispatch(&app, &features, request);
+            assert_eq!(stale.status(), StatusCode::CONFLICT);
+            assert_eq!(
+                app.store.lock()?.query_row(
+                    "SELECT version FROM project_workflow_defaults WHERE project_id='project'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?,
+                1
+            );
+            std::fs::remove_dir(&app.paths.socket_dir)?;
+            std::fs::remove_dir_all(root)?;
+            Ok((refused, accepted, stale, conflict))
+        })
+        .await??;
+        let error = knowledge_response_json(refused).await;
+        assert_eq!(
+            error["protocol_error"]["reason"],
+            "missing_required_feature"
+        );
+        let accepted = knowledge_response_json(accepted).await;
+        assert_eq!(accepted["result"]["version"], 1);
+        assert_eq!(error["operation_id"], accepted["result"]["operation_id"]);
+        assert_eq!(error["outcome_unknown"], false);
+        let stale = knowledge_response_json(stale).await;
+        assert_eq!(stale["operation_id"], "stale");
+        assert_eq!(stale["outcome_unknown"], false);
+        assert!(stale.get("terminal_refusal").is_none());
+        let conflict = knowledge_response_json(conflict).await;
+        assert_eq!(conflict["operation_id"], accepted["result"]["operation_id"]);
+        assert_eq!(conflict["outcome_unknown"], true);
+        assert!(conflict.get("terminal_refusal").is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn desktop_check_requires_and_replays_only_the_reviewed_candidate() -> Result<()> {
+        use serde_json::{json, Value};
+
+        let (stale, replay, conflict) = tokio::task::spawn_blocking(|| -> Result<_> {
+            let (root, app, _, _) = server_test_application();
+            app.store.lock()?.execute(
+                "UPDATE attempts SET candidate_hash='current' WHERE id='attempt'",
+                [],
+            )?;
+            let send = |body: Value| {
+                desktop::dispatch(
+                    &app,
+                    &[],
+                    control::DesktopRequest {
+                        incarnation: app.service_boot_id().into(),
+                        method: "POST".into(),
+                        path: "/api/operation".into(),
+                        body,
+                    },
+                )
+            };
+            let mut body = json!({
+                "kind":"check_run","operation_id":"check","attempt_id":"attempt","check_id":"selected"
+            });
+            assert!(serde_json::from_value::<WebOperation>(body.clone()).is_ok());
+            assert_eq!(send(body.clone()).status(), StatusCode::UNPROCESSABLE_ENTITY);
+            for invalid in [json!(null), json!("  "), json!(1)] {
+                body["expected_candidate_hash"] = invalid;
+                assert_eq!(send(body.clone()).status(), StatusCode::UNPROCESSABLE_ENTITY);
+            }
+            body["expected_candidate_hash"] = "reviewed".into();
+            assert!(serde_json::from_value::<WebOperation>(body.clone()).is_err());
+            let stale = send(body.clone());
+            let replay = send(body.clone());
+            body["expected_candidate_hash"] = "current".into();
+            let conflict = send(body);
+            assert_eq!(stale.status(), StatusCode::CONFLICT);
+            assert_eq!(replay.status(), StatusCode::OK);
+            assert_eq!(conflict.status(), StatusCode::CONFLICT);
+            assert_eq!(
+                app.store.lock()?.query_row(
+                    "SELECT count(*) FROM check_runs WHERE attempt_id='attempt'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?,
+                0
+            );
+            std::fs::remove_dir(&app.paths.socket_dir)?;
+            std::fs::remove_dir_all(root)?;
+            Ok((stale, replay, conflict))
+        })
+        .await??;
+        let stale = knowledge_response_json(stale).await;
+        assert!(stale["error"]
+            .as_str()
+            .unwrap()
+            .contains("candidate changed"));
+        assert_eq!(stale["operation_id"], "check");
+        assert_eq!(stale["terminal_refusal"], true);
+        assert_eq!(stale["outcome_unknown"], false);
+        let replay = knowledge_response_json(replay).await;
+        assert_eq!(replay["result"]["state"], "rejected");
+        assert_eq!(replay["result"]["proven_nondelivery"], true);
+        let conflict = knowledge_response_json(conflict).await;
+        assert_eq!(conflict["operation_id"], "check");
+        assert!(conflict["error"]
+            .as_str()
+            .unwrap()
+            .contains("different input"));
+        assert_eq!(conflict["outcome_unknown"], true);
+        assert!(conflict.get("terminal_refusal").is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn desktop_resume_checks_epoch_inside_reservation_and_on_receipt_replay() -> Result<()> {
+        use crate::store::{BrowserLaunchReceipt, ResumeReceipt};
+
+        let (refused, conflict) = tokio::task::spawn_blocking(|| -> Result<_> {
+            let (root, app, session, _) = server_test_application();
+            let old = "previous-epoch";
+            let receipt = ResumeReceipt {
+                launch: BrowserLaunchReceipt {
+                    operation_id: "race",
+                    operation_kind: "role_resume",
+                    input_hash: "fixture",
+                    entity_id: &session.session_id,
+                },
+                expected_epoch: Some(old),
+            };
+            let error = app.store.reserve_role_resume_with_browser_receipt(
+                &session.session_id, "next", &fixture_launch(&root), "input", "unused", receipt,
+            ).unwrap_err();
+            assert!(error.to_string().contains("Session output changed"));
+            assert!(app.store.browser_launch_receipt("race", "role_resume", "fixture")?.is_none());
+
+            let resume = |epoch: &str| desktop::dispatch(&app, &[], control::DesktopRequest {
+                incarnation: app.service_boot_id().into(),
+                method: "POST".into(),
+                path: "/api/operation".into(),
+                body: serde_json::json!({
+                    "kind":"role_resume","operation_id":"resume","session_id":session.session_id,
+                    "prompt":"","expected_epoch":epoch
+                }),
+            });
+            let refused = resume(old);
+            let conflict = resume(&session.transcript_epoch);
+            assert_eq!(refused.status(), StatusCode::CONFLICT);
+            assert_eq!(conflict.status(), StatusCode::CONFLICT);
+            assert_eq!(app.store.session_json(&session.session_id)?["transcript_epoch"], session.transcript_epoch);
+            std::fs::remove_dir(&app.paths.socket_dir)?;
+            std::fs::remove_dir_all(root)?;
+            Ok((refused, conflict))
+        })
+        .await??;
+        let refusal = knowledge_response_json(refused).await;
+        assert_eq!(refusal["operation_id"], "resume");
+        assert_eq!(refusal["terminal_refusal"], true);
+        assert_eq!(refusal["outcome_unknown"], false);
+        let changed = knowledge_response_json(conflict).await;
+        assert_eq!(changed["outcome_unknown"], true);
+        assert!(changed.get("terminal_refusal").is_none());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn checked_project_setup_launch_replays_historical_receipts_with_http_bindings() {
-        use crate::domain::{CapabilityStatus, LaunchConfig, Provider, ValidationLaunchResult};
+        use crate::domain::ValidationLaunchResult;
         use crate::store::{json_hash, reserve_browser_launch_receipt_in, BrowserLaunchReceipt};
         use serde_json::json;
 
@@ -3594,22 +4069,7 @@ mod web_operation_tests {
         let pending_probe = seed_binding(&app, "manager", 6, "runtime-pending");
         let legacy_probe = seed_binding(&app, "manager", 7, "runtime-legacy");
         let (state, headers, _shutdown) = browser_state(app);
-        let launch = LaunchConfig {
-            provider: Provider::Codex,
-            role: RoleKind::Manager,
-            executable: "/usr/bin/true".into(),
-            executable_version: "fixture".into(),
-            model: "fixture".into(),
-            effort: "high".into(),
-            cwd: root.clone(),
-            argv: vec![],
-            environment_keys: vec![],
-            permission_policy: "fixture".into(),
-            security_policy: json!({}),
-            hook_revision: "fixture".into(),
-            capability_status: CapabilityStatus::Supported,
-            compatibility: None,
-        };
+        let launch = fixture_launch(&root);
         let send = |request: serde_json::Value, headers: HeaderMap| {
             api_operation(
                 State(state.clone()),
@@ -6342,7 +6802,7 @@ updated: 2026-01-01T00:00:00Z
             panic!("injected interruption after committed workflow operation")
         })
         .await;
-        let response = web_operation_response(&state, None, result);
+        let response = web_operation_response(&state.app, None, result);
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
             .await
@@ -6371,8 +6831,11 @@ updated: 2026-01-01T00:00:00Z
                 .unwrap(),
             1
         );
-        let refusal =
-            web_operation_response(&state, None, Ok(Err(anyhow!("refused before mutation"))));
+        let refusal = web_operation_response(
+            &state.app,
+            None,
+            Ok(Err(anyhow!("refused before mutation"))),
+        );
         assert_eq!(refusal.status(), StatusCode::CONFLICT);
         let bytes = axum::body::to_bytes(refusal.into_body(), 1024 * 1024)
             .await

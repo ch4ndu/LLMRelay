@@ -114,11 +114,12 @@ async fn idle_service_stop_cli_receives_success_before_host_exit() {
         .await
         .expect("fixture process did not exit")
     }
-    for (drain, signal) in [
-        (false, None),
-        (true, None),
-        (true, Some(libc::SIGINT)),
-        (true, Some(libc::SIGTERM)),
+    for (drain, signal, desktop_quit) in [
+        (false, None, false),
+        (true, None, false),
+        (true, Some(libc::SIGINT), false),
+        (true, Some(libc::SIGTERM), false),
+        (true, None, true),
     ] {
         let root =
             std::env::temp_dir().join(format!("llmrelay-stop-reply-{}", uuid::Uuid::new_v4()));
@@ -172,14 +173,22 @@ async fn idle_service_stop_cli_receives_success_before_host_exit() {
             .await
             .unwrap();
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_llmrelay"));
+        if desktop_quit {
+            command
+                .args(["service", "--data-dir"])
+                .arg(&root)
+                .arg("--expected-instance-key")
+                .arg(paths.root_key())
+                .arg("quit");
+        } else {
+            command.args(["stop", "--data-dir"]).arg(&root);
+            if drain {
+                command.arg("--drain");
+            }
+        }
         command
-            .args(["stop", "--data-dir"])
-            .arg(&root)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        if drain {
-            command.arg("--drain");
-        }
         let mut stop = ChildGuard(command.spawn().unwrap());
         let status = wait_for_exit(&mut stop).await;
         let mut errors = String::new();
@@ -198,7 +207,11 @@ async fn idle_service_stop_cli_receives_success_before_host_exit() {
             .read_to_end(&mut output)
             .unwrap();
         let reply: serde_json::Value = serde_json::from_slice(&output).unwrap();
-        if drain {
+        if desktop_quit {
+            assert_eq!(reply["stopped"], true);
+            assert_eq!(reply["instance_key"], paths.root_key());
+            drop(agenticjira::database::InstanceLock::acquire(&paths).unwrap());
+        } else if drain {
             assert_eq!(reply["draining"], true);
             assert_eq!(reply["active"], serde_json::json!([]));
             assert_eq!(reply["active_checks"], serde_json::json!([]));

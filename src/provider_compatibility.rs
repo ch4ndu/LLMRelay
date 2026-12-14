@@ -688,6 +688,28 @@ impl BundleSet {
                     .map(|contract| (selector, contract))
             })
         else {
+            let reviewed = pack
+                .selectors
+                .iter()
+                .filter(|selector| {
+                    selector.contracts.iter().any(|contract| {
+                        contract.mode == mode
+                            && matches!(
+                                contract.qualification,
+                                PolicyQualification::Qualified { .. }
+                            )
+                    })
+                })
+                .map(|selector| selector.exact_version.as_str())
+                .collect::<Vec<_>>();
+            let guidance = if reviewed.is_empty() {
+                "Check for an updated LLMRelay release.".to_owned()
+            } else {
+                format!(
+                    "Reviewed versions for this mode include {}.",
+                    reviewed.join(", ")
+                )
+            };
             return Err(CompatibilityError::Unsupported {
                 explanation: CompatibilityExplanation {
                     status: CompatibilityStatus::UnknownVersion,
@@ -701,14 +723,8 @@ impl BundleSet {
                     missing_evidence: vec!["reviewed_exact_version_predicate".into()],
                     action: SafeAction::InstallSupportedProviderVersion,
                     message: format!(
-                        "Provider version {} has no reviewed contract for this mode in this LLMRelay release. Use a reviewed version ({}) or update LLMRelay.",
-                        safe_version(version).as_deref().unwrap_or("(unrecognized)"),
-                        pack.selectors
-                            .iter()
-                            .filter(|selector| selector.contracts.iter().any(|contract| contract.mode == mode))
-                            .map(|selector| selector.exact_version.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
+                        "Provider version {} has no reviewed contract for this mode in this LLMRelay release. {guidance}",
+                        safe_version(version).as_deref().unwrap_or("(unrecognized)")
                     ),
                 },
             });
@@ -1049,7 +1065,7 @@ type CompiledPolicy = (
 fn exact_policy(provider: Provider, version: &str, mode: PolicyMode) -> Result<CompiledPolicy, ()> {
     let supported = match provider {
         Provider::Agy => {
-            version == crate::providers::agy::INTERACTIVE_VERSION
+            crate::providers::agy::supports_interactive(version)
                 && mode == PolicyMode::SingleAgentWriter
         }
         Provider::Codex => {
@@ -1072,8 +1088,13 @@ fn exact_policy(provider: Provider, version: &str, mode: PolicyMode) -> Result<C
         && mode == PolicyMode::SingleAgentWriter
     {
         let mut policy = compiled_policy(provider, mode);
-        policy.2 = "llmrelay-claude-single-agent-launch-v3";
-        policy.3 = "claude-single-agent-writer-v3";
+        if version == crate::providers::claude::WRITER_VERSION_346 {
+            policy.2 = "llmrelay-claude-single-agent-launch-v5";
+            policy.3 = "claude-single-agent-writer-v5";
+        } else {
+            policy.2 = "llmrelay-claude-single-agent-launch-v3";
+            policy.3 = "claude-single-agent-writer-v3";
+        }
         return Ok(policy);
     }
     // Current Codex uses the same native restrictions; exact version remains
@@ -1273,7 +1294,7 @@ fn validate_compiled(
 ) -> Result<(), ()> {
     let (native, launch, resume, credential, hook) = match provider {
         Provider::Agy => {
-            if selector.exact_version != crate::providers::agy::INTERACTIVE_VERSION {
+            if !crate::providers::agy::supports_interactive(&selector.exact_version) {
                 return Err(());
             }
             (
@@ -1331,6 +1352,38 @@ fn validate_compiled(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_exact_role_candidates_do_not_inherit_writer_release() {
+        let bundles = BundleSet::embedded();
+        for version in ["1.5.25", "1.5.30"] {
+            for role in [
+                RoleKind::Manager,
+                RoleKind::Explorer,
+                RoleKind::PlanReviewer,
+                RoleKind::Implementer,
+                RoleKind::CodeReviewer,
+                RoleKind::FinalReviewer,
+            ] {
+                bundles.resolve(Provider::Agy, version, role).unwrap();
+            }
+            let writer = bundles
+                .resolve_policy(Provider::Agy, version, PolicyMode::SingleAgentWriter)
+                .unwrap();
+            assert_eq!(
+                writer.native_calls_disabled_reason().is_none(),
+                version == "1.5.25"
+            );
+        }
+        for version in ["1.5.27", "1.5.30-beta", "1.5.31"] {
+            assert!(bundles
+                .resolve(Provider::Agy, version, RoleKind::Manager)
+                .is_err());
+            assert!(bundles
+                .resolve_policy(Provider::Agy, version, PolicyMode::SingleAgentWriter)
+                .is_err());
+        }
+    }
 
     #[test]
     fn provisional_codex_versions_keep_native_calls_unqualified_and_modes_separate() {
@@ -1496,6 +1549,31 @@ mod tests {
             ),
             Err(CompatibilityError::Unsupported { .. })
         ));
+
+        let version = crate::providers::claude::WRITER_VERSION_346;
+        let acquisition =
+            BundleSet::provisional_native_fixture_for(Provider::Claude, version).unwrap();
+        let embedded = BundleSet::embedded();
+        let writer = embedded
+            .resolve_policy(Provider::Claude, version, PolicyMode::SingleAgentWriter)
+            .unwrap();
+        assert!(writer.native_calls_disabled_reason().is_none());
+        assert_eq!(
+            writer.effective_hash,
+            "377e1944dd887be966cd4ea94984d5b5bc48be21d1b33057f8c8e4e771a677ab"
+        );
+        let fixture = acquisition
+            .resolve_policy(Provider::Claude, version, PolicyMode::SingleAgentWriter)
+            .unwrap();
+        assert!(fixture.native_calls_disabled_reason().is_some());
+        assert_eq!(writer.effective_hash, fixture.effective_hash);
+        assert_ne!(writer.effective_hash, latest.effective_hash);
+        assert!(embedded
+            .resolve_policy(Provider::Claude, version, PolicyMode::ProviderObservation)
+            .is_err());
+        assert!(embedded
+            .resolve(Provider::Claude, version, RoleKind::Implementer)
+            .is_err());
 
         for binding in [&candidate, &production] {
             assert_eq!(

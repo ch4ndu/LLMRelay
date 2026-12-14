@@ -1,0 +1,1403 @@
+import SwiftUI
+import Foundation
+
+private let conversationModel = "gpt-6.1-sol"
+private let conversationEffort = "medium"
+
+private func validText(_ text: String, limit: Int = 12 * 1024) -> Bool {
+    !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        !text.utf8.contains(0) && text.utf8.count <= limit
+}
+
+private extension J {
+    var readable: String { text.replacingOccurrences(of: "_", with: " ") }
+    var isIdentifier: Bool { validText(text, limit: 128) }
+    var isDigest: Bool { text.utf8.count == 64 && text.allSatisfy(\.isHexDigit) }
+    var guidancePath: String { self["path"].text }
+    var noteRevision: String { self["revision_id"].text }
+    var qualified: Bool { self["model"].text == conversationModel && self["effort"].text == conversationEffort }
+    var sourcePair: J { ["message_id": self["id"], "content_hash": self["content_hash"]] }
+
+    func hasIDs(_ keys: String...) -> Bool { keys.allSatisfy { self[$0].isIdentifier } }
+
+    func validSummary(project: String) -> Bool {
+        guard self["project_id"].text == project, hasIDs("id", "admission_id", "generation", "state"),
+              case .bool = self["binding_valid"], case .bool = self["is_probe"] else { return false }
+        return ["session_id", "active_turn_id", "reservation_state"].allSatisfy {
+            fields[$0] != nil && (self[$0].isNull || self[$0].isIdentifier)
+        }
+    }
+}
+
+private struct ConversationLink: Hashable {
+    let id: String
+    var generation = ""
+    var admission = ""
+    var probe: Bool?
+}
+
+private enum ConversationPage: Hashable {
+    case start, setup, history(ConversationLink)
+}
+
+@MainActor
+private extension DesktopModel {
+    var conversationKey: J {
+        [state["incarnation"], state["revision"], .string(projectID), .string(taskID), .string(sessionID),
+         target, .bool(busy), .string(pending?.id.uuidString ?? "")]
+    }
+
+    var conversationHeld: Bool { busy || pending != nil || !storageAvailable || confirmation != nil }
+
+    func conversationRead(_ operation: J, project: String) async throws -> J {
+        guard page == .conversations, projectID == project else { throw CancellationError() }
+        var request = operation
+        request["project_id"] = .string(project)
+        let response = try await read("/api/operation", body: ["kind": "conversation", "operation": request])
+        try Task.checkCancellation()
+        return response["result"]
+    }
+
+    func noteRead(_ query: J, project: String) async throws -> J {
+        guard page == .conversations, projectID == project else { throw CancellationError() }
+        let result = try await read("/api/knowledge/read", body: ["project_id": .string(project), "read": query])
+        try Task.checkCancellation()
+        return result
+    }
+}
+
+@MainActor
+struct ConversationsView: View {
+    @ObservedObject var model: DesktopModel
+
+    var body: some View {
+        if let identity = model.identity, !model.project.isNull {
+            ConversationProject(model: model, project: model.projectID)
+                .id([identity.instanceKey, identity.incarnation, model.projectID])
+        } else {
+            VStack(spacing: 12) {
+                Text("Choose a project to read saved conversations or start a new one.")
+                Button("Open Projects") { model.navigate(.projects) }
+            }
+        }
+    }
+}
+
+private struct ConversationCatalog {
+    var rows: [String: [J]] = [:]
+    var more = Set<String>()
+    var source = ""
+    var key: J = .null
+
+    var profiles: [J] { rows["profiles"] ?? [] }
+    var admissions: [J] { rows["admissions"] ?? [] }
+    var active: [J] {
+        admissions.filter { admission in
+            admission["recorded_state"] == "active" && profiles.contains {
+                $0.id == admission["profile_revision_id"].text && $0.qualified
+            }
+        }
+    }
+}
+
+@MainActor
+private struct ConversationProject: View {
+    @ObservedObject var model: DesktopModel
+    let project: String
+    @State private var page = ConversationPage.start
+    @State private var catalog = ConversationCatalog()
+    @State private var pages: [String: Int] = [:]
+    @State private var reload = 0
+    @State private var failure = ""
+    @State private var filter = ""
+    @State private var admissionID = ""
+    @State private var drafts: [String: String] = [:]
+    @State private var instructions = ""
+    @State private var configID = ""
+    @State private var saved: SavedMutation?
+    @State private var receipt: J = .null
+    @State private var recorded: ConversationLink?
+
+    private var key: J { ["context": model.conversationKey, "reload": .int(Int64(reload))] }
+    private var current: Bool { catalog.key == key && !model.busy }
+    private var destination: ConversationPage {
+        let target = model.target
+        if target.isNull { return page }
+        return .history(ConversationLink(id: target["conversation_id"].text, generation: target["generation"].text))
+    }
+    private var selectedID: String {
+        if case .history(let link) = destination { return link.id }
+        return ""
+    }
+    private var configurations: [J] {
+        model.state["workflow_execution"].items.first { $0["project_id"].text == project }?["configurations"].items ?? []
+    }
+    private var conversations: [J] {
+        (catalog.rows["list"] ?? []).filter {
+            filter.isEmpty || label($0).localizedCaseInsensitiveContains(filter) || $0.id.localizedCaseInsensitiveContains(filter)
+        }.sorted { $0["updated_at"].text > $1["updated_at"].text }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Button("New conversation") { open(.start) }
+                Button("Profile setup") { open(.setup) }
+                Button("Refresh history") { reload += 1; model.refresh() }
+                Spacer()
+                Button("Project setup") { model.navigate(.projects) }
+                Button("Providers") { model.navigate(.providers) }
+            }
+            if !failure.isEmpty { Text(verbatim: failure).foregroundColor(.red) }
+            if !model.target.isNull {
+                HStack {
+                    Text("Opened from Needs attention. Controls require the same recovery item.")
+                    Button("Leave attention") { open(.start) }
+                }
+            }
+            recovery
+            Divider()
+            HSplitView {
+                sidebar.frame(minWidth: 182, idealWidth: 220, maxWidth: 300).padding(.trailing, 8)
+                content.frame(maxWidth: .infinity, maxHeight: .infinity).padding(.leading, 10)
+            }
+        }
+        .padding(12)
+        .task(id: key) { await load(key) }
+        .onChange(of: model.pending?.id) { _ in rememberRequest() }
+        .onAppear { rememberRequest() }
+        .task(id: [key, J.string(saved?.id.uuidString ?? "")]) { await inspectSavedRequest() }
+    }
+
+    private func label(_ item: J) -> String {
+        let name = item["is_probe"].flag ? "Probe" : "Conversation"
+        return "\(name) · \(item["state"].readable)\n\(item["created_at"].text) · \(item.id.prefix(8))"
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading) {
+            Text("Saved conversations").font(.headline)
+            TextField("Filter by date, state or ID", text: $filter)
+            if !current && failure.isEmpty { ProgressView("Loading conversations…").controlSize(.small) }
+            if current && conversations.isEmpty {
+                Text(filter.isEmpty ? "No saved conversations." : "No matches in loaded conversations.")
+                    .foregroundColor(.secondary)
+            }
+            List(selection: Binding<String?>(get: { selectedID.isEmpty ? nil : selectedID }, set: { id in
+                guard current, let item = conversations.first(where: { $0.id == id }) else { return }
+                open(.history(ConversationLink(id: item.id, generation: item["generation"].text,
+                                               admission: item["admission_id"].text, probe: item["is_probe"].flag)))
+            })) {
+                ForEach(conversations, id: \.id) { item in
+                    Text(verbatim: label(item)).font(.callout).tag(item.id).help(item.id)
+                }
+            }.accessibilityLabel("Saved conversations").disabled(!current)
+            more("list", "Load more conversations")
+            if current && !catalog.source.isEmpty {
+                Button("Open ticket source") { open(.history(ConversationLink(id: catalog.source, probe: false))) }
+                    .help("Read the conversation linked to the selected ticket.")
+            }
+        }
+    }
+
+    @ViewBuilder private var content: some View {
+        switch destination {
+        case .start:
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("New conversation").font(.title2.bold())
+                    Text("Ask about project files in a read-only conversation. The service checks the profile again before starting.")
+                    Picker("Verified profile", selection: $admissionID) {
+                        Text("Choose a profile").tag("")
+                        ForEach(catalog.active, id: \.id) { item in
+                            let profile = item["profile_revision_id"].text
+                            Text(verbatim: "\(conversationModel) · medium · \(profile.prefix(8)) · \(item.id.prefix(8))").tag(item.id)
+                        }
+                    }.disabled(!current)
+                    if let admission = catalog.active.first(where: { $0.id == admissionID }),
+                       let profile = catalog.profiles.first(where: { $0.id == admission["profile_revision_id"].text }) {
+                        profileInfo(profile)
+                        ConversationComposer(model: model, project: project, binding: admission, action: "start",
+                                             input: draft(""), ready: current, send: sendFromSelection)
+                            .id(admission.id)
+                    } else if current {
+                        Text("Select a verified profile or open Profile setup to save, test and activate one.")
+                    }
+                    profilePaging
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(.trailing, 8)
+            }
+        case .setup:
+            ScrollView { setup.padding(.trailing, 8) }
+        case .history(let link):
+            ConversationThread(model: model, project: project, link: link, key: key, receipt: receipt,
+                               input: draft(link.id), send: sendFromSelection)
+                .id(link)
+        }
+    }
+
+    private var sendFromSelection: (J, String, String) -> Void {
+        let screen = destination, origin = key
+        return { operation, title, detail in
+            guard origin == key, screen == destination else {
+                model.showError(DesktopError.stale.localizedDescription)
+                return
+            }
+            submit(operation, title, detail)
+        }
+    }
+
+    private func draft(_ id: String) -> Binding<String> {
+        Binding(get: { drafts[id] ?? "" }, set: { drafts[id] = $0.isEmpty ? nil : $0 })
+    }
+
+    private func open(_ page: ConversationPage) {
+        guard model.page == .conversations, model.projectID == project, !model.busy else { return }
+        if !model.target.isNull { model.navigate(.conversations) }
+        recorded = nil
+        self.page = page
+    }
+
+    @ViewBuilder private func more(_ kind: String, _ title: String) -> some View {
+        if catalog.more.contains(kind) {
+            Button(title) { pages[kind, default: 1] += 1; reload += 1 }.disabled(!current)
+        }
+    }
+
+    private var profilePaging: some View {
+        HStack {
+            more("profiles", "Load more profiles")
+            more("admissions", "Load more admissions")
+        }
+    }
+
+    private func load(_ origin: J) async {
+        guard !model.busy else { return }
+        failure = ""
+        do {
+            if catalog.key.isNull {
+                _ = try await model.conversationRead(["action": "workspace_identity"], project: project)
+            }
+            var result = ConversationCatalog()
+            for kind in ["list", "profiles", "admissions"] {
+                var cursor = J.null
+                var seen = Set<String>()
+                for _ in 0..<(pages[kind] ?? 1) {
+                    let page = try await model.conversationRead(["action": .string(kind), "cursor": cursor], project: project)
+                    let rows = page["items"].items
+                    for row in rows {
+                        guard row["id"].isIdentifier, seen.insert(row.id).inserted else { throw DesktopError.invalid }
+                        switch kind {
+                        case "list":
+                            guard row.validSummary(project: project) else { throw DesktopError.invalid }
+                        case "profiles":
+                            guard row.hasIDs("model", "effort", "execution_config_revision_id", "profile_hash", "instructions_hash"),
+                                  case .string = row["instructions"] else { throw DesktopError.invalid }
+                        default:
+                            guard row.hasIDs("profile_revision_id", "recorded_state") else { throw DesktopError.invalid }
+                        }
+                    }
+                    result.rows[kind, default: []] += rows
+                    cursor = page["next_cursor"]
+                    if cursor.isNull { break }
+                    guard cursor.isIdentifier, cursor.text == rows.last?.id else { throw DesktopError.invalid }
+                }
+                if !cursor.isNull { result.more.insert(kind) }
+            }
+            if !model.taskID.isEmpty {
+                do {
+                    let sources = try await model.conversationRead(["action": "task_sources", "task_id": .string(model.taskID)], project: project)
+                    if !sources["conversation_source"].isNull {
+                        let bundle = sources["conversation_source"]["bundle"]
+                        guard bundle["project_id"].text == project, bundle["conversation_id"].isIdentifier else {
+                            throw DesktopError.invalid
+                        }
+                        result.source = bundle["conversation_id"].text
+                    }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard origin == key, !Task.isCancelled else { return }
+                    failure = "Could not verify this ticket’s conversation source. Refresh history to try again."
+                }
+            }
+            guard origin == key, !Task.isCancelled else { return }
+            result.key = origin
+            catalog = result
+            if !result.active.contains(where: { $0.id == admissionID }) { admissionID = "" }
+        } catch is CancellationError {
+        } catch {
+            guard origin == key, !Task.isCancelled else { return }
+            catalog = ConversationCatalog()
+            failure = "Could not load the conversation list. " + error.localizedDescription
+        }
+    }
+
+    private func rememberRequest() {
+        guard let request = model.pending, request.identity == model.identity, saved?.id != request.id,
+              request.projectID == project, request.recovery == .conversation, let op = request.request?.body?["operation"] else { return }
+        let action = op["action"] == "with_knowledge" ? op["operation"] : op
+        let id = action["conversation_id"].text
+        if ["start", "submit", "steer"].contains(action["action"].text), drafts[id] == nil {
+            drafts[id] = action["input"].text
+            if action["action"] == "start", admissionID.isEmpty { admissionID = action["admission_id"].text }
+        } else if action["action"] == "create_profile", instructions.isEmpty, configID.isEmpty {
+            instructions = action["input"]["instructions"].text
+            configID = action["input"]["execution_config_revision_id"].text
+        }
+        saved = request
+        receipt = .null
+        recorded = nil
+    }
+
+    @ViewBuilder private var recovery: some View {
+        if let recorded, model.pending == nil {
+            Button("Open confirmed conversation") { open(.history(recorded)) }
+        } else if let saved, model.pending?.id == saved.id {
+            VStack(alignment: .leading, spacing: 4) {
+                if model.pending?.reconciliationID != nil {
+                    Text("Check reconciliation status above. The original request remains saved.")
+                } else {
+                    Text("Keep the saved request. Use Check request status above before sending more input.")
+                }
+                if receipt["found"].flag {
+                    HStack {
+                        Text(verbatim: "Recorded delivery · " + receipt["delivery_state"].readable)
+                        if receipt.hasIDs("conversation_id", "generation") {
+                            Button("Open recorded conversation") {
+                                open(.history(ConversationLink(id: receipt["conversation_id"].text,
+                                                               generation: receipt["generation"].text,
+                                                               admission: receipt["admission_id"].text)))
+                            }
+                        }
+                    }
+                    if receipt["retained_uncertainty_session_id"].isIdentifier && receipt["delivery_state"] == "unknown" {
+                        Text("Delivery remains unknown. Open the recorded conversation to review whether separate work is safe.")
+                    }
+                } else if !receipt.isNull {
+                    Text("No matching receipt was found. Delivery remains unknown.")
+                    if let title = model.conversationRepairTitle(receipt: receipt) {
+                        Button(title + "…") { model.reviewConversationRepair(receipt: receipt) }
+                    }
+                }
+                Button("Diagnostics") { model.navigate(.diagnostics) }
+            }.font(.callout)
+        }
+    }
+
+    private func inspectSavedRequest() async {
+        guard !model.busy, let saved, saved.projectID == project, saved.identity == model.identity,
+              let request = saved.request, let operation = request.body?["operation"], let hash = saved.conversationHash else { return }
+        let action = operation["action"] == "with_knowledge" ? operation["operation"] : operation
+        if model.pending == nil, model.separatedRequestID == saved.id {
+            clearDraft(action)
+            self.saved = nil
+            receipt = .null
+            return
+        }
+        do {
+            guard try request.conversationHash() == hash, request.operationID == saved.operationID else { throw DesktopError.storage }
+            let value = try await model.conversationRead([
+                "action": "receipt", "operation_id": .string(saved.operationID),
+                "original_request": operation, "request_hash": .string(hash)
+            ], project: project)
+            guard self.saved?.id == saved.id, !model.busy else { return }
+            if value["found"].flag {
+                let refusal = value["delivery_state"] == "failed" && value["state"] == "refused"
+                guard value["kind"] == action["action"] || (refusal && value["kind"] == operation["action"]),
+                      refusal || action["conversation_id"].isNull || value["conversation_id"] == action["conversation_id"],
+                      refusal || action["expected_generation"].isNull || value["generation"] == action["expected_generation"],
+                      value["admission_id"].isNull || action["admission_id"].isNull || value["admission_id"] == action["admission_id"]
+                else { throw DesktopError.invalid }
+            }
+            receipt = value
+            // A later status check has no submit callback. Only a settled receipt can clear that exact draft.
+            if model.pending == nil {
+                if value["found"].flag && (value["delivery_state"] == "completed" ||
+                    (value["delivery_state"] == "bound" && ["start", "submit", "steer", "probe"].contains(action["action"].text))) {
+                    clearDraft(action)
+                    if value.hasIDs("conversation_id", "generation") {
+                        recorded = ConversationLink(id: value["conversation_id"].text, generation: value["generation"].text,
+                                                    admission: value["admission_id"].text)
+                    }
+                }
+                self.saved = nil
+            }
+        } catch is CancellationError {
+        } catch {
+            guard self.saved?.id == saved.id, !Task.isCancelled else { return }
+            receipt = .null
+            model.showError("Could not check the saved conversation request. Keep it and refresh before continuing.")
+        }
+    }
+
+    private func clearDraft(_ action: J) {
+        let id = action["conversation_id"].text
+        if let text = drafts[id], text.utf8.elementsEqual(action["input"].text.utf8) { drafts[id] = nil }
+        if action["action"] == "create_profile", configID == action["input"]["execution_config_revision_id"].text,
+           instructions.utf8.elementsEqual(action["input"]["instructions"].text.utf8) { instructions = "" }
+    }
+
+    private func submit(_ operation: J, _ title: String, _ detail: String) {
+        guard model.page == .conversations, model.projectID == project, !model.conversationHeld else { return }
+        let action = operation["action"] == "with_knowledge" ? operation["operation"] : operation
+        guard action["conversation_id"].isNull || action["conversation_id"].text == selectedID,
+              action["action"] != "start" || (destination == .start && action["admission_id"].text == admissionID &&
+                  current && catalog.active.contains(where: { $0.id == admissionID }))
+        else { model.showError(DesktopError.stale.localizedDescription); return }
+        let body: J = ["kind": "conversation", "operation": operation]
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        do {
+            let bounded = operation["action"] == "with_knowledge" ? body : operation
+            guard try encoder.encode(bounded).count <= 16 * 1024 else {
+                model.showError("The encoded request exceeds 16 KiB. Shorten the input or select fewer notes.")
+                return
+            }
+        } catch {
+            model.showError(DesktopError.invalid.localizedDescription)
+            return
+        }
+        let projectInfo = model.project["display_name"].text + "\n" + model.project["repository_path"].text
+        model.submit("/api/operation", body: body, confirm: title, detail: projectInfo + "\n\n" + detail) { response in
+            guard model.projectID == project else { return }
+            saved = nil
+            clearDraft(action)
+            reload += 1
+            let result = response["result"]
+            if ["start", "probe", "resume"].contains(action["action"].text), result.hasIDs("conversation_id", "generation") {
+                let admission = action["action"] == "resume" ? "" : action["admission_id"].text
+                page = .history(ConversationLink(id: result["conversation_id"].text, generation: result["generation"].text,
+                                                 admission: admission, probe: action["action"] == "probe"))
+            } else if action["action"] == "activate" {
+                admissionID = result["admission_id"].text
+                page = .start
+            }
+        }
+    }
+
+    private var setup: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Conversation profiles").font(.title2.bold())
+            Text("Experimental read-only access with Codex CLI 0.167.0, gpt-6.1-sol and medium effort. Sign in with the CLI. Each project requires its own test and activation.")
+            Text("Tool restrictions were tested separately. A model tool denial was not observed.").font(.callout)
+            if configurations.isEmpty {
+                Text("Save an execution configuration for this project first.")
+                Button("Open Providers") { model.navigate(.providers) }
+            } else {
+                Picker("Execution configuration", selection: $configID) {
+                    Text("Choose saved settings").tag("")
+                    ForEach(configurations, id: \.id) { item in
+                        Text(verbatim: "Revision \(item["revision"].number ?? 0) · \(item.id)").tag(item.id)
+                    }
+                }
+                if let config = configurations.first(where: { $0.id == configID }) {
+                    let settings = config["configuration"]
+                    DisclosureGroup("Review saved settings") {
+                        VStack(alignment: .leading) {
+                            Text(verbatim: "Base commit · " + settings["base_revision"].text)
+                            Text(verbatim: "Testing · " + settings["testing_coverage"].text)
+                            Text(verbatim: "Documentation · " + settings["documentation_policy"].text)
+                            ForEach(settings["guidance"].items, id: \.guidancePath) { file in
+                                Text(verbatim: file["path"].text + " · " + file["sha256"].text)
+                            }
+                            Text(verbatim: "Configuration hash · " + config["content_hash"].text)
+                        }.font(.callout).textSelection(.enabled)
+                    }
+                    Text("Profile instructions · \(instructions.utf8.count) / 12288 bytes")
+                    TextEditor(text: $instructions).frame(height: 90).accessibilityLabel("Profile instructions")
+                    Button("Save conversation profile…") {
+                        let input: J = ["operation_id": .string(UUID().uuidString), "project_id": .string(project),
+                                        "execution_config_revision_id": .string(configID), "model": .string(conversationModel),
+                                        "effort": .string(conversationEffort), "instructions": .string(instructions)]
+                        submit(["action": "create_profile", "input": input], "Save conversation profile",
+                               "Save \(conversationModel) at medium effort for configuration \(configID).\n\n" + instructions)
+                    }.disabled(!current || model.conversationHeld || !validText(instructions) || !config["id"].isIdentifier)
+                }
+            }
+            Divider()
+            Text("Saved profiles").font(.headline)
+            if current && catalog.profiles.isEmpty { Text("No profiles saved for this project.") }
+            ForEach(catalog.profiles, id: \.id) { profile in
+                profileInfo(profile)
+                if profile.qualified {
+                    Button("Prepare this profile…") {
+                        submit(["action": "prepare", "operation_id": .string(UUID().uuidString), "profile_revision_id": profile["id"]],
+                               "Prepare profile", "Check the local configuration for \(profile.id). This does not authorize a provider probe.\n\n" + profile["instructions"].text)
+                    }.disabled(!current || model.conversationHeld)
+                } else {
+                    Text("This historical profile uses a different model or effort. Save a supported profile to continue.")
+                }
+                ForEach(catalog.admissions.filter { $0["profile_revision_id"].text == profile.id }, id: \.id) { item in
+                    admissionInfo(item, profile: profile)
+                }
+                Divider()
+            }
+            profilePaging
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func profileInfo(_ profile: J) -> some View {
+        DisclosureGroup(profile["model"].text + " · " + profile["effort"].text + " · " + profile.id) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(verbatim: "Configuration · " + profile["execution_config_revision_id"].text)
+                Text(verbatim: profile["instructions"].text)
+                Text(verbatim: "Profile hash · " + profile["profile_hash"].text).font(.caption)
+            }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func admissionInfo(_ item: J, profile: J) -> some View {
+        let probe = item["probe_invocation_id"]
+        let evidence = item["evidence_hash"]
+        return VStack(alignment: .leading, spacing: 5) {
+            Text(verbatim: "Recorded admission · \(item["recorded_state"].readable) · \(item.id)").textSelection(.enabled)
+            if probe.isIdentifier {
+                Button("Inspect probe conversation") {
+                    open(.history(ConversationLink(id: probe.text, admission: item.id, probe: true)))
+                }.disabled(!current)
+            }
+            if evidence.isDigest {
+                Text(verbatim: "Evidence hash · " + evidence.text).font(.caption).textSelection(.enabled)
+            }
+            if profile.qualified && item["recorded_state"] == "prepared" {
+                Button("Run provider probe…") {
+                    submit(["action": "probe", "operation_id": .string(UUID().uuidString), "admission_id": item["id"]],
+                           "Run provider probe", "Start Codex and use one model call to describe this repository.\nProfile \(profile.id)\nAdmission \(item.id)")
+                }.disabled(!current || model.conversationHeld)
+            }
+            if profile.qualified && item["recorded_state"] == "proven" && evidence.isDigest && probe.isIdentifier {
+                Button("Activate reviewed evidence…") {
+                    submit(["action": "activate", "operation_id": .string(UUID().uuidString),
+                            "admission_id": item["id"], "evidence_hash": evidence],
+                           "Activate reviewed evidence", "Enable this profile for new conversations after reviewing the probe.\nProfile \(profile.id)\nAdmission \(item.id)\nProbe \(probe.text)\nEvidence \(evidence.text)")
+                }.disabled(!current || model.conversationHeld)
+            }
+        }.padding(.leading, 14)
+    }
+}
+
+private struct ConversationEntry: Identifiable {
+    let id: Int64
+    let heading: String
+    let text: String
+    var message: J = .null
+    var manifestID = ""
+
+    init?(event: J) {
+        let payload = event["payload"]
+        guard let sequence = event["sequence"].number else { return nil }
+        id = sequence
+        switch event["kind"].text {
+        case "tool_activity":
+            heading = "Tool summary"
+            var summary = [payload["type"].readable, payload["phase"].readable].filter { !$0.isEmpty }
+            if let code = payload["exit_code"].number { summary.append("Exit \(code)") }
+            if payload["native_permission_error"].flag { summary.append("Permission denied") }
+            text = summary.joined(separator: " · ")
+        case "turn_completed":
+            heading = "Turn outcome"
+            text = payload["status"].readable
+        case "error":
+            heading = "Conversation error"
+            text = "Check the recorded outcome before continuing."
+        default: return nil
+        }
+    }
+
+    init(message: J, manifest: String?) {
+        self.message = message
+        id = message["first_sequence"].number ?? 0
+        heading = message["source"]["kind"] == "user" ? "You" : "Assistant"
+        text = message["text"].text
+        manifestID = manifest ?? ""
+    }
+}
+
+private struct ConversationHistory {
+    var key: J = .null
+    var detail: J = .null
+    var messages: [J] = []
+    var summaries: [ConversationEntry] = []
+    var manifests: [String: String] = [:]
+    var through: Int64 = 0
+
+    var entries: [ConversationEntry] = []
+    var conversation: J { detail["conversation"] }
+
+    func matches(_ target: J) -> Bool {
+        guard !target.isNull else { return true }
+        return target["kind"] == "conversation" && target["project_id"] == conversation["project_id"]
+            && target["conversation_id"] == conversation["id"] && target["generation"] == conversation["generation"]
+            && target["turn_id"] == conversation["active_turn_id"]
+            && target["operation_id"] == detail["unresolved_operation_id"]
+            && (target["request_id"].isNull || detail["requests"].items.contains {
+                $0["generation"] == target["generation"] && $0["request_id"] == target["request_id"]
+            })
+    }
+
+    mutating func append(_ page: J, project: String, link: ConversationLink, until end: Int64) throws {
+        let item = page["conversation"], admission = page["admission"], profile = page["profile"]
+        guard item.validSummary(project: project), item.id == link.id,
+              link.generation.isEmpty || item["generation"].text == link.generation,
+              link.admission.isEmpty || item["admission_id"].text == link.admission,
+              link.probe == nil || item["is_probe"].flag == link.probe,
+              item["admission_id"].text == admission.id, profile["project_id"].text == project,
+              admission.hasIDs("profile_revision_id", "recorded_state"), admission["profile_revision_id"].text == profile.id,
+              conversation.isNull || (item["generation"] == conversation["generation"] &&
+                  item["admission_id"] == conversation["admission_id"] && page["profile"] == detail["profile"]),
+              page.fields["unresolved_operation_id"] != nil,
+              page["unresolved_operation"].flag == page["unresolved_operation_id"].isIdentifier,
+              page["requests"].items.allSatisfy({ $0.hasIDs("generation", "method", "state") &&
+                  validText($0["request_id"].text, limit: 256) })
+        else { throw DesktopError.stale }
+        detail = page
+        for event in page["events"].items {
+            guard through < end else { break }
+            guard event["sequence"].number == through + 1 else { throw DesktopError.invalid }
+            through += 1
+            if let entry = ConversationEntry(event: event) { summaries.append(entry) }
+            if event["kind"] == "user_message", event["payload"]["knowledge_manifest_id"].isIdentifier,
+               event["operation_id"].isIdentifier {
+                manifests[event["operation_id"].text] = event["payload"]["knowledge_manifest_id"].text
+            }
+        }
+        guard through == end || (page["has_more"].flag && !page["events"].items.isEmpty &&
+            page["next_after"].number == through) else { throw DesktopError.stale }
+    }
+
+    mutating func accept(_ projection: J, link: ConversationLink) throws {
+        var seen = Set<String>()
+        for message in projection["messages"].items {
+            let source = message["source"]
+            guard source["conversation_id"].text == link.id, message["id"].isDigest,
+                  message["content_hash"].isDigest, seen.insert(message.id).inserted,
+                  let start = message["first_sequence"].number, let end = message["last_sequence"].number,
+                  start > 0, start <= end, end <= through,
+                  source["kind"] == "user" ? source["operation_id"].isIdentifier :
+                    (source["kind"] == "assistant" && (!message["selectable"].flag || source.hasIDs("turn_id", "item_id")))
+            else { throw DesktopError.invalid }
+        }
+        messages = projection["messages"].items
+        let records = messages.map { ConversationEntry(message: $0, manifest: manifests[$0["source"]["operation_id"].text]) }
+        entries = (records + summaries).sorted { $0.id < $1.id }
+    }
+}
+
+@MainActor
+private struct ConversationThread: View {
+    @ObservedObject var model: DesktopModel
+    let project: String
+    let link: ConversationLink
+    let key: J
+    let receipt: J
+    @Binding var input: String
+    let send: (J, String, String) -> Void
+    @State private var history = ConversationHistory()
+    @State private var failure = ""
+    @State private var search = ""
+    @State private var selected: [String: String] = [:]
+    @State private var linkOnly = false
+    @State private var writingNote: J = .null
+
+    private var conversation: J { history.conversation }
+    private var ready: Bool {
+        history.key == key && key["context"] == model.conversationKey && !conversation.isNull &&
+            failure.isEmpty && history.matches(model.target) && !model.busy
+    }
+    private var actionable: Bool {
+        ready && !conversation["is_probe"].flag && conversation["binding_valid"].flag &&
+            !history.detail["unresolved_operation"].flag && history.detail["admission"]["recorded_state"] == "active"
+    }
+    private var idle: Bool {
+        actionable && conversation["state"] == "idle" && conversation["active_turn_id"].isNull
+    }
+    private var live: Bool { conversation["reservation_state"] == "running" && conversation["session_id"].isIdentifier }
+    private var running: Bool {
+        actionable && live && conversation["state"] == "running" && conversation["active_turn_id"].isIdentifier
+    }
+    private var canReconcile: Bool {
+        ready && conversation["session_id"].isIdentifier && conversation["reservation_state"] != "running" &&
+            ["recovery_required", "history_only", "idle", "stopping"].contains(conversation["state"].text)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !failure.isEmpty {
+                Text(verbatim: failure).foregroundColor(.red)
+                Text("Refresh history or select a conversation again. No replacement was opened.")
+            } else if conversation.isNull || !history.matches(model.target) {
+                ProgressView("Loading recorded messages…")
+            } else {
+                HStack {
+                    Text(conversation["is_probe"].flag ? "Probe" : "Conversation").font(.title2.bold())
+                    Text(verbatim: conversation["state"].readable)
+                    Spacer()
+                    if !ready { ProgressView().controlSize(.small) }
+                }
+                controls
+                timeline
+            }
+        }
+        .task(id: key) { await load(key) }
+    }
+
+    private func load(_ origin: J) async {
+        guard !model.busy else { return }
+        failure = ""
+        do {
+            guard validText(link.id, limit: 128), model.target.isNull || model.state["attention"].items.contains(where: {
+                $0["target"] == model.target
+            }) else { throw DesktopError.stale }
+            let projection = try await model.conversationRead(["action": "messages", "conversation_id": .string(link.id)], project: project)
+            var next = history
+            guard let end = projection["through_sequence"].number, end >= next.through, end <= 4096 else { throw DesktopError.stale }
+            // The message watermark bounds paging even while a provider is still writing.
+            repeat {
+                let page = try await model.conversationRead(["action": "detail", "conversation_id": .string(link.id),
+                                                             "after": .int(next.through)], project: project)
+                try next.append(page, project: project, link: link, until: end)
+            } while next.through < end
+            try next.accept(projection, link: link)
+            guard !Task.isCancelled, origin["context"] == model.conversationKey else { return }
+            guard next.matches(model.target) else { throw DesktopError.stale }
+            next.key = origin
+            history = next
+        } catch is CancellationError {
+        } catch {
+            if !Task.isCancelled { failure = error.localizedDescription }
+        }
+    }
+
+    private var controls: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if !conversation["binding_valid"].flag || conversation["state"] == "history_only" {
+                Text("History only. Start a new conversation with a verified profile.")
+            } else if history.detail["unresolved_operation"].flag || conversation["state"] == "recovery_required" {
+                Text("Check the saved request and refresh history. Reconciliation checks process exit and preserves any unknown delivery.")
+            } else if history.detail["admission"]["recorded_state"] != "active" && !conversation["is_probe"].flag {
+                Text("This profile is no longer active. Review Profile setup.")
+            }
+            HStack {
+                if running {
+                    Button("Interrupt turn…") { control("interrupt_turn", "Interrupt turn", "Stop this reply and keep the session reserved for follow-up.") }
+                }
+                if idle && live {
+                    Button("Disconnect idle session…") {
+                        control("disconnect_idle", "Disconnect idle session", "Stop the idle agent. After verified exit, queued work may start if pickup is enabled.")
+                    }
+                }
+                if idle && conversation["reservation_state"] == "released" {
+                    Button("Resume conversation…") {
+                        control("resume", "Resume conversation", "Start Codex on the retained thread after the service verifies history and admission. This adds no message or notes.")
+                    }
+                }
+                if canReconcile && model.pending == nil {
+                    Button("Reconcile process state…") {
+                        control("reconcile", "Reconcile process state", "Verify process exit before releasing capacity. This will not resend input.")
+                    }
+                }
+            }.disabled(model.conversationHeld)
+            if canReconcile, let title = model.conversationRepairTitle(receipt: receipt, current: conversation) {
+                Button(title + "…") {
+                    guard canReconcile else { return }
+                    model.reviewConversationRepair(receipt: receipt, current: conversation)
+                }
+            }
+            if canReconcile || history.detail["unresolved_operation"].flag || conversation["state"] == "recovery_required" {
+                recoveryLinks
+            }
+        }
+    }
+
+    private var recoveryLinks: some View {
+        let records = model.state["recovery"].items.filter {
+            conversation["session_id"].isIdentifier && $0["session_id"] == conversation["session_id"] &&
+                $0["state"] == "attention_required"
+        }
+        return HStack {
+            ForEach(records, id: \.id) { record in
+                if let item = model.state["attention"].items.first(where: {
+                    let target = $0["target"]
+                    return target["kind"] == "recovery_record" && target["project_id"].text == project &&
+                        target["recovery_id"].text == record.id && target["attempt_id"] == record["attempt_id"]
+                }) {
+                    Button("Review recovery in Decisions") { model.navigate(.decisions, target: item["target"]) }
+                        .disabled(!ready)
+                }
+            }
+            Button("Open Diagnostics") { model.navigate(.diagnostics) }
+        }
+    }
+
+    private func control(_ action: String, _ title: String, _ effect: String) {
+        guard ready, !model.conversationHeld else { return }
+        var op: J = ["action": .string(action), "operation_id": .string(UUID().uuidString), "conversation_id": .string(link.id)]
+        if action == "interrupt_turn" || action == "disconnect_idle" {
+            op["expected_session_id"] = conversation["session_id"]
+            op["expected_generation"] = conversation["generation"]
+        }
+        if action == "interrupt_turn" { op["expected_turn_id"] = conversation["active_turn_id"] }
+        let session = conversation["session_id"].text
+        let turn = conversation["active_turn_id"].text
+        send(op, title, effect + "\nConversation \(link.id)\nSession \(session)\nGeneration \(conversation["generation"].text)" +
+             (turn.isEmpty ? "" : "\nTurn " + turn))
+    }
+
+    private var timeline: some View {
+        let entries = history.entries.filter {
+            search.isEmpty || $0.heading.localizedCaseInsensitiveContains(search) || $0.text.localizedCaseInsensitiveContains(search)
+        }
+        return ScrollViewReader { proxy in
+            TextField("Find a recorded message or tool summary", text: $search)
+            HStack {
+                Button("First") { proxy.scrollTo("first", anchor: .top) }
+                Button("Latest") { proxy.scrollTo("latest", anchor: .bottom) }
+                if !search.isEmpty { Text("\(entries.count) matches") }
+                Spacer()
+                if !conversation["is_probe"].flag {
+                    Button("Ticket sources (\(selected.count))") { proxy.scrollTo("sources", anchor: .top) }
+                    Button("Message") { proxy.scrollTo("compose", anchor: .bottom) }
+                }
+            }.controlSize(.small)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    sessionInfo.id("first")
+                    if entries.isEmpty { Text(search.isEmpty ? "No recorded messages yet." : "No matches.") }
+                    ForEach(entries) { entry in
+                        row(entry)
+                    }
+                    Divider().id("latest")
+                    if !conversation["is_probe"].flag {
+                        promotion.id("sources")
+                        ConversationComposer(model: model, project: project, binding: conversation,
+                                             action: conversation["state"] == "running" ? "steer" : "submit",
+                                             input: $input, ready: running || (idle && live), send: send)
+                            .id("compose")
+                    }
+                }.padding(.trailing, 8)
+            }.accessibilityLabel("Recorded conversation history")
+        }
+    }
+
+    private var sessionInfo: some View {
+        let profile = history.detail["profile"]
+        let requests = history.detail["requests"].items
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: "\(profile["model"].text) · \(profile["effort"].text) · \(conversation["created_at"].text)")
+            Text("Bounded history with tool summaries. Raw tool output is unavailable.").foregroundColor(.secondary)
+            DisclosureGroup("Retained session and profile") {
+                VStack(alignment: .leading) {
+                    Text(verbatim: "Conversation " + link.id)
+                    Text(verbatim: "Generation " + conversation["generation"].text)
+                    Text(verbatim: "Session \(conversation["session_id"].text) · \(conversation["reservation_state"].readable)")
+                    if conversation["active_turn_id"].isIdentifier { Text(verbatim: "Turn " + conversation["active_turn_id"].text) }
+                    if history.detail["unresolved_operation"].flag {
+                        Text(verbatim: "Unresolved request " + history.detail["unresolved_operation_id"].text)
+                    }
+                    Text(verbatim: "Admission \(conversation["admission_id"].text) · \(history.detail["admission"]["recorded_state"].readable)")
+                    Text(verbatim: "Profile \(profile.id)\n" + profile["instructions"].text)
+                }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if !requests.isEmpty {
+                DisclosureGroup("Denied or unsupported requests (\(requests.count))") {
+                    Text("Recorded requests grant no permission. Answer text questions with a follow-up.")
+                    ForEach(requests.indices, id: \.self) { index in
+                        let request = requests[index]
+                        Text(verbatim: "\(request["method"].text) · \(request["state"].readable)")
+                    }
+                }
+            }
+        }.font(.callout)
+    }
+
+    private func row(_ entry: ConversationEntry) -> some View {
+        let message = entry.message
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: entry.heading).font(.headline)
+            Text(verbatim: entry.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            if !message.isNull && !message["selectable"].flag {
+                Text("Incomplete or unconfirmed. Unavailable as a source.").font(.caption)
+            } else if message["selectable"].flag {
+                HStack {
+                    if !conversation["is_probe"].flag {
+                        Toggle("Ticket source", isOn: Binding(get: { selected[message.id] == message["content_hash"].text }, set: { value in
+                            selected[message.id] = value ? message["content_hash"].text : nil
+                            linkOnly = false
+                        })).accessibilityLabel("Include message \(entry.id) from \(entry.heading) as a ticket source")
+                    }
+                    Button("Save as knowledge") { writingNote = message }
+                        .disabled(!writingNote.isNull || model.conversationHeld)
+                        .accessibilityLabel("Save message \(entry.id) as knowledge")
+                }.disabled(!ready)
+                DisclosureGroup("Source details") {
+                    Text(verbatim: "Message \(message.id)\nContent hash \(message["content_hash"].text)\n\(message["coverage"].readable)")
+                        .font(.caption).textSelection(.enabled)
+                }
+            }
+            if !writingNote.isNull && writingNote.id == message.id {
+                ConversationNoteDraft(model: model, project: project, message: writingNote,
+                                      enabled: ready && message == writingNote) { writingNote = .null }
+            }
+            if !entry.manifestID.isEmpty {
+                ConversationManifest(model: model, project: project, message: message, id: entry.manifestID)
+            }
+            Divider()
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var promotion: some View {
+        let sources = history.messages.filter { $0["selectable"].flag && selected[$0.id] == $0["content_hash"].text }
+        let bytes = sources.reduce(0) { $0 + $1["text"].text.utf8.count }
+        let changed = sources.count != selected.count
+        let exceeds = sources.count > 16 || bytes > 24576
+        return VStack(alignment: .leading, spacing: 6) {
+            Text("Create ticket from conversation").font(.headline)
+            Text("The ticket keeps the conversation link. Selected excerpts are frozen as untrusted references when you save the draft.")
+            if changed {
+                Text("A selected message changed or is unavailable. Clear the selection and review current messages.").foregroundColor(.red)
+            } else if sources.isEmpty {
+                Toggle("Link this conversation without excerpts", isOn: $linkOnly)
+            } else {
+                Text("\(sources.count) / 16 messages · \(bytes) / 24576 bytes")
+                if exceeds { Text("Remove messages to stay within both limits.").foregroundColor(.red) }
+                DisclosureGroup("Review selected excerpts") {
+                    ForEach(sources, id: \.id) { message in
+                        VStack(alignment: .leading) {
+                            Text(message["source"]["kind"] == "user" ? "You" : "Assistant").font(.headline)
+                            Text(verbatim: message["text"].text).textSelection(.enabled)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }
+            HStack {
+                Button("Review in Tickets…") {
+                    guard ready, !changed, !exceeds, !sources.isEmpty || linkOnly else { return }
+                    let first = history.messages.first { $0["source"]["kind"] == "user" && $0["selectable"].flag }
+                    var draft: J = ["project_id": .string(project),
+                                    "source": ["conversation_id": .string(link.id), "messages": .array(sources.map(\.sourcePair))],
+                                    "previews": .array(sources), "original_request": first?["text"] ?? ""]
+                    if sources.isEmpty { draft["link_only"] = true }
+                    model.promote(draft)
+                    if sources.isEmpty && model.promotion.isNull && !model.ticketHasEdits {
+                        model.showError("Tickets could not import a conversation link alone. Select a recorded message or use Open dashboard to save just the link.")
+                    }
+                }.disabled(!ready || changed || exceeds || (sources.isEmpty && !linkOnly))
+                Button("Clear selection") { selected.removeAll(); linkOnly = false }
+            }
+        }
+    }
+}
+
+private struct ConversationNote: Identifiable {
+    let revision: J
+    let observation: J
+    let version: J
+    var acknowledged = false
+
+    var id: String { revision["entry_id"].text }
+    var warning: Bool { ["needs_revalidation", "source_unavailable"].contains(observation["state"].text) }
+    var restored: Bool { !observation["restore_operation_id"].isNull }
+    var selector: J {
+        ["entry_id": revision["entry_id"], "revision_id": revision["id"], "expected_entry_version": version,
+         "observation_fingerprint": observation["fingerprint"], "acknowledged_warning": .bool(acknowledged)]
+    }
+}
+
+private struct ConversationAttachment {
+    let request: J
+    let preview: J
+    let summary: String
+
+    var operation: J { request["consumer"]["operation"] }
+    var mutation: J {
+        ["action": "with_knowledge", "operation_id": operation["operation_id"], "operation": operation,
+         "project_id": request["project_id"], "expected_consumer_version": request["expected_consumer_version"],
+         "selection": request["selection"], "preview_fingerprint": preview["fingerprint"]]
+    }
+
+    init(request: J, preview: J) throws {
+        let block = preview["block"].text
+        let items = preview["items"].items
+        guard preview["requires_consumer_validation"] == false, preview["fingerprint"].isDigest,
+              preview["block_hash"].text == desktopDigest(block), preview["block_limit"] == 8192,
+              let size = preview["block_serialized_bytes"].number, (1...8192).contains(size),
+              !items.isEmpty, items.count <= 16, items.map({ $0["selection"] }) == request["selection"].items,
+              preview["selected_count"].number == Int64(items.count),
+              let content = try? JSONDecoder().decode(J.self, from: Data(block.utf8)),
+              !content["warning"].text.isEmpty else { throw DesktopError.invalid }
+        let entries = content["entries"].items
+        guard !entries.isEmpty, preview["included_count"].number == Int64(entries.count),
+              preview["omitted_count"].number == Int64(items.count - entries.count) else { throw DesktopError.invalid }
+        var lines = ["\(entries.count) included · \(items.count - entries.count) omitted · \(size) / 8192 bytes", content["warning"].text]
+        var index = 0
+        for item in items {
+            let selection = item["selection"]
+            let revision = selection["revision_id"].text
+            switch item["disposition"].text {
+            case "included":
+                guard index < entries.count else { throw DesktopError.invalid }
+                let entry = entries[index]
+                guard entry["revision_id"] == selection["revision_id"], entry["entry_id"] == selection["entry_id"],
+                      entry["warning"] == item["warning"], entry["freshness"] == item["freshness"],
+                      !entry["title"].text.isEmpty, !entry["statement"].text.isEmpty else { throw DesktopError.invalid }
+                lines.append("Included · \(entry["title"].text) · \(revision)\n" + entry["statement"].text)
+                index += 1
+            case "omitted_byte_limit": lines.append("Omitted in full at the size limit · " + revision)
+            default: throw DesktopError.invalid
+            }
+            if !item["warning"].text.isEmpty { lines.append(item["warning"].text) }
+        }
+        guard index == entries.count else { throw DesktopError.invalid }
+        self.request = request
+        self.preview = preview
+        summary = lines.joined(separator: "\n\n")
+    }
+}
+
+@MainActor
+private struct ConversationComposer: View {
+    @ObservedObject var model: DesktopModel
+    let project: String
+    let binding: J
+    let action: String
+    @Binding var input: String
+    let ready: Bool
+    let send: (J, String, String) -> Void
+    @State private var notes: [ConversationNote] = []
+    @State private var query = ""
+    @State private var hits: [J] = []
+    @State private var after: J = .null
+    @State private var searched = false
+    @State private var attachment: ConversationAttachment?
+    @State private var confirmed = false
+    @State private var failure = ""
+    @State private var work: Task<Void, Never>?
+
+    private var title: String {
+        switch action {
+        case "start": return "Start conversation"
+        case "steer": return "Steer active turn"
+        default: return "Send follow-up"
+        }
+    }
+    private var canSend: Bool {
+        ready && !model.conversationHeld && work == nil && validText(input) &&
+            notes.allSatisfy { !$0.restored && (!$0.warning || $0.acknowledged) }
+    }
+    private var context: J { [model.conversationKey, binding, .string(action), .bool(ready)] }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(action == "start" ? "First message" : "Follow-up or steering message").font(.headline)
+            TextEditor(text: Binding(get: { input }, set: { invalidate(); input = $0 }))
+                .frame(height: 100).accessibilityLabel("Conversation message")
+                .disabled(model.pending?.recovery == .conversation)
+            Text("\(input.utf8.count) / 12288 bytes · Answer text questions with a follow-up.").font(.caption)
+            DisclosureGroup("Project notes (\(notes.count) / 16)") {
+                noteSearch
+                ForEach(notes) { note in selectedNote(note) }
+            }.disabled(work != nil || model.conversationHeld || !ready)
+            if !notes.isEmpty {
+                Button("Preview notes for this message") { preview() }.disabled(!canSend)
+                if let attachment {
+                    Text(verbatim: attachment.summary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    Toggle("I confirm these exact revisions and omissions for this message.", isOn: $confirmed)
+                }
+            }
+            if !failure.isEmpty { Text(verbatim: failure).foregroundColor(.red) }
+            if work != nil { ProgressView("Checking notes…").controlSize(.small) }
+            HStack {
+                Button(title + "…") { review() }
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(!canSend || (!notes.isEmpty && (attachment == nil || !confirmed)))
+                if !ready && action != "start" { Text("Wait for a live turn or resume an eligible idle conversation.").font(.caption) }
+            }
+        }
+        .onChange(of: context) { _ in invalidate() }
+        .onChange(of: model.pending?.id) { _ in
+            guard let request = model.pending, request.projectID == project, request.recovery == .conversation,
+                  let wrapper = request.request?.body?["operation"], wrapper["action"] == "with_knowledge" else { return }
+            let operation = wrapper["operation"]
+            if (action == "start" ? operation["admission_id"] : operation["conversation_id"]) == binding["id"] {
+                notes = []
+            }
+        }
+        .onDisappear { invalidate() }
+    }
+
+    private var noteSearch: some View {
+        VStack(alignment: .leading) {
+            Text("Choose approved reference material for this input. Notes grant no permissions.")
+            HStack {
+                TextField("Search approved notes", text: $query)
+                    .onChange(of: query) { _ in hits = []; after = .null; searched = false }
+                Button("Search") { findNotes(after: .null) }.disabled(query.utf8.count > 512)
+            }
+            if searched && hits.isEmpty { Text("No approved notes found.") }
+            ForEach(hits, id: \.noteRevision) { hit in
+                HStack {
+                    Text(verbatim: hit["title"].text).lineLimit(2)
+                    Spacer()
+                    Button("Add") { add(hit) }
+                        .accessibilityLabel("Add " + hit["title"].text)
+                        .disabled(notes.count == 16 || notes.contains(where: { $0.id == hit["entry"].id }))
+                }
+            }
+            if after.isIdentifier { Button("Load more notes") { findNotes(after: after) } }
+        }
+    }
+
+    private func selectedNote(_ note: ConversationNote) -> some View {
+        let name = note.revision["title"].text
+        let fact = note.observation
+        return VStack(alignment: .leading, spacing: 5) {
+            Divider()
+            Text(verbatim: name).font(.headline)
+            Text(verbatim: note.revision["statement"].text).textSelection(.enabled)
+            Text(verbatim: "Revision \(note.revision.id) · \(fact["state"].readable) · \(fact["checked_at"].text)").font(.caption)
+            DisclosureGroup("Source identities") {
+                ForEach(note.revision["sources"].items.indices, id: \.self) { index in
+                    let source = note.revision["sources"].items[index]
+                    Text(verbatim: "\(source["selector"]["kind"].readable) · \(source["identity_hash"].text)\nContent \(source["content_hash"].text)")
+                        .font(.caption).textSelection(.enabled)
+                }
+            }
+            if note.restored {
+                Text("Revalidate this restored revision in Automation before attaching it.")
+            } else if note.warning {
+                Text(verbatim: fact["sources"].items.map { $0["reason"].text }.joined(separator: "\n"))
+                if let omitted = fact["sources_omitted"].number { Text("Details omitted for \(omitted) sources.") }
+                Toggle("I acknowledge this freshness warning.", isOn: Binding(get: { note.acknowledged }, set: { value in
+                    guard let index = notes.firstIndex(where: { $0.id == note.id }) else { return }
+                    invalidate()
+                    notes[index].acknowledged = value
+                }))
+            }
+            HStack {
+                Button("Remove") { invalidate(); notes.removeAll { $0.id == note.id } }.accessibilityLabel("Remove " + name)
+                Button("Move up") {
+                    guard let index = notes.firstIndex(where: { $0.id == note.id }), index > 0 else { return }
+                    invalidate()
+                    notes.swapAt(index, index - 1)
+                }.disabled(notes.first?.id == note.id).accessibilityLabel("Move up " + name)
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func invalidate() {
+        work?.cancel()
+        work = nil
+        attachment = nil
+        confirmed = false
+        failure = ""
+    }
+
+    private func check(_ operation: @escaping @MainActor () async throws -> Void) {
+        guard work == nil else { return }
+        failure = ""
+        work = Task { @MainActor in
+            defer { if !Task.isCancelled { work = nil } }
+            do {
+                try Task.checkCancellation()
+                try await operation()
+            } catch {
+                guard !Task.isCancelled else { return }
+                attachment = nil
+                confirmed = false
+                failure = "Refresh history and check the selected revisions before previewing again. " + error.localizedDescription
+            }
+        }
+    }
+
+    private func findNotes(after cursor: J) {
+        let text = query
+        check {
+            let search: J = ["query": .string(text), "include_drafts": false, "include_archived": false,
+                             "after_entry_id": cursor, "limit": 50]
+            let result = try await model.noteRead(["kind": "search", "search": search], project: project)
+            guard text == query else { return }
+            var rows: [J] = cursor.isNull ? [] : hits
+            var ids = Set(rows.map { $0["entry"].id })
+            guard case .array(let matches) = result, matches.count <= 50 else { throw DesktopError.invalid }
+            for hit in matches {
+                let entry = hit["entry"]
+                guard entry["project_id"].text == project, entry["id"].isIdentifier, entry["archived_at"].isNull,
+                      ids.insert(entry.id).inserted, hit["revision_id"].isIdentifier, entry["approved_revision_id"] == hit["revision_id"],
+                      (entry["version"].number ?? 0) > 0, !hit["title"].text.isEmpty else { throw DesktopError.invalid }
+                rows.append(hit)
+            }
+            hits = rows
+            after = matches.count == 50 ? matches.last?["entry"]["id"] ?? .null : .null
+            searched = true
+        }
+    }
+
+    private func add(_ hit: J) {
+        invalidate()
+        check {
+            let entry = hit["entry"]
+            let revisionID = hit["revision_id"]
+            var read: J = ["kind": "revision", "entry_id": entry["id"], "revision_id": revisionID]
+            let revision = try await model.noteRead(read, project: project)
+            read["kind"] = "freshness"
+            let fact = try await model.noteRead(read, project: project)
+            guard revision["entry_id"] == entry["id"], revision["id"] == revisionID, revision["title"] == hit["title"],
+                  fact["revision_id"] == revisionID, fact["fingerprint"].isIdentifier, revision["content_hash"].isDigest,
+                  ["verified", "needs_revalidation", "source_unavailable", "user_assertion"].contains(fact["state"].text),
+                  !notes.contains(where: { $0.id == entry.id }), notes.count < 16 else { throw DesktopError.stale }
+            notes.append(ConversationNote(revision: revision, observation: fact, version: entry["version"]))
+        }
+    }
+
+    private func message(id: J) -> J {
+        var operation: J = ["action": .string(action), "operation_id": id, "input": .string(input)]
+        if action == "start" { operation["admission_id"] = binding["id"] }
+        else { operation["conversation_id"] = binding["id"] }
+        if action == "steer" { operation["expected_turn_id"] = binding["active_turn_id"] }
+        return operation
+    }
+
+    private func consumerVersion() async throws -> J {
+        if action == "start" { return 0 }
+        let value = try await model.noteRead(["kind": "conversation_consumer", "conversation_id": binding["id"]], project: project)
+        guard value["conversation_id"] == binding["id"], value["generation"] == binding["generation"],
+              value["active_turn_id"] == binding["active_turn_id"], value["state"] == binding["state"],
+              value["binding_valid"].flag, (value["expected_consumer_version"].number ?? -1) >= 0
+        else { throw DesktopError.stale }
+        return value["expected_consumer_version"]
+    }
+
+    private func preview() {
+        guard canSend, !notes.isEmpty else { return }
+        let origin = context
+        let operation = message(id: attachment?.operation["operation_id"] ?? .string(UUID().uuidString))
+        invalidate()
+        check {
+            let version = try await consumerVersion()
+            let consumer: J = ["kind": "conversation", "operation_kind": .string(action),
+                               "conversation_id": operation["conversation_id"], "operation": operation]
+            let request: J = ["project_id": .string(project), "consumer": consumer, "user_text": operation["input"],
+                              "expected_consumer_version": version, "selection": .array(notes.map(\.selector))]
+            let value = try await model.read("/api/knowledge/preview", body: request)
+            try Task.checkCancellation()
+            guard context == origin, request["selection"].items == notes.map(\.selector),
+                  input.utf8.elementsEqual(operation["input"].text.utf8) else { throw DesktopError.stale }
+            let reviewed = try ConversationAttachment(request: request, preview: value)
+            for (item, note) in zip(value["items"].items, notes) {
+                guard item["content_hash"] == note.revision["content_hash"], item["freshness"] == note.observation["state"]
+                else { throw DesktopError.stale }
+            }
+            attachment = reviewed
+        }
+    }
+
+    private func review() {
+        guard canSend else { return }
+        let origin = context
+        let target = action == "start" ? "Admission \(binding.id)" :
+            "Conversation \(binding.id)\nGeneration \(binding["generation"].text)" +
+            (action == "steer" ? "\nTurn " + binding["active_turn_id"].text : "")
+        let detail = target + "\n\n" + input
+        if notes.isEmpty {
+            send(message(id: .string(UUID().uuidString)), title, detail)
+        } else if let attachment, confirmed {
+            check {
+                let version = try await consumerVersion()
+                try Task.checkCancellation()
+                guard context == origin, version == attachment.request["expected_consumer_version"],
+                      attachment.operation == message(id: attachment.operation["operation_id"]),
+                      input.utf8.elementsEqual(attachment.operation["input"].text.utf8),
+                      attachment.request["selection"].items == notes.map(\.selector),
+                      self.attachment?.preview == attachment.preview, confirmed else { throw DesktopError.stale }
+                send(attachment.mutation, title, detail + "\n\n" + attachment.summary)
+            }
+        }
+    }
+}
+
+@MainActor
+private struct ConversationManifest: View {
+    @ObservedObject var model: DesktopModel
+    let project: String
+    let message: J
+    let id: String
+    @State private var expanded = false
+    @State private var summary = ""
+
+    var body: some View {
+        DisclosureGroup("Attached project notes", isExpanded: $expanded) {
+            VStack(alignment: .leading) {
+                Text(message["selectable"].flag ? "Delivery confirmed. Provider understanding is unverified." :
+                        "Reserved input. Check the original request to confirm delivery.")
+                if summary.isEmpty { ProgressView("Reading notes…") }
+                else { Text(verbatim: summary).textSelection(.enabled) }
+            }
+        }
+        .task(id: [J.bool(expanded), .string(id), model.conversationKey]) {
+            guard expanded else { return }
+            do {
+                let manifest = try await model.noteRead(["kind": "manifest", "manifest_id": .string(id)], project: project)
+                let request = manifest["request"], binding = manifest["binding"], source = message["source"]
+                let consumer = request["consumer"], operation = consumer["operation"]
+                guard manifest.id == id, manifest["project_id"].text == project, request["project_id"].text == project,
+                      binding["kind"] == "conversation_operation", source["kind"] == "user",
+                      binding["operation_id"] == source["operation_id"], binding["operation_id"] == operation["operation_id"],
+                      consumer["kind"] == "conversation", consumer["operation_kind"] == operation["action"],
+                      operation["action"] == "start" || operation["conversation_id"] == source["conversation_id"]
+                else { throw DesktopError.invalid }
+                summary = try ConversationAttachment(request: request, preview: manifest["preview"]).summary
+            } catch is CancellationError {
+            } catch {
+                if !Task.isCancelled { summary = "Could not verify the attached notes. Refresh history and try again." }
+            }
+        }
+    }
+}
+
+@MainActor
+private struct ConversationNoteDraft: View {
+    @ObservedObject var model: DesktopModel
+    let project: String
+    let message: J
+    let enabled: Bool
+    let close: () -> Void
+    @State private var title = ""
+    @State private var statement = ""
+    @State private var category = "note"
+    @State private var tags = ""
+
+    private var labels: [String] {
+        tags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Save this message as a knowledge source").font(.headline)
+            TextField("Note title", text: $title)
+            Text("Statement · \(statement.utf8.count) / 8192 bytes")
+            TextEditor(text: $statement).frame(height: 80).accessibilityLabel("Knowledge statement")
+            TextField("Category", text: $category)
+            TextField("Tags separated by commas", text: $tags)
+            HStack {
+                Button("Cancel", action: close)
+                Button("Save note draft…") { save() }
+                    .disabled(!enabled || model.conversationHeld || !validText(title, limit: 256) ||
+                        !validText(statement, limit: 8192) || !validText(category, limit: 64) ||
+                        labels.count > 16 || !labels.allSatisfy { validText($0, limit: 64) })
+            }
+        }
+    }
+
+    private func save() {
+        guard enabled, model.projectID == project, message["selectable"].flag else { return }
+        let source: J = ["conversation_id": message["source"]["conversation_id"], "messages": [message.sourcePair]]
+        let note: J = ["title": .string(title), "statement": .string(statement), "category": .string(category),
+                       "tags": .array(labels.map(J.string)), "sources": [["kind": "conversation", "source": source]]]
+        let mutation: J = ["kind": "draft", "entry_id": .null, "expected_version": .null, "body": note]
+        let request: J = ["operation_id": .string(UUID().uuidString), "project_id": .string(project), "mutation": mutation]
+        model.submit("/api/knowledge/command", body: ["kind": "mutate", "request": request], confirm: "Save note draft",
+                     detail: "Save an unapproved draft in \(model.project["display_name"].text). Review it in Automation.\n\(title) · \(category)\n\(labels.joined(separator: ", "))\n\(statement)\n\nSource message \(message.id)\n\(message["text"].text)") { _ in
+            close()
+        }
+    }
+}

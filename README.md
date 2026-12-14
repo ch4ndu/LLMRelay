@@ -1,8 +1,8 @@
 # LLMRelay
 
-LLMRelay is a local app for giving development tasks to coding agents and following their work in a browser. You describe the change, choose how the work should be done, answer questions or permission requests, and review the result before accepting it.
+LLMRelay is a native macOS app for assigning development tasks to coding agents. Describe a change, choose a workflow, answer questions and permission requests, and review the result before accepting it.
 
-LLMRelay uses your existing CLI sign-in on your Mac. TRIP roles can use Codex, Claude Code, or Google Antigravity (AGY), individually or in combination. AGY 1.5.25 requires a successful project check for each selected role in an isolated worktree. Model calls use your account’s allowance and go through the selected CLI.
+LLMRelay uses your existing CLI sign-in on your Mac. TRIP roles can use Codex, Claude Code, or Google Antigravity (AGY), individually or in combination. AGY 1.5.25 and the 1.5.30 candidate require a successful project check for each selected TRIP role in an isolated worktree. Single agent writing is qualified on 1.5.25 only. Model calls use your account’s allowance and go through the selected CLI.
 
 ## Choose how you want to work
 
@@ -13,7 +13,7 @@ A **workflow** is the sequence of steps a task follows.
 | **Single agent** | One agent works on the task, submits a result, and runs any checks you selected. You review and accept it or request changes. | A small fix, a focused change, or your first task. No TRIP installation is needed. |
 | **TRIP** | Separate agent sessions plan, implement and review the change. You approve the plan and implementation, then review the final result. | A larger change where you want a structured plan and independent reviews. |
 
-Both workflows are implemented. Single-agent execution has native verification records for Codex, Claude Code, and AGY. For AGY, use `gemini-4-neon-high` with high effort in an isolated worktree. Complete TRIP tasks have also reached acceptance using only Codex and only Claude. Exact Claude Code 2.1.325 supports the Single agent writer only with Opus 5.5 at high effort in an isolated worktree; see the [qualified scope and evidence limits](docs/provider-qualification-20261011.md#claude-21325-single-agent-writer). Your own project profiles still need fresh matching setup checks before they can run.
+Both workflows are implemented. Single-agent execution has native verification records for Codex, Claude Code, and AGY. For AGY, use `gemini-4-neon-high` with high effort in an isolated worktree. Complete TRIP tasks have also reached acceptance using only Codex and only Claude. Claude Code [2.1.325](docs/provider-qualification-20261011.md#claude-21325-single-agent-writer) and [2.1.346](docs/provider-qualification-20261011.md#claude-21346-single-agent-writer) support only the Single agent writer with Opus 5.5 at high effort in an isolated worktree. Your own project profiles still need fresh matching setup checks before they can run.
 
 Recipes and draft schedules support TRIP and the ordinary Single agent writer. The unqualified Repository research and Build and review presets, and automatic recipe execution, are retired. Historical records remain readable. Codex and Claude provider support remains available under their qualified contracts. Custom workflow editing is not available.
 
@@ -23,7 +23,11 @@ A separate read-only conversation runtime has experimental split-evidence qualif
 
 You need macOS, Git, and an installed CLI signed in to the provider you selected. A CLI is a program you run in a terminal. Rust and Deno are needed only if you [build LLMRelay from source](docs/BUILDING.md).
 
-Extract the local package, then run:
+Extract the local package and open **LLMRelay.app**. Use **Overview** to find work that needs attention. Add a repository under **Projects**, configure your agent under **Providers**, then create a task in **Tickets**. Use **Decisions** for approvals and results and **Sessions** for output, permissions and cmux access. **Open dashboard** remains available for browser access and older services.
+
+Opening the app leaves the service in its current state. For a new background installation, check the displayed data directory, choose **Install dormant service**, then **Start service**. Login startup and notifications are separate choices. See [background service and menu bar](docs/OPERATIONS.md#background-service-and-menu-bar) for instance selection, stopping the service and cmux pairing.
+
+To run the dashboard in the foreground from a terminal instead, use the packaged CLI.
 
 ```sh
 /path/to/llmrelay-0.1.0-macos/bin/llmrelay serve --port 0
@@ -37,20 +41,15 @@ Replace `/path/to` with the folder where you extracted the package. If you built
 
 Keep the terminal open. The app chooses a free local port and opens your browser with a signed-in dashboard. It does not install a background login service.
 
-For optional background use, the package also includes `LLMRelay.app`, a menu bar
-companion. Opening it leaves the service stopped until you explicitly choose
-**Install dormant service** and **Start service**. Login startup and notifications
-are separate choices. See [background service and menu bar](docs/OPERATIONS.md#background-service-and-menu-bar)
-for instance selection, durable Stop and cmux pairing.
-
 For live agent output that opens directly from the dashboard, start the app inside **cmux**, the terminal application used for those views. Another terminal can host the app too, with [manual terminal attachment](docs/OPERATIONS.md#attach-from-a-terminal).
 
 If the browser does not open, use the one-use login link printed in the terminal. Opening the dashboard's clean URL in another browser does not sign that browser in. You can also start with `serve --no-open` and use the printed link yourself.
 
 ## Find your next step
 
-Open **Workspace** to see requests waiting for you. Open **Tasks** to follow one
-task from draft through completion. For TRIP, **Approve plan** confirms the
+The [native workflow guide](docs/WORKFLOWS.md#choose-a-workflow) maps each step to the Mac sidebar. The following instructions use dashboard labels.
+
+For TRIP, **Approve plan** confirms the
 proposed work. **Allow file changes** lets the agent edit the files in that plan.
 Read the command and folder before you choose **Allow one check**. After
 verification and final review, choose **Accept result** if the work meets your
@@ -163,7 +162,7 @@ The app does not require blanket administrator access or permission to every rep
 
 Closing the browser leaves the app running. Use the task's **Pause now** or **Cancel** control when you want to stop its work, and wait for the app to confirm that its processes have stopped.
 
-For a planned app shutdown, run the same executable from another terminal:
+In the macOS app, **Quit LLMRelay** (⌘Q) stops the selected service and waits for it to exit. Close the window (⌘W) to keep work running. For a planned shutdown from another terminal, run the same executable.
 
 ```sh
 /path/to/llmrelay-0.1.0-macos/bin/llmrelay stop --drain
@@ -177,7 +176,7 @@ Controlled restart has been tested. That does not establish recovery from every 
 
 ## Find settings, logs and more help
 
-The default data directory is `~/Library/Application Support/AgenticJira`. The older name is retained to preserve existing installations. If you choose a different absolute path with `--data-dir`, use it consistently for every command for that instance.
+New installations use `~/Library/Application Support/LLMRelay/Instances/Default`. The app and CLI keep using an existing `AgenticJira` folder until you select a new instance. If installation fails because the database is incompatible, choose **Start fresh…** to create a separate empty instance. Your original folder stays intact. If you choose a different absolute path with `--data-dir`, use it consistently for every command for that instance.
 
 Use **Service details** to investigate problems. Diagnostic exports omit credentials, raw agent transcripts, repository source and native provider history. Optional [scheduled backups](docs/OPERATIONS.md#scheduled-backups-while-the-service-runs) can be enabled with `--backup-every-hours 24`; restoring a backup requires the service to be stopped.
 

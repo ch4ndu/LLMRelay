@@ -2,7 +2,16 @@
 
 [Back to README](../README.md)
 
-In the dashboard, choose **Add project**, enter a project name and the absolute path to an existing local Git repository, and submit the form. Field labels and validation explain missing values before submission; the service then validates the physical repository identity and current revision. A relink is accepted only for another path to the same physical repository and only while no attempt is active. **Validate and relink** also accepts the current path: use it after committing changes so new tasks start from the folder's current commit.
+In the Mac app, open **Projects**. Add a name and the absolute path to an
+existing local Git repository. The service checks the physical repository
+identity and current revision. Relinking requires the same physical repository
+and no active attempt. Revalidate the current path after committing changes to
+use that commit for new tasks.
+
+For Single agent, open **Providers** to configure and check the writer. For TRIP,
+continue setup in **Projects**. Sign in through each provider's normal CLI.
+The dashboard offers the same service setup through **Add project** and
+**Validate and relink**.
 
 Repositories containing Git submodules are not supported. LLMRelay refuses them
 because its reviewed snapshots cannot yet represent a submodule's revision and
@@ -135,7 +144,7 @@ starts no provider conversation and does not establish model availability,
 project permissions or coding capability. New app-wide coding-check starts are
 unavailable; authorize and verify coding access in the selected project task.
 
-For Google Antigravity, choose **Check AGY status**. On macOS with AGY 1.5.20 or 1.5.25,
+For Google Antigravity, choose **Check AGY status**. On macOS with AGY 1.5.20, 1.5.25 or 1.5.30,
 LLMRelay checks the service account's saved CLI sign-in with a session-list
 request for an empty folder. The check does not use API keys from the environment. If AGY requests authentication, open `agy` in a terminal
 as the service account, complete sign-in there, then run the check again. An
@@ -144,8 +153,10 @@ platforms show the installation result only. You can save Antigravity in project
 role settings and Single agent writer profiles. Ordinary TRIP worktree dispatch
 requires the selected role’s published project verification. For an independent Single agent writer, select `gemini-4-neon-high` with
 high effort on AGY 1.5.25, choose an isolated worktree and complete profile
-admission. Main checkout is unavailable for AGY. Both tested versions
-requested authentication when the macOS policy protected Keychain files.
+admission. Main checkout is unavailable for AGY. AGY 1.5.30 is a candidate
+for project verification across all six TRIP roles. Its independent Single agent
+writer remains disabled pending fresh and resumed evidence and release review.
+Version changes require their own verification.
 
 Folder trust belongs to AGY. If an interactive session asks you to trust a
 folder, check the displayed path and make that decision in the CLI. **Check
@@ -156,8 +167,11 @@ On the Sessions screen, **Check AGY session status** inspects the displayed
 invocation. It shows when the tool list is waiting, when the keyboard can
 be returned, and when the native hook received the task release. If AGY
 reports that a turn ended with an error while the session is still open,
-choose **View output** to read the CLI's message. For a quota limit, AGY
-may also display an estimated reset time.
+choose **View output** to read the CLI's message. Automatic guidance waits
+after a turn error. Check the actual effects before resuming. On 1.5.30,
+**Providers → Check AGY status** also requests `agy usage --json` after
+successful sign-in and shows available Gemini quota windows and local reset
+times. Quota is a snapshot. A turn error alone does not identify its cause.
 
 AGY normally saves trusted folder paths in `trustedWorkspaces` in
 `~/.gemini/antigravity-cli/settings.json`. Managed roles have read-only
@@ -166,7 +180,7 @@ If AGY reports `Failed to save settings` after you trust the folder, your
 choice applies to the running process. AGY can ask again when the same
 role resumes. A different role session has its own folder.
 
-For an interactive role on AGY 1.5.25, use the managed terminal when LLMRelay reports that it is waiting for the role tools.
+For an interactive role, use the managed terminal when LLMRelay reports that it is waiting for the role tools.
 
 1. If a welcome card says `esc to dismiss`, press Esc once. When you see
    `? for shortcuts`, you are at the command prompt.
@@ -263,11 +277,20 @@ Under **Single agent profiles and configuration**:
   after that probe recorded its evidence.
 
 The Single agent writer contracts are qualified for Codex CLI 0.162.1 and
-Claude Code 2.1.289. Exact Claude Code 2.1.325 additionally supports only
-`claude-opus-5-5` at `high` effort in an isolated worktree; Main checkout and
-six-role TRIP are not qualified for 325. See its [bounded qualification record](provider-qualification-20261011.md#claude-21325-single-agent-writer).
-Upgrading requires a fresh matching profile probe and admission; a 289 proof
-cannot authorize 325. The native qualification records describe the tested
+Claude Code 2.1.289. Claude Code [2.1.325](provider-qualification-20261011.md#claude-21325-single-agent-writer)
+and [2.1.346](provider-qualification-20261011.md#claude-21346-single-agent-writer)
+also support the writer with `claude-opus-5-5` at `high` effort in an isolated
+worktree. Neither version supports Main checkout or six-role TRIP.
+Before asking you to confirm a paid writer probe, the native app checks the
+installed CLI version and the selected model and effort with the local service.
+This check uses no model calls. If the profile is incompatible, edit it and
+repeat Local inspection. If the service cannot report profile compatibility,
+update the service first. Sign-in is reported separately.
+Codex 0.177.1 cannot disable the required realtime conversation feature.
+AGY 1.5.30 still needs reviewed evidence for fresh and resumed writer sessions.
+
+Upgrading requires a fresh matching profile probe and admission. A proof for
+an earlier version cannot authorize 2.1.346. The native qualification records describe the tested
 [Codex profile](provider-qualification-20261011.md#codex-single-agent-writer)
 and [Claude profile](provider-qualification-20261011.md#claude-single-agent-writer)
 and their evidence limits. Qualification allows the app to attempt a profile's

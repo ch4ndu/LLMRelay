@@ -14,7 +14,7 @@ use crate::roles::RoleService;
 use crate::scheduler::Scheduler;
 use crate::store::{
     json_hash, BrowserLaunchReceipt, BrowserLaunchReservation, PreparedResumeIdentity,
-    RestartAdmissionBinding, RoleResumeCapacityError, Store,
+    RestartAdmissionBinding, ResumeReceipt, RoleResumeCapacityError, Store,
 };
 use crate::supervisor::{ProcessInventory, SessionInventory, SpawnFailure, Supervisor};
 use anyhow::{anyhow, bail, Context, Result};
@@ -44,7 +44,7 @@ impl CheckedOperationRefused {
         }
     }
 
-    fn from_terminal_receipt(operation_id: &str, error: anyhow::Error) -> Self {
+    pub(crate) fn from_terminal_receipt(operation_id: &str, error: anyhow::Error) -> Self {
         Self {
             message: format!("{error:#}"),
             terminal_operation_id: Some(operation_id.to_owned()),
@@ -2725,7 +2725,7 @@ impl Application {
             )
             .and_then(browser_launch_dispatch_result);
         if let Err(error) = &result {
-            self.record_permanent_resume_rejection(session_id, error, None)?;
+            self.record_permanent_resume_rejection(session_id, None, error, None)?;
         }
         result
     }
@@ -2736,7 +2736,7 @@ impl Application {
         prompt: &str,
         service_instruction: Option<&str>,
         runtime_probe: bool,
-        browser_receipt: Option<BrowserLaunchReceipt<'_>>,
+        browser_receipt: Option<ResumeReceipt<'_>>,
     ) -> Result<BrowserLaunchDispatch> {
         if !self.dispatch_enabled() {
             bail!("service is draining; validation resume is disabled")
@@ -2746,6 +2746,10 @@ impl Application {
             crate::store::require_session_failure_stop_released(&connection, session_id)?;
         }
         let record = self.store.session_json(session_id)?;
+        let expected_epoch = browser_receipt.and_then(|receipt| receipt.expected_epoch);
+        if expected_epoch.is_some_and(|epoch| record["transcript_epoch"] != epoch) {
+            bail!("Session output changed. Refresh and select the session again.")
+        }
         let is_runtime_probe = record["validation_cell"].as_str() == Some("trip_runtime_probe");
         if is_runtime_probe && !runtime_probe {
             bail!("ordinary runtime probe sessions resume only through resume_runtime_probe")
@@ -2895,7 +2899,12 @@ impl Application {
         let reservation = match reservation {
             Ok(reservation) => reservation,
             Err(error) => {
-                self.record_permanent_resume_rejection(session_id, &error, Some(&attempted))?;
+                self.record_permanent_resume_rejection(
+                    session_id,
+                    expected_epoch,
+                    &error,
+                    Some(&attempted),
+                )?;
                 return Err(error);
             }
         };
@@ -3302,7 +3311,7 @@ impl Application {
             .resume_role_session_inner(session_id, prompt, None, true, None)
             .and_then(browser_launch_dispatch_result);
         if let Err(error) = &result {
-            self.record_permanent_resume_rejection(session_id, error, None)?;
+            self.record_permanent_resume_rejection(session_id, None, error, None)?;
         }
         result
     }
@@ -3364,9 +3373,22 @@ impl Application {
         session_id: &str,
         prompt: &str,
     ) -> Result<ValidationLaunchResult> {
+        self.resume_role_session_at_epoch(operation_id, session_id, prompt, None)
+    }
+
+    pub(crate) fn resume_role_session_at_epoch(
+        &self,
+        operation_id: &str,
+        session_id: &str,
+        prompt: &str,
+        expected_epoch: Option<&str>,
+    ) -> Result<ValidationLaunchResult> {
         self.store.require_execution_unheld("role session resume")?;
-        let request_hash =
-            json_hash(&serde_json::json!({"session_id":session_id,"prompt":prompt}))?;
+        let mut input = serde_json::json!({"session_id":session_id,"prompt":prompt});
+        if let Some(epoch) = expected_epoch {
+            input["expected_epoch"] = epoch.into();
+        }
+        let request_hash = json_hash(&input)?;
         let receipt = BrowserLaunchReceipt {
             operation_id,
             operation_kind: "role_resume",
@@ -3376,9 +3398,13 @@ impl Application {
         if let Some(existing) = self.read_browser_launch_receipt(receipt)? {
             return self.checked_browser_launch_receipt(receipt, existing);
         }
-        let result = self.resume_role_session_inner(session_id, prompt, Some(receipt), true, None);
+        let target = ResumeReceipt {
+            launch: receipt,
+            expected_epoch,
+        };
+        let result = self.resume_role_session_inner(session_id, prompt, Some(target), true, None);
         if let Err(error) = &result {
-            self.record_permanent_resume_rejection(session_id, error, None)?;
+            self.record_permanent_resume_rejection(session_id, expected_epoch, error, None)?;
         }
         self.finish_browser_launch(receipt, result)
     }
@@ -3387,7 +3413,7 @@ impl Application {
         &self,
         session_id: &str,
         prompt: &str,
-        browser_receipt: Option<BrowserLaunchReceipt<'_>>,
+        browser_receipt: Option<ResumeReceipt<'_>>,
         record_permanent_rejection: bool,
         restart_admission: Option<RestartAdmissionBinding<'_>>,
     ) -> Result<BrowserLaunchDispatch> {
@@ -3399,6 +3425,10 @@ impl Application {
             crate::store::require_session_failure_stop_released(&connection, session_id)?;
         }
         let record = self.store.session_json(session_id)?;
+        let expected_epoch = browser_receipt.and_then(|receipt| receipt.expected_epoch);
+        if expected_epoch.is_some_and(|epoch| record["transcript_epoch"] != epoch) {
+            bail!("Session output changed. Refresh and select the session again.")
+        }
         if record["validation_cell"].as_str() == Some("trip_runtime_probe") {
             bail!("ordinary runtime probe sessions resume only through resume_runtime_probe")
         }
@@ -3558,7 +3588,12 @@ impl Application {
         if native_id.is_none() {
             let error = anyhow!("native session identity is unavailable");
             if record_permanent_rejection {
-                self.record_permanent_resume_rejection(session_id, &error, Some(&attempted))?;
+                self.record_permanent_resume_rejection(
+                    session_id,
+                    expected_epoch,
+                    &error,
+                    Some(&attempted),
+                )?;
             }
             return Err(error);
         }
@@ -3597,7 +3632,12 @@ impl Application {
             Ok(reservation) => reservation,
             Err(error) => {
                 if record_permanent_rejection {
-                    self.record_permanent_resume_rejection(session_id, &error, Some(&attempted))?;
+                    self.record_permanent_resume_rejection(
+                        session_id,
+                        expected_epoch,
+                        &error,
+                        Some(&attempted),
+                    )?;
                 }
                 return Err(error);
             }
@@ -4105,10 +4145,13 @@ impl Application {
             &prompt,
             Some(&instruction),
             true,
-            browser_receipt,
+            browser_receipt.map(|launch| ResumeReceipt {
+                launch,
+                expected_epoch: None,
+            }),
         );
         if let Err(error) = &result {
-            self.record_permanent_resume_rejection(&session, error, None)?;
+            self.record_permanent_resume_rejection(&session, None, error, None)?;
         }
         let result = result?;
         if let BrowserLaunchDispatch::Existing(existing) = result {
@@ -4276,6 +4319,7 @@ impl Application {
     fn record_permanent_resume_rejection(
         &self,
         session_id: &str,
+        expected_epoch: Option<&str>,
         error: &anyhow::Error,
         attempted: Option<&PreparedResumeIdentity>,
     ) -> Result<()> {
@@ -4291,6 +4335,7 @@ impl Application {
             .map(crate::provider_compatibility::CompatibilityError::explanation);
         self.store.record_permanent_resume_rejection(
             session_id,
+            expected_epoch,
             category,
             &reason,
             attempted,
@@ -4892,7 +4937,8 @@ impl Application {
         }
         if matches!(command, HumanCommand::StopRecipeScheduleOccurrence { .. }) {
             let result = crate::workflow::execute(&self.store, command)?;
-            self.reconcile_schedule_execution_limits()?;
+            self.reconcile_schedule_execution_limits()
+                .map_err(crate::trip::outcome_unknown)?;
             return Ok(result);
         }
         if matches!(command, HumanCommand::StopFailedSession { .. }) {
@@ -4970,8 +5016,15 @@ impl Application {
                     *expected_version,
                 );
             }
-            HumanCommand::RetryGracefulStop { .. } | HumanCommand::ForceStopExactProcess { .. } => {
-                return self.execute_exact_stop_recovery(command);
+            HumanCommand::RetryGracefulStop { .. } => {
+                return self
+                    .execute_exact_stop_recovery(command, Supervisor::retry_graceful_stop_exact);
+            }
+            HumanCommand::ForceStopExactProcess { .. } => {
+                return self.execute_exact_stop_recovery(
+                    command,
+                    Supervisor::force_stop_exact_managed_process,
+                );
             }
             _ => {}
         }
@@ -5156,7 +5209,8 @@ impl Application {
                 if decision == "confirm_quiescent" {
                     if let Some(session_id) = session_id.as_deref() {
                         self.store
-                            .preserve_proven_nondelivery_recovery_detail(session_id, recovery_id)?;
+                            .preserve_proven_nondelivery_recovery_detail(session_id, recovery_id)
+                            .map_err(crate::trip::outcome_unknown)?;
                     }
                 }
             }
@@ -5168,12 +5222,17 @@ impl Application {
             self.permission_notify.notify_waiters();
         }
         if result.entity_kind == "attempt" && result.state == "rework_created" {
-            self.prepare_rework(&result.entity_id)?;
+            self.prepare_rework(&result.entity_id)
+                .map_err(crate::trip::outcome_unknown)?;
         }
         Ok(result)
     }
 
-    fn execute_exact_stop_recovery(&self, command: &HumanCommand) -> Result<OperationResult> {
+    fn execute_exact_stop_recovery(
+        &self,
+        command: &HumanCommand,
+        deliver: impl FnOnce(&Supervisor, &str) -> Result<()>,
+    ) -> Result<OperationResult> {
         let (
             operation_id,
             task_id,
@@ -5286,12 +5345,7 @@ impl Application {
             )?;
             transaction.commit()?;
         }
-        let delivery = if action == "retry_graceful_stop" {
-            self.supervisor.retry_graceful_stop_exact(session_id)
-        } else {
-            self.supervisor.force_stop_exact_managed_process(session_id)
-        };
-        let result = match delivery {
+        let result = match deliver(&self.supervisor, session_id) {
             Ok(()) => OperationResult {
                 operation_id: operation_id.to_owned(),
                 entity_kind: "session".to_owned(),
@@ -5318,13 +5372,22 @@ impl Application {
                 }),
             },
         };
+        self.finalize_exact_stop_recovery(&request_hash, result)
+            .map_err(crate::trip::outcome_unknown)
+    }
+
+    fn finalize_exact_stop_recovery(
+        &self,
+        request_hash: &str,
+        result: OperationResult,
+    ) -> Result<OperationResult> {
         let mut connection = self.store.lock()?;
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let changed = transaction.execute(
             "UPDATE operation_receipts SET result_json=?1 WHERE operation_id=?2
              AND actor_key='human_control' AND operation_kind='session_stop_recovery' AND request_hash=?3",
-            rusqlite::params![serde_json::to_string(&result)?, operation_id, request_hash],
+            rusqlite::params![serde_json::to_string(&result)?, result.operation_id, request_hash],
         )?;
         if changed != 1 {
             bail!("exact stop recovery receipt is missing or changed")
@@ -5333,7 +5396,7 @@ impl Application {
             "INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
              VALUES(?1,?2,'human','session.graceful_stop.recovery_finalized','session',?3,?4,?5)",
             rusqlite::params![
-                uuid::Uuid::new_v4().to_string(), operation_id, session_id,
+                uuid::Uuid::new_v4().to_string(), result.operation_id, result.entity_id,
                 serde_json::to_string(&result)?, Utc::now().to_rfc3339(),
             ],
         )?;
@@ -6266,6 +6329,32 @@ impl Application {
             return self.resume_single_agent_command(command);
         }
         crate::workflow::execute_workflow_command(&self.store, command)
+    }
+
+    pub(crate) fn desktop_workflow_error(
+        &self,
+        command: &crate::domain::WorkflowCommand,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        // Only the transactional commands commit all effects with the receipt.
+        // A writer resume can fail after launching a process.
+        if matches!(command, crate::domain::WorkflowCommand::ResumeRun { .. })
+            || !can_confirm_launch_preflight_refusal(&error)
+        {
+            return error;
+        }
+        let receipt = json_hash(command).and_then(|hash| {
+            self.store.operation_receipt(
+                command.operation_id(),
+                "human_control",
+                "workflow_command",
+                &hash,
+            )
+        });
+        match receipt {
+            Ok(None) => CheckedOperationRefused::new(error).into(),
+            Ok(Some(_)) | Err(_) => error,
+        }
     }
 
     /// A person's resume of a held writer, bound to the exact task version,
@@ -7591,6 +7680,11 @@ fn codex_observation_account(
     installed_version: &str,
 ) -> std::result::Result<providers::ProviderAccountObservation, String> {
     let supported = providers::codex::EXACT_CODEX_VERSION;
+    if installed_version == "codex-cli 0.177.1" {
+        return Err(format!(
+            "LLMRelay could not verify sign-in for {installed_version}. This CLI removed the realtime conversation control required for interactive roles. The reviewed interactive version is {supported}."
+        ));
+    }
     if installed_version != supported {
         return Err(format!(
             "This LLMRelay release checks only {supported}, but {installed_version} is installed. Install {supported}, or use an LLMRelay release that supports {installed_version}, then preview again."
@@ -7857,6 +7951,68 @@ impl Application {
             })
         }))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_stop_finalization_failure_keeps_the_reservation_without_redelivery() -> Result<()> {
+    let (root, app, binding, _) = crate::server::web_operation_tests::server_test_application();
+    {
+        let connection = app.store.lock()?;
+        connection.execute(
+            "UPDATE sessions SET status='recovery_required',interrupt_requested_at=updated_at
+             WHERE id=?1",
+            [&binding.session_id],
+        )?;
+        connection.execute(
+            "INSERT INTO recovery_records(id,session_id,attempt_id,state,process_identity_json,detail_json,created_at,updated_at)
+             SELECT 'stop',id,'attempt','attention_required',process_identity_json,
+                    json_object('kind','graceful_stop_deadline'),created_at,updated_at
+             FROM sessions WHERE id=?1",
+            [&binding.session_id],
+        )?;
+        connection.execute_batch(
+            "CREATE TEMP TRIGGER reject_stop_finalization BEFORE INSERT ON audit_events
+             WHEN NEW.event_code='session.graceful_stop.recovery_finalized'
+             BEGIN SELECT RAISE(ABORT,'stop finalization failed'); END;",
+        )?;
+    }
+    let stop = |process_identity| HumanCommand::RetryGracefulStop {
+        operation_id: "stop".into(),
+        task_id: "task".into(),
+        session_id: binding.session_id.clone(),
+        role_generation_id: binding.role_generation_id.clone(),
+        transcript_epoch: binding.transcript_epoch.clone(),
+        process_identity,
+        expected_version: 1,
+    };
+    let deliveries = std::cell::Cell::new(0);
+    let deliver = |_: &Supervisor, session: &str| {
+        assert_eq!(session, binding.session_id);
+        deliveries.set(deliveries.get() + 1);
+        Ok(())
+    };
+    let stale = app
+        .execute_exact_stop_recovery(&stop(serde_json::json!({})), deliver)
+        .unwrap_err();
+    assert!(stale.to_string().contains("process identity changed"));
+    assert!(!stale.is::<crate::trip::TripOutcomeUnknown>());
+    assert_eq!(deliveries.get(), 0);
+
+    let command = stop(serde_json::to_value(&binding.process)?);
+    let error = app
+        .execute_exact_stop_recovery(&command, deliver)
+        .unwrap_err();
+    assert!(error.is::<crate::trip::TripOutcomeUnknown>());
+    assert!(error.to_string().contains("stop finalization failed"));
+    assert_eq!(deliveries.get(), 1);
+    let replay = app.execute_exact_stop_recovery(&command, deliver)?;
+    assert_eq!(replay.operation_id, "stop");
+    assert_eq!(replay.state, "stop_recovery_reserved");
+    assert_eq!(deliveries.get(), 1);
+    std::fs::remove_dir(&app.paths.socket_dir)?;
+    std::fs::remove_dir_all(root)?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -30,13 +30,42 @@ first task, use the [README walkthrough](../README.md#create-a-useful-first-task
 
 ## Background service and menu bar
 
-Background use is optional. Open the packaged `LLMRelay.app` to see the selected
-instance's status, attention count and explicit controls. Opening or quitting the
-companion does not start or stop the engine. Its default data directory is
-`~/Library/Application Support/AgenticJira`; for a different instance, launch its
-executable with `--data-dir /absolute/path`. Every action and notification is
-bound to that canonical directory. Inspect the directory shown in the menu
-before installing or starting it.
+Open the packaged `LLMRelay.app` to manage one instance. New installations use
+`~/Library/Application Support/LLMRelay/Instances/Default`. To select another
+instance, launch the app executable with `--data-dir /absolute/path`. Verify
+the path before installing or starting the service.
+
+In **Overview**, search tasks, check **Needs attention** or select **Running**
+to see sessions, including conversations. Overview descriptions are limited to
+8,192 characters and the overview response to 8 MiB. Use the sidebar to open
+the full work area. Native service requests and responses are bounded at 1 MiB
+and 16 MiB respectively, including framing. If a view fails, refresh and check
+service status. Use **Open dashboard** for larger views or older services.
+Drain work before replacing a running service.
+
+If the app shows **Unconfirmed request**, refresh and inspect the affected
+item before submitting more work. Where offered, check the conversation
+receipt, reconcile provider checks or review and resend the exact saved
+request. The app never retries a change automatically. After a service restart,
+inspect the current state manually. **Remove saved request…** clears the local
+record only. It cannot undo work or establish that the service refused it.
+
+In **Conversations**, use **Check request status** after a lost response.
+If a setup receipt is missing, **Retry saved setup request** checks again
+before resending the same request. **Reconcile process state** checks for
+process exit while keeping the original request. If the service confirms
+that the conversation is history only and its reservation has been released,
+**Retain uncertainty and allow separate work** saves the request and receipt
+privately. This leaves the original delivery unresolved and lets you start
+a separate conversation.
+
+Use **⌘F** in **Overview** to search and **⌘R** to refresh. Hiding, minimizing
+or closing the window keeps an unsaved ticket draft in memory. If the running
+service changes, copy the text before discarding the detached draft. Closing the
+window with **⌘W** leaves the menu bar available. Choose **Show workspace**
+(**⌘1**) or click the Dock icon to reopen it. The app checks status every
+five seconds after a successful check and backs off after failures. Background
+checks keep unchanged workspace controls in place.
 
 Choose **Install dormant service**, then **Start service** when ready. Installation
 copies the executable into an owned per-user installation and does not launch
@@ -44,7 +73,19 @@ agents. **Enable start at login** affects future login only; it does not start
 current work. **Stop service and drain work** records stopped intent before drain,
 so a deliberate Stop stays stopped at the next login until you explicitly Start
 again. Disabling login startup does not stop a currently running instance.
-**Quit companion (leave service running)** closes only the menu app.
+**Quit LLMRelay** (⌘Q) drains active work on the selected instance and waits
+for the host to stop. This also applies to a host started from a terminal.
+If the stop cannot be confirmed, choose **Keep open** to check its status.
+**Quit app only** leaves the service state uncertain.
+
+If installation fails, check the error shown in the workspace. Installation
+accepts current and supported older databases without upgrading them. When a
+database is incompatible, use a compatible build to access its history or choose
+**Start fresh…** and confirm **Create new instance**. The app displays both paths
+before creating a separate private folder. The old instance stays intact.
+The app and CLI remember the new default. Choose **Install dormant service**,
+then **Start service** in the new instance. Use `--data-dir` to return to the
+original folder. Finish pending installation or login changes before switching.
 
 If a login change is interrupted, status shows the current effective startup
 setting and the unfinished Enable or Disable operation separately. Use **Finish
@@ -60,6 +101,7 @@ Equivalent terminal controls use the same explicit instance directory:
 llmrelay service --data-dir /absolute/path install
 llmrelay service --data-dir /absolute/path start
 llmrelay service --data-dir /absolute/path status
+llmrelay service --data-dir /absolute/path workspace
 llmrelay service --data-dir /absolute/path login enable
 llmrelay service --data-dir /absolute/path dashboard
 llmrelay service --data-dir /absolute/path stop
@@ -100,13 +142,9 @@ Choose **Enable notifications…** to request macOS notification permission.
 Notifications contain generic attention text, without task titles or transcripts.
 The current attention list establishes a quiet baseline. New supported attention
 episodes can notify; unsupported or ambiguous episodes remain in the count.
-Clicking a notification revalidates its exact instance and episode before opening
-the current dashboard item. It never approves, resumes or executes work. Changed
-episodes open the dashboard with an explanation instead of selecting a replacement.
-Navigation metadata stays in memory through a failed initial sign-in or state
-read, after the URL fragment is removed. A successful state load or explicit
-refresh can retry validation; opening still requires the current authenticated
-snapshot and exact episode.
+Clicking a notification opens the native workspace and checks the instance,
+episode and current target. If that item has changed, review the current list.
+Opening a notification never approves, resumes or executes work.
 
 The companion persists notification attempts and checks pending/delivered macOS
 requests after restart. An uncertain delivery is suppressed; a confirmed failure
@@ -205,7 +243,7 @@ The optional menu companion can send native notifications after you explicitly
 enable them. The dashboard attention rail remains the authoritative list; see
 [background service and menu bar](#background-service-and-menu-bar).
 
-The default macOS data directory is `~/Library/Application Support/AgenticJira`. An explicit data directory must be absolute and must be reused for every command targeting that instance.
+The default macOS data directory on a clean installation is `~/Library/Application Support/LLMRelay/Instances/Default`. An explicit data directory must be absolute and must be reused for every command targeting that instance.
 
 ```sh
 llmrelay serve --data-dir "$PWD/.local/my-agenticjira" --port 0
@@ -456,7 +494,7 @@ If the dashboard reports **browser session required**, use the authenticated bro
 
 ## Existing installation compatibility
 
-`llmrelay` is the primary executable and package name. Packages also include `bin/agenticjira` as a legacy executable alias. Both run the same implementation and use the existing default data directory, `~/Library/Application Support/AgenticJira`, plus the existing database, logs, environment variables, socket identities, browser-storage keys, hooks, and persisted policy identifiers. Existing users do not move or reset data. The repository itself also remains at `/Users/murali/Private/GitHub/AgenticJira`.
+`llmrelay` is the primary executable and package name. Packages also include `bin/agenticjira` as a legacy executable alias. Both use the same instance selection. An explicit `--data-dir` takes precedence over a saved fresh instance. Without either, LLMRelay uses the existing `~/Library/Application Support/AgenticJira` folder if the new Default folder does not exist. This preserves path-bound installations, sockets, logs and recovery points. The repository itself also remains at `/Users/murali/Private/GitHub/AgenticJira`.
 
 ## Recovery actions and bounded waits
 
@@ -732,8 +770,8 @@ reuse old qualification evidence to bypass these checks.
 ## Database restore points
 
 The database commands operate on the instance selected by `--data-dir` and never
-migrate it. Inspect, check and manual backup require current schema 43. Verify
-and restore accept schema 43 and the supported prior schemas 31–42, requiring the
+migrate it. Inspect, check and manual backup require current schema 53. Verify
+and restore accept schema 53 and the supported prior schemas 31–52, requiring the
 manifest version to match the actual SQLite version. Unknown versions are refused.
 
 Service start holds the exclusive instance lock, reconciles an interrupted
@@ -744,7 +782,7 @@ the default backup directory. It checks migration space again after publication.
 A failed preflight or backup prevents migration. Missing and already-current
 databases do not require this extra snapshot.
 
-Supported schemas 31–42 then upgrade to 43 through the existing migration
+Supported schemas 31–52 then upgrade to 53 through the existing migration
 transactions. Each failed migration rolls back its own transaction; earlier
 successful steps may remain committed. The failure identifies the verified
 restore point and offline recovery command. Startup never automatically restores
@@ -796,7 +834,7 @@ at the same path keeps that identity. Moving or copying an instance to another
 canonical path starts a separate retention group and preserves its earlier points.
 Within each group, retention always preserves the newest verified restore point
 and the newest verified point for each supported
-prior schema 31–36. These bounded schema anchors survive the ordinary limits so
+prior schema 31–52. These bounded schema anchors survive the ordinary limits so
 retries after a partial upgrade cannot erase the earlier recovery point. If
 protected points alone exceed a limit, they remain; later capacity checks may
 refuse another backup or upgrade. Unrecognized or unverified content, incomplete
@@ -874,7 +912,7 @@ permission rules and automatic resume authority are invalidated. The dashboard
 may be available for inspection and safe recovery, but execution remains fenced.
 Restoring an older snapshot first installs its original schema and commits this
 hold. A later service start makes a new verified snapshot and attempts the
-supported forward upgrade while retaining the hold. This build serves schema 43;
+supported forward upgrade while retaining the hold. This build serves schema 53;
 a persistent migration defect still requires a corrected build or operator
 repair. Restoring the data does not promise that a failing migration will succeed
 or launch a compatible older executable.

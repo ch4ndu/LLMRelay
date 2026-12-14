@@ -1387,13 +1387,19 @@ export interface WorkflowCommandResult {
   detail: Record<string, unknown>;
 }
 export type ValidationProvider = "codex" | "claude";
+export interface GeminiQuotaWindow {
+  window: "weekly" | "5h";
+  remaining_fraction: number;
+  reset_time?: string;
+}
 export type AgyInstallation =
   | { state: "unavailable" | "inspection_failed" }
   | {
     state: "installed";
     version: string;
-    runtime: "managed_sign_in_blocked_in_qualification" | "interactive_role_tools_observed" | "unqualified";
+    runtime: "managed_sign_in_blocked_in_qualification" | "interactive_role_tools_observed" | "interactive_candidate" | "unqualified";
     sign_in: "unchecked" | "cli_available" | "authentication_required" | "undetermined";
+    gemini_quota?: GeminiQuotaWindow[];
   };
 export interface ProviderValidationSelection {
   provider: ValidationProvider;
@@ -1410,6 +1416,7 @@ export interface ProviderInstallation {
   account_identity: string | null;
   authentication: string | null;
   model_calls_disabled_reason: string | null;
+  writer_unavailable_reason?: string | null;
   guidance: string | null;
 }
 export interface ProviderCheckPreview {
@@ -1423,6 +1430,7 @@ export interface ProviderCheckPreview {
   proof_expires_at: string | null;
   /** Advisory only; never decides whether a check runs. */
   model_listed: boolean | null;
+  writer_profile_issue?: string | null;
 }
 export interface ProviderValidationPreview {
   preview_hash: string;

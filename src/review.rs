@@ -287,17 +287,38 @@ impl ReviewService {
         if !["plan", "candidate", "checkpoint", "accepted"].contains(&kind) {
             bail!("unsupported snapshot kind")
         }
-        let freeze_id = self.reserve_freeze(attempt_id, kind)?;
-        match self.freeze_reserved(attempt_id, kind, &freeze_id) {
-            Ok(value) => Ok(value),
-            Err(error) => {
+        self.freeze_with_source(attempt_id, kind, None)
+    }
+
+    pub(crate) fn freeze_checkpoint(
+        &self,
+        attempt_id: &str,
+        expected_generation_id: &str,
+    ) -> Result<serde_json::Value> {
+        self.freeze_with_source(attempt_id, "checkpoint", Some(expected_generation_id))
+    }
+
+    fn freeze_with_source(
+        &self,
+        attempt_id: &str,
+        kind: &str,
+        expected_generation_id: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let freeze_id = self.reserve_freeze(attempt_id, kind, expected_generation_id)?;
+        let result = self
+            .freeze_reserved(attempt_id, kind, &freeze_id, expected_generation_id)
+            .or_else(|error| {
                 let connection = self.store.lock()?;
                 connection.execute(
                     "UPDATE freeze_intents SET state='abandoned',error=?1,updated_at=?2 WHERE id=?3 AND state IN ('reserved','capturing')",
                     params![format!("{error:#}"), Utc::now().to_rfc3339(), freeze_id],
                 )?;
                 Err(error)
-            }
+            });
+        if expected_generation_id.is_some() {
+            result.map_err(crate::trip::outcome_unknown)
+        } else {
+            result
         }
     }
 
@@ -491,7 +512,12 @@ impl ReviewService {
         }))
     }
 
-    fn reserve_freeze(&self, attempt_id: &str, kind: &str) -> Result<String> {
+    fn reserve_freeze(
+        &self,
+        attempt_id: &str,
+        kind: &str,
+        expected_generation_id: Option<&str>,
+    ) -> Result<String> {
         let mut connection = self.store.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let active_writer: bool =
@@ -510,6 +536,11 @@ impl ReviewService {
         if kind != "accepted" && source_generation.is_none() {
             bail!("snapshot kind {kind} lacks a current quiescent source generation")
         }
+        if let Some(expected) = expected_generation_id {
+            if expected.trim().is_empty() || source_generation.as_deref() != Some(expected) {
+                bail!("The checkpoint implementer changed. Refresh and review the source again.")
+            }
+        }
         let id = uuid::Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
         transaction.execute("INSERT INTO freeze_intents(id,attempt_id,kind,source_role_generation_id,state,created_at,updated_at) VALUES(?1,?2,?3,?4,'capturing',?5,?5)",params![id,attempt_id,kind,source_generation,now])?;
@@ -522,6 +553,7 @@ impl ReviewService {
         attempt_id: &str,
         kind: &str,
         freeze_id: &str,
+        expected_generation_id: Option<&str>,
     ) -> Result<serde_json::Value> {
         let (workspace_path, repository_path, repository_identity, attempt_base, active_writer): (
             String,
@@ -753,10 +785,56 @@ impl ReviewService {
         {
             bail!("freeze intent changed before snapshot publication")
         }
+        if let Some(expected) = expected_generation_id {
+            let result = Self::checkpoint_result(
+                &transaction,
+                freeze_id,
+                &persisted_id,
+                &hash,
+                attempt_id,
+                expected,
+            )?;
+            transaction.commit()?;
+            return Ok(result);
+        }
         transaction.commit()?;
         Ok(
             serde_json::json!({"snapshot_id":persisted_id,"kind":kind,"manifest_hash":hash,"manifest":manifest}),
         )
+    }
+
+    fn checkpoint_result(
+        connection: &Connection,
+        freeze_id: &str,
+        snapshot_id: &str,
+        manifest_hash: &str,
+        attempt_id: &str,
+        expected_generation_id: &str,
+    ) -> Result<serde_json::Value> {
+        // Snapshot deduplication keys omit the source generation.
+        let bound: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM freeze_intents f
+             JOIN snapshots s ON s.id=f.result_snapshot_id AND s.attempt_id=f.attempt_id
+               AND s.kind=f.kind AND s.source_role_generation_id=f.source_role_generation_id
+             WHERE f.id=?1 AND f.state='complete' AND s.complete=1 AND s.kind='checkpoint'
+               AND s.id=?2 AND s.manifest_hash=?3 AND s.attempt_id=?4
+               AND s.source_role_generation_id=?5)",
+            params![
+                freeze_id,
+                snapshot_id,
+                manifest_hash,
+                attempt_id,
+                expected_generation_id
+            ],
+            |row| row.get(0),
+        )?;
+        if !bound {
+            bail!("The stored checkpoint does not match the reviewed implementer and attempt")
+        }
+        Ok(serde_json::json!({
+            "snapshot_id":snapshot_id, "manifest_hash":manifest_hash, "kind":"checkpoint",
+            "attempt_id":attempt_id, "source_role_generation_id":expected_generation_id,
+        }))
     }
 
     pub fn verify(&self, snapshot_id: &str) -> Result<bool> {
@@ -1905,5 +1983,95 @@ pub(crate) fn hold_final_repair_recheck(
             now
         ],
     )?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_checkpoint_requires_the_reviewed_quiescent_source_and_stored_snapshot() -> Result<()> {
+    use crate::server::web_operation_tests::{seed_binding, server_test_application};
+
+    let (root, app, _, _) = server_test_application();
+    let previous = seed_binding(&app, "implementer", 3, "previous");
+    let writer = seed_binding(&app, "implementer", 4, "writer");
+    let generation = writer.role_generation_id.as_str();
+    app.store.lock()?.execute(
+        "INSERT INTO role_settings(id,task_id,role,revision,config_json,effective_generation_id,created_at)
+         VALUES('writer','task','implementer',1,'{}',?1,'now')",
+        [generation],
+    )?;
+    let reserve = |source: &str| {
+        app.reviews
+            .reserve_freeze("attempt", "checkpoint", Some(source))
+    };
+    let busy = reserve(generation).unwrap_err();
+    assert!(busy.to_string().contains("writer is active"));
+    {
+        let connection = app.store.lock()?;
+        connection.execute_batch(
+            "UPDATE role_generations SET status='exited' WHERE role='implementer';
+             UPDATE sessions SET status='exited',exit_json=json_object('process_group_quiescent',0)
+             WHERE role_generation_id IN (SELECT id FROM role_generations WHERE role='implementer');",
+        )?;
+    }
+    let unresolved = reserve(generation).unwrap_err();
+    assert!(unresolved.to_string().contains("quiescent source"));
+    app.store.lock()?.execute(
+        "UPDATE sessions SET exit_json=json_object('process_group_quiescent',1)
+         WHERE id IN (?1,?2)",
+        params![writer.session_id, previous.session_id],
+    )?;
+    let stale = app
+        .reviews
+        .freeze_checkpoint("attempt", &previous.role_generation_id)
+        .unwrap_err();
+    assert!(stale.to_string().contains("implementer changed"));
+    assert_eq!(
+        app.store
+            .lock()?
+            .query_row("SELECT count(*) FROM freeze_intents", [], |row| {
+                row.get::<_, i64>(0)
+            })?,
+        0
+    );
+
+    let freeze_id = reserve(generation)?;
+    {
+        let connection = app.store.lock()?;
+        connection.execute(
+            "INSERT INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,
+                                   complete,created_at,source_role_generation_id)
+             VALUES('snapshot','attempt','checkpoint','base','hash','{}',1,'now',?1)",
+            [&previous.role_generation_id],
+        )?;
+        connection.execute(
+            "UPDATE freeze_intents SET state='complete',result_snapshot_id='snapshot' WHERE id=?1",
+            [&freeze_id],
+        )?;
+        let result = || {
+            ReviewService::checkpoint_result(
+                &connection,
+                &freeze_id,
+                "snapshot",
+                "hash",
+                "attempt",
+                generation,
+            )
+        };
+        assert!(result().is_err());
+        connection.execute(
+            "UPDATE snapshots SET source_role_generation_id=?1 WHERE id='snapshot'",
+            [generation],
+        )?;
+        assert_eq!(
+            result()?,
+            serde_json::json!({
+                "snapshot_id":"snapshot","manifest_hash":"hash","kind":"checkpoint",
+                "attempt_id":"attempt","source_role_generation_id":generation
+            })
+        );
+    }
+    std::fs::remove_dir(&app.paths.socket_dir)?;
+    std::fs::remove_dir_all(root)?;
     Ok(())
 }

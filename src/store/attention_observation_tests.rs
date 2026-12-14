@@ -431,6 +431,25 @@ fn agy_release_and_native_acceptance_are_distinct_and_bound_to_the_current_epoch
         supervisor.inspect_agy_startup("s", &epoch, None)?,
         "native_turn_error"
     );
+    assert_ne!(
+        fixture.scalar::<String>("SELECT readiness_state FROM sessions WHERE id='s'"),
+        "idle_candidate"
+    );
+    fixture.execute(
+        "INSERT INTO guidance_messages(id,attempt_id,role_generation_id,body,state,
+        created_at,written_at,delivery_session_id,delivery_transcript_epoch)
+        VALUES('note','a','g','continue review','written_awaiting_submit','now','now','s','e')",
+    );
+    let state = || fixture.scalar::<String>("SELECT state FROM guidance_messages WHERE id='note'");
+    payload["lastUserInput"] = "continue review".into();
+    store.record_agy_hook(&bound, &peer, &payload, true, None, true, None)?;
+    assert_eq!(state(), "written_awaiting_submit");
+    payload["invocationNum"] = 0.into();
+    store.record_agy_hook(&bound, &peer, &payload, false, None, false, None)?;
+    assert_eq!(state(), "written_awaiting_submit");
+    store.record_agy_hook(&bound, &peer, &payload, true, None, true, None)?;
+    assert_eq!(state(), "submitted");
+    assert_eq!(accepted()?, 1);
     store.record_agy_hook(&bound, &peer, &payload, true, None, true, None)?;
     assert_ne!(
         supervisor.inspect_agy_startup("s", &epoch, None)?,

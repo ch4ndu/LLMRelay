@@ -12,6 +12,10 @@ use std::{
 
 pub(crate) const INTERACTIVE_VERSION: &str = "1.5.25";
 
+pub(crate) fn supports_interactive(version: &str) -> bool {
+    matches!(version, INTERACTIVE_VERSION | "1.5.30")
+}
+
 #[derive(Debug, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum Installation {
@@ -21,6 +25,8 @@ pub(crate) enum Installation {
         version: String,
         runtime: Runtime,
         sign_in: SignIn,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        gemini_quota: Vec<QuotaWindow>,
     },
 }
 
@@ -29,6 +35,7 @@ pub(crate) enum Installation {
 pub(crate) enum Runtime {
     ManagedSignInBlockedInQualification,
     InteractiveRoleToolsObserved,
+    InteractiveCandidate,
     Unqualified,
 }
 
@@ -45,14 +52,80 @@ pub(crate) fn inspect() -> Installation {
     let mut installation = inspect_command(Command::new("agy"));
     if let Installation::Installed {
         runtime:
-            Runtime::ManagedSignInBlockedInQualification | Runtime::InteractiveRoleToolsObserved,
+            Runtime::ManagedSignInBlockedInQualification
+            | Runtime::InteractiveRoleToolsObserved
+            | Runtime::InteractiveCandidate,
         sign_in,
+        gemini_quota,
         version,
     } = &mut installation
     {
         *sign_in = check_sign_in(version).unwrap_or(SignIn::Undetermined);
+        if version == "1.5.30" && *sign_in == SignIn::CliAvailable {
+            *gemini_quota = inspect_usage().unwrap_or_default();
+        }
     }
     installation
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct QuotaWindow {
+    window: &'static str,
+    remaining_fraction: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reset_time: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+fn inspect_usage() -> Option<Vec<QuotaWindow>> {
+    let executable = super::locate_provider_executable(crate::domain::Provider::Agy).ok()?;
+    let (status, bytes) = bounded_inspection(
+        Command::new(executable)
+            .env_clear()
+            .env("HOME", std::env::var_os("HOME")?)
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .current_dir("/")
+            .args(["usage", "--json"]),
+        "inspect AGY quota",
+        Duration::from_secs(4),
+    )
+    .ok()?;
+    if !status.success() {
+        return None;
+    }
+    gemini_windows(&serde_json::from_slice(&bytes).ok()?)
+}
+
+// Only return known Gemini windows. Never forward account or error text.
+fn gemini_windows(reply: &Value) -> Option<Vec<QuotaWindow>> {
+    if reply["status"] != "SUCCESS" || reply["command"]["name"] != "usage" {
+        return None;
+    }
+    let mut windows = Vec::new();
+    for group in reply["command"]["data"]["groups"].as_array()? {
+        if group["name"] != "Gemini Models" {
+            continue;
+        }
+        for bucket in group["buckets"].as_array()? {
+            let window = match (bucket["id"].as_str(), bucket["window"].as_str()) {
+                (Some("gemini-weekly"), Some("weekly")) => "weekly",
+                (Some("gemini-5h"), Some("5h")) => "5h",
+                _ => continue,
+            };
+            let remaining_fraction = bucket["remaining_fraction"].as_f64()?;
+            if !(0.0..=1.0).contains(&remaining_fraction)
+                || windows.iter().any(|q: &QuotaWindow| q.window == window)
+            {
+                return None;
+            }
+            windows.push(QuotaWindow {
+                window,
+                remaining_fraction,
+                // AGY can omit a reset even when it reports the remaining quota.
+                reset_time: bucket["reset_time"].as_str().and_then(|s| s.parse().ok()),
+            });
+        }
+    }
+    Some(windows)
 }
 
 fn inspect_command(mut command: Command) -> Installation {
@@ -86,12 +159,14 @@ fn inspect_command(mut command: Command) -> Installation {
     let runtime = match (cfg!(target_os = "macos"), version) {
         (true, "1.5.20") => Runtime::ManagedSignInBlockedInQualification,
         (true, INTERACTIVE_VERSION) => Runtime::InteractiveRoleToolsObserved,
+        (true, v) if supports_interactive(v) => Runtime::InteractiveCandidate,
         _ => Runtime::Unqualified,
     };
     Installation::Installed {
         version: version.to_owned(),
         runtime,
         sign_in: SignIn::Unchecked,
+        gemini_quota: Vec::new(),
     }
 }
 
@@ -280,6 +355,7 @@ fn inspect_exchange(
 }
 
 pub(crate) fn reserve_conversation(
+    version: &str,
     executable: &Path,
     workspace: &Path,
     scratch: &Path,
@@ -307,8 +383,9 @@ pub(crate) fn reserve_conversation(
         ])
         .arg(scratch.join("reserve.log"));
     let workspace = workspace.to_owned();
+    let version = version.to_owned();
     acp_exchange(&mut command,move |input,output| {
-        with_acp(input,output,INTERACTIVE_VERSION,|request| {
+        with_acp(input,output,&version,|request| {
             let reply=request(2,"session/new",json!({"cwd":workspace,"mcpServers":[]}))?;
             let id=uuid::Uuid::parse_str(reply["result"]["sessionId"].as_str()?).ok()?.to_string();
             request(3,"session/close",json!({"sessionId":id}))?.get("result")?;
@@ -322,14 +399,16 @@ pub(crate) fn single_agent_native(
     installation: &super::ProviderInstallation,
 ) -> anyhow::Result<super::SingleAgentNative> {
     anyhow::ensure!(
-        cfg!(target_os = "macos") && installation.executable_version == INTERACTIVE_VERSION,
+        cfg!(target_os = "macos") && supports_interactive(&installation.executable_version),
         "AGY writer qualification requires the exact supported macOS CLI"
     );
     anyhow::ensure!(request.checkout_scope.is_none(), "AGY Single agent writers require an isolated worktree. Choose Isolated worktree for this task.");
-    anyhow::ensure!(
-        request.model == "gemini-4-neon-high" && request.effort == "high",
-        "The AGY 1.5.25 Single agent writer requires gemini-4-neon-high with high effort."
-    );
+    super::require_writer_selection(
+        crate::domain::Provider::Agy,
+        &installation.executable_version,
+        request.model,
+        request.effort,
+    )?;
     let scope = super::single_agent_read_scope(request)?;
     let mut arguments = vec![
         "--sandbox".into(),
@@ -385,6 +464,41 @@ pub(crate) fn single_agent_native(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_quota_preserves_exhausted_week_when_short_window_has_no_reset() {
+        let reply = json!({"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+            {"name":"Gemini Models","buckets":[
+                {"id":"gemini-weekly","window":"weekly","remaining_fraction":0,"reset_time":"2026-12-12T22:16:16Z"},
+                {"id":"gemini-5h","window":"5h","remaining_fraction":0.98993}
+            ]}
+        ]}}});
+        assert_eq!(
+            json!(gemini_windows(&reply).unwrap()),
+            json!([
+                {"window":"weekly","remaining_fraction":0.0,"reset_time":"2026-12-12T22:16:16Z"},
+                {"window":"5h","remaining_fraction":0.98993}
+            ])
+        );
+    }
+
+    #[test]
+    fn agy_quota_only_exposes_known_valid_gemini_windows() {
+        let mut reply = json!({"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+            {"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly",
+                "remaining_fraction":0.009,"reset_time":"2026-12-12T22:16:16Z","account":"private"},
+                {"id":"other","window":"5h"}]}
+        ]}}});
+        assert_eq!(
+            json!(gemini_windows(&reply).unwrap()),
+            json!([{"window":"weekly",
+            "remaining_fraction":0.009,"reset_time":"2026-12-12T22:16:16Z"}])
+        );
+        reply["command"]["data"]["groups"][0]["buckets"][0]["remaining_fraction"] = json!(1.2);
+        assert!(gemini_windows(&reply).is_none());
+        reply["status"] = "ERROR".into();
+        assert!(gemini_windows(&reply).is_none());
+    }
 
     #[test]
     fn agy_account_feedback_requires_a_correlated_response_to_session_list() {
@@ -474,20 +588,24 @@ mod tests {
             Installation::Installed {
                 version: "1.5.21".into(),
                 runtime: Runtime::Unqualified,
-                sign_in: SignIn::Unchecked
+                sign_in: SignIn::Unchecked,
+                gemini_quota: Vec::new(),
             }
         );
         #[cfg(target_os = "macos")]
         for (version, runtime) in [
             ("1.5.20", Runtime::ManagedSignInBlockedInQualification),
             ("1.5.25", Runtime::InteractiveRoleToolsObserved),
+            ("1.5.30", Runtime::InteractiveCandidate),
+            ("1.5.31", Runtime::Unqualified),
         ] {
             assert_eq!(
                 fixture(&format!("echo {version}")),
                 Installation::Installed {
                     version: version.into(),
                     runtime,
-                    sign_in: SignIn::Unchecked
+                    sign_in: SignIn::Unchecked,
+                    gemini_quota: Vec::new(),
                 }
             );
         }

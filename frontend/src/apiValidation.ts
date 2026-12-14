@@ -362,6 +362,8 @@ const providerCheckStates = [
 const isNonNegativeInteger = (value: unknown) =>
   Number.isSafeInteger(value) && Number(value) >= 0;
 const providerInstallationIsCurrent = (value: unknown) =>
+  (field(value, "writer_unavailable_reason") === undefined ||
+    hasNullableString(value, "writer_unavailable_reason")) &&
   validationProviders.includes(String(field(value, "provider"))) &&
   typeof field(value, "ready") === "boolean" &&
   [
@@ -382,6 +384,8 @@ const providerCheckPreviewIsCurrent = (value: unknown) => {
     isNonNegativeInteger(field(value, "ordinal")) &&
     hasNullableString(value, "proof_observed_at") &&
     hasNullableString(value, "proof_expires_at") &&
+    (field(value, "writer_profile_issue") === undefined ||
+      hasNullableString(value, "writer_profile_issue")) &&
     (listed === null || typeof listed === "boolean");
 };
 export const providerValidationPreviewIsCurrent = (

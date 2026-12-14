@@ -4,6 +4,17 @@
 
 ## Choose a workflow
 
+In the Mac app, select a project and create or open a task in **Tickets**.
+Follow the run in **Sessions**, respond to questions and review the work in
+**Decisions**, then inspect the record in **History**. Approving a plan,
+authorizing implementation and accepting the result are separate decisions.
+**Conversations** can supply a source-linked draft. **Automation** manages
+knowledge, recipes and schedules. Use **Diagnostics** to inspect recovery
+options. For lost responses, see [request recovery](OPERATIONS.md#background-service-and-menu-bar).
+
+The detailed dashboard instructions below also apply to the service behind the Mac app.
+Control names and page locations can differ.
+
 | Workflow | What you do | What the app adds |
 | --- | --- | --- |
 | Single agent | Describe a task, select one agent, review its result. | A working copy, saved progress, optional checks and a final acceptance step. |

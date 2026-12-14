@@ -21,7 +21,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 
 // Bounds apply to JSON payload bytes; the newline is framing.
-const MAX_CONTROL_REQUEST_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_CONTROL_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_CONTROL_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 // Healthy attachment polling occurs every 50 ms. This deadline leaves ample
 // scheduling room while ensuring a silent authenticated peer cannot retain a
@@ -48,10 +48,25 @@ where
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopRequest {
+    pub(crate) incarnation: String,
+    pub(crate) method: String,
+    pub(crate) path: String,
+    #[serde(default)]
+    pub(crate) body: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ControlRequest {
     Status,
     AttentionSnapshot,
+    DesktopWorkspace,
+    Desktop {
+        instance_key: String,
+        request: DesktopRequest,
+    },
     OpenDashboard {
         activation: Option<crate::domain::DesktopActivation>,
     },
@@ -317,6 +332,32 @@ impl ControlConnection {
     }
 
     pub async fn connect_for_kind(socket: &Path, kind: ClientKind) -> Result<Self> {
+        Self::negotiate(socket, kind, None).await
+    }
+
+    pub(crate) async fn connect_desktop(
+        socket: &Path,
+        instance_key: &str,
+        incarnation: &str,
+    ) -> Result<Self> {
+        Self::negotiate(
+            socket,
+            ClientKind::HumanCli,
+            Some((instance_key, incarnation)),
+        )
+        .await
+    }
+
+    async fn negotiate(
+        socket: &Path,
+        kind: ClientKind,
+        desktop: Option<(&str, &str)>,
+    ) -> Result<Self> {
+        let required = if desktop.is_some() {
+            protocol::DESKTOP_FEATURES
+        } else {
+            kind.features()
+        };
         let stream = UnixStream::connect(socket)
             .await
             .with_context(|| format!("connect to {}", socket.display()))?;
@@ -328,8 +369,7 @@ impl ControlConnection {
             declaration: Declaration {
                 generation: protocol::GENERATION,
                 client_kind: kind,
-                required_features: kind
-                    .features()
+                required_features: required
                     .iter()
                     .map(|feature| (*feature).to_owned())
                     .collect(),
@@ -395,8 +435,7 @@ impl ControlConnection {
             || !version.is_some_and(|value| !value.is_empty())
             || !features.is_some_and(|values| {
                 values.iter().all(serde_json::Value::is_string)
-                    && kind
-                        .features()
+                    && required
                         .iter()
                         .all(|required| values.iter().any(|value| value.as_str() == Some(required)))
             })
@@ -405,6 +444,13 @@ impl ControlConnection {
                 "The service returned an incompatible protocol descriptor. {}",
                 protocol::GUIDANCE
             );
+        }
+        if let Some((key, boot)) = desktop {
+            if response["instance_key"] != key || response["incarnation"] != boot {
+                bail!(
+                    "The selected instance or service changed. No desktop request was dispatched."
+                )
+            }
         }
         Ok(Self {
             instance_id: instance_id.to_owned(),
@@ -464,7 +510,12 @@ impl ControlConnection {
     }
 
     async fn request_raw(&mut self, request: &ControlRequest) -> Result<ControlResponse> {
-        let encoded = serde_json::to_vec(request)?;
+        let encoded = if matches!(request, ControlRequest::Desktop { .. }) {
+            let request = request.clone();
+            tokio::task::spawn_blocking(move || serde_json::to_vec(&request)).await??
+        } else {
+            serde_json::to_vec(request)?
+        };
         if encoded.len() > MAX_CONTROL_REQUEST_BYTES {
             bail!("control request exceeds the 1 MiB message limit")
         }
@@ -489,6 +540,16 @@ impl ControlConnection {
         else {
             bail!("control connection closed before its response")
         };
+        if matches!(request, ControlRequest::DesktopWorkspace) {
+            return tokio::task::spawn_blocking(move || decode_workspace_response(&line))
+                .await
+                .context("join workspace response decoding")?;
+        }
+        if matches!(request, ControlRequest::Desktop { .. }) {
+            return tokio::task::spawn_blocking(move || serde_json::from_slice(&line))
+                .await?
+                .context("decode desktop response");
+        }
         Ok(serde_json::from_slice(&line)?)
     }
 
@@ -503,6 +564,16 @@ impl ControlConnection {
         }
         Ok(response)
     }
+}
+
+fn decode_workspace_response(line: &[u8]) -> Result<ControlResponse> {
+    let response: ControlResponse =
+        serde_json::from_slice(line).context("decode workspace response")?;
+    // Earlier native_companion_v1 services reject unknown request kinds and close the socket.
+    if !response.ok && response.error.as_deref() == Some("malformed control request") {
+        bail!("This service does not support the native workspace. Open the dashboard until the service is updated.")
+    }
+    Ok(response)
 }
 
 struct ConnectionAttachment {
@@ -539,6 +610,45 @@ fn release_attachment_lease(app: &Application, binding: &AttachmentBinding, leas
 }
 
 impl ConnectionState {
+    fn admit_request(&self, negotiated: &Declaration, request: &ControlRequest) -> Result<()> {
+        if !control_request_allowed(negotiated.client_kind, request) {
+            bail!("Attachment clients may only use attachment requests")
+        }
+        if matches!(
+            request,
+            ControlRequest::AttentionSnapshot
+                | ControlRequest::DesktopWorkspace
+                | ControlRequest::Desktop { .. }
+                | ControlRequest::OpenDashboard { .. }
+                | ControlRequest::PairCmux
+                | ControlRequest::StopInstalled { .. }
+        ) && (negotiated.client_kind != ClientKind::HumanCli
+            || !negotiated
+                .required_features
+                .iter()
+                .any(|feature| feature == protocol::NATIVE_COMPANION_FEATURE))
+        {
+            bail!("This request requires native_companion_v1 negotiation")
+        }
+        // Blocking dispatch retains the peer proof but discards attachment state.
+        if matches!(request, ControlRequest::DesktopWorkspace) && self.attachment.is_some() {
+            bail!("An attached connection cannot read the native workspace")
+        }
+        if matches!(request, ControlRequest::Desktop { .. }) {
+            if !negotiated
+                .required_features
+                .iter()
+                .any(|f| f == protocol::DESKTOP_FEATURE)
+            {
+                bail!("This request requires native_desktop_v1 negotiation")
+            }
+            if self.attachment.is_some() {
+                bail!("An attached connection cannot use desktop operations")
+            }
+        }
+        Ok(())
+    }
+
     fn native_peer(&mut self, app: &Application) -> Result<()> {
         let proof = self
             .admission
@@ -903,7 +1013,7 @@ fn admit_human_control<T>(
     after_admission(peer_identity)
 }
 
-async fn run_attachment_operation<T: Send + 'static>(
+async fn run_connection_operation<T: Send + 'static>(
     app: &Application,
     connection: &mut ConnectionState,
     operation: impl FnOnce(&Application, &mut ConnectionState) -> T + Send + 'static,
@@ -913,20 +1023,82 @@ async fn run_attachment_operation<T: Send + 'static>(
         .await
         .context("blocking operation admission is unavailable")?;
     let app = app.clone();
-    let mut attachment_connection = ConnectionState {
+    let mut worker = ConnectionState {
         admission: connection.admission.clone(),
         peer_identity: connection.peer_identity.clone(),
         attachment: connection.attachment.take(),
     };
     let (outcome, attachment) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let outcome = operation(&app, &mut attachment_connection);
-        (outcome, attachment_connection.attachment)
+        let outcome = operation(&app, &mut worker);
+        (outcome, worker.attachment)
     })
     .await
-    .context("join control attachment operation")?;
+    .context("join control connection operation")?;
     connection.attachment = attachment;
     Ok(outcome)
+}
+
+async fn desktop_frame(
+    app: &Application,
+    connection: &mut ConnectionState,
+    declaration: &Declaration,
+    instance_key: String,
+    request: DesktopRequest,
+) -> Result<Vec<u8>> {
+    let features = declaration.required_features.clone();
+    let (instance_key, incarnation, response) =
+        run_connection_operation(app, connection, move |app, connection| -> Result<_> {
+            connection.native_peer(app)?;
+            check_desktop_identity(app, &instance_key, &request.incarnation)?;
+            let incarnation = request.incarnation.clone();
+            let response = crate::server::desktop::dispatch(app, &features, request);
+            Ok((instance_key, incarnation, response))
+        })
+        .await??;
+    let status = response.status().as_u16();
+    let bytes = axum::body::to_bytes(response.into_body(), MAX_CONTROL_RESPONSE_BYTES)
+        .await
+        .context("Desktop response unavailable. Refresh and check the outcome before retrying.")?;
+    run_connection_operation(app, connection, move |app, connection| {
+        let body: serde_json::Value = serde_json::from_slice(&bytes)
+            .context("Invalid desktop response. Refresh and check the outcome before retrying.")?;
+        let mut result = serde_json::json!({
+            "instance_key":instance_key, "incarnation":incarnation, "status":status,
+        });
+        result["body"] = body;
+        let frame = encode_control_response(&ControlResponse {
+            ok: true,
+            result,
+            error: None,
+        })?;
+        check_desktop_identity(app, &instance_key, &incarnation)?;
+        connection.native_peer(app)?;
+        Ok(frame)
+    })
+    .await?
+}
+
+fn check_desktop_identity(app: &Application, key: &str, incarnation: &str) -> Result<()> {
+    if app.paths.root_key() != key
+        || app.service_boot_id() != incarnation
+        || std::fs::canonicalize(&app.paths.root)? != app.paths.root
+    {
+        bail!("The selected instance or service changed. Refresh and check the outcome before retrying.")
+    }
+    Ok(())
+}
+
+fn decode_control_request(line: &[u8]) -> Result<ControlRequest> {
+    serde_json::from_slice(line).map_err(|_| {
+        if serde_json::from_slice::<serde_json::Value>(line)
+            .is_ok_and(|value| value["kind"] == "hello")
+        {
+            anyhow!("duplicate hello")
+        } else {
+            anyhow!("malformed control request")
+        }
+    })
 }
 
 async fn serve_connection(
@@ -940,14 +1112,23 @@ async fn serve_connection(
 ) -> Result<()> {
     let mut stop = shutdown.subscribe();
     let result = async {
-        let first = tokio::time::timeout(idle_read_deadline, read_until_shutdown(reader, &mut stop, protocol::MAX_DECLARATION_BYTES, "control protocol declaration"))
-            .await
-            .map_err(|_| anyhow!("control connection idle read deadline expired"))?;
+        let first = tokio::time::timeout(
+            idle_read_deadline,
+            read_until_shutdown(
+                reader,
+                &mut stop,
+                protocol::MAX_DECLARATION_BYTES,
+                "control protocol declaration",
+            ),
+        )
+        .await
+        .map_err(|_| anyhow!("control connection idle read deadline expired"))?;
         let first = match first {
             Ok(first) => first,
             Err(_) => {
                 let error = protocol::ProtocolError::new("malformed", None);
-                let response = serde_json::json!({"ok":false,"error":error.guidance,"protocol_error":error});
+                let response =
+                    serde_json::json!({"ok":false,"error":error.guidance,"protocol_error":error});
                 write_protocol_response(writer, &response).await?;
                 return Ok(());
             }
@@ -955,18 +1136,38 @@ async fn serve_connection(
         let Some(first) = first else {
             return Ok(());
         };
-        let hello: std::result::Result<Hello, protocol::ProtocolError> = if first.len() > protocol::MAX_DECLARATION_BYTES {
-            Err(protocol::ProtocolError::new("malformed", None))
-        } else {
-            serde_json::from_slice(&first).map_err(|_| {
-                let kind = serde_json::from_slice::<serde_json::Value>(&first).ok()
-                    .and_then(|value| value.get("kind").and_then(|kind| kind.as_str()).map(str::to_owned));
-                protocol::ProtocolError::new(if kind.as_deref().is_some_and(|kind| kind != "hello") { "missing" } else { "malformed" }, None)
-            })
-        };
+        let hello: std::result::Result<Hello, protocol::ProtocolError> =
+            if first.len() > protocol::MAX_DECLARATION_BYTES {
+                Err(protocol::ProtocolError::new("malformed", None))
+            } else {
+                serde_json::from_slice(&first).map_err(|_| {
+                    let kind = serde_json::from_slice::<serde_json::Value>(&first)
+                        .ok()
+                        .and_then(|value| {
+                            value
+                                .get("kind")
+                                .and_then(|kind| kind.as_str())
+                                .map(str::to_owned)
+                        });
+                    protocol::ProtocolError::new(
+                        if kind.as_deref().is_some_and(|kind| kind != "hello") {
+                            "missing"
+                        } else {
+                            "malformed"
+                        },
+                        None,
+                    )
+                })
+            };
         let negotiation = hello.and_then(|hello| {
-            if !matches!(hello.declaration.client_kind, ClientKind::HumanCli | ClientKind::Attachment) {
-                return Err(protocol::ProtocolError::new("wrong_client_kind", Some(hello.declaration.generation)));
+            if !matches!(
+                hello.declaration.client_kind,
+                ClientKind::HumanCli | ClientKind::Attachment
+            ) {
+                return Err(protocol::ProtocolError::new(
+                    "wrong_client_kind",
+                    Some(hello.declaration.generation),
+                ));
             }
             protocol::validate(&hello.declaration, hello.declaration.client_kind)?;
             Ok(hello.declaration)
@@ -974,42 +1175,79 @@ async fn serve_connection(
         let negotiated = match negotiation {
             Ok(declaration) => {
                 let kind = declaration.client_kind;
-                let instance_id = instance.get("instance_id").and_then(serde_json::Value::as_str).unwrap_or_default();
-                let response = serde_json::json!({"ok":true,"descriptor":protocol::Descriptor::new(instance_id.to_owned(), kind)});
+                let instance_id = instance
+                    .get("instance_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let mut descriptor = protocol::Descriptor::new(instance_id.to_owned(), kind);
+                descriptor.supported_features = declaration.supported_features().to_vec();
+                let mut response = serde_json::json!({"ok":true,"descriptor":descriptor});
+                if declaration
+                    .required_features
+                    .iter()
+                    .any(|f| f == protocol::DESKTOP_FEATURE)
+                {
+                    response["instance_key"] = app.paths.root_key().into();
+                    response["incarnation"] = app.service_boot_id().into();
+                }
                 write_protocol_response(writer, &response).await?;
                 declaration
             }
             Err(error) => {
-                let response = serde_json::json!({"ok":false,"error":error.guidance,"protocol_error":error});
+                let response =
+                    serde_json::json!({"ok":false,"error":error.guidance,"protocol_error":error});
                 write_protocol_response(writer, &response).await?;
                 return Ok(());
             }
         };
+        let desktop = negotiated
+            .required_features
+            .iter()
+            .any(|f| f == protocol::DESKTOP_FEATURE);
         loop {
-            let line = tokio::time::timeout(idle_read_deadline, read_until_shutdown(reader, &mut stop, MAX_CONTROL_REQUEST_BYTES, "control request"))
-                .await
-                .map_err(|_| anyhow!("control connection idle read deadline expired"))??;
+            let line = tokio::time::timeout(
+                idle_read_deadline,
+                read_until_shutdown(
+                    reader,
+                    &mut stop,
+                    MAX_CONTROL_REQUEST_BYTES,
+                    "control request",
+                ),
+            )
+            .await
+            .map_err(|_| anyhow!("control connection idle read deadline expired"))??;
             let Some(line) = line else {
                 break;
             };
             debug_assert!(connection.peer_identity.pid > 0);
-            let request: ControlRequest = match serde_json::from_slice(&line) {
+            let decoded = if desktop {
+                tokio::task::spawn_blocking(move || decode_control_request(&line)).await?
+            } else {
+                decode_control_request(&line)
+            };
+            let request = match decoded {
                 Ok(request) => request,
-                Err(_) => {
-                    let reason = if serde_json::from_slice::<serde_json::Value>(&line).ok()
-                        .and_then(|value| value.get("kind").and_then(|kind| kind.as_str()).map(str::to_owned))
-                        .as_deref() == Some("hello") { "duplicate hello" } else { "malformed control request" };
-                    write_control_response(writer, &ControlResponse::failure(anyhow!(reason))).await?;
+                Err(error) => {
+                    write_control_response(writer, &ControlResponse::failure(error)).await?;
                     break;
                 }
             };
-            if !control_request_allowed(negotiated.client_kind, &request) {
-                write_control_response(writer, &ControlResponse::failure(anyhow!("Attachment clients may only use attachment requests"))).await?;
+            if let Err(error) = connection.admit_request(&negotiated, &request) {
+                write_control_response(writer, &ControlResponse::failure(error)).await?;
                 continue;
             }
-            if matches!(&request, ControlRequest::AttentionSnapshot | ControlRequest::OpenDashboard { .. } | ControlRequest::PairCmux | ControlRequest::StopInstalled { .. })
-                && (negotiated.client_kind != ClientKind::HumanCli || !negotiated.required_features.iter().any(|feature| feature == protocol::NATIVE_COMPANION_FEATURE)) {
-                write_control_response(writer, &ControlResponse::failure(anyhow!("This request requires native_companion_v1 negotiation"))).await?;
+            if let ControlRequest::Desktop {
+                instance_key,
+                request,
+            } = request
+            {
+                match desktop_frame(&app, &mut connection, &negotiated, instance_key, request).await
+                {
+                    Ok(frame) => write_control_frame(writer, &frame).await?,
+                    Err(error) => {
+                        write_control_response(writer, &ControlResponse::failure(error)).await?
+                    }
+                }
                 continue;
             }
             let response = if blocking_control_request(&request) {
@@ -1034,10 +1272,14 @@ async fn serve_connection(
                             &blocking_instance,
                             &mut stateless_connection,
                         )
+                        .and_then(|response| encode_control_response(&response))
                     })
                     .await
                     {
-                        Ok(Ok(response)) => response,
+                        Ok(Ok(frame)) => {
+                            write_control_frame(writer, &frame).await?;
+                            continue;
+                        }
                         Ok(Err(error)) => ControlResponse::failure(error),
                         Err(error) => ControlResponse::failure(anyhow!(
                             "control blocking task failed: {error}"
@@ -1050,9 +1292,11 @@ async fn serve_connection(
             } else {
                 let shutdown = shutdown.clone();
                 let instance = instance.clone();
-                let outcome = run_attachment_operation(&app, &mut connection, move |app, connection| {
-                    dispatch(request, app, &shutdown, &instance, connection)
-                }).await;
+                let outcome =
+                    run_connection_operation(&app, &mut connection, move |app, connection| {
+                        dispatch(request, app, &shutdown, &instance, connection)
+                    })
+                    .await;
                 match outcome.and_then(|outcome| outcome) {
                     Ok(response) => response,
                     Err(error) => ControlResponse::failure(error),
@@ -1064,7 +1308,7 @@ async fn serve_connection(
     }
     .await;
     if connection.attachment.is_some() {
-        run_attachment_operation(&app, &mut connection, |app, connection| {
+        run_connection_operation(&app, &mut connection, |app, connection| {
             connection.release_attachment(app);
         })
         .await?;
@@ -1123,11 +1367,26 @@ fn dispatch(
     connection: &mut ConnectionState,
 ) -> Result<ControlResponse> {
     match request {
+        ControlRequest::Desktop { .. } => bail!("Desktop requests require a negotiated connection"),
         ControlRequest::Status => {
             let mut status = app.store.session_status_summary()?;
             status["instance"] = instance.clone();
             status["coordinator"] = app.drain_status()?;
             ControlResponse::success(status)
+        }
+        ControlRequest::DesktopWorkspace => {
+            connection.native_peer(app)?;
+            let snapshot = crate::workflow::desktop_workspace(
+                &app.store,
+                &app.paths.root_key(),
+                app.service_boot_id(),
+            );
+            connection.native_peer(app)?;
+            Ok(ControlResponse {
+                ok: true,
+                result: snapshot?,
+                error: None,
+            })
         }
         ControlRequest::AttentionSnapshot => {
             connection.native_peer(app)?;
@@ -1916,7 +2175,9 @@ fn blocking_control_request(request: &ControlRequest) -> bool {
         | ControlRequest::AttachmentResize { .. }
         | ControlRequest::AttachmentDetach { .. } => false,
         ControlRequest::Status
+        | ControlRequest::Desktop { .. }
         | ControlRequest::AttentionSnapshot
+        | ControlRequest::DesktopWorkspace
         | ControlRequest::OpenDashboard { .. }
         | ControlRequest::PairCmux
         | ControlRequest::RestartPreview
@@ -2000,10 +2261,7 @@ where
     Ok(Some(line))
 }
 
-async fn write_control_response(
-    writer: &mut OwnedWriteHalf,
-    response: &ControlResponse,
-) -> Result<()> {
+fn encode_control_response(response: &ControlResponse) -> Result<Vec<u8>> {
     let mut encoded = serde_json::to_vec(response)?;
     if encoded.len() > MAX_CONTROL_RESPONSE_BYTES {
         encoded = serde_json::to_vec(&ControlResponse::failure(anyhow!(
@@ -2011,7 +2269,18 @@ async fn write_control_response(
         )))?;
     }
     encoded.push(b'\n');
-    tokio::time::timeout(CONTROL_WRITE_DEADLINE, writer.write_all(&encoded))
+    Ok(encoded)
+}
+
+async fn write_control_response(
+    writer: &mut OwnedWriteHalf,
+    response: &ControlResponse,
+) -> Result<()> {
+    write_control_frame(writer, &encode_control_response(response)?).await
+}
+
+async fn write_control_frame(writer: &mut OwnedWriteHalf, frame: &[u8]) -> Result<()> {
+    tokio::time::timeout(CONTROL_WRITE_DEADLINE, writer.write_all(frame))
         .await
         .map_err(|_| anyhow!("control response write deadline expired"))??;
     Ok(())
@@ -2022,6 +2291,21 @@ pub async fn request(socket: &Path, request: &ControlRequest) -> Result<ControlR
         .await?
         .request(request)
         .await
+}
+
+// Service status folds negotiation failures into offline_or_unavailable.
+pub(crate) async fn check_desktop_offline(socket: &Path) -> Result<()> {
+    use std::io::{Error, ErrorKind};
+
+    match ControlConnection::connect(socket).await {
+        Ok(_) => bail!(
+            "The service responded but its status could not be verified. Refresh before retrying."
+        ),
+        Err(error) => match error.downcast_ref::<Error>().map(Error::kind) {
+            Some(ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Ok(()),
+            _ => Err(error),
+        },
+    }
 }
 
 fn remove_stale_socket(path: &Path) -> Result<()> {
@@ -2240,6 +2524,552 @@ mod tests {
     }
 
     #[test]
+    fn desktop_workspace_links_display_fields_without_notification_or_launch_data() -> Result<()> {
+        use serde_json::json;
+
+        let (root, app, binding) = control_test_application();
+        let preview = format!("{}🦀", "a".repeat(8191));
+        {
+            let connection = app.store.lock()?;
+            connection.execute(
+                "UPDATE tasks SET description=?1 WHERE id='task'",
+                params![format!("{preview}private-tail")],
+            )?;
+            connection.execute_batch(
+                r#"UPDATE attempts SET phase='awaiting_plan_approval',plan_hash='private-plan';
+                   UPDATE sessions SET readiness_state='ready',native_session_id='private-thread',
+                     launch_config_json='{"prompt":"private-prompt","token":"private-token"}';"#,
+            )?;
+        }
+        let key = app.paths.root_key();
+        let workspace =
+            crate::workflow::desktop_workspace(&app.store, &key, app.service_boot_id())?;
+        let notification = serde_json::to_value(app.desktop_snapshot()?)?;
+        assert_eq!(notification["state"], "complete");
+        assert_eq!(workspace["revision"], notification["revision"]);
+        assert_eq!(workspace["instance_key"], key);
+        assert_eq!(workspace["incarnation"], app.service_boot_id());
+        assert_eq!(
+            workspace["projects"],
+            json!([{"id":"project","name":"project","path":"/tmp/project","paused":true}])
+        );
+        let tasks = workspace["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 1);
+        let task = &tasks[0];
+        assert_eq!(task["id"], "task");
+        assert_eq!(task["project_id"], "project");
+        assert_eq!(task["lifecycle"], "in_progress");
+        assert_eq!(task["phase"], "awaiting_plan_approval");
+        assert_eq!(task["description"], preview);
+        assert_eq!(task["truncated"], true);
+        assert!(task["waiting"].is_string());
+        assert_eq!(task["next"], "Review plan");
+        let attention = workspace["attention"].as_array().unwrap();
+        assert!(attention.iter().any(|item| {
+            item["task_id"] == "task"
+                && item["title"] == "Plan ready for your approval"
+                && item["reason"].is_string()
+                && item["action"] == "Review plan"
+        }));
+        assert!(attention
+            .iter()
+            .any(|item| item["task_id"].is_null() && item["action"] == "Open project setup"));
+        let entries = notification["entries"].as_array().unwrap();
+        assert!(entries.iter().any(|entry| {
+            entry["attention_id"] == "attempt:attempt:awaiting_plan_approval"
+                && entry["episode_key"].is_string()
+                && entry["target"]["plan_hash"] == "private-plan"
+        }));
+        assert_eq!(
+            workspace["sessions"],
+            json!([{"id":binding.session_id,"task_id":"task","role":"manager",
+                    "provider":"codex","readiness":"ready"}])
+        );
+        let encoded = serde_json::to_string(&workspace)?;
+        assert!(!encoded.contains("private-"));
+        assert!(!encoded.contains("episode"));
+        assert!(!encoded.contains(&binding.transcript_epoch));
+        assert!(!encoded.contains(&binding.role_generation_id));
+
+        app.store.lock()?.execute(
+            "UPDATE tasks SET archived_at=created_at,lifecycle='done' WHERE id='task'",
+            [],
+        )?;
+        let archived = crate::workflow::desktop_workspace(&app.store, &key, app.service_boot_id())?;
+        assert_eq!(archived["tasks"], json!([]));
+        assert_eq!(archived["sessions"][0]["id"], binding.session_id);
+        assert_eq!(archived["sessions"][0].get("task_id"), Some(&json!(null)));
+        std::fs::remove_dir(&app.paths.socket_dir)?;
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_workspace_explains_blocked_and_eligible_drafts() -> Result<()> {
+        use crate::trip;
+
+        let (root, app, _) = control_test_application();
+        app.store.lock()?.execute(
+            "INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+             VALUES('draft','project','Draft task','backlog','2026-01-02','2026-01-02')",
+            [],
+        )?;
+        let draft = || -> Result<serde_json::Value> {
+            let workspace = crate::workflow::desktop_workspace(&app.store, "instance", "boot")?;
+            workspace["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|task| task["id"] == "draft")
+                .cloned()
+                .context("draft missing")
+        };
+        let setup = draft()?;
+        assert_eq!(
+            setup["waiting"],
+            "project is not initialized for TRIP Explorer"
+        );
+        assert_eq!(setup["next"], "Open project setup");
+
+        app.store.lock()?.execute(
+            "INSERT INTO trip_project_state(project_id,readiness,reason,detected_installation,
+                workflow_id,package_version,upstream_source_hash,overlay_hash,updated_at)
+             VALUES('project','ready','fixture','compatible',?1,?2,?3,?4,'2026-01-02')",
+            params![
+                trip::WORKFLOW_ID,
+                trip::PACKAGE_VERSION,
+                trip::source_hash(),
+                trip::overlay_hash()
+            ],
+        )?;
+        let missing_roles = draft()?;
+        assert!(missing_roles["waiting"]
+            .as_str()
+            .unwrap()
+            .contains("0 of six app roles have current settings"));
+        assert!(missing_roles["next"].is_null());
+
+        app.store.lock()?.execute_batch(
+            "WITH roles(role) AS (VALUES ('manager'),('explorer'),('plan_reviewer'),
+                ('implementer'),('code_reviewer'),('final_verifier'))
+             INSERT INTO role_settings(id,task_id,role,revision,config_json,created_at)
+             SELECT role,'draft',role,1,json_object('provider','codex','model','fixture','effort','high'),
+                '2026-01-02' FROM roles;",
+        )?;
+        let eligible = draft()?;
+        assert!(eligible["waiting"].is_null());
+        assert_eq!(eligible["next"], "Queue task");
+        std::fs::remove_dir(&app.paths.socket_dir)?;
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_workspace_explains_queued_tasks_before_the_first_attempt() -> Result<()> {
+        let (root, app, _) = control_test_application();
+        app.store.lock()?.execute_batch(
+            "INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+               VALUES('queued','project','Next task','ready','2026-01-02','2026-01-02');
+             INSERT INTO task_dependencies(task_id,depends_on_task_id,created_at)
+               VALUES('queued','task','2026-01-02');",
+        )?;
+        let queued = || -> Result<serde_json::Value> {
+            let workspace = crate::workflow::desktop_workspace(&app.store, "instance", "boot")?;
+            assert!(workspace["attention"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["task_id"] != "queued"));
+            workspace["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|task| task["id"] == "queued")
+                .cloned()
+                .context("queued task missing")
+        };
+        let paused = queued()?;
+        assert_eq!(paused["next"], "Resume project queue");
+        assert!(paused["phase"].is_null());
+        app.store
+            .lock()?
+            .execute("UPDATE projects SET queue_paused=0", [])?;
+        let blocked = queued()?;
+        assert_eq!(
+            blocked["waiting"],
+            "This task is waiting for a task it depends on to be completed."
+        );
+        assert!(blocked["next"].is_null());
+        std::fs::remove_dir(&app.paths.socket_dir)?;
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_workspace_hides_historical_phases_for_terminal_tasks() -> Result<()> {
+        let (root, app, _) = control_test_application();
+        for lifecycle in ["done", "cancelled"] {
+            app.store.lock()?.execute(
+                "UPDATE attempts SET status=?1,phase='awaiting_human_review'",
+                [lifecycle],
+            )?;
+            app.store
+                .lock()?
+                .execute("UPDATE tasks SET lifecycle=?1", [lifecycle])?;
+            let state = crate::workflow::state(&app.store)?;
+            let attempt = state.tasks[0].active_attempt.as_ref().unwrap();
+            assert_eq!(attempt["phase"], "awaiting_human_review");
+            let workspace = crate::workflow::desktop_workspace(&app.store, "instance", "boot")?;
+            assert_eq!(workspace["tasks"][0]["lifecycle"], lifecycle);
+            assert_eq!(
+                workspace["tasks"][0].get("phase"),
+                Some(&serde_json::Value::Null)
+            );
+        }
+        std::fs::remove_dir(&app.paths.socket_dir)?;
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_workspace_keeps_older_running_and_taskless_sessions() -> Result<()> {
+        let (root, app, binding) = control_test_application();
+        app.store.lock()?.execute_batch(
+            "WITH RECURSIVE newer(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM newer WHERE n<200)
+             INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,
+                                  executable_version,transcript_epoch,created_at,updated_at)
+             SELECT 'ended-'||n,id,provider,'exited','{}','fixture','epoch-'||n,
+                    '2026-01-02T00:00:00Z','2026-01-02T00:00:00Z' FROM newer CROSS JOIN role_generations;
+             INSERT INTO provider_validation_batches(id,operation_id,request_hash,preview_hash,
+                    selection_json,max_fresh_calls,native_calls_authorized,state,created_at,updated_at)
+             VALUES('batch','op','hash','preview','[]',1,1,'running','2026-01-03','2026-01-03');
+             INSERT INTO provider_validation_invocations(id,batch_id,ordinal,provider,model,effort,
+                    evidence_key,state,created_at,updated_at)
+             VALUES('check','batch',0,'codex','fixture','none','key','running','2026-01-03','2026-01-03');
+             INSERT INTO sessions(id,provider_validation_invocation_id,provider,status,launch_config_json,
+                    executable_version,transcript_epoch,created_at,updated_at)
+             VALUES('validation','check','codex','running','{}','fixture','epoch','2026-01-03','2026-01-03');",
+        )?;
+        let recent = crate::workflow::state(&app.store)?.active_sessions;
+        assert_eq!(recent.len(), 200);
+        assert!(recent.iter().all(|session| session["status"] == "exited"));
+        let workspace = crate::workflow::desktop_workspace(&app.store, "instance", "boot")?;
+        assert_eq!(workspace["tasks"][0]["truncated"], false);
+        let running = workspace["sessions"].as_array().unwrap();
+        assert_eq!(running.len(), 2);
+        assert!(running
+            .iter()
+            .any(|session| session["id"] == binding.session_id && session["task_id"] == "task"));
+        assert!(running.contains(&serde_json::json!({
+            "id":"validation","task_id":null,"role":null,"provider":"codex","readiness":"unknown"
+        })));
+        std::fs::remove_dir(&app.paths.socket_dir)?;
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn desktop_control_binds_mutation_and_replays_the_committed_receipt() -> Result<()> {
+        let (root, app, listener) = tokio::task::spawn_blocking(|| -> Result<_> {
+            let (root, app, _) = control_test_application();
+            let listener = bind(&app)?;
+            Ok((root, app, listener))
+        })
+        .await??;
+        let accepted = async {
+            let stream = accept_control_stream(&listener).await?;
+            let (shutdown, _) = watch::channel(false);
+            let instance = serde_json::json!({"instance_id":"dashboard"});
+            handle(stream, app.clone(), shutdown, instance).await
+        };
+        let client = async {
+            let key = app.paths.root_key();
+            let boot = app.service_boot_id();
+            let mut client =
+                ControlConnection::connect_desktop(&app.paths.control_socket, &key, boot).await?;
+            let operation = uuid::Uuid::new_v4().to_string();
+            let pause = |instance_key: &str, incarnation: &str| ControlRequest::Desktop {
+                instance_key: instance_key.into(),
+                request: DesktopRequest {
+                    incarnation: incarnation.into(),
+                    method: "POST".into(),
+                    path: "/api/command".into(),
+                    body: serde_json::json!({
+                        "kind":"set_queue_paused","project_id":"project","expected_version":1,
+                        "operation_id":operation,"paused":true
+                    }),
+                },
+            };
+            for denied in [pause("wrong", boot), pause(&key, "dashboard")] {
+                let error = client.request(&denied).await.unwrap_err();
+                assert!(error.to_string().contains("instance or service changed"));
+            }
+            let state = ControlRequest::Desktop {
+                instance_key: key.clone(),
+                request: DesktopRequest {
+                    incarnation: boot.into(),
+                    method: "GET".into(),
+                    path: "/api/state".into(),
+                    body: serde_json::Value::Null,
+                },
+            };
+            let before = client.request(&state).await?.result;
+            assert_eq!(before["body"]["incarnation"], boot);
+            assert!(before["body"]["revision"].is_string());
+            assert_eq!(before["body"]["projects"][0]["version"], 1);
+            for _ in 0..2 {
+                let response = client.request(&pause(&key, boot)).await?.result;
+                assert_eq!(response["instance_key"], key);
+                assert_eq!(response["incarnation"], boot);
+                assert_eq!(response["status"], 200);
+                assert_eq!(response["body"]["result"]["operation_id"], operation);
+                assert_eq!(response["body"]["result"]["state"], "paused");
+            }
+            let after = client.request(&state).await?.result;
+            assert_eq!(after["body"]["projects"][0]["version"], 2);
+            assert_eq!(after["body"]["projects"][0]["queue_paused"], true);
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(accepted, client)?;
+        drop(listener);
+        tokio::fs::remove_dir_all(&app.paths.socket_dir).await?;
+        tokio::fs::remove_dir_all(root).await?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn desktop_workspace_admits_only_an_unattached_human() -> Result<()> {
+        let (root, app, binding, listener) = tokio::task::spawn_blocking(|| -> Result<_> {
+            let (root, app, binding) = control_test_application();
+            app.supervisor
+                .install_synthetic_attachment_for_tests(binding.clone())?;
+            let listener = bind(&app)?;
+            Ok((root, app, binding, listener))
+        })
+        .await??;
+        for kind in [ClientKind::HumanCli, ClientKind::Attachment] {
+            let accepted = async {
+                let stream = accept_control_stream(&listener).await?;
+                let (shutdown, _) = watch::channel(false);
+                let instance = serde_json::json!({"instance_id":"test"});
+                handle(stream, app.clone(), shutdown, instance).await
+            };
+            let client = async {
+                let mut client =
+                    ControlConnection::connect_for_kind(&app.paths.control_socket, kind).await?;
+                let expected = if kind == ClientKind::HumanCli {
+                    let workspace = client.request(&ControlRequest::DesktopWorkspace).await?;
+                    assert_eq!(workspace.result["instance_key"], app.paths.root_key());
+                    assert_eq!(workspace.result["sessions"][0]["id"], binding.session_id);
+                    client
+                        .request(&ControlRequest::Attach {
+                            session_id: binding.session_id.clone(),
+                            owner_id: "observer".into(),
+                            seconds: 30,
+                            takeover: false,
+                            view_only: true,
+                            expected_binding: None,
+                            cmux_route_id: None,
+                            cmux_surface_route_id: None,
+                            cmux_binding_revision: None,
+                        })
+                        .await?;
+                    "An attached connection cannot read the native workspace"
+                } else {
+                    "Attachment clients may only use attachment requests"
+                };
+                let refused = client
+                    .request(&ControlRequest::DesktopWorkspace)
+                    .await
+                    .unwrap_err();
+                assert_eq!(refused.to_string(), expected);
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::try_join!(accepted, client)?;
+        }
+        drop(listener);
+        tokio::fs::remove_dir_all(&app.paths.socket_dir).await?;
+        tokio::fs::remove_dir_all(root).await?;
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_workspace_requires_native_negotiation_and_retained_peer_proof() -> Result<()> {
+        let (root, app, _) = control_test_application();
+        let mut connection = ConnectionState {
+            admission: None,
+            peer_identity: PeerProcessIdentity::new(1, "fixture".into()).unwrap(),
+            attachment: None,
+        };
+        let mut hello = Declaration {
+            generation: protocol::GENERATION,
+            client_kind: ClientKind::HumanCli,
+            required_features: vec!["control_requests_v1".into()],
+        };
+        let request = ControlRequest::DesktopWorkspace;
+        let denied = connection.admit_request(&hello, &request).unwrap_err();
+        assert!(denied.to_string().contains("native_companion_v1"));
+        hello.required_features.push("native_companion_v1".into());
+        connection.admit_request(&hello, &request)?;
+        let (shutdown, _) = watch::channel(false);
+        let missing = dispatch(
+            request,
+            &app,
+            &shutdown,
+            &serde_json::Value::Null,
+            &mut connection,
+        )
+        .unwrap_err();
+        assert!(missing.to_string().contains("audit-token admission proof"));
+        std::fs::remove_dir(&app.paths.socket_dir)?;
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn desktop_control_requires_opt_in_and_an_unattached_human() -> Result<()> {
+        let (root, app, binding) = tokio::task::spawn_blocking(control_test_application).await?;
+        let mut connection = ConnectionState {
+            admission: None,
+            peer_identity: PeerProcessIdentity::new(1, "fixture".into()).unwrap(),
+            attachment: None,
+        };
+        let request = ControlRequest::Desktop {
+            instance_key: app.paths.root_key(),
+            request: DesktopRequest {
+                incarnation: app.service_boot_id().into(),
+                method: "GET".into(),
+                path: "/api/state".into(),
+                body: serde_json::Value::Null,
+            },
+        };
+        let mut hello = Declaration {
+            generation: protocol::GENERATION,
+            client_kind: ClientKind::HumanCli,
+            required_features: vec!["control_requests_v1".into(), "native_companion_v1".into()],
+        };
+        let missing = connection.admit_request(&hello, &request).unwrap_err();
+        assert!(missing.to_string().contains("native_desktop_v1"));
+        hello.required_features.push("native_desktop_v1".into());
+        connection.admit_request(&hello, &request)?;
+        if let ControlRequest::Desktop {
+            instance_key,
+            request,
+        } = request.clone()
+        {
+            let error = desktop_frame(&app, &mut connection, &hello, instance_key, request)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("audit-token admission proof"));
+        }
+        connection.attachment = Some(ConnectionAttachment {
+            binding,
+            owner_id: "observer".into(),
+            lease: None,
+            cmux_route_id: None,
+            cmux_surface_route_id: None,
+            cmux_binding_revision: None,
+        });
+        let attached = connection.admit_request(&hello, &request).unwrap_err();
+        assert!(attached.to_string().contains("attached connection"));
+        hello.client_kind = ClientKind::Attachment;
+        let denied = connection.admit_request(&hello, &request).unwrap_err();
+        assert!(denied.to_string().contains("Attachment clients"));
+        tokio::fs::remove_dir(&app.paths.socket_dir).await?;
+        tokio::fs::remove_dir_all(root).await?;
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_workspace_explains_an_older_native_service_refusal() {
+        let refused = br#"{"ok":false,"result":null,"error":"malformed control request"}"#;
+        let error = decode_workspace_response(refused).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("does not support the native workspace"));
+    }
+
+    #[tokio::test]
+    async fn desktop_status_distinguishes_protocol_refusal_from_absence() -> Result<()> {
+        let (root, app, listener) = tokio::task::spawn_blocking(|| -> Result<_> {
+            let (root, app, _) = control_test_application();
+            let listener = bind(&app)?;
+            Ok((root, app, listener))
+        })
+        .await??;
+        let socket = &app.paths.control_socket;
+        let refuse = async {
+            let (reader, mut writer) = accept_control_stream(&listener).await?.into_split();
+            let mut reader = BufReader::new(reader);
+            let frame = read_control_message(&mut reader, MAX_CONTROL_REQUEST_BYTES, "hello")
+                .await?
+                .context("missing desktop handshake")?;
+            let hello: Hello = serde_json::from_slice(&frame)?;
+            assert!(!hello
+                .declaration
+                .required_features
+                .iter()
+                .any(|f| f == protocol::DESKTOP_FEATURE));
+            assert!(hello
+                .declaration
+                .required_features
+                .iter()
+                .any(|feature| feature == protocol::NATIVE_COMPANION_FEATURE));
+            let error = protocol::ProtocolError::new("missing_required_feature", None);
+            write_protocol_response(
+                &mut writer,
+                &serde_json::json!({"ok":false,"protocol_error":error}),
+            )
+            .await
+        };
+        let (sent, result) = tokio::join!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), refuse),
+            check_desktop_offline(socket)
+        );
+        sent??;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("Protocol negotiation refused (missing_required_feature)"));
+        let older_peer = async {
+            let (reader, mut writer) = accept_control_stream(&listener).await?.into_split();
+            let mut reader = BufReader::new(reader);
+            let frame = read_control_message(&mut reader, protocol::MAX_DECLARATION_BYTES, "hello")
+                .await?
+                .context("missing desktop handshake")?;
+            let hello: Hello = serde_json::from_slice(&frame)?;
+            assert!(hello
+                .declaration
+                .required_features
+                .iter()
+                .any(|f| f == protocol::DESKTOP_FEATURE));
+            let old = protocol::Descriptor::new("older".into(), ClientKind::HumanCli);
+            write_protocol_response(
+                &mut writer,
+                &serde_json::json!({"ok":true,"descriptor":old}),
+            )
+            .await
+        };
+        let (sent, refused) = tokio::join!(
+            older_peer,
+            ControlConnection::connect_desktop(socket, "key", "boot")
+        );
+        sent?;
+        assert!(refused
+            .err()
+            .context("accepted old service")?
+            .to_string()
+            .contains("incompatible protocol"));
+        drop(listener);
+        tokio::fs::remove_dir_all(&app.paths.socket_dir).await?;
+        check_desktop_offline(socket).await?;
+        tokio::fs::remove_dir_all(root).await?;
+        Ok(())
+    }
+
+    #[test]
     fn transcript_request_rejects_outside_path_without_mutating_sentinel() {
         let (root, app, _) = control_test_application();
         let outside = root.join("outside.jsonl");
@@ -2371,7 +3201,7 @@ mod tests {
                     },
                     attachment: None,
                 };
-                run_attachment_operation(&app, &mut connection, move |_, _| {
+                run_connection_operation(&app, &mut connection, move |_, _| {
                     started.send(()).unwrap();
                     finish
                         .recv_timeout(std::time::Duration::from_secs(5))

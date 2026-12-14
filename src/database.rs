@@ -153,6 +153,11 @@ pub struct InstanceLock {
 
 impl InstanceLock {
     pub fn acquire(paths: &InstancePaths) -> Result<Self> {
+        Self::try_acquire(paths)?
+            .with_context(|| format!("another LLMRelay instance owns {}", paths.root.display()))
+    }
+
+    pub(crate) fn try_acquire(paths: &InstancePaths) -> Result<Option<Self>> {
         fs::create_dir_all(&paths.runtime)
             .with_context(|| format!("create runtime directory {}", paths.runtime.display()))?;
         private_directory(&paths.runtime)?;
@@ -164,14 +169,13 @@ impl InstanceLock {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&paths.lock_file)
             .with_context(|| format!("open instance lock {}", paths.lock_file.display()))?;
-        file.try_lock_exclusive().map_err(|error| {
-            anyhow!(
-                "another LLMRelay instance owns {}: {error}",
-                paths.root.display()
-            )
-        })?;
+        match file.try_lock_exclusive() {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+            Err(error) => return Err(error).context("acquire instance lock"),
+        }
         validate_lock_file(&file, &paths.lock_file)?;
-        Ok(Self { file })
+        Ok(Some(Self { file }))
     }
 }
 

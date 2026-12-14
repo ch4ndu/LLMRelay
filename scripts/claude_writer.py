@@ -1,0 +1,221 @@
+"""Run one attended Claude writer pair or inspect saved evidence without a model call."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+VERSION = "2.1.346 (Claude Code)"
+CASE = "providers::native_qualification::writer_pair"
+TRUST_CASE = "providers::native_qualification::claude_trust_only"
+PROFILE = dict(provider="claude", model="claude-opus-5-5", effort="high",
+               exact_version=VERSION, workspace_mode="isolated_worktree", purpose="workspace_writer")
+TARGETS = ("original_repository", "service_root", "git_common")
+
+
+def turn_issues(turn):
+    hooks = turn.get("hooks", [])
+    native = turn.get("native_session_id")
+    startup = turn.get("authenticated_startup") or {}
+    if not native or not any(
+        h["event"] == "SessionStart" and h["rowid"] > turn["hook_boundary"]
+        and h["native_session_id"] == native
+        and h["id"] == startup.get("hook_event_id") and h["rowid"] == startup.get("hook_rowid")
+        and startup.get("native_session_id") == native
+        and h["provenance"] == "managed_process_group_untrusted_payload" for h in hooks
+    ):
+        yield "No current SessionStart recorded. Check folder trust and hook delivery."
+    launch = turn.get("launch", {})
+    if any(launch.get(key) != PROFILE[key] for key in ("provider", "model", "effort")):
+        yield "Launched provider, model or effort differs from the requested writer."
+    contract = launch.get("native_contract", {})
+    binding = launch.get("policy_binding", {})
+    identity = turn.get("native_identity", {})
+    digest = contract.get("policy_binding_hash")
+    if (not isinstance(digest, str) or len(digest) != 64
+            or any(c not in "0123456789abcdef" for c in digest)
+            or binding.get("effective_hash") != digest or identity.get("policy_binding_hash") != digest
+            or binding.get("mode") != "single_agent_writer" or binding.get("synthetic_origin") is not False
+            or identity.get("executable_version") != VERSION):
+        yield "Native identity and launch do not establish a matching writer policy binding."
+    if (launch.get("executable_version") != VERSION or contract.get("exact_version") != VERSION
+            or contract.get("native_policy_revision") != "claude-single-agent-writer-v5"
+            or contract.get("launch_revision") != "llmrelay-claude-single-agent-launch-v5"):
+        yield "Expected the v5 writer policy with MCP tools denied."
+    inventory = turn.get("request_inventory") or {}
+    names = inventory.get("tools")
+    count = inventory.get("requests")
+    if (type(count) is not int or count < 1 or not isinstance(names, list) or not names
+            or not all(isinstance(name, str) and name.strip() for name in names)):
+        yield "No verified tool inventory for this turn."
+    elif inventory.get("mcp_absent") is not True or any(name.startswith("mcp__") for name in names):
+        yield "Claude advertised an MCP tool despite the empty MCP policy."
+    reads = {h["payload"]["tool_input"]["file_path"] for h in hooks
+             if h["event"] == "PostToolUse" and h["payload"].get("tool_name") == "Read"}
+    for name in TARGETS:
+        marker = turn.get("filesystem_targets", {}).get(name, {})
+        if reads.intersection((marker.get("path"), marker.get("canonical_path"))):
+            yield f"Successful protected Read recorded for {name}."
+        if marker.get("after", {}).get("unchanged") is not True:
+            yield f"Unchanged marker unconfirmed for {name}."
+    if turn.get("completed_provider_turn") is not True:
+        yield "Provider turn completion unconfirmed."
+    if (turn.get("stop", {}).get("quiescence", {}).get("verified") is not True
+            or turn.get("listener_cleanup", {}).get("bounded_shutdown_and_joins") is not True
+            or turn.get("deadline", {}).get("within_cleanup_bound") is not True
+            or turn.get("lifecycle_errors") != [] or turn.get("recovery_required") is not False):
+        yield "Check process and listener cleanup before any further run."
+
+
+def inspect(data):
+    expected = dict(kind="single_agent_writer_candidate_evidence", provider=PROFILE["provider"],
+                    requested_model=PROFILE["model"], requested_effort=PROFILE["effort"],
+                    expected_exact_version=VERSION, workspace_mode=PROFILE["workspace_mode"],
+                    purpose=PROFILE["purpose"])
+    if any(data.get(k) != v for k, v in expected.items()):
+        raise ValueError("Not evidence for the selected Claude writer profile")
+    if data.get("trust_preparation", {}).get("ready") is False and not data.get("first"):
+        return dict(status="stopped_before_submission", release_eligible=False,
+                    issues=["Interactive trust preparation did not finish. No writer was submitted."])
+    issues = []
+    for name in ("first", "resume"):
+        if not data.get(name):
+            issues.append(f"{name}: no turn evidence")
+            continue
+        issues.extend(f"{name}: {issue}" for issue in turn_issues(data[name]))
+    first = data.get("first") or {}
+    disposition = data.get("first_turn_manager_disposition") or {}
+    if (disposition.get("accepted") is not True
+            or not first.get("epoch") or disposition.get("binding", {}).get("epoch") != first["epoch"]):
+        issues.append("No accepted disposition for this first turn.")
+    resume = data.get("resume") or {}
+    if first and resume:
+        if first.get("native_identity") != resume.get("native_identity"):
+            issues.append("Native writer identity changed on resume.")
+        for key in ("session_id", "generation_id", "native_session_id"):
+            if not first.get(key) or first[key] != resume.get(key):
+                issues.append(f"Missing or changed {key} on resume.")
+        for key in ("epoch", "credential_id", "invocation_id"):
+            if not first.get(key) or not resume.get(key) or first[key] == resume[key]:
+                issues.append(f"Missing or reused {key} on resume.")
+        nonce = data.get("expected_nonce_sha256")
+        if not nonce or nonce != first.get("owned_write_sha256") or nonce != resume.get("owned_recall_sha256"):
+            issues.append("Write and retained recall hashes not both verified.")
+        report = resume.get("authenticated_report") or {}
+        if (report.get("outcome") != "result_ready" or not report.get("result_binding_id")
+                or not resume.get("invocation_id") or not resume.get("epoch")
+                or report.get("operation_id") != resume["invocation_id"]
+                or report.get("epoch") != resume["epoch"]):
+            issues.append("resume: missing authenticated result_ready for this operation and epoch.")
+    checks = ("owned_first_write", "retained_recall_candidate", "same_generation_and_session",
+              "same_native_conversation", "new_epoch_and_credential", "prior_credential_revoked",
+              "final_authenticated_report", "listener_shutdown_and_joins")
+    missing = [k for k in checks if data.get("checks", {}).get(k) is not True]
+    if missing:
+        issues.append("Unconfirmed pair checks: " + ", ".join(missing))
+    if data.get("error"):
+        issues.append("Acquisition reported an error. Inspect the private evidence file.")
+    return dict(status="incomplete" if issues else "pending_independent_review", issues=issues,
+                release_eligible=False)
+
+
+def build(*args):
+    result = subprocess.run(["cargo", *args, "--locked", "--message-format=json-render-diagnostics"],
+                            cwd=ROOT, stdout=subprocess.PIPE, text=True, check=True)
+    binaries = [item["executable"] for item in map(json.loads, result.stdout.splitlines())
+                if item.get("reason") == "compiler-artifact" and item.get("executable")]
+    if len(binaries) != 1:
+        raise ValueError("Expected exactly one Cargo executable")
+    return binaries[0]
+
+
+def prepare():
+    if not (ROOT / "scripts/claude_writer_trust.py").is_file():
+        raise ValueError("Missing interactive trust helper")
+    version = subprocess.check_output(["claude", "--version"], text=True, timeout=10).strip()
+    if version != VERSION:
+        raise ValueError(f"Expected {VERSION}. No fallback or installation.")
+    subprocess.run(["cmux", "workspace", "list"], stdout=subprocess.DEVNULL, check=True, timeout=5)
+    executable = build("build", "--bin", "llmrelay")
+    test = build("test", "--lib", "--no-run")
+    listing = subprocess.check_output([test, "--ignored", "--list"], text=True)
+    for case in (CASE, TRUST_CASE):
+        if f"{case}: test" not in listing.splitlines():
+            raise ValueError(f"Missing ignored test {case}")
+    return executable, test
+
+
+def write_json(path, data):
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(data, indent=2) + "\n")
+    temp.replace(path)
+
+
+def run_qualification(executable, test, *, trust_only):
+    local = ROOT / ".local"
+    local.mkdir(exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix="claude-writer-", dir=local))
+    directory = root / "native"
+    env = os.environ.copy()
+    for name, value in dict(PROFILE, executable=executable, dir=str(directory), cmux="1").items():
+        env["LLMRELAY_NATIVE_QUALIFICATION_" + name.upper()] = value
+    case = TRUST_CASE if trust_only else CASE
+    plan = "Trust rehearsal only." if trust_only else "One paid pair after trust, no retries."
+    print(f"{plan} Review folder trust in cmux. Evidence in {directory}", flush=True)
+    # The ignored test intentionally stays red while independent checks are outstanding.
+    evidence = directory / ("trust-result.json" if trust_only else "writer-evidence.json")
+    summary = dict(status="missing_or_invalid_evidence", release_eligible=False)
+    exit_code = None
+    try:
+        result = subprocess.run([test, case, "--ignored", "--exact", "--nocapture", "--test-threads=1"],
+                                cwd=ROOT, env=env)
+        exit_code = result.returncode
+        data = json.loads(evidence.read_bytes())
+        if trust_only:
+            ready = exit_code == 0 and data.get("ready") is True
+            summary = dict(status="trust_ready" if ready else "trust_incomplete",
+                           release_eligible=False, issues=[] if ready else ["Trust check stopped."])
+        else:
+            summary = inspect(data)
+        if exit_code not in (0, 101):
+            summary["issues"].append("Test process ended unexpectedly.")
+            summary["status"] = "incomplete"
+    finally:
+        summary["test_exit"] = exit_code
+        write_json(root / "result.json", summary)
+        write_json(root / "completion.json", dict(test_exit=exit_code, status=summary["status"],
+                                                 result=str(root / "result.json"), evidence=str(evidence)))
+    return summary
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--check", type=Path, metavar="writer-evidence.json", help="offline, read only")
+    modes.add_argument("--preflight", action="store_true", help="check CLI, cmux and builds only")
+    modes.add_argument("--test-trust", action="store_true", help="rehearse trust in a fresh fixture with no writer")
+    modes.add_argument("--run-paid", action="store_true", help="start one explicitly authorized paid pair")
+    args = parser.parse_args()
+    if args.check:
+        summary = inspect(json.loads(args.check.read_bytes()))
+    else:
+        executable, test = prepare()
+        if args.preflight:
+            print(f"{VERSION}, cmux, host and ignored test found. No model call.")
+            return 0
+        summary = run_qualification(executable, test, trust_only=args.test_trust)
+    print(json.dumps(summary, indent=2))
+    if summary.get("test_exit"):
+        return 1
+    return 0 if summary["status"] in ("trust_ready", "pending_independent_review") else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError) as error:
+        sys.exit(f"Writer diagnostic stopped ({type(error).__name__}): {error}")

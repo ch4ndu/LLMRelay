@@ -22054,6 +22054,18 @@ Deno.test("Providers checks AGY only on request and distinguishes installation f
     const cases = [
       [{ state: "unavailable" }, "service could not find or start"],
       [{ state: "inspection_failed" }, "could not read the AGY version"],
+      [{ state: "installed", version: "1.5.30", runtime: "interactive_candidate", sign_in: "cli_available",
+        gemini_quota: [{ window: "weekly", remaining_fraction: 0.009, reset_time: "2026-12-12T22:16:16Z" }] },
+        "Gemini weekly quota remaining less than 1%"],
+      [{ state: "installed", version: "1.5.30", runtime: "interactive_candidate", sign_in: "cli_available",
+        gemini_quota: [
+          { window: "weekly", remaining_fraction: 0, reset_time: "2026-12-12T22:16:16Z" },
+          { window: "5h", remaining_fraction: 0.98993 },
+        ] },
+        "Gemini weekly quota remaining 0%"],
+      [{ state: "installed", version: "1.5.30", runtime: "interactive_candidate", sign_in: "cli_available",
+        gemini_quota: [{ window: "5h", remaining_fraction: -1, reset_time: "invalid" }] },
+        "Gemini quota unavailable"],
       [{ state: "installed", version: "1.5.25", runtime: "interactive_role_tools_observed", sign_in: "cli_available" },
         "CLI sign-in available"],
       [{ state: "installed", version: "1.5.20", runtime: "managed_sign_in_blocked_in_qualification", sign_in: "authentication_required" },
@@ -22070,9 +22082,15 @@ Deno.test("Providers checks AGY only on request and distinguishes installation f
       await settle();
       const card = document.querySelector('[aria-label="Google Antigravity"]');
       check(card?.textContent?.includes(expected), `missing AGY status: ${expected}`);
+      if ("gemini_quota" in data && data.gemini_quota.length === 2) {
+        check(card?.textContent?.includes("Gemini 5-hour quota remaining 98%. AGY did not report a reset time.") &&
+          card.querySelector("time")?.getAttribute("datetime") === "2026-12-12T22:16:16Z",
+          "AGY quota lost the weekly reset or invented a five-hour reset");
+      }
       if (data.state === "installed" && data.runtime !== "ready") {
         check(card?.textContent?.includes(data.version) && card.textContent.includes(
           data.runtime === "unqualified" ? "no verified sign-in check"
+            : data.runtime === "interactive_candidate" ? "Single agent writing is awaiting release review"
             : data.runtime === "interactive_role_tools_observed" ? "Folder trust applies to the displayed workspace"
             : "when LLMRelay protected Keychain files"),
           "missing version or AGY runtime qualification");
@@ -22204,13 +22222,15 @@ Deno.test("Providers inspects local facts without sessions and preserves histori
             executable_path: `/fixture/${provider}`,
             executable_version: provider === "codex" ? "codex-cli 0.162.1" : "2.1.296",
             account_identity: provider === "codex" ? "account-1" : null,
-            authentication: "signed in",
+            authentication: provider === "codex" ? "chatgpt_pro" : "not_inspected",
+            writer_unavailable_reason: provider === "codex" ? null : "Writer review pending.",
             model_calls_disabled_reason: disabled,
             guidance: null,
           })),
           checks: providers.map((provider, ordinal) => ({
             ordinal, provider, model: model(provider), effort: "medium",
             plan: "unavailable", reason: disabled, model_listed: true,
+            writer_profile_issue: provider === "codex" ? "Fixture model requires high effort." : null,
             proof_observed_at: null, proof_expires_at: null,
           })),
         } }));
@@ -22257,6 +22277,9 @@ Deno.test("Providers inspects local facts without sessions and preserves histori
     click("Inspect providers");
     await settle();
     check(document.body.textContent?.includes("installed and signed in") &&
+      document.body.textContent.includes("installed, sign-in not checked") &&
+      document.body.textContent.includes("Single agent writing unavailable. Writer review pending.") &&
+      document.body.textContent.includes("Edit this writer before probing. Fixture model requires high effort.") &&
       document.body.textContent.includes("Version codex-cli 0.162.1") &&
       document.body.textContent.includes("Listed in the local model catalog; account access is not tested") &&
       document.body.textContent.includes("No new app-wide coding checks") &&

@@ -40743,6 +40743,14 @@ fn prove_single_agent_admission(fixture: &Fixture, project_id: &str, admission_i
     assert_eq!(probe_availability(), (false, Some(refused)));
     let (context, _) = running_single_agent(fixture, &probe_task);
     let agent = single_agent_channel(fixture, &context);
+    let mut probe_context = agent.clone();
+    probe_context.provider = agenticjira::domain::Provider::Claude;
+    assert!(fixture
+        .store
+        .single_agent_context_payload(&probe_context)
+        .unwrap()
+        .get("worktree_guidance")
+        .is_none());
     single_agent_session_start(fixture, &context);
     let criterion: String = fixture.scalar(&format!(
         "SELECT json_extract(acceptance_criteria_json,'$[0]') FROM tasks WHERE id='{probe_task}'"
@@ -44637,6 +44645,18 @@ fn single_agent_runs_without_trip_and_completes_only_on_exact_acceptance() {
         panic!("a Single agent credential must resolve to the Single agent branch")
     };
     let payload = fixture.store.single_agent_context_payload(&agent).unwrap();
+    assert!(payload.get("worktree_guidance").is_none());
+    let mut claude = agent.clone();
+    claude.provider = agenticjira::domain::Provider::Claude;
+    let isolated = fixture.store.single_agent_context_payload(&claude).unwrap();
+    assert!(isolated["worktree_guidance"]
+        .as_str()
+        .unwrap()
+        .contains("diff -u or cmp"));
+    assert_eq!(
+        isolated["channel_operations"],
+        payload["channel_operations"]
+    );
     assert_eq!(payload["run_binding_id"], context.attempt_id);
     assert_eq!(
         payload["task"]["acceptance_criteria"][0],

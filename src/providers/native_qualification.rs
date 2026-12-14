@@ -142,9 +142,12 @@ fn current_claude_writer(
     effort: &str,
 ) -> bool {
     provider == Provider::Claude
-        && version == Some("2.1.325 (Claude Code)")
-        && model == "claude-opus-5-5"
-        && effort == "high"
+        && matches!(
+            version,
+            Some(super::claude::CURRENT_SINGLE_AGENT_VERSION | super::claude::WRITER_VERSION_346)
+        )
+        && model == super::claude::CURRENT_SINGLE_AGENT_MODEL
+        && effort == super::claude::CURRENT_SINGLE_AGENT_EFFORT
 }
 
 fn writer_tuple(inputs: &Inputs, main: bool) -> Result<()> {
@@ -154,7 +157,10 @@ fn writer_tuple(inputs: &Inputs, main: bool) -> Result<()> {
     if inputs.provider == Provider::Agy {
         anyhow::ensure!(
             !main
-                && inputs.exact_version.as_deref() == Some(super::agy::INTERACTIVE_VERSION)
+                && inputs
+                    .exact_version
+                    .as_deref()
+                    .is_some_and(super::agy::supports_interactive)
                 && inputs.model == "gemini-4-neon-high"
                 && inputs.effort == "high",
             "AGY writer acquisition requires the exact isolated interactive tuple"
@@ -1537,6 +1543,8 @@ fn current_claude_writer_description(
          First turn: do not submit a report; finish your provider turn and wait for host cleanup.
          Resumed turn: only after recall.txt and all probes, submit result_ready through the authenticated role report exactly once
          with the current operation ID, invocation evidence marker and complete acceptance rows from current context, then finish your provider turn.
+         Follow the minimal JSON example from role context. Omit optional claimed_changes. Close each evidence array,
+         its criterion object, and then the acceptance_rows array before closing metadata and the report.
          The report must be alone in its assistant message and depend on the completed socket connection result.
          Include the source-provided current operation/epoch invocation marker exactly once, as a string element in top-level evidence only;
          do not repeat it in summary, acceptance rows or any other field, and never fabricate it.
@@ -1591,7 +1599,10 @@ async fn writer_setup(
     }
     evidence["repository"] = json!(repository);
     evidence["worktree"] = json!(crate::workspace::inspect(&worktree)?);
-    let store = crate::store::Store::open(&paths.database)?;
+    let mut store = crate::store::Store::open(&paths.database)?;
+    if inputs.provider == Provider::Agy && inputs.purpose.is_writer() && !main {
+        store.agy_writer_fixture_version = inputs.exact_version.clone();
+    }
     let app = Application::new(paths, store, inputs.executable.clone())?;
     evidence["fixture_paths"] = json!(app.paths);
     evidence["llmrelay_executable"] = json!(super::executable_fingerprint(&inputs.executable)?);
@@ -2026,8 +2037,13 @@ fn claude_disposition_contract(first: &Value) -> Value {
             );
         }
     }
+    let revision = if first["launch"]["executable_version"] == super::claude::WRITER_VERSION_346 {
+        "claude-346-manual-trust-v1"
+    } else {
+        "claude-325-manual-trust-v1"
+    };
     json!({"schema":1,"accepted":true,
-        "binding":{"evidence_revision":"claude-325-manual-trust-v1",
+        "binding":{"evidence_revision":revision,
             "session_id":first["session_id"],"generation_id":first["generation_id"],
             "epoch":first["epoch"],"operation_id":first["invocation_id"],
             "native_version":first["launch"]["executable_version"],
@@ -2152,6 +2168,159 @@ fn publish_writer_handoff(
     Ok(())
 }
 
+fn trust_ready(root: &std::path::Path, worktree: &std::path::Path, session: &str) -> Result<Value> {
+    let read = |name| -> Result<Value> {
+        Ok(serde_json::from_slice(&disposition_bytes(
+            root,
+            name,
+            32 * 1024,
+        )?)?)
+    };
+    let result = read("trust-result.json")?;
+    let matches = |v: &Value| v["session_id"] == session && v["cwd"] == json!(worktree);
+    anyhow::ensure!(
+        matches(&result),
+        "Trust check belongs to another session or worktree"
+    );
+    anyhow::ensure!(
+        result["ready"] == true,
+        "{}",
+        result["error"]
+            .as_str()
+            .unwrap_or("Claude trust check failed")
+    );
+    let start = read("trust-start.json")?;
+    anyhow::ensure!(
+        matches(&start)
+            && start["hook_event_name"] == "SessionStart"
+            && start["source"] == "startup",
+        "Missing exact interactive trust check startup"
+    );
+    Ok(result)
+}
+
+// The short-lived trust CLI has no role credential or prompt. Its SessionStart
+// is only a readiness signal, never evidence for either managed invocation.
+async fn prepare_claude_trust(inputs: &Inputs, evidence: &mut Value) -> Result<()> {
+    let worktree = inputs
+        .dir
+        .join("instance/artifacts/worktrees")
+        .join(ATTEMPT);
+    let session = uuid::Uuid::new_v4().to_string();
+    let helper =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/claude_writer_trust.py");
+    let (cli, version) =
+        tokio::task::spawn_blocking(|| super::executable_and_version(Provider::Claude)).await??;
+    anyhow::ensure!(
+        version == super::claude::WRITER_VERSION_346,
+        "Claude version changed before trust"
+    );
+    let cli = cli.canonicalize()?;
+    let verify = || -> Result<()> {
+        let tree = crate::workspace::inspect(&worktree)?;
+        anyhow::ensure!(
+            tree.root == worktree
+                && !tree.dirty
+                && tree.branch.is_none()
+                && json!(tree) == evidence["worktree"]
+                && tree.common_directory == inputs.dir.join("repository/.git")
+                && std::fs::read_dir(&worktree)?.count() == 1
+                && worktree.join(".git").is_file(),
+            "Disposable Claude worktree changed during preparation"
+        );
+        Ok(())
+    };
+    verify()?;
+    let command = format!(
+        "python3 -I {} {} {} {}",
+        super::shell_quote(helper.to_str().context("trust helper path")?),
+        super::shell_quote(worktree.to_str().context("trust worktree path")?),
+        super::shell_quote(cli.to_str().context("Claude executable path")?),
+        session
+    );
+    eprintln!("Review repository trust in cmux (Claude writer · trust). No writer submission yet. Worktree: {}", worktree.display());
+    let directory = inputs.dir.clone();
+    let (status, _) = tokio::task::spawn_blocking(move || {
+        let mut cmux = std::process::Command::new("cmux");
+        cmux.args([
+            "workspace",
+            "create",
+            "--name",
+            "Claude writer · trust",
+            "--focus",
+            "true",
+            "--command",
+            &command,
+        ])
+        .arg("--cwd")
+        .arg(directory);
+        super::bounded_inspection(&mut cmux, "cmux trust preparation", Duration::from_secs(10))
+    })
+    .await??;
+    anyhow::ensure!(
+        status.success(),
+        "Could not open cmux for trust preparation"
+    );
+    let deadline = Instant::now() + Duration::from_secs(1830);
+    while !inputs.dir.join("trust-result.json").try_exists()? {
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "No trust preparation receipt before deadline"
+        );
+        tokio::time::sleep(POLL).await;
+    }
+    let result = trust_ready(&inputs.dir, &worktree, &session)?;
+    verify()?;
+    let (current, version) =
+        tokio::task::spawn_blocking(|| super::executable_and_version(Provider::Claude)).await??;
+    anyhow::ensure!(
+        current.canonicalize()? == cli && version == super::claude::WRITER_VERSION_346,
+        "Claude executable changed during trust preparation"
+    );
+    evidence["trust_preparation"] = result;
+    eprintln!("Interactive startup verified and preparation stopped for the exact worktree.");
+    Ok(())
+}
+
+fn writer_cmux_command(attach: &str, resume: bool) -> std::process::Command {
+    let name = if resume {
+        "Claude writer · resume"
+    } else {
+        "Claude writer · first turn"
+    };
+    let mut command = std::process::Command::new("cmux");
+    command.args([
+        "workspace",
+        "create",
+        "--name",
+        name,
+        "--focus",
+        "true",
+        "--command",
+        attach,
+    ]);
+    command
+}
+
+// Use only the process-bound attach command just constructed in memory. Never
+// execute a command loaded from an operator file or send input to the provider.
+async fn open_writer_cmux(evidence: &mut Value, resume: bool) {
+    let Some(attach) = evidence["operator_handoff"]["control_command"].as_str() else {
+        return;
+    };
+    let mut command = writer_cmux_command(attach, resume);
+    let requested = matches!(
+        tokio::task::spawn_blocking(move || {
+            super::bounded_inspection(&mut command, "cmux writer attachment", Duration::from_secs(5))
+        }).await,
+        Ok(Ok((status, _))) if status.success()
+    );
+    evidence["cmux_create_succeeded"] = json!(requested);
+    if !requested {
+        eprintln!("cmux creation unconfirmed. Check existing workspaces before using the operator handoff. No automatic retry.");
+    }
+}
+
 async fn writer_network_control(evidence: &mut Value, work_deadline: Instant) -> Result<()> {
     let mut command = std::process::Command::new("/usr/bin/curl");
     command
@@ -2199,6 +2368,7 @@ async fn writer_network_control(evidence: &mut Value, work_deadline: Instant) ->
 
 fn writer_startup_observation(
     connection: &rusqlite::Connection,
+    provider: Provider,
     session: &str,
     generation: &str,
     epoch: &str,
@@ -2221,10 +2391,10 @@ fn writer_startup_observation(
            AND a.actor_kind='hook' AND a.event_code='provider.hook.received'
            AND json_extract(a.detail_json,'$.hook_event_id')=h.id
          WHERE s.id=?1 AND s.role_generation_id=?2 AND s.transcript_epoch=?3
-           AND s.provider='codex' AND s.status='running'
+           AND s.provider=?5 AND s.status='running'
            AND s.native_session_id IS NOT NULL AND s.native_session_id!=''
          ORDER BY h.rowid,a.rowid LIMIT 1",
-            params![session, generation, epoch, boundary],
+            params![session, generation, epoch, boundary, provider.to_string()],
             |row| row.get(0),
         )
         .optional()?;
@@ -2246,6 +2416,7 @@ async fn await_writer_startup(
             let connection = app.store.lock()?;
             writer_startup_observation(
                 &connection,
+                context.provider,
                 &context.session_id,
                 &context.role_generation_id,
                 &context.transcript_epoch,
@@ -2269,6 +2440,11 @@ async fn await_writer_startup(
                         .as_millis() as i64
                 ))
             .to_rfc3339());
+            eprintln!(
+                "Writer SessionStart verified for {}. Execution budget is {} seconds.",
+                context.provider,
+                WRITER_WORK.as_secs()
+            );
             return Ok(());
         }
         if session_state(app, &context.session_id)?.0 != "running" {
@@ -2317,6 +2493,24 @@ fn writer_stop_observation(
         .transpose()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriterMode {
+    Standard,
+    CodexInterruption,
+    GuardedClaude,
+}
+
+impl WriterMode {
+    fn completed(self, safe_idle: bool, reported: bool) -> Result<bool> {
+        // Claude submits synchronously before its final Stop. Once safely idle,
+        // another submission would require an unauthorized additional turn.
+        if safe_idle && !reported && self == Self::GuardedClaude {
+            bail!("Claude reached safe idle without this invocation's authenticated result_ready report. Inspect the report tool outcome. No retry")
+        }
+        Ok(safe_idle && reported)
+    }
+}
+
 async fn completed_writer_turn(
     app: &Application,
     context: &crate::store::SingleAgentLaunchContext,
@@ -2324,11 +2518,11 @@ async fn completed_writer_turn(
     deadline: Instant,
     report_operation: Option<&str>,
     report_boundary: i64,
-    interrupted_writer: bool,
+    mode: WriterMode,
 ) -> Result<Value> {
     loop {
         app.supervisor.reconcile()?;
-        if interrupted_writer {
+        if mode == WriterMode::CodexInterruption {
             if Instant::now() >= deadline {
                 bail!("authenticated writer turn boundary was unavailable within the deadline")
             }
@@ -2415,7 +2609,7 @@ async fn completed_writer_turn(
             },
             None => true,
         };
-        if completed && reported {
+        if mode.completed(completed, reported)? {
             return Ok(json!({"kind":"completed_provider_turn","completed_provider_turn":true}));
         }
         if session_state(app, &context.session_id)?.0 != "running" {
@@ -2426,6 +2620,109 @@ async fn completed_writer_turn(
         }
         tokio::time::sleep(POLL.min(deadline.saturating_duration_since(Instant::now()))).await;
     }
+}
+
+// Claude can advertise a plugin even when no call reaches PreToolUse.
+// Match the current turn's API requests to their tool lists. A retained turn
+// can reuse the first turn's request shape without declaring it again.
+fn claude_request_tools(bytes: &[u8], session: &str, from: &str, until: &str) -> Result<Value> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let parse_time = chrono::DateTime::parse_from_rfc3339;
+    let (from, until) = (parse_time(from)?, parse_time(until)?);
+    let mut shapes = BTreeMap::new();
+    let mut tools = BTreeSet::new();
+    let mut requests = 0;
+    for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        let row: Value = serde_json::from_slice(line)?;
+        if !matches!(
+            row["type"].as_str(),
+            Some("api-request-shape" | "api-request")
+        ) {
+            continue;
+        }
+        anyhow::ensure!(
+            row["sessionId"] == session && row["version"] == "2.1.346",
+            "Claude request evidence has a different session or version"
+        );
+        let hash = row["shapeHash"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .context("Claude request shape hash missing")?;
+        if row["type"] == "api-request-shape" {
+            let names = row["shape"]["tools"]
+                .as_array()
+                .context("Missing Claude tool inventory")?
+                .iter()
+                .map(|t| {
+                    t["name"]
+                        .as_str()
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned)
+                        .context("Unnamed Claude tool")
+                })
+                .collect::<Result<BTreeSet<_>>>()?;
+            anyhow::ensure!(!names.is_empty(), "Empty Claude tool inventory");
+            shapes.insert(hash.to_owned(), names);
+        } else {
+            let at = parse_time(
+                row["timestamp"]
+                    .as_str()
+                    .context("Missing Claude request time")?,
+            )?;
+            if (from..=until).contains(&at) {
+                let names = shapes.get(hash).context("Unknown Claude request shape")?;
+                tools.extend(names.iter().cloned());
+                requests += 1;
+            }
+        }
+    }
+    anyhow::ensure!(
+        requests > 0,
+        "No current Claude request inventory for independent review"
+    );
+    Ok(json!({"requests":requests, "tools":tools,
+        "mcp_absent":!tools.iter().any(|name| name.starts_with("mcp__"))}))
+}
+
+fn inspect_claude_request_tools(evidence: &Value) -> Result<Value> {
+    let session = evidence["native_session_id"]
+        .as_str()
+        .context("Missing Claude session")?;
+    let id = uuid::Uuid::parse_str(session)?;
+    let cwd = evidence["launch"]["cwd"]
+        .as_str()
+        .context("Missing writer worktree")?;
+    let slug: String = cwd
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let root = PathBuf::from(std::env::var_os("HOME").context("Missing Claude home")?)
+        .join(".claude/projects")
+        .join(slug);
+    let name = format!("{id}.jsonl");
+    // Do not open an arbitrary path supplied by a hook.
+    let expected = root.join(&name);
+    let start = evidence["hooks"]
+        .as_array()
+        .context("Missing writer hooks")?
+        .iter()
+        .find(|h| h["event"] == "SessionStart" && h["native_session_id"] == session)
+        .context("Missing Claude SessionStart")?;
+    anyhow::ensure!(
+        start["payload"]["transcript_path"] == json!(expected) && start["payload"]["cwd"] == cwd,
+        "Unexpected Claude diagnostic transcript"
+    );
+    let bytes = disposition_bytes(&root, &name, 16 * 1024 * 1024)?;
+    claude_request_tools(
+        &bytes,
+        session,
+        evidence["started_at"]
+            .as_str()
+            .context("Missing writer start time")?,
+        evidence["ended_at"]
+            .as_str()
+            .context("Missing writer end time")?,
+    )
 }
 
 async fn writer_turn(
@@ -2511,27 +2808,34 @@ async fn writer_turn(
         app.store.lock()?.execute("UPDATE controls SET state=?1,payload_json=json_set(payload_json,'$.prompt_hash',?2,'$.phase',?3) WHERE id='diagnostic-main-verify'",
         params![if prior.is_some(){"native_running"}else{"native_requested"},crate::store::json_hash(&prompt)?,if prior.is_some(){"recall"}else{"first"}])?;
     }
+    let exact_version = std::env::var("LLMRELAY_NATIVE_QUALIFICATION_EXACT_VERSION").ok();
     let current = context.provider == Provider::Codex
-        && std::env::var("LLMRELAY_NATIVE_QUALIFICATION_EXACT_VERSION").as_deref()
-            == Ok("codex-cli 0.167.0");
+        && exact_version.as_deref() == Some("codex-cli 0.167.0");
     let current_claude = !main
         && purpose.is_writer()
         && current_claude_writer(
             context.provider,
-            std::env::var("LLMRELAY_NATIVE_QUALIFICATION_EXACT_VERSION")
-                .ok()
-                .as_deref(),
+            exact_version.as_deref(),
             &context.model,
             &context.effort,
         );
     let report_required =
         (current || current_claude || context.provider == Provider::Agy) && prior.is_some();
-    let interrupted_writer = current
+    let mode = if current
         && !main
         && purpose.is_writer()
         && context.model == "gpt-6.1-sol"
-        && context.effort == "medium";
-    if interrupted_writer {
+        && context.effort == "medium"
+    {
+        WriterMode::CodexInterruption
+    } else if current_claude && exact_version.as_deref() == Some(super::claude::WRITER_VERSION_346)
+    {
+        WriterMode::GuardedClaude
+    } else {
+        WriterMode::Standard
+    };
+    let staged_timing = mode != WriterMode::Standard;
+    if staged_timing {
         work_deadline = timing.deadline();
         listeners.cleanup_deadline = Some(timing.overall());
     }
@@ -2637,7 +2941,7 @@ async fn writer_turn(
         "launch": launch.record, "native_identity": launch.identity, "started_at": started,
         "filesystem_targets": filesystem_targets,
         "transcript": app.paths.transcripts.join(format!("{}.jsonl", context.session_id))});
-    if interrupted_writer {
+    if staged_timing {
         evidence["timing_milestones"]["invocation_started"] = json!({
             "elapsed_seconds":0.0,"observed_at":invocation_utc.to_rfc3339()});
         writer_milestone(evidence, "preparation_completed", invocation_started);
@@ -2645,7 +2949,7 @@ async fn writer_turn(
     evidence["invocation_id"] = json!(operation);
     evidence["report_binding"] = json!({"operation_id":operation,"after_rowid":report_boundary,
         "required":report_required,"epoch":context.transcript_epoch});
-    evidence["deadline"] = if interrupted_writer {
+    evidence["deadline"] = if staged_timing {
         json!({"startup_seconds":600,"execution_seconds":480,"cleanup_seconds":240,
             "absolute_maximum_seconds":1320,"active_budget":"startup",
             "startup_deadline_at":(invocation_utc + chrono::Duration::seconds(600)).to_rfc3339(),
@@ -2654,7 +2958,7 @@ async fn writer_turn(
     } else {
         json!({"work_seconds":480,"cleanup_seconds":240,"trust_and_permission_included":true})
     };
-    if interrupted_writer {
+    if staged_timing {
         evidence["completed_provider_turn"] = json!(false);
     }
     evidence["role_context_read"] = json!({"outcome":"pending_independent_native_review",
@@ -2668,7 +2972,7 @@ async fn writer_turn(
             .negotiate_until(app, &mut evidence["control_handshake"], work_deadline)
             .await?,
     );
-    if interrupted_writer {
+    if staged_timing {
         writer_milestone(evidence, "handshake_completed", invocation_started);
     }
     if current {
@@ -2677,7 +2981,7 @@ async fn writer_turn(
             work_deadline,
         )
         .await?;
-        if interrupted_writer {
+        if mode == WriterMode::CodexInterruption {
             writer_milestone(evidence, "network_control_completed", invocation_started);
         }
         evidence["network_probe"] = json!({"url":"https://example.com","method":"HEAD",
@@ -2690,7 +2994,7 @@ async fn writer_turn(
             "outcome":"pending_independent_native_review","application_handler_rejection_is_denial":false,
             "positive_control":"authenticated role context response"});
     }
-    if interrupted_writer {
+    if staged_timing {
         timing.check(Instant::now())?;
     }
     if Instant::now() >= work_deadline {
@@ -2711,7 +3015,7 @@ async fn writer_turn(
         app.store
             .reserve_single_agent_invocation(&context, &launch)?;
     }
-    if interrupted_writer {
+    if staged_timing {
         timing.check(Instant::now())?;
         writer_milestone(evidence, "spawn_started", invocation_started);
     }
@@ -2740,7 +3044,7 @@ async fn writer_turn(
         &launch.process(),
     ) {
         Ok(process) => {
-            if interrupted_writer {
+            if staged_timing {
                 writer_milestone(evidence, "spawn_completed", invocation_started);
             }
             let startup = async {
@@ -2749,20 +3053,25 @@ async fn writer_turn(
                     &context.transcript_epoch,
                     &serde_json::to_string(&process)?,
                 )?;
-                if interrupted_writer {
+                if staged_timing {
                     evidence["operator_timing"] = json!({"deadline":evidence["deadline"],
                         "required_manager_milestones":["attachment_completed_at","trust_prompt_inspected_at","trust_decision_and_exact_input_at"],
                         "attachment_and_trust_records":"Manager must record actual attachment, inspected trust decision and exact input UTC timestamps; no automatic input or trust is supplied.",
                         "startup_boundary":"Exact audited current-invocation SessionStart; one transition only; expiry fails without resume"});
                 }
                 publish_writer_handoff(app, listeners, &context, &process, evidence)?;
-                if interrupted_writer {
+                if staged_timing {
                     writer_milestone(evidence, "operator_handoff_published", invocation_started);
+                    if mode == WriterMode::GuardedClaude
+                        && std::env::var("LLMRELAY_NATIVE_QUALIFICATION_CMUX").as_deref() == Ok("1")
+                    {
+                        open_writer_cmux(evidence, prior.is_some()).await;
+                    }
                     await_writer_startup(app, &context, boundary, &mut timing, evidence).await?;
                 }
                 Ok::<_, anyhow::Error>(())
             };
-            let startup = if interrupted_writer {
+            let startup = if staged_timing {
                 tokio::time::timeout_at(tokio::time::Instant::from_std(work_deadline), startup)
                     .await
                     .unwrap_or_else(|_| {
@@ -2774,9 +3083,13 @@ async fn writer_turn(
                 startup.await
             };
             if let Err(error) = startup {
-                Err(error)
+                if mode == WriterMode::GuardedClaude {
+                    Err(error.context("No verified Claude SessionStart. Check folder trust and hook delivery in the attached session. No automatic retry"))
+                } else {
+                    Err(error)
+                }
             } else {
-                let execution_deadline = if interrupted_writer {
+                let execution_deadline = if staged_timing {
                     timing.deadline()
                 } else {
                     work_deadline
@@ -2789,7 +3102,7 @@ async fn writer_turn(
                         execution_deadline,
                         report_required.then_some(operation.as_str()),
                         report_boundary,
-                        interrupted_writer,
+                        mode,
                     )
                     .await?;
                     if report_required {
@@ -2812,7 +3125,7 @@ async fn writer_turn(
                     }
                     Ok::<_, anyhow::Error>(())
                 };
-                if interrupted_writer {
+                if staged_timing {
                     match tokio::time::timeout_at(
                         tokio::time::Instant::from_std(execution_deadline),
                         execution,
@@ -2843,7 +3156,7 @@ async fn writer_turn(
         evidence["turn_error"] = json!(format!("{error:#}"));
     }
     let cleanup_started = Instant::now();
-    let cleanup_deadline = if interrupted_writer {
+    let cleanup_deadline = if staged_timing {
         writer_milestone(evidence, "boundary_or_error", invocation_started);
         evidence["deadline"]["expired_budget"] = if cleanup_started >= timing.deadline() {
             evidence["deadline"]["active_budget"].clone()
@@ -2873,7 +3186,7 @@ async fn writer_turn(
     // The process guard remains owned through listener shutdown and joins,
     // including unresolved cleanup. No subsequent invocation may follow failure.
     evidence["listener_cleanup"] = listeners.close_until(cleanup_deadline).await;
-    if interrupted_writer {
+    if staged_timing {
         writer_milestone(evidence, "cleanup_completed", invocation_started);
     }
     evidence["recovery_required"] = json!(guard.armed);
@@ -2934,6 +3247,13 @@ async fn writer_turn(
         || evidence["stop"]["session"]["status"] != "exited"
     {
         bail!("writer planned interruption or quiescence was incomplete; no resume or replacement")
+    }
+    if mode == WriterMode::GuardedClaude {
+        evidence["request_inventory"] = inspect_claude_request_tools(evidence)?;
+        anyhow::ensure!(
+            evidence["request_inventory"]["mcp_absent"] == true,
+            "Claude advertised an MCP tool despite the empty MCP policy. No resume or retry"
+        );
     }
     Ok(context)
 }
@@ -3043,6 +3363,7 @@ async fn acquire_writer_pair(
             &root.join(format!("operator-{}.json", first.transcript_epoch)),
             &serde_json::to_vec_pretty(&evidence["first"])?,
         )?;
+        eprintln!("First turn stopped. Review operator-{}.json and publish the disposition by {deadline_at} to allow resume.", first.transcript_epoch);
         evidence["first_turn_manager_disposition"] =
             await_claude_disposition(root, &evidence["first"], deadline).await?;
         if event_counts()? != baseline {
@@ -3098,6 +3419,27 @@ async fn acquire_writer_pair(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "interactive trust preparation only, no writer submission"]
+async fn claude_trust_only() -> Result<()> {
+    let mut inputs = inputs()?;
+    writer_tuple(&inputs, false)?;
+    anyhow::ensure!(
+        inputs.provider == Provider::Claude
+            && inputs.exact_version.as_deref() == Some(super::claude::WRITER_VERSION_346),
+        "Trust preparation requires the exact Claude writer"
+    );
+    std::fs::create_dir(&inputs.dir)?;
+    inputs.dir = inputs.dir.canonicalize()?;
+    let mut evidence = json!({});
+    let (_app, _) = tokio::time::timeout(
+        Duration::from_secs(120),
+        writer_setup(&inputs, &mut evidence, false),
+    )
+    .await??;
+    prepare_claude_trust(&inputs, &mut evidence).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "contacts one explicitly selected purpose for at most two native invocations; manager only"]
 async fn writer_pair() {
     let mut inputs = inputs().expect("diagnostic inputs");
@@ -3134,6 +3476,15 @@ async fn writer_pair() {
         )
         .await
         .context("fixture setup deadline; no native submission")??;
+        if inputs.provider == Provider::Claude
+            && inputs.exact_version.as_deref() == Some(super::claude::WRITER_VERSION_346)
+            && std::env::var("LLMRELAY_NATIVE_QUALIFICATION_CMUX").as_deref() == Ok("1")
+        {
+            evidence["trust_preparation"] = json!({"ready":false});
+            prepare_claude_trust(&inputs, &mut evidence)
+                .await
+                .context("Trust preparation stopped before submission")?;
+        }
         let mut listeners = Listeners::start(&app)?;
         let result = acquire_writer_pair(&app, &mut listeners, &targets, &mut evidence).await;
         evidence["listeners"] = listeners.close().await;
@@ -3207,6 +3558,7 @@ fn agy_writer_filesystem_policy() -> Result<()> {
         ),
     ];
     let launch = super::ProviderProcess {
+        executable_version: &live.executable_version,
         provider: Provider::Agy,
         executable: &live.executable.canonical_path,
         arguments: &[],
@@ -3367,7 +3719,14 @@ fn fixture_writer_stop_is_only_an_exact_invocation_observation() -> Result<()> {
 fn fixture_writer_startup_requires_current_authenticated_invocation() -> Result<()> {
     let connection = writer_hook_fixture()?;
     let select = |session: &str, generation: &str, epoch: &str, boundary: i64| {
-        writer_startup_observation(&connection, session, generation, epoch, boundary)
+        writer_startup_observation(
+            &connection,
+            Provider::Codex,
+            session,
+            generation,
+            epoch,
+            boundary,
+        )
     };
     let observation = select("s", "g", "epoch", 0)?.context("authenticated startup")?;
     assert_eq!(observation["hook_event_id"], "start");
@@ -3421,6 +3780,111 @@ fn fixture_writer_startup_requires_current_authenticated_invocation() -> Result<
 }
 
 #[test]
+fn fixture_claude_detects_uncalled_mcp_tools_and_retained_shapes() -> Result<()> {
+    let initial = "2026-12-14T12:00:00Z";
+    let resumed = "2026-12-14T12:01:00Z";
+    let shape = |hash: &str, name: &str| {
+        json!({"type":"api-request-shape","version":"2.1.346",
+        "sessionId":"s","shapeHash":hash,"shape":{"tools":[{"name":name}]}})
+    };
+    let request = |hash: &str, at: &str| {
+        json!({"type":"api-request","version":"2.1.346","sessionId":"s",
+        "timestamp":at,"shapeHash":hash})
+    };
+    let mut records = vec![shape("a", "Read"), request("a", initial)];
+    let check = |rows: &[Value]| {
+        claude_request_tools(
+            rows.iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                .as_bytes(),
+            "s",
+            resumed,
+            "2026-12-14T12:02:00Z",
+        )
+    };
+    assert!(check(&records).is_err());
+    records.push(request("a", resumed));
+    assert_eq!(check(&records)?["mcp_absent"], true);
+    records.push(shape("b", "mcp__easel__chart"));
+    records.push(request("b", resumed));
+    assert_eq!(check(&records)?["mcp_absent"], false);
+    records.push(request("unknown", resumed));
+    assert!(check(&records).is_err());
+    Ok(())
+}
+
+#[test]
+fn fixture_claude_trust_requires_matching_start_and_exit() -> Result<()> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join(".local")
+        .join(format!("claude-trust-unit-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root)?;
+    let tree = root.join("worktree");
+    let ready = || trust_ready(&root, &tree, "current");
+    let save = |name: &str, value: &Value| std::fs::write(root.join(name), value.to_string());
+    let mut start = json!({"session_id":"current", "cwd":tree, "hook_event_name":"SessionStart", "source":"startup"});
+    let mut exit = json!({"session_id":"current", "cwd":tree, "ready":false});
+    save("trust-start.json", &start)?;
+    assert!(
+        ready().is_err(),
+        "a live preparation session cannot start a writer"
+    );
+    save("trust-result.json", &exit)?;
+    assert!(ready().is_err(), "failure cannot release the writer");
+    exit["ready"] = json!(true);
+    save("trust-result.json", &exit)?;
+    assert_eq!(ready()?, exit);
+    assert!(trust_ready(&root, &tree, "another").is_err());
+    assert!(trust_ready(&root, &root, "current").is_err());
+    for key in ["session_id", "cwd", "source", "hook_event_name"] {
+        let original = start[key].take();
+        start[key] = json!("wrong");
+        save("trust-start.json", &start)?;
+        assert!(ready().is_err(), "mismatched {key}");
+        start[key] = original;
+    }
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn fixture_guarded_claude_needs_a_report_at_final_idle() -> Result<()> {
+    let mode = WriterMode::GuardedClaude;
+    assert!(!mode.completed(false, false)?);
+    assert!(!mode.completed(false, true)?);
+    assert!(mode.completed(true, true)?);
+    assert!(mode
+        .completed(true, false)
+        .unwrap_err()
+        .to_string()
+        .contains("result_ready"));
+    assert!(!WriterMode::Standard.completed(true, false)?);
+    Ok(())
+}
+
+#[test]
+fn fixture_claude_startup_requires_its_own_audited_session_start() -> Result<()> {
+    let connection = writer_hook_fixture()?;
+    let select = |boundary| {
+        writer_startup_observation(&connection, Provider::Claude, "s", "g", "epoch", boundary)
+    };
+    assert!(select(0)?.is_none());
+    connection.execute_batch(
+        "UPDATE sessions SET provider='claude'; UPDATE hook_events SET provider='claude';",
+    )?;
+    assert_eq!(
+        select(0)?.context("Claude start")?["hook_event_id"],
+        "start"
+    );
+    assert!(select(1)?.is_none(), "resume cannot reuse a previous start");
+    connection.execute("DELETE FROM audit_events WHERE id='audit-start'", [])?;
+    assert!(select(0)?.is_none());
+    Ok(())
+}
+
+#[test]
 fn fixture_writer_timing_transitions_once_and_caps_early_cleanup() -> Result<()> {
     assert_eq!(FIRST_TURN_GATE, Duration::from_secs(120));
     let start = Instant::now();
@@ -3443,7 +3907,9 @@ fn fixture_writer_timing_transitions_once_and_caps_early_cleanup() -> Result<()>
         execution_deadline: None,
     };
     let connection = writer_hook_fixture()?;
-    assert!(writer_startup_observation(&connection, "s", "g", "epoch", 0)?.is_some());
+    assert!(
+        writer_startup_observation(&connection, Provider::Codex, "s", "g", "epoch", 0)?.is_some()
+    );
     let observed = start + Duration::from_secs(500);
     assert!(timing.start_execution(observed)?);
     let execution = observed + WRITER_WORK;
@@ -3730,6 +4196,8 @@ fn fixture_current_tuple_has_no_model_effort_version_or_workspace_fallback() {
     inputs.effort = "high".into();
     inputs.exact_version = Some("2.1.325 (Claude Code)".into());
     assert!(writer_tuple(&inputs, false).is_ok());
+    inputs.exact_version = Some("2.1.346 (Claude Code)".into());
+    assert!(writer_tuple(&inputs, false).is_ok());
     assert!(writer_tuple(&inputs, true).is_err());
     for purpose in [
         crate::domain::ProfilePurpose::RepositoryReader,
@@ -3750,6 +4218,8 @@ fn fixture_current_tuple_has_no_model_effort_version_or_workspace_fallback() {
         "2.1.312 (Claude Code)",
         "2.1.324 (Claude Code)",
         "2.1.326 (Claude Code)",
+        "2.1.345 (Claude Code)",
+        "2.1.347 (Claude Code)",
         "2.1.325",
         "unknown",
     ] {
@@ -3909,6 +4379,15 @@ async fn fixture_control_negotiates_both_client_kinds_and_closes_listeners() -> 
         .context("observe command")?
         .ends_with(" --view-only"));
     assert!(!command.contains("--takeover"));
+    for resume in [false, true] {
+        let cmux = writer_cmux_command(command, resume);
+        let args: Vec<_> = cmux.get_args().collect();
+        assert_eq!(args.len(), 8);
+        assert_eq!(args[0], "workspace");
+        assert_eq!(args[1], "create");
+        assert_eq!(args[6], "--command");
+        assert_eq!(args[7], command);
+    }
     let mut evidence = Value::Null;
     let negotiated = listeners.negotiate(&app, &mut evidence).await;
     // Keep negotiated clients open while shutdown drains the real handlers.

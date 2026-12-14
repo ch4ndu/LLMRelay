@@ -257,6 +257,84 @@ fn check_state(store: &Store, invocation: &str) -> String {
 }
 
 #[test]
+fn writer_inspection_checks_the_installed_version_without_contacting_a_model() {
+    let bundles = BundleSet::embedded();
+    for (provider, version, expected) in [
+        (Provider::Codex, "codex-cli 0.177.1", Some("0.162.1")),
+        (Provider::Claude, "2.1.346 (Claude Code)", None),
+        (Provider::Claude, "2.1.347 (Claude Code)", Some("2.1.346")),
+        (Provider::Claude, "2.1.325 (Claude Code)", None),
+        (Provider::Agy, "1.5.30", Some("retained writer")),
+    ] {
+        let mut local = inspection(&bundles, Provider::Claude, None);
+        local.provider = provider;
+        let cli = local.installation.as_mut().unwrap();
+        cli.provider = provider;
+        cli.executable_version = version.into();
+        let preview =
+            provider_validation_preview_in(&bundles, &[select(provider, "example")], &[local])
+                .unwrap();
+        assert_eq!(preview.model_calls_required, 0);
+        let reason = preview.installations[0]
+            .writer_unavailable_reason
+            .as_deref();
+        match expected {
+            Some(message) => {
+                let reason = reason.unwrap();
+                assert!(reason.contains(message), "{reason}");
+                assert!(!reason.contains("2.1.328"), "{reason}");
+            }
+            None => assert_eq!(reason, None),
+        }
+    }
+}
+
+#[test]
+fn writer_profile_preview_checks_each_selection_with_the_installed_cli() {
+    let bundles = BundleSet::embedded();
+    let mut local = inspection(&bundles, Provider::Claude, None);
+    let valid = ProviderValidationSelection {
+        provider: Provider::Claude,
+        model: "claude-opus-5-5".into(),
+        effort: "high".into(),
+    };
+    let selections = [
+        valid.clone(),
+        ProviderValidationSelection {
+            effort: "medium".into(),
+            ..valid.clone()
+        },
+        ProviderValidationSelection {
+            model: "other".into(),
+            ..valid
+        },
+    ];
+    for version in ["2.1.325 (Claude Code)", "2.1.346 (Claude Code)"] {
+        local.installation.as_mut().unwrap().executable_version = version.into();
+        let preview =
+            provider_validation_preview_in(&bundles, &selections, std::slice::from_ref(&local))
+                .unwrap();
+        assert_eq!(preview.model_calls_required, 0);
+        assert_eq!(preview.installations.len(), 1);
+        assert!(preview.installations[0].writer_unavailable_reason.is_none());
+        assert!(preview.checks[0].writer_profile_issue.is_none());
+        for check in &preview.checks[1..] {
+            let reason = check.writer_profile_issue.as_deref().unwrap();
+            assert!(
+                reason.contains(version) && reason.contains("claude-opus-5-5 with high effort")
+            );
+        }
+    }
+    local.installation.as_mut().unwrap().executable_version = "2.1.328 (Claude Code)".into();
+    let preview = provider_validation_preview_in(&bundles, &selections, &[local]).unwrap();
+    assert!(preview.installations[0].writer_unavailable_reason.is_some());
+    assert!(preview
+        .checks
+        .iter()
+        .all(|check| check.writer_profile_issue.is_none()));
+}
+
+#[test]
 fn provider_inspection_is_local_and_new_app_wide_starts_require_a_project() {
     let (root, store) = open("local-inspection");
     let bundles = policy_bundles(false);

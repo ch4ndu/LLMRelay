@@ -337,6 +337,7 @@ pub(crate) enum ProviderCheckOutcome<'a> {
 }
 
 fn provider_validation_preview_in(
+    bundles: &crate::provider_compatibility::BundleSet,
     selections: &[ProviderValidationSelection],
     inspections: &[ProviderLocalInspection],
 ) -> Result<ProviderValidationPreviewDto> {
@@ -368,6 +369,17 @@ fn provider_validation_preview_in(
                 account_identity: account.and_then(|value| value.account_identity.clone()),
                 authentication: account.map(|value| value.authentication.clone()),
                 model_calls_disabled_reason: Some(PROVIDER_CHECK_PROJECT_REQUIRED.into()),
+                writer_unavailable_reason: match &inspection.installation {
+                    Err(reason) => Some(reason.clone()),
+                    Ok(cli) => match bundles.resolve_policy(
+                        inspection.provider,
+                        &cli.executable_version,
+                        crate::provider_compatibility::PolicyMode::SingleAgentWriter,
+                    ) {
+                        Err(error) => Some(error.explanation().message.clone()),
+                        Ok(binding) => binding.native_calls_disabled_reason().map(str::to_owned),
+                    },
+                },
                 guidance: inspection
                     .installation
                     .as_ref()
@@ -383,6 +395,21 @@ fn provider_validation_preview_in(
             .iter()
             .position(|inspection| inspection.provider == selection.provider)
             .ok_or_else(|| anyhow!("{} was not inspected", selection.provider))?;
+        let installed = &installations[index];
+        let writer_profile_issue = installed
+            .executable_version
+            .as_deref()
+            .filter(|_| installed.writer_unavailable_reason.is_none())
+            .and_then(|version| {
+                crate::providers::require_writer_selection(
+                    selection.provider,
+                    version,
+                    &selection.model,
+                    &selection.effort,
+                )
+                .err()
+            })
+            .map(|error| error.to_string());
         checks.push(ProviderCheckPreviewDto {
             ordinal: ordinal as u32,
             provider: selection.provider,
@@ -392,6 +419,7 @@ fn provider_validation_preview_in(
             reason: PROVIDER_CHECK_PROJECT_REQUIRED.into(),
             proof_observed_at: None,
             proof_expires_at: None,
+            writer_profile_issue,
             model_listed: inspections[index].catalog.as_ref().map(|catalog| {
                 catalog.iter().any(|(model, efforts)| {
                     model == &selection.model && efforts.contains(&selection.effort)
@@ -963,7 +991,7 @@ impl Store {
         selections: &[ProviderValidationSelection],
         inspections: &[ProviderLocalInspection],
     ) -> Result<ProviderValidationPreviewDto> {
-        provider_validation_preview_in(selections, inspections)
+        provider_validation_preview_in(&self.compatibility_bundles, selections, inspections)
     }
 
     pub(crate) fn start_provider_validation(
@@ -2531,6 +2559,50 @@ pub(crate) struct BrowserLaunchReceipt<'a> {
     pub entity_id: &'a str,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ResumeReceipt<'a> {
+    pub(crate) launch: BrowserLaunchReceipt<'a>,
+    pub(crate) expected_epoch: Option<&'a str>,
+}
+
+impl ResumeReceipt<'_> {
+    fn replay_or_check_epoch(
+        self,
+        transaction: &Transaction<'_>,
+        session_id: &str,
+    ) -> Result<Option<serde_json::Value>> {
+        let existing = browser_launch_receipt_in(
+            transaction,
+            self.launch.operation_id,
+            self.launch.operation_kind,
+            self.launch.input_hash,
+        )?;
+        // Exact replay must survive the epoch change caused by the original resume.
+        if existing.is_none() {
+            require_session_epoch(transaction, session_id, self.expected_epoch)?;
+        }
+        Ok(existing)
+    }
+}
+
+fn require_session_epoch(
+    transaction: &Transaction<'_>,
+    session_id: &str,
+    expected_epoch: Option<&str>,
+) -> Result<()> {
+    if let Some(epoch) = expected_epoch {
+        let current: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND transcript_epoch=?2)",
+            params![session_id, epoch],
+            |row| row.get(0),
+        )?;
+        if !current {
+            bail!("Session output changed. Refresh and select the session again.")
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum BrowserLaunchReservation {
     Reserved,
@@ -3316,13 +3388,6 @@ fn pending_lost_cmux_retirement_for_binding(
         .map_err(Into::into)
 }
 
-fn cmux_view_request_hash(service_boot_id: &str, session_id: &str) -> Result<String> {
-    json_hash(&serde_json::json!({
-        "service_boot_id": service_boot_id,
-        "session_id": session_id,
-    }))
-}
-
 fn cmux_keyboard_control_request_hash(
     service_boot_id: &str,
     session_id: &str,
@@ -3479,6 +3544,8 @@ fn validate_role_report_contract(
 
 #[derive(Clone)]
 pub struct Store {
+    #[cfg(test)]
+    pub(crate) agy_writer_fixture_version: Option<String>,
     pub(crate) connection: Arc<Mutex<Connection>>,
     state_changes: Arc<Notify>,
     root_preparation: Arc<Mutex<()>>,
@@ -3692,6 +3759,8 @@ impl Store {
 
     fn from_connection(connection: Connection) -> Self {
         Self {
+            #[cfg(test)]
+            agy_writer_fixture_version: None,
             connection: Arc::new(Mutex::new(connection)),
             state_changes: Arc::new(Notify::new()),
             compatibility_bundles: Arc::new(crate::provider_compatibility::BundleSet::embedded()),
@@ -4325,8 +4394,30 @@ impl Store {
             params![hook_id,context.session_id,context.role_generation_id,
                 if matched {event} else {"UntrustedNativeEvent"},native,detail.to_string(),peer.peer_pid,peer.peer_process_group_id,
                 peer.peer_start_marker,peer.state,now])?;
+        // Only the first invocation of a new user turn is submission evidence.
+        // Later invocations can repeat the previous input, including the injected task.
+        if active
+            && matched
+            && event == "PreInvocation"
+            && released_prompt.is_none()
+            && payload["invocationNum"] == 0
+        {
+            if let Some(text) = payload["lastUserInput"].as_str() {
+                match_submitted_guidance(
+                    &tx,
+                    &context.role_generation_id,
+                    &context.session_id,
+                    text,
+                    &now,
+                    "matched_agy_pre_invocation",
+                )?;
+            }
+        }
         if active {
-            let readiness = if event == "Stop" && payload["fullyIdle"] == true {
+            let readiness = if event == "Stop"
+                && payload["fullyIdle"] == true
+                && payload["terminationReason"] != "ERROR"
+            {
                 "idle_candidate"
             } else {
                 "busy"
@@ -5094,53 +5185,14 @@ impl Store {
                 .or_else(|| envelope.payload.get("message"))
                 .and_then(|value| value.as_str());
             if let Some(text) = submitted_text {
-                let mut statement = transaction.prepare(&format!(
-                    "SELECT id,COALESCE(submitted_text,body),submitted_digest
-                     FROM guidance_messages
-                     WHERE role_generation_id=?1 AND state IN ('written_awaiting_submit','delivery_unknown')
-                       AND {CURRENT_GUIDANCE_DELIVERY}
-                     ORDER BY rowid DESC LIMIT 101"
-                ))?;
-                let pending = statement
-                    .query_map(
-                        params![context.role_generation_id, context.session_id],
-                        |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                                row.get::<_, Option<String>>(2)?,
-                            ))
-                        },
-                    )?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                drop(statement);
-                let matching = pending
-                    .iter()
-                    .filter(|(_, submitted, digest)| {
-                        submitted_form_intact(submitted, digest.as_deref())
-                            && submitted.trim() == text.trim()
-                    })
-                    .collect::<Vec<_>>();
-                // Bound comparison work and fail closed when more than one current
-                // delivery has the same complete edge-normalized submitted form.
-                if pending.len() <= 100 && matching.len() == 1 {
-                    transaction.execute(
-                        &format!(
-                            "UPDATE guidance_messages
-                             SET state='submitted',reason='matched_native_user_prompt_submit',submitted_at=?3
-                             WHERE id=?4 AND role_generation_id=?1
-                               AND state IN ('written_awaiting_submit','delivery_unknown')
-                               AND submitted_digest IS ?5 AND {CURRENT_GUIDANCE_DELIVERY}"
-                        ),
-                        params![
-                            context.role_generation_id,
-                            context.session_id,
-                            now,
-                            matching[0].0.as_str(),
-                            matching[0].2.as_deref()
-                        ],
-                    )?;
-                }
+                match_submitted_guidance(
+                    &transaction,
+                    &context.role_generation_id,
+                    &context.session_id,
+                    text,
+                    &now,
+                    "matched_native_user_prompt_submit",
+                )?;
             }
         }
         let resume_reconciliation = if current_invocation_submit {
@@ -7249,7 +7301,12 @@ impl Store {
                         &version,
                         crate::provider_compatibility::PolicyMode::SingleAgentWriter,
                     )?;
-                    if let Some(reason) = policy.native_calls_disabled_reason() {
+                    let disabled = policy.native_calls_disabled_reason();
+                    // Only the ignored native writer pair can acquire evidence before
+                    // release. Keep the exact binding and isolated worktree checks.
+                    #[cfg(test)]
+                    let disabled = disabled.filter(|_| self.agy_writer_fixture_version.as_deref() != Some(version.as_str()));
+                    if let Some(reason) = disabled {
                         bail!("{reason}");
                     }
                     if policy.synthetic_origin || policy.effective_hash != hash {
@@ -9488,10 +9545,25 @@ impl Store {
         service_boot_id: &str,
         session_id: &str,
     ) -> Result<Option<CmuxViewOutcome>> {
+        self.reserve_cmux_view_at_epoch(operation_id, service_boot_id, session_id, None)
+    }
+
+    pub(crate) fn reserve_cmux_view_at_epoch(
+        &self,
+        operation_id: &str,
+        service_boot_id: &str,
+        session_id: &str,
+        expected_epoch: Option<&str>,
+    ) -> Result<Option<CmuxViewOutcome>> {
         valid_cmux_uuid("cmux view operation", operation_id)?;
         valid_cmux_uuid("cmux service boot", service_boot_id)?;
         valid_cmux_uuid("cmux view session", session_id)?;
-        let request_hash = cmux_view_request_hash(service_boot_id, session_id)?;
+        let mut input =
+            serde_json::json!({"service_boot_id":service_boot_id, "session_id":session_id});
+        if let Some(epoch) = expected_epoch {
+            input["expected_epoch"] = epoch.into();
+        }
+        let request_hash = json_hash(&input)?;
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some((stored_hash, stored_result)) = transaction
@@ -9510,6 +9582,7 @@ impl Store {
             transaction.commit()?;
             return Ok(Some(serde_json::from_str(&stored_result)?));
         }
+        require_session_epoch(&transaction, session_id, expected_epoch)?;
         let pending = CmuxViewOutcome {
             state: "pending".to_owned(),
             message:
@@ -12204,6 +12277,7 @@ impl Store {
     pub(crate) fn record_permanent_resume_rejection(
         &self,
         session_id: &str,
+        expected_epoch: Option<&str>,
         category: &str,
         reason: &str,
         attempted: Option<&PreparedResumeIdentity>,
@@ -12211,6 +12285,7 @@ impl Store {
     ) -> Result<bool> {
         self.record_permanent_resume_rejection_inner(
             session_id,
+            expected_epoch,
             category,
             reason,
             attempted,
@@ -12224,7 +12299,7 @@ impl Store {
         receipt: &crate::review::UnansweredReview,
         attempted: &PreparedResumeIdentity,
     ) -> Result<bool> {
-        self.record_permanent_resume_rejection_inner(&receipt.session_id, "native_history_unavailable",
+        self.record_permanent_resume_rejection_inner(&receipt.session_id, None, "native_history_unavailable",
             "The reviewer exited before establishing a resumable session or reporting a verdict. Its delivered review remains counted. Review the recovery options before authorizing a fresh session.",
             Some(attempted), None, Some(receipt))
     }
@@ -12232,6 +12307,7 @@ impl Store {
     fn record_permanent_resume_rejection_inner(
         &self,
         session_id: &str,
+        expected_epoch: Option<&str>,
         category: &str,
         reason: &str,
         attempted: Option<&PreparedResumeIdentity>,
@@ -12291,9 +12367,9 @@ impl Store {
                         a.phase,a.candidate_hash,a.plan_hash
                  FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id
                  JOIN attempts a ON a.id=rg.attempt_id JOIN tasks t ON t.id=a.task_id
-                 WHERE s.id=?1 AND s.status='exited'
+                 WHERE s.id=?1 AND s.status='exited' AND (?2 IS NULL OR s.transcript_epoch=?2)
                    AND COALESCE(json_extract(s.exit_json,'$.process_group_quiescent'),0)=1",
-                params![session_id],
+                params![session_id, expected_epoch],
                 |row| {
                     Ok((
                         row.get(0)?,
@@ -13014,7 +13090,7 @@ impl Store {
         prompt_hash: &str,
         token: &str,
         runtime: &crate::trip::CapabilityRuntime,
-        receipt: BrowserLaunchReceipt<'_>,
+        receipt: ResumeReceipt<'_>,
     ) -> Result<BrowserLaunchReservation> {
         self.reserve_session_resume_inner(
             session_id,
@@ -13034,7 +13110,7 @@ impl Store {
         launch: &LaunchConfig,
         token: &str,
         runtime: Option<&crate::trip::CapabilityRuntime>,
-        browser_receipt: Option<BrowserLaunchReceipt<'_>>,
+        browser_receipt: Option<ResumeReceipt<'_>>,
         prompt_hash: Option<&str>,
     ) -> Result<BrowserLaunchReservation> {
         self.require_execution_unheld("session resume reservations")?;
@@ -13056,12 +13132,7 @@ impl Store {
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(receipt) = browser_receipt {
-            if let Some(existing) = browser_launch_receipt_in(
-                &transaction,
-                receipt.operation_id,
-                receipt.operation_kind,
-                receipt.input_hash,
-            )? {
+            if let Some(existing) = receipt.replay_or_check_epoch(&transaction, session_id)? {
                 return Ok(BrowserLaunchReservation::Existing(existing));
             }
         }
@@ -13416,6 +13487,7 @@ impl Store {
             |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)),
         )?;
         if let Some(receipt) = browser_receipt {
+            let receipt = receipt.launch;
             let resume_count: i64 = transaction.query_row(
                 "SELECT resume_count FROM sessions WHERE id=?1",
                 params![session_id],
@@ -13608,7 +13680,7 @@ impl Store {
         launch: &LaunchConfig,
         prompt_hash: &str,
         token: &str,
-        receipt: BrowserLaunchReceipt<'_>,
+        receipt: ResumeReceipt<'_>,
     ) -> Result<BrowserLaunchReservation> {
         self.reserve_role_resume_inner(
             session_id,
@@ -13627,7 +13699,7 @@ impl Store {
         epoch: &str,
         launch: &LaunchConfig,
         token: &str,
-        browser_receipt: Option<BrowserLaunchReceipt<'_>>,
+        browser_receipt: Option<ResumeReceipt<'_>>,
         restart_admission: Option<RestartAdmissionBinding<'_>>,
         prompt_hash: Option<&str>,
     ) -> Result<BrowserLaunchReservation> {
@@ -13644,12 +13716,7 @@ impl Store {
         }
         require_session_failure_stop_released(&tx, session_id)?;
         if let Some(receipt) = browser_receipt {
-            if let Some(existing) = browser_launch_receipt_in(
-                &tx,
-                receipt.operation_id,
-                receipt.operation_kind,
-                receipt.input_hash,
-            )? {
+            if let Some(existing) = receipt.replay_or_check_epoch(&tx, session_id)? {
                 return Ok(BrowserLaunchReservation::Existing(existing));
             }
         }
@@ -13840,6 +13907,7 @@ impl Store {
             return Err(RoleResumeCapacityError.into());
         }
         if let Some(receipt) = browser_receipt {
+            let receipt = receipt.launch;
             let (task_id, attempt_status, phase, lifecycle, attention, config_revision, resume_count):
                 (String, String, String, String, String, i64, i64) = tx.query_row(
                 "SELECT a.task_id,a.status,a.phase,t.lifecycle,t.attention,rg.config_revision,s.resume_count
@@ -14890,6 +14958,23 @@ impl Store {
             |row| row.get(0),
         )?;
         if ordinary_task {
+            if context.provider == Provider::Claude
+                && connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM task_workflow_selections s
+                     WHERE s.task_id=?1 AND s.workspace_mode='isolated_worktree'
+                     AND NOT EXISTS(SELECT 1 FROM profile_admissions WHERE probe_task_id=s.task_id))",
+                    [&context.task_id],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                value["worktree_guidance"] = concat!(
+                    "The linked Git directory is outside your sandbox. Inspect files before editing ",
+                    "and verify their contents afterward. Use diff -u or cmp for two available files ",
+                    "inside this worktree. Exit 1 means the files differ. Do not change Git settings ",
+                    "or request access to the original repository. Report any verification limits. ",
+                    "LLMRelay captures the candidate after you stop."
+                ).into();
+            }
             if let Some(reference) = task_source_reference_in(
                 &connection,
                 &context.project_id,
@@ -19595,6 +19680,61 @@ const CURRENT_GUIDANCE_DELIVERY: &str = "delivery_session_id=?2
       SELECT ri.id FROM resume_invocations ri JOIN sessions s ON s.id=?2
       WHERE ri.session_id=s.id AND ri.transcript_epoch=s.transcript_epoch
       ORDER BY ri.resume_ordinal DESC LIMIT 1)";
+
+fn match_submitted_guidance(
+    transaction: &rusqlite::Transaction<'_>,
+    generation: &str,
+    session: &str,
+    text: &str,
+    now: &str,
+    reason: &str,
+) -> Result<()> {
+    let mut statement = transaction.prepare(&format!(
+        "SELECT id,COALESCE(submitted_text,body),submitted_digest
+         FROM guidance_messages
+         WHERE role_generation_id=?1 AND state IN ('written_awaiting_submit','delivery_unknown')
+           AND {CURRENT_GUIDANCE_DELIVERY}
+         ORDER BY rowid DESC LIMIT 101"
+    ))?;
+    let pending = statement
+        .query_map(params![generation, session], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    let matching = pending
+        .iter()
+        .filter(|(_, submitted, digest)| {
+            submitted_form_intact(submitted, digest.as_deref()) && submitted.trim() == text.trim()
+        })
+        .collect::<Vec<_>>();
+    // Bound comparison work and fail closed when more than one current
+    // delivery has the same complete edge-normalized submitted form.
+    if pending.len() <= 100 && matching.len() == 1 {
+        transaction.execute(
+            &format!(
+                "UPDATE guidance_messages
+                 SET state='submitted',reason=?6,submitted_at=?3
+                 WHERE id=?4 AND role_generation_id=?1
+                   AND state IN ('written_awaiting_submit','delivery_unknown')
+                   AND submitted_digest IS ?5 AND {CURRENT_GUIDANCE_DELIVERY}"
+            ),
+            params![
+                generation,
+                session,
+                now,
+                matching[0].0.as_str(),
+                matching[0].2.as_deref(),
+                reason
+            ],
+        )?;
+    }
+    Ok(())
+}
 
 // A row without a digest was written before submitted forms were recorded, as its body.
 fn submitted_form_intact(submitted: &str, digest: Option<&str>) -> bool {

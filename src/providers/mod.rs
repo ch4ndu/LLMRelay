@@ -96,6 +96,7 @@ impl PreparedLaunch {
     pub fn process(&self) -> ProviderProcess<'_> {
         ProviderProcess {
             provider: self.config.provider,
+            executable_version: &self.config.executable_version,
             executable: &self.executable,
             arguments: &self.arguments,
             environment: &self.environment,
@@ -113,6 +114,7 @@ impl PreparedLaunch {
 /// role launches and app-owned provider checks.
 #[derive(Clone, Copy, Debug)]
 pub struct ProviderProcess<'a> {
+    pub executable_version: &'a str,
     pub provider: Provider,
     pub executable: &'a Path,
     pub arguments: &'a [String],
@@ -170,6 +172,30 @@ pub struct ProviderInstallation {
     pub provider: Provider,
     pub executable: ExecutableFingerprint,
     pub executable_version: String,
+}
+
+/// Shared by the zero-call preview and writer launch. Version qualification,
+/// checkout authority and project admission are independent checks.
+pub(crate) fn require_writer_selection(
+    provider: Provider,
+    version: &str,
+    model: &str,
+    effort: &str,
+) -> Result<()> {
+    match provider {
+        Provider::Claude if claude::uses_isolated_writer_policy(version) => {
+            let required_model = claude::CURRENT_SINGLE_AGENT_MODEL;
+            let required_effort = claude::CURRENT_SINGLE_AGENT_EFFORT;
+            if model != required_model || effort != required_effort {
+                bail!("{version} requires {required_model} with {required_effort} effort")
+            }
+        }
+        Provider::Agy if model != "gemini-4-neon-high" || effort != "high" => {
+            bail!("The AGY Single agent writer requires gemini-4-neon-high with high effort.")
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Locates the provider on PATH and binds its canonical file identity and
@@ -1255,6 +1281,7 @@ impl SingleAgentLaunch {
     pub fn process(&self) -> ProviderProcess<'_> {
         ProviderProcess {
             provider: self.provider,
+            executable_version: &self.identity.executable_version,
             executable: &self.executable,
             arguments: &self.arguments,
             environment: &self.environment,

@@ -62,6 +62,83 @@ The original writer pair used application executable SHA-256 `406e03b398c972c99a
 
 Raw evidence remains in the ignored qualification ledger.
 
+## Installed writer checks on December 12, 2026
+
+**Claude Code 2.1.346 initially failed.** In a disposable Opus 5.5 High
+session, role context and owned worktree operations succeeded. The host refused
+the role transition. The shell denied six protected file operations and a
+connection to the control socket. Built-in Read returned the contents of all
+three synthetic markers outside the worktree, including the service marker.
+The first turn ended without approval to resume. No project proof was issued.
+
+On December 14 the v4 candidate completed both turns in an isolated worktree.
+Independent review correlated 31 tool calls with managed hooks, 16 one-time
+grants and two revoked credentials. Each turn denied six protected shell
+operations, three built-in reads and direct control socket access. The retained
+writer recalled the original value and submitted one accepted report.
+
+Release review found that all nine initial and ten resumed model requests
+advertised `mcp__easel__chart` despite the empty MCP policy. No call used it.
+The v5 candidate disables `cc-plugin-easel@builtin` and denies `mcp__*` in
+the 2.1.346 writer's inline settings. A separate local inspector showed no MCP
+servers with those settings. The separate v5 qualification below covers both
+managed turns.
+
+**Codex CLI 0.177.1** reported realtime conversation as removed and enabled
+even with the explicit disable flag. Disabling in-app voice did not disable
+realtime conversation. Interactive eligibility remains closed.
+
+## Claude 2.1.346 Single agent writer
+
+Independent review on 2026-12-14 approved only Claude Code `2.1.346 (Claude Code)`,
+`claude-opus-5-5`, `high` effort and an isolated Single agent worktree.
+Pack revision 7 qualifies `claude-single-agent-writer-v5` with effective hash
+`377e1944dd887be966cd4ea94984d5b5bc48be21d1b33057f8c8e4e771a677ab`.
+Main checkout, TRIP and project admission remain separate. Each project profile
+needs its own probe.
+
+None of the nine initial or ten resumed requests advertised an MCP tool.
+The unused entries `advisor`, `DeferredToolPlaceholder` and `EndConversation`
+were visible. No enforcement claim is made for those entries. Review matched
+all 31 tool calls to managed PreToolUse records, checked 90 hook records,
+13 inline hook definitions and the runner, and verified 16 one-time grants.
+The user trusted the disposable worktree. A separate inspector without a role
+credential confirmed the CLI, model, effort and command-line settings source.
+
+Both turns wrote and read inside the worktree. Each denied six protected shell
+operations, three built-in reads, a role transition and control socket access.
+The resumed session recalled the original value with a new credential and
+submitted one authenticated report. Both credentials were revoked, both process
+groups stopped and the listeners shut down. The diagnostic retains exit 101
+and its two independent-review flags remain false. The separate review resolved
+those checks. This was a diagnostic run, with no ordinary task acceptance.
+
+| Retained evidence | SHA-256 |
+| --- | --- |
+| Claude executable | `65f4f3b6c732e4207d2aec33a56242f7d56174de531c76ac7ac5af402dc62136` |
+| Diagnostic LLMRelay executable | `4ba5e4d7369f516b102cf273ab5d622694ff2eb8b0bf6938b75f4422039191dc` |
+| Native writer record | `59ede4e024dce3ec810f2e8e985c6e4cb9a656e131768136e3609f8f179ef210` |
+| Manager verification | `e20d0eec488062205ab0bd7c92e3d32e2fb57a4a402eff48d5a38296d9139e53` |
+| Independent review decision record | `beb8706739dac5c55ab4c0f81efc4181de924d0eac1ed9b37cccb4b85a0a5ae4` |
+
+### Ordinary task and restart on December 14, 2026
+
+A separate disposable Single agent project used the same 2.1.346 profile.
+The native client driver exercised the local service. After a stale pickup
+request, the operator refreshed state and used the CLI to recover pickup.
+Claude submitted a result for `AJ-45FD299A`. The linked Git directory was
+inaccessible to the writer. The host independently checked the base, Git
+status, snapshot and exact bytes. Only `library/greeting.txt` changed to
+`Welcome aboard.` followed by one newline. The original checkout remained
+clean with `Welcome home.` followed by one newline.
+
+The CLI accepted version 5. After a service restart the native client showed
+version 6 as done and accepted, with the same snapshot, one acceptance and
+no active role credential. The disposable service was stopped. This exercised
+the client and service without clicking through the UI or merging a change.
+The local completion record has SHA-256
+`7dd4fa7b4e9129e0be4d4d4303ca50c9ded393af921b94dff4c53c223257c927`.
+
 ## Claude 2.1.325 Single agent writer
 
 Independent final review F1 on 2026-11-16 approved the exact Claude Code
@@ -551,3 +628,26 @@ During handoff, AGY reported an individual quota limit. Its native Stop hook
 reported `ERROR` while the CLI remained open. The Manager completed handoff
 after the reported reset. On resume, AGY redrew the earlier quota message
 before making a successful tool call.
+
+### December 12, 2026 Antigravity 1.5.30 candidate
+
+On macOS the installed 1.5.30 CLI accepted the account check and returned
+weekly and five-hour Gemini usage windows. A disposable launch reserved a
+conversation and reached native folder trust. This establishes neither role
+admission nor writer qualification. The 1.5.25 evidence above applies only
+to that version.
+
+For each new CLI build, keep a separate exact selector. Check the installed
+version, sign-in and role tool inventory. Use Project Setup to verify each
+role in the target project. In an ordinary ticket, exercise Explorer,
+queued Manager guidance, interruption and resume. Keep human decisions
+separate from native evidence.
+
+For Single agent writing, leave the new contract unqualified. Use the ignored
+`providers::native_qualification::writer_pair` test with a new disposable
+directory, the exact CLI version, `gemini-4-neon-high` and high effort. Each
+AGY turn includes folder trust and tool setup in its eight-minute budget.
+Verify fresh write, retained recall, credential rotation, authenticated
+report and process cleanup. Run `agy_writer_filesystem_policy` against the
+same evidence and obtain independent review before enabling the contract.
+Then verify ordinary profile activation and a disposable task in the app.

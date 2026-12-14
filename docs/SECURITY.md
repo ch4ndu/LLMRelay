@@ -68,23 +68,54 @@ for the display and pagination limits.
 
 ## Native companion authority
 
-The optional macOS companion invokes its bundled CLI with fixed arguments and
-an explicit canonical instance directory. Desktop attention, browser opening
+The macOS app invokes its bundled CLI with fixed arguments and
+an explicit canonical instance directory. Workspace reads, desktop attention, browser opening
 and cmux pairing require the `native_companion_v1` control capability and a
 same-user human peer whose retained macOS audit-token generation is revalidated
 at dispatch. Managed agent processes and their descendants cannot use that
 bridge. Pairing captures a separate exact cmux process generation; it does not
 weaken foreground ancestry checks or grant access through cmux's endpoint policy.
 
+After resolving the selected directory, the app passes its expected instance
+key with each bundled command. The CLI compares that key with the resolved
+path before dispatch, so a path redirected to a different instance between
+commands cannot silently switch the target.
+
+The service rejects workspace reads from attachment clients and from human
+connections already attached to a terminal. It checks the human peer again
+after collecting the snapshot. The workspace displays private project paths,
+task text, attention details and running session metadata in memory. Treat
+`service workspace` output as private. The snapshot omits provider credentials,
+transcripts and terminal controls. Reading it grants no input lease, workflow
+approval or permission to resume an agent.
+
+The native workspace uses `service desktop` for full reads and changes.
+It requires the separate `native_desktop_v1` opt-in, the matching service
+boot and an unattached human peer. The service checks peer identity before
+dispatch and again before returning results. The bundled CLI exchanges bounded
+JSON over private pipes. The service admits specific routes and reuses typed
+commands, feature checks and receipts. No browser cookie is needed. Provider
+authentication remains in the user's CLI.
+
+Before dispatch the app saves a private per-instance recovery record in
+`~/Library/Application Support/LLMRelayMenu/<instance-key>/pending.json`.
+It can contain task text, paths, selections and the original request. Treat it
+as private project data. Keep credentials out of task and message text.
+While a request is pending, the app blocks unrelated changes. A confirmed
+conversation reconciliation records its own ID alongside the original request.
+When the service confirms safe separation, the app can retain the original
+request and receipt in a private `retained-<id>.json` file in the same folder.
+
 Browser opening issues a single-use, 60-second pending credential and, on macOS,
-hands the URL to Launch Services in-process (`LSOpenCFURLRef`) rather than
-passing the bootstrap secret through a child-process command line (`argv`) or a
-temporary file. A new pending credential preserves existing browser sessions.
+hands the URL to Launch Services in-process (`LSOpenCFURLRef`) without putting
+the bootstrap secret on the command line or in a temporary file. A new pending
+credential preserves existing browser sessions.
+
 The background service does not print credentials, and the browser immediately
 removes sign-in and navigation metadata from the fragment, including failed
-exchanges. Notification activation must pass both native and authenticated
-browser checks for the same immutable attention episode. It grants navigation
-only, never workflow authority.
+exchanges.
+Notification activation revalidates the immutable episode against current
+service state and the saved target fingerprint. It grants navigation only.
 
 Service installation uses private per-user owned files, exact generation records
 and instance/lifecycle locking. Cleanup requires positive process quiescence,
@@ -179,14 +210,30 @@ Earlier implementer proofs without this restriction require fresh verification.
 ## Claude terminal permissions
 
 The embedded compatibility bundle accepts exact Claude Code `2.1.289 (Claude
-Code)` for all six roles. Exact `2.1.325 (Claude Code)` is additionally
-qualified only for the Single agent writer with `claude-opus-5-5`, `high` effort
-and an isolated worktree. Its v3 sandbox denies writes to the canonical source
-repository and Git common directory, retaining service-root read denials and
-the owned worktree grant. Main checkout and other 325 modes or tuples are
-refused before launch. Native revisions are selected by exact executable version
-without changing stored v2 profile policy; fingerprint, settings and exact native
-binding require fresh per-profile admission. See the [325 evidence boundary](provider-qualification-20261011.md#claude-21325-single-agent-writer).
+Code)` for all six roles. Claude Code [2.1.325](provider-qualification-20261011.md#claude-21325-single-agent-writer)
+and [2.1.346](provider-qualification-20261011.md#claude-21346-single-agent-writer)
+are qualified only for the Single agent writer with `claude-opus-5-5`, `high`
+effort and an isolated worktree. Both deny writes to the original repository
+and Git common directory and restrict service data access. The 2.1.346 v5
+policy also checks file tool paths in the PreToolUse hook, disables the bundled
+Easel plugin and denies MCP tools in the managed session. Main checkout and
+other models or efforts are refused before launch. Native revisions follow
+the exact executable version. Each profile needs fresh admission for that
+fingerprint, settings and native policy.
+
+In an isolated worktree, Git may follow the `.git` pointer into the protected
+original repository. Even `git diff --no-index` can fail there. Ordinary Claude
+tasks receive guidance to inspect the files and compare available copies
+with `diff -u` or `cmp`, then report any verification gaps. Review the captured
+candidate before accepting it. Leave the original Git metadata protected.
+
+A host-only experiment gave Git a separate read-only index and object store
+containing one synthetic baseline commit, with no remotes or shared objects.
+It allowed status and diff on the disposable fixture while the original
+repository and service database stayed inaccessible. The app does not supply
+this view. Introducing it would change the launch policy and require separate
+review and fresh and resumed native qualification.
+
 Other versions require a reviewed compatibility update. Matching the bundle
 makes a profile eligible for verification; it does
 not mark the profile Supported or reuse evidence from another executable,

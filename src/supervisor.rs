@@ -566,6 +566,7 @@ struct NativeHelperIdentity {
 
 #[derive(Clone, Debug)]
 struct RoleMcpHelper {
+    image: ExecutableFingerprint,
     identity: NativeHelperIdentity,
     keyboard_returned: bool,
 }
@@ -2109,6 +2110,7 @@ impl Supervisor {
             .map_err(SpawnFailure::proven)?;
             let role = managed.insert(role);
             native_launch = ProviderProcess {
+                executable_version: launch.executable_version,
                 provider: Provider::Agy,
                 executable: std::path::Path::new("/usr/bin/sandbox-exec"),
                 arguments: &role.arguments,
@@ -3625,13 +3627,17 @@ impl Supervisor {
             &binding.role_generation_id,
             &expires_at,
         )?;
-        if let Some(helper) = handle
-            .role_mcp_helper
-            .lock()
-            .map_err(|_| anyhow!("role helper state poisoned"))?
-            .as_mut()
-        {
-            helper.keyboard_returned = false;
+        // Automated guidance uses a lease too, but does not take the keyboard
+        // back from a helper the operator already returned.
+        if purpose == crate::store::InputLeasePurpose::HumanControl {
+            if let Some(helper) = handle
+                .role_mcp_helper
+                .lock()
+                .map_err(|_| anyhow!("role helper state poisoned"))?
+                .as_mut()
+            {
+                helper.keyboard_returned = false;
+            }
         }
         Ok((secret, expires_at))
     }
@@ -3986,6 +3992,32 @@ impl Supervisor {
         self.verify_process(&handle)?;
         let inventory = process_inventory()?;
         self.observe_members(&handle, &inventory)?;
+        let members = self.remaining_members(&handle, &inventory)?;
+        let inspect = |pid| -> Result<_> {
+            Ok((
+                native_start_marker(pid)?,
+                executable_fingerprint(&process_executable_path(pid)?)?,
+            ))
+        };
+        if handle
+            .agy_turn
+            .lock()
+            .map_err(|_| anyhow!("AGY turn state poisoned"))?
+            .is_some()
+        {
+            let helper = handle
+                .role_mcp_helper
+                .lock()
+                .map_err(|_| anyhow!("role helper state poisoned"))?
+                .clone();
+            return agy_members_idle(
+                handle.process.pid,
+                handle.group_leader.pid,
+                helper.as_ref(),
+                &members,
+                inspect,
+            );
+        }
         let observed_provider = process_executable_path(handle.process.pid).ok();
         let helper_image = handle
             .codex_helper_image
@@ -3998,13 +4030,8 @@ impl Supervisor {
             handle.group_leader.pid,
             helper_image.as_ref(),
             &handle.codex_helper_identity,
-            &self.remaining_members(&handle, &inventory)?,
-            |pid| {
-                Ok((
-                    native_start_marker(pid)?,
-                    executable_fingerprint(&process_executable_path(pid)?)?,
-                ))
-            },
+            &members,
+            inspect,
         )
     }
 
@@ -4680,6 +4707,7 @@ impl Supervisor {
         };
         if listed.as_ref().is_none_or(|h| h.identity != identity) {
             *listed = Some(RoleMcpHelper {
+                image: executable_fingerprint(executable)?,
                 identity,
                 keyboard_returned: false,
             });
@@ -5419,11 +5447,48 @@ fn same_executable_image(
         && expected.modified_nanos == observed.modified_nanos
 }
 
+fn agy_members_idle(
+    provider: u32,
+    wrapper: u32,
+    listed: Option<&RoleMcpHelper>,
+    members: &[ProcessInfo],
+    inspect: impl FnOnce(u32) -> Result<(String, ExecutableFingerprint)>,
+) -> Result<bool> {
+    let Some(helper) = listed.filter(|h| h.keyboard_returned) else {
+        return Ok(false);
+    };
+    // Unlike Codex, AGY must have already authenticated this exact helper
+    // through tools/list. Never learn a new identity from a process snapshot.
+    let mut additional = members
+        .iter()
+        .filter(|p| p.pid != provider && p.pid != wrapper);
+    let Some(member) = additional.next() else {
+        return Ok(false);
+    };
+    Ok(additional.next().is_none()
+        && member.pid == helper.identity.pid
+        && same_process_start(&member.start, &helper.identity.native_start_marker)
+        && verified_helper(provider, member, &helper.image, inspect))
+}
+
+fn verified_helper(
+    provider: u32,
+    helper: &ProcessInfo,
+    expected: &ExecutableFingerprint,
+    inspect: impl FnOnce(u32) -> Result<(String, ExecutableFingerprint)>,
+) -> bool {
+    helper.ppid == provider
+        && !helper.start.is_empty()
+        && inspect(helper.pid).is_ok_and(|(start, image)| {
+            same_process_start(&start, &helper.start) && same_executable_image(expected, &image)
+        })
+}
+
 fn native_members_idle<F>(
     provider_pid: u32,
     wrapper_pid: u32,
-    codex_helper_image: Option<&ExecutableFingerprint>,
-    codex_helper_identity: &Mutex<Option<NativeHelperIdentity>>,
+    helper_image: Option<&ExecutableFingerprint>,
+    helper_identity: &Mutex<Option<NativeHelperIdentity>>,
     members: &[ProcessInfo],
     inspect_helper: F,
 ) -> Result<bool>
@@ -5437,23 +5502,15 @@ where
     if additional.is_empty() {
         return Ok(true);
     }
-    let (Some(expected_image), [helper]) = (codex_helper_image, additional.as_slice()) else {
+    let (Some(expected_image), [helper]) = (helper_image, additional.as_slice()) else {
         return Ok(false);
     };
-    if helper.ppid != provider_pid || helper.start.is_empty() {
+    if !verified_helper(provider_pid, helper, expected_image, inspect_helper) {
         return Ok(false);
     }
-    let Ok((current_start, current_image)) = inspect_helper(helper.pid) else {
-        return Ok(false);
-    };
-    if !same_process_start(&current_start, &helper.start)
-        || !same_executable_image(expected_image, &current_image)
-    {
-        return Ok(false);
-    }
-    let mut identity = codex_helper_identity
+    let mut identity = helper_identity
         .lock()
-        .map_err(|_| anyhow!("Codex helper identity lock poisoned"))?;
+        .map_err(|_| anyhow!("Native helper identity lock poisoned"))?;
     let observed = NativeHelperIdentity {
         pid: helper.pid,
         native_start_marker: helper.start.clone(),
@@ -7514,6 +7571,47 @@ exec /bin/sleep 5
         .unwrap_err()
         .to_string()
         .contains("control peer changed before ancestry validation"));
+    }
+
+    #[test]
+    fn agy_idle_requires_the_returned_live_helper_and_no_other_work() {
+        let helper = RoleMcpHelper {
+            image: image("/package/llmrelay"),
+            identity: NativeHelperIdentity {
+                pid: 30,
+                native_start_marker: "start".into(),
+            },
+            keyboard_returned: true,
+        };
+        let observed = members(process(30, 20, "start"));
+        let idle = |listed: Option<&RoleMcpHelper>, processes: &[ProcessInfo], current| {
+            agy_members_idle(20, 10, listed, processes, |_| Ok(("start".into(), current))).unwrap()
+        };
+        assert!(idle(Some(&helper), &observed, helper.image.clone()));
+        assert!(!idle(None, &observed, helper.image.clone()));
+        assert!(!idle(
+            Some(&RoleMcpHelper {
+                keyboard_returned: false,
+                ..helper.clone()
+            }),
+            &observed,
+            helper.image.clone()
+        ));
+        assert!(!idle(Some(&helper), &observed, image("/other")));
+        assert!(!idle(Some(&helper), &[], helper.image.clone()));
+        assert!(!idle(
+            Some(&helper),
+            &members(process(31, 20, "start")),
+            helper.image.clone()
+        ));
+        assert!(!idle(
+            Some(&helper),
+            &members(process(30, 20, "replaced")),
+            helper.image.clone()
+        ));
+        let mut busy = observed;
+        busy.push(process(31, 20, "tool"));
+        assert!(!idle(Some(&helper), &busy, helper.image.clone()));
     }
 
     #[test]

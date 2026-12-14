@@ -1,0 +1,1466 @@
+import Foundation
+import SwiftUI
+
+@MainActor
+struct ProvidersView: View {
+    @ObservedObject var model: DesktopModel
+
+    var body: some View {
+        ScrollViewReader { scroll in
+            VStack(spacing: 0) {
+                HStack {
+                    Button("Single agent") { scroll.scrollTo("writer", anchor: .top) }
+                    Button("Local inspection") { scroll.scrollTo("local", anchor: .top) }
+                    Button("Capacity and history") { scroll.scrollTo("history", anchor: .top) }
+                    Spacer()
+                    Button("Refresh state") { model.refresh() }.disabled(model.refreshing)
+                }.padding(12)
+                Divider()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        projectSetup.id("writer")
+                        Divider()
+                        ProviderInspection(model: model).id("local")
+                        Divider()
+                        ProviderCapacity(model: model).id("history")
+                        ValidationHistory(model: model)
+                    }
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var projectSetup: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Single agent setup").font(.title2.bold())
+                Spacer()
+                Button("Projects and TRIP setup") { model.navigate(.projects) }
+            }
+            if model.project.isNull {
+                Text("Choose a project above to configure a writer, or add a repository in Projects.")
+            } else if let scope = WriterScope(model) {
+                WriterSetup(model: model, scope: scope).id(scope.project.id)
+            } else {
+                Text("The service did not return a usable setup for this project. Refresh state before editing.")
+            }
+        }
+    }
+}
+
+private extension String {
+    var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
+    var readable: String { isEmpty ? "Unknown" : replacingOccurrences(of: "_", with: " ").capitalized }
+    var providerWord: Bool {
+        !isEmpty && utf8.count <= 128 && !hasPrefix("-") &&
+            utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) ||
+                (97...122).contains($0) || "._-:/[]".utf8.contains($0) }
+    }
+    var repositoryPath: Bool {
+        let parts = split(separator: "/", omittingEmptySubsequences: false)
+        return !isEmpty && utf8.count <= 512 && !contains("\\") && parts.first != ".git" &&
+            !unicodeScalars.contains { $0.value < 32 || (127...159).contains($0.value) } &&
+            parts.allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
+    }
+}
+
+private func countText(_ value: J) -> String {
+    guard let number = value.number, number >= 0 else { return "unknown" }
+    return String(number)
+}
+
+private func providerName(_ name: String) -> String {
+    name == "agy" ? "Antigravity (AGY)" : name.readable
+}
+
+private func modelSummary(_ item: J) -> String {
+    "\(providerName(item["provider"].text)) · \(item["model"].text) · \(item["effort"].text)"
+}
+
+private func facts(_ text: String) -> some View {
+    Text(verbatim: text).font(.callout).foregroundColor(.secondary).textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+}
+
+private func multiline(_ label: String, _ value: Binding<String>) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+        Text(verbatim: label)
+        TextEditor(text: value).font(.body).frame(minHeight: 62, idealHeight: 76)
+            .border(Color.secondary.opacity(0.4)).accessibilityLabel(Text(verbatim: label))
+    }
+}
+
+private struct WriterScope {
+    let project, execution: J
+    let revision: String
+    var configs: [J] { execution["configurations"].items }
+    var profiles: [J] { execution["profiles"].items }
+    var latest: J { configs.first ?? .null }
+
+    @MainActor init?(_ model: DesktopModel) {
+        let rows = model.state["workflow_execution"].items.filter { $0["project_id"].text == model.projectID }
+        guard rows.count == 1, let row = rows.first else { return nil }
+        for key in ["configurations", "profiles", "admissions"] {
+            guard case .array(let records) = row[key], records.allSatisfy({ !$0.id.isEmpty }),
+                  Set(records.map(\.id)).count == records.count else { return nil }
+        }
+        let revisions = row["profiles"].items.map { $0["current_revision"].id }.filter { !$0.isEmpty }
+        guard Set(revisions).count == revisions.count, row["configurations"].items.allSatisfy(Self.usable),
+              row["admissions"].items.allSatisfy({
+                  !$0["profile_revision_id"].text.isEmpty && !$0["execution_config_revision_id"].text.isEmpty &&
+                      !$0["updated_at"].text.isEmpty && $0.fields["probe_task_id"] != nil
+              }) else { return nil }
+        project = model.project
+        execution = row
+        revision = model.state["revision"].text
+    }
+
+    private static func usable(_ config: J) -> Bool {
+        let content = config["configuration"]
+        guard (config["revision"].number ?? 0) > 0, !config["content_hash"].text.isEmpty,
+              content["schema"] == 1, case .array(let files) = content["guidance"],
+              files.allSatisfy({ !$0["path"].text.isEmpty && !$0["sha256"].text.isEmpty }),
+              case .array(let checks) = config["checks"] else { return false }
+        return checks.allSatisfy { check in
+            guard !check.id.isEmpty, check["command_kind"] == "exact_shell" || check["command_kind"] == "exact_argv"
+            else { return false }
+            return ["arguments", "acceptance_rows", "relevant_inputs"].allSatisfy { key in
+                guard case .array(let lines) = check[key] else { return false }
+                return lines.allSatisfy { line in
+                    if case .string = line { return true }
+                    return false
+                }
+            }
+        }
+    }
+
+    @MainActor func submit(_ model: DesktopModel, _ fields: J, _ title: String, _ detail: String,
+                           saved: @escaping (J) -> Void = { _ in }) {
+        guard model.project == project, model.state["revision"].text == revision,
+              WriterScope(model)?.execution == execution else {
+            model.showError(DesktopError.stale.localizedDescription)
+            return
+        }
+        var command = fields
+        command["project_id"] = .string(project.id)
+        command["operation_id"] = .string(UUID().uuidString)
+        let request: J = ["kind": "workflow", "command": command]
+        let destination = project["display_name"].text + "\n" + project["repository_path"].text
+        model.submit("/api/operation", body: request, confirm: title, detail: destination + "\n\n" + detail) { reply in
+            let receipt = reply["result"]
+            guard Self.matches(request["command"], receipt) else {
+                model.showError("The receipt did not identify the expected change. Refresh and inspect this project before trying again.")
+                return
+            }
+            saved(receipt)
+        }
+    }
+
+    private static func matches(_ command: J, _ result: J) -> Bool {
+        let kind = result["entity_kind"], state = result["state"], detail = result["detail"]
+        guard result["operation_id"] == command["operation_id"], !result["entity_id"].text.isEmpty else { return false }
+        switch command["kind"].text {
+        case "save_execution_configuration":
+            guard let version = result["version"].number, version > 0 else { return false }
+            return kind == "execution_configuration" && state == "saved" && !detail["content_hash"].text.isEmpty &&
+                version - 1 == command["expected_revision"].number
+        case "save_agent_profile":
+            guard kind == "agent_profile", !detail["profile_revision_id"].text.isEmpty,
+                  let version = result["version"].number, version > 0 else { return false }
+            if command["profile_id"].isNull { return state == "created" && version == 1 }
+            return result["entity_id"] == command["profile_id"] && (state == "renamed" || state == "revised") &&
+                version - 1 == command["expected_version"].number
+        case "prepare_profile_admission":
+            return kind == "profile_admission" && result.fields["version"] == J.null &&
+                (state == "pending" || state == "activated")
+        case "probe_profile_admission", "activate_profile_admission":
+            guard kind == "profile_admission", result["entity_id"] == command["admission_id"],
+                  result.fields["version"] == J.null else { return false }
+            if command["kind"] == "activate_profile_admission" { return state == "activated" }
+            return state == "probe_queued" && !detail["probe_task_id"].text.isEmpty
+        default: return false
+        }
+    }
+}
+
+@MainActor
+private struct WriterSetup: View {
+    @ObservedObject var model: DesktopModel
+    let scope: WriterScope
+    @State private var configID: String
+    @State private var profileRevisionID = ""
+    @State private var search = ""
+    @State private var configuration: ConfigurationDraft?
+    @State private var profileDraft: ProfileDraft?
+
+    init(model: DesktopModel, scope: WriterScope) {
+        self.model = model
+        self.scope = scope
+        _configID = State(initialValue: scope.latest.id)
+    }
+
+    private var config: J { scope.configs.first { $0.id == configID } ?? .null }
+    private var profile: J {
+        scope.profiles.first { !profileRevisionID.isEmpty && $0["current_revision"].id == profileRevisionID } ?? .null
+    }
+    private var editing: Bool { configuration != nil || profileDraft != nil }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(verbatim: scope.project["display_name"].text).font(.headline)
+            facts(scope.project["repository_path"].text)
+            HStack {
+                Text(verbatim: "Default for new tasks · " + defaultName)
+                Text(scope.project["queue_paused"].flag ? "Pickup paused" : "Pickup on")
+                Spacer()
+                Button("Defaults and pickup in Projects") { model.navigate(.projects) }
+            }
+            facts("Single agent runs independently of TRIP. Choose an execution configuration and a writer. Verify that pair before you assign it to a ticket. Save edits before leaving this project.")
+            GroupBox("Execution configuration") {
+                VStack(alignment: .leading, spacing: 8) {
+                    configurationSelection.disabled(editing)
+                    if let draft = Binding($configuration) {
+                        ConfigurationEditor(model: model, scope: scope, draft: draft) { id in
+                            if let id { configID = id }
+                            configuration = nil
+                        }
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
+            }
+            GroupBox("Writer profiles") {
+                VStack(alignment: .leading, spacing: 10) {
+                    profileSelection.disabled(editing)
+                    if let draft = Binding($profileDraft) {
+                        ProfileEditor(model: model, scope: scope, draft: draft) { id in
+                            if let id {
+                                profileRevisionID = id
+                                search = ""
+                            }
+                            profileDraft = nil
+                        }
+                    } else if !profile.isNull && configuration == nil {
+                        selectedProfile
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
+            }
+        }
+    }
+
+    private var defaultName: String {
+        if scope.execution["default_family"] == "trip" { return "TRIP" }
+        guard scope.execution["default_family"] == "single_agent" else { return "Unknown" }
+        let preset = scope.execution["default_preset"].text
+        return preset == "single_agent" ? "Single agent" : preset.readable + " (historical)"
+    }
+
+    @ViewBuilder private var configurationSelection: some View {
+        if scope.configs.isEmpty {
+            Text("No configuration saved.")
+        } else {
+            Picker("Use for admission", selection: $configID) {
+                if config.isNull { Text("Choose a revision").tag(configID) }
+                ForEach(scope.configs, id: \.id) { item in
+                    Text(verbatim: "Revision \(countText(item["revision"])) · \(item["approved_at"].text)" +
+                         (item.id == scope.latest.id ? " · latest" : "")).tag(item.id)
+                }
+            }
+            if config.isNull {
+                Text("The selected revision is unavailable. Choose a revision from the latest ten.")
+            } else {
+                let content = config["configuration"]
+                facts("\(content["testing_coverage"].text.readable) testing · \(content["guidance"].items.count) guidance files · \(config["checks"].items.count) checks")
+                DisclosureGroup("Review configuration") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        facts("Registered commit \(content["base_revision"].text)\nConfiguration \(config.id)\nContent hash \(config["content_hash"].text)")
+                        Text(verbatim: content["documentation_policy"].text).textSelection(.enabled)
+                        ForEach(content["guidance"].items.indices, id: \.self) { index in
+                            let file = content["guidance"].items[index]
+                            facts(file["path"].text + " · " + file["sha256"].text)
+                        }
+                        ForEach(config["checks"].items, id: \.id) { check in
+                            facts(checkSummary(check))
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+        Button(scope.latest.isNull ? "Create configuration" : "New revision from latest") {
+            configuration = ConfigurationDraft(scope)
+        }
+    }
+
+    private var visibleProfiles: [J] {
+        scope.profiles.filter {
+            search.trimmed.isEmpty || $0["current_revision"].id == profileRevisionID ||
+                ($0["display_name"].text + " " + modelSummary($0["current_revision"])).localizedCaseInsensitiveContains(search.trimmed)
+        }
+    }
+
+    @ViewBuilder private var profileSelection: some View {
+        if scope.profiles.isEmpty {
+            Text("No writer profiles saved.")
+        } else {
+            if scope.profiles.count > 5 {
+                TextField("Find a profile by name, provider or model", text: $search)
+            }
+            Picker("Profile", selection: $profileRevisionID) {
+                Text("Choose a profile").tag("")
+                if !profileRevisionID.isEmpty && profile.isNull {
+                    Text("Revision unavailable · choose again").tag(profileRevisionID)
+                }
+                ForEach(visibleProfiles, id: \.id) { item in
+                    let current = item["current_revision"]
+                    if current.id.isEmpty {
+                        Text(verbatim: item["display_name"].text + " · no current revision").disabled(true)
+                    } else {
+                        Text(verbatim: item["display_name"].text + " · " + modelSummary(current)).tag(current.id)
+                    }
+                }
+            }
+        }
+        Button("Add writer profile") { profileDraft = ProfileDraft(profile: .null) }
+    }
+
+    @ViewBuilder private var selectedProfile: some View {
+        let writer = profile["current_revision"]
+        if writer["purpose"] != "workspace_writer" {
+            Text(verbatim: writer["purpose"].text.readable + " · Historical or unsupported purpose. Editing and admission are unavailable.")
+        } else if writer["authority"] != "workspace_write" || writer["session_contract"] != "retained" ||
+                    !["codex", "claude", "agy"].contains(writer["provider"].text) ||
+                    (profile["version"].number ?? 0) < 1 || writer["profile_hash"].text.isEmpty ||
+                    !ModelChoice(writer).valid || writer["instructions_hash"].text.isEmpty {
+            Text("The service did not confirm a retained writer for this profile. Refresh or check Diagnostics.")
+        } else {
+            HStack {
+                Text(verbatim: "Revision \(countText(writer["revision"])) · " + modelSummary(writer)).font(.headline)
+                Spacer()
+                Button("Edit writer") { profileDraft = ProfileDraft(profile: profile) }
+            }
+            facts("A retained writer can edit files in its authorized workspace. Main checkout needs separate permission on the ticket.")
+            facts(writerRequirements(writer["provider"].text))
+            DisclosureGroup("Profile details") {
+                facts("Profile \(profile.id) · version \(countText(profile["version"]))\nRevision \(writer.id)\nProfile hash \(writer["profile_hash"].text)\nPolicy \(writer["policy_id"].text) · \(writer["policy_hash"].text)\nAdapter \(writer["adapter_hash"].text)")
+            }
+            if writer["provider"] == "agy" {
+                AgyInspection(model: model).id(writer.id)
+            } else {
+                LocalPreview(model: model, selections: [ModelChoice(writer)], title: "Inspect this installation")
+                    .id(writer.id)
+            }
+            if config.isNull {
+                Text("Save or select a configuration to prepare admission.")
+            } else {
+                AdmissionPanel(model: model, scope: scope, writer: writer, config: config)
+                    .id([writer.id, config.id])
+            }
+        }
+    }
+}
+
+private struct CheckLine: Identifiable {
+    let id = UUID()
+    var text: String
+}
+
+private struct CheckDraft: Identifiable {
+    let id = UUID()
+    var name, description, command, program, shell, folder, timeout: String
+    var arguments, acceptance, inputs: [CheckLine]
+
+    init(_ check: J = .null) {
+        name = check["check_key"].text
+        description = check["original_text"].text
+        command = check.isNull ? "exact_argv" : check["command_kind"].text
+        program = check["executable"].text
+        shell = check["shell_command"].text
+        folder = check.isNull ? "." : check["cwd"].text
+        timeout = check.isNull ? "600" : countText(check["timeout_seconds"])
+        arguments = check["arguments"].items.map { CheckLine(text: $0.text) }
+        acceptance = check["acceptance_rows"].items.map { CheckLine(text: $0.text) }
+        inputs = check["relevant_inputs"].items.map { CheckLine(text: $0.text) }
+    }
+
+    var issue: String? {
+        if name.trimmed.range(of: "^[a-z0-9_-]{1,64}$", options: .regularExpression) == nil {
+            return "Use 1–64 lowercase letters, digits, hyphens or underscores for the check name."
+        }
+        if !(1...4096).contains(description.trimmed.utf8.count) { return "Describe the check in 1–4,096 bytes." }
+        if command == "exact_shell" {
+            if shell.trimmed.isEmpty { return "Enter the exact shell command." }
+        } else if command != "exact_argv" || program.trimmed.isEmpty || arguments.count > 64 {
+            return "Enter a program and up to 64 arguments."
+        }
+        if folder.trimmed != "." && !folder.trimmed.repositoryPath { return "Use a repository folder or . for the root." }
+        if !(1...3600).contains(Int64(timeout.trimmed) ?? 0) { return "Set a time limit from 1 to 3,600 seconds." }
+        for list in [acceptance, inputs] {
+            if list.count > 64 || list.contains(where: { $0.text.trimmed.isEmpty || $0.text.utf8.count > 2048 }) {
+                return "Use up to 64 nonempty entries of at most 2,048 bytes per list."
+            }
+        }
+        return nil
+    }
+
+    var payload: J {
+        let argv = command == "exact_argv"
+        return [
+            "check_key": .string(name.trimmed), "original_text": .string(description.trimmed),
+            "command_kind": .string(command), "cwd": .string(folder.trimmed),
+            "timeout_seconds": .int(Int64(timeout.trimmed) ?? 0),
+            "executable": argv ? .string(program) : .null, "shell_command": argv ? .null : .string(shell),
+            "arguments": .array(argv ? arguments.map { .string($0.text) } : []),
+            "acceptance_rows": .array(acceptance.map { .string($0.text) }),
+            "relevant_inputs": .array(inputs.map { .string($0.text) })
+        ]
+    }
+}
+
+private func checkSummary(_ check: J) -> String {
+    var lines = ["\(check["check_key"].text) · \(check["original_text"].text)",
+                 "Folder \(check["cwd"].text) · \(countText(check["timeout_seconds"])) seconds"]
+    if check["command_kind"] == "exact_argv" {
+        lines.append("Program ‹\(check["executable"].text)›")
+    } else {
+        lines.append("Shell command ‹\(check["shell_command"].text)›")
+    }
+    for (key, label) in [("arguments", "Argument"), ("acceptance_rows", "Criterion"), ("relevant_inputs", "Input")] {
+        for (index, item) in check[key].items.enumerated() {
+            lines.append("\(label) \(index + 1) ‹\(item.text)›")
+        }
+    }
+    return lines.joined(separator: "\n")
+}
+
+private struct CheckEditor: View {
+    @Binding var check: CheckDraft
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            TextField("Check name", text: $check.name)
+            TextField("What this check verifies", text: $check.description)
+            Picker("Command form", selection: $check.command) {
+                Text("Program and arguments").tag("exact_argv")
+                Text("One shell command").tag("exact_shell")
+            }
+            if check.command == "exact_shell" {
+                multiline("Exact shell command", $check.shell)
+            } else {
+                TextField("Exact program", text: $check.program)
+                entries("argument", $check.arguments)
+            }
+            HStack {
+                Text("Folder")
+                TextField("Repository-relative folder", text: $check.folder)
+                Text("Time limit in seconds")
+                TextField("Seconds", text: $check.timeout).frame(width: 80)
+            }
+            DisclosureGroup("Acceptance criteria (\(check.acceptance.count)) and inputs (\(check.inputs.count))") {
+                entries("criterion", $check.acceptance)
+                entries("input", $check.inputs)
+            }
+            if let issue = check.issue { Text(verbatim: issue).foregroundColor(.orange) }
+        }
+    }
+
+    @ViewBuilder private func entries(_ label: String, _ list: Binding<[CheckLine]>) -> some View {
+        ForEach(list) { $line in
+            let id = line.id
+            HStack {
+                TextField(label.capitalized, text: $line.text)
+                Button("Remove \(label)") { list.wrappedValue.removeAll { $0.id == id } }
+            }
+        }
+        Button("Add \(label)") { list.wrappedValue.append(CheckLine(text: "")) }
+            .disabled(list.wrappedValue.count >= 64)
+    }
+}
+
+private struct ConfigurationDraft {
+    let base, project: J
+    var guidance, coverage, policy: String
+    var checks: [CheckDraft]
+
+    init(_ scope: WriterScope) {
+        base = scope.latest
+        project = scope.project
+        let content = scope.latest["configuration"]
+        guidance = content["guidance"].items.map { $0["path"].text }.joined(separator: "\n")
+        coverage = scope.latest.isNull ? "moderate" : content["testing_coverage"].text
+        policy = content["documentation_policy"].text
+        checks = scope.latest["checks"].items.map { CheckDraft($0) }
+    }
+
+    var paths: [String] { guidance.components(separatedBy: "\n").map(\.trimmed).filter { !$0.isEmpty } }
+    var revision: J { base.isNull ? 0 : base["revision"] }
+    var issue: String? {
+        if !(1...4096).contains(policy.trimmed.utf8.count) { return "Enter a documentation policy of 1–4,096 bytes." }
+        if paths.count > 32 || paths.contains(where: { !$0.repositoryPath }) || Set(paths).count != paths.count {
+            return "Use up to 32 distinct repository-relative paths, each up to 512 bytes. Omit .git and parent directories."
+        }
+        if !["minimal", "moderate", "extensive"].contains(coverage) { return "Choose testing coverage." }
+        if checks.count > 32 || checks.contains(where: { $0.issue != nil }) { return "Review the checks above." }
+        if Set(checks.map { $0.name.trimmed }).count != checks.count { return "Give each check a different name." }
+        return nil
+    }
+}
+
+@MainActor
+private struct ConfigurationEditor: View {
+    @ObservedObject var model: DesktopModel
+    let scope: WriterScope
+    @Binding var draft: ConfigurationDraft
+    let finish: (String?) -> Void
+
+    private var stale: Bool {
+        draft.base != scope.latest || draft.project["base_revision"] != scope.project["base_revision"] ||
+            draft.project["repository_identity"] != scope.project["repository_identity"] ||
+            draft.project["repository_path"] != scope.project["repository_path"]
+    }
+
+    var body: some View {
+        Divider()
+        Text(draft.base.isNull ? "First configuration" : "Editing from revision \(countText(draft.revision))").font(.headline)
+        facts("Guidance comes from committed regular files at the registered commit, up to 256 KiB each. Saving creates a revision. Existing tickets and admissions keep their selection.")
+        if stale {
+            Text("The repository or latest configuration changed. Copy any edits you need before reloading.").foregroundColor(.orange)
+            Button("Discard edits and load latest configuration") { draft = ConfigurationDraft(scope) }
+        }
+        multiline("Guidance files · one repository-relative path per line", $draft.guidance)
+        Picker("Testing coverage", selection: $draft.coverage) {
+            Text("Minimal").tag("minimal")
+            Text("Moderate").tag("moderate")
+            Text("Extensive").tag("extensive")
+        }
+        multiline("Documentation policy", $draft.policy)
+        checkEditors
+        if let issue = draft.issue { facts(issue) }
+        HStack {
+            Button("Save configuration revision…") { save() }
+                .disabled(stale || draft.issue != nil || model.pending != nil)
+            Button("Discard configuration edits") { finish(nil) }
+        }
+    }
+
+    @ViewBuilder private var checkEditors: some View {
+        ForEach($draft.checks) { $check in
+            let id = check.id
+            GroupBox {
+                VStack(alignment: .leading) {
+                    CheckEditor(check: $check)
+                    Button("Remove check") { draft.checks.removeAll { $0.id == id } }
+                        .accessibilityLabel("Remove check \(check.name)")
+                }.padding(4)
+            }
+        }
+        Button("Add check") { draft.checks.append(CheckDraft()) }.disabled(draft.checks.count >= 32)
+    }
+
+    private func save() {
+        guard !stale, draft.issue == nil else { return }
+        let checks = draft.checks.map(\.payload)
+        let content: J = [
+            "guidance_paths": .array(draft.paths.map { .string($0) }), "testing_coverage": .string(draft.coverage),
+            "documentation_policy": .string(draft.policy.trimmed), "checks": .array(checks)
+        ]
+        let details = [
+            "Approve a new configuration based on revision \(countText(draft.revision)). This runs no checks.",
+            "Registered commit \(scope.project["base_revision"].text)",
+            "Guidance files\n" + (draft.paths.isEmpty ? "None" : draft.paths.joined(separator: "\n")),
+            "Testing coverage · \(draft.coverage)\nDocumentation policy\n\(draft.policy.trimmed)",
+            "Checks · \(checks.count)"
+        ] + checks.map(checkSummary)
+        scope.submit(model, ["kind": "save_execution_configuration", "expected_revision": draft.revision,
+                             "configuration": content], "Save configuration revision", details.joined(separator: "\n\n")) {
+            finish($0["entity_id"].text)
+        }
+    }
+}
+
+private struct ModelChoice: Hashable {
+    var provider, model, effort: String
+
+    init(_ source: J) {
+        provider = source["provider"].text
+        model = source["model"].text
+        effort = source["effort"].text
+    }
+
+    init(provider: String) {
+        self.provider = provider
+        model = ""
+        effort = "medium"
+    }
+
+    var valid: Bool { model.trimmed.providerWord && effort.trimmed.providerWord }
+    var payload: J {
+        ["provider": .string(provider), "model": .string(model.trimmed), "effort": .string(effort.trimmed)]
+    }
+}
+
+private func writerRequirements(_ provider: String) -> String {
+    switch provider {
+    case "agy":
+        return "AGY writing requires 1.5.25, gemini-4-neon-high, high effort and an isolated worktree. AGY 1.5.30 is a TRIP verification candidate only. Main checkout is unavailable for AGY."
+    case "claude":
+        return "Run Local inspection to check the installed Claude Code version, model and effort. Writer verification uses an isolated worktree. TRIP and Main checkout have separate requirements."
+    case "codex":
+        return "Writer verification requires Codex CLI 0.162.1 and a supported personal ChatGPT sign-in. TRIP Implementer verification is separate."
+    default:
+        return "The service has no known writer contract for this provider."
+    }
+}
+
+private struct ProfileDraft {
+    let original: J
+    var name: String
+    var choice: ModelChoice
+    var instructions = ""
+    var clearInstructions = false
+
+    init(profile: J) {
+        original = profile
+        name = profile["display_name"].text
+        choice = profile.isNull ? ModelChoice(provider: "codex") : ModelChoice(profile["current_revision"])
+    }
+
+    var clearing: Bool {
+        !original.isNull && instructions.isEmpty &&
+            original["current_revision"]["instructions_hash"].text != desktopDigest("")
+    }
+
+    var valid: Bool {
+        (1...120).contains(name.trimmed.unicodeScalars.count) && choice.valid &&
+            instructions.utf8.count <= 32 * 1024 && (!clearing || clearInstructions)
+    }
+}
+
+@MainActor
+private struct ProfileEditor: View {
+    @ObservedObject var model: DesktopModel
+    let scope: WriterScope
+    @Binding var draft: ProfileDraft
+    let finish: (String?) -> Void
+    @State private var needsReview = false
+
+    private var stale: Bool {
+        !draft.original.isNull && !scope.profiles.contains(draft.original)
+    }
+
+    var body: some View {
+        Divider()
+        Text(draft.original.isNull ? "New writer" : "Edit writer").font(.headline)
+        TextField("Profile name · up to 120 characters", text: $draft.name)
+        ModelFields(model: model, choice: $draft.choice, writer: true)
+        facts(writerRequirements(draft.choice.provider))
+        instructions
+        if stale { Text("This profile changed. Copy any edits, discard the draft and reopen the profile.").foregroundColor(.orange) }
+        if needsReview {
+            Text("Check the earlier profile creation before creating another. Use the saved request to resend the same operation if needed.")
+            if model.pending == nil {
+                Button("I checked the profiles and still want a new one") { needsReview = false }
+            }
+        }
+        HStack {
+            Button("Save writer profile…") { save() }
+                .disabled(!draft.valid || stale || needsReview || model.pending != nil)
+            Button("Discard profile edits") { finish(nil) }
+        }
+        .onAppear { checkPending() }
+        .onChange(of: model.busy) { busy in if !busy { checkPending() } }
+    }
+
+    @ViewBuilder private var instructions: some View {
+        facts("The writer keeps a conversation and may edit its authorized workspace. Use your provider CLI to sign in. Keep credentials out of instructions.")
+        multiline("Writer instructions · \(draft.instructions.utf8.count) of 32,768 bytes", $draft.instructions)
+            .onChange(of: draft.instructions) { _ in draft.clearInstructions = false }
+        if !draft.original.isNull {
+            facts("Saved instructions are hidden. Enter the complete instructions again. Changing them, the provider, model or effort creates a revision that needs its own admission.")
+            if draft.clearing {
+                Toggle("Clear the saved instructions on this revision", isOn: $draft.clearInstructions)
+            } else if desktopDigest(draft.instructions) == draft.original["current_revision"]["instructions_hash"].text {
+                facts("The instructions match the saved revision.")
+            }
+        }
+    }
+
+    private func checkPending() {
+        guard draft.original.isNull, let pending = model.pending, pending.projectID == scope.project.id,
+              let command = pending.request?.body?["command"], command["kind"] == "save_agent_profile",
+              command["profile_id"].isNull else { return }
+        needsReview = true
+    }
+
+    private func save() {
+        guard draft.valid, !stale, !needsReview else { return }
+        var input = draft.choice.payload
+        input["display_name"] = .string(draft.name.trimmed)
+        input["instructions_text"] = .string(draft.instructions)
+        let command: J = ["kind": "save_agent_profile", "profile": input, "profile_id": draft.original["id"],
+                          "expected_version": draft.original["version"]]
+        let change = draft.original.isNull ? "Create a retained workspace writer" :
+            "Edit writer \(draft.original.id) at version \(countText(draft.original["version"]))"
+        let detail = "\(change)\n\(draft.name.trimmed) · \(modelSummary(input))\n\nInstructions\n" +
+            (draft.instructions.isEmpty ? "None" : draft.instructions) +
+            "\n\nSaving does not run the writer. New revisions require separate verification and activation."
+        scope.submit(model, command, "Save writer profile", detail) { finish($0["detail"]["profile_revision_id"].text) }
+    }
+}
+
+@MainActor
+private final class ProviderLookup: ObservableObject {
+    @Published private(set) var result: J = .null
+    @Published private(set) var loading = false
+    @Published private(set) var failure = ""
+    private var request: Task<Void, Never>?
+
+    func reset() {
+        request?.cancel()
+        request = nil
+        result = .null
+        failure = ""
+        loading = false
+    }
+
+    func invalidate() {
+        guard loading || !result.isNull else { return }
+        reset()
+        failure = "The workspace changed. Run the inspection again for current results."
+    }
+
+    func load(_ model: DesktopModel, _ path: String, body: J? = nil, validate: @escaping (J) -> Bool) {
+        request?.cancel()
+        if body?["kind"] != "provider_validation_inspect" { result = .null }
+        failure = ""
+        loading = true
+        request = Task {
+            defer {
+                if !Task.isCancelled {
+                    loading = false
+                    request = nil
+                }
+            }
+            do {
+                let reply = try await model.read(path, body: body)
+                try Task.checkCancellation()
+                let value = path == "/api/operation" ? reply["result"] : reply
+                guard validate(value) else { throw DesktopError.invalid }
+                result = value
+            } catch {
+                guard !Task.isCancelled else { return }
+                failure = (error as? DesktopError ?? .stale).localizedDescription
+            }
+        }
+    }
+}
+
+@MainActor
+private struct ModelFields: View {
+    @ObservedObject var model: DesktopModel
+    @Binding var choice: ModelChoice
+    let writer: Bool
+    @StateObject private var lookup = ProviderLookup()
+
+    private var known: [String] {
+        let profiles = model.state["workflow_execution"].items.flatMap { $0["profiles"].items.map { $0["current_revision"] } }
+        let entries = (profiles + model.state["provider_validation"]["proofs"].items)
+            .filter { $0["provider"].text == choice.provider }.map { $0["model"].text }.filter(\.providerWord)
+        return Set(entries).sorted()
+    }
+
+    private var catalog: J { lookup.result["provider"].text == choice.provider ? lookup.result : .null }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Picker("Provider", selection: $choice.provider) {
+                    Text("Codex").tag("codex")
+                    Text("Claude").tag("claude")
+                    if writer { Text("Antigravity (AGY)").tag("agy") }
+                }.frame(maxWidth: 210)
+                TextField("Exact model ID", text: $choice.model)
+                    .accessibilityLabel("\(providerName(choice.provider)) exact model ID")
+                Picker("Effort", selection: $choice.effort) {
+                    ForEach(efforts, id: \.self) { effort in Text(verbatim: effort).tag(effort) }
+                }.frame(maxWidth: 150)
+            }
+            suggestions
+            if !choice.model.trimmed.isEmpty && !choice.valid {
+                Text("Use plain model and effort IDs of up to 128 bytes. Use letters, digits or . _ - : / [ ] and no leading hyphen.")
+            }
+        }
+        .onChange(of: choice.provider) { _ in lookup.reset() }
+        .onDisappear { lookup.reset() }
+    }
+
+    private var efforts: [String] {
+        let values = ["low", "medium", "high", "xhigh", "max", "ultra"]
+        return values.contains(choice.effort) ? values : [choice.effort] + values
+    }
+
+    @ViewBuilder private var suggestions: some View {
+        let existing = known
+        let entries = catalog["models"].items
+        HStack {
+            Button(lookup.loading ? "Reading catalog…" : "Refresh local suggestions") {
+                let provider = choice.provider
+                let path = desktopPath("/api/model-catalog", ["provider": provider])
+                lookup.load(model, path) { value in
+                    guard value["provider"].text == provider, value["advisory_only"].flag,
+                          case .array(let models) = value["models"], models.count <= 100 else { return false }
+                    if value["state"] == "unavailable" { return models.isEmpty }
+                    return value["state"] == "available" && !models.isEmpty &&
+                        models.allSatisfy { !$0["slug"].text.isEmpty }
+                }
+            }.disabled(lookup.loading)
+            Menu("Choose an exact model") {
+                ForEach(existing, id: \.self) { name in
+                    Button("Existing · \(name)") { choice.model = name }
+                }
+                ForEach(entries.indices, id: \.self) { index in
+                    let entry = entries[index]
+                    let label = [entry["display_name"], entry["slug"], entry["visibility"]]
+                        .map(\.text).filter { !$0.isEmpty }.joined(separator: " · ")
+                    Button(label) { choice.model = entry["slug"].text }
+                }
+            }.disabled(existing.isEmpty && entries.isEmpty).frame(maxWidth: 235)
+        }
+        if !lookup.failure.isEmpty { Text(verbatim: lookup.failure) }
+        if catalog["state"] == "available" {
+            let freshness = catalog["stale"] == true ? "Stale" : catalog["stale"] == false ? "Cached" : "Freshness unknown"
+            facts("\(freshness) · \(catalog["fetched_at"].text). Suggestions do not confirm model access or change the effort.")
+            if let alias = entries.first(where: {
+                !$0["display_name"].text.isEmpty && $0["display_name"].text.caseInsensitiveCompare(choice.model.trimmed) == .orderedSame &&
+                    $0["slug"].text != choice.model.trimmed
+            }) {
+                Text(verbatim: "That display name refers to \(alias["slug"].text). Choose the ID explicitly to change it.")
+            }
+            if let match = entries.first(where: { $0["slug"].text == choice.model.trimmed }),
+               !match["efforts"].items.isEmpty {
+                facts("Catalog efforts · " + match["efforts"].items.map(\.text).joined(separator: ", "))
+            }
+        } else if catalog["state"] == "unavailable" {
+            facts("Suggestions unavailable. Enter the exact model manually. " + catalog["reason"].text)
+        }
+    }
+}
+
+@MainActor
+private struct AdmissionPanel: View {
+    @ObservedObject var model: DesktopModel
+    let scope: WriterScope
+    let writer, config: J
+    @State private var receipt: J = .null
+    @State private var checkingWriter = false
+    @State private var probeIssue = ""
+
+    private var admission: J {
+        let matches = scope.execution["admissions"].items.filter {
+            $0["profile_revision_id"].text == writer.id && $0["execution_config_revision_id"].text == config.id
+        }
+        guard let latest = matches.first else { return .null }
+        // Activation can invalidate the previous admission at the same timestamp.
+        return matches.first { $0["updated_at"] == latest["updated_at"] && $0["state"] == "activated" } ?? latest
+    }
+
+    private var awaitingSnapshot: Bool {
+        guard !receipt.isNull else { return false }
+        if receipt["entity_id"] != admission["id"] { return true }
+        if receipt["state"] == "probe_queued" { return receipt["detail"]["probe_task_id"] != admission["probe_task_id"] }
+        return receipt["state"] == "activated" && admission["state"] != "activated"
+    }
+
+    private var bindingDetails: String {
+        "\(modelSummary(writer)) · retained workspace writer\nProfile revision \(countText(writer["revision"])) · \(writer.id)\nConfiguration \(countText(config["revision"])) · \(config.id)\nContent hash \(config["content_hash"].text)"
+    }
+
+    private var probe: J {
+        let id = admission["probe_task_id"].text
+        guard !id.isEmpty, let task = model.state["tasks"].items.first(where: { $0.id == id }),
+              task["project_id"].text == scope.project.id else { return .null }
+        let selection = task["workflow"], run = selection["run"]
+        guard selection["family"] == "single_agent", selection["preset"] == "single_agent",
+              selection["workspace_mode"] == "isolated_worktree",
+              selection["profile_revision_id"].text == writer.id, selection["execution_config_revision_id"].text == config.id,
+              run.isNull || (run["probe_admission_id"].text == admission.id &&
+                  run["profile_revision_id"].text == writer.id && run["execution_config_revision_id"].text == config.id)
+        else { return .null }
+        return task
+    }
+
+    var body: some View {
+        Divider()
+        Text("Admission for configuration \(countText(config["revision"]))").font(.headline)
+        if awaitingSnapshot {
+            Text("The latest project records do not show the exact admission outcome yet. Refresh state and review the receipt before continuing.")
+            facts("Receipt · \(receipt["state"].text.readable) · admission \(receipt["entity_id"].text)")
+            if !receipt["detail"]["probe_task_id"].isNull {
+                facts("Probe task " + receipt["detail"]["probe_task_id"].text)
+            }
+            Button("Review current project records instead") { receipt = .null }.disabled(model.refreshing)
+        } else if admission.isNull {
+            Text("No admission for this pair appears in the latest 50 records. Prepare admission to find an existing match or create one.")
+            prepare
+        } else {
+            let task = probe
+            Text(verbatim: "Admission · " + admission["state"].text.readable)
+            if !admission["state_reason"].text.isEmpty { facts(admission["state_reason"].text) }
+            if !task.isNull { probeStatus(task) }
+            switch admission["state"].text {
+            case "invalidated":
+                prepare
+            case "pending":
+                pending(task)
+            case "activated":
+                facts("Activated \(admission["activated_at"].text). Queue task checks the selected configuration and checkout. A different executable, account or policy can require fresh evidence.")
+                HStack {
+                    Button("Choose settings in Tickets") { model.navigate(.tickets) }
+                    prepare
+                }
+            default:
+                Text("The admission state is unknown. Refresh before continuing.")
+            }
+            DisclosureGroup("Admission details") {
+                facts("Admission \(admission.id) · updated \(admission["updated_at"].text)\n" + bindingDetails)
+            }
+        }
+    }
+
+    private var prepare: some View {
+        Button(admission.isNull || admission["state"] == "invalidated" ? "Prepare admission…" : "Recheck admission scope…") {
+            let fields: J = ["kind": "prepare_profile_admission", "profile_revision_id": writer["id"],
+                             "execution_config_revision_id": config["id"]]
+            scope.submit(model, fields, "Prepare admission",
+                         "Record this exact pair or use its existing admission. This makes no model call.\n\n" + bindingDetails) {
+                receipt = $0
+            }
+        }.disabled(model.pending != nil)
+    }
+
+    @ViewBuilder private func probeStatus(_ task: J) -> some View {
+        let run = task["workflow"]["run"]
+        HStack {
+            Text(verbatim: "Probe · \(task["title"].text) · \(task["lifecycle"].text.readable)")
+            Spacer()
+            Button("Open probe in Decisions") {
+                model.openOverview(.decisions, revision: scope.revision, project: scope.project.id, task: task.id)
+            }
+        }
+        if !run["stage_reason"].text.isEmpty { facts(run["stage_reason"].text) }
+        if let evidence = model.state["capabilities"].items.first(where: {
+            let proof = $0["proof"]
+            return $0["provider"] == writer["provider"] && $0["role"] == "single_agent" &&
+                $0["mode"] == "single_agent_writer" && proof["admission_id"].text == admission.id &&
+                proof["probe_task_id"].text == task.id && !run["attempt_id"].text.isEmpty &&
+                proof["attempt_id"] == run["attempt_id"]
+        }) {
+            facts("Recorded writer evidence · \(evidence["status"].text.readable) · \(evidence["version"].text) · \(evidence["checked_at"].text). Current account access is checked separately.")
+        }
+    }
+
+    @ViewBuilder private func pending(_ task: J) -> some View {
+        let run = task["workflow"]["run"]
+        let canProbe = admission["probe_available"].flag && admission.fields["probe_unavailable_reason"] == J.null
+        if !admission["probe_task_id"].isNull && task.isNull {
+            Text("The recorded probe could not be matched to this project, profile and configuration. Refresh state or inspect Diagnostics.")
+        } else if !task.isNull && task["lifecycle"] != "done" && task["lifecycle"] != "cancelled" {
+            facts("Finish or cancel this probe before starting another. Use Decisions to review a blocked run.")
+        } else if task["lifecycle"] == "done" && run["stage"] == "probe_evidence_recorded" && !run["attempt_id"].text.isEmpty {
+            Button("Activate admission…") {
+                let fields: J = ["kind": "activate_profile_admission", "admission_id": admission["id"]]
+                scope.submit(model, fields, "Activate admission",
+                    "Use the recorded probe for this pair. This replaces any earlier activation for the same pair. It does not queue work.\n\n" +
+                    bindingDetails + "\nAdmission \(admission.id)\nProbe \(task.id) · attempt \(run["attempt_id"].text)") {
+                    receipt = $0
+                }
+            }.disabled(model.pending != nil)
+            if !canProbe { unavailable }
+        } else if !canProbe {
+            unavailable
+        } else {
+            let warning = "Queue one disposable task in an isolated worktree. The writer can edit files there. This uses a paid model call and provides evidence only for this admission."
+            facts(warning)
+            if scope.project["queue_paused"].flag { facts("Pickup is paused. Manage pickup in Projects.") }
+            if !probeIssue.isEmpty { Text(verbatim: probeIssue) }
+            Button(checkingWriter ? "Checking writer version…" : "Check version and probe…") {
+                checkingWriter = true
+                probeIssue = ""
+            }
+            .disabled(checkingWriter || model.pending != nil)
+            .task(id: checkingWriter) {
+                guard checkingWriter else { return }
+                defer { checkingWriter = false }
+                do {
+                    let selection = ModelChoice(writer).payload
+                    let request: J = ["kind": "provider_validation_preview", "selections": [selection]]
+                    let reply = try await model.read("/api/operation", body: request)
+                    try Task.checkCancellation()
+                    let result = reply["result"]
+                    guard LocalPreview.matches(result, [selection]),
+                          let installed = result["installations"].items.first,
+                          let check = result["checks"].items.first else { throw DesktopError.invalid }
+                    if let reason = try writerProbeIssue(installed, check: check) {
+                        probeIssue = "Probe unavailable. " + reason
+                        return
+                    }
+                    let fields: J = ["kind": "probe_profile_admission", "admission_id": admission["id"]]
+                    scope.submit(model, fields, "Queue the probe run",
+                                 warning + "\n\nInstalled version \(installed["executable_version"].text)\n" +
+                                 bindingDetails + "\nAdmission \(admission.id)") {
+                        receipt = $0
+                    }
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    probeIssue = "Could not verify the installed writer. " + error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private var unavailable: some View {
+        let reason = admission["probe_unavailable_reason"].text
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: "Probe unavailable. " + (reason.isEmpty ? "Refresh to check the current requirements." : reason))
+            prepare
+        }
+    }
+}
+
+private struct InspectionRow: Identifiable {
+    let id: Int
+    var included: Bool
+    var choice: ModelChoice
+}
+
+@MainActor
+private struct ProviderInspection: View {
+    @ObservedObject var model: DesktopModel
+    @State private var rows: [InspectionRow]
+    @State private var nextID = 2
+
+    init(model: DesktopModel) {
+        self.model = model
+        let proofs = model.state["provider_validation"]["proofs"].items
+        _rows = State(initialValue: ["codex", "claude"].enumerated().map { index, name in
+            let proof = proofs.first { $0["provider"].text == name }
+            return InspectionRow(id: index, included: proof != nil,
+                                 choice: proof.map { ModelChoice($0) } ?? ModelChoice(provider: name))
+        })
+    }
+
+    private var selections: [ModelChoice] { rows.filter(\.included).map(\.choice) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Local inspection").font(.title2.bold())
+            facts("Sign in through each provider’s CLI as the user running LLMRelay. Inspect providers checks installation and local catalog facts. It starts no model session, grants no permissions and cannot confirm current model access.")
+            GroupBox("Codex and Claude") {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach($rows) { $row in
+                        let id = row.id
+                        HStack {
+                            Toggle("Include", isOn: $row.included)
+                                .accessibilityLabel("Include \(modelSummary(row.choice.payload))")
+                            Spacer()
+                            Button("Remove") { rows.removeAll { $0.id == id } }
+                                .accessibilityLabel("Remove \(modelSummary(row.choice.payload))")
+                        }
+                        ModelFields(model: model, choice: $row.choice, writer: false)
+                        Divider()
+                    }
+                    Button("Add a model") {
+                        rows.append(InspectionRow(id: nextID, included: true, choice: ModelChoice(provider: "codex")))
+                        nextID += 1
+                    }.disabled(rows.count >= 8)
+                    if selections.isEmpty || selections.contains(where: { !$0.valid }) {
+                        facts("Include at least one model and enter an exact ID in each included row.")
+                    } else if duplicates {
+                        Text("Include each provider, model and effort combination once.")
+                    }
+                    LocalPreview(model: model, selections: selections, title: "Inspect providers")
+                        .id(selections).disabled(selections.isEmpty || duplicates)
+                }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            GroupBox("Google Antigravity (AGY)") {
+                VStack(alignment: .leading, spacing: 8) {
+                    facts(writerRequirements("agy"))
+                    AgyInspection(model: model)
+                }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private var duplicates: Bool {
+        let values = selections.map(\.payload)
+        return values.indices.contains { values[..<$0].contains(values[$0]) }
+    }
+}
+
+@MainActor
+private struct LocalPreview: View {
+    @ObservedObject var model: DesktopModel
+    let selections: [ModelChoice]
+    let title: String
+    @StateObject private var lookup = ProviderLookup()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Button(lookup.loading ? "Checking installations…" : title) {
+                let values = selections.map(\.payload)
+                let request: J = ["kind": "provider_validation_preview", "selections": .array(values)]
+                lookup.load(model, "/api/operation", body: request) { result in
+                    Self.matches(result, values)
+                }
+            }.disabled(lookup.loading || !selections.allSatisfy(\.valid))
+            if !lookup.failure.isEmpty { Text(verbatim: lookup.failure) }
+            if !lookup.result.isNull {
+                let installations = lookup.result["installations"].items
+                let checks = lookup.result["checks"].items
+                ForEach(installations.indices, id: \.self) { index in
+                    InstallationFacts(installation: installations[index])
+                }
+                ForEach(checks.indices, id: \.self) { index in
+                    let check = checks[index]
+                    let listed = check["model_listed"]
+                    let status = listed == true ? "Listed locally" : listed == false ? "Not listed locally" : "Local catalog unknown"
+                    facts(modelSummary(check) + " · " + status + ". Model access was not tested.")
+                    if !check["writer_profile_issue"].text.isEmpty {
+                        Text(verbatim: "Edit this writer before probing. " + check["writer_profile_issue"].text)
+                    }
+                }
+                DisclosureGroup("Inspection details") {
+                    facts("Inspection " + lookup.result["preview_hash"].text)
+                }
+            }
+        }
+        .onDisappear { lookup.reset() }
+        .onChange(of: model.state["revision"].text) { _ in lookup.invalidate() }
+    }
+
+    static func matches(_ result: J, _ values: [J]) -> Bool {
+        let checks = result["checks"].items, installations = result["installations"].items
+        let providers = Set(values.map { $0["provider"].text })
+        guard result["model_calls_required"] == 0, checks.count == values.count,
+              installations.count == providers.count, Set(installations.map { $0["provider"].text }) == providers,
+              installations.allSatisfy({ $0["ready"] == true || $0["ready"] == false }) else { return false }
+        return checks.enumerated().allSatisfy { index, check in
+            check["ordinal"].number == Int64(index) && check["plan"] == "unavailable" &&
+                values[index].fields.allSatisfy { check[$0.key] == $0.value }
+        }
+    }
+}
+
+// A missing compatibility field from an older service cannot authorize a probe.
+func writerVersionIssue(_ installation: J) throws -> String? {
+    guard let reason = installation.fields["writer_unavailable_reason"] else { throw DesktopError.invalid }
+    if !reason.text.trimmed.isEmpty { return reason.text }
+    guard reason.isNull, !installation["executable_version"].text.trimmed.isEmpty else { throw DesktopError.invalid }
+    return nil
+}
+
+func writerProbeIssue(_ installation: J, check: J) throws -> String? {
+    if let issue = try writerVersionIssue(installation) { return issue }
+    guard installation["provider"] == check["provider"],
+          let issue = check.fields["writer_profile_issue"] else {
+        return "Update the service and run Local inspection again to verify this writer profile."
+    }
+    if issue.isNull { return nil }
+    guard !issue.text.trimmed.isEmpty else { throw DesktopError.invalid }
+    return issue.text
+}
+
+private struct InstallationFacts: View {
+    let installation: J
+
+    private var signIn: String {
+        guard installation["ready"].flag else { return "Local setup needs attention. Check your CLI in Terminal." }
+        switch installation["authentication"].text {
+        case "chatgpt_free", "chatgpt_plus", "chatgpt_pro":
+            guard installation["provider"] == "codex" else { return "Sign-in unknown. Check the provider CLI in Terminal." }
+            let plan = String(installation["authentication"].text.dropFirst("chatgpt_".count)).capitalized
+            return "CLI sign-in confirmed · ChatGPT \(plan)"
+        case "not_inspected": return "Installed. LLMRelay did not inspect CLI sign-in."
+        default: return "Sign-in unknown. Check the provider CLI in Terminal."
+        }
+    }
+
+    var body: some View {
+        let version = installation["executable_version"].text
+        Text(verbatim: providerName(installation["provider"].text) + " · " + (version.isEmpty ? "Version unknown" : version)).bold()
+        Text(verbatim: signIn)
+        let reason = installation["writer_unavailable_reason"].text
+        if !reason.isEmpty && reason != installation["guidance"].text {
+            facts("Single agent writing unavailable. " + reason)
+        } else if installation.fields["writer_unavailable_reason"] == J.null && !version.isEmpty {
+            facts("This CLI version supports Single agent writer verification. Each project profile needs its own probe.")
+        }
+        if !installation["guidance"].text.isEmpty { facts(installation["guidance"].text) }
+        DisclosureGroup("Installation details") {
+            let path = installation["executable_path"].text
+            facts(installation["account_identity"].text.isEmpty ? "Account identity unavailable" : "Account identity reported by the CLI")
+            facts((path.isEmpty ? "Executable path unknown" : path) + "\n" + installation["model_calls_disabled_reason"].text)
+        }
+    }
+}
+
+@MainActor
+private struct AgyInspection: View {
+    @ObservedObject var model: DesktopModel
+    @StateObject private var lookup = ProviderLookup()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            facts("Check AGY’s CLI version and saved sign-in where supported. AGY 1.5.30 also checks Gemini quota. Folder trust and role verification are separate.")
+            Button(lookup.loading ? "Checking AGY…" : "Check AGY status") {
+                lookup.load(model, "/api/providers/agy/installation") { item in
+                    if item["state"] == "unavailable" || item["state"] == "inspection_failed" { return true }
+                    guard item["state"] == "installed",
+                          item["version"].text.range(of: "^[0-9][A-Za-z0-9.+-]{0,95}$", options: .regularExpression) != nil
+                    else { return false }
+                    if item["runtime"] == "unqualified" { return item["sign_in"] == "unchecked" }
+                    return ["managed_sign_in_blocked_in_qualification", "interactive_role_tools_observed", "interactive_candidate"]
+                        .contains(item["runtime"].text) &&
+                        ["cli_available", "authentication_required", "undetermined"].contains(item["sign_in"].text)
+                }
+            }.disabled(lookup.loading)
+            if !lookup.failure.isEmpty { Text(verbatim: lookup.failure) }
+            switch lookup.result["state"].text {
+            case "unavailable": Text("The service could not start agy. Check installation and the service’s PATH.")
+            case "inspection_failed": Text("The service could not read the version. Check agy --version in Terminal.")
+            case "installed": installed(lookup.result)
+            default: EmptyView()
+            }
+        }
+        .onDisappear { lookup.reset() }
+        .onChange(of: model.state["revision"].text) { _ in lookup.invalidate() }
+    }
+
+    @ViewBuilder private func installed(_ item: J) -> some View {
+        Text(verbatim: "AGY " + item["version"].text).bold()
+        switch item["sign_in"].text {
+        case "cli_available":
+            Text("AGY accepted the CLI account check.")
+            if item["version"] == "1.5.30" { quota(item["gemini_quota"].items) }
+        case "authentication_required":
+            Text("Open agy in Terminal as the user running LLMRelay. Complete sign-in there, then check again.")
+        case "unchecked":
+            Text("This version and platform have no verified sign-in check.")
+        default:
+            Text("Sign-in is unknown. Check AGY in Terminal and try again.")
+        }
+        switch item["runtime"].text {
+        case "interactive_role_tools_observed", "interactive_candidate":
+            facts("Each TRIP role requires published verification. During interactive verification, open /mcp in the managed terminal. Close the panel and return keyboard control when the LLMRelay tools appear.")
+        case "managed_sign_in_blocked_in_qualification":
+            facts("The managed read-only check could not use the saved CLI sign-in with Keychain files protected.")
+        default:
+            facts("This release has no qualified AGY runtime for this version on this platform.")
+        }
+    }
+
+    @ViewBuilder private func quota(_ windows: [J]) -> some View {
+        let lines = windows.compactMap(Self.quotaLine)
+        if lines.isEmpty || lines.count != windows.count || lines.count > 2 ||
+            Set(windows.map { $0["window"].text }).count != lines.count {
+            facts("Gemini quota unknown. Check usage in the AGY CLI.")
+        } else {
+            ForEach(lines, id: \.self) { line in facts(line) }
+        }
+    }
+
+    private static func quotaLine(_ item: J) -> String? {
+        let fraction: Double
+        switch item["remaining_fraction"] {
+        case .int(let n): fraction = Double(n)
+        case .double(let n): fraction = n
+        default: return nil
+        }
+        let window = item["window"].text
+        guard ["weekly", "5h"].contains(window), (0...1).contains(fraction) else { return nil }
+        let percent = fraction > 0 && fraction < 0.01 ? "less than 1%" : "\(Int(fraction * 100))%"
+        var line = "Gemini \(window == "5h" ? "5-hour" : "weekly") quota remaining · \(percent)"
+        if let reset = item.fields["reset_time"] {
+            let parser = ISO8601DateFormatter()
+            if reset.text.contains(".") { parser.formatOptions.insert(.withFractionalSeconds) }
+            guard let date = parser.date(from: reset.text) else { return nil }
+            line += " · resets " + date.formatted(date: .abbreviated, time: .shortened)
+        } else {
+            line += " · reset time unknown"
+        }
+        return line
+    }
+}
+
+@MainActor
+private struct ProviderCapacity: View {
+    @ObservedObject var model: DesktopModel
+
+    var body: some View {
+        let capacity = model.state["resources"]["capacity"]
+        let restrictions = model.state["production_role_restrictions"].items
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Provider capacity and settings").font(.title2.bold())
+                Spacer()
+                Button("Resources and settings in Diagnostics") { model.navigate(.diagnostics) }
+            }
+            if capacity.isNull {
+                Text("The service did not report capacity. Refresh state to check again.")
+            } else {
+                Text(verbatim: "Occupied globally · \(countText(capacity["occupied_global"])) of \(countText(capacity["global_processes"]))   ·   Reservations \(countText(capacity["issued_reservations"]))")
+                ForEach(["codex", "claude", "agy"], id: \.self) { name in
+                    HStack {
+                        Text(verbatim: providerName(name)).frame(width: 160, alignment: .leading)
+                        Text(verbatim: "Invocations \(countText(capacity["occupied_by_provider"][name])) of \(countText(capacity["active_invocations_per_provider"]))")
+                        Spacer()
+                        Text(verbatim: "Managers \(countText(capacity["occupied_managers_by_provider"][name])) of \(countText(capacity["managers_per_provider"]))")
+                    }
+                }
+                facts("The service sets these limits. " + capacity["policy"].text)
+            }
+            let resume = model.state["instance_settings"]["auto_resume_eligible"]
+            let setting = resume == true ? "On" : resume == false ? "Off" : "Unknown"
+            facts("Automatic resume of eligible sessions · " + setting + ". Change this setting in Diagnostics.")
+            ForEach(restrictions.indices, id: \.self) { index in
+                let rule = restrictions[index]
+                Text(verbatim: "\(providerName(rule["provider"].text)) · TRIP \(rule["role"].text.readable) · \(rule["status"].text.readable)")
+                facts(rule["reason"].text)
+            }
+            Button("Verify TRIP roles in Projects") { model.navigate(.projects) }
+        }
+    }
+}
+
+@MainActor
+private struct ValidationHistory: View {
+    @ObservedObject var model: DesktopModel
+    @State private var search = ""
+
+    var body: some View {
+        let validation = model.state["provider_validation"]
+        let batches = validation["batches"].items
+        let proofs = validation["proofs"].items.filter(matches)
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Historical provider checks").font(.title2.bold())
+            facts("New app-wide coding checks are retired. Historical results cannot grant project access. For an unconfirmed request, review its saved details above before taking any action.")
+            if batches.isEmpty { Text("No recent checks.") }
+            ForEach(batches, id: \.id) { batch in
+                ValidationBatch(model: model, snapshot: batch)
+            }
+            Text("Recorded model access").font(.headline)
+            facts("A confirmation covers the account at the time of the check. Current entitlement remains unknown until the provider verifies access.")
+            if !validation["proofs"].items.isEmpty {
+                TextField("Find a provider, model or effort", text: $search)
+            }
+            if proofs.isEmpty { Text(search.isEmpty ? "No model access evidence." : "No matching evidence.") }
+            ForEach(proofs.indices, id: \.self) { index in
+                let proof = proofs[index]
+                let version = proof["executable_version"].text
+                let account = proof["account_identity"].text.isEmpty ? "Account unknown" : "Account recorded"
+                Text(verbatim: modelSummary(proof)).bold()
+                facts("Observed \(proof["observed_at"].text) · \(version.isEmpty ? "Version unknown" : version) · \(account) · \(expiry(proof))")
+            }
+        }
+    }
+
+    private func matches(_ item: J) -> Bool {
+        search.trimmed.isEmpty || modelSummary(item).localizedCaseInsensitiveContains(search.trimmed)
+    }
+
+    private func expiry(_ proof: J) -> String {
+        guard !proof["expires_at"].text.isEmpty else { return "Expiry unknown" }
+        if proof["expired"] == true { return "Expired \(proof["expires_at"].text)" }
+        if proof["expired"] == false { return "Recorded expiry \(proof["expires_at"].text)" }
+        return "Expiry unknown"
+    }
+}
+
+@MainActor
+private struct ValidationBatch: View {
+    @ObservedObject var model: DesktopModel
+    let snapshot: J
+    @StateObject private var lookup = ProviderLookup()
+    @State private var cancelled: J = .null
+
+    private var batch: J {
+        [lookup.result, cancelled].reduce(snapshot) { current, other in
+            guard other.id == snapshot.id, other["operation_id"] == snapshot["operation_id"],
+                  other["updated_at"].text > current["updated_at"].text else { return current }
+            return other
+        }
+    }
+
+    var body: some View {
+        let item = batch
+        GroupBox {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(verbatim: "\(item["state"].text.readable) · \(item["created_at"].text)").font(.headline)
+                facts(item["model_calls_authorized"].flag ?
+                    "Original limit · \(countText(item["max_model_calls"])) new sessions" : "No new sessions authorized")
+                ForEach(item["checks"].items, id: \.id) { check in
+                    checkRow(check)
+                }
+                if item["state"] == "cancel_requested" {
+                    facts("Stop requested. Running sessions remain uncertain until the service confirms exit.")
+                }
+                HStack {
+                    Button(lookup.loading ? "Checking…" : "Refresh this check") {
+                        let body: J = ["kind": "provider_validation_inspect", "batch_id": item["id"]]
+                        lookup.load(model, "/api/operation", body: body) { value in
+                            value.id == item.id && value["operation_id"] == item["operation_id"] &&
+                                value["updated_at"].text >= item["updated_at"].text
+                        }
+                    }.disabled(lookup.loading)
+                    if item["state"] == "running" {
+                        Button("Cancel remaining checks…") { cancel(item) }
+                            .disabled(lookup.loading || model.pending != nil)
+                    }
+                }
+                if !lookup.failure.isEmpty { Text(verbatim: lookup.failure) }
+                DisclosureGroup("Batch details") {
+                    facts("Batch \(item.id)\nRequest \(item["operation_id"].text)\nUpdated \(item["updated_at"].text)")
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
+        }.onDisappear { lookup.reset() }
+    }
+
+    @ViewBuilder private func checkRow(_ check: J) -> some View {
+        let state = check["state"].text
+        let status = state == "succeeded" && check["reused_proof"].flag ? "Reused earlier confirmation" : state.readable
+        Text(verbatim: "\(modelSummary(check)) · \(status)")
+        switch state {
+        case "delivery_unknown", "cancel_requested":
+            facts("The outcome is uncertain until exit is confirmed. Refresh this check to inspect the recorded state. The service will not repeat it automatically.")
+        case "running":
+            facts("After five minutes the service requests a stop. A session cannot succeed after its deadline.")
+        case "skipped":
+            facts("This check did not start. Verify scoped coding access in the project.")
+        default: EmptyView()
+        }
+        if !check["proof_expires_at"].text.isEmpty {
+            facts("Observed \(check["proof_observed_at"].text) · recorded expiry \(check["proof_expires_at"].text)")
+        }
+        if !check["reason"].text.isEmpty {
+            DisclosureGroup("Check details") { facts(check["reason"].text) }
+        }
+    }
+
+    private func cancel(_ item: J) {
+        guard item == batch, item["state"] == "running",
+              model.state["provider_validation"]["batches"].items.contains(snapshot) else {
+            model.showError(DesktopError.stale.localizedDescription)
+            return
+        }
+        let body: J = ["kind": "provider_validation_cancel", "batch_id": item["id"]]
+        let detail = "Request a stop for unfinished checks from \(item["created_at"].text). A running session may continue until exit is confirmed.\n\nBatch \(item.id)\nOriginal request \(item["operation_id"].text)"
+        model.submit("/api/operation", body: body, confirm: "Cancel remaining checks", detail: detail) { response in
+            let result = response["result"]
+            guard result.id == item.id, result["operation_id"] == item["operation_id"] else {
+                model.showError("Cancellation could not be matched to this batch. Refresh this check before continuing.")
+                return
+            }
+            cancelled = result
+        }
+    }
+}

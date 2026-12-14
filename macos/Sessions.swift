@@ -1,0 +1,2041 @@
+import Foundation
+import SwiftUI
+
+private extension J {
+    var recordedTrue: Bool { flag || number == 1 }
+    var recordedFalse: Bool { self == false || number == 0 }
+    var label: String { text.replacingOccurrences(of: "_", with: " ") }
+    var valueLabel: String { number.map { String($0) } ?? (text.isEmpty ? "Unknown" : text) }
+    var revisionValid: Bool { (number ?? -1) >= 0 && number != Int64.max }
+    var epoch: String { self["transcript_epoch"].text }
+    var roleKey: String { self["role"].text }
+    var stopped: Bool { self["status"] == "exited" && self["process_group_quiescent"].recordedTrue }
+
+    func isNext(after value: J) -> Bool {
+        guard let before = value.number, before >= 0, before < Int64.max else { return false }
+        return number == before + 1
+    }
+
+    func sameProfile(as other: J) -> Bool {
+        containsText("provider", "model", "effort") && ["provider", "model", "effort"].allSatisfy { self[$0] == other[$0] }
+    }
+
+    func containsText(_ keys: String...) -> Bool {
+        keys.allSatisfy { !self[$0].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    func belongsTo(_ session: J) -> Bool {
+        self["session_id"] == session["id"] && self["task_id"] == session["task_id"]
+            && self["attempt_id"] == session["attempt_id"] && self["role_generation_id"] == session["role_generation_id"]
+    }
+
+    func identifiesRun(_ session: J) -> Bool {
+        belongsTo(session) && !epoch.isEmpty && epoch == session.epoch
+    }
+
+    func hasProbeReceipt(for role: J) -> Bool {
+        self["probe_receipts"].items.contains {
+            $0["role"] == role && $0["result"] == "success" && $0.containsText("capability_key", "adapter_hash")
+        }
+    }
+
+    func probeConflict(role: J, attempt: J) -> Bool {
+        let readers = ["explorer", "plan_reviewer", "code_reviewer", "final_verifier"]
+        return self["sessions"].items.contains { row in
+            row["attempt_id"] == attempt
+                && ["launch_reserved", "running", "interrupt_requested", "recovery_required"].contains(row["status"].text)
+                && ((role == "implementer" && readers.contains(row["role"].text))
+                    || (readers.contains(role.text) && row["role"] == "implementer"))
+        }
+    }
+}
+
+private struct AgentSession: Identifiable {
+    let session: J
+    let task: J
+    let setup: J
+    let project: J
+    var id: String { session.id }
+    var isSetup: Bool { !session["setup_operation_id"].isNull }
+    var ownerTaskID: String {
+        guard isSetup else { return session["task_id"].text }
+        return setup["runtime_admissions"].items.first {
+            $0["id"] == session["runtime_admission_id"] && $0["project_id"] == project["id"]
+        }?["task_id"].text ?? ""
+    }
+    var currentTask: Bool {
+        !task.isNull && task["project_id"] == project["id"] && task["active_attempt"]["id"] == session["attempt_id"]
+            && !task["archived"].flag && task["version"].revisionValid
+            && !["done", "cancelled"].contains(task["lifecycle"].text)
+    }
+    var name: String {
+        let owner = isSetup ? "Project setup" : task["title"].text
+        let agent = session["role"].label.capitalized + " · " + session["provider"].text + " " + session["launch"]["model"].text
+        return [owner, agent, session["status"].label, String(id.prefix(8))].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+    var details: String {
+        "\(project["display_name"].text) · \(name)\nSession \(id)\nGeneration \(session["role_generation_id"].text)\nAttempt \(session["attempt_id"].text)\nRun \(session.epoch)"
+    }
+}
+
+@MainActor
+private struct SessionScope {
+    let model: DesktopModel
+    let state: J
+    let projectID: String
+    let taskID: String
+    let sessionID: String
+    let target: J
+    let identity: DesktopIdentity?
+
+    init(_ model: DesktopModel) {
+        self.model = model
+        state = model.state
+        projectID = model.projectID
+        taskID = model.taskID
+        sessionID = model.sessionID
+        target = model.target
+        identity = model.identity
+    }
+
+    var current: Bool {
+        model.page == .sessions && model.identity == identity && identity != nil && !state.isNull
+            && state["revision"] == model.state["revision"] && model.target == target
+            && model.projectID == projectID && model.taskID == taskID && model.sessionID == sessionID
+    }
+
+    func includes(project: String, task: String) -> Bool {
+        (projectID.isEmpty || projectID == project) && (taskID.isEmpty || taskID == task)
+    }
+
+    func agent(_ session: J) -> AgentSession {
+        let task = state["tasks"].items.first { $0["id"] == session["task_id"] } ?? .null
+        let setup = state["trip_setups"].items.first {
+            !$0["setup_operation_id"].isNull && $0["setup_operation_id"] == session["setup_operation_id"]
+        } ?? .null
+        let owner = setup.isNull ? task["project_id"] : setup["project_id"]
+        let project = state["projects"].items.first { $0["id"] == owner } ?? .null
+        return AgentSession(session: session, task: task, setup: setup, project: project)
+    }
+
+    @discardableResult
+    func open(_ page: DesktopPage, project: String, task: String = "", session: String = "") -> Bool {
+        guard current, !model.busy, model.confirmation == nil, !model.ticketHasEdits,
+              project.isEmpty || state["projects"].items.contains(where: { $0.id == project }),
+              task.isEmpty || state["tasks"].items.contains(where: { $0.id == task && $0["project_id"].text == project })
+        else { model.showError(DesktopError.stale.localizedDescription); return false }
+        model.navigate(page)
+        model.projectID = project
+        model.taskID = task
+        model.sessionID = session
+        return true
+    }
+
+    func submit(_ path: String, _ input: J, _ title: String, _ detail: String,
+                operationID: String = UUID().uuidString, onSuccess: ((J) -> Void)? = nil,
+                receipt: @escaping (J) -> String?) {
+        guard current, state == model.state else { model.showError(DesktopError.stale.localizedDescription); return }
+        var body = input
+        let id = J.string(operationID)
+        if body["kind"] == "workflow" {
+            body["command"]["operation_id"] = id
+        } else if body["kind"] != "snapshot_freeze" {
+            body["operation_id"] = id
+        }
+        model.submit(path, body: body, confirm: title, detail: detail, validate: { reply in
+            receipt(reply["result"]) != nil
+        }) { reply in
+            let result = reply["result"]
+            if let message = receipt(result) {
+                onSuccess?(result)
+                model.showError(message)
+            } else {
+                model.showError("The reply did not confirm this action. Refresh and inspect the same item before trying again.")
+            }
+        }
+    }
+
+    func command(_ input: J, _ title: String, _ detail: String, entity: String, id: String,
+                 onSuccess: ((J) -> Void)? = nil, receipt: @escaping (J) -> String?) {
+        submit("/api/command", input, title, detail, onSuccess: onSuccess) { result in
+            guard result["entity_kind"].text == entity, result["entity_id"].text == id else { return nil }
+            return receipt(result)
+        }
+    }
+}
+
+@MainActor
+struct SessionsView: View {
+    @ObservedObject var model: DesktopModel
+
+    var body: some View {
+        SessionBrowser(scope: SessionScope(model))
+            .id(model.state["incarnation"].text)
+    }
+}
+
+@MainActor
+private struct SessionBrowser: View {
+    let scope: SessionScope
+    @State private var inbox = false
+    @State private var search = ""
+    @State private var otherRun = ""
+
+    private var agents: [AgentSession] {
+        scope.state["active_sessions"].items.map { scope.agent($0) }.filter { agent in
+            let target = scope.target
+            if target["kind"] == "session" && target["session_id"].text == agent.id {
+                return target.belongsTo(agent.session) && target["project_id"].text == agent.project.id
+                    && scope.includes(project: agent.project.id, task: agent.session["task_id"].text)
+            }
+            return scope.includes(project: agent.project.id, task: agent.ownerTaskID)
+        }
+    }
+
+    private var requests: [J] {
+        scope.state["permission_requests"].items.filter { request in
+            guard scope.includes(project: request["project_id"].text, task: request["task_id"].text),
+                  scope.sessionID.isEmpty || request["session_id"].text == scope.sessionID else { return false }
+            let target = scope.target
+            return target["kind"] != "permission_request" || (request["id"] == target["request_id"]
+                && request["revision"] == target["request_revision"] && request["attempt_id"] == target["attempt_id"]
+                && request["session_id"] == target["session_id"] && request["task_id"] == target["task_id"]
+                && request["project_id"] == target["project_id"] && request["actionable"].flag)
+        }
+    }
+
+    private var checks: [J] {
+        guard scope.sessionID.isEmpty, scope.target.isNull else { return [] }
+        let attempts = scope.state["tasks"].items.filter {
+            scope.includes(project: $0["project_id"].text, task: $0.id)
+        }.map { $0["active_attempt"].id }
+        return scope.state["trip_task_verification"].items.filter {
+            $0.containsText("attempt_id", "check_id") && attempts.contains($0["attempt_id"].text)
+                && $0["authorization"]["source"] == "service_check"
+        }
+    }
+
+    var body: some View {
+        let selected = agents.first { $0.id == scope.sessionID }
+        let focused = scope.target["kind"] == "permission_request"
+        let waiting = requests.filter { $0["actionable"].flag }.count + checks.filter {
+            $0["authorization"]["action_state"] == "actionable" && $0["authorization"]["state"] == "pending"
+        }.count
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                if focused {
+                    Button("Back to inbox") {
+                        inbox = true
+                        scope.model.navigate(.sessions)
+                    }
+                    Text("Permission request").font(.headline)
+                } else {
+                    Picker("Sessions and approvals", selection: $inbox) {
+                        Text("Agent sessions").tag(false)
+                        Text("Approval inbox (\(waiting))").tag(true)
+                    }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 370)
+                }
+                Spacer()
+                Button("Refresh session state") { scope.model.refresh() }
+                Button("Search history") {
+                    if let selected, !selected.project.isNull, !selected.task.isNull, !selected.isSetup {
+                        scope.open(.history, project: selected.project.id, task: selected.task.id, session: selected.id)
+                    } else {
+                        scope.model.navigate(.history)
+                    }
+                }
+            }
+            if !focused {
+                selection(selected)
+            }
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if !scope.target.isNull, let item = scope.state["attention"].items.first(where: { $0["target"] == scope.target }) {
+                        Text(verbatim: item["title"].text).font(.headline)
+                        Text(verbatim: item["reason"].text)
+                    }
+                    if focused || inbox {
+                        PermissionInbox(scope: scope, requests: requests, checks: checks, focused: focused) {
+                            inbox = false
+                        }
+                    } else if let selected {
+                        SessionDetail(scope: scope, agent: selected, requests: requests, inbox: $inbox)
+                            .id([selected.id, selected.session.epoch, selected.session["role_generation_id"].text])
+                    } else if !scope.sessionID.isEmpty {
+                        Text("This session has no controls in the selected scope. Refresh or choose an agent.")
+                        if !scope.state["active_sessions"].items.contains(where: { $0.id == scope.sessionID }),
+                           scope.target.isNull {
+                            RecordedOutput(scope: scope, sessionID: scope.sessionID, latest: "", running: false, selected: $otherRun)
+                                .id(scope.sessionID)
+                            Button("Open conversation controls") { scope.model.navigate(.conversations) }
+                        }
+                    } else {
+                        sessionList
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.bottom)
+            }
+            .id([scope.projectID, scope.taskID, scope.sessionID, scope.target["kind"].text,
+                 scope.target["request_id"].text, inbox ? "inbox" : "agent"])
+        }
+        .padding(14)
+        .onChange(of: scope.target) { target in
+            if target["kind"] == "session" { inbox = false }
+        }
+        .onChange(of: scope.sessionID) { _ in otherRun = "" }
+    }
+
+    @ViewBuilder private func selection(_ selected: AgentSession?) -> some View {
+        HStack {
+            Picker("Agent", selection: Binding(get: { scope.sessionID }, set: { id in
+                scope.model.sessionID = id
+            })) {
+                Text("All agents in scope").tag("")
+                if selected == nil && !scope.sessionID.isEmpty {
+                    Text(verbatim: scope.sessionID).tag(scope.sessionID)
+                }
+                ForEach(agents) { item in Text(verbatim: item.name).tag(item.id) }
+            }.lineLimit(1)
+            if !scope.sessionID.isEmpty {
+                Button("All agents") { scope.model.sessionID = "" }
+            }
+        }
+    }
+
+    private var sessionList: some View {
+        let filtered = agents.filter { search.isEmpty || ($0.name + " " + $0.id + " " + $0.project["display_name"].text)
+            .localizedCaseInsensitiveContains(search) }
+        return VStack(alignment: .leading, spacing: 12) {
+            TextField("Filter by agent, task, project or session", text: $search)
+            if let project = scope.state["projects"].items.first(where: { $0.id == scope.projectID }),
+               let setup = scope.state["trip_setups"].items.first(where: {
+                   $0["project_id"] == project["id"] && $0.containsText("setup_operation_id", "validation_task_id")
+                       && $0["setup_operation_id"] == project["trip"]["setup_operation_id"]
+               }) {
+                SessionLaunches(scope: scope, project: project, setup: setup)
+            }
+            ForEach([true, false], id: \.self) { active in
+                let rows = filtered.filter {
+                    ["running", "launch_reserved", "interrupt_requested", "recovery_required"].contains($0.session["status"].text) == active
+                }
+                Text(active ? "Current sessions" : "Earlier sessions").font(.headline)
+                if rows.isEmpty { Text("No matching sessions.").foregroundColor(.secondary) }
+                ForEach(rows) { item in
+                    Button {
+                        scope.model.sessionID = item.id
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(verbatim: item.name)
+                            Text(verbatim: "\(item.project["display_name"].text) · \(item.session["updated_at"].text)")
+                                .font(.caption).foregroundColor(.secondary)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    Divider()
+                }
+            }
+            HStack {
+                Button("Open Tickets") { scope.model.navigate(.tickets) }
+                Button("Open project setup") { scope.model.navigate(.projects) }
+                Button("Open Conversations") { scope.model.navigate(.conversations) }
+            }
+        }
+    }
+}
+
+@MainActor
+private struct SessionLaunches: View {
+    let scope: SessionScope
+    let project: J
+    let setup: J
+
+    private var profiles: [J] {
+        setup["selected_profiles"].items.filter { $0["selection_state"] == "selected" }
+    }
+
+    private func compatible(_ role: J) -> Bool {
+        !profiles.contains {
+            $0["role"] == role && ["unknown_version", "ambiguous_manifest", "manifest_invalid"]
+                .contains($0["compatibility"]["status"].text)
+        }
+    }
+
+    private var setupAttempt: J {
+        guard scope.taskID.isEmpty else { return .null }
+        if setup["state"] == "discovery" && setup["proposal_hash"].isNull && setup["manager_control"]["hold"].isNull {
+            return setup["discovery_attempt_id"]
+        }
+        if setup["state"] == "probing" && setup.containsText("probe_authorized_at") {
+            return setup["probe_attempt_id"]
+        }
+        return .null
+    }
+
+    private var admissions: [J] {
+        setup["runtime_admissions"].items.filter {
+            $0["project_id"] == project["id"] && $0.containsText("id", "scope_hash", "authorized_at")
+                && (scope.taskID.isEmpty ? $0["task_id"].isNull : $0["task_id"].text == scope.taskID)
+                && ["authorized", "running"].contains($0["state"].text)
+        }
+    }
+
+    var body: some View {
+        if !setupAttempt.text.isEmpty {
+            ForEach(profiles, id: \.roleKey) { selection in
+                let role = selection["role"]
+                if (setup["state"] != "discovery" || role == "manager") && !setup.hasProbeReceipt(for: role)
+                    && !setup["sessions"].items.contains(where: { $0["attempt_id"] == setupAttempt && $0["role"] == role }) {
+                    launch(selection, attempt: setupAttempt)
+                }
+            }
+        }
+        ForEach(admissions, id: \.id) { admission in
+            ForEach(admission["probes"].items, id: \.roleKey) { probe in
+                if probe["state"] == "authorized" && probe["session_id"].isNull && probe.containsText("attempt_id") {
+                    launch(probe, attempt: probe["attempt_id"], admission: admission)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func launch(_ selection: J, attempt: J, admission: J = .null) -> some View {
+        let role = selection["role"]
+        let profile = selection["profile"]
+        let blocked = setup.probeConflict(role: role, attempt: attempt)
+        let purpose = admission.isNull ? (setup["state"] == "discovery" ? "discovery" : "setup verification") : "runtime verification"
+        let title = "Launch \(role.label) for \(purpose)"
+        let config = "\(profile["provider"].text) · \(profile["model"].text) · \(profile["effort"].text)"
+        if compatible(role) && !role.text.isEmpty && profile.containsText("provider", "model", "effort") {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: "\(config) · attempt \(attempt.text)").font(.callout)
+                Button(title + "…") {
+                    var detail = "Start a fresh invocation using the approved profile. This can incur provider charges.\n\(project["display_name"].text) · \(config)\nAttempt \(attempt.text)"
+                    let input: J
+                    if admission.isNull {
+                        input = ["kind": "trip_setup_dispatch", "attempt_id": attempt, "role": role]
+                    } else {
+                        input = ["kind": "runtime_probe_launch", "admission_id": admission["id"], "role": role]
+                        detail += "\nAdmission \(admission.id) · scope \(admission["scope_hash"].text)"
+                    }
+                    scope.submit("/api/operation", input, title, detail) { result in
+                        guard result["attempt_id"] == attempt, result["task_id"] == setup["validation_task_id"],
+                              result["launch"]["provider"] == profile["provider"], result["launch"]["model"] == profile["model"]
+                        else { return nil }
+                        return "Process started for session \(result["session_id"].text). Check readiness and turn acceptance separately."
+                    }
+                }.disabled(blocked)
+                if blocked { Text("Wait for the conflicting reader or implementer to stop.") }
+            }
+        }
+    }
+}
+
+@MainActor
+private struct SessionDetail: View {
+    let scope: SessionScope
+    let agent: AgentSession
+    let requests: [J]
+    @Binding var inbox: Bool
+    @State private var startup = ""
+    @State private var inspecting = false
+    @State private var run = ""
+
+    private var session: J { agent.session }
+    private var running: Bool { session["status"] == "running" }
+    private var waiting: Bool { requests.contains { $0["actionable"].flag } }
+
+    var body: some View {
+        let earlier = !run.isEmpty && run != session.epoch
+        VStack(alignment: .leading, spacing: 10) {
+            Text(verbatim: agent.name).font(.headline)
+            if earlier {
+                Text("Earlier run · read only. Return to the latest run to inspect its controls.")
+            } else {
+                status
+                if waiting {
+                    Button("Review waiting permissions") { inbox = true }
+                }
+                if running && session.containsText("transcript_epoch") {
+                    TerminalAccess(scope: scope, agent: agent)
+                    let prompt = session["native_prompt"]
+                    if !prompt.isNull && !(waiting && prompt["kind"] == "permission_prompt") {
+                        promptNotice(prompt)
+                    }
+                } else if running {
+                    Text("The live run is missing its identity. Refresh before opening cmux.")
+                }
+                navigation
+                SessionFailures(scope: scope, agent: agent)
+            }
+            RecordedOutput(scope: scope, sessionID: session.id, latest: session.epoch, running: running, selected: $run)
+            if !earlier {
+                SessionContinuation(scope: scope, agent: agent)
+                if agent.currentTask && !agent.isSetup && agent.task["workflow"]["family"] != "single_agent" {
+                    CheckpointSwitch(scope: scope, agent: agent)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var status: some View {
+        let turn = session["native_turn"]
+        let report = session["latest_invocation_report"]
+        Text(verbatim: "Launch · \(session["launch_state"].label)     Readiness · \(session["readiness"].label)     Capture · \(session["capture_state"].label)")
+        if running && session["readiness"] == "unknown" {
+            Text("The process started. Readiness is unconfirmed. Inspect startup in cmux and review any folder or hook trust request there.")
+        }
+        if turn.containsText("accepted_hook_event_id", "accepted_at") {
+            Text(verbatim: "Latest confirmed turn accepted at \(turn["accepted_at"].text)")
+        } else {
+            Text("No turn acceptance is confirmed for this run. Output alone does not confirm delivery.")
+        }
+        ForEach(session["unaccepted_inputs"].items, id: \.id) { input in
+            Text(verbatim: "\(input["kind"].label.capitalized) · acceptance unconfirmed since \(input["since"].text). Check output before sending more input.")
+        }
+        if !report.isNull {
+            Text(verbatim: "Report · \(report["outcome"].label) · \(report["created_at"].text). Verification and acceptance are separate.")
+        } else if session["status"] == "exited" {
+            Text("This run stopped without a recorded report. Inspect its output and the current recovery options.")
+        }
+        if session["provider"] == "agy" && !session.epoch.isEmpty {
+            HStack {
+                Button(inspecting ? "Checking AGY…" : "Check AGY session status") { inspectStartup() }
+                    .disabled(inspecting)
+                Button("Open Providers") { scope.model.navigate(.providers) }
+            }
+            .onChange(of: scope.state["revision"]) { _ in startup = "" }
+            if !startup.isEmpty { Text(verbatim: startup) }
+        }
+        DisclosureGroup("Session details and observed usage") {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(verbatim: agent.details)
+                Text(verbatim: "Generation \(session["generation"].valueLabel) · \(session["generation_status"].label)\nLane \(session["lane_id"].text) · \(session["workflow_version"].text)")
+                Text(verbatim: "Native session · \(session["native_session_id"].valueLabel)")
+                ForEach(["current_turn", "session"], id: \.self) { name in
+                    let usage = session["observed_usage"][name]
+                    let count = usage["counters"]
+                    Text(verbatim: "\(name.replacingOccurrences(of: "_", with: " ").capitalized) · partial usage").bold()
+                    if usage["status"] == "observed", !count.isNull {
+                        Text(verbatim: "\(count["total_tokens"].valueLabel) tokens · input \(count["input_tokens"].valueLabel) including cached \(count["cached_input_tokens"].valueLabel) · cache writes \(count["cache_write_input_tokens"].valueLabel) · output \(count["output_tokens"].valueLabel) including reasoning \(count["reasoning_output_tokens"].valueLabel)")
+                        Text(verbatim: "\(usage["observed_responses"].valueLabel) observed responses · \(usage["source"].text) · \(usage["last_observed_at"].text)")
+                    } else {
+                        Text(verbatim: "Usage unavailable. " + usage["reason"].text)
+                    }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+        }.font(.callout)
+    }
+
+    private func inspectStartup() {
+        guard scope.current else { return }
+        inspecting = true
+        startup = ""
+        let path = "/api/providers/agy/sessions/\(desktopSegment(session.id))/\(desktopSegment(session.epoch))/startup"
+        Task {
+            defer { inspecting = false }
+            do {
+                let result = try await scope.model.read(path)
+                guard scope.current, result.containsText("stage") else { throw DesktopError.stale }
+                switch result["stage"].text {
+                case "starting": startup = "AGY is starting."
+                case "waiting_for_role_tools":
+                    startup = "Check that the trust prompt names run/agy/\(session.id). In AGY, close the welcome card with Esc, then use /mcp to inspect the role tools."
+                case "return_keyboard": startup = "Role tools connected. Close the panel with Esc and release keyboard control to allow delivery."
+                case "reconnect_role_tools": startup = "The role tools disconnected. Inspect /mcp in AGY."
+                case "waiting_for_native_turn": startup = "Waiting for AGY to confirm the conversation."
+                case "task_released": startup = "The task reached the native hook. Turn acceptance is still unconfirmed."
+                case "task_accepted": startup = "AGY started a model invocation with the released task."
+                case "native_turn_error": startup = "AGY reported a turn error. Check output and review provider limits before continuing."
+                case "conversation_mismatch": startup = "The conversation, workspace or model did not match. Inspect the terminal."
+                case "exited_before_task_release": startup = "AGY exited before task release."
+                case "exited_after_task_release": startup = "AGY exited after task release."
+                case "session_unattached": startup = "No live attachment is confirmed. Inspect recorded output."
+                case "stopping": startup = "Waiting for AGY to exit."
+                case "recovery_required": startup = "Open task controls for recovery."
+                case "launch_failed": startup = "AGY could not start. Inspect the launch details."
+                default: startup = "AGY status is unknown. Refresh and check the session again."
+                }
+            } catch {
+                startup = (error as? DesktopError ?? .stale).localizedDescription
+            }
+        }
+    }
+
+    @ViewBuilder private func promptNotice(_ prompt: J) -> some View {
+        let binding = prompt["dismissal"]
+        let dismissed = prompt["dismissed"].flag
+        Text(verbatim: dismissed ? "Notice dismissed. The native prompt status is unknown." :
+                "Terminal notice · \(prompt["kind"].label) · \(prompt["observed_at"].text)").bold()
+        Text("Inspect the prompt in cmux. Take keyboard control to answer there, then release it. Inbox and workflow approvals stay separate.")
+        if !dismissed && binding.identifiesRun(session) && binding.containsText("displayed_boundary_hook_event_id")
+            && binding["accepted_hook_event_id"] == session["native_turn"]["accepted_hook_event_id"] {
+            Button("Dismiss notice…") {
+                var command = binding
+                command["kind"] = "dismiss_native_prompt"
+                scope.command(command, "Dismiss notice", "Hide only this notice. The prompt remains unanswered.\n\(agent.details)",
+                              entity: "session", id: session.id) { result in
+                    result["state"] == "native_prompt_dismissed" ? "Notice dismissed. Check the terminal for the actual prompt status." : nil
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var navigation: some View {
+        ownerControls
+        ForEach(recoveryRecords, id: \.id) { record in
+            recoveryRow(record)
+        }
+    }
+
+    @ViewBuilder private var ownerControls: some View {
+        let project = agent.project.id
+        if agent.isSetup {
+            Text("Use Projects to stop or replace this setup session.")
+            Button("Open project setup controls") {
+                scope.open(.projects, project: project, session: session.id)
+            }.disabled(project.isEmpty || agent.setup.isNull)
+        } else if !agent.task.isNull {
+            HStack {
+                Button("Task controls · Pause, Cancel or recover") {
+                    scope.open(.decisions, project: project, task: agent.task.id, session: session.id)
+                }
+                Button("Change agent settings") {
+                    scope.open(.tickets, project: project, task: agent.task.id)
+                }
+            }
+            if session["role"] == "manager" {
+                Text("Use the manager change controls in Decisions after verifying the requested profile.")
+            } else if session["role"] == "final_verifier" {
+                Text("Final verification always starts fresh.")
+            }
+        } else {
+            Button("Open conversation controls") { scope.model.navigate(.conversations) }
+        }
+    }
+
+    private var recoveryRecords: [J] {
+        scope.state["recovery"].items.filter { record in
+            guard record["state"] == "attention_required", record["attempt_id"] == session["attempt_id"] else { return false }
+            return record["session_id"].isNull || record["session_id"] == session["id"]
+        }
+    }
+
+    private func recoveryTarget(for record: J) -> J? {
+        for item in scope.state["attention"].items {
+            let target = item["target"]
+            guard target["kind"] == "recovery_record", target["recovery_id"] == record["id"],
+                  target["task_id"] == session["task_id"], target["attempt_id"] == session["attempt_id"],
+                  target["project_id"].text == agent.project.id else { continue }
+            return target
+        }
+        return nil
+    }
+
+    private func recoveryRow(_ record: J) -> some View {
+        let target = recoveryTarget(for: record)
+        return HStack {
+            Text(verbatim: "Recovery required · \(record["detail"]["kind"].label) · \(record.id)")
+            if let target {
+                Button("Review recovery record") { scope.model.navigate(.decisions, target: target) }
+            } else {
+                Button("Open Diagnostics") { scope.model.navigate(.diagnostics) }
+            }
+        }
+    }
+}
+
+private enum SurfaceStatus {
+    case absent, pending, unknown, held, closed, retiring, viewing, controlling, blocked, invalid
+
+    init(_ surface: J) {
+        if surface.isNull { self = .absent; return }
+        let state = surface["surface_state"].text
+        let connection = surface["attachment_state"].text
+        guard surface.containsText("id"), let binding = surface["binding_revision"].number, binding > 0,
+              let applied = surface["applied_revision"].number, applied >= 0,
+              let control = surface["control_revision"].number, applied <= control,
+              ["pending", "live", "ended", "failed"].contains(connection),
+              ["opening", "open", "unknown", "lost", "retired", "failed"].contains(state),
+              ["view_only", "control"].contains(surface["desired_input_state"].text)
+        else { self = .invalid; return }
+        if state == "unknown" { self = connection == "live" ? .held : .unknown }
+        else if ["lost", "retired", "failed"].contains(state) { self = connection == "live" ? .retiring : .closed }
+        else if connection == "ended" || connection == "failed" { self = .closed }
+        else if state == "opening" || connection == "pending" || applied < control { self = .pending }
+        else {
+            switch surface["actual_input_state"].text {
+            case "view_only", "lost": self = .viewing
+            case "control": self = .controlling
+            case "blocked": self = .blocked
+            default: self = .invalid
+            }
+        }
+    }
+
+    var live: Bool { self == .viewing || self == .controlling || self == .blocked }
+
+    var explanation: String {
+        switch self {
+        case .absent: return "Open the live terminal in cmux for viewing. Keyboard control is a separate request."
+        case .pending: return "The terminal connection or keyboard change is pending. Refresh to check the applied revision."
+        case .unknown: return "The service could not confirm that the terminal opened. Discard the reservation before opening another view."
+        case .held: return "The connection is live but its display is unconfirmed. Input is on hold. Wait for the connection to settle."
+        case .closed: return "The previous terminal closed. You can open a new view."
+        case .retiring: return "Wait for the previous terminal connection to close."
+        case .viewing: return "View only. Take keyboard control to answer a terminal prompt."
+        case .controlling: return "cmux reports keyboard control. Release it here or press Ctrl-] in that terminal when finished."
+        case .blocked: return "Another terminal owns input. Release it there, refresh, then request control here. This window cannot force a takeover."
+        case .invalid: return "The terminal state could not be verified. Refresh before requesting access."
+        }
+    }
+}
+
+@MainActor
+private struct TerminalAccess: View {
+    let scope: SessionScope
+    let agent: AgentSession
+    private var session: J { agent.session }
+    private var surface: J { session["cmux_surface"] }
+    private var status: SurfaceStatus { SurfaceStatus(surface) }
+
+    var body: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(verbatim: status.explanation)
+                if !session["input_control"].isNull {
+                    Text("A human holds input. Automatic progress can wait until control is released.").bold()
+                }
+                HStack {
+                    if status == .unknown {
+                        Button("Discard unknown reservation…") { request("cmux_discard_unknown", "Discard unknown reservation") }
+                    } else {
+                        Button(status == .closed ? "View fresh output in cmux…" : "View output in cmux…") {
+                            request("cmux_view", "View output in cmux")
+                        }.disabled(!status.live && status != .absent && status != .closed)
+                        if status.live && status != .controlling {
+                            Button("Take keyboard control…") { request("cmux_set_keyboard_control", "Take keyboard control", "acquire") }
+                        }
+                        if status.live && (status == .controlling || surface["desired_input_state"] == "control") {
+                            Button("Release keyboard control…") { request("cmux_set_keyboard_control", "Release keyboard control", "release") }
+                        }
+                    }
+                }
+                if !surface.isNull {
+                    DisclosureGroup("Terminal details") {
+                        Text(verbatim: "Surface \(surface["surface_state"].label) · connection \(surface["attachment_state"].label) · binding \(surface["binding_revision"].valueLabel)\nRequested \(surface["desired_input_state"].label) · reported \(surface["actual_input_state"].label) · applied \(surface["applied_revision"].valueLabel) of \(surface["control_revision"].valueLabel)\n\(surface["last_error"].text)")
+                            .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                    }.font(.callout)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        } label: { Label("Live terminal", systemImage: "terminal") }
+    }
+
+    private func request(_ kind: String, _ title: String, _ action: String = "") {
+        var input: J = ["kind": .string(kind), "session_id": session["id"]]
+        let effect: String
+        switch kind {
+        case "cmux_view":
+            guard status.live || status == .absent || status == .closed else { return }
+            input["expected_epoch"] = session["transcript_epoch"]
+            effect = "Open or focus this terminal without changing keyboard control."
+        case "cmux_discard_unknown":
+            guard status == .unknown else { return }
+            input["surface_route_id"] = surface["id"]
+            effect = "Retire only this reservation. This does not close a terminal or stop the agent."
+        default:
+            guard status.live else { return }
+            input["surface_route_id"] = surface["id"]
+            input["expected_binding_revision"] = surface["binding_revision"]
+            input["expected_control_revision"] = surface["control_revision"]
+            input["action"] = .string(action)
+            effect = action == "release" ? "Return this attachment to view only." :
+                "Request exclusive input in cmux. Another owner's control cannot be revoked here."
+        }
+        scope.submit("/api/operation", input, title, effect + "\n" + agent.details) { result in
+            let route = result["surface"]
+            if !route.isNull {
+                let binding = route["binding"]
+                guard route["service_boot_id"].text == scope.identity?.incarnation, binding["session_id"] == session["id"],
+                      binding["role_generation_id"] == session["role_generation_id"], binding.epoch == session.epoch,
+                      !binding["process"].isNull, binding["process"] == session["process_identity"] else { return nil }
+            }
+            if kind == "cmux_discard_unknown" {
+                guard route["binding_revision"] == surface["binding_revision"], route["surface_state"] == "retired",
+                      route["attachment_state"] != "live"
+                else { return nil }
+                return "Reservation discarded. Opening another terminal is a separate action."
+            }
+            if kind == "cmux_set_keyboard_control" {
+                guard route["binding_revision"] == surface["binding_revision"], result["state"] == "pending",
+                      route["control_revision"].isNext(after: surface["control_revision"]),
+                      route["desired_input_state"].text == (action == "acquire" ? "control" : "view_only") else { return nil }
+                return "Keyboard change requested. Check the refreshed terminal state before typing."
+            }
+            switch result["state"].text {
+            case "recorded_output": return "The session stopped. Read its recorded output below."
+            case "failed", "lost": return "The terminal could not open. Check cmux and the terminal details or read the recorded output."
+            case "unknown", "unknown_live": return "The terminal display is unconfirmed. Check the refreshed reservation before continuing."
+            case "pending": return "The terminal connection is pending. Refresh to check its status."
+            default: return "cmux handled the view request. Keyboard control is unchanged."
+            }
+        }
+    }
+}
+
+@MainActor
+private struct RecordedOutput: View {
+    let scope: SessionScope
+    let sessionID: String
+    let latest: String
+    let running: Bool
+    @Binding var selected: String
+    @State private var earlier: [String] = []
+    @State private var discovery = false
+    @State private var note = ""
+    @State private var showing = false
+
+    private var runs: [String] { (latest.isEmpty ? [] : [latest]) + earlier }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Button(showing ? "Close recorded output" : "Read recorded output") {
+                    showing.toggle()
+                    if !showing { selected = "" }
+                }.disabled(selected.isEmpty && latest.isEmpty)
+                Button(discovery ? "Looking for runs…" : "Find earlier runs") { discovery = true }
+                    .disabled(discovery)
+            }
+            if !runs.isEmpty {
+                Picker("Run", selection: Binding(get: { selected.isEmpty ? latest : selected }, set: { run in
+                    selected = run
+                    showing = !run.isEmpty
+                })) {
+                    if latest.isEmpty { Text("Choose a run").tag("") }
+                    ForEach(runs, id: \.self) { run in
+                        let prefix = latest.isEmpty ? "Retained" : (run == latest ? "Latest" : "Earlier")
+                        Text(verbatim: "\(prefix) · \(run)").tag(run)
+                    }
+                }
+            }
+            if !note.isEmpty { Text(verbatim: note).font(.callout) }
+            if showing {
+                let epoch = selected.isEmpty ? latest : selected
+                if !epoch.isEmpty {
+                    OutputReader(scope: scope, sessionID: sessionID, epoch: epoch, live: running && epoch == latest)
+                        .id([sessionID, epoch])
+                }
+            }
+        }
+        .onAppear {
+            if scope.target["kind"] == "session" && scope.target["session_id"].text == sessionID && !latest.isEmpty {
+                showing = true
+            }
+        }
+        .task(id: discovery) {
+            guard discovery else { return }
+            defer { discovery = false }
+            do {
+                var cursor: J = ["after_epoch": .null, "after_sequence": 0]
+                var found: [String] = []
+                var seen = Set<String>()
+                var gaps = false
+                repeat {
+                    try Task.checkCancellation()
+                    guard scope.current else { throw DesktopError.stale }
+                    var input = cursor
+                    input["kind"] = "transcript"
+                    input["session_id"] = .string(sessionID)
+                    input["limit_bytes"] = 524288
+                    let page = try await scope.model.read("/api/operation", body: input)["result"]
+                    for frame in page["frames"].items {
+                        if frame["gap"].flag { gaps = true; continue }
+                        let epoch = frame["epoch"].text
+                        if UUID(uuidString: epoch) != nil && epoch != latest && !found.contains(epoch) { found.append(epoch) }
+                    }
+                    if !page["has_more"].flag { break }
+                    guard page.containsText("next_epoch"),
+                          seen.insert(page["next_epoch"].text + "/" + page["next_sequence"].valueLabel).inserted
+                    else { throw DesktopError.invalid }
+                    cursor = ["after_epoch": page["next_epoch"], "after_sequence": page["next_sequence"]]
+                } while true
+                try Task.checkCancellation()
+                guard scope.current else { throw DesktopError.stale }
+                earlier = found.reversed()
+                if !selected.isEmpty && !runs.contains(selected) {
+                    showing = false
+                    selected = ""
+                }
+                note = "\(found.count) other retained runs." + (gaps ? " Capture gaps may omit earlier runs." : "")
+            } catch {
+                if !Task.isCancelled { note = (error as? DesktopError ?? .stale).localizedDescription }
+            }
+        }
+    }
+}
+
+// UTF-8 scalars and terminal control strings can span frame and page boundaries.
+private struct OutputCursor {
+    private enum Mode { case text, escape, intermediate, csi, string, osc, stringEscape, oscEscape }
+    private var mode = Mode.text
+    private var pending: [UInt8] = []
+    private var afterReturn = false
+    var sequence: Int64 = 0
+
+    private mutating func append(_ scalar: Unicode.Scalar, to text: inout String) {
+        let n = scalar.value
+        let lineFeed = afterReturn && n == 10
+        afterReturn = mode == .text && n == 13
+        if lineFeed { return }
+        switch mode {
+        case .text:
+            switch n {
+            case 27: mode = .escape
+            case 155: mode = .csi
+            case 157: mode = .osc
+            case 144, 152, 158, 159: mode = .string
+            case 13: text.append("\n")
+            case 9, 10, 32...126, 160...: text.unicodeScalars.append(scalar)
+            default: break
+            }
+        case .escape, .intermediate:
+            switch n {
+            case 27: mode = .escape
+            case 32...47: mode = .intermediate
+            case 91 where mode == .escape: mode = .csi
+            case 93 where mode == .escape: mode = .osc
+            case 80, 88, 94, 95: mode = mode == .escape ? .string : .text
+            default: mode = .text
+            }
+        case .csi:
+            if (64...126).contains(n) { mode = .text }
+        case .string, .osc, .stringEscape, .oscEscape:
+            let escaped = mode == .stringEscape || mode == .oscEscape
+            let osc = mode == .osc || mode == .oscEscape
+            if n == 156 || (escaped && n == 92) || (osc && n == 7) { mode = .text }
+            else if n == 27 { mode = osc ? .oscEscape : .stringEscape }
+            else { mode = osc ? .osc : .string }
+        }
+    }
+
+    private mutating func flush(_ text: inout String) {
+        if !pending.isEmpty {
+            append("\u{FFFD}", to: &text)
+            pending.removeAll(keepingCapacity: true)
+        }
+    }
+
+    private mutating func decode(_ bytes: Data, into text: inout String) {
+        for byte in bytes {
+            if let first = pending.first, (128...191).contains(byte) {
+                pending.append(byte)
+                if pending.count == (first <= 223 ? 2 : first <= 239 ? 3 : 4) {
+                    let scalar = String(bytes: pending, encoding: .utf8)?.unicodeScalars.first
+                    append(scalar ?? "\u{FFFD}", to: &text)
+                    pending.removeAll(keepingCapacity: true)
+                }
+            } else {
+                flush(&text)
+                if byte <= 159 { append(Unicode.Scalar(byte), to: &text) }
+                else if (194...244).contains(byte) { pending.append(byte) }
+                else { append("\u{FFFD}", to: &text) }
+            }
+        }
+    }
+
+    func render(_ page: J, epoch: String, final: Bool) async throws -> (OutputCursor, String) {
+        guard page["next_epoch"].isNull || page["next_epoch"].text == epoch else { throw DesktopError.invalid }
+        var next = self
+        var text = ""
+        for frame in page["frames"].items {
+            try Task.checkCancellation()
+            if frame["gap"].flag {
+                next.flush(&text)
+                next.mode = .text
+                text += "\n[Capture gap] "
+            } else {
+                guard frame["epoch"].text == epoch, let value = frame["sequence"].number, value > next.sequence
+                else { throw DesktopError.invalid }
+                next.sequence = value
+            }
+            if frame["encoding"] == "base64" {
+                guard let data = Data(base64Encoded: frame["data"].text) else { throw DesktopError.invalid }
+                next.decode(data, into: &text)
+            } else {
+                next.flush(&text)
+                for scalar in frame["data"].text.unicodeScalars { next.append(scalar, to: &text) }
+            }
+            if frame["gap"].flag { text += "\n" }
+        }
+        guard page["next_sequence"].number == next.sequence, !page["has_more"].flag || next.sequence > sequence
+        else { throw DesktopError.invalid }
+        if final && !page["has_more"].flag { next.flush(&text) }
+        return (next, text)
+    }
+}
+
+@MainActor
+private struct OutputReader: View {
+    let scope: SessionScope
+    let sessionID: String
+    let epoch: String
+    let live: Bool
+    @State private var prior: [OutputCursor] = []
+    @State private var start = OutputCursor()
+    @State private var next = OutputCursor()
+    @State private var output = ""
+    @State private var more = false
+    @State private var loaded = false
+    @State private var following = false
+    @State private var refresh = 0
+    @State private var error = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(verbatim: "\(live ? "Current" : "Recorded") run · \(epoch)").textSelection(.enabled)
+            Text("Only the latest run has live controls. Reading output never sends input or restarts work.").font(.callout)
+            HStack {
+                Button("Previous page") {
+                    if let before = prior.popLast() { move(to: before) }
+                }.disabled(prior.isEmpty || (live && following))
+                Button("Next page") {
+                    prior.append(start)
+                    move(to: next)
+                }.disabled(!loaded || !more || (live && following))
+                Button("Reload page") { move(to: start) }
+                if live { Toggle("Follow live output", isOn: $following) }
+                if !loaded && error.isEmpty { ProgressView().controlSize(.small) }
+            }
+            if !error.isEmpty { Text(verbatim: error).foregroundColor(.orange) }
+            if loaded {
+                Text("Page \(prior.count + 1) · through frame \(next.sequence)").font(.caption)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        Text(verbatim: output.isEmpty ? "No visible text on this page." : output)
+                            .font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .accessibilityLabel(Text(verbatim: output.isEmpty ? "No visible output" : output))
+                        Color.clear.frame(height: 1).id("end")
+                    }
+                    .padding(8).frame(height: 300).background(Color.secondary.opacity(0.08))
+                    .onChange(of: next.sequence) { _ in
+                        if following { proxy.scrollTo("end", anchor: .bottom) }
+                    }
+                }
+            }
+        }
+        .onChange(of: live) { isLive in
+            if !isLive {
+                following = false
+                move(to: start)
+            }
+        }
+        .task(id: [String(refresh), String(live && following), scope.state["revision"].text]) {
+            if loaded && !(live && following) { return }
+            await load()
+        }
+    }
+
+    private func move(to cursor: OutputCursor) {
+        start = cursor
+        loaded = false
+        output = ""
+        refresh += 1
+    }
+
+    private func load() async {
+        error = ""
+        do {
+            repeat {
+                try Task.checkCancellation()
+                guard scope.current else { return }
+                let origin = start
+                let advancing = live && following && loaded && more
+                let cursor = advancing ? next : origin
+                let input: J = ["kind": "history_page", "session_id": .string(sessionID),
+                                "transcript_epoch": .string(epoch), "after_sequence": .int(cursor.sequence),
+                                "limit_bytes": 65536]
+                let page = try await scope.model.read("/api/operation", body: input)["result"]
+                let (end, text) = try await cursor.render(page, epoch: epoch, final: !live)
+                try Task.checkCancellation()
+                guard scope.current, origin.sequence == start.sequence else { return }
+                if advancing {
+                    prior.append(origin)
+                    start = cursor
+                }
+                next = end
+                output = text
+                more = page["has_more"].flag
+                loaded = true
+                guard live && following else { return }
+                if !more {
+                    try await Task.sleep(nanoseconds: 3_000_000_000)
+                }
+            } while !Task.isCancelled
+        } catch {
+            if Task.isCancelled { return }
+            self.error = (error as? DesktopError ?? .stale).localizedDescription
+        }
+    }
+}
+
+@MainActor
+private struct SessionFailures: View {
+    let scope: SessionScope
+    let agent: AgentSession
+    private var session: J { agent.session }
+
+    var body: some View {
+        let failure = session["native_turn"]["failure"]
+        let stop = session["failed_session_stop"]
+        let pause = session["failure_stop_pause"]
+        if !failure.isNull {
+            Text(verbatim: "Provider error · \(failure["kind"].label)").bold()
+            Text("Inspect the output and any completed work before continuing. This notice triggers no retry or model change.")
+            DisclosureGroup("Provider details") {
+                Text(verbatim: "\(failure["provider_error"].text)\n\(failure["details"].text)\n\(failure["observed_at"].text) · \(failure["hook_event_id"].text)")
+                    .textSelection(.enabled)
+            }
+        }
+        if !session["exit_code"].isNull || session.containsText("exit_status") || session.containsText("launch_error") || session.containsText("exit_reason") {
+            DisclosureGroup("Launch and exit details") {
+                Text(verbatim: "Exit code \(session["exit_code"].valueLabel) · \(session["exit_status"].text)\n\(session["launch_error"].text)\n\(session["exit_reason"].text)")
+                    .textSelection(.enabled)
+            }
+        }
+        if !pause.isNull {
+            Text(pause["state"] == "finished"
+                 ? "The failed session stopped. Review Continue or Run next in Decisions. Provider holds still apply."
+                 : "Task advancement is paused while the service checks the stop. Use Decisions for recovery.")
+        }
+        if !agent.isSetup && agent.currentTask && session["status"] == "running" && stop.identifiesRun(session)
+            && stop["expected_task_version"] == agent.task["version"] && !stop["process_identity"].isNull
+            && stop["process_identity"] == session["process_identity"] && !stop["failure_source"].isNull {
+            Button("Stop failed session and pause task…") {
+                var command = stop
+                command["kind"] = "stop_failed_session"
+                let effect = "Request a graceful stop for this session only. Other agents may finish. Advancement stays paused until an eligible continuation."
+                scope.command(command, "Stop failed session and pause task", effect + "\n" + agent.details,
+                              entity: "session", id: session.id) { result in
+                    guard result["detail"].containsText("control_id"), result["version"].isNext(after: stop["expected_task_version"])
+                    else { return nil }
+                    switch result["state"].text {
+                    case "stop_recovery_required": return "Pause reserved. Stop delivery is unconfirmed. Check the exit and recovery controls."
+                    case "stop_requested", "stop_already_requested": return "Stop requested. Check the session exit before continuing."
+                    default: return nil
+                    }
+                }
+            }
+        }
+        ForEach(session["provider_failure_holds"].items, id: \.id) { hold in
+            GroupBox {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(verbatim: "Provider hold · \(hold["cause"].text)").bold()
+                    Text(verbatim: hold["remedy"].text)
+                    if hold.containsText("expires_at") {
+                        Text(verbatim: "LLMRelay cooldown until \(hold["expires_at"].text). The provider may use a different reset time.")
+                    }
+                    Text("Existing changes and reports are retained. Releasing this hold sends no input and starts no session.")
+                    if session.stopped && hold.identifiesRun(session) && hold.containsText("id")
+                        && hold["task_version"].revisionValid && (agent.task.isNull || hold["task_version"] == agent.task["version"]) {
+                        Button("Release provider hold…") { release(hold) }
+                    } else {
+                        Text("Release requires a matching hold and a confirmed exit of the process group.")
+                    }
+                    DisclosureGroup("Hold details") {
+                        Text(verbatim: "\(hold.id) · \(hold["created_at"].text) · \(hold["attribution"].label)\n\(hold["source"].label) \(hold["failure_hook_event_id"].text)\(hold["history_observation_id"].text)")
+                            .textSelection(.enabled)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private func release(_ hold: J) {
+        let command: J = ["kind": "release_provider_failure_hold", "task_id": hold["task_id"],
+                          "attempt_id": hold["attempt_id"], "session_id": hold["session_id"],
+                          "hold_id": hold["id"], "expected_task_version": hold["task_version"]]
+        scope.command(command, "Release provider hold", "Remove only this hold. Previously authorized automatic work may continue later.\n\(agent.details)\nHold \(hold.id)",
+                      entity: "provider_failure_hold", id: hold.id) { result in
+            let version = result["version"]
+            guard result["state"] == "released" ? version.isNext(after: hold["task_version"]) : version == hold["task_version"]
+            else { return nil }
+            switch result["state"].text {
+            case "released": return "Hold released. Review available continuation controls separately."
+            case "already_released": return "The hold had already been released."
+            case "expired": return "The cooldown had already expired."
+            case "superseded": return "This hold no longer applies. Check the current session."
+            default: return nil
+            }
+        }
+    }
+}
+
+@MainActor
+private struct SessionContinuation: View {
+    let scope: SessionScope
+    let agent: AgentSession
+    @State private var message = ""
+    private var session: J { agent.session }
+    private var task: J { agent.task }
+    private var setup: J { agent.setup }
+    private var actions: [J] {
+        scope.state["continuation_actions"].items.filter { $0["binding"]["session_id"] == session["id"] }
+    }
+    private var held: Bool {
+        scope.state["active_sessions"].items.contains {
+            $0["attempt_id"] == session["attempt_id"] && (!$0["provider_failure_holds"].items.isEmpty
+                || (!$0["failure_stop_pause"].isNull && $0["failure_stop_pause"]["state"] != "finished"))
+        }
+    }
+
+    var body: some View {
+        let restart = scope.state["restart_candidates"].items.first {
+            $0["session_id"] == session["id"] && $0["attempt_id"] == session["attempt_id"] && $0["task_id"] == session["task_id"]
+        }
+        if let restart {
+            Text(verbatim: "Restart recovery · \(restart["state"].label) · \(restart["reason"].text)")
+            Button("Review restore options in Diagnostics") { scope.model.navigate(.diagnostics) }
+        }
+        if held { Text("A provider hold or pending stop blocks continuation. Check the affected sessions.") }
+        if agent.currentTask && task["workflow"]["family"] == "single_agent" {
+            writerResume
+        } else {
+            ForEach(actions.indices, id: \.self) { index in
+                let action = actions[index]
+                Text(verbatim: action["reason"].text)
+                if action.containsText("accounting_note") {
+                    Text(verbatim: action["accounting_note"].text).font(.callout)
+                }
+                if let input = launchInput(action) {
+                    let title = launchTitle(input["kind"].text)
+                    Button(title + "…") { launch(input, title) }.disabled(held)
+                }
+            }
+            if setupResumeAvailable && !actions.contains(where: { $0["kind"] == "exact_resume" || $0["binding"].containsText("rejection_event_id") }) {
+                Button("Resume setup session…") { launch(roleResume, "Resume setup session") }.disabled(held)
+            }
+        }
+    }
+
+    private var roleResume: J {
+        ["kind": "role_resume", "session_id": session["id"], "expected_epoch": session["transcript_epoch"], "prompt": ""]
+    }
+
+    private var setupResumeAvailable: Bool {
+        guard agent.isSetup, !setup.isNull, session.stopped, session.containsText("native_session_id", "transcript_epoch"),
+              session["role"] != "final_verifier", session["resume_count"] == 0,
+              setup["setup_operation_id"] == agent.project["trip"]["setup_operation_id"],
+              setup["validation_task_id"] == session["task_id"],
+              !setup["recoveries"].items.contains(where: { $0["session_id"] == session["id"] }),
+              !setup.probeConflict(role: session["role"], attempt: session["attempt_id"]),
+              !setup.hasProbeReceipt(for: session["role"]) else { return false }
+        let discovery = session["validation_cell"] == "trip_setup_discovery" && setup["state"] == "discovery"
+            && setup["discovery_attempt_id"] == session["attempt_id"] && setup["manager_control"]["hold"].isNull
+        let probe = session["validation_cell"] == "trip_setup_probe" && setup["state"] == "probing"
+            && setup["probe_attempt_id"] == session["attempt_id"]
+        guard discovery || probe, let latest = setup["sessions"].items.last(where: {
+            $0["role"] == session["role"] && $0["attempt_id"] == session["attempt_id"]
+        }), latest.id == session.id, latest["has_native_session"].recordedTrue else { return false }
+        let compatibility = setup["selected_profiles"].items.first { $0["role"] == session["role"] }?["compatibility"] ?? .null
+        if compatibility["status"] == "evidence_stale" {
+            return compatibility["observed_version"].isNull && compatibility["missing_evidence"] == ["exact_selected_profile_observation"]
+        }
+        return !["unknown_version", "ambiguous_manifest", "manifest_invalid", "contract_changed"].contains(compatibility["status"].text)
+    }
+
+    private func launchInput(_ action: J) -> J? {
+        let binding = action["binding"]
+        guard action["enabled"].flag, action["owner"] == "human", binding.belongsTo(session),
+              session.containsText("transcript_epoch"), session["role"] != "final_verifier",
+              (agent.currentTask || (agent.isSetup && !setup.isNull)) else { return nil }
+        switch (action["kind"].text, action["operation"].text) {
+        case ("exact_resume", "restart_resume"):
+            guard agent.currentTask, binding["expected_task_version"] == task["version"],
+                  binding["project_id"] == agent.project["id"], binding["expected_project_version"] == agent.project["version"]
+            else { return nil }
+            return ["kind": "restart_resume", "session_ids": [session["id"]]]
+        case ("exact_resume", "role_resume"):
+            guard agent.currentTask, session.stopped, binding.identifiesRun(session),
+                  binding["role"] == session["role"], session["validation_cell"] != "trip_runtime_probe" else { return nil }
+            return roleResume
+        case ("exact_resume", "runtime_probe_resume"):
+            guard session.stopped, binding.identifiesRun(session), binding.containsText("runtime_admission_id", "role"),
+                  !setup.probeConflict(role: binding["role"], attempt: binding["attempt_id"]),
+                  binding["runtime_admission_id"] == session["runtime_admission_id"], binding["role"] == session["role"]
+            else { return nil }
+            return ["kind": "runtime_probe_resume", "admission_id": binding["runtime_admission_id"], "role": binding["role"]]
+        case ("fresh_accounted_retry", "trip_setup_dispatch"):
+            guard agent.isSetup, binding.identifiesRun(session), binding["role"] == session["role"],
+                  setup["setup_operation_id"] == agent.project["trip"]["setup_operation_id"],
+                  setup["validation_task_id"] == session["task_id"], binding["config_revision"] == session["config_revision"],
+                  !setup.probeConflict(role: binding["role"], attempt: binding["attempt_id"]),
+                  binding["resume_count"] == session["resume_count"], binding.containsText("rejection_event_id") else { return nil }
+            return ["kind": "trip_setup_dispatch", "attempt_id": binding["attempt_id"], "role": binding["role"],
+                    "fresh_resume_rejection": binding]
+        default: return nil
+        }
+    }
+
+    private func launchTitle(_ kind: String) -> String {
+        switch kind {
+        case "restart_resume": return "Resume after restart"
+        case "runtime_probe_resume": return "Resume verification"
+        case "trip_setup_dispatch": return "Start a fresh setup session"
+        default: return "Resume the stopped session"
+        }
+    }
+
+    private func launch(_ input: J, _ title: String) {
+        let fresh = input["kind"] == "trip_setup_dispatch"
+        let detail = fresh ? "Start a new paid invocation with the reviewed profile. This uses another call." :
+            "Continue this exact retained session under its existing permissions. Check the new turn separately."
+        scope.submit("/api/operation", input, title, detail + "\n" + agent.details) { result in
+            if input["kind"] == "restart_resume" {
+                guard result["selected_ids"] == [session["id"]] else { return nil }
+                if result["queued_ids"] == [session["id"]] && result["outcomes"].items.isEmpty {
+                    return "The restart is queued. Check admission and readiness separately."
+                }
+                guard let outcome = result["outcomes"].items.first(where: { $0["session_id"] == session["id"] })
+                else { return nil }
+                switch outcome["state"].text {
+                case "resumed": return "The session resumed. Check readiness and turn acceptance separately."
+                case "queued_capacity", "queued", "admitting": return "Waiting for admission or capacity. A running process is unconfirmed."
+                default: return "Restart outcome · " + outcome["state"].label + ". " + outcome["reason"].text
+                }
+            }
+            guard result["attempt_id"] == session["attempt_id"], result["task_id"] == session["task_id"],
+                  result["launch"]["role"] == session["role"],
+                  fresh || (result["session_id"] == session["id"] && result["role_generation_id"] == session["role_generation_id"])
+            else { return nil }
+            return "Process started for session \(result["session_id"].text). Check startup, turn acceptance and verification separately."
+        }
+    }
+
+    @ViewBuilder private var writerResume: some View {
+        let workflow = task["workflow"]
+        let run = workflow["run"]
+        let resume = run["resume"]
+        if resume["session_id"] == session["id"] && run["attempt_id"] == session["attempt_id"] {
+            if session["role"] == "single_agent" && session.stopped && session["generation_status"] == "exited"
+                && session.containsText("native_session_id", "transcript_epoch") && resume["resume_count"] == session["resume_count"]
+                && resume.epoch == session.epoch && resume["available"].flag && run["available_actions"].items.contains("resume_run")
+                && ["", "single_agent"].contains(workflow["preset"].text) && ["", "single_agent"].contains(run["preset"].text) {
+                Text("Message for the retained agent (optional)")
+                TextEditor(text: $message).frame(height: 74).accessibilityLabel("Resume message")
+                if message.utf8.count > 16384 { Text("Shorten the message to 16 KiB or less.") }
+                Button("Resume agent…") {
+                    let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let command: J = ["kind": "resume_run", "task_id": task["id"], "attempt_id": run["attempt_id"],
+                                      "expected_version": task["version"], "session_id": resume["session_id"],
+                                      "transcript_epoch": resume["transcript_epoch"],
+                                      "message": trimmed.isEmpty ? .null : .string(trimmed)]
+                    scope.submit("/api/operation", ["kind": "workflow", "command": command], "Resume agent",
+                                 "Continue this run's conversation once with the reviewed message. This grants no new permission.\n\(agent.details)",
+                                 onSuccess: { _ in message = "" }) { result in
+                        let detail = result["detail"]
+                        guard result["state"] == "resume_reserved", result["entity_kind"] == "session",
+                              result["entity_id"] == resume["session_id"], result["version"].isNext(after: task["version"]),
+                              detail["session_id"] == resume["session_id"], detail["attempt_id"] == run["attempt_id"],
+                              detail["prior_transcript_epoch"] == resume["transcript_epoch"], detail["automatic"] == false,
+                              detail["native_session_id"] == session["native_session_id"], detail["resume_ordinal"].isNext(after: session["resume_count"]),
+                              !detail.epoch.isEmpty, detail.epoch != session.epoch else { return nil }
+                        return "The resume was reserved. Check the new run for startup and turn acceptance."
+                    }
+                }.disabled(held || message.utf8.count > 16384)
+            } else if resume.containsText("reason") {
+                Text(verbatim: resume["reason"].text)
+            }
+        }
+    }
+}
+
+private func hasEffectiveRoleSetting(_ session: J, task: J) -> Bool {
+    task["role_settings"].items.contains {
+        $0["role"] == session["role"] && $0["effective_generation_id"] == session["role_generation_id"]
+            && $0["revision"] == session["config_revision"]
+    }
+}
+
+private func isEffectiveGeneration(_ session: J, task: J, state: J) -> Bool {
+    if hasEffectiveRoleSetting(session, task: task) { return true }
+    return session["role"] == "implementer" && state["trip_lanes"].items.contains {
+        $0["id"] == session["lane_id"] && $0["attempt_id"] == task["active_attempt"]["id"]
+            && $0["effective_generation_id"] == session["role_generation_id"]
+    }
+}
+
+func canFreezeCheckpoint(session: J, task: J, state: J) -> Bool {
+    let attempt = task["active_attempt"]
+    let sessions = state["active_sessions"].items
+    guard session["role"] == "implementer", session.stopped, session["generation_status"] == "exited",
+          session.containsText("id", "task_id", "attempt_id", "role_generation_id"),
+          session["task_id"] == task["id"], session["attempt_id"] == attempt["id"], attempt["phase"] == "implementation",
+          session["has_newer_generation"].recordedFalse, let generation = session["generation"].number,
+          session["config_revision"].number != nil, hasEffectiveRoleSetting(session, task: task),
+          sessions.contains(session) else { return false }
+
+    for writer in sessions where writer["attempt_id"] == attempt["id"] && writer["role"] == "implementer" {
+        guard let number = writer["generation"].number, number <= generation else { return false }
+        if state["recovery"].items.contains(where: {
+            $0["state"] == "attention_required" && $0["attempt_id"] == attempt["id"] && $0["session_id"] == writer["id"]
+        }) { return false }
+        // Proven launch failures store only the failure reason, so projected exit quiescence defaults to zero.
+        if number < generation && writer["status"] == "launch_failed" && writer["generation_status"] == "launch_failed" {
+            continue
+        }
+        guard writer.stopped, ["exited", "replaced", "revoked"].contains(writer["generation_status"].text)
+        else { return false }
+    }
+    return true
+}
+
+@MainActor
+private struct CheckpointSwitch: View {
+    let scope: SessionScope
+    let agent: AgentSession
+    @State private var handoff = ""
+    @State private var snapshotID = ""
+    @State private var checkedRevision = ""
+    @State private var verifiedSnapshot = ""
+    @State private var checking = false
+    @State private var notice = ""
+    private var session: J { agent.session }
+    private var task: J { agent.task }
+    private var role: String { session["role"].text }
+    private var attempt: J { task["active_attempt"] }
+    private var revision: String { scope.state["revision"].text }
+    private var settings: [J] { task["role_settings"].items.filter { $0["role"].text == role } }
+    private var requested: J {
+        settings.max { ($0["revision"].number ?? -1) < ($1["revision"].number ?? -1) } ?? .null
+    }
+    private var intents: [J] {
+        scope.state["switches"].items.filter {
+            $0["attempt_id"] == attempt["id"] && ($0["old_generation_id"] == session["role_generation_id"]
+                || $0["new_generation_id"] == session["role_generation_id"])
+        }
+    }
+
+    private var kind: String? {
+        guard session["has_newer_generation"].recordedFalse, session["generation_status"] == session["status"],
+              session["status"] == "running" || session.stopped,
+              ["running", "held", "needs_input"].contains(attempt["status"].text),
+              ["in_progress", "validation", "awaiting_review"].contains(task["lifecycle"].text),
+              !intents.contains(where: { !["dispatched", "completed", "cancelled", "rejected", "superseded", "recovery_required"].contains($0["state"].text) }),
+              let requestedRevision = requested["revision"].number, let current = session["config_revision"].number,
+              requestedRevision > current else { return nil }
+        guard isEffectiveGeneration(session, task: task, state: scope.state) else { return nil }
+        switch (role, attempt["phase"].text) {
+        case ("implementer", "implementation"): return "checkpoint"
+        case ("plan_reviewer", "plan_review"): return "plan"
+        case ("code_reviewer", "code_review"), ("code_reviewer", "checks"),
+             ("final_verifier", "final_review"), ("final_verifier", "manager_handoff"): return "candidate"
+        default: return nil
+        }
+    }
+
+    private func snapshots(_ kind: String) -> [J] {
+        task["snapshots"].items.filter { row in
+            guard row["complete"].recordedTrue, row["attempt_id"] == attempt["id"], row["kind"].text == kind,
+                  row.containsText("id", "manifest_hash"), row["workspace_hash"] == row["manifest_hash"] else { return false }
+            if role == "implementer" {
+                return row["source_role_generation_id"] == session["role_generation_id"]
+                    && row["source_settings_revision"] == session["config_revision"]
+            }
+            let review = role == "final_verifier" ? "final" : (kind == "plan" ? "plan" : "code")
+            return task["reviews"].items.contains {
+                $0["role_generation_id"] == session["role_generation_id"] && $0["kind"].text == review
+                    && $0["candidate_hash"] == row["manifest_hash"]
+                    && ["delivered", "ambiguous", "finished"].contains($0["delivery_state"].text)
+            }
+        }
+    }
+
+    var body: some View {
+        ForEach(intents, id: \.id) { intent in
+            Text(verbatim: "Checkpoint switch · \(intent["state"].label) · settings revision \(intent["requested_settings_revision"].valueLabel) · \(intent["updated_at"].text)")
+        }
+        if let kind {
+            let config = requested["config"]
+            let rows = snapshots(kind)
+            let selected = rows.first { $0.id == snapshotID }
+            DisclosureGroup("Switch at a checkpoint") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(verbatim: "Requested revision \(requested["revision"].valueLabel) · \(config["provider"].text) · \(config["model"].text) · \(config["effort"].text)")
+                    Button(checking ? "Checking…" : "Check replacement eligibility") { checkProfile() }.disabled(checking)
+                    if checkedRevision == revision {
+                        if kind == "checkpoint" && canFreezeCheckpoint(session: session, task: task, state: scope.state) {
+                            Button("Freeze checkpoint…") { freezeCheckpoint() }
+                        }
+                        Picker("Checkpoint", selection: $snapshotID) {
+                            Text("Choose a checkpoint").tag("")
+                            ForEach(rows, id: \.id) { row in
+                                Text(verbatim: "\(row["created_at"].text) · \(row["manifest_hash"].text)").tag(row.id)
+                            }
+                        }
+                        if let selected {
+                            Button("Verify checkpoint") { verify(selected) }.disabled(checking)
+                            if verifiedSnapshot == selected.id {
+                                Text("Checkpoint verified. Describe pending work for the replacement.")
+                                TextEditor(text: $handoff).frame(height: 74).accessibilityLabel("Checkpoint handoff")
+                                Button("Request checkpoint switch…") { requestSwitch(selected) }
+                                    .disabled(handoff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || checking)
+                            }
+                        }
+                    } else if !checkedRevision.isEmpty {
+                        Text("The workspace changed. Check the replacement again.")
+                    }
+                    if !notice.isEmpty { Text(verbatim: notice) }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .onChange(of: snapshotID) { _ in verifiedSnapshot = "" }
+            .onChange(of: requested["revision"]) { _ in
+                handoff = ""
+                checkedRevision = ""
+                verifiedSnapshot = ""
+                snapshotID = ""
+                notice = ""
+            }
+        }
+    }
+
+    private func checkProfile() {
+        checkedRevision = ""
+        verifiedSnapshot = ""
+        checking = true
+        notice = ""
+        Task {
+            defer { checking = false }
+            do {
+                let path = "/api/tasks/\(desktopSegment(task.id))/role-preparations"
+                let rows = try await scope.model.read(path)
+                let config = requested["config"]
+                guard scope.current, let row = rows.items.first(where: {
+                    $0["task_id"] == task["id"] && $0["role"].text == role && $0["requested_revision"] == requested["revision"]
+                        && $0["config"].sameProfile(as: config)
+                }) else { throw DesktopError.stale }
+                let proof = scope.state["capabilities"].items.contains {
+                    $0["provider"] == config["provider"] && $0["role"].text == role && $0["mode"] == "interactive_pty"
+                        && $0["status"] == "supported" && $0["config_hash"] == row["capability_key"]
+                        && $0["proof"]["qualification_contract"] == "functional-v2"
+                }
+                guard proof, row["status"] == "supported", row["exact_runtime_authority"].flag,
+                      row.containsText("capability_key"), row["qualification_contract"] == "functional-v2",
+                      (row["task_profile_activated"].flag && row["task_profile_source"] == "task_override")
+                        || agent.project["settings"]["roles"][role].sameProfile(as: config)
+                else { notice = "Verify and activate the requested profile in Tickets. " + row["reason"].text; return }
+                checkedRevision = revision
+            } catch { notice = (error as? DesktopError ?? .stale).localizedDescription }
+        }
+    }
+
+    private func freezeCheckpoint() {
+        guard scope.current, scope.sessionID == session.id, checkedRevision == revision, kind == "checkpoint",
+              canFreezeCheckpoint(session: session, task: task, state: scope.model.state) else {
+            notice = DesktopError.stale.localizedDescription
+            return
+        }
+        let input: J = ["kind": "snapshot_freeze", "attempt_id": attempt["id"], "snapshot_kind": "checkpoint",
+                        "expected_generation_id": session["role_generation_id"]]
+        let detail = "Capture an immutable checkpoint for this attempt.\n\(agent.details)"
+        scope.submit("/api/operation", input, "Freeze checkpoint", detail, onSuccess: { result in
+            snapshotID = result["snapshot_id"].text
+            verifiedSnapshot = ""
+        }) { result in
+            guard result.containsText("snapshot_id", "manifest_hash"), result["kind"] == input["snapshot_kind"],
+                  result["attempt_id"] == input["attempt_id"],
+                  result["source_role_generation_id"] == input["expected_generation_id"] else { return nil }
+            return "Checkpoint saved. Verify it before requesting a switch."
+        }
+    }
+
+    private func verify(_ row: J) {
+        verifiedSnapshot = ""
+        checking = true
+        notice = ""
+        Task {
+            defer { checking = false }
+            do {
+                let input: J = ["kind": "snapshot_verify", "snapshot_id": row["id"]]
+                let reply = try await scope.model.read("/api/operation", body: input)
+                guard scope.current, snapshotID == row.id else { throw DesktopError.stale }
+                if reply["result"]["verified"].flag { verifiedSnapshot = row.id }
+                else { notice = "Checkpoint verification failed. Choose another checkpoint." }
+            } catch { notice = (error as? DesktopError ?? .stale).localizedDescription }
+        }
+    }
+
+    private func requestSwitch(_ row: J) {
+        guard checkedRevision == revision, row.id == verifiedSnapshot, snapshotID == row.id else { return }
+        let summary: J = ["summary": .string(handoff)]
+        do {
+            guard try JSONEncoder().encode(summary).count <= 256 * 1024 else {
+                notice = "Shorten the checkpoint handoff to fit within 256 KiB."
+                return
+            }
+        } catch {
+            notice = "The checkpoint handoff could not be encoded."
+            return
+        }
+        let input: J = ["kind": "switch_role_request", "attempt_id": attempt["id"], "role": session["role"],
+                        "old_generation_id": session["role_generation_id"], "settings_revision": requested["revision"],
+                        "snapshot_id": row["id"], "handoff": summary,
+                        "expected_task_version": task["version"]]
+        let config = requested["config"]
+        let detail = "Retire the current agent and request \(config["provider"].text) · \(config["model"].text) · \(config["effort"].text) with the reviewed handoff.\n\(agent.details)\nSettings revision \(requested["revision"].valueLabel) · checkpoint \(row["manifest_hash"].text)"
+        let operationID = UUID().uuidString
+        scope.submit("/api/operation", input, "Request checkpoint switch", detail, operationID: operationID) { result in
+            guard result["operation_id"].text == operationID, result.containsText("intent_id"),
+                  result["state"] == "stopping_old" else { return nil }
+            return "Switch requested. The previous agent is stopping. Check the replacement separately."
+        }
+    }
+}
+
+private func permissionFields(_ value: J, indent: String = "") -> String {
+    func line(_ key: String, _ field: J) -> String {
+        let nested = !field.fields.isEmpty || !field.items.isEmpty
+        let prefix = indent + key + (nested ? "\n" : " · ")
+        return prefix + permissionFields(field, indent: indent + "    ")
+    }
+    switch value {
+    case .object(let fields):
+        return fields.isEmpty ? "No fields" : fields.keys.sorted().map { line($0, value[$0]) }.joined(separator: "\n")
+    case .array(let items):
+        return items.isEmpty ? "No items" : items.enumerated().map { line("Item \($0.offset + 1)", $0.element) }.joined(separator: "\n")
+    case .string(let text): return text.isEmpty ? "Empty text" : text
+    case .null: return "Not supplied"
+    case .int(let number): return String(number)
+    case .double(let number): return String(number)
+    case .bool(let yes): return yes ? "True" : "False"
+    }
+}
+
+private func permissionBoundary(_ preview: J) -> String {
+    let fields = [("command_family", "Executable family"), ("arguments", "Arguments"), ("registered_root", "Project root"),
+                  ("native_session", "Native session"), ("worktree", "Worktree"), ("coverage", "Coverage"),
+                  ("configuration_binding", "Configuration"), ("warning", "Warning")]
+    return fields.compactMap { key, title in
+        preview.containsText(key) ? "\(title) · \(preview[key].text)" : nil
+    }.joined(separator: "\n")
+}
+
+@MainActor
+private struct PermissionInbox: View {
+    let scope: SessionScope
+    let requests: [J]
+    let checks: [J]
+    let focused: Bool
+    let openedSession: () -> Void
+
+    private var rules: [J] {
+        let sessions = scope.state["active_sessions"].items
+        let selected = sessions.first { $0.id == scope.sessionID }
+        let project = selected.map { scope.agent($0).project.id }
+        return scope.state["permission_rules"].items.filter { rule in
+            guard scope.projectID.isEmpty || rule["project_id"].text == scope.projectID else { return false }
+            if !scope.sessionID.isEmpty {
+                guard let selected, project == rule["project_id"].text, rule["actor"] == selected["role"],
+                      rule["provider"] == selected["provider"] else { return false }
+                return rule["lifetime"] == "project" || rule["session_id"].text == scope.sessionID
+            }
+            if scope.taskID.isEmpty || rule["lifetime"] == "project" { return true }
+            return sessions.contains { $0["id"] == rule["session_id"] && $0["task_id"].text == scope.taskID }
+                || requests.contains { $0["session_id"] == rule["session_id"] }
+        }
+    }
+
+    var body: some View {
+        let waiting = requests.filter { $0["actionable"].flag }
+        let answered = requests.filter { !$0["actionable"].flag && !$0["native_resolution"].isNull }
+        let decisions = requests.filter { !$0["actionable"].flag && $0["native_resolution"].isNull }
+        let service = checks.filter {
+            ($0["authorization"]["state"] == "pending" && $0["authorization"]["action_state"] == "actionable")
+                || !$0["authorization"]["matching_rule"].isNull
+        }
+        if waiting.isEmpty {
+            Text(focused ? "This request changed. Refresh and review the inbox." : "No agent approvals are waiting in this scope.")
+        }
+        ForEach(waiting, id: \.id) { request in
+            PermissionCard(scope: scope, request: request, openedSession: openedSession)
+                .id([request.id, request["revision"].valueLabel, request["session_id"].text])
+        }
+        if !focused {
+            if !scope.sessionID.isEmpty {
+                Text("Rules include this session and project rules for its role and provider. Choose All agents to see task checks and other sessions.").font(.callout)
+            }
+            if !service.isEmpty {
+                Text("Service checks").font(.headline)
+                Text("LLMRelay runs these checks. Agent permissions stay separate.")
+                ForEach(service.indices, id: \.self) { index in
+                    let check = service[index]
+                    if let task = scope.state["tasks"].items.first(where: { $0["active_attempt"]["id"] == check["attempt_id"] }) {
+                        ServiceCheckPermission(scope: scope, task: task, check: check)
+                            .id([task.id, check["check_id"].text, check["scope_hash"].text, check["exact_command_hash"].text])
+                    }
+                }
+            }
+            DisclosureGroup("Reusable permission rules (\(rules.count))") {
+                if rules.isEmpty { Text("No saved rules in this scope.") }
+                ForEach(rules, id: \.id) { rule in ruleRow(rule) }
+            }
+            history("Answered in the agent", answered)
+            history("Recent decisions", decisions)
+        }
+    }
+
+    private func history(_ title: String, _ rows: [J]) -> some View {
+        DisclosureGroup("\(title) (\(rows.count))") {
+            ForEach(rows, id: \.id) { request in PermissionCard(scope: scope, request: request, openedSession: openedSession) }
+        }
+    }
+
+    private func ruleRow(_ rule: J) -> some View {
+        let project = scope.state["projects"].items.first { $0["id"] == rule["project_id"] }
+        let description = "\(project?["display_name"].text ?? rule["project_id"].text) · \(rule["actor"].label) · \(rule["provider"].text) · \(rule["lifetime"].label)"
+        let boundary = permissionBoundary(rule["scope"])
+        return VStack(alignment: .leading, spacing: 6) {
+            Divider()
+            Text(verbatim: rule["display_family"].text).bold()
+            Text(verbatim: description)
+            Text(verbatim: boundary).textSelection(.enabled)
+            Text(verbatim: "Used \(rule["use_count"].valueLabel) times · created \(rule["created_at"].text) · last used \(rule["last_used_at"].valueLabel)")
+            Text(verbatim: "Rule \(rule.id) · revision \(rule["revision"].valueLabel)").font(.caption).textSelection(.enabled)
+            if rule["revoked_at"].isNull {
+                Button("Revoke rule…") {
+                    let input: J = ["kind": "revoke_permission_rule", "rule_id": rule["id"],
+                                    "expected_revision": rule["revision"], "reason": ""]
+                    let detail = "Stop future matches. This cannot undo a dispatched action or revoke native approvals.\n\(description)\n\(rule["display_family"].text)\n\(boundary)\nRule \(rule.id) · revision \(rule["revision"].valueLabel)"
+                    scope.command(input, "Revoke rule", detail, entity: "permission_rule", id: rule.id) { result in
+                        guard result["state"] == "revoked", result["version"].isNext(after: rule["revision"]),
+                              result["detail"]["future_decisions_only"].flag else { return nil }
+                        return "Rule revoked for future decisions. Earlier actions are unchanged."
+                    }
+                }.disabled(!rule.containsText("id", "project_id", "display_family") || !rule["revision"].revisionValid)
+            } else {
+                Text(verbatim: "Revoked \(rule["revoked_at"].text)")
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+@MainActor
+private struct PermissionCard: View {
+    let scope: SessionScope
+    let request: J
+    let openedSession: () -> Void
+    @State private var lifetime = ""
+
+    private var project: J { scope.state["projects"].items.first { $0["id"] == request["project_id"] } ?? .null }
+    private var task: J { scope.state["tasks"].items.first { $0["id"] == request["task_id"] } ?? .null }
+    private var session: J { scope.state["active_sessions"].items.first { $0["id"] == request["session_id"] } ?? .null }
+    private var subject: String {
+        let projectName = project.isNull ? request["project_id"].text : project["display_name"].text
+        let taskName = task.isNull ? request["task_id"].text : task["title"].text
+        return "\(projectName) · \(taskName) · \(request["provider"].text) · \(request["actor"].label)"
+    }
+    private var context: String {
+        "\(subject)\nProject \(request["project_id"].text) · task \(request["task_id"].text)\nTool · \(request["tool_name"].text)\nRequest \(request.id) · revision \(request["revision"].valueLabel)\nSession \(request["session_id"].text) · native \(request["native_session_id"].text)\nAttempt \(request["attempt_id"].text) · generation \(request["role_generation_id"].text)"
+    }
+    private var eligible: Bool {
+        request["actionable"].flag && request["state"] == "pending" && request["native_resolution"].isNull
+            && request["delivery_state"] == "not_reserved" && request["revision"].revisionValid
+            && request.containsText("id", "session_id", "task_id", "attempt_id", "role_generation_id", "native_session_id", "actor", "provider", "tool_name")
+            && !project.isNull && scope.agent(session).project.id == project.id
+            && request.belongsTo(session) && session["status"] == "running" && session["role"] == request["actor"]
+            && session["provider"] == request["provider"] && session["native_session_id"] == request["native_session_id"]
+            && !["replaced", "revoked"].contains(session["generation_status"].text)
+    }
+    private var scopes: [String] {
+        ["project", "session"].filter { key in
+            let preview = request["family_preview"][key]
+            guard preview["lifetime"].text == key, preview["arguments"] == "all",
+                  preview["role"] == request["actor"], preview["provider"] == request["provider"],
+                  preview.containsText("command_family", "coverage", "configuration_binding", "warning") else { return false }
+            return key == "project" ? preview.containsText("registered_root") :
+                preview["native_session"] == request["native_session_id"] && preview.containsText("worktree")
+        }
+    }
+
+    var body: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(verbatim: subject).font(.headline)
+                Text(verbatim: "\(request["tool_name"].text) · \(request["state"].label) · revision \(request["revision"].valueLabel)")
+                Text(verbatim: "Requested \(request["created_at"].text) · deadline \(request["deadline_at"].text)").font(.callout)
+                if request.containsText("command_display") {
+                    Text(verbatim: request["command_display"].text).font(.body.monospaced()).textSelection(.enabled)
+                }
+                Group {
+                    Text("Provider input").bold()
+                    Text(verbatim: permissionFields(request["input"])).font(.body.monospaced()).textSelection(.enabled)
+                    Text(verbatim: "Requested access · " + permissionFields(request["requested_access"])).textSelection(.enabled)
+                    if request.containsText("reason") { Text(verbatim: request["reason"].text) }
+                }
+                if request.belongsTo(session), !project.isNull, scope.agent(session).project.id == project.id {
+                    Button("Open requesting session") {
+                        if scope.open(.sessions, project: project.id, task: task.id, session: session.id) { openedSession() }
+                    }
+                }
+                audit
+                if request["actionable"].flag {
+                    if eligible { decisions }
+                    else { Text("The live session or request binding could not be confirmed. Refresh the inbox before deciding.") }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(6)
+        }
+    }
+
+    @ViewBuilder private var audit: some View {
+        let native = request["native_resolution"]
+        if !native.isNull {
+            Text(verbatim: "Answered in the agent · \(native["kind"].label) · \(native["observed_at"].text)")
+        }
+        if request.containsText("decision_kind") {
+            Text(verbatim: "Decision · \(request["decision_kind"].label) · \(request["decision_actor"].text) · \(request["decided_at"].text)")
+        }
+        switch request["delivery_state"].text {
+        case "not_reserved": Text("No response reserved.")
+        case "reserved": Text("Response reserved. Delivery is unconfirmed.")
+        case "delivered": Text("The response reached the local connection. This does not prove execution.")
+        case "unknown": Text("Delivery is unknown. Inspect the agent's output. The response will not be resent.")
+        case "expired": Text("The response expired.")
+        case "deny_required": Text("The service requires a denial. Delivery is unconfirmed.")
+        case "not_delivered": Text("The response was not delivered.")
+        default: Text("Response status unavailable.")
+        }
+        DisclosureGroup("Request and delivery details") {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: context)
+                if !native.isNull { Text(verbatim: "Tool call \(native["tool_use_id"].text) · hook \(native["hook_event_id"].text)") }
+                Text(verbatim: "Decision reason · \(request["decision_reason"].valueLabel)\nMatching rule · \(request["matching_rule_id"].valueLabel)")
+                Text(verbatim: "Reservation · \(request["reserved_behavior"].text) \(request["delivery_reserved_at"].text)\nDelivery · \(request["delivery_state"].label) \(request["delivered_at"].text)\(request["delivery_unknown_at"].text)\n\(request["delivery_reason"].text)")
+            }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+        }.font(.callout)
+    }
+
+    @ViewBuilder private var decisions: some View {
+        let missing = request["input"].isNull
+        if missing { Text("The agent supplied no complete input to approve.") }
+        if !request["native_correlation_available"].flag {
+            Text("The app cannot confirm an answer in the terminal. The request may remain visible until it expires.")
+        }
+        HStack {
+            Button("Approve once…") { decide("approve_once", "Approve once") }.disabled(missing)
+            Button("Always approve matching actions") { lifetime = scopes.first ?? "" }
+                .disabled(missing || scopes.isEmpty || !lifetime.isEmpty)
+            Button("Deny…") { decide("deny", "Deny") }
+        }
+        if request.containsText("family_unavailable_reason") { Text(verbatim: request["family_unavailable_reason"].text) }
+        if !lifetime.isEmpty && scopes.contains(lifetime) {
+            let preview = request["family_preview"][lifetime]
+            Picker("Rule lifetime", selection: $lifetime) {
+                ForEach(scopes, id: \.self) { key in
+                    Text(key == "project" ? "Project (recommended)" : "Session").tag(key)
+                }
+            }
+            Text(verbatim: permissionBoundary(preview)).textSelection(.enabled)
+            Text("All current and future arguments are covered, including changed flags and targets. Other executables, roles and providers are outside this rule.")
+            CoverageSample(scope: scope, request: request, lifetime: lifetime)
+                .id([request.id, request["revision"].valueLabel, lifetime])
+            HStack {
+                Button("Cancel rule preview") { lifetime = "" }
+                Button("Confirm always approval…") { decide("always_approve", "Always approve matching actions") }
+            }
+        }
+    }
+
+    private func decide(_ decision: String, _ title: String) {
+        guard eligible else { return }
+        let timestamp = request["deadline_at"].text
+        let formatter = ISO8601DateFormatter()
+        if timestamp.contains(".") { formatter.formatOptions.insert(.withFractionalSeconds) }
+        guard let deadline = formatter.date(from: timestamp), Date() < deadline else {
+            scope.model.showError("The request deadline has passed or could not be verified. Refresh the approval inbox.")
+            return
+        }
+        var input: J = ["kind": "decide_permission", "request_id": request["id"], "expected_revision": request["revision"],
+                        "decision": .string(decision), "reason": ""]
+        var description = context
+        let expected: String
+        switch decision {
+        case "always_approve":
+            guard scopes.contains(lifetime), !request["input"].isNull else { return }
+            input["lifetime"] = .string(lifetime)
+            description += "\nSave a \(lifetime) rule for this provider and role.\n" + permissionBoundary(request["family_preview"][lifetime])
+            expected = "approved_rule"
+        case "approve_once":
+            guard !request["input"].isNull else { return }
+            description += "\nAllow only this reviewed action once."
+            expected = "approved_once"
+        default:
+            description += "\nDeny this exact action."
+            expected = "denied"
+        }
+        scope.command(input, title, description, entity: "permission_request", id: request.id,
+                      onSuccess: { _ in lifetime = "" }) { result in
+            guard result["state"].text == expected, result["version"].isNext(after: request["revision"]),
+                  result["detail"]["human_only"].flag,
+                  (decision == "always_approve") == result["detail"].containsText("matching_rule_id") else { return nil }
+            return "Decision recorded. Review delivery in the approval inbox. Execution is not confirmed by this receipt."
+        }
+    }
+}
+
+@MainActor
+private struct CoverageSample: View {
+    let scope: SessionScope
+    let request: J
+    let lifetime: String
+    @State private var sample = ""
+    @State private var result: J = .null
+    @State private var error = ""
+    @State private var checking = false
+    @State private var generation = 0
+
+    var body: some View {
+        HStack {
+            TextField("Sample command for read-only comparison", text: $sample)
+                .onChange(of: [sample, scope.state["revision"].text]) { _ in
+                    generation += 1
+                    result = .null
+                    error = ""
+                    checking = false
+                }
+            Button(checking ? "Checking…" : "Preview sample coverage") { preview() }
+                .disabled(checking || sample.isEmpty || sample.utf8.count > 65536)
+        }
+        if sample.utf8.count > 65536 { Text("Shorten the sample to 64 KiB or less.") }
+        if !error.isEmpty { Text(verbatim: error) }
+        if !result.isNull {
+            Text(verbatim: "\(result["status"].label.capitalized) · \(result["explanation"].text)\nRecorded request · \(result["recorded_state"].label)")
+            let rules = result["saved_rules"].items
+            ForEach(rules.indices, id: \.self) { index in
+                let rule = rules[index]
+                Text(verbatim: "\(rule["eligible"].flag ? "Eligible" : "Ineligible") rule \(rule["rule_id"].text) · \(rule["explanation"].text)")
+            }
+        }
+    }
+
+    private func preview() {
+        let input: J = ["request_id": request["id"], "expected_revision": request["revision"],
+                        "command": .string(sample), "lifetime": .string(lifetime)]
+        let origin = generation
+        checking = true
+        error = ""
+        result = .null
+        Task {
+            defer { if generation == origin { checking = false } }
+            do {
+                let reply = try await scope.model.read("/api/permission-coverage", body: input)
+                guard generation == origin, scope.current, input["command"].text == sample else { return }
+                guard ["eligible", "ineligible", "unavailable"].contains(reply["status"].text),
+                      reply.containsText("explanation", "recorded_state"), case .array(let rules) = reply["saved_rules"],
+                      rules.allSatisfy({ $0.containsText("rule_id", "explanation") && ($0["eligible"] == true || $0["eligible"] == false) })
+                else { throw DesktopError.invalid }
+                result = reply
+            } catch {
+                if generation == origin { self.error = (error as? DesktopError ?? .stale).localizedDescription }
+            }
+        }
+    }
+}
+
+@MainActor
+private struct ServiceCheckPermission: View {
+    let scope: SessionScope
+    let task: J
+    let check: J
+    @State private var previewing = false
+    private var authorization: J { check["authorization"] }
+    private var preview: J { authorization["family_preview"] }
+    private var reusable: Bool {
+        !authorization["family"].flag && preview["source"] == "service_check" && preview["project_id"] == task["project_id"]
+            && preview["lifetime"] == "project" && check["command"]["kind"] == "structured_argv"
+            && preview.containsText("command_family", "arguments", "registered_root", "worktree", "coverage", "warning")
+            && preview["current_arguments"] == check["command"]["arguments"]
+    }
+    private var subject: String {
+        let project = scope.state["projects"].items.first { $0["id"] == task["project_id"] }
+        return "\(project?["display_name"].text ?? task["project_id"].text) · \(task["title"].text)"
+    }
+    private var bound: Bool {
+        let attempt = task["active_attempt"]
+        return attempt["phase"] == "checks" && attempt["id"] == check["attempt_id"]
+            && attempt["selected_checks_revision"] == check["selected_revision"] && check["selected_revision"].revisionValid
+            && attempt["candidate_hash"] == check["candidate_hash"] && check["required"].recordedTrue
+            && check.containsText("check_id", "candidate_hash", "scope_hash", "exact_command_hash")
+            && check["command"].containsText("cwd")
+            && (check["command"].containsText("executable") || check["command"].containsText("shell"))
+    }
+
+    var body: some View {
+        let rule = authorization["matching_rule"]
+        GroupBox {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(verbatim: subject).font(.headline)
+                Text(verbatim: permissionFields(check["command"])).font(.body.monospaced()).textSelection(.enabled)
+                Text(verbatim: "Candidate \(check["candidate_hash"].text) · selection \(check["selected_revision"].valueLabel)")
+                    .font(.caption).textSelection(.enabled)
+                Text(verbatim: authorization["coverage_explanation"].text)
+                if authorization.containsText("family_unavailable_reason") {
+                    Text(verbatim: authorization["family_unavailable_reason"].text)
+                }
+                if bound && authorization["action_state"] == "actionable" && authorization["state"] == "pending" {
+                    HStack {
+                        Button("Allow one check…") { decide("approved", "once", "Allow one check") }
+                            .disabled(authorization["authorized"].flag)
+                        if reusable {
+                            Button("Review matching checks") { previewing.toggle() }
+                        }
+                        Button("Deny check…") { decide("denied", "once", "Deny check") }
+                    }
+                    if previewing && reusable {
+                        Text(verbatim: permissionBoundary(preview)).textSelection(.enabled)
+                        Button("Always approve matching checks…") { decide("approved", "family", "Always approve matching checks") }
+                    }
+                }
+                if rule["source"] == "service_check" && rule.containsText("display_family", "id") {
+                    Text(verbatim: "Saved service rule · \(rule["display_family"].text)")
+                    Button("Revoke service-check rule…") { revoke(rule) }.disabled(!rule["revision"].revisionValid)
+                }
+                Button("Open checks in Decisions") { scope.open(.decisions, project: task["project_id"].text, task: task.id) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func decide(_ decision: String, _ lifetime: String, _ title: String) {
+        guard bound, authorization["action_state"] == "actionable", authorization["state"] == "pending",
+              lifetime == "once" || (reusable && previewing) else { return }
+        let input: J = ["kind": "trip", "action": "authorize_check", "attempt_id": check["attempt_id"],
+                        "check_id": check["check_id"], "selected_revision": check["selected_revision"],
+                        "exact_command_hash": check["exact_command_hash"], "scope_hash": check["scope_hash"],
+                        "decision": .string(decision), "lifetime": .string(lifetime)]
+        let boundary = lifetime == "family" ? permissionBoundary(preview) : "Only this selected check on this candidate."
+        let detail = "\(subject)\n\(boundary)\nCheck \(check["check_id"].text) · selection \(check["selected_revision"].valueLabel)\nCandidate \(check["candidate_hash"].text)\nFolder \(check["command"]["cwd"].text)"
+        scope.command(input, title, detail, entity: "check_authorization", id: check["check_id"].text) { result in
+            let receipt = result["detail"]
+            guard result["state"].text == decision, receipt["attempt_id"] == check["attempt_id"],
+                  receipt["exact_command_hash"] == check["exact_command_hash"], receipt["lifetime"].text == lifetime,
+                  receipt["source"] == "service_check", (lifetime == "family") == receipt.containsText("matching_rule_id")
+            else { return nil }
+            return "Check decision recorded. Check execution and results separately in Decisions."
+        }
+    }
+
+    private func revoke(_ rule: J) {
+        let input: J = ["kind": "trip", "action": "revoke_check_permission_rule",
+                        "rule_id": rule["id"], "expected_revision": rule["revision"]]
+        let detail = "\(subject)\nStop future matches for \(rule["display_family"].text). Previously reserved checks are unchanged.\nRule \(rule.id) · revision \(rule["revision"].valueLabel)"
+        scope.command(input, "Revoke service-check rule", detail, entity: "check_permission_rule", id: rule.id) { result in
+            guard result["version"].isNext(after: rule["revision"]), result["detail"]["source"] == "service_check",
+                  result["state"] == "revoked", result["detail"]["future_reservations_only"].flag else { return nil }
+            return "Service rule revoked for future reservations."
+        }
+    }
+}

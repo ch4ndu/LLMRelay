@@ -70,6 +70,8 @@ enum Command {
 struct ServiceArgs {
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
+    #[arg(long, global = true)]
+    expected_instance_key: Option<String>,
     #[command(subcommand)]
     action: ServiceAction,
 }
@@ -77,6 +79,12 @@ struct ServiceArgs {
 #[derive(Debug, Subcommand)]
 enum ServiceAction {
     Resolve,
+    #[command(hide = true)]
+    CreateInstance {
+        id: uuid::Uuid,
+    },
+    #[command(hide = true)]
+    Quit,
     Install,
     Start,
     Stop,
@@ -87,6 +95,10 @@ enum ServiceAction {
     },
     Uninstall,
     Attention,
+    #[command(about = "Show private projects, tasks, attention and running sessions as JSON")]
+    Workspace,
+    #[command(about = "Read one private native desktop request from standard input")]
+    Desktop,
     Dashboard {
         #[arg(long, requires_all = ["attention_id", "episode_key"])]
         instance_key: Option<String>,
@@ -104,6 +116,8 @@ struct ServiceRunArgs {
     data_dir: PathBuf,
     #[arg(long)]
     generation: String,
+    #[arg(long, hide = true)]
+    clean_environment: bool,
 }
 
 #[derive(Debug, Args)]
@@ -935,6 +949,8 @@ struct HookArgs {
     provider: String,
     #[arg(long)]
     event: String,
+    #[arg(long, hide = true)]
+    writer_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -954,12 +970,48 @@ struct UnixConnectProbeArgs {
 }
 
 async fn run_service(args: ServiceArgs) -> Result<()> {
-    let paths = InstancePaths::resolve(args.data_dir)?;
+    if matches!(
+        args.action,
+        ServiceAction::CreateInstance { .. } | ServiceAction::Quit
+    ) && (args.data_dir.is_none() || args.expected_instance_key.is_none())
+    {
+        bail!("This action requires --data-dir and --expected-instance-key")
+    }
+    if matches!(args.action, ServiceAction::Desktop)
+        && (args.data_dir.is_none() || args.expected_instance_key.is_none())
+    {
+        bail!("Desktop requests require --data-dir and --expected-instance-key")
+    }
+    let paths = tokio::task::spawn_blocking(move || InstancePaths::resolve(args.data_dir))
+        .await
+        .context("resolve service data directory")??;
+    if args
+        .expected_instance_key
+        .as_deref()
+        .is_some_and(|expected| expected != paths.root_key())
+    {
+        bail!("The selected instance changed. No service command was dispatched.")
+    }
     let result = match args.action {
+        ServiceAction::CreateInstance { id } => {
+            let new =
+                tokio::task::spawn_blocking(move || crate::service::create_instance(id)).await??;
+            serde_json::json!({"instance_key":new.root_key(),"data_dir":new.root,"diagnostics":new.logs})
+        }
+        ServiceAction::Quit => {
+            crate::service::quit(&paths).await?;
+            serde_json::json!({"instance_key": paths.root_key(), "stopped":true})
+        }
         ServiceAction::Resolve => {
             serde_json::json!({"instance_key":paths.root_key(),"data_dir":paths.root,"diagnostics":paths.logs})
         }
-        ServiceAction::Status => serde_json::to_value(crate::service::status(&paths).await?)?,
+        ServiceAction::Status => {
+            let status = crate::service::status(&paths).await?;
+            if args.expected_instance_key.is_some() && status.observed == "offline_or_unavailable" {
+                control::check_desktop_offline(&paths.control_socket).await?;
+            }
+            serde_json::to_value(status)?
+        }
         ServiceAction::Stop => {
             serde_json::json!({"instance_key":paths.root_key(),"status":crate::service::stop(&paths).await?})
         }
@@ -977,6 +1029,25 @@ async fn run_service(args: ServiceArgs) -> Result<()> {
             })
             .await??;
             serde_json::to_value(crate::service::status(&paths).await?)?
+        }
+        ServiceAction::Workspace => {
+            native_service_request(&paths, ControlRequest::DesktopWorkspace).await?
+        }
+        ServiceAction::Desktop => {
+            let request = tokio::task::spawn_blocking(|| desktop_input(std::io::stdin())).await??;
+            let incarnation = request.incarnation.clone();
+            let response = native_service_request(
+                &paths,
+                ControlRequest::Desktop {
+                    instance_key: paths.root_key(),
+                    request,
+                },
+            )
+            .await?;
+            if response["incarnation"].as_str() != Some(&incarnation) {
+                bail!("The service changed. Refresh and check the outcome before retrying.")
+            }
+            response
         }
         ServiceAction::Attention => {
             native_service_request(&paths, ControlRequest::AttentionSnapshot).await?
@@ -1001,15 +1072,49 @@ async fn run_service(args: ServiceArgs) -> Result<()> {
             native_service_request(&paths, ControlRequest::OpenDashboard { activation }).await?
         }
     };
-    println!("{}", serde_json::to_string(&result)?);
-    Ok(())
+    tokio::task::spawn_blocking(move || {
+        let mut line = serde_json::to_vec(&result)?;
+        line.push(b'\n');
+        std::io::stdout()
+            .write_all(&line)
+            .context("write service response")
+    })
+    .await
+    .context("serialize service response")?
+}
+
+fn desktop_input(input: impl Read) -> Result<control::DesktopRequest> {
+    let mut bytes = Vec::new();
+    input
+        .take(control::MAX_CONTROL_REQUEST_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .context("read desktop request")?;
+    if bytes.len() > control::MAX_CONTROL_REQUEST_BYTES {
+        bail!("Desktop request exceeds the 1 MiB message limit")
+    }
+    serde_json::from_slice(&bytes).map_err(|_| anyhow!("Invalid desktop request"))
 }
 
 async fn native_service_request(
     paths: &InstancePaths,
     request: ControlRequest,
 ) -> Result<serde_json::Value> {
-    let response = control::request(&paths.control_socket, &request).await?;
+    let response = if let ControlRequest::Desktop {
+        instance_key,
+        request: desktop,
+    } = &request
+    {
+        control::ControlConnection::connect_desktop(
+            &paths.control_socket,
+            instance_key,
+            &desktop.incarnation,
+        )
+        .await?
+        .request(&request)
+        .await?
+    } else {
+        control::request(&paths.control_socket, &request).await?
+    };
     if !response.ok {
         bail!(
             "{}",
@@ -1039,7 +1144,11 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::ServiceRun(args) => {
             tracing_subscriber::fmt().init();
             let paths = InstancePaths::resolve(Some(args.data_dir))?;
-            crate::service::enter_clean_environment(&paths, &args.generation)?;
+            crate::service::enter_clean_environment(
+                &paths,
+                &args.generation,
+                args.clean_environment,
+            )?;
             let startup = paths.clone();
             let lock = tokio::task::spawn_blocking(move || {
                 crate::service::acquire_startup(&startup, &args.generation)
@@ -1934,7 +2043,10 @@ fn terminal_size() -> Option<(u16, u16)> {
     Some((size.ws_row, size.ws_col))
 }
 
+// Allow a slow transcript page or cmux sync to finish within the 10s renewal
+// interval. A timeout still poisons the connection and never replays input.
 const ATTACHMENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+const ATTACHMENT_POLL_TIMEOUT: Duration = Duration::from_secs(5);
 
 async fn return_role_keyboard(paths: &InstancePaths, session: &str) -> Result<()> {
     let record = control::request(
@@ -1996,9 +2108,13 @@ async fn attachment_request(
     connection: &mut control::ControlConnection,
     request: &ControlRequest,
 ) -> Result<control::ControlResponse> {
-    connection
-        .request_with_timeout(request, ATTACHMENT_REQUEST_TIMEOUT)
-        .await
+    let timeout = match request {
+        ControlRequest::AttachmentTranscript { .. } | ControlRequest::AttachmentControlSync => {
+            ATTACHMENT_POLL_TIMEOUT
+        }
+        _ => ATTACHMENT_REQUEST_TIMEOUT,
+    };
+    connection.request_with_timeout(request, timeout).await
 }
 
 async fn catch_up_attachment(
@@ -2644,6 +2760,49 @@ async fn print_control(paths: &InstancePaths, request: ControlRequest) -> Result
     Ok(())
 }
 
+fn parse_role_report(input: &str) -> Result<RoleResultReport> {
+    const MESSAGE: &str = "role report stdin must be valid structured JSON";
+    match serde_json::from_str(input) {
+        Ok(report) => Ok(report),
+        Err(error) => {
+            // Diagnose a missing array terminator without forwarding a modified report.
+            if error.is_syntax() && missing_acceptance_array_end(input) {
+                bail!("{MESSAGE}: {error}. Close metadata.acceptance_rows with ] immediately before the comma preceding claimed_changes. No report was submitted.")
+            }
+            Err(error).context(MESSAGE)
+        }
+    }
+}
+
+fn missing_acceptance_array_end(input: &str) -> bool {
+    let Some((prefix, _)) = input.rsplit_once("\"claimed_changes\"") else {
+        return false;
+    };
+    let Some(before_comma) = prefix.trim_end().strip_suffix(',') else {
+        return false;
+    };
+    let mut candidate = input.to_owned();
+    candidate.insert(before_comma.len(), ']');
+    serde_json::from_str::<RoleResultReport>(&candidate).is_ok_and(|report| {
+        report.metadata["acceptance_rows"].is_array()
+            && report.metadata["claimed_changes"].is_array()
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn missing_acceptance_bracket_is_diagnosed_but_never_submitted() {
+    let valid = r#"{"operation_id":"op","outcome":"result_ready","summary":"done","metadata":{"acceptance_rows":[{"criterion":"a","evidence":[{"detail":"private text"}]}], "claimed_changes":["a"]}}"#;
+    assert!(parse_role_report(valid).is_ok());
+    let missing = valid.replace("}], \"claimed_changes\"", "}, \"claimed_changes\"");
+    let error = parse_role_report(&missing).unwrap_err().to_string();
+    assert!(error.contains("Close metadata.acceptance_rows with ]"));
+    assert!(!error.contains("private text"));
+    assert!(!missing_acceptance_array_end(
+        &valid.replace("done\"", "done")
+    ));
+}
+
 async fn run_role(args: RoleArgs) -> Result<()> {
     let socket = env_path("AGENTICJIRA_ROLE_SOCKET")?;
     let credential =
@@ -2733,8 +2892,7 @@ async fn run_role(args: RoleArgs) -> Result<()> {
                 if input.is_empty() {
                     std::io::stdin().read_to_string(&mut input)?;
                 }
-                let report: RoleResultReport = serde_json::from_str(&input)
-                    .context("role report stdin must be valid structured JSON")?;
+                let report = parse_role_report(&input)?;
                 RoleOperation::Report { report }
             }
         }
@@ -2813,6 +2971,31 @@ fn role_json_input(json: Option<String>, file: Option<PathBuf>) -> Result<serde_
 }
 
 async fn run_hook(args: HookArgs) -> Result<()> {
+    if let Some(root) = args.writer_root {
+        let payload = serde_json::from_reader::<_, serde_json::Value>(std::io::stdin().lock());
+        let mut allowed = false;
+        if let Ok(payload) = payload {
+            if args.provider == "claude"
+                && args.event == "PreToolUse"
+                && payload["hook_event_name"] == "PreToolUse"
+            {
+                let in_scope = crate::providers::claude::writer_tool_in_scope(&root, &payload);
+                let recorded = run_hook_bridge(Provider::Claude, payload, false).await;
+                allowed = in_scope && recorded.is_ok();
+            }
+        }
+        if !allowed {
+            println!(
+                "{}",
+                serde_json::json!({"hookSpecificOutput":{
+                    "hookEventName":"PreToolUse",
+                    "permissionDecision":"deny",
+                    "permissionDecisionReason":"LLMRelay could not verify this tool call inside the assigned writer worktree."
+                }})
+            );
+        }
+        return Ok(());
+    }
     if args.event == "PermissionRequest" {
         return run_permission_hook(args).await;
     }
@@ -2962,6 +3145,97 @@ mod attach_input_tests {
         Command, PersistentCmuxInputAuthority, RoleArgs, RoleCommand,
     };
     use clap::Parser;
+
+    #[test]
+    fn desktop_accepts_only_one_bounded_stdin_request() -> anyhow::Result<()> {
+        let cli = Cli::try_parse_from([
+            "llmrelay",
+            "service",
+            "--data-dir",
+            "/selected instance",
+            "--expected-instance-key",
+            "selected",
+            "desktop",
+        ])?;
+        assert!(matches!(
+            cli.command,
+            Command::Service(super::ServiceArgs {
+                action: super::ServiceAction::Desktop,
+                ..
+            })
+        ));
+        let input = br#"{"incarnation":"boot","method":"GET","path":"/api/state"}"#;
+        assert_eq!(super::desktop_input(input.as_slice())?.path, "/api/state");
+        assert!(
+            super::desktop_input([input.as_slice(), input.as_slice()].concat().as_slice()).is_err()
+        );
+        assert!(super::desktop_input(
+            br#"{"incarnation":"boot","method":"GET","path":"/api/state","headers":{}}"#.as_slice()
+        )
+        .is_err());
+        let mut oversized = input.to_vec();
+        oversized.resize(super::control::MAX_CONTROL_REQUEST_BYTES + 1, b' ');
+        assert!(super::desktop_input(oversized.as_slice())
+            .unwrap_err()
+            .to_string()
+            .contains("1 MiB"));
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_workspace_accepts_the_bundled_service_arguments() {
+        let cli = Cli::try_parse_from([
+            "llmrelay",
+            "service",
+            "--data-dir",
+            "/selected instance",
+            "workspace",
+        ])
+        .unwrap();
+        let Command::Service(args) = cli.command else {
+            panic!("expected a service command")
+        };
+        assert!(matches!(args.action, super::ServiceAction::Workspace));
+        assert!(args.expected_instance_key.is_none());
+        assert_eq!(
+            args.data_dir.unwrap(),
+            std::path::Path::new("/selected instance")
+        );
+    }
+
+    #[tokio::test]
+    async fn desktop_service_rejects_a_redirected_instance_before_dispatch() -> anyhow::Result<()> {
+        let (root, selected) = tokio::task::spawn_blocking(|| -> anyhow::Result<_> {
+            let root = std::env::temp_dir().join(format!("llmrelay-{}", uuid::Uuid::new_v4()));
+            let path = root.join("selected");
+            std::fs::create_dir_all(&path)?;
+            let selected = super::InstancePaths::resolve(Some(path.clone()))?;
+            std::fs::rename(&path, root.join("other"))?;
+            std::os::unix::fs::symlink("other", &path)?;
+            Ok((root, selected))
+        })
+        .await??;
+        let key = selected.root_key();
+        let cli = Cli::try_parse_from([
+            "llmrelay",
+            "service",
+            "--data-dir",
+            selected.root.to_str().unwrap(),
+            "--expected-instance-key",
+            &key,
+            "dashboard",
+            "--instance-key",
+            &key,
+            "--attention-id",
+            "attention",
+            "--episode-key",
+            "episode",
+        ])?;
+        let error = super::run(cli).await.unwrap_err();
+        tokio::fs::remove_dir_all(root).await?;
+        assert!(error.to_string().contains("The selected instance changed"));
+        Ok(())
+    }
 
     #[test]
     fn provider_exit_receipt_only_replaces_its_exact_spawn_anchor() -> anyhow::Result<()> {

@@ -113,7 +113,11 @@ function InstallationFacts({ installation }: { installation: ProviderInstallatio
     <article className="provider-installation">
       <strong>
         {providerName(installation.provider)} ·{" "}
-        {installation.ready ? "installed and signed in" : "local setup needs attention"}
+        {!installation.ready
+          ? "local setup needs attention"
+          : installation.authentication === "not_inspected" || !installation.authentication
+          ? "installed, sign-in not checked"
+          : "installed and signed in"}
       </strong>
       <small>
         {installation.executable_version
@@ -127,6 +131,12 @@ function InstallationFacts({ installation }: { installation: ProviderInstallatio
           ? ` · Sign-in: ${installation.authentication}`
           : ""}
       </small>
+      {installation.writer_unavailable_reason &&
+        installation.writer_unavailable_reason !== installation.guidance && (
+          <p className="hint">
+            Single agent writing unavailable. {installation.writer_unavailable_reason}
+          </p>
+        )}
       {installation.guidance && (
         <p className="hint">{installation.guidance}</p>
       )}
@@ -491,6 +501,9 @@ export function ProviderSettings(
                   : check.model_listed === false
                   ? "Not listed locally. An exact model ID can still be configured; access is not tested."
                   : "Local catalog availability is unknown; access is not tested."}</small>
+                {check.writer_profile_issue && (
+                  <p className="hint">Edit this writer before probing. {check.writer_profile_issue}</p>
+                )}
                 <TechnicalDetails><p>{check.reason}</p></TechnicalDetails>
               </li>
             ))}

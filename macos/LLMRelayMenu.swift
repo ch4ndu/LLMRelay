@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 import UserNotifications
 import CryptoKit
 import Darwin
@@ -9,25 +10,11 @@ private struct InstanceIdentity: Decodable {
     let data_dir: String
     let diagnostics: String
 }
-private enum LoginOperation: String, Decodable { case enable, disable }
-private struct ServiceStatus: Decodable {
-    let instance_key: String
-    let installed: Bool
-    let login_enabled: Bool
-    let login_pending: LoginOperation?
-    let desired_running: Bool
-    let pending_installation: Bool
-    let observed: String
-    var nextLoginOperation: LoginOperation { login_pending ?? (login_enabled ? .disable : .enable) }
-    var loginActionTitle: String {
-        if let pending = login_pending { return "Finish \(pending.rawValue) start at login" }
-        return login_enabled ? "Disable start at login" : "Enable start at login"
-    }
-}
 private struct AttentionEntry: Decodable {
     let attention_id: String
     let category: String
     let episode_key: String?
+    let target: J?
 }
 private struct AttentionSnapshot: Decodable {
     let instance_key: String
@@ -45,6 +32,8 @@ private struct Delivery: Codable {
     var state: DeliveryState
     var attempts: Int
     var updated: Date
+    var incarnation: String?
+    var targetHash: String?
 }
 private struct Ledger: Codable {
     var needsBaseline = true
@@ -55,8 +44,9 @@ private enum MenuError: LocalizedError {
     var errorDescription: String? { if case .message(let text) = self { return text }; return nil }
 }
 
-private final class CommandRunner {
+private final class CommandRunner: Sendable {
     private let queue = DispatchQueue(label: "com.llmrelay.menu.commands")
+    private let desktopQueue = OperationQueue()
     private let executable: URL
     init() throws {
         let url = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/llmrelay")
@@ -65,34 +55,71 @@ private final class CommandRunner {
             throw MenuError.message("The bundled LLMRelay executable is missing or was replaced by a link. Reinstall the package.")
         }
         executable = url
+        desktopQueue.maxConcurrentOperationCount = 3
     }
 
-    func run(root: String, arguments: [String], completion: @escaping (Result<Data, Error>) -> Void) {
+    func run<Value: Sendable>(root: String, expectedInstanceKey: String?, arguments: [String],
+                              decode: @escaping @Sendable (Data) throws -> Value,
+                              completion: @escaping @MainActor @Sendable (Result<Value, Error>) -> Void) {
         queue.async {
-            let result = Result { try self.invoke(root: root, arguments: arguments) }
+            let result = Result {
+                try decode(self.invoke(root: root, expectedInstanceKey: expectedInstanceKey, arguments: arguments))
+            }
             DispatchQueue.main.async { completion(result) }
         }
     }
 
-    private func invoke(root: String, arguments: [String]) throws -> Data {
-        guard root.hasPrefix("/"), root.utf8.count <= 4096,
-              arguments.count <= 12, arguments.allSatisfy({ $0.utf8.count <= 4096 }) else {
+    func desktop(root: String, key: String, input: Data) async throws -> Data {
+        let cancellation = Progress(totalUnitCount: 1)
+        return try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { continuation in
+                desktopQueue.addOperation {
+                    do {
+                        let data = try self.invoke(root: root, expectedInstanceKey: key, arguments: ["desktop"],
+                                                   input: input, cancellation: cancellation)
+                        continuation.resume(returning: data)
+                    } catch let error as DesktopError {
+                        continuation.resume(throwing: error)
+                    } catch is CancellationError {
+                        continuation.resume(throwing: CancellationError())
+                    } catch {
+                        continuation.resume(throwing: DesktopError.unavailable)
+                    }
+                }
+            }
+        }, onCancel: { cancellation.cancel() })
+    }
+
+    private func invoke(root: String, expectedInstanceKey: String?, arguments: [String],
+                        input: Data? = nil, cancellation: Progress? = nil) throws -> Data {
+        if cancellation?.isCancelled == true { throw CancellationError() }
+        let desktop = arguments == ["desktop"]
+        let guardArguments = expectedInstanceKey.map { ["--expected-instance-key", $0] } ?? []
+        let serviceArguments = guardArguments + arguments
+        let useDefault = root.isEmpty && arguments == ["resolve"]
+        guard useDefault || root.hasPrefix("/"), root.utf8.count <= 4096,
+              expectedInstanceKey != nil || arguments == ["resolve"], desktop == (input != nil),
+              (input?.count ?? 0) <= 1024 * 1024 - 4096,
+              serviceArguments.count <= 12, serviceArguments.allSatisfy({ $0.utf8.count <= 4096 }) else {
             throw MenuError.message("The instance path or desktop request is invalid.")
         }
         let process = Process()
         let output = Pipe(), errors = Pipe()
         process.executableURL = executable
-        process.arguments = ["service", "--data-dir", root] + arguments
+        process.arguments = (useDefault ? ["service"] : ["service", "--data-dir", root]) + serviceArguments
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         process.environment = ["HOME": home, "USER": NSUserName(), "LOGNAME": NSUserName(),
             "PATH": "/opt/homebrew/bin:/usr/local/bin:\(home)/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
             "TMPDIR": "/private/tmp"]
         process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
-        process.standardInput = FileHandle.nullDevice
+        let pipe = input.map { _ in Pipe() }
+        if let pipe { process.standardInput = pipe } else { process.standardInput = FileHandle.nullDevice }
         process.standardOutput = output
         process.standardError = errors
         try process.run()
+        var writer = pipe?.fileHandleForWriting
         defer {
+            try? writer?.close()
             if process.isRunning {
                 process.terminate()
                 let until = ProcessInfo.processInfo.systemUptime + 0.3
@@ -103,13 +130,22 @@ private final class CommandRunner {
             try? output.fileHandleForReading.close()
             try? errors.fileHandleForReading.close()
         }
-        for handle in [output.fileHandleForReading, errors.fileHandleForReading] {
+        var handles = [output.fileHandleForReading, errors.fileHandleForReading]
+        if let writer {
+            // The CLI may refuse negotiation before it reads any input.
+            guard fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw DesktopError.unavailable }
+            handles.append(writer)
+        }
+        for handle in handles {
             let flags = fcntl(handle.fileDescriptor, F_GETFL)
             guard flags >= 0, fcntl(handle.fileDescriptor, F_SETFL, flags | O_NONBLOCK) >= 0 else {
                 throw MenuError.message("Could not safely read the bundled command response.")
             }
         }
-        let deadline = ProcessInfo.processInfo.systemUptime + 15
+        let deadline = ProcessInfo.processInfo.systemUptime + (arguments == ["quit"] ? 45 : 15)
+        let workspace = arguments == ["workspace"]
+        let outputLimit = desktop ? NativeClient.responseLimit + 1 : (workspace ? WorkspaceSnapshot.maxBytes + 1 : 128 * 1024)
+        var written = 0
         var stdout = Data(), stderr = Data()
         func readAvailable(_ handle: FileHandle, _ data: inout Data, limit: Int) throws {
             var buffer = [UInt8](repeating: 0, count: 4096)
@@ -117,56 +153,111 @@ private final class CommandRunner {
                 let count = Darwin.read(handle.fileDescriptor, &buffer, buffer.count)
                 if count == 0 { return }
                 if count < 0 {
+                    if errno == EINTR { continue }
                     if errno == EAGAIN || errno == EWOULDBLOCK { return }
                     throw MenuError.message("The command response could not be read.")
                 }
                 data.append(contentsOf: buffer.prefix(count))
-                if data.count > limit { throw MenuError.message("The command response exceeded the desktop size limit.") }
+                if data.count > limit {
+                    if desktop { throw DesktopError.tooLarge }
+                    if workspace && handle === output.fileHandleForReading { throw WorkspaceProblem.tooLarge }
+                    throw MenuError.message("The command response exceeded the desktop size limit.")
+                }
             }
         }
         repeat {
-            try readAvailable(output.fileHandleForReading, &stdout, limit: 128 * 1024)
+            if cancellation?.isCancelled == true { throw CancellationError() }
+            if let input, let handle = writer {
+                let count = input.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Int in
+                    Darwin.write(handle.fileDescriptor, bytes.baseAddress?.advanced(by: written), input.count - written)
+                }
+                if count > 0 { written += count }
+                if count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR {
+                    throw DesktopError.unavailable
+                }
+                if written == input.count {
+                    try handle.close()
+                    writer = nil
+                }
+            }
+            try readAvailable(output.fileHandleForReading, &stdout, limit: outputLimit)
             try readAvailable(errors.fileHandleForReading, &stderr, limit: 16 * 1024)
             if !process.isRunning { break }
             if ProcessInfo.processInfo.systemUptime >= deadline {
+                if desktop { throw DesktopError.unavailable }
                 throw MenuError.message("The service command timed out. Its outcome may be uncertain; inspect Status before retrying.")
             }
             usleep(10_000)
         } while true
         process.waitUntilExit()
-        try readAvailable(output.fileHandleForReading, &stdout, limit: 128 * 1024)
+        try readAvailable(output.fileHandleForReading, &stdout, limit: outputLimit)
         try readAvailable(errors.fileHandleForReading, &stderr, limit: 16 * 1024)
         guard process.terminationStatus == 0 else {
             let detail = String(data: stderr, encoding: .utf8) ?? "No diagnostic details were returned."
+            if desktop {
+                if detail.contains("instance changed") || detail.contains("service changed")
+                    || detail.contains("different instance") { throw DesktopError.changed }
+                if detail.contains("negotiation") || detail.contains("native_desktop_v1")
+                    || detail.contains("protocol descriptor") { throw DesktopError.unsupported }
+                throw DesktopError.unavailable
+            }
+            if detail.contains("The selected instance changed.")
+                || detail.contains("Desktop response belongs to a different instance") {
+                throw WorkspaceProblem.changed
+            }
+            if detail.contains("Protocol negotiation refused")
+                || detail.contains("incompatible protocol descriptor")
+                || detail.contains("requires native_companion_v1 negotiation") {
+                throw WorkspaceProblem.protocolRefused
+            }
+            if workspace {
+                if detail.contains("Workspace exceeds the 8 MiB limit") { throw WorkspaceProblem.tooLarge }
+                if detail.contains("does not support the native workspace") { throw WorkspaceProblem.incompatible }
+            }
+            if workspace || arguments == ["attention"] { throw WorkspaceProblem.failed }
+            if arguments == ["install"] { throw InstallationFailure(detail) }
             throw MenuError.message("The service could not finish that request. \(detail.prefix(1200))")
         }
+        guard written == (input?.count ?? 0) else { throw DesktopError.unavailable }
         return stdout
     }
 }
 
 @MainActor
-private final class MenuController: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation, UNUserNotificationCenterDelegate {
+    private enum PollStep { case attention, workspace }
+    private let workspace = WorkspaceModel()
+    private let desktop = DesktopModel()
+    private var window: NSWindow?
+    private var nextStep: PollStep?
+    private var pollQueued = false
+    private var forceWorkspace = false
+    private var generation = 0
     private var item: NSStatusItem!
     private var runner: CommandRunner?
     private var identity: InstanceIdentity?
     private var selectedRoot = ""
-    private var status: ServiceStatus?
+    private var status: ServiceStatus? { workspace.status }
     private var busy = false
+    private var queuedAction: (WorkspaceAction, ServiceStatus)?
+    private var quitting = false
     private var timer: Timer?
     private var failures = 0
     private var attentionLabel = "Attention unavailable"
-    private var notice = "Connecting to the selected instance…"
+    private var notice = "" { didSet { if oldValue != notice { workspace.notice = notice } } }
     private var ledger = Ledger()
     private var ledgerReady = false
     private var ledgerReconciled = false
     private var deliveryInFlight = false
-    private var pendingActivation: [String: String]?
+    private var pendingActivations: [[String: String]] = []
+    private var waitingActivation: DesktopActivation?
     private let center = UNUserNotificationCenter.current()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.title = "LLMRelay"
         center.delegate = self
+        installMainMenu()
         do {
             runner = try CommandRunner()
             let arguments = CommandLine.arguments
@@ -175,69 +266,286 @@ private final class MenuController: NSObject, NSApplicationDelegate, UNUserNotif
                     throw MenuError.message("--data-dir requires an absolute instance path.")
                 }
                 selectedRoot = arguments[index + 1]
-            } else {
-                selectedRoot = FileManager.default.homeDirectoryForCurrentUser
-                    .appendingPathComponent("Library/Application Support/AgenticJira").path
             }
-            rebuildMenu()
-            resolveInstance()
-        } catch { notice = error.localizedDescription; rebuildMenu() }
+        } catch {
+            runner = nil
+            workspace.clear(.configuration(error.localizedDescription))
+            notice = error.localizedDescription
+        }
+        rebuildMenu()
+        showWorkspace()
+    }
+
+    private func installMainMenu() {
+        let main = NSMenu()
+        func submenu(_ title: String) -> NSMenu {
+            let menu = NSMenu(title: title)
+            let item = main.addItem(withTitle: title, action: nil, keyEquivalent: "")
+            item.submenu = menu
+            return menu
+        }
+        let app = submenu("LLMRelay")
+        app.addItem(withTitle: "About LLMRelay", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        app.addItem(.separator())
+        app.addItem(withTitle: "Hide LLMRelay", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        app.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+            .keyEquivalentModifierMask = [.command, .option]
+        app.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        app.addItem(.separator())
+        app.addItem(withTitle: "Quit LLMRelay", action: #selector(quit), keyEquivalent: "q").target = self
+        submenu("File").addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        let edit = submenu("Edit")
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "Find in Overview", action: #selector(find), keyEquivalent: "f").target = self
+        submenu("View").addItem(withTitle: "Refresh", action: #selector(refresh), keyEquivalent: "r").target = self
+        let windows = submenu("Window")
+        windows.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windows.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        windows.addItem(.separator())
+        windows.addItem(withTitle: "Show workspace", action: #selector(showWorkspace), keyEquivalent: "1").target = self
+        windows.addItem(withTitle: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
+        NSApp.mainMenu = main
+        NSApp.windowsMenu = windows
+    }
+
+    @objc private func showWorkspace() {
+        presentWorkspace()
+        refresh()
+    }
+
+    private func presentWorkspace() {
+        if window == nil {
+            let root = DesktopShell(model: desktop, workspace: workspace) { [weak self] in self?.send($0) }
+            let window = NSWindow(contentViewController: NSHostingController(rootView: root))
+            window.title = "LLMRelay"
+            window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+            window.contentMinSize = NSSize(width: 968, height: 540)
+            window.setContentSize(NSSize(width: 1220, height: 780))
+            window.isReleasedWhenClosed = false
+            window.isRestorable = false
+            window.tabbingMode = .disallowed
+            window.delegate = self
+            window.center()
+            self.window = window
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        if window?.isMiniaturized == true { window?.deminiaturize(nil) }
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    private var workspaceVisible: Bool {
+        window?.isVisible == true && window?.isMiniaturized == false && !NSApp.isHidden
+    }
+
+    private var canFind: Bool {
+        workspaceVisible && window?.isKeyWindow == true && desktop.page == .overview &&
+            workspace.snapshot != nil && !desktop.busy && !desktop.readOnly && desktop.confirmation == nil
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        menuItem.action != #selector(find) || canFind
+    }
+
+    @objc private func find() {
+        guard canFind else { return }
+        workspace.searchRequested = true
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showWorkspace()
+        return false
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    func windowWillClose(_ notification: Notification) { suspendWorkspace() }
+    func windowDidMiniaturize(_ notification: Notification) { suspendWorkspace() }
+    func windowDidDeminiaturize(_ notification: Notification) { refresh() }
+    func applicationDidHide(_ notification: Notification) { suspendWorkspace() }
+    func applicationDidUnhide(_ notification: Notification) { if workspaceVisible { refresh() } }
+
+    private func suspendWorkspace() {
+        generation += 1
+        waitingActivation = nil
+        desktop.suspend()
+        forceWorkspace = false
+        workspace.searchRequested = false
+        if nextStep == .workspace { nextStep = nil }
+        if identity != nil { workspace.clear() }
     }
 
     private var preferenceKey: String? { identity.map { "notifications.\($0.instance_key)" } }
     private var notificationsEnabled: Bool { preferenceKey.map { UserDefaults.standard.bool(forKey: $0) } ?? false }
 
-    private func resolveInstance() {
-        guard let runner else { return }
+    private func send(_ action: WorkspaceAction) {
+        guard !quitting else { return }
+        if action == .refresh { refresh(); return }
+        guard !workspace.busy, let status else { return }
+        if busy {
+            // A background read owns the runner. Recheck the displayed state
+            // before dispatching the click, and never queue a second mutation.
+            queuedAction = (action, status)
+            workspace.busy = true
+            return
+        }
+        switch action {
+        case .refresh: refresh()
+        case .dashboard: openDashboard()
+        case .install: install()
+        case .start: start()
+        case .startFresh: confirmFreshInstance()
+        }
+    }
+
+    private func confirmFreshInstance() {
+        guard let window, window.attachedSheet == nil, status?.canStartFresh == true,
+              workspace.installFailure != nil, !desktop.hasDraft, !desktop.busy,
+              desktop.pending == nil, desktop.confirmation == nil else { return }
+        let id = UUID().uuidString.lowercased()
+        let folder = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/LLMRelay/Instances/\(id)").path
+        let alert = NSAlert()
+        alert.messageText = "Start fresh in a new instance?"
+        alert.informativeText = "Your current folder will be kept.\n\(selectedRoot)\n\nThe app and CLI will use this empty folder by default.\n\(folder)\n\nYou can install the service there next. No service will start automatically."
+        alert.addButton(withTitle: "Create new instance")
+        alert.addButton(withTitle: "Cancel")
+        timer?.invalidate()
         busy = true
-        runner.run(root: selectedRoot, arguments: ["resolve"]) { [weak self] result in
+        workspace.busy = true
+        rebuildMenu()
+        alert.beginSheetModal(for: window) { [weak self] response in
             guard let self else { return }
             self.busy = false
+            self.workspace.busy = false
+            if response == .alertFirstButtonReturn {
+                self.resolveInstance(freshID: id)
+            } else {
+                self.rebuildMenu()
+                self.poll()
+            }
+        }
+    }
+
+    private func resolveInstance(freshID: String? = nil) {
+        guard let runner, !busy else { return }
+        timer?.invalidate()
+        busy = true
+        workspace.busy = true
+        let arguments = freshID.map { ["create-instance", $0] } ?? ["resolve"]
+        runner.run(root: selectedRoot, expectedInstanceKey: identity?.instance_key, arguments: arguments, decode: {
+            try JSONDecoder().decode(InstanceIdentity.self, from: $0)
+        }) { [weak self] result in
+            guard let self else { return }
+            self.busy = false
+            self.workspace.busy = false
             do {
-                let identity = try JSONDecoder().decode(InstanceIdentity.self, from: result.get())
+                let identity = try result.get()
                 guard identity.data_dir.hasPrefix("/"), identity.instance_key == self.digest(identity.data_dir),
+                      freshID == nil || identity.data_dir.hasSuffix("/LLMRelay/Instances/" + (freshID ?? "")),
                       identity.diagnostics == URL(fileURLWithPath: identity.data_dir).appendingPathComponent("logs").path else {
                     throw MenuError.message("The bundled command returned a different instance identity.")
                 }
+                if freshID != nil {
+                    self.suspendWorkspace()
+                    self.workspace.status = nil
+                    self.workspace.installFailure = nil
+                    self.ledger = Ledger()
+                    self.ledgerReady = false
+                    self.ledgerReconciled = false
+                    self.deliveryInFlight = false
+                    self.nextStep = nil
+                    self.attentionLabel = "Attention unavailable"
+                }
                 self.identity = identity
                 self.selectedRoot = identity.data_dir
+                self.workspace.path = identity.data_dir
+                self.workspace.clear()
+                self.notice = freshID == nil ? "" : "New instance selected. Your previous folder was kept."
                 UserDefaults.standard.set(identity.data_dir, forKey: "root.\(identity.instance_key)")
                 self.loadLedger()
                 self.reconcileNotifications()
                 self.poll()
-            } catch { self.notice = error.localizedDescription; self.rebuildMenu() }
+            } catch {
+                self.notice = error.localizedDescription
+                if freshID == nil { self.workspace.clear(.configuration(self.notice)) }
+                self.failures = min(self.failures + 1, 4)
+                self.rebuildMenu()
+                self.schedulePoll()
+            }
         }
     }
 
     private func digest(_ text: String) -> String { SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined() }
     private func requestID(_ episode: String) -> String { "llmrelay.\(digest((identity?.instance_key ?? "") + ":" + episode))" }
 
-    private func perform(_ arguments: [String], completion: ((Data) throws -> Void)? = nil) {
-        guard let runner, let identity, !busy else { return }
+    private func handleReadFailure(_ problem: WorkspaceProblem) {
+        if desktop.hasDraft {
+            switch problem {
+            case .failed: desktop.readFailed(); return
+            case .invalid: desktop.readFailed(.invalid); return
+            case .changed: desktop.readFailed(.changed); return
+            default: break
+            }
+        }
+        desktop.disconnect()
+    }
+
+    private func perform(_ arguments: [String], completion: (@MainActor @Sendable (Data) throws -> Void)? = nil) {
+        guard let runner, let identity, !busy, !quitting else { return }
+        let background = arguments == ["status"] || arguments == ["attention"]
+        let lifecycle = ["install", "start", "stop", "login"].contains(arguments.first ?? "")
+        if lifecycle {
+            guard !desktop.busy, desktop.confirmation == nil else { return }
+            if arguments.first != "login" { desktop.suspend() }
+        }
         timer?.invalidate()
         busy = true
+        if !background { workspace.busy = true }
         rebuildMenu()
-        runner.run(root: identity.data_dir, arguments: arguments) { [weak self] result in
+        runner.run(root: identity.data_dir, expectedInstanceKey: identity.instance_key,
+                   arguments: arguments, decode: { $0 }) { [weak self] result in
             guard let self else { return }
             self.busy = false
+            if !background { self.workspace.busy = false }
             do {
                 let data = try result.get()
                 let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
                 guard object?["instance_key"] as? String == identity.instance_key,
                       self.identity?.instance_key == identity.instance_key else {
-                    throw MenuError.message("The response belongs to another instance. No state was adopted.")
+                    throw WorkspaceProblem.changed
                 }
                 try completion?(data)
+                if lifecycle, self.workspace.installFailure != nil { self.workspace.installFailure = nil }
                 self.failures = 0
             } catch {
-                self.failures = min(self.failures + 1, 4); self.notice = error.localizedDescription
-                if arguments.first == "attention" || arguments.first == "status" {
-                    self.ledger.needsBaseline = true; self.persistLedger()
+                self.failures = min(self.failures + 1, 4)
+                if arguments == ["install"] {
+                    self.workspace.installFailure = error as? InstallationFailure ?? InstallationFailure(error.localizedDescription)
+                    self.notice = ""
+                } else {
+                    self.notice = error.localizedDescription
+                }
+                let problem = error as? WorkspaceProblem
+                if problem?.invalidatesStatus == true || arguments.first == "attention" || arguments.first == "status" {
+                    self.nextStep = nil
+                    self.handleReadFailure(problem ?? .failed)
+                    self.waitingActivation = nil
+                    self.workspace.clear(problem ?? .failed)
+                    self.resetAttention()
                 }
             }
+            if lifecycle {
+                if self.workspace.installFailure == nil { self.workspace.status = nil }
+                self.pollQueued = true
+            }
             self.rebuildMenu()
-            self.schedulePoll()
-            self.openPendingActivation()
+            self.advance()
         }
     }
 
@@ -245,25 +553,90 @@ private final class MenuController: NSObject, NSApplicationDelegate, UNUserNotif
         timer?.invalidate()
         let delay = min(60.0, 5.0 * pow(2.0, Double(failures)))
         timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
-            DispatchQueue.main.async { self?.poll() }
+            DispatchQueue.main.async { [weak self] in
+                self?.poll()
+            }
         }
     }
 
     private func poll() {
-        guard !busy else { return }
+        guard !quitting else { return }
+        guard identity != nil else { resolveInstance(); return }
+        pollQueued = true
+        advance()
+    }
+
+    private func advance() {
+        guard !busy, identity != nil else { return }
+        if quitting { return }
+        if let (action, shown) = queuedAction {
+            queuedAction = nil
+            workspace.busy = false
+            if status == shown && workspaceVisible {
+                send(action)
+                if busy { return }
+            } else {
+                notice = "The workspace changed. Check the service status and try again."
+            }
+        }
+        while !pendingActivations.isEmpty {
+            openActivation(pendingActivations.removeFirst())
+            if busy { return }
+        }
+        let step = nextStep
+        nextStep = nil
+        if step == .attention {
+            fetchAttention()
+        } else if pollQueued {
+            pollQueued = false
+            fetchStatus()
+        } else if step == .workspace && workspaceVisible {
+            fetchWorkspace()
+        } else {
+            schedulePoll()
+        }
+    }
+
+    private func resetAttention() {
+        attentionLabel = "Attention unavailable"
+        guard !ledger.needsBaseline else { return }
+        ledger.needsBaseline = true
+        persistLedger()
+    }
+
+    private func fetchStatus() {
         perform(["status"]) { [weak self] data in
             guard let self else { return }
-            self.status = try JSONDecoder().decode(ServiceStatus.self, from: data)
-            self.notice = self.status?.pending_installation == true ? "Installation was interrupted. Repeat Install to reconcile it." : ""
-            if let status = self.status, let pending = status.login_pending {
-                self.notice = "Login startup is currently \(status.login_enabled ? "enabled" : "disabled"). Finish the interrupted \(pending.rawValue) operation."
+            let status = try JSONDecoder().decode(ServiceStatus.self, from: data)
+            guard status.data_dir == self.identity?.data_dir else { throw WorkspaceProblem.changed }
+            if status == self.status, !status.online, self.workspace.problem == nil {
+                self.waitingActivation = nil
+                return
             }
-            if self.status?.observed == "running" || self.status?.observed == "draining" {
-                // Enqueued only after the current request's completion has unwound.
-                DispatchQueue.main.async { self.fetchAttention() }
+            if !self.desktop.draftDetached, !status.online || status.incarnation != self.desktop.identity?.incarnation {
+                self.desktop.suspend(changed: status.online && status.incarnation?.isEmpty == false)
+            }
+            if !status.online { self.waitingActivation = nil }
+            if !status.online || (self.workspace.snapshot != nil && status.incarnation != self.workspace.snapshot?.incarnation) {
+                self.workspace.clear()
+            }
+            if self.status != nil && self.status != status { self.notice = "" }
+            if self.workspace.installFailure != nil, status.online || (self.status != nil && self.status != status) {
+                self.workspace.installFailure = nil
+            }
+            if status.observed == .running && self.notice == Self.startNotice { self.notice = "" }
+            if self.status != status { self.workspace.status = status }
+            if status.pending_installation {
+                self.notice = "Installation was interrupted. Repeat Install to reconcile it."
+            } else if let pending = status.login_pending {
+                self.notice = "Login startup is currently \(status.login_enabled ? "enabled" : "disabled"). Finish the interrupted \(pending.rawValue) operation."
+            } else if status.observed == .draining {
+                self.notice = "Active work is draining. Wait for the service to stop before restarting it."
+            }
+            if status.online {
+                self.nextStep = .attention
             } else {
-                self.attentionLabel = "Attention unavailable while offline"
-                self.ledger.needsBaseline = true; self.persistLedger()
+                self.resetAttention()
             }
         }
     }
@@ -272,56 +645,200 @@ private final class MenuController: NSObject, NSApplicationDelegate, UNUserNotif
         perform(["attention"]) { [weak self] data in
             guard let self else { return }
             let snapshot = try JSONDecoder().decode(AttentionSnapshot.self, from: data)
-            guard snapshot.entries.count <= 100, snapshot.count >= snapshot.entries.count,
+            guard !snapshot.incarnation.isEmpty, !snapshot.revision.isEmpty,
+                  snapshot.entries.count <= 100, snapshot.count >= snapshot.entries.count,
                   ["complete", "truncated", "unavailable"].contains(snapshot.state),
+                  snapshot.state != "complete" || snapshot.count == snapshot.entries.count,
                   snapshot.entries.allSatisfy({ $0.attention_id.utf8.count <= 512 && ($0.episode_key == nil || $0.episode_key?.range(of: "^v1:[a-f0-9]{64}$", options: .regularExpression) != nil) }) else {
                 throw MenuError.message("Attention response did not match the bounded desktop contract.")
             }
-            self.attentionLabel = "\(snapshot.count) need attention" + (snapshot.state == "complete" ? "" : " (\(snapshot.state))")
+            if let incarnation = self.status?.incarnation, incarnation != snapshot.incarnation {
+                throw WorkspaceProblem.changed
+            }
+            self.attentionLabel = snapshot.state == "unavailable" ? "Attention unavailable"
+                : "\(snapshot.count) need attention" + (snapshot.state == "complete" ? "" : " (truncated)")
             self.consume(snapshot)
+            guard self.workspaceVisible else { return }
+            guard let boot = self.status?.incarnation, !boot.isEmpty, let identity = self.identity, let runner = self.runner else {
+                self.workspace.clear(.incompatible)
+                self.desktop.suspend()
+                self.waitingActivation = nil
+                return
+            }
+            let client = NativeClient(identity: DesktopIdentity(instanceKey: identity.instance_key, incarnation: boot)) { input in
+                try await runner.desktop(root: identity.data_dir, key: identity.instance_key, input: input)
+            }
+            self.desktop.connect(client, revision: snapshot.revision, force: self.forceWorkspace || snapshot.state == "unavailable")
+            if let activation = self.waitingActivation {
+                self.waitingActivation = nil
+                self.desktop.activate(activation)
+            }
+            if self.forceWorkspace || snapshot.state == "unavailable"
+                || self.workspace.snapshot?.revision != snapshot.revision
+                || self.workspace.snapshot?.incarnation != snapshot.incarnation {
+                self.nextStep = .workspace
+            }
+        }
+    }
+
+    private func fetchWorkspace() {
+        guard let runner, let identity, let incarnation = status?.incarnation else { return }
+        let request = generation
+        forceWorkspace = false
+        timer?.invalidate()
+        busy = true
+        rebuildMenu()
+        runner.run(root: identity.data_dir, expectedInstanceKey: identity.instance_key, arguments: ["workspace"], decode: {
+            try WorkspaceSnapshot.decode($0, instanceKey: identity.instance_key, incarnation: incarnation)
+        }) { [weak self] result in
+            guard let self else { return }
+            self.busy = false
+            if self.identity?.instance_key == identity.instance_key, self.status?.incarnation == incarnation {
+                let current = self.workspaceVisible && request == self.generation
+                switch result {
+                case .success(let snapshot):
+                    if current { self.workspace.apply(snapshot) }
+                case .failure(let error):
+                    let problem = error as? WorkspaceProblem ?? .failed
+                    if problem.invalidatesStatus { self.handleReadFailure(problem) }
+                    switch problem {
+                    case .changed, .protocolRefused: self.resetAttention()
+                    case .failed, .invalid: self.attentionLabel = "Attention unavailable"
+                    default: break
+                    }
+                    if current {
+                        self.workspace.clear(problem)
+                    } else if problem.invalidatesStatus {
+                        self.workspace.status = nil
+                        self.workspace.clear()
+                    }
+                }
+            }
+            self.rebuildMenu()
+            self.advance()
         }
     }
 
     private func rebuildMenu() {
         let menu = NSMenu()
         menu.autoenablesItems = false
-        func row(_ title: String, _ action: Selector? = nil, enabled: Bool = true) {
+        func row(_ title: String, _ action: Selector? = nil, enabled: Bool = true, needsRunner: Bool = false) {
             let entry = NSMenuItem(title: String(title.prefix(160)), action: action, keyEquivalent: "")
-            entry.target = self; entry.isEnabled = enabled && (action == nil || !busy)
+            entry.target = self
+            entry.isEnabled = enabled && (!needsRunner || (!busy && !desktop.busy && desktop.confirmation == nil))
             menu.addItem(entry)
         }
+        row("Show workspace", #selector(showWorkspace))
+        menu.addItem(.separator())
         row(identity?.data_dir ?? selectedRoot, nil, enabled: false)
-        row(status.map { "Service: \($0.observed) · \($0.installed ? "installed" : "not installed")" } ?? "Status unavailable", nil, enabled: false)
+        row(status.map { "Service: \($0.label) · \($0.installed ? "installed" : "not installed")" } ?? "Status unavailable", nil, enabled: false)
         row(attentionLabel, nil, enabled: false)
+        if let failure = workspace.installFailure { row(failure.title, nil, enabled: false) }
         if !notice.isEmpty { row(notice, nil, enabled: false) }
         menu.addItem(.separator())
-        row("Open dashboard", #selector(openDashboard), enabled: identity != nil)
-        row("Install dormant service", #selector(install), enabled: identity != nil)
-        row("Start service", #selector(start), enabled: status?.installed == true && status?.observed != "running" && status?.observed != "draining")
-        row("Stop service and drain work", #selector(stop), enabled: identity != nil)
-        row(status?.loginActionTitle ?? "Enable start at login", #selector(toggleLogin), enabled: status?.installed == true)
+        row("Open dashboard", #selector(openDashboard), enabled: status?.online == true, needsRunner: true)
+        row("Install dormant service", #selector(install), enabled: status?.canInstall == true, needsRunner: true)
+        row("Start service", #selector(start), enabled: status?.canStart == true, needsRunner: true)
+        row("Stop service and drain work", #selector(stop), enabled: canStop, needsRunner: true)
+        row(status?.loginActionTitle ?? "Enable start at login", #selector(toggleLogin), enabled: canChangeLogin, needsRunner: true)
         row(notificationsEnabled ? "Disable notifications" : "Enable notifications…", #selector(toggleNotifications), enabled: identity != nil)
         row("Show diagnostics folder", #selector(showDiagnostics), enabled: identity != nil)
-        row("Refresh status", #selector(refresh), enabled: identity != nil)
-        row("Quit companion (leave service running)", #selector(quit))
+        row("Refresh status", #selector(refresh), enabled: runner != nil)
+        row("Quit LLMRelay and stop service", #selector(quit))
         item.menu = menu
-        item.button?.title = status?.observed == "draining" ? "LLMRelay · draining" : "LLMRelay"
+        item.button?.title = status?.observed == .draining ? "LLMRelay · draining" : "LLMRelay"
     }
 
-    @objc private func install() { perform(["install"]) { [weak self] _ in self?.notice = "Installed without starting. Choose Start when ready." } }
-    @objc private func start() { perform(["start"]) { [weak self] _ in self?.notice = "Start requested. Checking the running instance…" } }
-    @objc private func stop() { perform(["stop"]) { [weak self] _ in self?.notice = "Stop requested. Intent is stopped; active work may still be draining." } }
+    private var canStop: Bool { status?.observed == .running || status?.desired_running == true }
+    private var canChangeLogin: Bool { status?.installed == true && status?.pending_installation == false }
+    @objc private func install() {
+        guard status?.canInstall == true else { return }
+        perform(["install"]) { [weak self] _ in self?.notice = "Installed without starting. Choose Start service when ready." }
+    }
+    private static let startNotice = "Start requested. Checking the running instance…"
+    @objc private func start() {
+        guard status?.canStart == true else { return }
+        perform(["start"]) { [weak self] _ in self?.notice = Self.startNotice }
+    }
+    @objc private func stop() {
+        guard canStop else { return }
+        perform(["stop"]) { [weak self] _ in self?.notice = "Stop requested. Active work may still be draining." }
+    }
     @objc private func toggleLogin() {
-        guard let status, status.installed else { return }
+        guard let status, canChangeLogin else { return }
         perform(["login", status.nextLoginOperation.rawValue]) { [weak self] _ in self?.notice = "Login preference saved. This did not start or stop current work." }
     }
-    @objc private func openDashboard() { perform(["dashboard"]) }
-    @objc private func refresh() { poll() }
+    @objc private func openDashboard() {
+        guard status?.online == true else { return }
+        perform(["dashboard"])
+    }
+    @objc private func refresh() {
+        generation += 1
+        forceWorkspace = workspaceVisible
+        if identity != nil { notice = "" }
+        poll()
+    }
     @objc private func showDiagnostics() {
         guard let identity else { return }
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: identity.diagnostics)])
     }
-    @objc private func quit() { timer?.invalidate(); NSApplication.shared.terminate(nil) }
+    @objc private func quit() {
+        NSApplication.shared.terminate(nil)
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !quitting, window?.attachedSheet == nil else { return .terminateCancel }
+        guard !desktop.busy, !workspace.busy else {
+            presentWorkspace()
+            notice = "Wait for the current action to finish, then quit again."
+            return .terminateCancel
+        }
+        if desktop.hasDraft {
+            presentWorkspace()
+            let alert = NSAlert()
+            alert.messageText = "Discard unsaved work and quit?"
+            alert.informativeText = "The draft or pending conversation import will be lost. Quitting stops the service and interrupts active work."
+            alert.addButton(withTitle: "Keep draft")
+            alert.addButton(withTitle: "Discard, stop service and quit")
+            guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+        }
+        guard let runner, let identity else {
+            let alert = NSAlert()
+            alert.messageText = "LLMRelay couldn’t identify the selected service"
+            alert.informativeText = "Quitting the app may leave a service running."
+            alert.addButton(withTitle: "Keep open")
+            alert.addButton(withTitle: "Quit app only")
+            return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+        }
+        timer?.invalidate()
+        quitting = true
+        notice = "Stopping the service and waiting for active work to drain…"
+        runner.run(root: identity.data_dir, expectedInstanceKey: identity.instance_key,
+                   arguments: ["quit"], decode: { data in
+            struct Receipt: Decodable { let instance_key: String; let stopped: Bool }
+            let receipt = try JSONDecoder().decode(Receipt.self, from: data)
+            guard receipt.instance_key == identity.instance_key, receipt.stopped else { throw WorkspaceProblem.changed }
+        }) { [weak self] result in
+            switch result {
+            case .success:
+                sender.reply(toApplicationShouldTerminate: true)
+            case .failure(let error):
+                let alert = NSAlert()
+                alert.messageText = "Couldn’t confirm that the service stopped"
+                alert.informativeText = error.localizedDescription + "\n\nIf you quit the app now, the service may keep running."
+                alert.addButton(withTitle: "Keep open")
+                alert.addButton(withTitle: "Quit app only")
+                let leave = alert.runModal() == .alertSecondButtonReturn
+                sender.reply(toApplicationShouldTerminate: leave)
+                if !leave {
+                    self?.quitting = false
+                    self?.notice = error.localizedDescription
+                    self?.poll()
+                }
+            }
+        }
+        return .terminateLater
+    }
 
     @objc private func toggleNotifications() {
         guard let key = preferenceKey else { return }
@@ -329,13 +846,14 @@ private final class MenuController: NSObject, NSApplicationDelegate, UNUserNotif
             UserDefaults.standard.set(false, forKey: key); rebuildMenu(); return
         }
         center.requestAuthorization(options: [.alert, .sound]) { [weak self] allowed, error in
-            DispatchQueue.main.async {
+            let failed = error != nil
+            DispatchQueue.main.async { [weak self] in
                 guard let self, self.preferenceKey == key else { return }
                 UserDefaults.standard.set(allowed, forKey: key)
                 self.ledger.needsBaseline = true
                 self.persistLedger()
                 self.notice = allowed ? "Notifications enabled. Current attention establishes a quiet baseline." : "Notifications were not enabled. You can review notification settings in System Settings."
-                if error != nil { self.notice = "macOS could not finish the notification request." }
+                if failed { self.notice = "macOS could not finish the notification request." }
                 self.rebuildMenu()
             }
         }
@@ -394,12 +912,13 @@ private final class MenuController: NSObject, NSApplicationDelegate, UNUserNotif
     }
 
     private func reconcileNotifications() {
-        let notificationCenter = center
-        notificationCenter.getPendingNotificationRequests { [weak self] pending in
-            notificationCenter.getDeliveredNotifications { [weak self] delivered in
-                let ids = Set(pending.map(\.identifier) + delivered.map { $0.request.identifier })
-                DispatchQueue.main.async {
-                    guard let self else { return }
+        let key = identity?.instance_key
+        center.getPendingNotificationRequests { [weak self] pending in
+            let pendingIDs = pending.map(\.identifier)
+            UNUserNotificationCenter.current().getDeliveredNotifications { [weak self] delivered in
+                let ids = Set(pendingIDs + delivered.map { $0.request.identifier })
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.identity?.instance_key == key else { return }
                     for (key, var entry) in self.ledger.entries where entry.state == .attempted {
                         if ids.contains(entry.requestID) { entry.state = .observed; self.ledger.entries[key] = entry }
                         // Missing after a crash is ambiguous, never permission to replay.
@@ -435,8 +954,14 @@ private final class MenuController: NSObject, NSApplicationDelegate, UNUserNotif
         for entry in entries {
             guard let episode = entry.episode_key else { continue }
             if let recorded = ledger.entries[episode] {
-                if recorded.state == .failed && recorded.attempts == 1 { deliver(entry) ; return }
-            } else { deliver(entry); return }
+                if recorded.state == .failed && recorded.attempts == 1 {
+                    deliver(entry, boot: snapshot.incarnation)
+                    return
+                }
+            } else {
+                deliver(entry, boot: snapshot.incarnation)
+                return
+            }
         }
     }
 
@@ -445,26 +970,30 @@ private final class MenuController: NSObject, NSApplicationDelegate, UNUserNotif
         ledger.entries[episode] = Delivery(attention: entry.attention_id, episode: episode, requestID: requestID(episode), state: .baseline, attempts: 0, updated: Date())
     }
 
-    private func deliver(_ entry: AttentionEntry) {
-        guard let identity, let episode = entry.episode_key, notificationsEnabled else { return }
+    private func deliver(_ entry: AttentionEntry, boot: String) {
+        guard let identity, let episode = entry.episode_key,
+              let target = entry.target, let hash = DesktopActivation.fingerprint(target), notificationsEnabled else { return }
         let previous = ledger.entries[episode]
         let attempts = (previous?.attempts ?? 0) + 1
         guard attempts <= 2 else { return }
         let id = requestID(episode)
-        ledger.entries[episode] = Delivery(attention: entry.attention_id, episode: episode, requestID: id, state: .attempted, attempts: attempts, updated: Date())
+        ledger.entries[episode] = Delivery(attention: entry.attention_id, episode: episode, requestID: id,
+                                           state: .attempted, attempts: attempts, updated: Date(), incarnation: boot,
+                                           targetHash: hash)
         guard persistLedger() else { return }
         deliveryInFlight = true
         let content = UNMutableNotificationContent()
         content.title = "LLMRelay needs your attention"
-        content.body = "Open the dashboard to review the current item. No action has been approved."
+        content.body = "Open LLMRelay to review the current item. No action has been approved."
         content.sound = .default
         content.userInfo = ["instance_key": identity.instance_key, "attention_id": entry.attention_id, "episode_key": episode]
         center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { [weak self] error in
-            DispatchQueue.main.async {
+            let accepted = error == nil
+            DispatchQueue.main.async { [weak self] in
                 guard let self, self.identity?.instance_key == identity.instance_key else { return }
                 self.deliveryInFlight = false
                 guard var recorded = self.ledger.entries[episode], recorded.attempts == attempts else { return }
-                recorded.state = error == nil ? .accepted : .failed
+                recorded.state = accepted ? .accepted : .failed
                 recorded.updated = Date()
                 self.ledger.entries[episode] = recorded
                 self.persistLedger()
@@ -473,9 +1002,16 @@ private final class MenuController: NSObject, NSApplicationDelegate, UNUserNotif
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
-        let info = response.notification.request.content.userInfo
-        let activation = ["instance_key", "attention_id", "episode_key"].reduce(into: [String: String]()) { values, key in values[key] = info[key] as? String }
-        DispatchQueue.main.async { [weak self] in self?.pendingActivation = activation; self?.openPendingActivation() }
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else { completionHandler(); return }
+        let request = response.notification.request
+        let info = request.content.userInfo
+        let activation: [String: String] = ["instance_key", "attention_id", "episode_key"].reduce(into: ["request": request.identifier]) {
+            values, key in values[key] = info[key] as? String
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.pendingActivations.append(activation)
+            self?.advance()
+        }
         completionHandler()
     }
 
@@ -483,16 +1019,22 @@ private final class MenuController: NSObject, NSApplicationDelegate, UNUserNotif
         completionHandler([.banner, .sound])
     }
 
-    private func openPendingActivation() {
-        guard !busy, let activation = pendingActivation, let identity else { return }
-        pendingActivation = nil
-        guard activation["instance_key"] == identity.instance_key,
-              let attention = activation["attention_id"], attention.utf8.count <= 512,
+    private func openActivation(_ activation: [String: String]) {
+        guard let identity, ledgerReady, activation["instance_key"] == identity.instance_key,
+              let attention = activation["attention_id"], !attention.isEmpty, attention.utf8.count <= 512,
               let episode = activation["episode_key"], episode.range(of: "^v1:[a-f0-9]{64}$", options: .regularExpression) != nil,
-              let record = ledger.entries[episode], record.attention == attention else {
-            notice = "That notification belongs to another instance or unavailable attention history."; rebuildMenu(); return
+              let record = ledger.entries[episode], record.attention == attention, record.episode == episode,
+              record.requestID == activation["request"], record.requestID == requestID(episode),
+              let boot = record.incarnation, !boot.isEmpty, let hash = record.targetHash else {
+            notice = "That notification belongs to another instance or unavailable attention history."
+            rebuildMenu()
+            return
         }
-        perform(["dashboard", "--instance-key", identity.instance_key, "--attention-id", attention, "--episode-key", episode])
+        presentWorkspace()
+        waitingActivation = DesktopActivation(identity: DesktopIdentity(instanceKey: identity.instance_key, incarnation: boot),
+                                              attentionID: attention, episode: episode, targetHash: hash)
+        pollQueued = true
+        forceWorkspace = true
     }
 }
 
@@ -502,7 +1044,7 @@ private struct MenuMain {
         let application = NSApplication.shared
         let controller = MenuController()
         application.delegate = controller
-        application.setActivationPolicy(.accessory)
-        application.run()
+        application.setActivationPolicy(.regular)
+        withExtendedLifetime(controller) { application.run() }
     }
 }

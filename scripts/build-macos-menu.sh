@@ -83,7 +83,10 @@ def inspect_bundle():
     for path in bundle.rglob('*'):
         if path.is_symlink(): raise SystemExit('Bundle symlink refused')
     info = plistlib.loads((bundle / 'Contents/Info.plist').read_bytes())
-    if info.get('CFBundleExecutable') != 'LLMRelayMenu' or info.get('LSUIElement') is not True or info.get('CFBundleIdentifier') != 'com.llmrelay.menu': raise SystemExit('Native bundle contract mismatch')
+    if (info.get('CFBundleExecutable') != 'LLMRelayMenu' or info.get('CFBundleIdentifier') != 'com.llmrelay.menu'
+            or info.get('CFBundlePackageType') != 'APPL' or info.get('LSMinimumSystemVersion') != '12.0'
+            or info.get('LSUIElement') is not False or info.get('LSBackgroundOnly', False) is not False):
+        raise SystemExit('Native bundle contract mismatch')
     if digest(products[1]) != digest(root / 'target/release/llmrelay'): raise SystemExit('Bundled CLI differs from the verified release executable')
     if digest(products[2]) != digest(root / 'macos/Info.plist'): raise SystemExit('Bundled plist differs from the reviewed resource')
     if not all(os.access(path, os.X_OK) for path in (products[0], products[1])): raise SystemExit('Bundled programs are not executable')
@@ -97,7 +100,15 @@ elif mode == 'compile':
     directory = bundle / 'Contents/MacOS'
     if bundle.exists(): inspect_bundle()
     directory.mkdir(parents=True, exist_ok=True)
-    subprocess.run(['/usr/bin/xcrun', 'swiftc', '-swift-version', '5', '-parse-as-library', '-target', build_config['swift_target'], '-O', '-framework', 'AppKit', '-framework', 'UserNotifications', '-framework', 'CryptoKit', str(root / 'macos/LLMRelayMenu.swift'), '-o', str(products[0])], check=True)
+    subprocess.run(['/usr/bin/xcrun', 'swiftc', '-swift-version', '5', '-parse-as-library', '-target', build_config['swift_target'],
+        '-O', '-framework', 'AppKit', '-framework', 'SwiftUI', '-framework', 'UserNotifications', '-framework', 'CryptoKit',
+        str(root / 'macos/LLMRelayMenu.swift'), str(root / 'macos/Workspace.swift'),
+        str(root / 'macos/NativeClient.swift'), str(root / 'macos/DesktopShell.swift'),
+        str(root / 'macos/Tickets.swift'), str(root / 'macos/Decisions.swift'),
+        str(root / 'macos/Sessions.swift'), str(root / 'macos/Conversations.swift'),
+        str(root / 'macos/Projects.swift'), str(root / 'macos/Providers.swift'),
+        str(root / 'macos/History.swift'), str(root / 'macos/Automation.swift'),
+        str(root / 'macos/Diagnostics.swift'), '-o', str(products[0])], check=True)
     shutil.copy2(root / 'target/release/llmrelay', products[1])
     shutil.copy2(root / 'macos/Info.plist', products[2])
     inspect_bundle()

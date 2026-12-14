@@ -42,12 +42,7 @@ impl InstancePaths {
             }
             None => {
                 let home = env::var_os("HOME").context("HOME is not set; pass --data-dir")?;
-                canonical_identity(
-                    &PathBuf::from(home)
-                        .join("Library")
-                        .join("Application Support")
-                        .join("AgenticJira"),
-                )?
+                canonical_identity(&default_root(Path::new(&home))?)?
             }
         };
         let state = root.join("state");
@@ -97,6 +92,51 @@ impl InstancePaths {
         }
         create_private_socket_directory(&self.socket_dir)?;
         Ok(())
+    }
+}
+
+pub(crate) fn instances_directory(home: &Path) -> PathBuf {
+    home.join("Library/Application Support/LLMRelay/Instances")
+}
+
+pub(crate) fn default_root(home: &Path) -> Result<PathBuf> {
+    use std::io::Read;
+    let instances = instances_directory(home);
+    let selection = instances.join("current");
+    match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&selection)
+    {
+        Ok(file) => {
+            let metadata = file.metadata()?;
+            if !metadata.is_file()
+                || metadata.uid() != unsafe { libc::geteuid() }
+                || metadata.mode() & 0o077 != 0
+                || metadata.len() != 36
+            {
+                bail!("Invalid LLMRelay instance selection. Use --data-dir to select a folder.")
+            }
+            let mut name = String::new();
+            file.take(37).read_to_string(&mut name)?;
+            let id =
+                uuid::Uuid::parse_str(&name).context("Invalid LLMRelay instance identifier")?;
+            let path = instances.join(id.to_string());
+            validate_private_directory(&path)
+                .context("Selected LLMRelay instance is unavailable")?;
+            Ok(path)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let legacy = home.join("Library/Application Support/AgenticJira");
+            let default = instances.join("Default");
+            // Existing installations, sockets and recovery points are bound to their path.
+            Ok(if !default.try_exists()? && legacy.try_exists()? {
+                legacy
+            } else {
+                default
+            })
+        }
+        Err(error) => Err(error).context("Read LLMRelay instance selection"),
     }
 }
 

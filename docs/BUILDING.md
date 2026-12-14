@@ -12,7 +12,7 @@ Requirements:
 - Rust and Cargo 1.86.0.
 - Deno 2.9.5.
 - Python 3 for the installed-workflow validator exercised by the contract suite.
-- Xcode Command Line Tools, including Swift, for the macOS menu companion.
+- Xcode Command Line Tools with Swift and the macOS SDK for the native workspace.
 - Installed and authenticated Codex and/or Claude Code CLIs for the profiles you choose. Setup validates those selected profiles; an unrelated second CLI is not a requirement.
 
 Clone or copy this repository, then fetch the exact locked dependencies and verify the integrated source:
@@ -25,7 +25,9 @@ cd ..
 ./scripts/verify.sh
 ```
 
-`scripts/verify.sh` compiles the locked Rust application, runs the Rust causal cases, type-checks and tests the dashboard, and builds the frontend assets. On macOS it also builds the release executables, compiles the menu companion, checks its bundle and records the exact source, build configuration and artifact hashes. `build.rs` registers the complete Vite output in the executable; the server serves only those registered paths with fixed MIME types, loopback origin checks, and a restrictive content-security policy. Verification does not launch a provider or alter global provider configuration, install a login service, open the companion or request notification permission.
+`scripts/verify.sh` compiles the locked Rust application, runs the Rust causal cases, type-checks and tests the dashboard, and builds the frontend assets. On macOS it also builds the release executables and runs `scripts/build-macos-menu.sh` to compile the AppKit controller, native service client and all SwiftUI pages for macOS 12 or later. Keep its explicit Swift source list in sync when adding a page. It checks the foreground app metadata, executable identities and bundled CLI, then records the exact source, build configuration and artifact hashes in `.local/native-menu/verification.json`.
+
+`build.rs` registers the complete Vite output in the executable. The server serves only those registered paths with fixed MIME types, loopback origin checks, and a restrictive content-security policy. Verification does not launch a provider, change global provider configuration, install a login service, open the workspace or request notification permission.
 
 To create a local ZIP after verification:
 
@@ -198,6 +200,58 @@ The explicit foundation-only build override does not include the normal dashboar
 Its fallback page's legacy health probe does not declare protocol generation 1 and
 therefore reports a connection failure. Use the normal frontend build and matched
 package for dashboard operation; this limitation does not indicate a failed service.
+
+## Claude writer diagnostic
+
+Run `python3 scripts/claude_writer.py --preflight` to check the installed
+Claude Code 2.1.346 version, cmux connection, host build and ignored test.
+This makes no model call. Use your normal CLI sign-in.
+
+With authorization for one paid initial turn and one retained resume, run
+`python3 scripts/claude_writer.py --run-paid`. It repeats preflight, creates a
+disposable repository and opens **Claude writer · trust** in cmux. Review the
+repository shown there. This restricted CLI receives no model prompt or role
+credential and has no tools. It waits up to 30 minutes for interactive startup.
+Declining trust or timing out stops the run before any writer submission.
+
+After startup the helper stops Claude. The runner checks the session, worktree
+and executable, then automatically launches the writer in that **same**
+worktree. Each managed turn opens a separate cmux attachment and requires its
+own audited SessionStart. Inspect the hooks and one-time permission prompts.
+The runner sends no keystrokes and never retries. Each turn has up to ten
+minutes for startup, eight minutes for work (including tool approvals), and
+four minutes for cleanup. A safe final Stop without an authenticated report
+ends the test.
+
+The 2.1.346 diagnostic reads the matching local Claude session transcript
+after each turn to check the tools advertised to the model. The session ID,
+worktree, version and request timestamps must match. The evidence records
+the request count and tool names. Missing request records or an advertised
+MCP tool block further progress even if the writer never called that tool.
+
+For a standalone rehearsal, `python3 scripts/claude_writer.py --test-trust`
+only runs the preparation step. This uses a separate disposable repository.
+It cannot start a writer or carry trust over to another run.
+
+After the first turn, the test prints the deadline for manager review.
+Follow the current `operator-<epoch>.json` disposition contract within 120
+seconds. Resume requires an independently inspected first turn. Keep the
+private files under the printed `.local/claude-writer-*/` directory.
+
+Run `python3 scripts/claude_writer.py --check <path-to-writer-evidence.json>`
+for read-only diagnosis. It cross-checks each turn's startup hook, launch
+profile, policy binding and tool inventory. It also compares identities across
+turns and matches the final report to the resumed invocation and epoch.
+These consistency checks cannot authenticate an edited evidence file.
+
+The runner saves `result.json` and then
+`completion.json` beside the `native/` directory, including the Rust test
+exit code. The ignored Rust test deliberately fails while independent
+checks are outstanding. The paid command returns a nonzero exit code on
+test failure, even when the offline checks find the pair ready for review.
+The best result, `pending_independent_review`, still
+requires review of actual tool outcomes, model identity and native trust.
+Neither command enables a profile or queues an app task.
 
 ## Structured conversation qualification
 

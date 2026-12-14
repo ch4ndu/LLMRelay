@@ -30,7 +30,7 @@ export function AgyInstallationCheck() {
   return (
     <section aria-label="Google Antigravity">
       <h3>Google Antigravity (AGY)</h3>
-      <p>Check the installed CLI version and, on supported versions, whether AGY can use its saved CLI sign-in. You can save AGY role profiles. Each TRIP worktree role requires a published project verification. For a Single agent writer, use AGY 1.5.25 with gemini-4-neon-high, high effort and an isolated worktree. Verify and activate that profile in the project.</p>
+      <p>Check the installed CLI version and, on supported versions, whether AGY can use its saved CLI sign-in. AGY 1.5.30 also reports Gemini quota when available. You can save AGY role profiles. Each TRIP worktree role requires a published project verification. For a Single agent writer, use AGY 1.5.25 with gemini-4-neon-high, high effort and an isolated worktree. Verify and activate that profile in the project.</p>
       <button type="button" disabled={checking} onClick={() => void inspect()}>
         {checking ? "Checking AGY…" : "Check AGY status"}
       </button>
@@ -41,11 +41,23 @@ export function AgyInstallationCheck() {
           <p>Installed version <strong>{result.version}</strong>.</p>
           {result.sign_in === "unchecked" && <p>This version and platform have no verified sign-in check.</p>}
           {result.sign_in === "cli_available" && <p>CLI sign-in available. AGY accepted the account check.</p>}
+          {result.gemini_quota?.map(({ window, remaining_fraction, reset_time }) => (
+            <p key={window}>
+              Gemini {window === "weekly" ? "weekly" : "5-hour"} quota remaining{" "}
+              {remaining_fraction > 0 && remaining_fraction < 0.01 ? "less than 1%" : `${Math.floor(remaining_fraction * 100)}%`}.
+              {reset_time
+                ? <> Resets <time dateTime={reset_time}>{new Date(reset_time).toLocaleString()}</time>.</>
+                : " AGY did not report a reset time."}
+            </p>
+          ))}
+          {result.version === "1.5.30" && result.sign_in === "cli_available" && !result.gemini_quota?.length &&
+            <p>Gemini quota unavailable. Run <code>agy usage --json</code> in a terminal to check.</p>}
           {result.sign_in === "authentication_required" && <p>AGY requested authentication. Open <code>agy</code> in a terminal under the account running LLMRelay, complete sign-in there, then check again.</p>}
           {result.sign_in === "undetermined" && <p>LLMRelay could not confirm CLI sign-in. Check AGY in a terminal under the account running LLMRelay, then try again.</p>}
+          {result.runtime === "interactive_candidate" && <p>This version is available for TRIP project verification. Single agent writing is awaiting release review.</p>}
           {result.runtime === "unqualified"
             ? <p>This release has no verified AGY runtime for this version on this platform.</p>
-            : result.runtime === "interactive_role_tools_observed"
+            : result.runtime === "interactive_role_tools_observed" || result.runtime === "interactive_candidate"
             ? <p>For an interactive qualification session, open <code>/mcp</code> in the managed terminal. Close the panel and return keyboard control after the LLMRelay tools appear. Folder trust applies to the displayed workspace.</p>
             : <p>In the macOS read-only session test, AGY lost access to its saved sign-in when LLMRelay protected Keychain files. Workflow roles still need verification inside LLMRelay.</p>}
         </>}

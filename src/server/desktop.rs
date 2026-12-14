@@ -1,0 +1,410 @@
+use super::{
+    agy_startup, command_features, execute_command, execute_operation, knowledge_read_bytes,
+    knowledge_read_limit, knowledge_response, operation_features, parse_knowledge_body,
+    read_diagnostics, read_role_preparations, require_feature, require_knowledge_feature,
+    runtime_bindings_bytes, web_operation_response, ActivityQuery, KnowledgeCommand,
+    KnowledgeReadRequest, ModelCatalogQuery, OperationSource, StateSnapshot, WebOperation,
+};
+use crate::control::DesktopRequest;
+use crate::operations::Application;
+use crate::protocol;
+use crate::providers::codex_app_server::ConversationOperation;
+use crate::store::Store;
+use anyhow::Result;
+use axum::extract::Query;
+use axum::http::{StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::{de::DeserializeOwned, Serialize};
+use serde_json::{json, Value};
+
+// Native admission already holds the blocking permit. Never re-enter an HTTP handler here.
+pub(crate) fn dispatch(
+    app: &Application,
+    features: &[String],
+    request: DesktopRequest,
+) -> Response {
+    let response = match request.method.as_str() {
+        "GET" if request.body.is_null() => read(app, features, &request.path),
+        "POST" if request.body.is_object() => post_json(app, features, &request.path, request.body),
+        "GET" | "POST" => Err(invalid_request()),
+        _ => Err(error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "Unsupported desktop method",
+        )),
+    };
+    response.unwrap_or_else(|response| response)
+}
+
+fn error(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({"error":message}))).into_response()
+}
+
+fn invalid_request() -> Response {
+    error(
+        StatusCode::BAD_REQUEST,
+        "Invalid desktop request. Refresh and review the selection.",
+    )
+}
+
+fn unsupported() -> Response {
+    error(
+        StatusCode::NOT_FOUND,
+        "This action is unavailable in the desktop app.",
+    )
+}
+
+fn query<T: DeserializeOwned>(uri: &Uri) -> Result<T, Response> {
+    Query::<T>::try_from_uri(uri)
+        .map(|q| q.0)
+        .map_err(|_| invalid_request())
+}
+
+fn segment(encoded: &str) -> Result<String, Response> {
+    let mut bytes = encoded.bytes();
+    let mut decoded = Vec::with_capacity(encoded.len());
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let mut digit = || {
+                bytes
+                    .next()
+                    .and_then(|b| char::from(b).to_digit(16))
+                    .ok_or_else(invalid_request)
+            };
+            decoded.push((digit()? * 16 + digit()?) as u8);
+        } else {
+            decoded.push(byte);
+        }
+    }
+    let value = String::from_utf8(decoded).map_err(|_| invalid_request())?;
+    if matches!(value.as_str(), "" | "." | "..")
+        || value.contains(['/', '\\'])
+        || value.chars().any(char::is_control)
+    {
+        return Err(invalid_request());
+    }
+    Ok(value)
+}
+
+fn read_result<T: Serialize>(value: Result<T>, status: StatusCode) -> Response {
+    match value {
+        Ok(value) => Json(value).into_response(),
+        Err(cause) => error(status, &format!("{cause:#}")),
+    }
+}
+
+fn read(app: &Application, features: &[String], path: &str) -> Result<Response, Response> {
+    use crate::workflow;
+
+    if !path.starts_with("/api/") || path.contains('#') {
+        return Err(unsupported());
+    }
+    let uri: Uri = path.parse().map_err(|_| invalid_request())?;
+    let store = &app.store;
+    let boot = app.service_boot_id();
+    let parts: Vec<_> = uri
+        .path()
+        .strip_prefix("/api/")
+        .ok_or_else(unsupported)?
+        .splitn(7, '/')
+        .collect();
+    Ok(match parts.as_slice() {
+        ["state"] => read_result(
+            workflow::state(store).map(|state| StateSnapshot {
+                incarnation: boot.to_owned(),
+                state,
+            }),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        ["desktop-target"] => {
+            require_feature(features, protocol::DESKTOP_TARGET_FEATURE)?;
+            let activation = query(&uri)?;
+            match app.desktop_target(&activation) {
+                Ok(target) => Json(target).into_response(),
+                Err(_) => error(
+                    StatusCode::CONFLICT,
+                    "Attention could not be revalidated. Refresh and try again.",
+                ),
+            }
+        }
+        ["restart-preview"] => {
+            read_result(app.restart_preview(), StatusCode::INTERNAL_SERVER_ERROR)
+        }
+        ["model-catalog"] => {
+            let request: ModelCatalogQuery = query(&uri)?;
+            request.validate()?;
+            Json(crate::model_catalog::read(&request.provider)).into_response()
+        }
+        ["providers", "agy", "installation"] => {
+            Json(crate::providers::agy::inspect()).into_response()
+        }
+        ["providers", "agy", "sessions", session, epoch, "startup"] => {
+            agy_startup(app, &segment(session)?, &segment(epoch)?)
+        }
+        ["tasks", id, "content"] => read_result(
+            workflow::task_content(store, &segment(id)?),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        ["tasks", id, "role-preparations"] => read_result(
+            read_role_preparations(app, &segment(id)?),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        ["tasks", id, "guidance-reauthorization"] => read_result(
+            crate::trip::guidance_reauthorization_preview(store, &segment(id)?),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        ["tasks", id, "activity"] => {
+            require_feature(features, protocol::TASK_INTERACTIONS_FEATURE)?;
+            let request: ActivityQuery = query(&uri)?;
+            read_result(
+                workflow::task_activity(store, &segment(id)?, request.cursor.as_deref()),
+                StatusCode::CONFLICT,
+            )
+        }
+        ["history", "search"] => {
+            require_feature(features, protocol::HISTORY_INSIGHTS_FEATURE)?;
+            read_result(
+                workflow::history_search(store, query(&uri)?, boot),
+                StatusCode::CONFLICT,
+            )
+        }
+        ["history", "source"] => {
+            require_feature(features, protocol::HISTORY_INSIGHTS_FEATURE)?;
+            match workflow::historical_source(store, &query(&uri)?) {
+                Ok(None) => error(
+                    StatusCode::NOT_FOUND,
+                    "This exact historical source is unavailable. Refresh the search results.",
+                ),
+                result => read_result(result, StatusCode::CONFLICT),
+            }
+        }
+        ["history", "usage"] => {
+            require_feature(features, protocol::HISTORY_INSIGHTS_FEATURE)?;
+            read_result(
+                workflow::usage_comparisons(store, query(&uri)?, boot),
+                StatusCode::CONFLICT,
+            )
+        }
+        ["history", "comparisons"] => {
+            require_feature(features, protocol::WORKFLOW_COMPARISONS_FEATURE)?;
+            read_result(
+                crate::comparisons::workflow_comparisons(store, query(&uri)?, boot),
+                StatusCode::CONFLICT,
+            )
+        }
+        ["history", "comparisons", "evidence"] => {
+            require_feature(features, protocol::WORKFLOW_COMPARISONS_FEATURE)?;
+            read_result(
+                crate::comparisons::comparison_evidence(store, query(&uri)?, boot),
+                StatusCode::CONFLICT,
+            )
+        }
+        ["diagnostics"] => read_diagnostics(app)
+            .map_err(|cause| error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{cause:#}")))?,
+        ["diagnostics", "runtime-bindings"] => runtime_bindings_bytes(app)
+            .map(IntoResponse::into_response)
+            .map_err(|cause| error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{cause:#}")))?,
+        _ => return Err(unsupported()),
+    })
+}
+
+fn typed<T: DeserializeOwned>(body: Value) -> Result<T, Response> {
+    serde_json::from_value(body).map_err(|_| {
+        error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Review the request fields and try again.",
+        )
+    })
+}
+
+fn post_json(
+    app: &Application,
+    features: &[String],
+    path: &str,
+    body: Value,
+) -> Result<Response, Response> {
+    match path {
+        "/api/command" => {
+            let command = typed(body)?;
+            command_features(features, &command)?;
+            Ok(execute_command(app, &command))
+        }
+        "/api/operation" => operation(app, features, body),
+        "/api/permission-coverage" => {
+            require_feature(features, protocol::TASK_INTERACTIONS_FEATURE)?;
+            Ok(read_result(
+                crate::permissions::coverage_preview(&app.store, &typed(body)?),
+                StatusCode::CONFLICT,
+            ))
+        }
+        "/api/knowledge/read" | "/api/knowledge/preview" | "/api/knowledge/command" => {
+            require_knowledge_feature(features)?;
+            knowledge(&app.store, path, body)
+        }
+        _ => Err(unsupported()),
+    }
+}
+
+fn knowledge(store: &Store, path: &str, body: Value) -> Result<Response, Response> {
+    use crate::knowledge::{PREVIEW_REQUEST_BYTES, PREVIEW_RESPONSE_BYTES};
+
+    let bytes = serde_json::to_vec(&body).map_err(|_| invalid_request())?;
+    if bytes.len() > PREVIEW_REQUEST_BYTES {
+        return Err(error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Shorten the input or select fewer entries. Knowledge requests allow at most 32 KiB.",
+        ));
+    }
+    Ok(match path {
+        "/api/knowledge/read" => {
+            let request: KnowledgeReadRequest = parse_knowledge_body(&bytes)?;
+            let limit = knowledge_read_limit(&request.read);
+            let result = knowledge_read_bytes(store, &request.project_id, request.read, limit)
+                .map_err(|cause| (cause, false));
+            knowledge_response(limit, None, Ok(result))
+        }
+        "/api/knowledge/preview" => {
+            let request = parse_knowledge_body(&bytes)?;
+            let result = store
+                .knowledge_preview(&request)
+                .map_err(|cause| (cause, false))
+                .and_then(|value| serde_json::to_vec(&value).map_err(|cause| (cause.into(), true)));
+            knowledge_response(PREVIEW_RESPONSE_BYTES, None, Ok(result))
+        }
+        "/api/knowledge/command" => {
+            let request: KnowledgeCommand = parse_knowledge_body(&bytes)?;
+            let id = request.operation_id().to_owned();
+            knowledge_response(
+                PREVIEW_RESPONSE_BYTES,
+                Some(&id),
+                Ok(request.execute(store)),
+            )
+        }
+        _ => return Err(unsupported()),
+    })
+}
+
+fn operation(
+    app: &Application,
+    features: &[String],
+    mut body: Value,
+) -> Result<Response, Response> {
+    let fields = body.as_object_mut().ok_or_else(invalid_request)?;
+    let mut epoch = fields.remove("expected_epoch");
+    let mut candidate = fields.remove("expected_candidate_hash");
+    let mut generation = fields.remove("expected_generation_id");
+    let operation = typed(body)?;
+    let workflow_id = match &operation {
+        WebOperation::Workflow { command } => Some(command.operation_id()),
+        _ => None,
+    };
+    operation_features(features, &operation, workflow_id)?;
+    let source = match &operation {
+        WebOperation::RoleResume { .. } | WebOperation::CmuxView { .. } => match epoch.take() {
+            Some(Value::String(expected_epoch)) if !expected_epoch.trim().is_empty() => {
+                OperationSource::DesktopSession { expected_epoch }
+            }
+            _ => {
+                return Err(error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Select the exact session again.",
+                ));
+            }
+        },
+        WebOperation::Interrupt { .. }
+        | WebOperation::SchedulerRunOnce
+        | WebOperation::RoleDispatch { .. }
+        | WebOperation::GuidanceDeliver { .. }
+        | WebOperation::SwitchRoleFinish { .. }
+        | WebOperation::CapabilityRecordProof { .. }
+        | WebOperation::CapabilityRecordFunctionalProof { .. }
+        | WebOperation::CheckRun {
+            suite_name: Some(_),
+            ..
+        }
+        | WebOperation::Conversation {
+            operation: ConversationOperation::Interrupt { .. },
+        } => {
+            return Err(unsupported());
+        }
+        WebOperation::SnapshotFreeze {
+            attempt_id,
+            snapshot_kind,
+        } => {
+            if snapshot_kind != "checkpoint" {
+                return Err(unsupported());
+            }
+            match generation.take() {
+                Some(Value::String(expected_generation_id))
+                    if !attempt_id.trim().is_empty()
+                        && !expected_generation_id.trim().is_empty() =>
+                {
+                    OperationSource::DesktopCheckpoint {
+                        expected_generation_id,
+                    }
+                }
+                _ => {
+                    return Err(error(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "Select the exact implementer generation again.",
+                    ));
+                }
+            }
+        }
+        WebOperation::CheckRun { check_id, .. } => match candidate.take() {
+            Some(Value::String(expected_candidate_hash))
+                if !expected_candidate_hash.trim().is_empty()
+                    && check_id.as_ref().is_some_and(|id| !id.trim().is_empty()) =>
+            {
+                OperationSource::DesktopCheck {
+                    expected_candidate_hash,
+                }
+            }
+            _ => {
+                return Err(error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Select the exact check and candidate again.",
+                ));
+            }
+        },
+        WebOperation::Conversation { .. }
+        | WebOperation::RecipeScheduleExecutionPreview { .. }
+        | WebOperation::SnapshotVerify { .. }
+        | WebOperation::TripSetupDispatch { .. }
+        | WebOperation::RuntimeProbeLaunch { .. }
+        | WebOperation::RuntimeProbeResume { .. }
+        | WebOperation::SwitchRoleRequest { .. }
+        | WebOperation::RestartResume { .. }
+        | WebOperation::LegacyPreview { .. }
+        | WebOperation::LegacyImport { .. }
+        | WebOperation::Transcript { .. }
+        | WebOperation::CmuxSetKeyboardControl { .. }
+        | WebOperation::CmuxDiscardUnknown { .. }
+        | WebOperation::HistoryPage { .. }
+        | WebOperation::HistoryExportText { .. }
+        | WebOperation::HistoryPaneOpen { .. }
+        | WebOperation::HistoryPaneViews { .. }
+        | WebOperation::ProviderValidationPreview { .. }
+        | WebOperation::ProviderValidationStart { .. }
+        | WebOperation::ProviderValidationReconcile { .. }
+        | WebOperation::ProviderValidationInspect { .. }
+        | WebOperation::ProviderValidationCancel { .. }
+        | WebOperation::Workflow { .. } => OperationSource::Desktop,
+    };
+    if epoch.is_some() || candidate.is_some() || generation.is_some() {
+        return Err(invalid_request());
+    }
+    let checked = match &operation {
+        WebOperation::SwitchRoleRequest { operation_id, .. } => {
+            if operation_id.trim().is_empty() {
+                return Err(invalid_request());
+            }
+            Some(operation_id.as_str())
+        }
+        WebOperation::CheckRun { operation_id, .. } => Some(operation_id.as_str()),
+        _ => workflow_id.or_else(|| operation.checked_operation_id()),
+    }
+    .map(str::to_owned);
+    let result = execute_operation(app, app.service_boot_id(), operation, source);
+    Ok(web_operation_response(app, checked.as_deref(), Ok(result)))
+}

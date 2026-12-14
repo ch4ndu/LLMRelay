@@ -6,7 +6,7 @@ use crate::domain::{
 use crate::operations::Application;
 use crate::store::{HistoryPaneFinish, HistoryPaneReservation};
 use crate::transcript;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -629,6 +629,16 @@ pub fn view(
     operation_id: &str,
     session_id: &str,
 ) -> Result<CmuxViewOutcome> {
+    view_at_epoch(app, service_boot_id, operation_id, session_id, None)
+}
+
+pub(crate) fn view_at_epoch(
+    app: &Application,
+    service_boot_id: &str,
+    operation_id: &str,
+    session_id: &str,
+    expected_epoch: Option<&str>,
+) -> Result<CmuxViewOutcome> {
     uuid::Uuid::parse_str(operation_id).context("cmux view operation must be a UUID")?;
     uuid::Uuid::parse_str(session_id).context("cmux view session must be a UUID")?;
     if app.service_boot_id() != service_boot_id {
@@ -636,14 +646,16 @@ pub fn view(
             "cmux view service boot is not the current authenticated service"
         ));
     }
-    if let Some(outcome) =
-        app.store
-            .reserve_cmux_view_operation(operation_id, service_boot_id, session_id)?
-    {
+    if let Some(outcome) = app.store.reserve_cmux_view_at_epoch(
+        operation_id,
+        service_boot_id,
+        session_id,
+        expected_epoch,
+    )? {
         return Ok(outcome);
     }
 
-    let outcome = match view_fresh(app, service_boot_id, session_id, operation_id) {
+    let outcome = match view_fresh(app, service_boot_id, session_id, operation_id, expected_epoch) {
         Ok(outcome) => outcome,
         Err(error) => CmuxViewOutcome {
             state: "failed".to_owned(),
@@ -811,31 +823,28 @@ fn view_fresh(
     service_boot_id: &str,
     session_id: &str,
     operation_id: &str,
+    expected_epoch: Option<&str>,
 ) -> Result<CmuxViewOutcome> {
     let session = app.store.session_json(session_id)?;
-    if session["status"].as_str() != Some("running") {
-        return persistent_recorded_output(
-            app,
-            session_id,
-            session["transcript_epoch"]
-                .as_str()
-                .ok_or_else(|| anyhow!("session has no transcript epoch"))?,
-        );
+    let attachment = if session["status"].as_str() == Some("running") {
+        app.supervisor.establish_attachment(session_id).ok()
+    } else {
+        None
+    };
+    let epoch = match &attachment {
+        Some(binding) => binding.transcript_epoch.as_str(),
+        None => session["transcript_epoch"]
+            .as_str()
+            .ok_or_else(|| anyhow!("session has no transcript epoch"))?,
+    };
+    if expected_epoch.is_some_and(|expected| epoch != expected) {
+        bail!("Session output changed. Refresh and select the session again.")
     }
-    let binding = match app.supervisor.establish_attachment(session_id) {
-        Ok(binding) => binding,
-        Err(_) => {
-            return persistent_recorded_output(
-                app,
-                session_id,
-                session["transcript_epoch"]
-                    .as_str()
-                    .ok_or_else(|| anyhow!("session has no transcript epoch"))?,
-            )
-        }
+    let Some(binding) = attachment.as_ref() else {
+        return persistent_recorded_output(app, session_id, epoch);
     };
     if !app.automatic_cmux_routing_permitted() {
-        let manual = attachment_command(app, &binding, None, CmuxAttachmentMode::Watch)?;
+        let manual = attachment_command(app, binding, None, CmuxAttachmentMode::Watch)?;
         return Ok(CmuxViewOutcome {
             state: "failed".to_owned(),
             message: format!("Automatic cmux presentation has no current process proof. Pair this background instance from a cmux terminal with llmrelay service pair-cmux --data-dir <instance>, or start the foreground service there. Manual attachment: {manual}"),
@@ -852,7 +861,7 @@ fn view_fresh(
         .reserve_cmux_task_workspace(service_boot_id, task_id)?;
     let (surface, surface_created) =
         app.store
-            .reserve_cmux_session_surface(service_boot_id, &workspace.id, &binding)?;
+            .reserve_cmux_session_surface(service_boot_id, &workspace.id, binding)?;
 
     if workspace.state == "unknown" || surface.surface_state == "unknown" {
         return Ok(uncertain_surface_outcome(surface));
@@ -876,7 +885,7 @@ fn view_fresh(
             state: "failed".to_owned(),
             message: format!(
                 "cmux endpoint access or its persistent-routing contract is unavailable: {}. Pairing cannot override cmux endpoint policy. Manual attachment: {}",
-                bounded_detail(&error), attachment_command(app, &binding, None, CmuxAttachmentMode::Watch)?
+                bounded_detail(&error), attachment_command(app, binding, None, CmuxAttachmentMode::Watch)?
             ),
             retry_available: true,
             surface: Some(surface),
@@ -3334,6 +3343,52 @@ mod g14_tests {
 
         drop(surface_app);
         let _ = std::fs::remove_dir_all(surface_root);
+    }
+
+    #[test]
+    fn desktop_view_binds_the_receipt_and_refuses_a_replacement_attachment() -> Result<()> {
+        let (root, app) = cmux_test_application();
+        let first = seed_attachment(&app, "first");
+        let boot = app.service_boot_id();
+        let operation = uuid::Uuid::new_v4().to_string();
+        let session = &first.session_id;
+        let epoch = first.transcript_epoch.as_str();
+        app.store
+            .reserve_cmux_view_at_epoch(&operation, boot, session, Some(epoch))?;
+
+        let mut replacement = first.clone();
+        replacement.transcript_epoch = uuid::Uuid::new_v4().to_string();
+        app.store.lock()?.execute(
+            "UPDATE sessions SET transcript_epoch=?1 WHERE id=?2",
+            params![replacement.transcript_epoch, session],
+        )?;
+        app.supervisor
+            .install_synthetic_attachment_for_tests(replacement.clone())?;
+        let stale = view_fresh(&app, boot, session, &operation, Some(epoch)).unwrap_err();
+        assert!(stale.to_string().contains("Session output changed"));
+        let conflict = view_at_epoch(
+            &app,
+            boot,
+            &operation,
+            session,
+            Some(&replacement.transcript_epoch),
+        )
+        .unwrap_err();
+        assert!(conflict.to_string().contains("different input"));
+        assert_eq!(
+            view_at_epoch(&app, boot, &operation, session, Some(epoch))?.state,
+            "pending"
+        );
+        assert_eq!(
+            app.store
+                .lock()?
+                .query_row("SELECT count(*) FROM cmux_session_surfaces", [], |r| r
+                    .get::<_, i64>(0),)?,
+            0
+        );
+        std::fs::remove_dir(&app.paths.socket_dir)?;
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

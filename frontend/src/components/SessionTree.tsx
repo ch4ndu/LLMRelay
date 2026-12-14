@@ -40,7 +40,7 @@ const agyStartupMessages: Record<string, string> = {
   waiting_for_native_turn: "Keyboard control returned. LLMRelay is waiting for AGY to confirm the reserved conversation.",
   task_released: "AGY confirmed the conversation. LLMRelay released the task to its native hook.",
   task_accepted: "AGY started a model invocation with the exact task that LLMRelay released.",
-  native_turn_error: "AGY reported that its latest turn ended with an error. The session is still open. Choose View output to see AGY’s message and any quota reset time.",
+  native_turn_error: "AGY reported that its latest turn ended with an error. The session is still open. Choose View output to see AGY’s message. For current Gemini limits and reset times, choose Check AGY status in Providers. Check completed work before resuming.",
   conversation_mismatch: "AGY reported a different conversation, workspace, or model. Inspect the terminal before continuing.",
   exited_before_task_release: "AGY exited before LLMRelay released the task in this invocation.",
   exited_after_task_release: "AGY exited after LLMRelay released the task in this invocation.",

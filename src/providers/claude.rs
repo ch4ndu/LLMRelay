@@ -10,9 +10,13 @@ pub const CREDENTIAL_CONTRACT_REVISION: &str = "llmrelay-local-credential-v1";
 pub const EXACT_CLAUDE_VERSION: &str = "2.1.289 (Claude Code)";
 pub(crate) const CURRENT_SINGLE_AGENT_VERSION: &str = "2.1.325 (Claude Code)";
 pub(crate) const WRITER_VERSION_328: &str = "2.1.328 (Claude Code)";
+pub(crate) const WRITER_VERSION_346: &str = "2.1.346 (Claude Code)";
 
 pub(crate) fn uses_isolated_writer_policy(version: &str) -> bool {
-    matches!(version, CURRENT_SINGLE_AGENT_VERSION | WRITER_VERSION_328)
+    matches!(
+        version,
+        CURRENT_SINGLE_AGENT_VERSION | WRITER_VERSION_328 | WRITER_VERSION_346
+    )
 }
 
 pub(crate) const CURRENT_SINGLE_AGENT_MODEL: &str = "claude-opus-5-5";
@@ -392,12 +396,8 @@ fn single_agent_revision_and_write_denials<'a>(
         crate::provider_compatibility::PolicyMode::SingleAgentWriter,
     )
     .map_err(|()| anyhow::anyhow!("No exact Claude Single agent writer native policy"))?;
+    super::require_writer_selection(Provider::Claude, version, request.model, request.effort)?;
     if uses_isolated_writer_policy(version) {
-        if request.model != CURRENT_SINGLE_AGENT_MODEL
-            || request.effort != CURRENT_SINGLE_AGENT_EFFORT
-        {
-            bail!("{version} requires claude-opus-5-5 with high effort")
-        }
         if request.checkout_scope.is_some() {
             bail!("{version} requires an isolated worktree; Main checkout is not qualified")
         }
@@ -431,13 +431,23 @@ pub(crate) fn single_agent_native(
     let (policy_revision, write_denials) =
         single_agent_revision_and_write_denials(&version, request, &scope)?;
     let canonical_role_socket = canonical_role_socket(request.role_socket)?;
-    let settings_argument = native_sandbox_settings_argument(
+    let mut settings_argument = native_sandbox_settings_argument(
         &request.assets.claude_implementer_settings,
         &canonical_role_socket,
         &scope.denied_roots,
         write_denials,
         Some(&scope),
     )?;
+    let mut settings_identity: serde_json::Value = serde_json::from_str(&settings_argument)?;
+    if version == WRITER_VERSION_346 {
+        let mut settings = settings_identity.clone();
+        bind_writer_guard(
+            &mut settings,
+            scope.worktree.to_str().context("Non-UTF8 worktree")?,
+        )?;
+        settings_argument = serde_json::to_string(&settings)?;
+        bind_writer_guard(&mut settings_identity, "<worktree>")?;
+    }
     let channel = request.executable_path.display();
     let relative = scope
         .worktree
@@ -513,7 +523,6 @@ pub(crate) fn single_agent_native(
         .map(|rule| rule.replace(&worktree, "<worktree>"))
         .collect::<Vec<_>>();
     // Only the per-run worktree grant varies; denied roots remain scope-bound.
-    let mut settings_identity: serde_json::Value = serde_json::from_str(&settings_argument)?;
     *settings_identity
         .pointer_mut("/sandbox/filesystem/allowRead/0")
         .context("Claude Single agent settings lack the current worktree read grant")? =
@@ -561,6 +570,77 @@ pub(crate) fn single_agent_native(
             &request.assets.claude_implementer_revision_hash
         ),
     })
+}
+
+fn bind_writer_guard(settings: &mut serde_json::Value, root: &str) -> Result<()> {
+    // 2.1.346 advertises the bundled chart tool even with --strict-mcp-config.
+    // Keep this launch-local, and deny MCP tools from other sources as well.
+    settings["enabledPlugins"]["cc-plugin-easel@builtin"] = false.into();
+    settings
+        .pointer_mut("/permissions/deny")
+        .and_then(serde_json::Value::as_array_mut)
+        .context("Claude writer requires the generated tool deny list")?
+        .push("mcp__*".into());
+    let hook = settings
+        .pointer_mut("/hooks/PreToolUse/0/hooks/0")
+        .context("Claude writer requires the generated PreToolUse hook")?;
+    let command = hook["command"]
+        .as_str()
+        .context("Missing PreToolUse command")?;
+    hook["command"] = format!("{command} --writer-root {}", super::shell_quote(root)).into();
+    // Leave time to emit a denial even if the two-second audit bridge times out.
+    hook["timeout"] = 5.into();
+    Ok(())
+}
+
+/// Extra restriction for Claude's in-process tools. Bash retains its native sandbox.
+/// This never grants a tool permission. The root comes from the generated hook.
+pub(crate) fn writer_tool_in_scope(root: &Path, payload: &serde_json::Value) -> bool {
+    use std::path::Component;
+    let input = &payload["tool_input"];
+    let tool = payload["tool_name"].as_str();
+    let path = match tool {
+        Some("Bash") => return true,
+        Some("Read" | "Edit" | "Write") => input["file_path"].as_str(),
+        Some("Glob" | "Grep") => {
+            let pattern = if tool == Some("Glob") {
+                &input["pattern"]
+            } else {
+                &input["glob"]
+            };
+            if pattern
+                .as_str()
+                .is_some_and(|p| Path::new(p).is_absolute() || p.contains(".."))
+            {
+                return false;
+            }
+            input.get("path").map_or(Some("."), |p| p.as_str())
+        }
+        _ => return false,
+    };
+    let Some(path) = path.filter(|p| !p.is_empty() && !p.starts_with('~')) else {
+        return false;
+    };
+    if !root.is_absolute() || root.canonicalize().as_deref().ok() != Some(root) {
+        return false;
+    }
+    let path = Path::new(path);
+    if path.is_relative() && payload["cwd"].as_str().map(Path::new) != Some(root) {
+        return false;
+    }
+    let target = root.join(path);
+    if !target.starts_with(root) || target.components().any(|c| c == Component::ParentDir) {
+        return false;
+    }
+    match target.symlink_metadata() {
+        Ok(_) => target
+            .canonicalize()
+            .is_ok_and(|resolved| resolved.starts_with(root)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && tool == Some("Write") => target
+            .parent()
+            .is_some_and(|dir| dir.canonicalize().is_ok_and(|p| p.starts_with(root))),
+        _ => false,
+    }
 }
 
 fn native_sandbox_settings_argument(
@@ -1234,6 +1314,60 @@ pub(crate) fn literal_guidance_submission(
 mod tests {
     use super::*;
 
+    #[test]
+    fn guarded_writer_limits_builtin_tools_to_the_bound_worktree() {
+        use serde_json::json;
+        let base = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&base).unwrap();
+        let base = base.canonicalize().unwrap();
+        let root = base.join("assigned writer's tree");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("owned"), "inside").unwrap();
+        std::fs::write(base.join("protected"), "outside").unwrap();
+        std::os::unix::fs::symlink(&base, root.join("link")).unwrap();
+        let check = |tool: &str, input| {
+            writer_tool_in_scope(
+                &root,
+                &json!({"cwd":root,"tool_name":tool,"tool_input":input}),
+            )
+        };
+        assert!(check("Read", json!({"file_path":root.join("owned")})));
+        assert!(check("Write", json!({"file_path":"new"})));
+        assert!(check("Grep", json!({"pattern":"example"})));
+        for path in [
+            base.join("protected"),
+            root.join("../protected"),
+            root.join("link/protected"),
+        ] {
+            for tool in ["Read", "Edit", "Write"] {
+                assert!(!check(tool, json!({"file_path":path})));
+            }
+            assert!(!check("Grep", json!({"path":path})));
+        }
+        assert!(!check("Glob", json!({"pattern":"../*"})));
+        assert!(!check("Write", json!({"file_path":"link/new"})));
+        assert!(!check("Read", json!({})));
+        assert!(!check("mcp__easel__chart", json!({})));
+        let mut settings = json!({
+            "permissions":{"deny":["WebFetch"]},
+            "hooks":{"PreToolUse":[{"hooks":[{"command":"runner --event PreToolUse"}]}]}
+        });
+        bind_writer_guard(&mut settings, root.to_str().unwrap()).unwrap();
+        assert_eq!(settings["enabledPlugins"]["cc-plugin-easel@builtin"], false);
+        assert_eq!(
+            settings["permissions"]["deny"],
+            json!(["WebFetch", "mcp__*"])
+        );
+        assert_eq!(
+            settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            format!(
+                "runner --event PreToolUse --writer-root {}",
+                super::super::shell_quote(root.to_str().unwrap())
+            )
+        );
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
     fn literal_guidance_binding() -> crate::provider_compatibility::AuthorityBinding {
         crate::provider_compatibility::AuthorityBinding {
             synthetic_origin: false,
@@ -1560,6 +1694,10 @@ mod tests {
             single_agent_revision_and_write_denials(CURRENT_SINGLE_AGENT_VERSION, &request, &scope)
                 .unwrap();
         assert_eq!(revision, "claude-single-agent-writer-v3");
+        assert_eq!(
+            single_agent_revision_and_write_denials(WRITER_VERSION_346, &request, &scope).unwrap(),
+            ("claude-single-agent-writer-v5", write_denials)
+        );
         assert_eq!(write_denials, Some(expected_roots.as_slice()));
         assert_eq!(
             single_agent_revision_and_write_denials(WRITER_VERSION_328, &request, &scope).unwrap(),
@@ -1617,7 +1755,11 @@ mod tests {
             request.model = model;
             request.effort = effort;
             request.checkout_scope = main.then_some(&main_scope);
-            for version in [CURRENT_SINGLE_AGENT_VERSION, WRITER_VERSION_328] {
+            for version in [
+                CURRENT_SINGLE_AGENT_VERSION,
+                WRITER_VERSION_328,
+                WRITER_VERSION_346,
+            ] {
                 assert!(
                     single_agent_revision_and_write_denials(version, &request, &scope).is_err()
                 );

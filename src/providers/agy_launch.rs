@@ -217,7 +217,7 @@ pub(crate) fn require_candidate(id: &crate::domain::CapabilityIdentity) -> Resul
     let args = ["--sandbox", "--model", &id.model, "--effort", &id.effort];
     ensure!(
         cfg!(target_os = "macos")
-            && id.executable_version == agy::INTERACTIVE_VERSION
+            && agy::supports_interactive(&id.executable_version)
             && id.hook_revision == "llmrelay-agy-hook-v1"
             && id.environment_contract == ["TMPDIR"]
             && id.effective_argv == args
@@ -250,9 +250,10 @@ pub(crate) fn prepare(
     uuid::Uuid::parse_str(session_id)?;
     uuid::Uuid::parse_str(epoch)?;
     ensure!(
-        launch.executable.canonicalize()? == launch.executable
+        agy::supports_interactive(launch.executable_version)
+            && launch.executable.canonicalize()? == launch.executable
             && super::provider_executable_version(crate::domain::Provider::Agy, launch.executable)?
-                == agy::INTERACTIVE_VERSION,
+                == launch.executable_version,
         "AGY changed after role preparation"
     );
     let env = |key: &str| {
@@ -293,7 +294,12 @@ pub(crate) fn prepare(
     directory(&scratch)?;
     let native_id = match prior_native {
         Some(id) => uuid::Uuid::parse_str(id)?.to_string(),
-        None => agy::reserve_conversation(launch.executable, &workspace, &scratch)?,
+        None => agy::reserve_conversation(
+            launch.executable_version,
+            launch.executable,
+            &workspace,
+            &scratch,
+        )?,
     };
     let db = home
         .join(".gemini/antigravity-cli/conversations")

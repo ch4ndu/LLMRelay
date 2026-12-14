@@ -14,10 +14,29 @@ pub const HISTORY_INSIGHTS_FEATURE: &str = "history_insights_v1";
 pub const MULTI_WORKFLOW_FEATURE: &str = "multi_workflow_v1";
 pub const SINGLE_AGENT_PRESETS_FEATURE: &str = "single_agent_presets_v1";
 pub const NATIVE_COMPANION_FEATURE: &str = "native_companion_v1";
+pub(crate) const DESKTOP_FEATURE: &str = "native_desktop_v1";
 pub const DESKTOP_TARGET_FEATURE: &str = "desktop_target_v1";
 pub const CONVERSATION_FEATURE: &str = "conversation_v1";
 pub const SCHEDULE_OCCURRENCE_STOP_INTENT_FEATURE: &str = "schedule_occurrence_stop_intent_v1";
 pub const SCHEDULE_EXECUTION_AUTHORIZATION_FEATURE: &str = "schedule_execution_authorization_v1";
+
+pub(crate) const DESKTOP_FEATURES: &[&str] = &[
+    "control_requests_v1",
+    NATIVE_COMPANION_FEATURE,
+    DESKTOP_FEATURE,
+    DESKTOP_TARGET_FEATURE,
+    HISTORY_VIEW_FEATURE,
+    PROVIDER_VALIDATION_FEATURE,
+    MULTI_WORKFLOW_FEATURE,
+    SINGLE_AGENT_PRESETS_FEATURE,
+    TASK_INTERACTIONS_FEATURE,
+    HISTORY_INSIGHTS_FEATURE,
+    WORKFLOW_COMPARISONS_FEATURE,
+    CONVERSATION_FEATURE,
+    SCHEDULE_EXECUTION_AUTHORIZATION_FEATURE,
+    SCHEDULE_OCCURRENCE_STOP_INTENT_FEATURE,
+    crate::knowledge::TASK_KNOWLEDGE_FEATURE,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -61,6 +80,18 @@ pub struct Declaration {
     pub generation: u32,
     pub client_kind: ClientKind,
     pub required_features: Vec<String>,
+}
+
+impl Declaration {
+    pub(crate) fn supported_features(&self) -> &'static [&'static str] {
+        if self.client_kind == ClientKind::HumanCli
+            && self.required_features.iter().any(|f| f == DESKTOP_FEATURE)
+        {
+            DESKTOP_FEATURES
+        } else {
+            self.client_kind.features()
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -128,10 +159,12 @@ pub fn validate(value: &Declaration, expected_kind: ClientKind) -> Result<(), Pr
             Some(value.generation),
         ));
     }
+    let supported = value.supported_features();
     if value.required_features.len() > 16
-        || value.required_features.iter().any(|feature| {
-            feature.len() > 64 || !expected_kind.features().contains(&feature.as_str())
-        })
+        || value
+            .required_features
+            .iter()
+            .any(|feature| feature.len() > 64 || !supported.contains(&feature.as_str()))
     {
         return Err(ProtocolError::new(
             "missing_required_feature",

@@ -1,5 +1,6 @@
 use crate::{
     domain::same_process_start,
+    operations::CheckedOperationRefused,
     snapshot::SnapshotManifest,
     store::{
         browser_launch_receipt_in, reserve_browser_launch_receipt_in, BrowserLaunchReceipt,
@@ -112,6 +113,13 @@ fn browser_check_run_result(result: BrowserCheckRun) -> Result<serde_json::Value
     match result {
         BrowserCheckRun::Started(result) | BrowserCheckRun::Existing(result) => Ok(result),
     }
+}
+
+fn running_check_result(id: &str, attempt: &str, candidate: &str) -> serde_json::Value {
+    serde_json::json!({
+        "check_id":id,"attempt_id":attempt,"candidate_hash":candidate,
+        "state":"running","browser_wait":"reservation_and_spawn_only",
+    })
 }
 
 #[derive(Clone)]
@@ -411,6 +419,95 @@ enum BrowserCheckRun {
     Existing(serde_json::Value),
 }
 
+#[derive(Clone, Copy)]
+struct CheckLaunchReceipt<'a> {
+    launch: BrowserLaunchReceipt<'a>,
+    attempt_id: &'a str,
+    expected_candidate_hash: Option<&'a str>,
+}
+
+impl CheckLaunchReceipt<'_> {
+    fn finalize_started(
+        self,
+        store: &Store,
+        result: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let result = self.bind_success(store, result)?;
+        store.finalize_browser_launch_receipt(
+            self.launch.operation_id,
+            self.launch.operation_kind,
+            self.launch.input_hash,
+            Some(result.clone()),
+            None,
+        )?;
+        Ok(result)
+    }
+
+    fn bind_success(
+        self,
+        store: &Store,
+        mut result: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let Some(candidate) = self.expected_candidate_hash else {
+            return Ok(result);
+        };
+        let run_id = result["check_id"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| anyhow!("The check receipt has no run ID"))?;
+        let receipt = self.launch;
+        // Older native results lack operation and selection IDs. The reservation binds both.
+        let bound: bool = store.lock()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM audit_events
+             WHERE operation_id=?1 AND event_code='browser.launch.reserved'
+               AND json_extract(detail_json,'$.operation_kind')='check_run'
+               AND json_extract(detail_json,'$.input_hash')=?2
+               AND json_extract(detail_json,'$.authority.check_run_id')=?3
+               AND json_extract(detail_json,'$.authority.check_id')=?4
+               AND json_extract(detail_json,'$.authority.attempt_id')=?5
+               AND json_extract(detail_json,'$.authority.candidate_hash')=?6)",
+            params![
+                receipt.operation_id,
+                receipt.input_hash,
+                run_id,
+                receipt.entity_id,
+                self.attempt_id,
+                candidate,
+            ],
+            |row| row.get(0),
+        )?;
+        if !bound
+            || result["attempt_id"] != self.attempt_id
+            || result["candidate_hash"] != candidate
+            || result
+                .get("operation_id")
+                .is_some_and(|id| id.as_str() != Some(receipt.operation_id))
+            || result
+                .get("selected_check_id")
+                .is_some_and(|id| id.as_str() != Some(receipt.entity_id))
+        {
+            bail!("The check result does not match its reservation")
+        }
+        result["operation_id"] = receipt.operation_id.into();
+        result["selected_check_id"] = receipt.entity_id.into();
+        Ok(result)
+    }
+
+    fn require_candidate(self, connection: &rusqlite::Connection, attempt: &str) -> Result<()> {
+        if let Some(expected) = self.expected_candidate_hash {
+            let current: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM attempts WHERE id=?1 AND candidate_hash=?2)",
+                params![attempt, expected],
+                |row| row.get(0),
+            )?;
+            if !current {
+                bail!("The check candidate changed. Refresh and review the candidate again.")
+            }
+        }
+        Ok(())
+    }
+}
+
 enum CheckReservation {
     Reserved {
         workspace: String,
@@ -446,9 +543,26 @@ impl CheckService {
         attempt: &str,
         check_id: &str,
     ) -> Result<serde_json::Value> {
-        let request_hash = crate::store::json_hash(&serde_json::json!({
+        self.run_selected_with_receipt(operation_id, attempt, check_id, None)
+    }
+
+    pub(crate) fn run_selected_with_receipt(
+        &self,
+        operation_id: &str,
+        attempt: &str,
+        check_id: &str,
+        expected_candidate_hash: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let mut input = serde_json::json!({
             "attempt_id":attempt,"check_id":check_id,
-        }))?;
+        });
+        if let Some(hash) = expected_candidate_hash {
+            if hash.trim().is_empty() {
+                bail!("expected_candidate_hash is required")
+            }
+            input["expected_candidate_hash"] = hash.into();
+        }
+        let request_hash = crate::store::json_hash(&input)?;
         if operation_id.trim().is_empty() {
             bail!("operation_id is required")
         }
@@ -458,25 +572,21 @@ impl CheckService {
             input_hash: &request_hash,
             entity_id: check_id,
         };
+        let request = CheckLaunchReceipt {
+            launch: receipt,
+            attempt_id: attempt,
+            expected_candidate_hash,
+        };
         if let Some(existing) =
             self.store
                 .browser_launch_receipt(operation_id, "check_run", &request_hash)?
         {
-            return self.replay_browser_check_receipt(receipt, existing);
+            return self.replay_browser_check_receipt(request, existing);
         }
-        match self.run_selected_inner(attempt, check_id, true, Some(receipt)) {
-            Ok(BrowserCheckRun::Started(result)) => {
-                self.store.finalize_browser_launch_receipt(
-                    receipt.operation_id,
-                    receipt.operation_kind,
-                    receipt.input_hash,
-                    Some(result.clone()),
-                    None,
-                )?;
-                Ok(result)
-            }
+        match self.run_selected_inner(attempt, check_id, true, Some(request)) {
+            Ok(BrowserCheckRun::Started(result)) => request.finalize_started(&self.store, result),
             Ok(BrowserCheckRun::Existing(existing)) => {
-                self.replay_browser_check_receipt(receipt, existing)
+                self.replay_browser_check_receipt(request, existing)
             }
             Err(error) => {
                 match self.store.browser_launch_receipt(
@@ -488,6 +598,9 @@ impl CheckService {
                         if existing.get("state").and_then(serde_json::Value::as_str)
                             == Some("reserved") =>
                     {
+                        if expected_candidate_hash.is_some() {
+                            return Err(error);
+                        }
                         self.store.finalize_browser_launch_receipt(
                             receipt.operation_id,
                             receipt.operation_kind,
@@ -497,7 +610,7 @@ impl CheckService {
                         )?;
                         Err(error)
                     }
-                    Some(existing) => self.replay_browser_check_receipt(receipt, existing),
+                    Some(existing) => self.replay_browser_check_receipt(request, existing),
                     None => {
                         self.store.reject_browser_launch_without_reservation(
                             receipt.operation_id,
@@ -506,6 +619,9 @@ impl CheckService {
                             receipt.entity_id,
                             &format!("{error:#}"),
                         )?;
+                        if expected_candidate_hash.is_some() {
+                            return self.desktop_preflight_result(request, error);
+                        }
                         Err(error)
                     }
                 }
@@ -513,12 +629,39 @@ impl CheckService {
         }
     }
 
+    fn desktop_preflight_result(
+        &self,
+        request: CheckLaunchReceipt<'_>,
+        error: anyhow::Error,
+    ) -> Result<serde_json::Value> {
+        // A concurrent reservation can win the ID before the rejection write.
+        let receipt = request.launch;
+        let existing = self
+            .store
+            .browser_launch_receipt(
+                receipt.operation_id,
+                receipt.operation_kind,
+                receipt.input_hash,
+            )?
+            .ok_or_else(|| anyhow!("check receipt is missing"))?;
+        let result = self.replay_browser_check_receipt(request, existing)?;
+        if result["state"] == "rejected" && result["proven_nondelivery"] == true {
+            return Err(CheckedOperationRefused::from_terminal_receipt(
+                receipt.operation_id,
+                error,
+            )
+            .into());
+        }
+        Ok(result)
+    }
+
     fn replay_browser_check_receipt(
         &self,
-        request: BrowserLaunchReceipt<'_>,
+        request: CheckLaunchReceipt<'_>,
         mut existing: serde_json::Value,
     ) -> Result<serde_json::Value> {
         if existing["state"].as_str() == Some("rejected") {
+            let receipt = request.launch;
             let proven_nondelivery = existing["proven_nondelivery"].as_bool() == Some(true)
                 || self.store.lock()?.query_row(
                     "SELECT COALESCE(json_extract(detail_json,'$.authority.preflight_rejected'),0)
@@ -526,11 +669,13 @@ impl CheckService {
                        AND json_extract(detail_json,'$.operation_kind')=?2
                        AND json_extract(detail_json,'$.input_hash')=?3
                      ORDER BY rowid DESC LIMIT 1",
-                    params![request.operation_id, request.operation_kind, request.input_hash],
+                    params![receipt.operation_id, receipt.operation_kind, receipt.input_hash],
                     |row| row.get::<_, bool>(0),
                 ).optional()?.unwrap_or(false);
-            existing["operation_id"] = request.operation_id.into();
+            existing["operation_id"] = receipt.operation_id.into();
             existing["proven_nondelivery"] = proven_nondelivery.into();
+        } else if existing["state"] != "reserved" {
+            return request.bind_success(&self.store, existing);
         }
         Ok(existing)
     }
@@ -540,7 +685,7 @@ impl CheckService {
         attempt: &str,
         check_id: &str,
         background: bool,
-        browser_receipt: Option<BrowserLaunchReceipt<'_>>,
+        browser_receipt: Option<CheckLaunchReceipt<'_>>,
     ) -> Result<BrowserCheckRun> {
         self.store
             .require_execution_unheld("selected check execution")?;
@@ -558,6 +703,9 @@ impl CheckService {
             relevant,
         ) = {
             let connection = self.store.lock()?;
+            if let Some(receipt) = browser_receipt {
+                receipt.require_candidate(&connection, attempt)?;
+            }
             crate::trip::require_attempt_ready(&connection, attempt, None)?;
             connection.query_row(
                 "SELECT w.path,a.candidate_hash,a.selected_checks_revision,c.command_kind,c.executable,c.arguments_json,c.shell_command,c.cwd,c.timeout_seconds,c.acceptance_rows_json,c.relevant_inputs_json
@@ -886,7 +1034,7 @@ impl CheckService {
         spec: &CheckSpec,
         selected: Option<SelectedCheckBinding>,
         background: bool,
-        browser_receipt: Option<BrowserLaunchReceipt<'_>>,
+        browser_receipt: Option<CheckLaunchReceipt<'_>>,
     ) -> Result<BrowserCheckRun> {
         let schedule_limit = selected
             .as_ref()
@@ -1186,10 +1334,9 @@ impl CheckService {
                     )
                     .map(BrowserCheckRun::Started);
             }
-            return Ok(BrowserCheckRun::Started(serde_json::json!({
-                "check_id":id,"attempt_id":attempt,"candidate_hash":candidate,
-                "state":"running","browser_wait":"reservation_and_spawn_only",
-            })));
+            return Ok(BrowserCheckRun::Started(running_check_result(
+                &id, attempt, &candidate,
+            )));
         }
         self.complete_running_check(
             id,
@@ -1559,11 +1706,12 @@ impl CheckService {
         spec: &CheckSpec,
         id: &str,
         selected: Option<&SelectedCheckBinding>,
-        browser_receipt: Option<BrowserLaunchReceipt<'_>>,
+        browser_receipt: Option<CheckLaunchReceipt<'_>>,
     ) -> Result<CheckReservation> {
         let mut connection = self.store.lock()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(receipt) = browser_receipt {
+        if let Some(request) = browser_receipt {
+            let receipt = request.launch;
             if let Some(existing) = browser_launch_receipt_in(
                 &tx,
                 receipt.operation_id,
@@ -1572,6 +1720,7 @@ impl CheckService {
             )? {
                 return Ok(CheckReservation::Existing(existing));
             }
+            request.require_candidate(&tx, attempt)?;
         }
         if let Some(limit) = selected.and_then(|value| value.schedule_limit.as_ref()) {
             self.require_schedule_check_in(&tx, limit, true)?;
@@ -1757,7 +1906,7 @@ impl CheckService {
                 }
             }
         }
-        if let Some(receipt) = browser_receipt {
+        if let Some(request) = browser_receipt {
             let selected_authority = selected.map(|selected| match &selected.authority {
                 SelectedCheckAuthority::Exact(id) => serde_json::json!({
                     "kind":"exact",
@@ -1795,7 +1944,7 @@ impl CheckService {
             });
             match reserve_browser_launch_receipt_in(
                 &tx,
-                receipt,
+                request.launch,
                 authority,
                 &Utc::now().to_rfc3339(),
             )? {
@@ -4557,6 +4706,124 @@ mod tests {
         );
         assert_eq!(status.signal(), Some(libc::SIGKILL));
         assert!(format!("{:#}", completion.unwrap_err()).contains("batch rejected"));
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_check_reservation_rechecks_the_reviewed_candidate() -> Result<()> {
+        let (root, _cleanup) = temp_root("desktop-check-candidate");
+        let (store, service) = seeded_service(&root, "seed-check");
+        let request = CheckLaunchReceipt {
+            launch: BrowserLaunchReceipt {
+                operation_id: "reviewed-check",
+                operation_kind: "check_run",
+                input_hash: "input",
+                entity_id: "selected",
+            },
+            attempt_id: "a",
+            expected_candidate_hash: Some("reviewed"),
+        };
+        {
+            let connection = store.lock()?;
+            connection.execute(
+                "UPDATE attempts SET candidate_hash='reviewed' WHERE id='a'",
+                [],
+            )?;
+            request.require_candidate(&connection, "a")?;
+            connection.execute(
+                "UPDATE attempts SET candidate_hash='changed' WHERE id='a'",
+                [],
+            )?;
+        }
+        let spec = serde_json::from_value(serde_json::json!({"executable":"/usr/bin/true"}))?;
+        let Err(error) = service.reserve("a", "selected", &spec, "new", None, Some(request)) else {
+            bail!("a replacement candidate was accepted")
+        };
+        assert!(error.to_string().contains("candidate changed"));
+        assert!(store
+            .browser_launch_receipt("reviewed-check", "check_run", "input")?
+            .is_none());
+        assert_eq!(
+            store.lock()?.query_row(
+                "SELECT count(*) FROM check_runs WHERE id='new'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )?,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_check_success_binds_selection_and_run_on_exact_replay() -> Result<()> {
+        let (root, _cleanup) = temp_root("desktop-check-success");
+        let (store, service) = seeded_service(&root, "seed-check");
+        let mut previous = None;
+        for (operation, selected, run) in [("one", "lint", "run-1"), ("two", "unit", "run-2")] {
+            let hash = crate::store::json_hash(&serde_json::json!({
+                "attempt_id":"a","check_id":selected,"expected_candidate_hash":"candidate"
+            }))?;
+            let request = CheckLaunchReceipt {
+                launch: BrowserLaunchReceipt {
+                    operation_id: operation,
+                    operation_kind: "check_run",
+                    input_hash: &hash,
+                    entity_id: selected,
+                },
+                attempt_id: "a",
+                expected_candidate_hash: Some("candidate"),
+            };
+            {
+                let mut connection = store.lock()?;
+                let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                reserve_browser_launch_receipt_in(
+                    &tx,
+                    request.launch,
+                    serde_json::json!({
+                        "attempt_id":"a","candidate_hash":"candidate",
+                        "check_id":selected,"check_run_id":run
+                    }),
+                    &Utc::now().to_rfc3339(),
+                )?;
+                tx.commit()?;
+            }
+            let raw = running_check_result(run, "a", "candidate");
+            assert!(raw.get("operation_id").is_none());
+            assert!(raw.get("selected_check_id").is_none());
+            let fresh = request.finalize_started(&store, raw.clone())?;
+            assert_eq!(fresh["operation_id"], operation);
+            assert_eq!(fresh["selected_check_id"], selected);
+            assert_eq!(fresh["check_id"], run);
+            assert_eq!(fresh["attempt_id"], "a");
+            assert_eq!(fresh["candidate_hash"], "candidate");
+            assert_eq!(service.replay_browser_check_receipt(request, raw)?, fresh);
+            let replay =
+                service.run_selected_with_receipt(operation, "a", selected, Some("candidate"))?;
+            assert_eq!(replay, fresh);
+            if let Some(other) = previous {
+                assert!(service
+                    .replay_browser_check_receipt(request, other)
+                    .is_err());
+                let swapped_run = running_check_result("run-1", "a", "candidate");
+                assert!(service
+                    .replay_browser_check_receipt(request, swapped_run)
+                    .is_err());
+                let mut wrong_selection = replay;
+                wrong_selection["selected_check_id"] = "lint".into();
+                assert!(service
+                    .replay_browser_check_receipt(request, wrong_selection)
+                    .is_err());
+            }
+            previous = Some(fresh);
+        }
+        assert_eq!(
+            store
+                .lock()?
+                .query_row("SELECT count(*) FROM check_runs", [], |row| {
+                    row.get::<_, i64>(0)
+                })?,
+            1
+        );
         Ok(())
     }
 

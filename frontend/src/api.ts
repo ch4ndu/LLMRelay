@@ -1,6 +1,7 @@
 import { isWorkflowProvider } from "./types";
 import type {
   AgyInstallation,
+  GeminiQuotaWindow,
   DesktopActivation,
   DesktopTarget,
   DiagnosticsRuntimeBinding,
@@ -1068,9 +1069,21 @@ export async function inspectAgyInstallation(signal: AbortSignal): Promise<AgyIn
   const sign_in = field(result, "sign_in");
   if (state === "installed" && typeof version === "string" && /^[0-9][A-Za-z0-9.+-]{0,95}$/.test(version) &&
     ((runtime === "unqualified" && sign_in === "unchecked") ||
-      ((runtime === "managed_sign_in_blocked_in_qualification" || runtime === "interactive_role_tools_observed") &&
+      ((runtime === "managed_sign_in_blocked_in_qualification" || runtime === "interactive_role_tools_observed" || runtime === "interactive_candidate") &&
         (sign_in === "cli_available" || sign_in === "authentication_required" || sign_in === "undetermined")))) {
-    return { state, version, runtime, sign_in };
+    const quota = field(result, "gemini_quota");
+    const valid = Array.isArray(quota) && quota.length <= 2 &&
+      new Set(quota.map((item) => field(item, "window"))).size === quota.length &&
+      quota.every((item): item is GeminiQuotaWindow => {
+        const window = field(item, "window");
+        const remaining = field(item, "remaining_fraction");
+        const reset = field(item, "reset_time");
+        return (window === "weekly" || window === "5h") &&
+          typeof remaining === "number" && remaining >= 0 && remaining <= 1 &&
+          (reset === undefined || (typeof reset === "string" && Number.isFinite(Date.parse(reset))));
+      });
+    return { state, version, runtime, sign_in,
+      gemini_quota: valid && sign_in === "cli_available" ? quota : undefined };
   }
   throw new Error("The service returned an unfamiliar AGY inspection result. Refresh after updating LLMRelay.");
 }

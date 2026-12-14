@@ -1988,6 +1988,13 @@ fn restorepoint_upgrade_restore_and_held_restart_preserve_each_prior_schema() {
         assert!(Store::open_current_writable(&paths.database).is_err());
         assert!(database::inspect(&paths).is_err());
         assert!(database::backup(&paths, None).is_err());
+        let install = crate::service::acquire_install_owner(&paths).unwrap();
+        assert!(database::InstanceLock::acquire(&paths).is_err());
+        assert_eq!(
+            require_maintenance_schema(&old.lock().unwrap()).unwrap(),
+            version
+        );
+        drop(install);
         assert!(restorepoint_snapshots(&paths).is_empty());
 
         let lock = database::InstanceLock::acquire(&paths).unwrap();

@@ -1,6 +1,7 @@
 use crate::config::InstancePaths;
 use crate::control::{self, ControlRequest};
 use crate::database::InstanceLock;
+use crate::store::Store;
 use anyhow::{anyhow, bail, Context, Result};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -575,10 +576,15 @@ impl Layout {
     }
 
     fn loaded(&self, manifest: &Manifest) -> Result<bool> {
+        Ok(self.loaded_job(manifest)?.is_some())
+    }
+
+    // A registered launchd job can remain loaded with no live process.
+    fn loaded_job(&self, manifest: &Manifest) -> Result<Option<bool>> {
         let (success, output) = launchctl(&["print", &self.target()])?;
         if !success {
             if output.contains("Could not find service") {
-                return Ok(false);
+                return Ok(None);
             }
             bail!("Cannot inspect the current login session's service registration")
         }
@@ -617,17 +623,13 @@ impl Layout {
         {
             bail!("The loaded service label has an unrecognized executable or arguments; refusing to control it")
         }
-        Ok(true)
+        Ok(Some(
+            field("pid = ").is_some() || field("state = ") == Some("running"),
+        ))
     }
 
     fn stopped_owner(&self) -> Result<InstanceLock> {
-        let lock = InstanceLock::acquire(&self.paths)?;
-        if self.paths.database.try_exists()? {
-            crate::database::validate_live_database_family(&self.paths)?;
-            let store = crate::store::Store::open_current_readonly(&self.paths.database)?;
-            crate::recovery::verify_installed_root_quiescent(&store)?;
-        }
-        Ok(lock)
+        acquire_stopped_owner(&self.paths, Store::open_current_readonly)
     }
 
     fn remove_generation(&self, manifest: &Manifest) -> Result<()> {
@@ -694,7 +696,7 @@ impl Layout {
         if hash(executable) != pending.next.files[0].hash {
             bail!("Repeat install using the exact executable that staged the interrupted installation")
         }
-        let _instance = self.stopped_owner()?;
+        let _instance = acquire_install_owner(&self.paths)?;
         if let Some(previous) = &pending.previous {
             if previous.desired_running {
                 bail!("Stop the installed service before replacing it")
@@ -732,6 +734,50 @@ impl Layout {
         }
         remove_if_present(&self.pending)
     }
+}
+
+fn acquire_stopped_owner(
+    paths: &InstancePaths,
+    open_readonly: fn(&Path) -> Result<Store>,
+) -> Result<InstanceLock> {
+    let lock = InstanceLock::acquire(paths)?;
+    if paths.database.try_exists()? {
+        crate::database::validate_live_database_family(paths)?;
+        let store = open_readonly(&paths.database)?;
+        crate::recovery::verify_installed_root_quiescent(&store)?;
+    }
+    Ok(lock)
+}
+
+pub(crate) fn acquire_install_owner(paths: &InstancePaths) -> Result<InstanceLock> {
+    // Inspect supported prior schemas without migrating. Only Start can publish
+    // the verified restore point and then upgrade the database.
+    acquire_stopped_owner(paths, Store::open_maintenance_readonly)
+}
+
+pub(crate) fn create_instance(id: uuid::Uuid) -> Result<InstancePaths> {
+    let (home, _, _) = owner_identity()?;
+    create_instance_in(&home, id)
+}
+
+fn create_instance_in(home: &Path, id: uuid::Uuid) -> Result<InstancePaths> {
+    use std::os::unix::fs::DirBuilderExt;
+    let instances = crate::config::instances_directory(home);
+    create_owned_directories(home, &instances)?;
+    let selection = instances.join("current");
+    if let Some(bytes) = read_optional(&selection, 36)? {
+        uuid::Uuid::parse_str(std::str::from_utf8(&bytes)?)?;
+    }
+    let name = id.to_string();
+    let directory = instances.join(&name);
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .context("Could not create a new private instance folder")?;
+    sync_dir(&instances)?;
+    let paths = InstancePaths::resolve(Some(directory))?;
+    crate::config::atomic_write_mode(&selection, name.as_bytes(), Some(0o600))?;
+    Ok(paths)
 }
 
 pub(crate) fn install(paths: &InstancePaths) -> Result<()> {
@@ -773,7 +819,7 @@ pub(crate) fn install(paths: &InstancePaths) -> Result<()> {
     if previous.is_none() && layout.read_login()?.is_some() {
         bail!("A login file exists without its owning installation; it was retained")
     }
-    let _instance = layout.stopped_owner()?;
+    let _instance = acquire_install_owner(paths)?;
     if let Some(previous) = &previous {
         if previous.desired_running {
             bail!("Stop the installed service before replacing it")
@@ -886,6 +932,63 @@ pub(crate) async fn stop(paths: &InstancePaths) -> Result<serde_json::Value> {
                 serde_json::json!({"draining":false,"quiescent":true,"observed":"offline","message":format!("No host is listening: {error}")}),
             )
         }
+    }
+}
+
+/// A drain acknowledgement alone does not mean the host has exited.
+pub(crate) async fn quit(paths: &InstancePaths) -> Result<()> {
+    let initial = status(paths).await?;
+    if initial.observed == "offline_or_unavailable" {
+        control::check_desktop_offline(&paths.control_socket).await?;
+        if !initial.desired_running && !paths.lock_file.try_exists()? {
+            return Ok(());
+        }
+    }
+    // Drain can finish after a busy coordinator interrupts the first reply.
+    // Wait for observed exit without ever repeating the stop request.
+    let stop_error = if initial.observed == "running" || initial.desired_running {
+        stop(paths).await.err()
+    } else {
+        None
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let owned = paths.clone();
+        let generation = initial.generation.clone();
+        let stopped = tokio::task::spawn_blocking(move || -> Result<bool> {
+            let layout = Layout::new(&owned)?;
+            let _lifecycle = if layout.directory.try_exists()? {
+                Some(layout.lock()?)
+            } else {
+                None
+            };
+            let Some(_lock) = InstanceLock::try_acquire(&owned)? else {
+                return Ok(false);
+            };
+            let current = layout.read_manifest()?;
+            if current.as_ref().is_some_and(|m| m.desired_running)
+                || current.as_ref().map(|m| &m.generation) != generation.as_ref()
+            {
+                bail!("The service was restarted or replaced during quit. Check its status.")
+            }
+            if let Some(manifest) = current {
+                if layout.loaded_job(&manifest)? == Some(true) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
+        .await??;
+        if stopped {
+            return control::check_desktop_offline(&paths.control_socket).await;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            if let Some(error) = stop_error {
+                return Err(error).context("Could not confirm that the service stopped");
+            }
+            bail!("The service is still stopping. Check its status before quitting again.")
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
     }
 }
 
@@ -1038,7 +1141,23 @@ pub(crate) fn acquire_startup(
     Ok(lock)
 }
 
-pub(crate) fn enter_clean_environment(paths: &InstancePaths, generation: &str) -> Result<()> {
+fn system_text_encoding(value: &str, uid: u32) -> bool {
+    let mut parts = value.split(':');
+    let mut number = || {
+        let digits = parts.next()?.strip_prefix("0x")?;
+        if digits.is_empty() || digits.len() > 8 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(digits, 16).ok()
+    };
+    number() == Some(uid) && number().is_some() && number().is_some() && parts.next().is_none()
+}
+
+pub(crate) fn enter_clean_environment(
+    paths: &InstancePaths,
+    generation: &str,
+    reexecuted: bool,
+) -> Result<()> {
     use std::os::unix::process::CommandExt;
     let expected = environment()?
         .into_iter()
@@ -1054,8 +1173,21 @@ pub(crate) fn enter_clean_environment(paths: &InstancePaths, generation: &str) -
             ))
         })
         .collect::<Result<std::collections::BTreeMap<_, _>>>();
-    if current.as_ref().is_ok_and(|current| *current == expected) {
+    if current.is_ok_and(|mut current| {
+        // Core Foundation sets this again at process startup, even after env_clear().
+        if cfg!(target_os = "macos")
+            && current
+                .get("__CF_USER_TEXT_ENCODING")
+                .is_some_and(|v| system_text_encoding(v, unsafe { libc::geteuid() }))
+        {
+            current.remove("__CF_USER_TEXT_ENCODING");
+        }
+        current == expected
+    }) {
         return Ok(());
+    }
+    if reexecuted {
+        bail!("The background service environment still differs after a clean restart. Check the service error log.")
     }
     // launchd may inherit variables beyond EnvironmentVariables. Re-exec before
     // acquiring ownership or opening the store, with only the owned allowlist.
@@ -1063,6 +1195,7 @@ pub(crate) fn enter_clean_environment(paths: &InstancePaths, generation: &str) -
         .args(["service-run", "--data-dir"])
         .arg(&paths.root)
         .args(["--generation", generation])
+        .arg("--clean-environment")
         .env_clear()
         .envs(expected)
         .exec();
@@ -1283,6 +1416,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn core_foundation_encoding_is_bound_to_the_service_user() {
+        assert!(system_text_encoding("0x1F5:0x0:0x0", 501));
+        for value in [
+            "0x1F6:0x0:0x0",
+            "0x1F5:0x0",
+            "0x1F5:0x0:0x0:0x0",
+            "0x1F5:bad:0x0",
+        ] {
+            assert!(!system_text_encoding(value, 501));
+        }
+    }
+
+    #[test]
+    fn fresh_instance_preserves_legacy_and_remembers_only_a_private_folder() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("relay-home-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&home)?;
+        let home = fs::canonicalize(home)?;
+        let instances = crate::config::instances_directory(&home);
+        let resolve = || crate::config::default_root(&home);
+        assert_eq!(resolve()?, instances.join("Default"));
+        let legacy = home.join("Library/Application Support/AgenticJira");
+        fs::create_dir_all(&legacy)?;
+        fs::write(legacy.join("sentinel"), b"original")?;
+        assert_eq!(resolve()?, legacy);
+        let id = uuid::Uuid::new_v4();
+        let fresh = create_instance_in(&home, id)?;
+        assert_eq!(resolve()?, fresh.root);
+        assert!(fs::read_dir(&fresh.root)?.next().is_none());
+        assert!(!fresh.database.exists());
+        assert!(create_instance_in(&home, id).is_err());
+        assert_eq!(fs::read(legacy.join("sentinel"))?, b"original");
+        assert_eq!(InstancePaths::resolve(Some(legacy.clone()))?.root, legacy);
+        fs::write(instances.join("current"), "../AgenticJira")?;
+        assert!(resolve().is_err());
+        fs::remove_dir_all(home)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn quit_waits_for_owner_release_without_creating_a_service() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("relay-quit-{}", uuid::Uuid::new_v4()));
+        let paths = InstancePaths::resolve(Some(root))?;
+        quit(&paths).await?;
+        assert!(!paths.root.exists());
+        paths.create()?;
+        let lock = InstanceLock::acquire(&paths)?;
+        let request = quit(&paths);
+        tokio::pin!(request);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut request)
+                .await
+                .is_err()
+        );
+        drop(lock);
+        tokio::time::timeout(Duration::from_secs(5), request).await??;
+        assert!(!paths.database.exists());
+        fs::remove_dir_all(&paths.root)?;
+        fs::remove_dir(&paths.socket_dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn service_lifecycle_intent_and_prior_boot_unknown_refuse_cleanup() {
         let root = std::env::temp_dir().join(format!("llmrelay-service-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
@@ -1485,6 +1680,8 @@ mod tests {
         ).unwrap();
         let refusal = format!("{:#}", layout.stopped_owner().err().unwrap());
         assert!(refusal.contains("quiescence is unknown"), "{refusal}");
+        let refusal = format!("{:#}", acquire_install_owner(&paths).err().unwrap());
+        assert!(refusal.contains("quiescence is unknown"), "{refusal}");
         assert!(layout.executable(&manifest).exists());
         let readonly = crate::store::Store::open_current_readonly(&paths.database).unwrap();
         assert!(readonly
@@ -1500,6 +1697,21 @@ mod tests {
         // Retire only the synthetic unknown row after asserting its refusal.
         let retire_unknown = "DELETE FROM sessions WHERE id='prior-unknown'";
         store.lock().unwrap().execute(retire_unknown, []).unwrap();
+        let version = crate::store::CURRENT_SCHEMA_VERSION;
+        store
+            .lock()
+            .unwrap()
+            .pragma_update(None, "user_version", 27)
+            .unwrap();
+        let refusal = acquire_install_owner(&paths).err().unwrap();
+        assert!(refusal
+            .to_string()
+            .contains("unsupported database schema version 27"));
+        store
+            .lock()
+            .unwrap()
+            .pragma_update(None, "user_version", version)
+            .unwrap();
         drop(store);
         let instance = layout.stopped_owner().unwrap();
         assert!(manifest.login_enabled && manifest.login_pending.is_none());
