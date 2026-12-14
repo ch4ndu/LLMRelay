@@ -113,10 +113,12 @@ points speculative model connections at a closed local endpoint.
 
 ## Codex 0.177.4 structured writer
 
-**Unqualified.** Revision 5 adds a separate macOS writer candidate for
-`gpt-6.3-astra` at high effort in an isolated worktree. The app blocks
-production dispatch and paid profile probes. The terminal and TRIP
-contracts remain unchanged.
+Independent review on 2026-12-14 approved the macOS isolated Single agent
+writer for Codex CLI `0.177.4`, `gpt-6.3-astra` and `high` effort. Pack
+revision 6 qualifies `codex-single-agent-writer-v4` with effective hash
+`65b86e509c5f20bbb7ab65cc6389bc7c63cd10ab64b147d0432a8015a276f56e`.
+Each project must still probe and activate its own profile. This does not
+qualify Main checkout, TRIP, terminal writing or app-wide model checks.
 
 An early scripted test found that accepting a native escalation allowed a
 write outside the disposable worktree. The bridge now disables native
@@ -136,16 +138,26 @@ The CLI recorded 8,739 tokens and a call to `llmrelay_context`. The bridge
 stopped on an unidentified notification before delivering context. Neither
 permission decision ran and the session was never resumed. The bridge now
 recognizes additional scoped display events and identifies unsupported
-methods in diagnostics. The original event name was unavailable, so a live
-fix remains unverified.
+methods in diagnostics. The original event name remains unknown.
 
-The installed CLI passed a no-turn preflight. With scripted loopback
-responses using the CLI's `exec` tool format, the service observed two
-turns on one thread, one allowed and one denied command, credential
-rotation and a single authenticated report on resume. These checks
-cannot establish live model behavior. Release still requires a live pair
-and independent review of the exact command outcomes, session identity,
-sandbox and role events.
+The next authorized live pair on `0b5e12a` completed both turns. The reviewer
+matched 21 native tool calls to 50 managed events. Both turns retrieved
+authenticated context on the same thread. After planned interruption and
+removal of the first file, the resumed writer recalled the nonce with a new
+credential and submitted the only authenticated `result_ready` report.
+The exact one-time approval wrote `reviewed.txt`. The denied request left
+`denied.txt` absent. On each turn macOS returned `EPERM` for read and write
+opens on the original repository, Git common directory and service sentinels,
+and for the control socket connection. Both credentials were revoked,
+process groups stopped and listeners joined.
+
+The acquisition test exited 101 at its independent-review hold. The separate
+review covered the authenticated bridge and observed sandbox behavior.
+It does not establish native terminal hook trust or project acceptance.
+The SHA-256 digests of the private acquisition record and CLI rollout are
+`2c7bc37f33b437f201571b5d7cedb6cb6ff3b0b35b80f6c8990a973088b223aa`
+and `e115f776341c50aeff07349f08d238dbe392013ff1f905c156e86e5aaaa78eb0`,
+respectively.
 
 ## Claude 2.1.346 Single agent writer
 

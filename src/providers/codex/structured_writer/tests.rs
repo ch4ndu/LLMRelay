@@ -185,33 +185,60 @@ async fn installed_preflight() -> Result<()> {
         .join(format!("preflight-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&base)?;
     let outcome = timeout(Duration::from_secs(45), async {
-        let compatibility = super::super::inspect_single_agent_compatibility(
-            &base,
-            VERSION,
-            super::super::NativeUserConfig::Load,
-            super::super::NativeLaunchMode::WriterStdio,
-        )?;
-        ensure!(
-            compatibility.account.account_id.is_some(),
-            "Missing account identity"
-        );
+        let account = super::super::inspect_structured_writer_account(&base, VERSION)?;
         let home = PathBuf::from(std::env::var_os("HOME").context("No HOME")?);
-        let scope = SingleAgentReadScope {
-            worktree: base.clone(),
-            denied_roots: vec![home.join(".codex").canonicalize()?],
-            write_denials: vec![],
-            executable_read: None,
+        let service = base.join("service");
+        let worktree = service.join("artifacts/worktrees/probe");
+        let repo = base.join("repository");
+        let git = repo.join(".git");
+        fs::create_dir_all(&worktree)?;
+        fs::create_dir_all(&git)?;
+        let executable_path = std::env::current_exe()?.canonicalize()?;
+        let bundles = crate::provider_compatibility::BundleSet::embedded();
+        let assets = providers::HookAssets {
+            runner: base.join("unused"),
+            claude_settings: PathBuf::new(),
+            claude_implementer_settings: PathBuf::new(),
+            codex_revision_hash: String::new(),
+            claude_revision_hash: String::new(),
+            claude_implementer_revision_hash: String::new(),
         };
+        let request = SingleAgentLaunchRequest {
+            purpose: crate::domain::ProfilePurpose::WorkspaceWriter,
+            provider: Provider::Codex,
+            model: MODEL,
+            effort: "high",
+            cwd: &worktree,
+            service_root: &service,
+            read_denials: &[repo, git],
+            prompt: "preflight only",
+            role_socket: &base.join("role.sock"),
+            token: "unused",
+            role_generation_id: "generation",
+            session_id: "session",
+            native_session_id: None,
+            assets: &assets,
+            executable_path: &executable_path,
+            bundles: &bundles,
+            checkout_scope: None,
+        };
+        let launch = providers::prepare_single_agent_launch(&request)?;
+        ensure!(
+            launch.identity.account_identity.is_some()
+                && launch.identity.account_identity == account.account_identity
+                && launch.executable == executable_path
+                && launch.arguments[0] == "internal-codex-writer"
+                && launch.arguments[3].is_empty(),
+            "Unexpected structured writer launch"
+        );
+        // Exercise the release's actual arguments without forwarding the
+        // bridge's role environment, wrapper arguments or final prompt.
         let mut child = Command::new(executable)
-            .args(arguments(
-                &scope,
-                &base.join("role.sock"),
-                &compatibility.disabled_mcp_servers,
-            )?)
+            .args(&launch.arguments[4..launch.arguments.len() - 1])
             .env_clear()
             .env("HOME", &home)
             .env("PATH", std::env::var_os("PATH").context("No PATH")?)
-            .current_dir(&base)
+            .current_dir(&worktree)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -221,7 +248,7 @@ async fn installed_preflight() -> Result<()> {
             input: child.stdin.take().context("stdin")?,
             output: BufReader::new(child.stdout.take().context("stdout")?),
         };
-        server.start(None, &base, true).await?;
+        server.start(None, &worktree, true).await?;
         drop(server);
         ensure!(
             child.wait().await?.success(),

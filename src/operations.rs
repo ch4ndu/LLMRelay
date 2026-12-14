@@ -7716,6 +7716,16 @@ impl Application {
         });
         let account = match (&installation, provider) {
             (Err(reason), _) => Err(reason.clone()),
+            (Ok(installation), crate::domain::Provider::Codex)
+                if installation.executable_version
+                    == providers::codex::STRUCTURED_WRITER_VERSION =>
+            {
+                providers::codex::inspect_structured_writer_account(
+                    scope,
+                    &installation.executable_version,
+                )
+                .map_err(|error| codex_setup_unconfirmed(&error))
+            }
             (Ok(installation), crate::domain::Provider::Codex) => {
                 codex_observation_account(scope, &installation.executable_version)
             }

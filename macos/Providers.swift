@@ -606,7 +606,7 @@ private func writerRequirements(_ provider: String) -> String {
     case "claude":
         return "Run Local inspection to check the installed Claude Code version, model and effort. Writer verification uses an isolated worktree. TRIP and Main checkout have separate requirements."
     case "codex":
-        return "Writer verification requires Codex CLI 0.162.1 and a supported personal ChatGPT sign-in. TRIP Implementer verification is separate."
+        return "Codex CLI 0.177.4 supports gpt-6.3-astra at high effort in an isolated worktree. Sign in through the Codex CLI with a personal ChatGPT account. Codex CLI 0.162.1 remains supported. TRIP verification is separate."
     default:
         return "The service has no known writer contract for this provider."
     }
@@ -1168,6 +1168,10 @@ func writerProbeIssue(_ installation: J, check: J) throws -> String? {
     guard installation["provider"] == check["provider"],
           let issue = check.fields["writer_profile_issue"] else {
         return "Update the service and run Local inspection again to verify this writer profile."
+    }
+    if installation["provider"] == "codex", !installation["ready"].flag {
+        let guidance = installation["guidance"].text.trimmed
+        return guidance.isEmpty ? "Check Codex CLI sign-in and run Local inspection again." : guidance
     }
     if issue.isNull { return nil }
     guard !issue.text.trimmed.isEmpty else { throw DesktopError.invalid }

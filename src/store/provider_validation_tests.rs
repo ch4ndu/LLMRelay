@@ -261,11 +261,6 @@ fn writer_inspection_checks_the_installed_version_without_contacting_a_model() {
     let bundles = BundleSet::embedded();
     for (provider, version, expected) in [
         (Provider::Codex, "codex-cli 0.177.1", Some("0.162.1")),
-        (
-            Provider::Codex,
-            "codex-cli 0.177.4",
-            Some("structured writer"),
-        ),
         (Provider::Claude, "2.1.346 (Claude Code)", None),
         (Provider::Claude, "2.1.347 (Claude Code)", Some("2.1.346")),
         (Provider::Claude, "2.1.325 (Claude Code)", None),
@@ -304,6 +299,57 @@ fn writer_inspection_checks_the_installed_version_without_contacting_a_model() {
             None => assert_eq!(reason, None),
         }
     }
+}
+
+#[test]
+fn structured_writer_preview_separates_version_account_and_profile() {
+    let bundles = BundleSet::embedded();
+    let mut local = inspection(&bundles, Provider::Codex, Some("chatgpt:fixture"));
+    local.installation.as_mut().unwrap().executable_version =
+        crate::providers::codex::STRUCTURED_WRITER_VERSION.into();
+    let selection = ProviderValidationSelection {
+        provider: Provider::Codex,
+        model: "gpt-6.3-astra".into(),
+        effort: "high".into(),
+    };
+    let selections = [
+        selection.clone(),
+        ProviderValidationSelection {
+            effort: "medium".into(),
+            ..selection.clone()
+        },
+        ProviderValidationSelection {
+            model: "other".into(),
+            ..selection
+        },
+    ];
+    let preview = |local| provider_validation_preview_in(&bundles, &selections, &[local]).unwrap();
+    let signed_in = preview(local.clone());
+    assert_eq!(signed_in.model_calls_required, 0);
+    assert!(signed_in.installations[0].ready);
+    assert!(signed_in.installations[0]
+        .writer_unavailable_reason
+        .is_none());
+    assert_eq!(
+        signed_in.checks[0].writer_profile_issue.is_none(),
+        cfg!(target_os = "macos")
+    );
+    for check in &signed_in.checks[1..] {
+        assert!(check
+            .writer_profile_issue
+            .as_deref()
+            .unwrap()
+            .contains("gpt-6.3-astra"));
+    }
+    local.account = Err("Codex credentials have expired".into());
+    let expired = preview(local);
+    assert!(!expired.installations[0].ready);
+    assert!(expired.installations[0].authentication.is_none());
+    assert!(expired.installations[0].writer_unavailable_reason.is_none());
+    assert_eq!(
+        expired.installations[0].guidance.as_deref(),
+        Some("Codex credentials have expired")
+    );
 }
 
 #[test]

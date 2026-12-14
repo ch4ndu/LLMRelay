@@ -2,7 +2,7 @@
   "schema": 1,
   "provider": "codex",
   "pack_id": "llmrelay-codex-policy-modes",
-  "pack_revision": "5",
+  "pack_revision": "6",
   "description": "Codex CLI Single agent contracts and local checks. Each writer version requires separate qualification.",
   "selectors": [
     {
@@ -100,8 +100,8 @@
             "single_agent_capability_proof"
           ],
           "qualification": {
-            "state": "unqualified",
-            "reason": "The Codex 0.177.4 structured writer is awaiting verification and independent review. Choose a supported writer or update LLMRelay when support is available. Signing in again will not enable this writer."
+            "state": "qualified",
+            "evidence_reference": "docs/provider-qualification-20261011.md#codex-01774-structured-writer"
           }
         }
       ]

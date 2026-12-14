@@ -133,9 +133,7 @@ fn codex_check_reasons_name_the_actual_blocker_without_sign_in_advice() {
             )
             .unwrap_err();
         if version == providers::codex::STRUCTURED_WRITER_VERSION {
-            let writer = writer.unwrap();
-            let blocked = writer.native_calls_disabled_reason().unwrap();
-            assert!(blocked.contains("structured writer") && !blocked.contains("realtime"));
+            assert!(writer.unwrap().native_calls_disabled_reason().is_none());
         } else {
             assert_eq!(writer.unwrap_err().explanation().message, reason);
         }

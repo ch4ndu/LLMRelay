@@ -1229,14 +1229,36 @@ pub fn inspect_observation_account(
         NativeUserConfig::Ignore,
         NativeLaunchMode::ObservationExec,
     )?;
-    Ok(super::ProviderAccountObservation {
+    Ok(account_observation(compatibility))
+}
+
+/// A writer-only release uses the writer's configuration checks for local
+/// sign-in feedback. This does not qualify the app-wide observation adapter.
+pub(crate) fn inspect_structured_writer_account(
+    scope: &Path,
+    version: &str,
+) -> Result<super::ProviderAccountObservation> {
+    let compatibility = inspect_single_agent_compatibility(
+        scope,
+        version,
+        NativeUserConfig::Load,
+        NativeLaunchMode::WriterStdio,
+    )?;
+    if compatibility.account.account_id.is_none() {
+        bail!("Codex CLI sign-in has no account identity")
+    }
+    Ok(account_observation(compatibility))
+}
+
+fn account_observation(compatibility: NativeCompatibility) -> super::ProviderAccountObservation {
+    super::ProviderAccountObservation {
         account_identity: compatibility
             .account
             .account_id
             .map(|account| format!("chatgpt:{account}")),
         authentication: format!("chatgpt_{}", compatibility.account.plan),
         config_identity: compatibility.identity,
-    })
+    }
 }
 
 fn require_local_executor_home(codex_home: &Path) -> Result<()> {

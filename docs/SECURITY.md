@@ -316,6 +316,16 @@ Codex 0.162.1 launches and resumes with `--no-daemon`, with daemon auto-start an
 
 Interactive launches use standalone `--no-daemon` execution and do not attach to a shared app-server; a shared control socket may be present. Observation exec still requires its absence. The updated local MCP coverage identity invalidates historical TRIP and Single agent proofs; it does not establish live standalone coexistence or native enforcement.
 
+The [Codex CLI 0.177.4 Single agent writer](provider-qualification-20261011.md#codex-01774-structured-writer)
+uses a dedicated local app server over standard input and output. LLMRelay
+keeps the role credential in the bridge. The CLI uses the existing personal
+ChatGPT sign-in and can load the user's regular global `~/.codex/AGENTS.md`.
+The writer binds its digest to profile evidence, disables native hooks and
+subagents, and refuses unexpected instruction sources. The sandbox permits
+ordinary worktree edits. Explicitly reviewed commands can be approved once
+or denied and remain in that sandbox. This version cannot use saved approval
+rules or native privilege escalation.
+
 The interactive TRIP adapter accepts exact Codex CLI 0.162.1. Older and future versions are not
 implicitly supported. Updating adapter compatibility does not mark a role or
 profile Supported: current role-bound native observations and a matching

@@ -371,8 +371,11 @@ fn provider_validation_preview_in(
                     (Some(value), _) => Some(value.authentication.clone()),
                     (None, Some(cli))
                         if cli.provider == Provider::Codex
-                            && cli.executable_version
-                                != crate::providers::codex::EXACT_CODEX_VERSION =>
+                            && !matches!(
+                                cli.executable_version.as_str(),
+                                crate::providers::codex::EXACT_CODEX_VERSION
+                                    | crate::providers::codex::STRUCTURED_WRITER_VERSION
+                            ) =>
                     {
                         Some(crate::providers::AUTHENTICATION_NOT_INSPECTED.into())
                     }

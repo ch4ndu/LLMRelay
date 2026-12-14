@@ -1436,7 +1436,7 @@ mod tests {
     }
 
     #[test]
-    fn structured_codex_is_an_exact_unqualified_writer_only() {
+    fn structured_codex_qualifies_only_the_reviewed_writer() {
         let version = crate::providers::codex::STRUCTURED_WRITER_VERSION;
         let release = BundleSet::embedded();
         let fixture = BundleSet::provisional_native_fixture(version).unwrap();
@@ -1446,10 +1446,24 @@ mod tests {
         let binding = writer(&release).unwrap();
         assert_eq!(binding.contract_revision, "codex-single-agent-writer-v4");
         assert_eq!(binding.session_contract, SessionContract::Retained);
+        assert_eq!(
+            binding.effective_hash,
+            "65b86e509c5f20bbb7ab65cc6389bc7c63cd10ab64b147d0432a8015a276f56e"
+        );
+        assert_eq!(
+            binding.qualification,
+            PolicyQualification::Qualified {
+                evidence_reference:
+                    "docs/provider-qualification-20261011.md#codex-01774-structured-writer".into()
+            }
+        );
+        assert!(writer(&fixture)
+            .unwrap()
+            .native_calls_disabled_reason()
+            .is_some());
         for bundles in [&release, &fixture] {
             let candidate = writer(bundles).unwrap();
             assert_eq!(binding.effective_hash, candidate.effective_hash);
-            assert!(candidate.native_calls_disabled_reason().is_some());
             for mode in [
                 PolicyMode::ProviderObservation,
                 PolicyMode::SingleAgentReader,
@@ -1468,7 +1482,7 @@ mod tests {
                 .admission_policy(Provider::Codex, PolicyMode::SingleAgentWriter)
                 .unwrap()
                 .exact_version,
-            CODEX_EXACT_VERSION
+            version
         );
         let mut altered: serde_json::Value = serde_json::from_str(&fixture.codex_policy).unwrap();
         altered["selectors"][0]["contracts"][0]["required_evidence"][1] = "hook_trust".into();

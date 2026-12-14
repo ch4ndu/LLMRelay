@@ -292,12 +292,16 @@ installed CLI version and the selected model and effort with the local service.
 This check uses no model calls. If the profile is incompatible, edit it and
 repeat Local inspection. If the service cannot report profile compatibility,
 update the service first. Sign-in is reported separately.
-Codex 0.177.1 and 0.177.4 cannot disable realtime conversation. LLMRelay
-blocks interactive writing and TRIP roles on those versions before checking
-sign-in. Signing in again will not change this restriction. The separate
-[0.177.4 structured writer](provider-qualification-20261011.md#codex-01774-structured-writer)
-is still under verification. Local inspection reports it as unavailable
-before the app asks you to confirm a paid probe.
+
+For [Codex CLI 0.177.4](provider-qualification-20261011.md#codex-01774-structured-writer),
+choose **Single agent**, **gpt-6.3-astra**, **high** effort and an isolated
+worktree on macOS. Sign in through your normal Codex CLI. Run **Local
+inspection** before starting the project profile probe, then activate the
+verified profile. The structured writer uses one-time command decisions.
+Main checkout is unavailable for this version. Codex 0.177.1 and 0.177.4
+cannot disable realtime conversation, so the interactive TRIP adapter
+remains unavailable on both versions.
+
 AGY 1.5.25 and [1.5.30](provider-qualification-20261011.md#antigravity-1530-single-agent-writer) support isolated writing with `gemini-4-neon-high` at high effort.
 
 Upgrading requires a fresh matching profile probe and admission. A proof for
