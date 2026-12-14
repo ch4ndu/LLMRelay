@@ -125,18 +125,27 @@ for one decision. Approval runs the exact command through the same app
 server's sandboxed `command/exec`. Stored permission rules do not apply.
 The role credential stays in the bridge.
 
-On December 14 the live attempt stopped on a CLI deprecation warning
+On December 14 the first live attempt stopped on a CLI deprecation warning
 after submission of `turn/start`. No turn acknowledgement or permission
-decision was recorded. Delivery remains uncertain. There was no retry.
+decision was recorded. Delivery remains uncertain.
 Startup now checks the idle thread after draining startup notifications
 and explicitly disables both subagent implementations.
 
+The second authorized attempt reached `gpt-6.3-astra` at high effort.
+The CLI recorded 8,739 tokens and a call to `llmrelay_context`. The bridge
+stopped on an unidentified notification before delivering context. Neither
+permission decision ran and the session was never resumed. The bridge now
+recognizes additional scoped display events and identifies unsupported
+methods in diagnostics. The original event name was unavailable, so a live
+fix remains unverified.
+
 The installed CLI passed a no-turn preflight. With scripted loopback
-responses, the service observed a fresh and resumed thread, one allowed
-and one denied command, credential rotation and a single authenticated
-report. These checks cannot establish live model behavior. Release still
-requires a live pair and independent review of the exact command outcomes,
-session identity, sandbox and role events.
+responses using the CLI's `exec` tool format, the service observed two
+turns on one thread, one allowed and one denied command, credential
+rotation and a single authenticated report on resume. These checks
+cannot establish live model behavior. Release still requires a live pair
+and independent review of the exact command outcomes, session identity,
+sandbox and role events.
 
 ## Claude 2.1.346 Single agent writer
 

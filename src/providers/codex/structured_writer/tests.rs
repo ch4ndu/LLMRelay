@@ -302,3 +302,74 @@ fn writer_rejects_drift_on_resume() {
         );
     }
 }
+
+#[test]
+fn writer_metadata_is_scoped_and_cannot_mask_requests_or_model_changes() {
+    let notice = |event: &Value| turn_notice(event, "thread", "turn");
+    for (method, extra) in [
+        ("turn/moderationMetadata", json!({"metadata":{}})),
+        ("model/verification", json!({"verifications":[]})),
+        (
+            "model/safetyBuffering/updated",
+            json!({"model": MODEL, "showBufferingUi":true}),
+        ),
+    ] {
+        let mut frame = json!({"method":method,"params":extra});
+        frame["params"]["threadId"] = "thread".into();
+        frame["params"]["turnId"] = "turn".into();
+        assert!(notice(&frame));
+        assert!(!turn_notice(&frame, "thread", "previous"));
+        assert!(!turn_notice(&frame, "another", "turn"));
+        frame["id"] = 17.into();
+        assert!(!notice(&frame) && !passive(&frame));
+    }
+    let params =
+        json!({"threadId":"thread","turnId":"turn","model":"different","showBufferingUi":true});
+    for method in [
+        "model/safetyBuffering/updated",
+        "model/rerouted",
+        "thread/settings/updated",
+        "item/commandExecution/requestApproval",
+        "item/permissions/requestApproval",
+        "turn/completed",
+        "serverRequest/resolved",
+        "unknown",
+    ] {
+        let frame = json!({"method":method,"params":params});
+        assert!(!notice(&frame) && !passive(&frame), "{method}");
+    }
+}
+
+#[test]
+fn unsupported_writer_notifications_identify_the_method_without_payload_text() {
+    let frame = json!({"method":"model/rerouted","params":{"message":"private"}});
+    assert_eq!(event_label(&frame), "model/rerouted");
+    for name in ["", "unsafe\nmessage", "escape\u{1b}[31m", &"x".repeat(97)] {
+        assert_eq!(event_label(&json!({"method":name})), "<invalid method>");
+    }
+}
+
+#[test]
+fn patch_update_requires_an_active_file_change_on_this_turn() {
+    let mut active = BTreeMap::from([
+        ("file".to_owned(), json!({"type":"fileChange"})),
+        ("command".to_owned(), json!({"type":"commandExecution"})),
+    ]);
+    let update = json!({"threadId":"thread","turnId":"turn","itemId":"file","changes":[]});
+    validate_patch_update(&update, "thread", "turn", &active).unwrap();
+    for (key, value) in [
+        ("threadId", "wrong"),
+        ("turnId", "earlier"),
+        ("itemId", "command"),
+        ("changes", "invalid"),
+    ] {
+        let mut stale = update.clone();
+        stale[key] = value.into();
+        assert!(
+            validate_patch_update(&stale, "thread", "turn", &active).is_err(),
+            "{key}"
+        );
+    }
+    active.remove("file");
+    assert!(validate_patch_update(&update, "thread", "turn", &active).is_err());
+}

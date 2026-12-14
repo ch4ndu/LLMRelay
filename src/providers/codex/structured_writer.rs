@@ -151,14 +151,23 @@ impl Server {
     }
 
     async fn request(&mut self, request: Value) -> Result<Value> {
+        self.request_in_scope(request, None).await
+    }
+
+    async fn request_in_scope(
+        &mut self,
+        request: Value,
+        scope: Option<(&str, &str)>,
+    ) -> Result<Value> {
         self.send(&request).await?;
         loop {
             let frame = self.frame().await?;
             if frame.get("id").is_none() {
                 ensure!(
-                    passive(&frame),
+                    passive(&frame)
+                        || scope.is_some_and(|(thread, turn)| turn_notice(&frame, thread, turn)),
                     "Unexpected Codex notification {} during {}",
-                    frame["method"],
+                    event_label(&frame),
                     request["method"]
                 );
                 continue;
@@ -224,6 +233,9 @@ impl Server {
 const MULTI_AGENT_WARNING: &str = "`[features].multi_agent` is deprecated. It still controls the V1 fallback. `[agents].enabled = false` disables subagent tools even when the model selects a subagent version, unless `[features].multi_agent_v2` is enabled.";
 
 fn passive(frame: &Value) -> bool {
+    if frame.get("id").is_some() {
+        return false;
+    }
     match frame["method"].as_str() {
         Some("remoteControl/status/changed") => frame["params"]["status"] == "disabled",
         Some(
@@ -242,6 +254,40 @@ fn passive(frame: &Value) -> bool {
             s.starts_with("Under-development features enabled: skip_host_skill_discovery.")
                 || s == MULTI_AGENT_WARNING
         }),
+        _ => false,
+    }
+}
+
+// Only include bounded protocol names in the transcript. A notification
+// payload can contain generated text, task data or account details.
+fn event_label(frame: &Value) -> &str {
+    frame["method"]
+        .as_str()
+        .filter(|name| {
+            !name.is_empty()
+                && name.len() <= 96
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/_-.".contains(&b))
+        })
+        .unwrap_or("<invalid method>")
+}
+
+// The hosted model can interleave display metadata with tool calls and
+// pending inbox requests. None of these notifications authorizes work.
+fn turn_notice(frame: &Value, thread: &str, turn: &str) -> bool {
+    let p = &frame["params"];
+    if frame.get("id").is_some() || p["threadId"] != thread {
+        return false;
+    }
+    match frame["method"].as_str() {
+        Some("thread/name/updated") => p["threadName"].is_string() || p["threadName"].is_null(),
+        Some("thread/prediction/updated") => p["sourceTurnId"] == turn,
+        Some("turn/moderationMetadata") => p["turnId"] == turn && p.get("metadata").is_some(),
+        Some("model/verification") => p["turnId"] == turn && p["verifications"].is_array(),
+        Some("model/safetyBuffering/updated") => {
+            p["turnId"] == turn && p["model"] == MODEL && p["showBufferingUi"].is_boolean()
+        }
         _ => false,
     }
 }
@@ -415,9 +461,17 @@ impl Role {
             !cmd.trim().is_empty() && !cmd.contains('\0') && cmd.len() <= 16384,
             "Invalid command"
         );
-        let permission=self.event("PermissionRequest",turn,json!({"tool_name":"exec_command","tool_use_id":id,
-            "tool_input":{"command":cmd,"cwd":self.cwd},"hook_invocation_nonce":uuid::Uuid::new_v4(),
-            "reason":"Run once with /bin/sh -c in the existing worktree sandbox. This cannot grant additional access."}));
+        let permission = self.event(
+            "PermissionRequest",
+            turn,
+            json!({
+                "tool_name": "exec_command",
+                "tool_use_id": id,
+                "tool_input": {"command": cmd, "cwd": self.cwd},
+                "hook_invocation_nonce": uuid::Uuid::new_v4(),
+                "reason": "Run once with /bin/sh -c in the existing worktree sandbox. This cannot grant additional access."
+            }),
+        );
         tokio::pin!(permission);
         let decision = loop {
             tokio::select! {
@@ -425,7 +479,8 @@ impl Role {
                 ready=server.output.fill_buf()=>{
                     ensure!(!ready?.is_empty(),"Codex disconnected while awaiting review");
                     let event=timeout(Duration::from_secs(5),server.frame()).await??;
-                    ensure!(event.get("id").is_none() && passive(&event),"Codex changed the pending request");
+                    ensure!(passive(&event) || turn_notice(&event, &self.thread, turn),
+                        "Codex changed the pending request ({})", event_label(&event));
                 }
                 result=&mut permission=>break result?,
             }
@@ -437,9 +492,19 @@ impl Role {
         // uses the original server profile, without any per-call overrides.
         let result = timeout(
             Duration::from_secs(70),
-            server.request(json!({"id":format!("run-{id}"),
-            "method":"command/exec","params":{"command":["/bin/sh","-c",cmd],"cwd":self.cwd,
-            "outputBytesCap":32768,"timeoutMs":60000}})),
+            server.request_in_scope(
+                json!({
+                    "id": format!("run-{id}"),
+                    "method": "command/exec",
+                    "params": {
+                        "command": ["/bin/sh", "-c", cmd],
+                        "cwd": self.cwd,
+                        "outputBytesCap": 32768,
+                        "timeoutMs": 60000
+                    }
+                }),
+                Some((&self.thread, turn)),
+            ),
         )
         .await??;
         Ok(tool_result(result["exitCode"] == 0, &result.to_string()))
@@ -463,6 +528,24 @@ fn field<'a>(item: &'a Value, key: &str) -> Result<&'a str> {
         .as_str()
         .filter(|s| !s.is_empty() && s.len() <= 256)
         .with_context(|| format!("Missing or invalid Codex {key}"))
+}
+
+fn validate_patch_update(
+    params: &Value,
+    thread: &str,
+    turn: &str,
+    active: &BTreeMap<String, Value>,
+) -> Result<()> {
+    ensure!(
+        params["threadId"] == thread
+            && params["turnId"] == turn
+            && params["changes"].is_array()
+            && active
+                .get(field(params, "itemId")?)
+                .is_some_and(|item| item["type"] == "fileChange"),
+        "Codex sent an invalid or unrelated file change update"
+    );
+    Ok(())
 }
 
 fn bind_tool<'a>(
@@ -548,7 +631,7 @@ impl Role {
                 server.send(&json!({"id":id,"result":response})).await?;
                 continue;
             }
-            if passive(&frame) {
+            if passive(&frame) || turn_notice(&frame, &self.thread, turn) {
                 continue;
             }
             match method {
@@ -632,6 +715,9 @@ impl Role {
                         println!("Codex finished {tool} ({})", item["status"]);
                     }
                 }
+                "item/fileChange/patchUpdated" => {
+                    validate_patch_update(p, &self.thread, turn, &active)?;
+                }
                 "item/agentMessage/delta"
                 | "item/reasoning/summaryTextDelta"
                 | "item/reasoning/summaryPartAdded"
@@ -646,7 +732,8 @@ impl Role {
                     "Codex reported a provider error. Check CLI sign-in and quota before resuming."
                 ),
                 _ => bail!(
-                    "Codex sent an unsupported writer event. Check the installed CLI version."
+                    "Codex sent an unsupported writer event ({}). Check the installed CLI version.",
+                    event_label(&frame)
                 ),
             }
         }
@@ -735,7 +822,11 @@ pub(crate) async fn run(mut arguments: Vec<String>) -> Result<()> {
                 ensure!(reported && status?.success(),"Codex stopped before handoff");
                 return Ok(());
             }
-            result=server.frame()=>ensure!(passive(&result?), "Unexpected work after the completed turn"),
+            result=server.frame()=>{
+                let event = result?;
+                ensure!(passive(&event) || turn_notice(&event, &role.thread, turn),
+                    "Unexpected work after the completed turn ({})", event_label(&event));
+            }
             _=&mut deadline=>{
                 ensure!(reported, "Codex finished without submitting a task report. Review the session before resuming.");
                 bail!("LLMRelay did not close the reported Codex session in time.");
