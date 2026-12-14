@@ -183,6 +183,11 @@ pub(crate) fn require_writer_selection(
     effort: &str,
 ) -> Result<()> {
     match provider {
+        Provider::Codex if version == codex::STRUCTURED_WRITER_VERSION => {
+            if !cfg!(target_os = "macos") || model != "gpt-6.3-astra" || effort != "high" {
+                bail!("Codex 0.177.4 requires macOS, gpt-6.3-astra and high effort in an isolated worktree.")
+            }
+        }
         Provider::Claude if claude::uses_isolated_writer_policy(version) => {
             let required_model = claude::CURRENT_SINGLE_AGENT_MODEL;
             let required_effort = claude::CURRENT_SINGLE_AGENT_EFFORT;
@@ -1391,7 +1396,28 @@ fn assemble_single_agent_launch(
             bail!("Claude native contract does not match the exact executable version and mode")
         }
     }
+    let structured = request.provider == Provider::Codex
+        && identity.executable_version == codex::STRUCTURED_WRITER_VERSION;
     let mut arguments = native.arguments;
+    if structured {
+        if binding.exact_version != identity.executable_version
+            || binding.mode != crate::provider_compatibility::PolicyMode::SingleAgentWriter
+            || binding.native_policy_revision.as_deref() != Some("codex-single-agent-writer-v4")
+            || binding.launch_revision.as_deref() != Some("llmrelay-codex-single-agent-launch-v4")
+            || request.checkout_scope.is_some()
+        {
+            bail!("The structured Codex writer requires its exact isolated policy.")
+        }
+        arguments.splice(
+            0..0,
+            [
+                "internal-codex-writer".to_owned(),
+                "--".to_owned(),
+                serde_json::to_string(&identity.executable)?,
+                request.native_session_id.unwrap_or_default().to_owned(),
+            ],
+        );
+    }
     let mut recorded_arguments = arguments.clone();
     let environment_keys = if request.provider == Provider::Agy {
         vec!["TMPDIR"]
@@ -1399,7 +1425,11 @@ fn assemble_single_agent_launch(
         arguments.push(format!(
             "{}\n\n{}",
             request.prompt,
-            single_agent_channel_instructions(request.executable_path, &native.role_socket)
+            if structured {
+                codex::structured_writer::INSTRUCTIONS.to_owned()
+            } else {
+                single_agent_channel_instructions(request.executable_path, &native.role_socket)
+            }
         ));
         recorded_arguments.push("<single-agent-prompt>".into());
         native
@@ -1432,7 +1462,11 @@ fn assemble_single_agent_launch(
     }
     Ok(SingleAgentLaunch {
         provider: request.provider,
-        executable: native.executable,
+        executable: if structured {
+            request.executable_path.to_owned()
+        } else {
+            native.executable
+        },
         arguments,
         environment: native.environment,
         cwd: request.cwd.to_path_buf(),

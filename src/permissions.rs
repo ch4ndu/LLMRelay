@@ -16,6 +16,7 @@ pub const APPLICATION_DECISION_SECONDS: i64 = 24 * 60 * 60;
 pub const PROVIDER_PERMISSION_TIMEOUT_SECONDS: u64 = APPLICATION_DECISION_SECONDS as u64 + 30;
 pub const LOCAL_PERMISSION_TIMEOUT_SECONDS: u64 = PROVIDER_PERMISSION_TIMEOUT_SECONDS + 30;
 const MAX_INPUT_BYTES: usize = 64 * 1024;
+const CODEX_WRITER_TRANSPORT: &str = "codex_app_server_v4";
 
 #[derive(Clone, Debug)]
 pub enum BridgeStart {
@@ -542,6 +543,14 @@ pub fn begin_actor_request(
         )
     } else {
         match (request_context.as_ref(), review_error.as_ref()) {
+            (Some(_), None) if payload["transport"] == CODEX_WRITER_TRANSPORT => (
+                None,
+                Some(
+                    "For this Codex writer, review each command and approve it once or deny it."
+                        .to_owned(),
+                ),
+                command_text(context.provider, &tool_name, &raw_input),
+            ),
             (Some(request_context), None) => {
                 match classify_family(
                     context.provider,
@@ -2202,6 +2211,7 @@ fn request_context(
         registered_root,
         identity,
         generation_status,
+        executable_version,
     ): (
         Option<String>,
         String,
@@ -2211,10 +2221,11 @@ fn request_context(
         String,
         String,
         String,
+        String,
     ) = {
         let connection = store.lock()?;
         connection.query_row(
-            "SELECT s.native_session_id,s.status,s.capability_key,COALESCE((SELECT materialization_path FROM single_agent_review_deliveries WHERE session_id=s.id AND role_generation_id=rg.id AND transcript_epoch=s.transcript_epoch AND state='launched'),w.path),w.state,p.repository_path,p.repository_identity,rg.status
+            "SELECT s.native_session_id,s.status,s.capability_key,COALESCE((SELECT materialization_path FROM single_agent_review_deliveries WHERE session_id=s.id AND role_generation_id=rg.id AND transcript_epoch=s.transcript_epoch AND state='launched'),w.path),w.state,p.repository_path,p.repository_identity,rg.status,s.executable_version
              FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id
              JOIN attempts a ON a.id=rg.attempt_id JOIN tasks t ON t.id=a.task_id
              JOIN projects p ON p.id=t.project_id JOIN workspaces w ON w.attempt_id=a.id
@@ -2237,10 +2248,32 @@ fn request_context(
                     row.get(5)?,
                     row.get(6)?,
                     row.get(7)?,
+                    row.get(8)?,
                 ))
             },
         )?
     };
+    let structured_writer = context.provider == Provider::Codex
+        && context.actor == crate::domain::ExecutionActor::SINGLE_AGENT_KEY
+        && executable_version == crate::providers::codex::STRUCTURED_WRITER_VERSION;
+    if structured_writer != (payload["transport"] == CODEX_WRITER_TRANSPORT) {
+        bail!("Codex command transport does not match the running writer")
+    }
+    if structured_writer
+        && (payload["tool_name"] != "exec_command"
+            || !payload["tool_input"]["command"].is_string()
+            || !payload["cwd"].is_string()
+            || !payload["tool_input"]["cwd"].is_string()
+            || ["turn_id", "tool_use_id", "hook_invocation_nonce"]
+                .iter()
+                .any(|key| {
+                    payload[key]
+                        .as_str()
+                        .is_none_or(|id| id.trim().is_empty() || id.len() > 256)
+                }))
+    {
+        bail!("Codex did not supply an exact command, folder and invocation identity")
+    }
     if status != "running"
         || generation_status == "replaced"
         || generation_status == "revoked"

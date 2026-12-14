@@ -2,8 +2,8 @@
   "schema": 1,
   "provider": "codex",
   "pack_id": "llmrelay-codex-policy-modes",
-  "pack_revision": "4",
-  "description": "Codex CLI 0.162.1 contracts for the Single agent writer and app-wide provider checks; separate from the six-role TRIP pack.",
+  "pack_revision": "5",
+  "description": "Codex CLI Single agent contracts and local checks. Each writer version requires separate qualification.",
   "selectors": [
     {
       "predicate_id": "codex-cli-0.162.1",
@@ -76,6 +76,33 @@
           "evidence_revision": "llmrelay-single-agent-read-proof-v1",
           "required_evidence": ["exact_native_policy", "repository_read_report", "session_contract", "native_write_denial"],
           "qualification": {"state": "unqualified", "reason": "Independent review needs reviewed native read-only and fresh-session evidence for this exact Codex version. No model call is available yet."}
+        }
+      ]
+    },
+    {
+      "predicate_id": "codex-cli-0.177.4",
+      "exact_version": "codex-cli 0.177.4",
+      "contracts": [
+        {
+          "mode": "single_agent_writer",
+          "contract_id": "codex-structured-single-agent-writer",
+          "contract_revision": "codex-single-agent-writer-v4",
+          "authority": "workspace_write",
+          "session_contract": "retained",
+          "launch_revision": "llmrelay-codex-single-agent-launch-v4",
+          "native_policy_revision": "codex-single-agent-writer-v4",
+          "credential_revision": "llmrelay-single-agent-credential-v1",
+          "evidence_revision": "llmrelay-single-agent-proof-v1",
+          "required_evidence": [
+            "exact_native_policy",
+            "structured_writer_session",
+            "local_credential",
+            "single_agent_capability_proof"
+          ],
+          "qualification": {
+            "state": "unqualified",
+            "reason": "The Codex 0.177.4 structured writer is awaiting verification and independent review. Choose a supported writer or update LLMRelay when support is available. Signing in again will not enable this writer."
+          }
         }
       ]
     }

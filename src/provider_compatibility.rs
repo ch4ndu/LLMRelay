@@ -591,16 +591,23 @@ impl BundleSet {
             anyhow::bail!("No provisional predicate for this exact native version")
         }
         let mut bundles = Self::embedded();
-        if provider == Provider::Claude {
-            let mut pack: serde_json::Value = serde_json::from_str(&bundles.claude_policy)?;
+        if provider == Provider::Claude
+            || version == crate::providers::codex::STRUCTURED_WRITER_VERSION
+        {
+            let policy = if provider == Provider::Claude {
+                &mut bundles.claude_policy
+            } else {
+                &mut bundles.codex_policy
+            };
+            let mut pack: serde_json::Value = serde_json::from_str(policy)?;
             let mut selector = pack["selectors"]
                 .as_array()
                 .and_then(|selectors| selectors.iter().find(|s| s["exact_version"] == version))
                 .cloned()
-                .ok_or_else(|| anyhow::anyhow!("Missing exact Claude writer selector"))?;
+                .ok_or_else(|| anyhow::anyhow!("Missing exact {provider} writer selector"))?;
             selector["contracts"][0]["qualification"] = serde_json::json!({"state":"unqualified","reason":"Test-only acquisition; independent native evidence review required"});
             pack["selectors"] = serde_json::json!([selector]);
-            bundles.claude_policy = serde_json::to_string(&pack)?;
+            *policy = serde_json::to_string(&pack)?;
             return Ok(bundles);
         }
         let mut pack: serde_json::Value = serde_json::from_str(&bundles.codex_policy)?;
@@ -1017,6 +1024,8 @@ fn validate_policy_pack(pack: &PolicyPack, provider: Provider) -> Result<(), ()>
         {
             return Err(());
         }
+        let structured_writer = provider == Provider::Codex
+            && selector.exact_version == crate::providers::codex::STRUCTURED_WRITER_VERSION;
         let mut modes = BTreeSet::new();
         for contract in &selector.contracts {
             let (authority, session, launch, native, credential, evidence, required) =
@@ -1031,6 +1040,7 @@ fn validate_policy_pack(pack: &PolicyPack, provider: Provider) -> Result<(), ()>
                 || !ids.insert(&contract.contract_id)
                 || contract.contract_id.trim().is_empty()
                 || contract.contract_revision.trim().is_empty()
+                || (structured_writer && contract.contract_revision != native)
                 || contract.authority != authority
                 || contract.session_contract != session
                 || contract.launch_revision != launch
@@ -1053,6 +1063,7 @@ fn validate_policy_pack(pack: &PolicyPack, provider: Provider) -> Result<(), ()>
         let current_claude = provider == Provider::Claude
             && crate::providers::claude::uses_isolated_writer_policy(&selector.exact_version);
         if (!current_codex
+            && !structured_writer
             && !current_claude
             && provider != Provider::Agy
             && !modes.contains(&PolicyMode::ProviderObservation))
@@ -1075,6 +1086,26 @@ type CompiledPolicy = (
 );
 
 fn exact_policy(provider: Provider, version: &str, mode: PolicyMode) -> Result<CompiledPolicy, ()> {
+    if provider == Provider::Codex && version == crate::providers::codex::STRUCTURED_WRITER_VERSION
+    {
+        if mode != PolicyMode::SingleAgentWriter {
+            return Err(());
+        }
+        return Ok((
+            PolicyAuthority::WorkspaceWrite,
+            SessionContract::Retained,
+            "llmrelay-codex-single-agent-launch-v4",
+            "codex-single-agent-writer-v4",
+            SINGLE_AGENT_CREDENTIAL_REVISION,
+            SINGLE_AGENT_EVIDENCE_REVISION,
+            [
+                "exact_native_policy",
+                "structured_writer_session",
+                "local_credential",
+                "single_agent_capability_proof",
+            ],
+        ));
+    }
     let supported = match provider {
         Provider::Agy => {
             crate::providers::agy::supports_interactive(version)
@@ -1402,6 +1433,52 @@ mod tests {
                 .resolve_policy(Provider::Agy, version, PolicyMode::SingleAgentWriter)
                 .is_err());
         }
+    }
+
+    #[test]
+    fn structured_codex_is_an_exact_unqualified_writer_only() {
+        let version = crate::providers::codex::STRUCTURED_WRITER_VERSION;
+        let release = BundleSet::embedded();
+        let fixture = BundleSet::provisional_native_fixture(version).unwrap();
+        let writer = |bundles: &BundleSet| {
+            bundles.resolve_policy(Provider::Codex, version, PolicyMode::SingleAgentWriter)
+        };
+        let binding = writer(&release).unwrap();
+        assert_eq!(binding.contract_revision, "codex-single-agent-writer-v4");
+        assert_eq!(binding.session_contract, SessionContract::Retained);
+        for bundles in [&release, &fixture] {
+            let candidate = writer(bundles).unwrap();
+            assert_eq!(binding.effective_hash, candidate.effective_hash);
+            assert!(candidate.native_calls_disabled_reason().is_some());
+            for mode in [
+                PolicyMode::ProviderObservation,
+                PolicyMode::SingleAgentReader,
+                PolicyMode::SingleAgentReviewer,
+            ] {
+                assert!(bundles
+                    .resolve_policy(Provider::Codex, version, mode)
+                    .is_err());
+            }
+            assert!(bundles
+                .resolve(Provider::Codex, version, RoleKind::Implementer)
+                .is_err());
+        }
+        assert_eq!(
+            release
+                .admission_policy(Provider::Codex, PolicyMode::SingleAgentWriter)
+                .unwrap()
+                .exact_version,
+            CODEX_EXACT_VERSION
+        );
+        let mut altered: serde_json::Value = serde_json::from_str(&fixture.codex_policy).unwrap();
+        altered["selectors"][0]["contracts"][0]["required_evidence"][1] = "hook_trust".into();
+        let incompatible =
+            release.with_policy_packs_for_tests(&altered.to_string(), CLAUDE_POLICY_BYTES);
+        assert!(matches!(
+            writer(&incompatible),
+            Err(CompatibilityError::InvalidManifest { .. })
+        ));
+        assert!(BundleSet::provisional_native_fixture("codex-cli 0.177.5").is_err());
     }
 
     #[test]

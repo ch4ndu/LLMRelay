@@ -58,6 +58,11 @@ enum Command {
     #[command(hide = true)]
     InternalLaunch(InternalLaunchArgs),
     #[command(hide = true)]
+    InternalCodexWriter {
+        #[arg(last = true, allow_hyphen_values = true)]
+        arguments: Vec<String>,
+    },
+    #[command(hide = true)]
     InternalAgyHook {
         #[arg(long)]
         connection: PathBuf,
@@ -1323,6 +1328,9 @@ pub async fn run(cli: Cli) -> Result<()> {
             .await
         }
         Command::Hook(args) => run_hook(args).await,
+        Command::InternalCodexWriter { arguments } => {
+            crate::providers::codex::structured_writer::run(arguments).await
+        }
         Command::InternalAgyHook { connection } => {
             crate::providers::agy_launch::run_hook(&connection).await
         }

@@ -47527,7 +47527,7 @@ fn single_agent_native_permission_is_granted_only_by_a_person_and_delivered_once
             &permission_payload(
                 &native,
                 hook,
-                serde_json::json!({"command":"ls","cwd":cwd}),
+                serde_json::json!({"command":"/usr/bin/true","cwd":cwd}),
                 None,
             ),
             "boot",
@@ -47675,6 +47675,67 @@ fn single_agent_native_permission_is_granted_only_by_a_person_and_delivered_once
         "policy_denied:This Single agent needs the workspace-writer policy before you can approve an action"
     );
     assert!(decide("grant-read-only", &read_only_id, 1).is_err());
+
+    // Even with a matching saved rule, the structured writer requires a new
+    // decision. Keep the same policy key to exercise this independently of version fencing.
+    let legacy = pending(begin(&actor, "legacy", "legacy-connection"));
+    decide_permission(
+        &fixture,
+        "legacy-rule",
+        &legacy,
+        PermissionDecision::AlwaysApprove,
+        Some(PermissionLifetime::Session),
+        "",
+    );
+    fixture.execute(
+        "UPDATE sessions SET executable_version='codex-cli 0.177.4' WHERE id=?1",
+        [&context.session_id],
+    );
+    let BridgeStart::Immediate(response) = begin(&actor, "missing-transport", "no-transport")
+    else {
+        panic!("a structured writer cannot fall back to legacy approval rules")
+    };
+    assert_eq!(response_behavior(&response), "deny");
+    let payload = serde_json::json!({
+        "transport":"codex_app_server_v4", "hook_event_name":"PermissionRequest",
+        "session_id":native,"cwd":cwd,"turn_id":"turn-1","tool_use_id":"tool-1",
+        "hook_invocation_nonce":"structured-once","tool_name":"exec_command",
+        "tool_input":{"command":"/usr/bin/true","cwd":cwd}
+    });
+    let exact =
+        pending(begin_actor_request(&fixture.store, &actor, &payload, "boot", "stdio").unwrap());
+    assert_eq!(consume(&exact, "stdio", &actor), None);
+    let request = workflow::state(&fixture.store)
+        .unwrap()
+        .permission_requests
+        .into_iter()
+        .find(|request| request.id == exact)
+        .unwrap();
+    assert!(request.actionable && request.family_preview.is_null());
+    assert_eq!(request.command_display.as_deref(), Some("/usr/bin/true"));
+    let error = workflow::execute(
+        &fixture.store,
+        &HumanCommand::DecidePermission {
+            operation_id: "no-structured-rule".into(),
+            request_id: exact.clone(),
+            expected_revision: 1,
+            decision: PermissionDecision::AlwaysApprove,
+            lifetime: Some(PermissionLifetime::Session),
+            reason: String::new(),
+        },
+    )
+    .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("no safely reusable command family"));
+    decide("approve-structured", &exact, 1).unwrap();
+    assert_eq!(consume(&exact, "stdio", &actor).as_deref(), Some("allow"));
+    assert_eq!(
+        agenticjira::permissions::mark_response_delivered(&fixture.store, "stdio").unwrap(),
+        1
+    );
+    assert_eq!(consume(&exact, "stdio", &actor).as_deref(), Some("deny"));
+    assert!(begin_actor_request(&fixture.store, &actor, &payload, "boot", "replay").is_err());
 }
 
 #[test]

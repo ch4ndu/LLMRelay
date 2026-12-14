@@ -11,8 +11,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-#[cfg(all(test, target_os = "macos"))]
-mod structured_writer;
+pub(crate) mod structured_writer;
+pub(crate) const STRUCTURED_WRITER_VERSION: &str = "codex-cli 0.177.4";
 
 pub const IMPLEMENTER_NATIVE_POLICY_STATUS: &str = "unknown_unattested";
 pub const IMPLEMENTER_NATIVE_POLICY_REASON: &str = "Codex Implementer requires exact current functional qualification with an owned workspace write and retained native continuity; real native approvals remain subject to authenticated user decisions and app revocation affects only app-owned rules";
@@ -31,7 +31,7 @@ pub const EXACT_CODEX_VERSION: &str = "codex-cli 0.162.1";
 pub(crate) fn interactive_blocker(version: &str) -> Option<String> {
     matches!(version, "codex-cli 0.177.1" | "codex-cli 0.177.4").then(|| {
         format!(
-            "{version} removed the control LLMRelay uses to disable realtime conversation. Interactive roles and Single agent writing require that control. Use {EXACT_CODEX_VERSION} or update LLMRelay when a compatible release is available."
+            "{version} removed the control LLMRelay uses to disable realtime conversation. Interactive TRIP roles and terminal writers require that control. Use {EXACT_CODEX_VERSION} or update LLMRelay when a compatible release is available."
         )
     })
 }
@@ -97,6 +97,7 @@ enum NativeLaunchMode {
     InteractiveStandalone,
     ObservationExec,
     ConversationStdio,
+    WriterStdio,
 }
 
 /// Only these validated fields leave the bounded auth parser; token and JWT
@@ -430,6 +431,9 @@ pub(crate) fn single_agent_native(
     } else {
         super::executable_and_version(Provider::Codex)?
     };
+    if !synthetic && version == STRUCTURED_WRITER_VERSION {
+        return structured_writer::prepare(request, scope, executable);
+    }
     let (disabled_mcp_servers, config_identity, account_identity) = if synthetic {
         // Synthetic preparation never reads the person's Codex configuration.
         (
@@ -954,6 +958,7 @@ fn inspect_native_compatibility(
 
 fn native_version_supported(version: &str, launch_mode: NativeLaunchMode) -> bool {
     match launch_mode {
+        NativeLaunchMode::WriterStdio => version == STRUCTURED_WRITER_VERSION,
         NativeLaunchMode::ConversationStdio => {
             super::codex_app_server::schema_for_version(version).is_some()
         }
@@ -1030,7 +1035,11 @@ fn inspect_single_agent_compatibility(
         ),
     ] {
         if let Some(value) = parse_config(&path, label)? {
-            validate_local_config(&value, label)?;
+            if launch_mode == NativeLaunchMode::WriterStdio {
+                structured_writer::validate_config(&value)?;
+            } else {
+                validate_local_config(&value, label)?;
+            }
             let names = mcp_names(&value, label)?;
             if loaded {
                 unconditional.extend(names);
@@ -1068,7 +1077,11 @@ fn inspect_single_agent_compatibility(
         let Some(value) = parse_config(&path, "project ancestor")? else {
             continue;
         };
-        validate_local_config(&value, "project ancestor")?;
+        if launch_mode == NativeLaunchMode::WriterStdio {
+            structured_writer::validate_config(&value)?;
+        } else {
+            validate_local_config(&value, "project ancestor")?;
+        }
         let names = mcp_names(&value, "project ancestor")?;
         if names.iter().any(|name| !unconditional.contains(name)) {
             let layers = match user_config {
@@ -1095,6 +1108,7 @@ fn inspect_single_agent_compatibility(
             NativeLaunchMode::InteractiveStandalone => INTERACTIVE_STANDALONE_MODE,
             NativeLaunchMode::ObservationExec => "absent",
             NativeLaunchMode::ConversationStdio => "owned_local_stdio_v1",
+            NativeLaunchMode::WriterStdio => "codex_app_server_v4",
         },
         "capability_roots": "not_supplied_by_local_cli_adapter",
         "remote_executor": "not_forwarded_by_cleared_child_environment",
@@ -1634,11 +1648,16 @@ mod executor_environment_tests {
                 false,
             ),
             ("0.167.0", false, false, false),
+            (STRUCTURED_WRITER_VERSION, false, false, false),
         ] {
             assert_eq!(
                 native_version_supported(version, NativeLaunchMode::ConversationStdio),
                 conversation,
                 "conversation version {version}"
+            );
+            assert_eq!(
+                native_version_supported(version, NativeLaunchMode::WriterStdio),
+                version == STRUCTURED_WRITER_VERSION
             );
             for (mode, expected) in [
                 (NativeLaunchMode::InteractiveStandalone, standalone),

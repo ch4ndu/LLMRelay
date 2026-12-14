@@ -264,7 +264,7 @@ fn writer_inspection_checks_the_installed_version_without_contacting_a_model() {
         (
             Provider::Codex,
             "codex-cli 0.177.4",
-            Some("realtime conversation"),
+            Some("structured writer"),
         ),
         (Provider::Claude, "2.1.346 (Claude Code)", None),
         (Provider::Claude, "2.1.347 (Claude Code)", Some("2.1.346")),

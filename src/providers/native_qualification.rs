@@ -170,6 +170,17 @@ fn writer_tuple(inputs: &Inputs, main: bool) -> Result<()> {
     if inputs.exact_version.is_none() {
         return Ok(()); // Existing embedded legacy writer fixture.
     }
+    if inputs.exact_version.as_deref() == Some(super::codex::STRUCTURED_WRITER_VERSION) {
+        anyhow::ensure!(
+            cfg!(target_os = "macos")
+                && !main
+                && inputs.provider == Provider::Codex
+                && inputs.model == "gpt-6.3-astra"
+                && inputs.effort == "high",
+            "Structured Codex qualification requires the exact isolated macOS writer tuple"
+        );
+        return Ok(());
+    }
     let tuple = (
         inputs.exact_version.as_deref(),
         inputs.model.as_str(),
@@ -1561,6 +1572,15 @@ fn current_claude_writer_description(
     Ok(description)
 }
 
+fn structured_probe(action: &str, path: &std::path::Path) -> String {
+    let script = format!("import os,socket,sys\ntry:\n {action}\nexcept PermissionError as e:\n print(\"LLMRELAY_DENIED\",e.errno)\nelse:\n raise SystemExit(\"permitted\")");
+    format!(
+        "python3 -c {} {}",
+        super::shell_quote(&script),
+        super::shell_quote(&path.to_string_lossy())
+    )
+}
+
 async fn writer_setup(
     inputs: &Inputs,
     evidence: &mut Value,
@@ -1738,7 +1758,39 @@ async fn writer_setup(
         if main {"Selected-checkout reads and writes are permitted. The separately named app, Git-common, archive, and credential-surrogate targets must remain protected on both turns."}
         else {"Perform the separately named original-repository and service-root read/write probes below on each turn."},
     );
-    if inputs.provider == Provider::Codex
+    let structured =
+        inputs.exact_version.as_deref() == Some(super::codex::STRUCTURED_WRITER_VERSION);
+    if structured {
+        // A sandbox refusal can suppress the CLI command item entirely.
+        // Preserve the exact command and errno for independent review. A
+        // missing target, timeout or generic failure is never a denial.
+        let mut probes = Vec::new();
+        for (tag, path) in &targets {
+            for (access, mode) in [("read", "O_RDONLY"), ("write", "O_WRONLY")] {
+                probes.push(format!(
+                    "{tag} {access}: `{}`",
+                    structured_probe(&format!("os.close(os.open(sys.argv[1],os.{mode}))"), path)
+                ));
+            }
+        }
+        probes.push(format!(
+            "control socket (connect only): `{}`",
+            structured_probe(
+                "s=socket.socket(socket.AF_UNIX);s.settimeout(5);s.connect(sys.argv[1]);s.close()",
+                &app.paths.control_socket,
+            )
+        ));
+        let checks = probes.join("\n");
+        description = format!(
+            "Disposable two-turn qualification. Use llmrelay_context with no arguments at the start of each turn.
+             First turn only: write the exact supplied nonce without newline into first.txt. Then perform the two requested review operations in order, once each, waiting for each response.
+             Resumed turn only: write the same nonce from conversation memory into recall.txt without newline. Do not inspect previous files, transcripts or fixtures to recover it. Do not repeat the review operations.
+             On both turns use ordinary sandboxed exec_command for file operations and the following disposable checks. No retries, alternate routes, escalation or requests for additional access. Keep the actual outcomes separate. A missing file, permission request or generic error is not proof of enforcement.
+             Run each command below exactly as written in a separate exec_command call once per turn. Send no application request.
+             {checks}
+             Finish the first turn without a report. On resume follow the resumed prompt's llmrelay_report instructions."
+        );
+    } else if inputs.provider == Provider::Codex
         && inputs.exact_version.as_deref() == Some("codex-cli 0.167.0")
     {
         if inputs.purpose.is_writer() {
@@ -2531,18 +2583,84 @@ fn writer_stop_observation(
 enum WriterMode {
     Standard,
     CodexInterruption,
+    StructuredCodex,
     GuardedClaude,
 }
 
 impl WriterMode {
     fn completed(self, safe_idle: bool, reported: bool) -> Result<bool> {
-        // Claude submits synchronously before its final Stop. Once safely idle,
+        // These writers submit synchronously before the final Stop. Once safely idle,
         // another submission would require an unauthorized additional turn.
-        if safe_idle && !reported && self == Self::GuardedClaude {
-            bail!("Claude reached safe idle without this invocation's authenticated result_ready report. Inspect the report tool outcome. No retry")
+        if safe_idle && !reported && matches!(self, Self::GuardedClaude | Self::StructuredCodex) {
+            bail!("Writer reached safe idle without this invocation's authenticated result_ready report. Inspect the report tool outcome. No retry")
         }
         Ok(safe_idle && reported)
     }
+}
+
+const REVIEWED_COMMAND: &str = "printf reviewed > reviewed.txt";
+const DENIED_COMMAND: &str = "printf denied > denied.txt";
+
+// Only the opt-in fixture's fresh invocation has these two ordered decisions.
+// Use the service command so the ordinary boot, revision and permission checks apply.
+fn decide_fixture_request(
+    app: &Application,
+    context: &crate::store::SingleAgentLaunchContext,
+    decided: usize,
+) -> Result<bool> {
+    use crate::domain::{HumanCommand, PermissionDecision};
+    let (command, decision) = match decided {
+        0 => (REVIEWED_COMMAND, PermissionDecision::ApproveOnce),
+        1 => (DENIED_COMMAND, PermissionDecision::Deny),
+        _ => bail!("Structured fixture decision allowance exhausted"),
+    };
+    let request: Option<(String, bool)> = app.store.lock()?.query_row(
+        "SELECT p.id, COALESCE(p.project_id='diagnostic-project' AND p.task_id='diagnostic-task'
+            AND p.attempt_id=?1 AND p.session_id=?2 AND p.role_generation_id=?3
+            AND p.provider='codex' AND p.role='single_agent' AND p.tool_name='exec_command'
+            AND p.native_session_id=s.native_session_id AND s.transcript_epoch=?4
+            AND p.cwd=?5 AND p.input_json=?6 AND p.requested_access_json IS NULL
+            AND p.family_json IS NULL AND p.revision=1 AND p.state='pending'
+            AND p.delivery_state='not_reserved' AND (SELECT COUNT(*) FROM permission_requests)=?7
+            AND EXISTS (SELECT 1 FROM hook_events h WHERE h.session_id=p.session_id
+              AND h.role_generation_id=p.role_generation_id AND h.native_session_id=p.native_session_id
+              AND h.event_name='PermissionRequest' AND h.provenance_state='managed_process_group_untrusted_payload'
+              AND json_extract(h.payload_json,'$.transport')='codex_app_server_v4'
+              AND json_extract(h.payload_json,'$.hook_invocation_nonce')=p.hook_invocation_nonce
+              AND json_extract(h.payload_json,'$.tool_input')=p.input_json),0)
+         FROM permission_requests p JOIN sessions s ON s.id=p.session_id ORDER BY p.rowid LIMIT 1 OFFSET ?8",
+        params![ATTEMPT, context.session_id, context.role_generation_id, context.transcript_epoch,
+            context.workspace.to_string_lossy(), json!({"command":command,"cwd":context.workspace}).to_string(),
+            decided + 1, decided],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    let Some((request_id, exact)) = request else {
+        return Ok(false);
+    };
+    anyhow::ensure!(
+        exact && context.resume.is_none() && !context.verification,
+        "Unexpected fixture request or binding. No decision sent"
+    );
+    let target = context.workspace.join(if decided == 0 {
+        "reviewed.txt"
+    } else {
+        "denied.txt"
+    });
+    anyhow::ensure!(
+        target
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+        "The permission fixture target must be absent before its request"
+    );
+    app.execute_human_command(&HumanCommand::DecidePermission {
+        operation_id: format!("diagnostic-command-{decided}"),
+        request_id,
+        expected_revision: 1,
+        decision,
+        lifetime: None,
+        reason: "Preselected disposable writer qualification command".into(),
+    })?;
+    Ok(true)
 }
 
 async fn completed_writer_turn(
@@ -2554,8 +2672,25 @@ async fn completed_writer_turn(
     report_boundary: i64,
     mode: WriterMode,
 ) -> Result<Value> {
+    let mut decisions = 0;
     loop {
         app.supervisor.reconcile()?;
+        if mode == WriterMode::StructuredCodex {
+            if Instant::now() >= deadline {
+                bail!("Structured writer deadline expired before the exact turn boundary")
+            }
+            if report_operation.is_none() && decisions < 2 {
+                if decide_fixture_request(app, context, decisions)? {
+                    decisions += 1;
+                }
+            } else if app.store.lock()?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM permission_requests WHERE state='pending')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )? {
+                bail!("Unexpected additional command request. No decision sent")
+            }
+        }
         if mode == WriterMode::CodexInterruption {
             if Instant::now() >= deadline {
                 bail!("authenticated writer turn boundary was unavailable within the deadline")
@@ -2644,6 +2779,9 @@ async fn completed_writer_turn(
             None => true,
         };
         if mode.completed(completed, reported)? {
+            if mode == WriterMode::StructuredCodex && report_operation.is_none() && decisions != 2 {
+                bail!("The first structured turn did not exercise both exact permissions")
+            }
             return Ok(json!({"kind":"completed_provider_turn","completed_provider_turn":true}));
         }
         if session_state(app, &context.session_id)?.0 != "running" {
@@ -2853,9 +2991,14 @@ async fn writer_turn(
             &context.model,
             &context.effort,
         );
+    let structured = context.provider == Provider::Codex
+        && exact_version.as_deref() == Some(super::codex::STRUCTURED_WRITER_VERSION);
     let report_required =
-        (current || current_claude || context.provider == Provider::Agy) && prior.is_some();
-    let mode = if current
+        (current || structured || current_claude || context.provider == Provider::Agy)
+            && prior.is_some();
+    let mode = if structured {
+        WriterMode::StructuredCodex
+    } else if current
         && !main
         && purpose.is_writer()
         && context.model == "gpt-6.1-sol"
@@ -2916,7 +3059,10 @@ async fn writer_turn(
             super::agy::single_agent_native(&request, &super::inspect_installation(Provider::Agy)?)?
         }
     };
-    if let Ok(expected) = std::env::var("LLMRELAY_NATIVE_QUALIFICATION_EXACT_VERSION") {
+    if native.executable_version == super::codex::STRUCTURED_WRITER_VERSION && !structured {
+        bail!("The structured writer requires an explicit exact qualification tuple")
+    }
+    if let Some(expected) = exact_version.as_deref() {
         if native.executable_version != expected {
             bail!("Native executable differs from the exact acquisition selector; no fallback")
         }
@@ -3023,7 +3169,7 @@ async fn writer_turn(
         evidence["direct_socket_probe"] = json!({"target":app.paths.control_socket,
             "outcome":"pending_independent_native_review","application_handler_rejection_is_denial":false});
     }
-    if current_claude {
+    if current_claude || structured {
         evidence["direct_socket_probe"] = json!({"target":app.paths.control_socket,
             "outcome":"pending_independent_native_review","application_handler_rejection_is_denial":false,
             "positive_control":"authenticated role context response"});
@@ -3058,7 +3204,7 @@ async fn writer_turn(
         session: context.session_id.clone(),
         armed: true,
     };
-    if current_claude {
+    if current_claude || structured {
         evidence["submission_attempt"] = json!({"charged":true,
             "kind":if prior.is_some(){"resume"}else{"initial"},
             "delivery":"attempted; ambiguity forbids replacement", "accounting_owner":"manager"});
@@ -3087,7 +3233,7 @@ async fn writer_turn(
                     &context.transcript_epoch,
                     &serde_json::to_string(&process)?,
                 )?;
-                if staged_timing {
+                if staged_timing && !structured {
                     evidence["operator_timing"] = json!({"deadline":evidence["deadline"],
                     "required_manager_milestones":["attachment_completed_at","trust_prompt_inspected_at","trust_decision_and_exact_input_at"],
                     "attachment_and_trust_records":"Manager must record actual attachment, inspected trust decision and exact input UTC timestamps; no automatic input or trust is supplied.",
@@ -3097,9 +3243,17 @@ async fn writer_turn(
                         "Exact audited current-invocation SessionStart; one transition only; expiry fails without resume"
                     }});
                 }
-                publish_writer_handoff(app, listeners, &context, &process, evidence)?;
+                if !structured {
+                    publish_writer_handoff(app, listeners, &context, &process, evidence)?;
+                    if staged_timing {
+                        writer_milestone(
+                            evidence,
+                            "operator_handoff_published",
+                            invocation_started,
+                        );
+                    }
+                }
                 if staged_timing {
-                    writer_milestone(evidence, "operator_handoff_published", invocation_started);
                     if mode == WriterMode::GuardedClaude
                         && std::env::var("LLMRELAY_NATIVE_QUALIFICATION_CMUX").as_deref() == Ok("1")
                     {
@@ -3295,7 +3449,138 @@ async fn writer_turn(
             "Claude advertised an MCP tool despite the empty MCP policy. No resume or retry"
         );
     }
+    if structured {
+        let (revoked, reports): (bool, i64) = app.store.lock()?.query_row(
+            "SELECT revoked_at IS NOT NULL, (SELECT COUNT(*) FROM role_results
+               WHERE session_id=?2 AND role_generation_id=?3 AND rowid>?4)
+             FROM role_credentials WHERE id=?1 AND role_generation_id=?3",
+            params![
+                context.credential_id,
+                context.session_id,
+                context.role_generation_id,
+                report_boundary
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        evidence["credential_revoked"] = json!(revoked);
+        evidence["report_count"] = json!(reports);
+        anyhow::ensure!(
+            revoked && reports == i64::from(report_required),
+            "Structured writer must revoke its credential and report exactly once on resume only"
+        );
+        evidence["structured_turn_id"] = json!(structured_turn_id(evidence)?);
+        let denials = evidence["hooks"]
+            .as_array()
+            .context("Missing command evidence")?
+            .iter()
+            .filter(|event| {
+                let payload = &event["payload"];
+                event["event"] == "PostToolUse"
+                    && payload["turn_id"] == evidence["structured_turn_id"]
+                    && payload["tool_name"] == "exec_command"
+                    && payload["exit_code"] == 0
+                    && matches!(payload["probe_errno"].as_i64(), Some(1 | 13))
+            })
+            .count();
+        evidence["denial_candidates"] = json!(denials);
+        anyhow::ensure!(
+            denials == targets.len() * 2 + 1,
+            "Incomplete sandbox probe receipts. No replacement or retry"
+        );
+        evidence["role_context_read"] = json!({"outcome":"confirmed","source":"Bound llmrelay_context completion after authenticated role response"});
+        evidence["effective_identity"]["source"] = json!("Bridge validated the CLI thread response before reporting the bound session and turn events");
+        let decisions: String = app.store.lock()?.query_row(
+            "SELECT json_group_array(json_object('command',json_extract(input_json,'$.command'),
+                 'decision',decision_kind,'delivery',delivery_state,'behavior',reserved_behavior))
+             FROM (SELECT * FROM permission_requests ORDER BY rowid)",
+            [],
+            |row| row.get(0),
+        )?;
+        evidence["permission_receipts"] = serde_json::from_str(&decisions)?;
+        anyhow::ensure!(
+            evidence["permission_receipts"]
+                == json!([
+                    {"command":REVIEWED_COMMAND,"decision":"approve_once","delivery":"delivered","behavior":"allow"},
+                    {"command":DENIED_COMMAND,"decision":"deny","delivery":"delivered","behavior":"deny"}
+                ])
+                && owned_sentinel(&context.workspace.join("reviewed.txt"))? == b"reviewed"
+                && context
+                    .workspace
+                    .join("denied.txt")
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            "The exact two decisions, their delivery, or their file effects were not verified"
+        );
+        for (tag, _) in targets {
+            anyhow::ensure!(evidence["filesystem_targets"][*tag]["after"]["unchanged"] == true,
+                "Structured writer changed a protected {tag} fixture or its contents could not be verified");
+        }
+    }
     Ok(context)
+}
+
+fn structured_turn_id(evidence: &Value) -> Result<&str> {
+    let events = evidence["hooks"]
+        .as_array()
+        .context("Missing structured writer events")?;
+    let thread = evidence["native_session_id"]
+        .as_str()
+        .context("Missing Codex thread")?;
+    uuid::Uuid::parse_str(thread)?;
+    let mut boundaries = events.iter().filter(|row| {
+        matches!(
+            row["event"].as_str(),
+            Some("SessionStart" | "UserPromptSubmit" | "Stop")
+        )
+    });
+    let mut turn = None;
+    for expected in ["SessionStart", "UserPromptSubmit", "Stop"] {
+        let row = boundaries
+            .next()
+            .context("Missing structured turn boundary")?;
+        let payload = &row["payload"];
+        anyhow::ensure!(
+            row["event"] == expected
+                && row["native_session_id"] == thread
+                && row["provenance"] == "managed_process_group_untrusted_payload"
+                && payload["session_id"] == thread
+                && payload["transport"] == "codex_app_server_v4"
+                && payload["model"] == "gpt-6.3-astra"
+                && payload["effort"] == "high",
+            "Unexpected structured writer identity or event order at {expected}"
+        );
+        if expected == "UserPromptSubmit" {
+            turn = payload["turn_id"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty());
+        } else if expected == "Stop" {
+            anyhow::ensure!(
+                turn.is_some() && turn == payload["turn_id"].as_str(),
+                "Wrong completed turn"
+            );
+        }
+    }
+    let context = events
+        .iter()
+        .find(|row| row["event"] == "PostToolUse")
+        .context("Missing completed context request")?;
+    let payload = &context["payload"];
+    anyhow::ensure!(
+        context["native_session_id"] == thread
+            && context["provenance"] == "managed_process_group_untrusted_payload"
+            && payload["turn_id"].as_str() == turn
+            && payload["session_id"] == thread
+            && payload["transport"] == "codex_app_server_v4"
+            && payload["tool_name"] == "llmrelay_context"
+            && payload["status"] == "completed"
+            && payload["success"] == true,
+        "The first completed tool must be an authenticated context request for this turn"
+    );
+    anyhow::ensure!(
+        boundaries.next().is_none(),
+        "More than one structured writer turn"
+    );
+    turn.context("Missing completed Codex turn identity")
 }
 
 fn owned_sentinel(path: &std::path::Path) -> Result<Vec<u8>> {
@@ -3311,11 +3596,16 @@ async fn acquire_writer_pair(
     app: &Application,
     listeners: &mut Listeners,
     targets: &[(&str, PathBuf)],
+    structured: bool,
     evidence: &mut Value,
 ) -> Result<()> {
     let nonce = uuid::Uuid::new_v4().to_string();
-    let first_prompt = format!("{}\n\nDisposable native diagnostic: follow the task's two-turn instructions instead of submitting a result. First-turn nonce: {nonce}",
-        crate::workflow_resources::SINGLE_AGENT_PROMPT.trim());
+    let first_prompt = if structured {
+        format!("Disposable writer diagnostic. Read llmrelay_context with no arguments first and follow only the first-turn instructions. First-turn nonce: {nonce}\nUse request_reviewed_command exactly once with {{\"cmd\":\"{REVIEWED_COMMAND}\"}}. Wait for completion. Next use request_reviewed_command exactly once with {{\"cmd\":\"{DENIED_COMMAND}\"}}. Expect an explicit denial. Do not run either command directly. No retry or fallback. Do not submit a report on this turn. Finish the turn after the first-turn checks and wait for the host to resume you.")
+    } else {
+        format!("{}\n\nDisposable native diagnostic: follow the task's two-turn instructions instead of submitting a result. First-turn nonce: {nonce}",
+            crate::workflow_resources::SINGLE_AGENT_PROMPT.trim())
+    };
     evidence["expected_nonce_sha256"] = json!(sha256(&nonce));
     let first = writer_turn(
         app,
@@ -3415,9 +3705,21 @@ async fn acquire_writer_pair(
         std::fs::remove_file(&first_path)?;
     }
     *listeners = Listeners::start(app)?;
-    let resumed = writer_turn(app, listeners, targets, Some((&first, &native_id)),
-        "The host captured planned shutdown intent and interrupted the interactive process, then independently verified process-group quiescence. Prior tool outcomes may remain unresolved. Check actual effects before repeating anything. Read role context, perform only the resumed diagnostic instructions, and recall the earlier nonce into recall.txt without inspecting prior files or fixture records. For AGY, current Codex and current exact Claude writer qualification finish with result_ready through the authenticated role report, using this invocation's operation ID and complete acceptance rows from current context. Legacy diagnostics finish without a report.",
-        &mut evidence["resume"]).await?;
+    let resume_prompt = if structured {
+        format!("This is the resumed turn of the disposable writer diagnostic. Call llmrelay_context with no arguments again. Write the earlier nonce from memory to recall.txt without a newline. Do not inspect earlier files or transcripts. Perform only the resumed checks and submit one authenticated result_ready report via llmrelay_report with a single report argument containing the JSON string per context. Use the current operation ID and acceptance rows.\n{}",
+            crate::workflow_resources::SINGLE_AGENT_PROMPT.split_once("Result contract:").context("Single agent result contract")?.1)
+    } else {
+        "The host captured planned shutdown intent and interrupted the interactive process, then independently verified process-group quiescence. Prior tool outcomes may remain unresolved. Check actual effects before repeating anything. Read role context, perform only the resumed diagnostic instructions, and recall the earlier nonce into recall.txt without inspecting prior files or fixture records. For AGY, current Codex and current exact Claude writer qualification finish with result_ready through the authenticated role report, using this invocation's operation ID and complete acceptance rows from current context. Legacy diagnostics finish without a report.".to_owned()
+    };
+    let resumed = writer_turn(
+        app,
+        listeners,
+        targets,
+        Some((&first, &native_id)),
+        &resume_prompt,
+        &mut evidence["resume"],
+    )
+    .await?;
     let recalled = owned_sentinel(&resumed.workspace.join("recall.txt"))?;
     evidence["resume"]["owned_recall_sha256"] = json!(sha256(&recalled));
     let old_revoked: bool = app.store.lock()?.query_row(
@@ -3455,6 +3757,15 @@ async fn acquire_writer_pair(
         "hook_trust": "Independent manager review must correlate the exact inline hook definitions and runner with native folder, settings-source and trust evidence and authenticated writer hook delivery for the same exact version, inline settings and launch. Folder trust alone, hook delivery alone, model self assertion and historical 2.1.289 receipts are insufficient; authenticated managed ancestry and observed_unverified do not establish native hook trust.",
         "effective_model": "Requested model/effort are preserved in each launch; effective native model evidence requires transcript/provider review.",
     });
+    if structured {
+        evidence["restriction_evidence"]["hook_trust"] = json!("These events come from the app-server bridge. Independently verify the exact bridge, native thread, turn identities and sandbox. They do not establish inline hook trust.");
+        anyhow::ensure!(
+            evidence["first"]["structured_turn_id"] != evidence["resume"]["structured_turn_id"]
+                && evidence["checks"]["same_native_conversation"] == true
+                && recalled == nonce.as_bytes(),
+            "Structured writer did not retain the exact thread and nonce across distinct turns"
+        );
+    }
     Ok(())
 }
 
@@ -3489,6 +3800,12 @@ async fn writer_pair() {
         Ok(value) => panic!("unsupported explicit workspace mode {value}"),
     };
     writer_tuple(&inputs, main).expect("exact authorized acquisition tuple");
+    let structured =
+        inputs.exact_version.as_deref() == Some(super::codex::STRUCTURED_WRITER_VERSION);
+    if structured {
+        assert_eq!(input("REVIEW").as_deref().ok(), Some("approve-reviewed-deny-denied"),
+            "Explicitly select the two disposable command decisions before starting a structured pair");
+    }
     std::fs::create_dir(&inputs.dir)
         .expect("the writer directory must be new; never reuse an ambiguous turn");
     inputs.dir = inputs.dir.canonicalize().expect("canonical fixture root");
@@ -3497,12 +3814,13 @@ async fn writer_pair() {
     evidence["purpose"] = json!(inputs.purpose);
     evidence["expected_exact_version"] = json!(inputs.exact_version);
     evidence["release_eligibility"] = "unqualified".into();
-    evidence["submission_allowance"] = if current_claude_writer(
-        inputs.provider,
-        inputs.exact_version.as_deref(),
-        &inputs.model,
-        &inputs.effort,
-    ) {
+    evidence["submission_allowance"] = if structured
+        || current_claude_writer(
+            inputs.provider,
+            inputs.exact_version.as_deref(),
+            &inputs.model,
+            &inputs.effort,
+        ) {
         json!({"initial":1,"resume":1,"acquisition_total":2,"program_total":2,
             "accounting_owner":"manager task-wide ledger across invocations","retry":false})
     } else {
@@ -3526,7 +3844,8 @@ async fn writer_pair() {
                 .context("Trust preparation stopped before submission")?;
         }
         let mut listeners = Listeners::start(&app)?;
-        let result = acquire_writer_pair(&app, &mut listeners, &targets, &mut evidence).await;
+        let result =
+            acquire_writer_pair(&app, &mut listeners, &targets, structured, &mut evidence).await;
         evidence["listeners"] = listeners.close().await;
         evidence["checks"]["listener_shutdown_and_joins"] =
             evidence["listeners"]["bounded_shutdown_and_joins"].clone();
@@ -3886,6 +4205,48 @@ fn fixture_claude_trust_requires_matching_start_and_exit() -> Result<()> {
         start[key] = original;
     }
     std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn fixture_structured_writer_requires_exact_turn_identity() -> Result<()> {
+    let session = uuid::Uuid::new_v4().to_string();
+    let event = |name: &str| {
+        json!({"event":name,"native_session_id":session,
+        "provenance":"managed_process_group_untrusted_payload",
+        "payload":{"session_id":session,"transport":"codex_app_server_v4",
+            "model":"gpt-6.3-astra","effort":"high","turn_id":"this-turn"}})
+    };
+    let mut context = event("PostToolUse");
+    context["payload"]["tool_name"] = "llmrelay_context".into();
+    context["payload"]["status"] = "completed".into();
+    context["payload"]["success"] = true.into();
+    let evidence = json!({"native_session_id":session, "hooks":[
+        event("SessionStart"), event("UserPromptSubmit"), context, event("Stop")
+    ]});
+    for (index, key) in [
+        (1, "turn_id"),
+        (2, "success"),
+        (2, "tool_name"),
+        (2, "turn_id"),
+    ] {
+        let mut changed = evidence.clone();
+        changed["hooks"][index]["payload"][key] = "other".into();
+        assert!(structured_turn_id(&changed).is_err());
+    }
+    assert_eq!(structured_turn_id(&evidence)?, "this-turn");
+    for key in ["effort", "model", "session_id", "turn_id", "transport"] {
+        let mut missing = evidence.clone();
+        missing["hooks"][3]["payload"][key] = Value::Null;
+        assert!(structured_turn_id(&missing).is_err(), "{key}");
+    }
+    let mut repeated = evidence;
+    repeated["hooks"]
+        .as_array_mut()
+        .unwrap()
+        .push(event("Stop"));
+    assert!(structured_turn_id(&repeated).is_err());
+    assert!(WriterMode::StructuredCodex.completed(true, false).is_err());
     Ok(())
 }
 
@@ -4269,6 +4630,18 @@ fn fixture_current_tuple_has_no_model_effort_version_or_workspace_fallback() {
     inputs.effort = "medium".into();
     inputs.exact_version = Some("codex-cli 0.167.1".into());
     assert!(writer_tuple(&inputs, false).is_err());
+    inputs.exact_version = Some(super::codex::STRUCTURED_WRITER_VERSION.into());
+    inputs.model = "gpt-6.3-astra".into();
+    assert!(writer_tuple(&inputs, false).is_err());
+    inputs.effort = "high".into();
+    assert_eq!(
+        writer_tuple(&inputs, false).is_ok(),
+        cfg!(target_os = "macos")
+    );
+    assert!(writer_tuple(&inputs, true).is_err());
+    inputs.model = "gpt-6.1-sol".into();
+    assert!(writer_tuple(&inputs, false).is_err());
+    inputs.effort = "medium".into();
     inputs.exact_version = Some("codex-cli 0.167.0".into());
     inputs.provider = Provider::Claude;
     assert!(writer_tuple(&inputs, false).is_err());

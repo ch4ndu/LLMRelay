@@ -120,13 +120,11 @@ fn codex_check_reasons_name_the_actual_blocker_without_sign_in_advice() {
         let reason = codex_observation_account(&scope, version).unwrap_err();
         assert!(reason.contains(version) && reason.contains("realtime conversation"));
         assert!(!reason.contains("sign-in"));
-        let writer = bundles
-            .resolve_policy(
-                crate::domain::Provider::Codex,
-                version,
-                crate::provider_compatibility::PolicyMode::SingleAgentWriter,
-            )
-            .unwrap_err();
+        let writer = bundles.resolve_policy(
+            crate::domain::Provider::Codex,
+            version,
+            crate::provider_compatibility::PolicyMode::SingleAgentWriter,
+        );
         let manager = bundles
             .resolve(
                 crate::domain::Provider::Codex,
@@ -134,7 +132,13 @@ fn codex_check_reasons_name_the_actual_blocker_without_sign_in_advice() {
                 crate::domain::RoleKind::Manager,
             )
             .unwrap_err();
-        assert_eq!(writer.explanation().message, reason);
+        if version == providers::codex::STRUCTURED_WRITER_VERSION {
+            let writer = writer.unwrap();
+            let blocked = writer.native_calls_disabled_reason().unwrap();
+            assert!(blocked.contains("structured writer") && !blocked.contains("realtime"));
+        } else {
+            assert_eq!(writer.unwrap_err().explanation().message, reason);
+        }
         assert_eq!(manager.explanation().message, reason);
     }
     assert!(!mismatch.contains("realtime conversation"));

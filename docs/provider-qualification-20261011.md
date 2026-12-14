@@ -104,20 +104,39 @@ workspace write access and excluded temporary roots, but its network boolean
 cannot establish the restricted proxy or socket allowlist. The existing
 conversation adapter declines write requests and remains read-only.
 
-The macOS test `providers::codex::structured_writer::local_policy` runs
+The macOS test `providers::codex::structured_writer::tests::local_policy` runs
 without credentials or a model turn. On 0.177.4 the default `command/exec`
 policy allowed a worktree write and a connection to the disposable role
 socket. macOS denied reads of both protected files and a write outside the
 worktree. The control listener received no connection. The test deliberately
 points speculative model connections at a closed local endpoint.
 
-A separate local experiment supplied scripted responses over loopback.
-Two successive CLI processes started and resumed the same thread, wrote
-the expected files, and each delivered an explicit escalation request.
-Both requests were declined and the outside file remained absent. This
-leaves real model behavior, LLMRelay's permission inbox, authenticated role
-reports and credential rotation unverified. The structured writer is
-test-only. Neither experiment qualifies the terminal adapter.
+## Codex 0.177.4 structured writer
+
+**Unqualified.** Revision 5 adds a separate macOS writer candidate for
+`gpt-6.3-astra` at high effort in an isolated worktree. The app blocks
+production dispatch and paid profile probes. The terminal and TRIP
+contracts remain unchanged.
+
+An early scripted test found that accepting a native escalation allowed a
+write outside the disposable worktree. The bridge now disables native
+escalation. An explicit command request goes through the LLMRelay inbox
+for one decision. Approval runs the exact command through the same app
+server's sandboxed `command/exec`. Stored permission rules do not apply.
+The role credential stays in the bridge.
+
+On December 14 the live attempt stopped on a CLI deprecation warning
+after submission of `turn/start`. No turn acknowledgement or permission
+decision was recorded. Delivery remains uncertain. There was no retry.
+Startup now checks the idle thread after draining startup notifications
+and explicitly disables both subagent implementations.
+
+The installed CLI passed a no-turn preflight. With scripted loopback
+responses, the service observed a fresh and resumed thread, one allowed
+and one denied command, credential rotation and a single authenticated
+report. These checks cannot establish live model behavior. Release still
+requires a live pair and independent review of the exact command outcomes,
+session identity, sandbox and role events.
 
 ## Claude 2.1.346 Single agent writer
 
