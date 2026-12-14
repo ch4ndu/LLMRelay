@@ -2357,6 +2357,10 @@ final class DesktopModel: ObservableObject {
             message = "The request was closed without starting any provider checks."
         } else if result["state"].oneOf("workspace_recovery_stale", "workspace_recovery_required") {
             message = "The reservation changed or still needs recovery. Review the latest record in Diagnostics."
+        } else if request.kind == "add_project" && result["state"] == "created" {
+            message = "Project added. Pickup starts paused. Configure a writer in Providers or create a draft in Tickets."
+        } else if request.kind == "create_task" && result["state"] == "backlog" {
+            message = "Draft saved as " + result["entity_id"].text + ". The ticket hasn’t been queued."
         } else {
             message = "The service recorded the request. Review the latest state for the result."
         }

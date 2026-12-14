@@ -126,6 +126,7 @@ struct WorkspaceSnapshot: Decodable {
     private(set) var taskByID: [String: Task] = [:]
     private(set) var projectCounts: [String: Int] = [:]
     private(set) var attentionTasks: Set<String> = []
+    var isEmpty: Bool { projects.isEmpty && tasks.isEmpty && attention.isEmpty && sessions.isEmpty }
 
     private enum CodingKeys: String, CodingKey {
         case instance_key, incarnation, revision, projects, tasks, attention, sessions
@@ -331,7 +332,25 @@ struct WorkspaceView: View {
 
     var body: some View {
         Group {
-            if let snapshot = model.snapshot {
+            if let snapshot = model.snapshot, snapshot.isEmpty {
+                VStack(spacing: 16) {
+                    Image(systemName: "folder.badge.plus")
+                        .font(.system(size: 42)).foregroundColor(.accentColor)
+                    Text("Add your first project").font(.title.bold())
+                    Text("Choose a local Git repository. You can set up a writer and draft a ticket before turning on pickup.")
+                        .multilineTextAlignment(.center).foregroundColor(.secondary)
+                        .frame(maxWidth: 380)
+                    Button("Add project…") {
+                        desktop.openOverview(.projects, revision: snapshot.revision, project: "")
+                    }
+                    .buttonStyle(.borderedProminent).controlSize(.large)
+                    .disabled(desktop.state.isNull)
+                    Button("Inspect installed providers") {
+                        desktop.openOverview(.providers, revision: snapshot.revision, project: "")
+                    }
+                    .buttonStyle(.link).disabled(desktop.state.isNull)
+                }.padding(24)
+            } else if let snapshot = model.snapshot {
                 HSplitView {
                     sidebar(snapshot).frame(minWidth: 176, idealWidth: 208, maxWidth: 300)
                     browser(snapshot).frame(minWidth: 246, idealWidth: 316, maxWidth: 460)

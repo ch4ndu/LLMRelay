@@ -222,7 +222,7 @@ private struct WriterSetup: View {
             GroupBox("Execution configuration") {
                 VStack(alignment: .leading, spacing: 8) {
                     configurationSelection.disabled(editing)
-                    if let draft = Binding($configuration) {
+                    if let draft = configuration {
                         ConfigurationEditor(model: model, scope: scope, draft: draft) { id in
                             if let id { configID = id }
                             configuration = nil
@@ -233,7 +233,7 @@ private struct WriterSetup: View {
             GroupBox("Writer profiles") {
                 VStack(alignment: .leading, spacing: 10) {
                     profileSelection.disabled(editing)
-                    if let draft = Binding($profileDraft) {
+                    if let draft = profileDraft {
                         ProfileEditor(model: model, scope: scope, draft: draft) { id in
                             if let id {
                                 profileRevisionID = id
@@ -510,7 +510,7 @@ private struct ConfigurationDraft {
 private struct ConfigurationEditor: View {
     @ObservedObject var model: DesktopModel
     let scope: WriterScope
-    @Binding var draft: ConfigurationDraft
+    @State var draft: ConfigurationDraft
     let finish: (String?) -> Void
 
     private var stale: Bool {
@@ -640,7 +640,7 @@ private struct ProfileDraft {
 private struct ProfileEditor: View {
     @ObservedObject var model: DesktopModel
     let scope: WriterScope
-    @Binding var draft: ProfileDraft
+    @State var draft: ProfileDraft
     let finish: (String?) -> Void
     @State private var needsReview = false
 

@@ -65,7 +65,15 @@ private final class CommandRunner: Sendable {
             let result = Result {
                 try decode(self.invoke(root: root, expectedInstanceKey: expectedInstanceKey, arguments: arguments))
             }
-            DispatchQueue.main.async { completion(result) }
+            if arguments == ["quit"] {
+                // AppKit spins a nested run loop while waiting for the termination
+                // reply. A quit invoked on the main queue can block that queue.
+                RunLoop.main.perform(inModes: [.common, .modalPanel]) {
+                    MainActor.assumeIsolated { completion(result) }
+                }
+            } else {
+                DispatchQueue.main.async { completion(result) }
+            }
         }
     }
 
@@ -346,7 +354,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
 
     private var canFind: Bool {
         workspaceVisible && window?.isKeyWindow == true && desktop.page == .overview &&
-            workspace.snapshot != nil && !desktop.busy && !desktop.readOnly && desktop.confirmation == nil
+            workspace.snapshot?.isEmpty == false && !desktop.busy && !desktop.readOnly && desktop.confirmation == nil
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {

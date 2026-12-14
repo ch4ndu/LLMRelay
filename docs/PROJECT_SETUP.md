@@ -2,11 +2,15 @@
 
 [Back to README](../README.md)
 
-In the Mac app, open **Projects**. Add a name and the absolute path to an
-existing local Git repository. The service checks the physical repository
-identity and current revision. Relinking requires the same physical repository
-and no active attempt. Revalidate the current path after committing changes to
-use that commit for new tasks.
+In the Mac app, choose **Add project…** on the empty Overview or in **Projects**.
+Choose an existing Git repository with **Choose folder…** or paste its
+absolute path. The folder picker supplies the project name if it is blank.
+Review the name and path, then confirm **Add project**. Pickup starts paused.
+
+The service checks the physical repository identity and current revision.
+Relinking requires the same physical repository and no active attempt.
+Revalidate the current path after committing changes to use that commit for
+new tasks.
 
 For Single agent, open **Providers** to configure and check the writer. For TRIP,
 continue setup in **Projects**. Sign in through each provider's normal CLI.

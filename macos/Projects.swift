@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SwiftUI
 
@@ -189,6 +190,7 @@ struct ProjectsView: View {
 
     init(model: DesktopModel) {
         self.model = model
+        _adding = State(initialValue: !model.state.isNull && model.state["projects"].items.isEmpty)
     }
 
     var body: some View {
@@ -226,7 +228,22 @@ struct ProjectsView: View {
         GroupBox("Register a local Git repository") {
             VStack(alignment: .leading, spacing: 8) {
                 TextField("Project name", text: $name)
-                TextField("Absolute repository folder", text: $path)
+                HStack {
+                    TextField("Absolute repository folder", text: $path)
+                    Button("Choose folder…") {
+                        let panel = NSOpenPanel()
+                        panel.canChooseFiles = false
+                        panel.canChooseDirectories = true
+                        panel.canCreateDirectories = false
+                        panel.prompt = "Choose repository"
+                        guard let window = NSApp.keyWindow else { return }
+                        panel.beginSheetModal(for: window) { response in
+                            guard response == .OK, let folder = panel.url else { return }
+                            path = folder.path
+                            if name.trimmed.isEmpty { name = folder.lastPathComponent }
+                        }
+                    }
+                }
                 Text("Use an existing local repository without submodules. New projects start with pickup paused.")
                 Button("Add project") {
                     let folder = path.trimmed, label = name.trimmed
@@ -257,7 +274,7 @@ struct ProjectsView: View {
                 $0["repository_path"].text.localizedCaseInsensitiveContains(search)
         }
         if projects.isEmpty {
-            Text("No repositories registered. Choose Add project to begin.")
+            if !adding { Text("No repositories registered. Choose Add project to begin.") }
         } else {
             TextField("Find a project by name or folder", text: $search)
             if rows.isEmpty { Text("No matching projects.") }
