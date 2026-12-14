@@ -149,6 +149,10 @@ fn verify_turn(
             }
             "Stop" => {
                 ensure!(
+                    payload["terminationReason"] != "ERROR",
+                    "AGY reported a turn error. Check the session output before retrying verification."
+                );
+                ensure!(
                     released
                         && payload["active_turn"] == true
                         && payload["fullyIdle"] == true
@@ -210,8 +214,12 @@ mod tests {
         assert!(verify_turn(in_report, &expected, &hash, true).is_err());
         events.push(("Stop".into(), json!({"active_turn":true,"fullyIdle":true})));
         verify_turn(&events, &expected, &hash, true)?;
-        let recall = [&events[1..2], &events[6..]].concat();
-        verify_turn(&recall, &["mcp_llmrelay_report_functional"], &hash, true)?;
+        let mut recall = [&events[1..2], &events[6..]].concat();
+        let recall_tools = ["mcp_llmrelay_report_functional"];
+        verify_turn(&recall, &recall_tools, &hash, true)?;
+        recall.last_mut().unwrap().1["terminationReason"] = "ERROR".into();
+        let error = verify_turn(&recall, &recall_tools, &hash, true).unwrap_err();
+        assert!(error.to_string().contains("AGY reported a turn error"));
         assert!(verify_turn(&events, &expected, "different report", true).is_err());
         events[3].1["tool_error"] = true.into();
         assert!(verify_turn(&events, &expected, &hash, true).is_err());

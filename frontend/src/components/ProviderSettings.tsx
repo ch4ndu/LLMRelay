@@ -129,16 +129,24 @@ function InstallationFacts({ installation }: { installation: ProviderInstallatio
         {installation.account_identity
           ? `Account ${installation.account_identity}`
           : "Account identity unavailable"}
-        {installation.authentication
+        {installation.authentication && installation.authentication !== "cli_available"
           ? ` · Sign-in: ${installation.authentication}`
           : ""}
       </small>
+      {installation.trip_unavailable_reason
+        ? <p className="hint">TRIP unavailable. {installation.trip_unavailable_reason}</p>
+        : installation.trip_unavailable_reason === null && installation.executable_version && (
+          <p className="hint">This CLI version supports TRIP role verification. Verify each role in Project setup.</p>
+        )}
       {installation.writer_unavailable_reason &&
         installation.writer_unavailable_reason !== installation.guidance && (
           <p className="hint">
             Single agent writing unavailable. {installation.writer_unavailable_reason}
           </p>
         )}
+      {installation.writer_unavailable_reason === null && installation.writer_requires_worktree && (
+        <p className="hint">This Single agent writer requires an isolated worktree. Main checkout is unavailable.</p>
+      )}
       {installation.guidance && (
         <p className="hint">{installation.guidance}</p>
       )}

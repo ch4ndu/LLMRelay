@@ -7732,8 +7732,20 @@ impl Application {
             (Ok(_), crate::domain::Provider::Agy) => {
                 Err("Use Check AGY status to inspect the normal CLI sign-in.".to_owned())
             }
-            (Ok(_), crate::domain::Provider::Claude) => {
-                Ok(providers::claude::inspect_observation_account())
+            (Ok(cli), crate::domain::Provider::Claude) => {
+                let mut observation = providers::claude::inspect_observation_account();
+                if cli.executable_version != providers::claude::WRITER_VERSION_346 {
+                    Ok(observation)
+                } else {
+                    match providers::claude::inspect_cli_sign_in(cli, scope) {
+                        Some(true) => {
+                            observation.authentication = "cli_available".into();
+                            Ok(observation)
+                        }
+                        Some(false) => Err("Claude Code sign-in is unavailable to this service. Sign in through Claude Code as the user running LLMRelay, then inspect again.".into()),
+                        None => Err("LLMRelay could not confirm Claude Code sign-in. Run claude auth status in Terminal, then inspect again.".into()),
+                    }
+                }
             }
         };
         #[cfg(test)]

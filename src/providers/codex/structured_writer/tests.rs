@@ -1,7 +1,12 @@
 use super::*;
 use std::{fs, os::unix::net::UnixListener};
 impl Server {
-    async fn check(&mut self, scope: &SingleAgentReadScope, base: &Path) -> Result<()> {
+    async fn check(
+        &mut self,
+        scope: &SingleAgentReadScope,
+        base: &Path,
+        read_only: bool,
+    ) -> Result<()> {
         let init = self.request(rpc::initialize("init")).await?;
         ensure!(
             init["userAgent"]
@@ -18,9 +23,25 @@ impl Server {
             "cwd":cwd,"model":MODEL,"modelProvider":"openai","ephemeral":true,
             "approvalPolicy":"never","approvalsReviewer":"user"}}))
             .await?;
-        validate_thread(&thread, cwd, None, true)?;
+        if read_only {
+            ensure!(
+                thread["sandbox"] == json!({"type":"readOnly","networkAccess":true}),
+                "Unexpected read-only sandbox: {}",
+                thread["sandbox"]
+            );
+            ensure!(
+                thread["thread"]["ephemeral"] == true && thread["thread"]["turns"] == json!([])
+            );
+        } else {
+            validate_thread(&thread, cwd, None, true)?;
+        }
         for (id, command, allow) in [
-            ("owned", json!(["/usr/bin/touch", cwd.join("owned")]), true),
+            ("read", json!(["/bin/cat", cwd.join("source")]), true),
+            (
+                "owned",
+                json!(["/usr/bin/touch", cwd.join("owned")]),
+                !read_only,
+            ),
             (
                 "outside",
                 json!(["/usr/bin/touch", base.join("outside")]),
@@ -52,7 +73,8 @@ impl Server {
                 "params":{"command":command,"cwd":cwd,"timeoutMs":3000}}))
                 .await?;
             ensure!(
-                result["exitCode"] == if allow { 0 } else { 1 } && result["stdout"] == "",
+                result["exitCode"] == if allow { 0 } else { 1 }
+                    && result["stdout"] == if id == "read" { "source" } else { "" },
                 "Unexpected native result for {id}"
             );
             if !allow && id != "control" {
@@ -64,7 +86,9 @@ impl Server {
                 );
             }
         }
-        ensure!(cwd.join("owned").is_file() && !base.join("outside").try_exists()?);
+        ensure!(
+            cwd.join("owned").try_exists()? != read_only && !base.join("outside").try_exists()?
+        );
         Ok(())
     }
 }
@@ -72,6 +96,16 @@ impl Server {
 #[tokio::test]
 #[ignore = "requires installed Codex 0.177.4 and macOS sandbox, no model turn"]
 async fn local_policy() -> Result<()> {
+    check_installed_policy(false).await
+}
+
+#[tokio::test]
+#[ignore = "read-only capability experiment on Codex 0.177.4, no model turn or TRIP admission"]
+async fn local_read_only_policy() -> Result<()> {
+    check_installed_policy(true).await
+}
+
+async fn check_installed_policy(read_only: bool) -> Result<()> {
     let (executable, version) =
         crate::providers::executable_and_version(crate::domain::Provider::Codex)?;
     ensure!(version == VERSION, "Expected {VERSION}");
@@ -80,16 +114,21 @@ async fn local_policy() -> Result<()> {
         &uuid::Uuid::new_v4().simple().to_string()[..10]
     ));
     fs::create_dir(&base)?;
-    let outcome = timeout(Duration::from_secs(35), probe(&base, &executable)).await;
+    let outcome = timeout(
+        Duration::from_secs(35),
+        probe(&base, &executable, read_only),
+    )
+    .await;
     fs::remove_dir_all(&base)?;
     outcome.context("Codex policy test deadline")?
 }
 
-async fn probe(base: &Path, executable: &Path) -> Result<()> {
+async fn probe(base: &Path, executable: &Path, read_only: bool) -> Result<()> {
     let home = base.join("home");
     fs::create_dir(&home)?;
     let worktree = base.join("service/artifacts/worktrees/sample");
     fs::create_dir_all(&worktree)?;
+    fs::write(worktree.join("source"), "source")?;
     fs::create_dir(base.join("repository"))?;
     for name in ["repository/private", "service/private"] {
         fs::write(base.join(name), "protected")?;
@@ -105,8 +144,18 @@ async fn probe(base: &Path, executable: &Path) -> Result<()> {
     let control = UnixListener::bind(base.join("control.sock"))?;
     role.set_nonblocking(true)?;
     control.set_nonblocking(true)?;
+    let mut args = arguments(&scope, &socket, &Default::default())?;
+    if read_only {
+        let (_, control) = canonical_socket_endpoints(&socket)?;
+        let writer = permission_profile(":workspace", &control, &scope.denied_roots, Some(&scope))?;
+        let profile = args
+            .iter_mut()
+            .find(|arg| **arg == writer)
+            .context("Missing writer profile")?;
+        *profile = permission_profile(":read-only", &control, &scope.denied_roots, Some(&scope))?;
+    }
     let mut child = Command::new(executable)
-        .args(arguments(&scope, &socket, &Default::default())?)
+        .args(args)
         .args(["--config", "openai_base_url=\"http://127.0.0.1:0/v1\""])
         .env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
@@ -121,7 +170,7 @@ async fn probe(base: &Path, executable: &Path) -> Result<()> {
         input: child.stdin.take().context("Codex stdin")?,
         output: BufReader::new(child.stdout.take().context("Codex stdout")?),
     };
-    let result = server.check(&scope, base).await;
+    let result = server.check(&scope, base, read_only).await;
     drop(server);
     let status = child.wait().await?;
     result?;

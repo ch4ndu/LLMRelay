@@ -10,6 +10,7 @@ private extension J {
     var epoch: String { self["transcript_epoch"].text }
     var roleKey: String { self["role"].text }
     var stopped: Bool { self["status"] == "exited" && self["process_group_quiescent"].recordedTrue }
+    var acceptsTerminalInput: Bool { self["terminal_input_supported"] != false }
 
     func isNext(after value: J) -> Bool {
         guard let before = value.number, before >= 0, before < Int64.max else { return false }
@@ -482,7 +483,7 @@ private struct SessionDetail: View {
         let turn = session["native_turn"]
         let report = session["latest_invocation_report"]
         Text(verbatim: "Launch · \(session["launch_state"].label)     Readiness · \(session["readiness"].label)     Capture · \(session["capture_state"].label)")
-        if running && session["readiness"] == "unknown" {
+        if running && session.acceptsTerminalInput && session["readiness"] == "unknown" {
             Text("The process started. Readiness is unconfirmed. Inspect startup in cmux and review any folder or hook trust request there.")
         }
         if turn.containsText("accepted_hook_event_id", "accepted_at") {
@@ -572,7 +573,9 @@ private struct SessionDetail: View {
         let dismissed = prompt["dismissed"].flag
         Text(verbatim: dismissed ? "Notice dismissed. The native prompt status is unknown." :
                 "Terminal notice · \(prompt["kind"].label) · \(prompt["observed_at"].localTime)").bold()
-        Text("Inspect the prompt in cmux. Take keyboard control to answer there, then release it. Inbox and workflow approvals stay separate.")
+        if session.acceptsTerminalInput {
+            Text("Inspect the prompt in cmux. Take keyboard control to answer there, then release it. Inbox and workflow approvals stay separate.")
+        }
         if !dismissed && binding.identifiesRun(session) && binding.containsText("displayed_boundary_hook_event_id")
             && binding["accepted_hook_event_id"] == session["native_turn"]["accepted_hook_event_id"] {
             Button("Dismiss notice…") {
@@ -707,7 +710,12 @@ private struct TerminalAccess: View {
     var body: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 8) {
-                Text(verbatim: status.explanation)
+                if !session.acceptsTerminalInput {
+                    Text("This session is view only. Review permission requests in LLMRelay.")
+                }
+                if session.acceptsTerminalInput || (status != .absent && status != .viewing && status != .blocked) {
+                    Text(verbatim: status.explanation)
+                }
                 if !session["input_control"].isNull {
                     Text("Keyboard control is active. Release it to let automation continue.").bold()
                 }
@@ -718,7 +726,7 @@ private struct TerminalAccess: View {
                         Button(status == .closed ? "View fresh output in cmux…" : "View output in cmux…") {
                             request("cmux_view", "View output in cmux")
                         }.disabled(!status.live && status != .absent && status != .closed)
-                        if status.live && status != .controlling {
+                        if session.acceptsTerminalInput && status.live && status != .controlling {
                             Button("Take keyboard control…") { request("cmux_set_keyboard_control", "Take keyboard control", "acquire") }
                         }
                         if status.live && (status == .controlling || surface["desired_input_state"] == "control") {

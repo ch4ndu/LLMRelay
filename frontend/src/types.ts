@@ -969,6 +969,8 @@ export interface Session {
   } | null;
   native_turn?: NativeTurn | null;
   native_prompt?: NativePrompt | null;
+  /** Absent on older services. A false value still permits viewing output. */
+  terminal_input_supported?: boolean;
   failed_session_stop?: FailedSessionStopBinding | null;
   failure_stop_fenced?: boolean;
   failure_stop_pause?: { control_id: string; state: string } | null;
@@ -1452,6 +1454,8 @@ export interface ProviderInstallation {
   authentication: string | null;
   model_calls_disabled_reason: string | null;
   writer_unavailable_reason?: string | null;
+  trip_unavailable_reason?: string | null;
+  writer_requires_worktree?: boolean | null;
   guidance: string | null;
 }
 export interface ProviderCheckPreview {

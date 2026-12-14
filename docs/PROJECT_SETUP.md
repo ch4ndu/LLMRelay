@@ -148,6 +148,13 @@ starts no provider conversation and does not establish model availability,
 project permissions or coding capability. New app-wide coding-check starts are
 unavailable; authorize and verify coding access in the selected project task.
 
+Local inspection shows TRIP version compatibility separately from Single
+agent writing. A supported TRIP version still needs project verification
+for each selected role. For Claude Code 2.1.346, LLMRelay checks the CLI's
+sign-in status as the user running the service. It keeps only the sign-in
+outcome from this check. If the check fails, run `claude auth status` in
+Terminal and sign in through Claude Code if needed.
+
 For Google Antigravity, choose **Check AGY status**. On macOS with AGY 1.5.20, 1.5.25 or 1.5.30,
 LLMRelay checks the service account's saved CLI sign-in with a session-list
 request for an empty folder. The check does not use API keys from the environment. If AGY requests authentication, open `agy` in a terminal
@@ -292,12 +299,16 @@ installed CLI version and the selected model and effort with the local service.
 This check uses no model calls. If the profile is incompatible, edit it and
 repeat Local inspection. If the service cannot report profile compatibility,
 update the service first. Sign-in is reported separately.
+The Mac app checks AGY sign-in again before a paid AGY probe. It also
+checks version compatibility before requesting Main checkout verification.
 
 For [Codex CLI 0.177.4](provider-qualification-20261011.md#codex-01774-structured-writer),
 choose **Single agent**, **gpt-6.3-astra**, **high** effort and an isolated
 worktree on macOS. Sign in through your normal Codex CLI. Run **Local
 inspection** before starting the project profile probe, then activate the
 verified profile. The structured writer uses one-time command decisions.
+You can view output in cmux. The terminal is view only for this writer.
+Use **Sessions** to review permission requests.
 Main checkout is unavailable for this version. Codex 0.177.1 and 0.177.4
 cannot disable realtime conversation, so the interactive TRIP adapter
 remains unavailable on both versions.

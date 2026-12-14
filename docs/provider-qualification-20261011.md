@@ -159,6 +159,25 @@ The SHA-256 digests of the private acquisition record and CLI rollout are
 and `e115f776341c50aeff07349f08d238dbe392013ff1f905c156e86e5aaaa78eb0`,
 respectively.
 
+### Codex 0.177.4 ordinary task and restart
+
+On December 14, 2026 the bundled service at `258a5c6` processed the native
+desktop requests for a disposable project. Probe `AJ-78BAB59E` completed and
+the profile activated. Task `AJ-067C9B33` changed only `library/greeting.txt`
+to `Welcome aboard.` with one newline. The source retained `Welcome home.`
+and stayed clean. The test compared the worktree, file mode and frozen
+manifest before accepting version 5. After restart, version 6 was accepted
+with the same snapshot, one decision and no active credential. No changes
+were merged. The private result SHA-256 is
+`402d7be8eee8e271b4a58c6476329be63c8127e7e034a81dc60c011f6a9a4b3f`.
+
+The separate macOS `local_read_only_policy` test used an empty CLI home and
+an ephemeral thread without a model turn. The worktree file was readable,
+writes inside and outside the worktree failed, protected files were
+inaccessible and only the role socket accepted a connection. This checks
+the local command sandbox. TRIP tool access and role lifecycle remain
+unverified for this version.
+
 ## Claude 2.1.346 Single agent writer
 
 Independent review on 2026-12-14 approved only Claude Code `2.1.346 (Claude Code)`,

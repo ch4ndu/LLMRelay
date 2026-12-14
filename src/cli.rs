@@ -2287,6 +2287,8 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
         attachment_notice(
             "attached with input ownership; Ctrl-] detaches without stopping the provider",
         );
+    } else if attached.result["control_available"] == false {
+        attachment_notice("This session is view only. Review permission requests in LLMRelay. Press Ctrl-] to detach without stopping the provider.");
     } else if persistent_cmux_surface {
         attachment_notice("attached view-only to the persistent cmux surface; dashboard Take or Release changes a revision on this same authenticated connection. Ctrl-] detaches without stopping the provider");
     } else if args.view_only {

@@ -1290,6 +1290,7 @@ private struct TicketDetail: View {
 private struct TicketCheckout: View {
     let scope: TicketScope
     @State private var consent: J = .null
+    @State private var inspectingCheckout = false
     @State private var role = "implementer"
 
     private var task: J { scope.task }
@@ -1407,7 +1408,7 @@ private struct TicketCheckout: View {
             if !task.single {
                 Picker("Role to verify", selection: $role) {
                     ForEach(ticketRoles, id: \.self) { Text(ticketLabel($0)).tag($0) }
-                }.disabled(pending != nil)
+                }.disabled(pending != nil || inspectingCheckout)
             }
             Text(verbatim: config.summary)
             if let status = pending ?? controls.last {
@@ -1417,13 +1418,31 @@ private struct TicketCheckout: View {
                 }
             }
             if active { Text("Wait for current sessions to stop before verifying another role.") }
-            Button("Verify Main checkout access") {
-                var command = task.taskCommand("verify_main_checkout")
-                if !task.single { command["role"] = .string(selectedRole) }
-                let actor = task.single ? "Single agent" : ticketLabel(selectedRole)
-                let detail = "\(actor) · \(config.summary)\n\(checkout["checkout_root"].text)\n\nRequest a native verification run in the authorized folder. This can use paid model calls and create verification files. The request alone does not establish access."
-                scope.submit(TicketRequest(command, "Verify Main checkout access", detail, route: .workflow))
-            }.disabled(!scopeValid || !workflow["checkout_authorized"].flag || !valid || active || pending != nil)
+            Button(inspectingCheckout ? "Checking CLI…" : "Verify Main checkout access") {
+                inspectingCheckout = true
+            }.disabled(inspectingCheckout || !scopeValid || !workflow["checkout_authorized"].flag || !valid || active || pending != nil)
+            .task(id: inspectingCheckout) {
+                guard inspectingCheckout else { return }
+                defer { inspectingCheckout = false }
+                do {
+                    let (installation, check) = try await inspectSelection(config.config, model: scope.model)
+                    guard selectedRole == role else { return }
+                    guard scope.current else { throw DesktopError.stale }
+                    if let issue = try mainCheckoutIssue(installation, check: check, single: task.single) {
+                        scope.model.showError("Main checkout verification unavailable. " + issue)
+                        return
+                    }
+                    var command = task.taskCommand("verify_main_checkout")
+                    if !task.single { command["role"] = .string(selectedRole) }
+                    let actor = task.single ? "Single agent" : ticketLabel(selectedRole)
+                    let detail = "\(actor) · \(config.summary)\n\(checkout["checkout_root"].text)\n\nRequest a native verification run in the authorized folder. This can use paid model calls and create verification files. The request alone does not establish access."
+                    scope.submit(TicketRequest(command, "Verify Main checkout access", detail, route: .workflow))
+                } catch {
+                    guard !Task.isCancelled, scope.identity == scope.model.identity,
+                          scope.model.page == .tickets, scope.model.taskID == task.id else { return }
+                    scope.model.showError("Could not verify CLI compatibility. " + error.localizedDescription)
+                }
+            }
         }
     }
 }

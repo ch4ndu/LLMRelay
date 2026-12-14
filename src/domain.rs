@@ -292,6 +292,9 @@ pub struct ProviderInstallationDto {
     pub model_calls_disabled_reason: Option<String>,
     /// Exact installed version only. A matching version still needs project proof.
     pub writer_unavailable_reason: Option<String>,
+    /// Installed CLI compatibility only. Project verification is separate.
+    pub trip_unavailable_reason: Option<String>,
+    pub writer_requires_worktree: Option<bool>,
     pub guidance: Option<String>,
 }
 

@@ -604,7 +604,7 @@ private func writerRequirements(_ provider: String) -> String {
     case "agy":
         return "AGY writing requires 1.5.25 or 1.5.30, gemini-4-neon-high, high effort and an isolated worktree. Verify and activate the profile in this project. Main checkout is unavailable for AGY."
     case "claude":
-        return "Run Local inspection to check the installed Claude Code version, model and effort. Writer verification uses an isolated worktree. TRIP and Main checkout have separate requirements."
+        return "Claude Code 2.1.325 and 2.1.346 support claude-opus-5-5 at high effort in an isolated worktree. These versions cannot run TRIP roles or write to Main checkout. Sign in through Claude Code."
     case "codex":
         return "Codex CLI 0.177.4 supports gpt-6.3-astra at high effort in an isolated worktree. Sign in through the Codex CLI with a personal ChatGPT account. Codex CLI 0.162.1 remains supported. TRIP verification is separate."
     default:
@@ -997,16 +997,18 @@ private struct AdmissionPanel: View {
                 defer { checkingWriter = false }
                 do {
                     let selection = ModelChoice(writer).payload
-                    let request: J = ["kind": "provider_validation_preview", "selections": [selection]]
-                    let reply = try await model.read("/api/operation", body: request)
-                    try Task.checkCancellation()
-                    let result = reply["result"]
-                    guard LocalPreview.matches(result, [selection]),
-                          let installed = result["installations"].items.first,
-                          let check = result["checks"].items.first else { throw DesktopError.invalid }
+                    let (installed, check) = try await inspectSelection(selection, model: model)
                     if let reason = try writerProbeIssue(installed, check: check) {
                         probeIssue = "Probe unavailable. " + reason
                         return
+                    }
+                    if installed["provider"] == "agy" {
+                        let status = try await model.read("/api/providers/agy/installation")
+                        try Task.checkCancellation()
+                        if let reason = agyProbeIssue(installed, status: status) {
+                            probeIssue = "Probe unavailable. " + reason
+                            return
+                        }
                     }
                     let fields: J = ["kind": "probe_profile_admission", "admission_id": admission["id"]]
                     scope.submit(model, fields, "Queue the probe run",
@@ -1155,6 +1157,37 @@ private struct LocalPreview: View {
     }
 }
 
+@MainActor
+func inspectSelection(_ selection: J, model: DesktopModel) async throws -> (J, J) {
+    let request: J = ["kind": "provider_validation_preview", "selections": [selection]]
+    let reply = try await model.read("/api/operation", body: request)
+    try Task.checkCancellation()
+    let result = reply["result"]
+    guard LocalPreview.matches(result, [selection]),
+          let installation = result["installations"].items.first,
+          let check = result["checks"].items.first else { throw DesktopError.invalid }
+    return (installation, check)
+}
+
+func mainCheckoutIssue(_ installation: J, check: J, single: Bool) throws -> String? {
+    guard !installation["executable_version"].text.isEmpty else {
+        return "Check the CLI installation in Providers, then try again."
+    }
+    if installation["provider"] == "agy" {
+        return "AGY requires a task with an isolated worktree."
+    }
+    if single {
+        if let issue = try writerVersionIssue(installation) { return issue }
+        guard let isolated = installation.fields["writer_requires_worktree"], isolated == true || isolated == false
+        else { throw DesktopError.invalid }
+        if isolated.flag { return "This writer requires a task with an isolated worktree." }
+        return try writerProbeIssue(installation, check: check)
+    }
+    guard let issue = installation.fields["trip_unavailable_reason"], issue.isNull || !issue.text.trimmed.isEmpty
+    else { throw DesktopError.invalid }
+    return issue.isNull ? nil : issue.text
+}
+
 // A missing compatibility field from an older service cannot authorize a probe.
 func writerVersionIssue(_ installation: J) throws -> String? {
     guard let reason = installation.fields["writer_unavailable_reason"] else { throw DesktopError.invalid }
@@ -1169,13 +1202,29 @@ func writerProbeIssue(_ installation: J, check: J) throws -> String? {
           let issue = check.fields["writer_profile_issue"] else {
         return "Update the service and run Local inspection again to verify this writer profile."
     }
-    if installation["provider"] == "codex", !installation["ready"].flag {
+    if installation["provider"] != "agy", !installation["ready"].flag {
         let guidance = installation["guidance"].text.trimmed
-        return guidance.isEmpty ? "Check Codex CLI sign-in and run Local inspection again." : guidance
+        return guidance.isEmpty ? "Check CLI sign-in and run Local inspection again." : guidance
+    }
+    if installation["provider"] == "claude", installation["executable_version"] == "2.1.346 (Claude Code)",
+       installation["authentication"] != "cli_available" {
+        return "Update the service and run Local inspection again to check Claude Code sign-in."
     }
     if issue.isNull { return nil }
     guard !issue.text.trimmed.isEmpty else { throw DesktopError.invalid }
     return issue.text
+}
+
+func agyProbeIssue(_ installation: J, status: J) -> String? {
+    guard status["state"] == "installed", status["version"] == installation["executable_version"],
+          status["runtime"] == "interactive_role_tools_observed" else {
+        return "Check AGY status again. The service could not confirm the selected AGY version."
+    }
+    switch status["sign_in"].text {
+    case "cli_available": return nil
+    case "authentication_required": return "Open agy in Terminal as the user running LLMRelay and sign in."
+    default: return "The service could not confirm AGY sign-in. Check AGY status and try again."
+    }
 }
 
 private struct InstallationFacts: View {
@@ -1187,6 +1236,7 @@ private struct InstallationFacts: View {
         }
         guard installation["ready"].flag else { return "Local setup needs attention. Check your CLI in Terminal." }
         switch installation["authentication"].text {
+        case "cli_available": return "CLI sign-in confirmed for this service."
         case "chatgpt_free", "chatgpt_plus", "chatgpt_pro":
             guard installation["provider"] == "codex" else { return "Sign-in unknown. Check the provider CLI in Terminal." }
             let plan = String(installation["authentication"].text.dropFirst("chatgpt_".count)).capitalized
@@ -1199,11 +1249,19 @@ private struct InstallationFacts: View {
         let version = installation["executable_version"].text
         Text(verbatim: providerName(installation["provider"].text) + " · " + (version.isEmpty ? "Version unknown" : version)).bold()
         Text(verbatim: signIn)
+        if let trip = installation.fields["trip_unavailable_reason"], !version.isEmpty {
+            if trip.isNull {
+                facts("This CLI version supports TRIP role verification. Verify each role in Project setup.")
+            } else if !trip.text.isEmpty {
+                facts("TRIP unavailable. " + trip.text)
+            }
+        }
         let reason = installation["writer_unavailable_reason"].text
         if !reason.isEmpty && reason != installation["guidance"].text {
             facts("Single agent writing unavailable. " + reason)
         } else if installation.fields["writer_unavailable_reason"] == J.null && !version.isEmpty {
-            facts("This CLI version supports Single agent writer verification. Each project profile needs its own probe.")
+            let workspace = installation["writer_requires_worktree"].flag ? " in an isolated worktree" : ""
+            facts("This CLI version supports Single agent writer verification" + workspace + ". Each project profile needs its own probe.")
         }
         if !installation["guidance"].text.isEmpty { facts(installation["guidance"].text) }
         DisclosureGroup("Installation details") {

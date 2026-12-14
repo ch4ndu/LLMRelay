@@ -26,6 +26,46 @@ pub const OBSERVATION_POLICY_REVISION: &str = "claude-observation-no-tools-v1";
 pub const SINGLE_AGENT_LAUNCH_REVISION: &str = "llmrelay-claude-single-agent-launch-v2";
 pub const SINGLE_AGENT_POLICY_REVISION: &str = "claude-single-agent-writer-v2";
 
+/// For local feedback only. Sign-in does not identify the account or qualify a role.
+pub(crate) fn inspect_cli_sign_in(
+    installation: &super::ProviderInstallation,
+    scope: &Path,
+) -> Option<bool> {
+    if installation.provider != Provider::Claude
+        || installation.executable_version != WRITER_VERSION_346
+    {
+        return None;
+    }
+    let (status, output) = super::bounded_inspection(
+        std::process::Command::new(&installation.executable.canonical_path)
+            .args(["auth", "status", "--json"])
+            .current_dir(scope)
+            .env("DISABLE_AUTOUPDATER", "1")
+            .env("DISABLE_UPDATES", "1"),
+        "check Claude Code sign-in",
+        super::INSPECTION_TIMEOUT,
+    )
+    .ok()?;
+    parse_cli_sign_in(status.code(), &output)
+}
+
+fn parse_cli_sign_in(code: Option<i32>, output: &[u8]) -> Option<bool> {
+    #[derive(serde::Deserialize)]
+    struct Status {
+        #[serde(rename = "loggedIn")]
+        logged_in: bool,
+    }
+    if !output.trim_ascii_start().starts_with(b"{") {
+        return None;
+    }
+    let status: Status = serde_json::from_slice(output).ok()?;
+    match (code, status.logged_in) {
+        (Some(0), true) => Some(true),
+        (Some(1), false) => Some(false),
+        _ => None,
+    }
+}
+
 /// Claude Code exposes no reviewed account-identity source for this version,
 /// so the identity is reported unavailable rather than inferred from the
 /// presence of credentials or a generic signed-in state.
@@ -1313,6 +1353,27 @@ pub(crate) fn literal_guidance_submission(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_sign_in_requires_matching_exit_status_and_only_reads_the_boolean() {
+        let signed_in = br#"{"loggedIn":true,"email":"ignored","orgId":"ignored"}"#;
+        let signed_out = br#"{"loggedIn":false}"#;
+        assert_eq!(parse_cli_sign_in(Some(0), signed_in), Some(true));
+        assert_eq!(parse_cli_sign_in(Some(1), signed_out), Some(false));
+        assert_eq!(parse_cli_sign_in(Some(1), signed_in), None);
+        assert_eq!(parse_cli_sign_in(Some(0), signed_out), None);
+        assert_eq!(parse_cli_sign_in(None, signed_out), None);
+        assert_eq!(parse_cli_sign_in(Some(2), signed_out), None);
+        for invalid in [
+            "invalid",
+            "{}",
+            "[true]",
+            r#"{"loggedIn":"true"}"#,
+            r#"{"loggedIn":false,"loggedIn":true}"#,
+        ] {
+            assert_eq!(parse_cli_sign_in(Some(0), invalid.as_bytes()), None);
+        }
+    }
 
     #[test]
     fn guarded_writer_limits_builtin_tools_to_the_bound_worktree() {

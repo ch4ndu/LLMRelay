@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const CODEX_HOOK_REVISION: &str = "agenticjira-hook-v3-permission-events";
+pub(crate) const CODEX_WRITER_BRIDGE: &str = "internal-codex-writer";
 /// Claude also registers Notification, so every Claude capability proof bound
 /// to the earlier generated hook settings is superseded rather than reused.
 pub const CLAUDE_HOOK_REVISION: &str = "agenticjira-hook-v4-claude-notification";
@@ -1411,7 +1412,7 @@ fn assemble_single_agent_launch(
         arguments.splice(
             0..0,
             [
-                "internal-codex-writer".to_owned(),
+                CODEX_WRITER_BRIDGE.to_owned(),
                 "--".to_owned(),
                 serde_json::to_string(&identity.executable)?,
                 request.native_session_id.unwrap_or_default().to_owned(),

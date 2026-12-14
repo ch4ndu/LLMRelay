@@ -12207,6 +12207,28 @@ Deno.test("session startup notice follows current readiness and preserves explic
       actions.at(-1) === "view:replacement",
       "replacement opened the previous session",
     );
+    rerender(renderSession({
+      role: "single_agent",
+      terminal_input_supported: false,
+      cmux_surface: persistentSurface(),
+    }));
+    check(
+      !notice() && document.body.textContent?.includes("This session is view only") &&
+        ![...document.querySelectorAll("button")].some((button) => button.textContent === "Take control"),
+      "structured writer offered terminal input or hook trust",
+    );
+    click("View output");
+    check(actions.at(-1) === "view:s1", "view-only output was unavailable");
+    rerender(renderSession({
+      role: "single_agent",
+      terminal_input_supported: false,
+      cmux_surface: persistentSurface("previous", {
+        desired_input_state: "control",
+        actual_input_state: "control",
+      }),
+    }));
+    click("Release control");
+    check(actions.at(-1) === "release:s1", "view-only session could not release prior control");
     rerender(renderSession({ status: "exited" }));
     check(!notice(), "exited session still asks for startup input");
     check(
@@ -22240,6 +22262,7 @@ Deno.test("Providers inspects local facts without sessions and preserves histori
             account_identity: provider === "codex" ? "account-1" : null,
             authentication: provider === "codex" ? "chatgpt_pro" : "not_inspected",
             writer_unavailable_reason: provider === "codex" ? null : "Writer review pending.",
+            trip_unavailable_reason: provider === "codex" ? null : "Role verification unavailable for this version.",
             model_calls_disabled_reason: disabled,
             guidance: null,
           })),
@@ -22295,6 +22318,8 @@ Deno.test("Providers inspects local facts without sessions and preserves histori
     check(document.body.textContent?.includes("installed and signed in") &&
       document.body.textContent.includes("installed, sign-in not checked") &&
       document.body.textContent.includes("Single agent writing unavailable. Writer review pending.") &&
+      document.body.textContent.includes("TRIP unavailable. Role verification unavailable for this version.") &&
+      document.body.textContent.includes("This CLI version supports TRIP role verification.") &&
       document.body.textContent.includes("Edit this writer before probing. Fixture model requires high effort.") &&
       document.body.textContent.includes("Version codex-cli 0.162.1") &&
       document.body.textContent.includes("Listed in the local model catalog; account access is not tested") &&

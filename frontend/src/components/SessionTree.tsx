@@ -111,7 +111,7 @@ export const nativePromptLabel: Record<NativePrompt["kind"], string> = {
   agent_needs_input: "waiting for your input in its own terminal",
 };
 
-function NativePromptNotice({ prompt, onChanged }: { prompt: NativePrompt; onChanged: () => void }) {
+function NativePromptNotice({ prompt, onChanged, interactive }: { prompt: NativePrompt; onChanged: () => void; interactive: boolean }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [uncertain, setUncertain] = useState(false);
@@ -149,7 +149,7 @@ function NativePromptNotice({ prompt, onChanged }: { prompt: NativePrompt; onCha
   return (
     <div className="session-native-prompt warning" role="status">
       <strong>{prompt.dismissed ? "Notice dismissed; native status unknown" : `The agent is ${nativePromptLabel[prompt.kind]}`}</strong>
-      <p>Choose View output, then Take control to inspect or answer the prompt in the agent's terminal, and Release control when you are done.</p>
+      {interactive && <p>Choose View output, then Take control to inspect or answer the prompt in the agent's terminal, and Release control when you are done.</p>}
       {!prompt.dismissed && <><p>LLMRelay cannot answer this prompt.</p><p>Hides this notice in LLMRelay. It does not answer the prompt or confirm it was resolved.</p></>}
       {(!prompt.dismissed || uncertain) && prompt.dismissal && (
         <button disabled={busy || (!!error && !uncertain)} onClick={() => void dismiss()}>
@@ -239,7 +239,9 @@ function SessionOutput(
         <h4>Agent output</h4>
         <span>{cmuxRouteLabel(route.state)}</span>
       </header>
-      <p aria-live="polite">{terminalGuidance(route)}</p>
+      <p aria-live="polite">{session.terminal_input_supported === false && route.state === "view_only"
+        ? "The terminal is open for viewing."
+        : terminalGuidance(route)}</p>
       <TechnicalDetails>
         <p>{route.message}</p>
         {route.surface && (
@@ -365,8 +367,8 @@ export function SessionTree(
       <details className="session-help">
         <summary>How output and control work</summary>
         <p>
-          View output opens the agent's live activity. Take control lets you
-          type an answer when the agent asks a question; Release control lets
+          View output opens the agent's live activity. In interactive sessions,
+          Take control lets you type an answer. Release control lets
           automation continue. Closing the output does not stop the agent, and
           approvals always stay in LLMRelay.
         </p>
@@ -397,6 +399,7 @@ export function SessionTree(
           : undefined;
         const reasonExpanded = !!expandedReasons[session.id];
         const running = session.status === "running";
+        const interactive = session.terminal_input_supported !== false;
         const waitingForStartup = running && session.readiness === "unknown";
         // A finished session never routes to cmux again: it offers only its
         // recorded output, whatever stale presentation row remains.
@@ -539,9 +542,12 @@ export function SessionTree(
               )}
               {running && session.native_prompt &&
                 (!awaitingApproval || session.native_prompt.kind !== "permission_prompt") && (
-                <NativePromptNotice prompt={session.native_prompt} onChanged={access.refresh} />
+                <NativePromptNotice prompt={session.native_prompt} onChanged={access.refresh} interactive={interactive} />
               )}
-              {waitingForStartup && (
+              {running && !interactive && (
+                <p>This session is view only. Review permission requests in LLMRelay.</p>
+              )}
+              {waitingForStartup && interactive && (
                 <div className="session-startup-notice warning" role="status">
                   <strong>Waiting for the coding tool to become ready</strong>
                   <p>
@@ -683,7 +689,7 @@ export function SessionTree(
                   {actionability.viewLabel}
                 </button>
               )}
-              {running && (
+              {running && interactive && (
                 <button disabled={!canTake} onClick={() => void access.take(session.id)}>
                   Take control
                 </button>

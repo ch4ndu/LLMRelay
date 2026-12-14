@@ -1584,6 +1584,15 @@ fn dispatch(
             if view_only && takeover {
                 bail!("a read-only watch attachment cannot take over keyboard control")
             }
+            let control_available = {
+                let connection = app.store.lock()?;
+                crate::store::terminal_input_supported(&connection, &session_id)?
+            };
+            if !control_available && (takeover || (cmux_route_id.is_some() && !view_only)) {
+                bail!(
+                    "This Codex session is view only. Attach without requesting keyboard control."
+                )
+            }
             if let Some(surface_route_id) = cmux_surface_route_id.as_deref() {
                 if cmux_route_id.is_some() {
                     bail!("a persistent cmux surface route cannot be combined with a migration-024 route")
@@ -1629,7 +1638,7 @@ fn dispatch(
                     "desired_input_state":surface.desired_input_state,
                     "binding_revision":surface.binding_revision,
                     "control_revision":surface.control_revision,
-                    "control_available":true,
+                    "control_available":control_available,
                 }));
             }
             if cmux_binding_revision.is_some() {
@@ -1662,7 +1671,7 @@ fn dispatch(
             } else {
                 None
             };
-            let ownership = if view_only {
+            let ownership = if view_only || !control_available {
                 connection.attachment = Some(ConnectionAttachment {
                     binding: binding.clone(),
                     owner_id: owner_id.clone(),
@@ -1671,7 +1680,7 @@ fn dispatch(
                     cmux_surface_route_id: None,
                     cmux_binding_revision: None,
                 });
-                serde_json::json!({"mode":"watch","control_available":true})
+                serde_json::json!({"mode":"watch","control_available":control_available})
             } else if takeover && active_owner.is_some() {
                 let (lease, expires_at) =
                     match app.supervisor.takeover_input(&binding, &owner_id, seconds) {
@@ -3317,6 +3326,92 @@ mod tests {
             "view_only"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn structured_codex_terminal_keeps_output_and_release_but_refuses_input() -> Result<()> {
+        let (root, app, binding) = control_test_application();
+        let boot = app.service_boot_id();
+        let session = &binding.session_id;
+        let generation = &binding.role_generation_id;
+        let process = serde_json::to_string(&binding.process)?;
+        let surface = open_persistent_surface(&app, boot, &binding);
+        let (surface, lease) = grant_persistent_controller(&app, boot, &binding, &surface);
+        // Simulate an outstanding lease from an older service.
+        app.store.lock()?.execute(
+            "UPDATE sessions SET launch_config_json=json_object('argv',json_array('internal-codex-writer','--')) WHERE id=?1",
+            params![session],
+        )?;
+        let state = crate::workflow::state(&app.store)?;
+        assert_eq!(state.active_sessions[0]["terminal_input_supported"], false);
+        app.store.verify_attachment_binding(&binding)?;
+        let control = |action| {
+            app.store.set_cmux_keyboard_control(
+                &uuid::Uuid::new_v4().to_string(),
+                boot,
+                session,
+                &surface.id,
+                surface.binding_revision,
+                surface.control_revision,
+                action,
+            )
+        };
+        let expiry = "2999-01-01T00:00:00Z";
+        let store = &app.store;
+        for error in [
+            control(CmuxKeyboardControlAction::Acquire).unwrap_err(),
+            store
+                .verify_input_lease(session, &lease, &process, generation)
+                .unwrap_err(),
+            store
+                .renew_input_lease(session, &lease, &process, generation, expiry)
+                .unwrap_err(),
+            store
+                .takeover_input_lease(
+                    session, "new", "other", &process, generation, expiry, "take",
+                )
+                .unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("view only"), "{error}");
+        }
+        control(CmuxKeyboardControlAction::Release)?;
+        store.release_input_lease(session, &lease)?;
+        let error = store
+            .acquire_input_lease(session, "new", "viewer", &process, generation, expiry)
+            .unwrap_err();
+        assert!(error.to_string().contains("view only"), "{error}");
+        assert!(store.active_input_lease_owner(session)?.is_none());
+        app.supervisor
+            .install_synthetic_attachment_for_tests(binding.clone())?;
+        let mut viewer = ConnectionState {
+            admission: None,
+            peer_identity: PeerProcessIdentity::new(1, "viewer".into()).unwrap(),
+            attachment: None,
+        };
+        let (shutdown, _) = watch::channel(false);
+        let attached = dispatch(
+            ControlRequest::Attach {
+                session_id: session.clone(),
+                owner_id: "viewer".into(),
+                seconds: 30,
+                takeover: false,
+                view_only: false,
+                expected_binding: None,
+                cmux_route_id: None,
+                cmux_surface_route_id: None,
+                cmux_binding_revision: None,
+            },
+            &app,
+            &shutdown,
+            &serde_json::json!({}),
+            &mut viewer,
+        )?;
+        assert_eq!(attached.result["mode"], "watch");
+        assert_eq!(attached.result["control_available"], false);
+        assert!(viewer.attachment()?.lease.is_none());
+        std::fs::remove_dir(&app.paths.socket_dir)?;
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     fn grant_persistent_controller(

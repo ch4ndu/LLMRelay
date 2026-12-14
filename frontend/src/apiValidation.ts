@@ -362,6 +362,10 @@ const providerCheckStates = [
 const isNonNegativeInteger = (value: unknown) =>
   Number.isSafeInteger(value) && Number(value) >= 0;
 const providerInstallationIsCurrent = (value: unknown) =>
+  (field(value, "writer_requires_worktree") == null ||
+    typeof field(value, "writer_requires_worktree") === "boolean") &&
+  (field(value, "trip_unavailable_reason") === undefined ||
+    hasNullableString(value, "trip_unavailable_reason")) &&
   (field(value, "writer_unavailable_reason") === undefined ||
     hasNullableString(value, "writer_unavailable_reason")) &&
   validationProviders.includes(String(field(value, "provider"))) &&

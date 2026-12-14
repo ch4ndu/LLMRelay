@@ -382,6 +382,26 @@ fn provider_validation_preview_in(
                     _ => None,
                 },
                 model_calls_disabled_reason: Some(PROVIDER_CHECK_PROJECT_REQUIRED.into()),
+                writer_requires_worktree: installation.map(|cli| match cli.provider {
+                    Provider::Codex => {
+                        cli.executable_version == crate::providers::codex::STRUCTURED_WRITER_VERSION
+                    }
+                    Provider::Claude => crate::providers::claude::uses_isolated_writer_policy(
+                        &cli.executable_version,
+                    ),
+                    Provider::Agy => true,
+                }),
+                // Resolving one role validates the full six-role selector.
+                trip_unavailable_reason: installation.and_then(|cli| {
+                    bundles
+                        .resolve(
+                            inspection.provider,
+                            &cli.executable_version,
+                            RoleKind::Manager,
+                        )
+                        .err()
+                        .map(|error| error.explanation().message.clone())
+                }),
                 writer_unavailable_reason: match &inspection.installation {
                     Err(reason) => Some(reason.clone()),
                     Ok(cli) => match bundles.resolve_policy(
@@ -10751,6 +10771,9 @@ impl Store {
         {
             bail!("cmux keyboard-control request is stale or does not belong to the exact current surface")
         }
+        if matches!(action, CmuxKeyboardControlAction::Acquire) {
+            require_terminal_input(&transaction, session_id)?;
+        }
         let desired_input_state = action.desired_input_state();
         let next_revision = expected_control_revision
             .checked_add(1)
@@ -14029,6 +14052,7 @@ impl Store {
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         refuse_validation_session_in(&transaction, session_id, "keyboard input")?;
+        require_terminal_input(&transaction, session_id)?;
         let status: String = transaction.query_row(
             "SELECT status FROM sessions WHERE id = ?1",
             params![session_id],
@@ -14104,6 +14128,7 @@ impl Store {
         if generation != role_generation_id || process != process_json || status != "running" {
             bail!("input lease no longer matches the live generation/process")
         }
+        require_terminal_input(&transaction, session_id)?;
         let changed = transaction.execute(
             "UPDATE input_leases SET expires_at=?1,updated_at=?2
              WHERE session_id=?3 AND lease_id_hash=?4 AND role_generation_id=?5
@@ -14175,6 +14200,7 @@ impl Store {
         {
             bail!("input takeover requires a current active lease")
         }
+        require_terminal_input(&transaction, session_id)?;
         transaction.execute(
             "UPDATE input_leases SET revoked_at=?1,updated_at=?1 WHERE session_id=?2 AND revoked_at IS NULL",
             params![now, session_id],
@@ -14308,6 +14334,23 @@ impl Store {
     }
 }
 
+// The writer bridge drives Codex over private pipes. The attached terminal
+// can display progress, but cannot forward keystrokes to the provider.
+pub(crate) fn terminal_input_supported(connection: &Connection, session_id: &str) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT json_extract(launch_config_json, '$.argv[0]') IS NOT ?2 FROM sessions WHERE id=?1",
+        params![session_id, crate::providers::CODEX_WRITER_BRIDGE],
+        |row| row.get(0),
+    )?)
+}
+
+fn require_terminal_input(connection: &Connection, session_id: &str) -> Result<()> {
+    if !terminal_input_supported(connection, session_id)? {
+        bail!("This Codex session is view only. Review permission requests in LLMRelay.")
+    }
+    Ok(())
+}
+
 pub(crate) fn verify_input_lease_in(
     connection: &Connection,
     session_id: &str,
@@ -14338,6 +14381,7 @@ pub(crate) fn verify_input_lease_in(
     if status != "running" {
         bail!("session is no longer running")
     }
+    require_terminal_input(connection, session_id)?;
     let guidance_delivery: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM input_leases lease JOIN guidance_messages guidance
                ON lease.owner_id='guidance:'||guidance.id

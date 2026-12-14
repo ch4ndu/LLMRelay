@@ -327,6 +327,15 @@ fn structured_writer_preview_separates_version_account_and_profile() {
     let signed_in = preview(local.clone());
     assert_eq!(signed_in.model_calls_required, 0);
     assert!(signed_in.installations[0].ready);
+    assert_eq!(
+        signed_in.installations[0].writer_requires_worktree,
+        Some(true)
+    );
+    assert!(signed_in.installations[0]
+        .trip_unavailable_reason
+        .as_deref()
+        .unwrap()
+        .contains("realtime conversation"));
     assert!(signed_in.installations[0]
         .writer_unavailable_reason
         .is_none());
@@ -380,6 +389,15 @@ fn writer_profile_preview_checks_each_selection_with_the_installed_cli() {
         assert_eq!(preview.model_calls_required, 0);
         assert_eq!(preview.installations.len(), 1);
         assert!(preview.installations[0].writer_unavailable_reason.is_none());
+        assert_eq!(
+            preview.installations[0].writer_requires_worktree,
+            Some(true)
+        );
+        assert!(preview.installations[0]
+            .trip_unavailable_reason
+            .as_deref()
+            .unwrap()
+            .contains("isolated worktree"));
         assert!(preview.checks[0].writer_profile_issue.is_none());
         for check in &preview.checks[1..] {
             let reason = check.writer_profile_issue.as_deref().unwrap();
@@ -414,10 +432,9 @@ fn provider_inspection_is_local_and_new_app_wide_starts_require_a_project() {
         .preview_provider_validation(&selections, &inspections)
         .unwrap();
     assert_eq!(preview.model_calls_required, 0);
-    assert!(preview
-        .installations
-        .iter()
-        .all(|value| value.ready && value.guidance.is_none()));
+    assert!(preview.installations.iter().all(|value| value.ready
+        && value.guidance.is_none()
+        && value.trip_unavailable_reason.is_none()));
     assert_eq!(
         preview.installations[0].account_identity.as_deref(),
         Some("chatgpt:one")

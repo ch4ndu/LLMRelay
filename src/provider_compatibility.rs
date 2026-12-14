@@ -847,6 +847,11 @@ impl BundleSet {
         let Some(selector) = matches.next() else {
             let blocker = match provider {
                 Provider::Codex => crate::providers::codex::interactive_blocker(version),
+                Provider::Claude if crate::providers::claude::uses_isolated_writer_policy(version) => {
+                    Some(format!(
+                        "{version} supports Single agent writing in an isolated worktree. This version has no verified tool restrictions for TRIP roles."
+                    ))
+                }
                 _ => None,
             };
             let message = blocker.unwrap_or_else(|| {
