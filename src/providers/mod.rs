@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const CODEX_HOOK_REVISION: &str = "agenticjira-hook-v3-permission-events";
+pub(crate) const CODEX_TRIP_BRIDGE: &str = "internal-codex-trip";
 pub(crate) const CODEX_WRITER_BRIDGE: &str = "internal-codex-writer";
 /// Claude also registers Notification, so every Claude capability proof bound
 /// to the earlier generated hook settings is superseded rather than reused.
@@ -65,6 +66,18 @@ impl PreparedLaunch {
                     != [prompt]
             {
                 bail!("AGY launch does not bind the exact reserved task");
+            }
+            return crate::store::json_hash(&prompt);
+        }
+        if self.config.provider == Provider::Codex
+            && self.config.executable_version == codex::STRUCTURED_WRITER_VERSION
+        {
+            if self.config.argv != self.arguments
+                || self.arguments.first().map(String::as_str) != Some(CODEX_TRIP_BRIDGE)
+                || self.arguments.last().map(String::as_str) != Some(prompt)
+                || self.executable != self.supervision_executable
+            {
+                bail!("Codex reader launch does not bind the reserved task")
             }
             return crate::store::json_hash(&prompt);
         }
@@ -1767,7 +1780,12 @@ fn normalized_provider_argv(config: &LaunchConfig) -> Vec<String> {
             }
         }
         Provider::Codex => {
-            if values.len() >= 2 && values[values.len() - 2] == "resume" {
+            if values.len() == 6
+                && values[0] == CODEX_TRIP_BRIDGE
+                && uuid::Uuid::parse_str(&values[3]).is_ok()
+            {
+                values[3].clear();
+            } else if values.len() >= 2 && values[values.len() - 2] == "resume" {
                 values.truncate(values.len() - 2);
             }
         }

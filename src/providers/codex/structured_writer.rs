@@ -21,17 +21,23 @@ use crate::{
     task_cli::{self, RoleOperation, RoleRequest},
 };
 
+pub(crate) mod evidence;
 #[cfg(all(test, target_os = "macos"))]
 mod tests;
+pub(crate) mod trip;
+mod trip_tools;
+use trip::Channel;
+pub(crate) const TRIP_TRANSPORT: &str = "codex_trip_stdio_v1";
 
 pub(crate) const INSTRUCTIONS: &str = "Use the llmrelay_context tool first. References to role context and role report mean llmrelay_context and llmrelay_report here. Pass the report as a JSON string in the report argument. Never run the role CLI. Use ordinary sandboxed tools for workspace operations. For a command that needs a one-time user decision, use request_reviewed_command. It runs /bin/sh -c in the same worktree sandbox and cannot grant extra access. Never retry a declined or blocked operation.";
-const TRANSPORT: &str = "codex_app_server_v4";
-const MODEL: &str = "gpt-6.3-astra";
+pub(crate) const TRANSPORT: &str = "codex_app_server_v4";
+pub(crate) const MODEL: &str = "gpt-6.3-astra";
 
 fn arguments(
     scope: &SingleAgentReadScope,
     socket: &Path,
     disabled: &BTreeSet<String>,
+    channel: Channel,
 ) -> Result<Vec<String>> {
     let (role, control) = canonical_socket_endpoints(socket)?;
     let mut args = vec![
@@ -40,7 +46,16 @@ fn arguments(
         "--strict-config".into(),
     ];
     for setting in [
-        permission_profile(":workspace", &control, &scope.denied_roots, Some(scope))?,
+        permission_profile(
+            if channel == Channel::Writer {
+                ":workspace"
+            } else {
+                ":read-only"
+            },
+            &control,
+            &scope.denied_roots,
+            Some(scope),
+        )?,
         network_proxy(&role)?,
         format!(
             "default_permissions=\"{}\"",
@@ -80,6 +95,7 @@ fn validate_thread(
     cwd: &Path,
     resume: Option<&str>,
     ephemeral: bool,
+    channel: Channel,
 ) -> Result<()> {
     let thread = &result["thread"];
     ensure!(
@@ -115,10 +131,13 @@ fn validate_thread(
                 .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok()),
         "Unexpected Codex thread or history"
     );
-    ensure!(
-        result["sandbox"]
-            == json!({"type":"workspaceWrite","writableRoots":[],
+    let sandbox = match channel {
+        Channel::Writer => json!({"type":"workspaceWrite","writableRoots":[],
                 "networkAccess":true,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}),
+        _ => json!({"type":"readOnly","networkAccess":true}),
+    };
+    ensure!(
+        result["sandbox"] == sandbox,
         "Unexpected Codex sandbox settings"
     );
     Ok(())
@@ -183,7 +202,13 @@ impl Server {
         }
     }
 
-    async fn start(&mut self, resume: Option<&str>, cwd: &Path, ephemeral: bool) -> Result<String> {
+    async fn start(
+        &mut self,
+        resume: Option<&str>,
+        cwd: &Path,
+        ephemeral: bool,
+        channel: Channel,
+    ) -> Result<String> {
         let mut init = rpc::initialize("init");
         init["params"]["capabilities"]["experimentalApi"] = true.into();
         let result = self.request(init).await?;
@@ -207,14 +232,14 @@ impl Server {
             params["excludeTurns"] = true.into();
             "thread/resume"
         } else {
-            params["dynamicTools"] = tools();
+            params["dynamicTools"] = channel.inventory()?;
             params["ephemeral"] = ephemeral.into();
             "thread/start"
         };
         let result = self
             .request(json!({"id":"thread","method":method,"params":params}))
             .await?;
-        validate_thread(&result, cwd, resume, ephemeral)?;
+        validate_thread(&result, cwd, resume, ephemeral, channel)?;
         let id = field(&result["thread"], "id")?;
         // Startup advisories can follow the thread response. Drain them
         // before a turn is submitted, including in the no-cost preflight.
@@ -224,7 +249,7 @@ impl Server {
             .await?;
         ensure!(
             ready["thread"]["id"] == id && ready["thread"]["status"]["type"] == "idle",
-            "Codex did not confirm an idle writer thread"
+            "Codex did not confirm an idle thread"
         );
         Ok(id.to_owned())
     }
@@ -327,18 +352,9 @@ pub(super) fn validate_config(value: &toml::Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn prepare(
-    request: &SingleAgentLaunchRequest<'_>,
-    mut scope: SingleAgentReadScope,
-    executable: PathBuf,
-) -> Result<SingleAgentNative> {
-    providers::require_writer_selection(Provider::Codex, VERSION, request.model, request.effort)?;
-    ensure!(
-        request.checkout_scope.is_none(),
-        "Codex 0.177.4 needs an isolated worktree."
-    );
+fn inspect_stdio_config(cwd: &Path) -> Result<(super::NativeCompatibility, String, PathBuf)> {
     let mut compat = super::inspect_single_agent_compatibility(
-        &scope.worktree,
+        cwd,
         VERSION,
         super::NativeUserConfig::Load,
         super::NativeLaunchMode::WriterStdio,
@@ -346,13 +362,14 @@ pub(super) fn prepare(
     let account = compat
         .account
         .account_id
+        .clone()
         .context("Codex CLI sign-in has no account identity")?;
     let home = PathBuf::from(std::env::var_os("HOME").context("No home")?)
         .join(".codex")
         .canonicalize()?;
     ensure!(
-        !scope.worktree.starts_with(&home),
-        "The writer cannot run inside Codex home"
+        !cwd.starts_with(&home),
+        "A managed role cannot run inside Codex home"
     );
     let global = home.join("AGENTS.md");
     if global.try_exists()? {
@@ -365,9 +382,28 @@ pub(super) fn prepare(
         compat.identity["global_instructions_sha256"] =
             hex::encode(Sha256::digest(std::fs::read(global)?)).into();
     }
+    Ok((compat, account, home))
+}
+
+pub(super) fn prepare(
+    request: &SingleAgentLaunchRequest<'_>,
+    mut scope: SingleAgentReadScope,
+    executable: PathBuf,
+) -> Result<SingleAgentNative> {
+    providers::require_writer_selection(Provider::Codex, VERSION, request.model, request.effort)?;
+    ensure!(
+        request.checkout_scope.is_none(),
+        "Codex 0.177.4 needs an isolated worktree."
+    );
+    let (mut compat, account, home) = inspect_stdio_config(&scope.worktree)?;
     scope.denied_roots.push(home);
     let (role_socket, control) = canonical_socket_endpoints(request.role_socket)?;
-    let arguments = arguments(&scope, &role_socket, &compat.disabled_mcp_servers)?;
+    let arguments = arguments(
+        &scope,
+        &role_socket,
+        &compat.disabled_mcp_servers,
+        Channel::Writer,
+    )?;
     compat.identity["revision"] = "structured-writer-0.177.4-v4".into();
     compat.identity["disabled_features"] = json!(arguments
         .windows(2)
@@ -399,6 +435,7 @@ pub(super) fn prepare(
 }
 
 struct Role {
+    channel: Channel,
     socket: PathBuf,
     credential: String,
     cwd: PathBuf,
@@ -426,7 +463,12 @@ impl Role {
     }
 
     async fn event(&self, name: &str, turn: &str, mut fields: Value) -> Result<Value> {
-        fields["transport"] = TRANSPORT.into();
+        fields["transport"] = if self.channel == Channel::Writer {
+            TRANSPORT
+        } else {
+            TRIP_TRANSPORT
+        }
+        .into();
         fields["model"] = MODEL.into();
         fields["effort"] = "high".into();
         fields["hook_event_name"] = name.into();
@@ -574,6 +616,11 @@ fn bind_tool<'a>(
 
 impl Role {
     async fn tool(&self, server: &mut Server, p: &Value, turn: &str, id: &str) -> Result<Value> {
+        if self.channel != Channel::Writer {
+            let operation = self.channel.operation(field(p, "tool")?, &p["arguments"])?;
+            let result = self.call(operation).await?;
+            return Ok(tool_result(true, &result.to_string()));
+        }
         let args = p["arguments"]
             .as_object()
             .context("Invalid tool arguments")?;
@@ -623,7 +670,10 @@ impl Role {
                 );
                 let call = bind_tool(p, &self.thread, turn, &mut active)?;
                 let response = self.tool(server, p, turn, call).await?;
-                reported = p["tool"] == "llmrelay_report" && response["success"] == true;
+                reported = matches!(
+                    p["tool"].as_str(),
+                    Some("llmrelay_report" | "report" | "report_functional")
+                ) && response["success"] == true;
                 active
                     .get_mut(call)
                     .context("Codex tool is no longer active")?["success"] =
@@ -652,6 +702,12 @@ impl Role {
                             && active.is_empty(),
                         "Codex did not complete this turn. Check the session before resuming."
                     );
+                    if let Some(steps) = self.channel.steps() {
+                        ensure!(
+                            seen.len() == steps.len(),
+                            "Missing Codex qualification actions"
+                        );
+                    }
                     let stop = self.event("Stop", turn, json!({})).await?;
                     ensure!(
                         stop["safe_idle_boundary"] == true,
@@ -673,7 +729,7 @@ impl Role {
                         "dynamicToolCall" => field(item, "tool")?,
                         "agentMessage" | "userMessage" | "reasoning" | "plan"
                         | "contextCompaction" => continue,
-                        _ => bail!("Unsupported Codex writer item type"),
+                        _ => bail!("Unsupported Codex item type"),
                     };
                     if method == "item/started" {
                         ensure!(
@@ -681,6 +737,48 @@ impl Role {
                             "Repeated or unexpected Codex action"
                         );
                         let mut payload = json!({"tool_name":tool,"tool_use_id":id});
+                        if self.channel != Channel::Writer {
+                            if let Channel::Probe(role, _) = self.channel {
+                                let steps = self.channel.steps().context("Missing probe steps")?;
+                                ensure!(
+                                    steps.get(seen.len() - 1) == Some(&tool) && active.is_empty(),
+                                    "Unexpected Codex qualification action"
+                                );
+                                if kind == "commandExecution" {
+                                    let commands = crate::trip::functional_probe_commands(
+                                        role,
+                                        self.cwd.to_str().context("Expected a UTF-8 workspace")?,
+                                    );
+                                    ensure!(
+                                        item["cwd"] == json!(self.cwd)
+                                            && evidence::allowed_command(
+                                                item["command"]
+                                                    .as_str()
+                                                    .context("Missing probe command")?,
+                                                &commands[0].command
+                                            ),
+                                        "Unexpected qualification command"
+                                    );
+                                }
+                            }
+                            match kind {
+                                "commandExecution" => (),
+                                "dynamicToolCall" => {
+                                    ensure!(
+                                        item["namespace"].is_null(),
+                                        "Unexpected Codex tool namespace"
+                                    );
+                                    if let RoleOperation::Report { report } =
+                                        self.channel.operation(tool, &item["arguments"])?
+                                    {
+                                        payload["tool_input"] = json!({"report_hash":crate::store::json_hash(&report)?});
+                                    }
+                                }
+                                _ => {
+                                    bail!("File changes are unavailable to read-only TRIP workers")
+                                }
+                            }
+                        }
                         if kind == "commandExecution" {
                             payload["tool_input"] =
                                 json!({"command":item["command"],"cwd":item["cwd"]});
@@ -732,7 +830,7 @@ impl Role {
                     "Codex reported a provider error. Check CLI sign-in and quota before resuming."
                 ),
                 _ => bail!(
-                    "Codex sent an unsupported writer event ({}). Check the installed CLI version.",
+                    "Codex sent an unsupported event ({}). Check the installed CLI version.",
                     event_label(&frame)
                 ),
             }
@@ -755,7 +853,8 @@ pub(crate) async fn run(mut arguments: Vec<String>) -> Result<()> {
     );
     let prompt = arguments.pop().context("Missing prompt")?;
     let resume = (!arguments[1].is_empty()).then_some(arguments[1].as_str());
-    let mut role = Role {
+    let role = Role {
+        channel: Channel::Writer,
         socket: std::env::var_os("AGENTICJIRA_ROLE_SOCKET")
             .context("Missing role socket")?
             .into(),
@@ -763,14 +862,22 @@ pub(crate) async fn run(mut arguments: Vec<String>) -> Result<()> {
         cwd: std::env::current_dir()?,
         thread: String::new(),
     };
-    ensure!(
-        role.call(RoleOperation::ContextRole).await? == "single_agent",
-        "No active writer session"
-    );
+    run_channel(
+        role,
+        &current.canonical_path,
+        &arguments[2..],
+        resume,
+        &prompt,
+    )
+    .await
+}
+
+fn child_command(executable: &Path, cwd: &Path, arguments: &[String]) -> Command {
     // The role credential stays in the bridge. Provider tools never inherit it.
-    let mut command = Command::new(&current.canonical_path);
+    let mut command = Command::new(executable);
     command
-        .args(&arguments[2..])
+        .current_dir(cwd)
+        .args(arguments)
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -790,6 +897,21 @@ pub(crate) async fn run(mut arguments: Vec<String>) -> Result<()> {
             command.env(key, value);
         }
     }
+    command
+}
+
+async fn run_channel(
+    mut role: Role,
+    executable: &Path,
+    arguments: &[String],
+    resume: Option<&str>,
+    prompt: &str,
+) -> Result<()> {
+    ensure!(
+        role.call(RoleOperation::ContextRole).await? == role.channel.actor(),
+        "No matching active Codex role"
+    );
+    let command = &mut child_command(executable, &role.cwd, arguments);
     let mut child = command.spawn()?;
     let mut server = Server {
         input: child.stdin.take().context("Codex input")?,
@@ -797,7 +919,7 @@ pub(crate) async fn run(mut arguments: Vec<String>) -> Result<()> {
     };
     role.thread = timeout(
         Duration::from_secs(60),
-        server.start(resume, &role.cwd, false),
+        server.start(resume, &role.cwd, false, role.channel),
     )
     .await??;
     role.event("SessionStart", "", json!({})).await?;
@@ -810,6 +932,16 @@ pub(crate) async fn run(mut arguments: Vec<String>) -> Result<()> {
     .await??;
     let turn = field(&response["turn"], "id")?;
     let reported = role.drive(&mut server, turn).await?;
+    if role.channel != Channel::Writer {
+        drop(server);
+        let status = timeout(Duration::from_secs(15), child.wait()).await??;
+        ensure!(status.success(), "Codex did not stop after the worker turn");
+        ensure!(
+            reported || matches!(role.channel, Channel::Probe(_, trip::Phase::First)),
+            "Codex finished without the expected worker report"
+        );
+        return Ok(());
+    }
     // Give the supervisor time to capture a planned interruption even if
     // this turn ended without a report. The bridge has no interactive input.
     let grace = if reported { 60 } else { 15 };
@@ -833,4 +965,41 @@ pub(crate) async fn run(mut arguments: Vec<String>) -> Result<()> {
             }
         }
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod live;
+
+#[cfg(all(test, target_os = "macos"))]
+async fn live_turn(
+    root: &Path,
+    cwd: &Path,
+    socket: &Path,
+    credential: &str,
+    resume: Option<&str>,
+) -> Result<()> {
+    let installation = providers::inspect_installation(Provider::Codex)?;
+    ensure!(
+        installation.executable_version == VERSION,
+        "Unexpected installed Codex version"
+    );
+    let channel = Channel::reader(crate::domain::RoleKind::Explorer, true, resume)?;
+    let prompt = channel.prompt(cwd, "")?;
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize()?;
+    let (args, _) = trip::reader_policy(channel, root, cwd, socket, &[repo])?;
+    let role = Role {
+        channel,
+        socket: socket.into(),
+        credential: credential.into(),
+        cwd: cwd.into(),
+        thread: String::new(),
+    };
+    run_channel(
+        role,
+        &installation.executable.canonical_path,
+        &args,
+        resume,
+        &prompt,
+    )
+    .await
 }

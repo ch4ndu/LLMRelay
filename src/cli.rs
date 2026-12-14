@@ -58,6 +58,11 @@ enum Command {
     #[command(hide = true)]
     InternalLaunch(InternalLaunchArgs),
     #[command(hide = true)]
+    InternalCodexTrip {
+        #[arg(last = true, allow_hyphen_values = true)]
+        arguments: Vec<String>,
+    },
+    #[command(hide = true)]
     InternalCodexWriter {
         #[arg(last = true, allow_hyphen_values = true)]
         arguments: Vec<String>,
@@ -1328,6 +1333,9 @@ pub async fn run(cli: Cli) -> Result<()> {
             .await
         }
         Command::Hook(args) => run_hook(args).await,
+        Command::InternalCodexTrip { arguments } => {
+            crate::providers::codex::structured_writer::trip::run(arguments).await
+        }
         Command::InternalCodexWriter { arguments } => {
             crate::providers::codex::structured_writer::run(arguments).await
         }

@@ -1478,9 +1478,16 @@ mod tests {
                     .resolve_policy(Provider::Codex, version, mode)
                     .is_err());
             }
-            assert!(bundles
-                .resolve(Provider::Codex, version, RoleKind::Implementer)
-                .is_err());
+            for role in [
+                RoleKind::Manager,
+                RoleKind::Explorer,
+                RoleKind::PlanReviewer,
+                RoleKind::Implementer,
+                RoleKind::CodeReviewer,
+                RoleKind::FinalReviewer,
+            ] {
+                assert!(bundles.resolve(Provider::Codex, version, role).is_err());
+            }
         }
         assert_eq!(
             release

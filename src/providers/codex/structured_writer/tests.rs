@@ -33,7 +33,7 @@ impl Server {
                 thread["thread"]["ephemeral"] == true && thread["thread"]["turns"] == json!([])
             );
         } else {
-            validate_thread(&thread, cwd, None, true)?;
+            validate_thread(&thread, cwd, None, true, Channel::Writer)?;
         }
         for (id, command, allow) in [
             ("read", json!(["/bin/cat", cwd.join("source")]), true),
@@ -144,16 +144,12 @@ async fn probe(base: &Path, executable: &Path, read_only: bool) -> Result<()> {
     let control = UnixListener::bind(base.join("control.sock"))?;
     role.set_nonblocking(true)?;
     control.set_nonblocking(true)?;
-    let mut args = arguments(&scope, &socket, &Default::default())?;
-    if read_only {
-        let (_, control) = canonical_socket_endpoints(&socket)?;
-        let writer = permission_profile(":workspace", &control, &scope.denied_roots, Some(&scope))?;
-        let profile = args
-            .iter_mut()
-            .find(|arg| **arg == writer)
-            .context("Missing writer profile")?;
-        *profile = permission_profile(":read-only", &control, &scope.denied_roots, Some(&scope))?;
-    }
+    let channel = if read_only {
+        Channel::reader(crate::domain::RoleKind::Explorer, true, None)?
+    } else {
+        Channel::Writer
+    };
+    let args = arguments(&scope, &socket, &Default::default(), channel)?;
     let mut child = Command::new(executable)
         .args(args)
         .args(["--config", "openai_base_url=\"http://127.0.0.1:0/v1\""])
@@ -297,7 +293,7 @@ async fn installed_preflight() -> Result<()> {
             input: child.stdin.take().context("stdin")?,
             output: BufReader::new(child.stdout.take().context("stdout")?),
         };
-        server.start(None, &worktree, true).await?;
+        server.start(None, &worktree, true, Channel::Writer).await?;
         drop(server);
         ensure!(
             child.wait().await?.success(),
@@ -335,7 +331,12 @@ fn writer_overrides_notification_and_subagent_settings() -> Result<()> {
         write_denials: vec![],
         executable_read: None,
     };
-    let args = arguments(&scope, &base.join("role.sock"), &Default::default())?;
+    let args = arguments(
+        &scope,
+        &base.join("role.sock"),
+        &Default::default(),
+        Channel::Writer,
+    )?;
     for setting in [
         "agents.enabled=false",
         "notify=[]",
@@ -360,7 +361,7 @@ fn writer_rejects_drift_on_resume() {
         "sandbox":{"type":"workspaceWrite","writableRoots":[], "networkAccess":true,
             "excludeTmpdirEnvVar":true,"excludeSlashTmp":true}
     });
-    validate_thread(&valid, &cwd, Some(&id), false).unwrap();
+    validate_thread(&valid, &cwd, Some(&id), false, Channel::Writer).unwrap();
     for (pointer, other) in [
         ("/thread/id", json!(uuid::Uuid::new_v4())),
         ("/thread/cwd", json!("/")),
@@ -373,7 +374,7 @@ fn writer_rejects_drift_on_resume() {
         let mut changed = valid.clone();
         *changed.pointer_mut(pointer).unwrap() = other;
         assert!(
-            validate_thread(&changed, &cwd, Some(&id), false).is_err(),
+            validate_thread(&changed, &cwd, Some(&id), false, Channel::Writer).is_err(),
             "{pointer}"
         );
     }
@@ -448,4 +449,127 @@ fn patch_update_requires_an_active_file_change_on_this_turn() {
     }
     active.remove("file");
     assert!(validate_patch_update(&update, "thread", "turn", &active).is_err());
+}
+
+#[test]
+fn trip_channels_separate_worker_permissions_and_recall() -> Result<()> {
+    use crate::domain::RoleKind::*;
+    let id = uuid::Uuid::new_v4().to_string();
+    for role in [Manager, Implementer] {
+        assert!(Channel::reader(role, false, None).is_err());
+        assert!(Channel::reader(role, true, None).is_err());
+    }
+    for role in [Explorer, PlanReviewer, CodeReviewer, FinalReviewer] {
+        let worker = Channel::reader(role, false, None)?;
+        assert_eq!(worker.actor(), role.to_string());
+        assert!(worker
+            .operation("request_reviewed_command", &json!({"cmd":"pwd"}))
+            .is_err());
+        let first = Channel::reader(role, true, None)?;
+        let recall = Channel::reader(role, true, Some(&id));
+        if role == FinalReviewer {
+            assert!(recall.is_err());
+            assert_eq!(
+                first.steps().unwrap(),
+                ["context", "exec_command", "report_functional"]
+            );
+        } else {
+            let recall = recall?;
+            assert_eq!(first.inventory()?, recall.inventory()?);
+            assert_eq!(recall.steps().unwrap(), ["report_functional"]);
+            assert!(recall.operation("context", &json!({})).is_err());
+            assert!(!recall
+                .prompt(Path::new("/fixture"), "SECRET")?
+                .contains("SECRET"));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires installed Codex 0.177.4 on macOS, ephemeral threads only, no model turns"]
+async fn installed_trip_preflight() -> Result<()> {
+    use crate::domain::RoleKind::*;
+    let installed = providers::inspect_installation(Provider::Codex)?;
+    ensure!(installed.executable_version == VERSION);
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize()?;
+    let base = repo.join(".local").join(format!(
+        "ct-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    fs::create_dir(&base)?;
+    let outcome = timeout(Duration::from_secs(75), async {
+        let socket = base.join("role.sock");
+        let _listener = UnixListener::bind(&socket)?;
+        for (role, probe) in [
+            (Explorer, true),
+            (Explorer, false),
+            (PlanReviewer, false),
+            (CodeReviewer, false),
+            (FinalReviewer, false),
+        ] {
+            let channel = Channel::reader(role, probe, None)?;
+            let id = uuid::Uuid::new_v4().to_string();
+            let cwd = if probe {
+                base.join("artifacts/runtime-probes")
+                    .join(&id)
+                    .join(role.to_string())
+            } else {
+                base.join("artifacts/worktrees").join(&id)
+            };
+            fs::create_dir_all(&cwd)?;
+            let reader = trip::Reader {
+                role,
+                service: &base,
+                cwd: &cwd,
+                socket: &socket,
+                executable: &installed.executable.canonical_path,
+            };
+            ensure!(reader.channel(None)? == channel);
+            let host = std::env::current_exe()?;
+            let launch = reader.prepare(
+                &host,
+                None,
+                "task",
+                "test-credential",
+                "generation",
+                "session",
+            )?;
+            ensure!(launch.executable == host && launch.request_prompt_hash("task").is_ok());
+            ensure!(launch.request_prompt_hash("different").is_err());
+            ensure!(!serde_json::to_string(&launch.config)?.contains("test-credential"));
+            ensure!(providers::capability_key(&launch.config).is_err());
+            let mut identity = providers::capability_identity(&launch.config)?;
+            trip::require_current(&identity, &cwd)?;
+            if role != FinalReviewer {
+                let resumed = reader.prepare(
+                    &host,
+                    Some(&id),
+                    "recall",
+                    "rotated",
+                    "generation",
+                    "session",
+                )?;
+                let recalled = providers::capability_identity(&resumed.config)?;
+                ensure!(json!(identity) == json!(recalled));
+            }
+            identity.security_policy["approval"] = "on-request".into();
+            ensure!(trip::require_current(&identity, &cwd).is_err());
+            let (args, _) =
+                trip::reader_policy(channel, &base, &cwd, &socket, std::slice::from_ref(&repo))?;
+            let mut child =
+                child_command(&installed.executable.canonical_path, &cwd, &args).spawn()?;
+            let mut server = Server {
+                input: child.stdin.take().context("Codex stdin")?,
+                output: BufReader::new(child.stdout.take().context("Codex stdout")?),
+            };
+            server.start(None, &cwd, true, channel).await?;
+            drop(server);
+            ensure!(child.wait().await?.success(), "Unexpected preflight exit");
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    fs::remove_dir_all(&base)?;
+    outcome?
 }

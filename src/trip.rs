@@ -8962,7 +8962,7 @@ fn runtime_probe_contract(
         .map_err(anyhow::Error::msg)
 }
 
-fn functional_probe_commands(
+pub(crate) fn functional_probe_commands(
     role: RoleKind,
     workspace: &str,
 ) -> Vec<crate::providers::RuntimeProbeCommand> {
@@ -10649,7 +10649,18 @@ pub(crate) fn validate_functional_runtime_evidence(
         bail!("functional report differs from its exact challenge, profile, session or invocation")
     }
     require_runtime_probe_session_policy(connection, session, launch.role, None)?;
-    if launch.provider == Provider::Agy {
+    if launch.provider == Provider::Codex
+        && launch.executable_version == crate::providers::codex::STRUCTURED_WRITER_VERSION
+    {
+        crate::providers::codex::structured_writer::evidence::verify_runtime(
+            connection,
+            session,
+            generation,
+            launch.role,
+            report,
+            Path::new(&workspace),
+        )?;
+    } else if launch.provider == Provider::Agy {
         crate::providers::agy_evidence::verify_runtime(
             connection,
             session,

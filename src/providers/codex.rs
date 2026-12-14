@@ -166,6 +166,34 @@ pub(crate) fn prepare_with_bundles(
         None => super::executable_and_version(Provider::Codex)?,
     };
     let contract_binding = bundles.resolve(Provider::Codex, &version, role)?;
+    if version == STRUCTURED_WRITER_VERSION {
+        if model != structured_writer::MODEL || effort != "high" || !read_denials.is_empty() {
+            bail!("Codex TRIP readers require an isolated ordinary profile, gpt-6.3-astra and high effort")
+        }
+        let root = assets
+            .runner
+            .ancestors()
+            .nth(3)
+            .context("Missing service root")?
+            .canonicalize()?;
+        let reader = structured_writer::trip::Reader {
+            role,
+            service: &root,
+            cwd,
+            socket: role_socket,
+            executable: &executable,
+        };
+        let mut launch = reader.prepare(
+            executable_path,
+            native_session_id,
+            prompt,
+            role_token,
+            role_generation_id,
+            session_id,
+        )?;
+        launch.config.compatibility = Some(contract_binding);
+        return Ok(launch);
+    }
     let compatibility = inspect_native_compatibility(
         cwd,
         &version,
@@ -833,6 +861,9 @@ pub fn require_native_policy_identity(identity: &CapabilityIdentity) -> Result<(
 pub fn require_current_native_policy(identity: &CapabilityIdentity, cwd: &Path) -> Result<()> {
     if identity.provider != Provider::Codex {
         return Ok(());
+    }
+    if identity.executable_version == STRUCTURED_WRITER_VERSION {
+        return structured_writer::trip::require_current(identity, cwd);
     }
     require_native_policy_identity(identity)?;
     let current = inspect_native_compatibility(

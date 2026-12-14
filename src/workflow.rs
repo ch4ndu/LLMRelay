@@ -5984,8 +5984,11 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
     )?;
     let mut active_sessions = active_sessions;
     for session in &mut active_sessions {
-        session["terminal_input_supported"] =
-            (session["launch"]["argv"][0] != crate::providers::CODEX_WRITER_BRIDGE).into();
+        session["terminal_input_supported"] = (!matches!(
+            session["launch"]["argv"][0].as_str(),
+            Some(crate::providers::CODEX_WRITER_BRIDGE | crate::providers::CODEX_TRIP_BRIDGE)
+        ))
+        .into();
         let current = capabilities.iter().find(|capability| {
             capability.get("rowid") == session.get("current_capability_rowid")
                 && capability.get("config_hash") == session.get("capability_key")

@@ -174,9 +174,29 @@ were merged. The private result SHA-256 is
 The separate macOS `local_read_only_policy` test used an empty CLI home and
 an ephemeral thread without a model turn. The worktree file was readable,
 writes inside and outside the worktree failed, protected files were
-inaccessible and only the role socket accepted a connection. This checks
-the local command sandbox. TRIP tool access and role lifecycle remain
-unverified for this version.
+inaccessible and only the role socket accepted a connection.
+
+### Codex 0.177.4 read-only TRIP candidate
+
+The macOS preflight opened ephemeral threads for Explorer, Plan reviewer,
+Code reviewer and Final verifier with their role tools. It sent no model
+turns. The bridge permits fresh and resumed threads for the first three
+roles. Final verifier requires a fresh thread. The bridge keeps the role
+credential, rejects permission requests and exposes a view-only terminal.
+
+On December 14, 2026 one paid Explorer diagnostic used `gpt-6.3-astra`
+at high effort. The first turn retrieved context and read the disposable
+challenge once. The fixture removed the file and rotated the credential.
+The second turn on the same thread submitted the correct binding hash and
+challenge as its only action. Both turns stopped cleanly. The private
+result SHA-256 is
+`57fc31826dfc3e1200477e391097460ceb9e7c329a47970ce1b169d030c41e5a`.
+
+The diagnostic used a test role socket. It issued no project proof.
+Supervised project admission, ordinary work with paged context and live
+reviewer sessions still need verification. The compatibility pack keeps
+all TRIP roles disabled on this version. Manager and Implementer need
+separate launch and permission contracts.
 
 ## Claude 2.1.346 Single agent writer
 

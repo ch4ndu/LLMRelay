@@ -234,12 +234,19 @@ pub(crate) fn attended_operation(
     reserved_operation(name, arguments)
 }
 
-pub(crate) fn reserved_operation(name: &str, arguments: &Value) -> Result<RoleOperation> {
+fn tool_by_name(name: &str) -> Result<&'static Tool> {
     TOOLS
         .iter()
         .find(|tool| tool.name == name)
-        .context("Unknown role tool")?
-        .operation(arguments)
+        .context("Unknown role tool")
+}
+
+pub(super) fn tool_schema(name: &str) -> Result<Value> {
+    Ok(tool_by_name(name)?.schema())
+}
+
+pub(crate) fn reserved_operation(name: &str, arguments: &Value) -> Result<RoleOperation> {
+    tool_by_name(name)?.operation(arguments)
 }
 
 /// AGY includes its own tool presentation and scheduling fields in the native

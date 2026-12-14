@@ -4576,6 +4576,21 @@ impl Store {
         if role == "single_agent_reviewer" {
             bail!("Independent Single agent review has been retired.")
         }
+        let trip_event = envelope.payload["transport"]
+            == crate::providers::codex::structured_writer::TRIP_TRANSPORT;
+        if context.provider == Provider::Codex
+            && role != crate::domain::ExecutionActor::SINGLE_AGENT_KEY
+        {
+            require_codex_trip_peer(
+                &transaction,
+                &context.session_id,
+                &role,
+                provenance,
+                Some(&envelope.payload),
+            )?;
+        } else if trip_event {
+            bail!("A Codex TRIP event requires a Codex role session")
+        }
         let expected_cwd = std::fs::canonicalize(&expected_cwd).ok();
         let cwd_matches = payload_cwd
             .and_then(|cwd| std::fs::canonicalize(cwd).ok())
@@ -14334,12 +14349,130 @@ impl Store {
     }
 }
 
-// The writer bridge drives Codex over private pipes. The attached terminal
+// Structured Codex roles keep their credential in the bridge. Ordinary CLI
+// hooks can come from descendants, but only the bridge may speak for stdio.
+pub(crate) fn require_codex_trip_peer(
+    connection: &Connection,
+    session: &str,
+    role: &str,
+    peer: &RolePeerProvenance,
+    hook: Option<&serde_json::Value>,
+) -> Result<()> {
+    use crate::domain::same_process_start;
+    use crate::providers::codex::{
+        structured_writer::{MODEL, TRANSPORT as WRITER_TRANSPORT, TRIP_TRANSPORT},
+        STRUCTURED_WRITER_VERSION,
+    };
+    use crate::providers::{CODEX_TRIP_BRIDGE, CODEX_WRITER_BRIDGE};
+
+    let (bridge, process, cell, cwd, root): (
+        Option<bool>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = connection.query_row(
+        "SELECT CASE WHEN executable_version=?2
+            OR json_extract(launch_config_json,'$.argv[0]') IN (?3,?4)
+            OR json_extract(launch_config_json,'$.security_policy.transport') IN (?5,?6)
+          THEN executable_version IS ?2
+            AND json_extract(launch_config_json,'$.executable_version') IS ?2
+            AND json_extract(launch_config_json,'$.provider') IS 'codex'
+            AND json_extract(launch_config_json,'$.role') IS ?7
+            AND json_extract(launch_config_json,'$.argv[0]') IS ?3
+            AND json_extract(launch_config_json,'$.security_policy.transport') IS ?5
+            AND json_extract(launch_config_json,'$.model') IS ?8
+            AND json_extract(launch_config_json,'$.effort') IS 'high'
+          END, process_identity_json, validation_cell,
+            json_extract(launch_config_json,'$.cwd'),
+            json_extract(launch_config_json,'$.security_policy.instance_root')
+         FROM sessions WHERE id=?1",
+        params![
+            session,
+            STRUCTURED_WRITER_VERSION,
+            CODEX_TRIP_BRIDGE,
+            CODEX_WRITER_BRIDGE,
+            TRIP_TRANSPORT,
+            WRITER_TRANSPORT,
+            role,
+            MODEL
+        ],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
+    )?;
+    let Some(matches_bridge) = bridge else {
+        if hook.is_some_and(|event| {
+            matches!(
+                event["transport"].as_str(),
+                Some(TRIP_TRANSPORT | WRITER_TRANSPORT)
+            )
+        }) {
+            bail!("A structured Codex event cannot use a terminal session")
+        }
+        return Ok(());
+    };
+    if !matches_bridge
+        || !matches!(
+            role,
+            "explorer" | "plan_reviewer" | "code_reviewer" | "final_verifier"
+        )
+    {
+        bail!("The Codex TRIP bridge does not match this read-only role")
+    }
+    let cwd = cwd.context("Missing Codex checkout")?;
+    let root = root.context("Missing Codex service root")?;
+    let probe = crate::providers::codex::structured_writer::trip::probe_workspace(
+        std::path::Path::new(&root),
+        std::path::Path::new(&cwd),
+        role,
+    )?;
+    if cell.as_deref() != probe.then_some("trip_runtime_probe") {
+        bail!("Codex worker does not match the reserved verification scope")
+    }
+    let process: crate::domain::ProcessIdentity =
+        serde_json::from_str(&process.context("Missing Codex TRIP bridge process")?)?;
+    if process.pid <= 1
+        || process.process_group_id <= 0
+        || peer.state != "managed_process_group_untrusted_payload"
+        || peer.peer_pid != process.pid
+        || peer.managed_root_pid != process.pid
+        || peer.peer_process_group_id != process.process_group_id
+        || !same_process_start(&peer.peer_start_marker, &process.native_start_marker)
+        || !same_process_start(
+            &peer.managed_root_start_marker,
+            &process.native_start_marker,
+        )
+    {
+        bail!("Only the current Codex TRIP bridge may use this role credential")
+    }
+    if let Some(event) = hook {
+        if event["transport"] != TRIP_TRANSPORT
+            || event["model"] != MODEL
+            || event["effort"] != "high"
+            || !matches!(
+                event["hook_event_name"].as_str(),
+                Some("SessionStart" | "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "Stop")
+            )
+        {
+            bail!("Unexpected event for the read-only Codex TRIP bridge")
+        }
+    }
+    Ok(())
+}
+
+// The bridges drive Codex over private pipes. The attached terminal
 // can display progress, but cannot forward keystrokes to the provider.
 pub(crate) fn terminal_input_supported(connection: &Connection, session_id: &str) -> Result<bool> {
     Ok(connection.query_row(
-        "SELECT json_extract(launch_config_json, '$.argv[0]') IS NOT ?2 FROM sessions WHERE id=?1",
-        params![session_id, crate::providers::CODEX_WRITER_BRIDGE],
+        "SELECT COALESCE(json_extract(launch_config_json, '$.argv[0]') NOT IN (?2, ?3),1) FROM sessions WHERE id=?1",
+        params![session_id, crate::providers::CODEX_WRITER_BRIDGE, crate::providers::CODEX_TRIP_BRIDGE],
         |row| row.get(0),
     )?)
 }
@@ -22083,6 +22216,142 @@ pub fn role_permissions(role: RoleKind) -> Vec<String> {
         permissions.push("request_next_role".to_owned());
     }
     permissions
+}
+
+#[test]
+fn codex_trip_bridge_binds_hooks_and_role_requests_to_the_registered_root() -> Result<()> {
+    use crate::providers::codex::{
+        structured_writer::{MODEL, TRANSPORT as WRITER_TRANSPORT, TRIP_TRANSPORT},
+        EXACT_CODEX_VERSION, STRUCTURED_WRITER_VERSION as VERSION,
+    };
+    use crate::providers::{CODEX_TRIP_BRIDGE, CODEX_WRITER_BRIDGE};
+    use serde_json::{json, Value};
+
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(
+        "CREATE TABLE sessions(id TEXT PRIMARY KEY, executable_version TEXT,
+                     launch_config_json TEXT, process_identity_json TEXT, validation_cell TEXT)",
+    )?;
+    let process = json!({"pid":45, "process_group_id":44, "native_start_marker":"Mon Dec  7 12:00:00 2026",
+                         "observed_started_at":"2026-12-07T12:00:00Z"});
+    let peer = RolePeerProvenance {
+        peer_pid: 45,
+        peer_process_group_id: 44,
+        peer_start_marker: "Mon Dec 7 12:00:00 2026".into(),
+        managed_root_pid: 45,
+        managed_root_start_marker: "Mon Dec  7 12:00:00 2026".into(),
+        state: "managed_process_group_untrusted_payload".into(),
+    };
+    let bind = |version: &str, launch: &Value| {
+        db.execute(
+            "INSERT OR REPLACE INTO sessions VALUES('s', ?1, ?2, ?3, NULL)",
+            params![version, launch.to_string(), process.to_string()],
+        )
+    };
+    let check = |role: &str, peer: &RolePeerProvenance, hook: Option<&Value>| {
+        require_codex_trip_peer(&db, "s", role, peer, hook)
+    };
+    let mut launch = json!({"provider":"codex", "argv":[CODEX_TRIP_BRIDGE],
+                            "security_policy":{"transport":TRIP_TRANSPORT,"instance_root":"/instance"},
+                            "cwd":format!("/instance/artifacts/worktrees/{}",uuid::Uuid::new_v4()),
+                            "executable_version":VERSION, "model":MODEL, "effort":"high"});
+    let hook = json!({"transport":TRIP_TRANSPORT,"model":MODEL,"effort":"high","hook_event_name":"SessionStart"});
+    for role in ["manager", "implementer", "single_agent"] {
+        launch["role"] = role.into();
+        bind(VERSION, &launch)?;
+        assert!(check(role, &peer, Some(&hook)).is_err());
+    }
+    for role in [
+        "plan_reviewer",
+        "code_reviewer",
+        "final_verifier",
+        "explorer",
+    ] {
+        launch["role"] = role.into();
+        bind(VERSION, &launch)?;
+        check(role, &peer, None)?;
+        check(role, &peer, Some(&hook))?;
+    }
+    db.execute(
+        "UPDATE sessions SET validation_cell='trip_runtime_probe'",
+        [],
+    )?;
+    assert!(check("explorer", &peer, None).is_err());
+    let mut fixture = launch.clone();
+    fixture["cwd"] = format!(
+        "/instance/artifacts/runtime-probes/{}/explorer",
+        uuid::Uuid::new_v4()
+    )
+    .into();
+    bind(VERSION, &fixture)?;
+    assert!(check("explorer", &peer, None).is_err());
+    db.execute(
+        "UPDATE sessions SET validation_cell='trip_runtime_probe'",
+        [],
+    )?;
+    check("explorer", &peer, None)?;
+    bind(VERSION, &launch)?;
+    assert!(!terminal_input_supported(&db, "s")?);
+    assert!(check("code_reviewer", &peer, None).is_err());
+    for invalid in [
+        RolePeerProvenance {
+            peer_pid: 46,
+            ..peer.clone()
+        },
+        RolePeerProvenance {
+            managed_root_pid: 44,
+            ..peer.clone()
+        },
+        RolePeerProvenance {
+            peer_process_group_id: 9,
+            ..peer.clone()
+        },
+        RolePeerProvenance {
+            peer_start_marker: "stale".into(),
+            ..peer.clone()
+        },
+        RolePeerProvenance {
+            managed_root_start_marker: "stale".into(),
+            ..peer.clone()
+        },
+        RolePeerProvenance {
+            state: "unknown".into(),
+            ..peer.clone()
+        },
+    ] {
+        assert!(check("explorer", &invalid, None).is_err());
+        assert!(check("explorer", &invalid, Some(&hook)).is_err());
+    }
+    for (field, value) in [
+        ("transport", WRITER_TRANSPORT),
+        ("transport", ""),
+        ("model", "other"),
+        ("effort", "low"),
+        ("hook_event_name", "PermissionRequest"),
+    ] {
+        let mut invalid = hook.clone();
+        invalid[field] = value.into();
+        assert!(check("explorer", &peer, Some(&invalid)).is_err());
+    }
+    bind(EXACT_CODEX_VERSION, &launch)?;
+    assert!(check("explorer", &peer, None).is_err());
+    launch["argv"][0] = CODEX_WRITER_BRIDGE.into();
+    bind(VERSION, &launch)?;
+    assert!(!terminal_input_supported(&db, "s")?);
+    assert!(check("explorer", &peer, None).is_err());
+    bind(EXACT_CODEX_VERSION, &json!({"argv":["codex"]}))?;
+    assert!(terminal_input_supported(&db, "s")?);
+    assert!(check("explorer", &peer, Some(&hook)).is_err());
+    let child = RolePeerProvenance {
+        peer_pid: 46,
+        ..peer
+    };
+    check(
+        "explorer",
+        &child,
+        Some(&json!({"hook_event_name":"SessionStart"})),
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

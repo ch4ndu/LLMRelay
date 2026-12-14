@@ -435,6 +435,14 @@ async fn validate_request_peer(
         let provenance = app
             .supervisor
             .validate_role_peer(invocation.0, invocation.1, peer)?;
+        if let ExecutionContext::Trip(role) = &context {
+            if role.provider == crate::domain::Provider::Codex {
+                let connection = app.store.lock()?;
+                crate::store::require_codex_trip_peer(
+                    &connection, invocation.0, &role.role.to_string(), &provenance, None,
+                )?;
+            }
+        }
         if let Some(catalog) = catalog {
             app.supervisor.record_role_tool_inventory((invocation.0, invocation.1, invocation.3), &provenance, app.executable_path(), &catalog)?;
         }
