@@ -1,3 +1,4 @@
+import { localTime } from "../localTime";
 import { useEffect, useRef, useState } from "react";
 import {
   ApiError,
@@ -11,6 +12,7 @@ import {
   recoveryJournalChanged,
   utf8Bytes,
 } from "../api";
+import { workflowLabel } from "../types";
 import type {
   KnowledgeCommand,
   KnowledgeDraftBody,
@@ -869,7 +871,7 @@ export function Knowledge({ projectId }: { projectId: string }) {
             event.revision_id === detail.revision.id
           ).map((event) => (
             <p key={event.entry_version}>
-              Explicit approval by {event.actor} at {event.created_at}
+              Explicit approval by {workflowLabel(event.actor)} at {localTime(event.created_at)}
               {event.replaced_revision_id
                 ? `; replaced revision ${event.replaced_revision_id}`
                 : ""}.
@@ -877,7 +879,7 @@ export function Knowledge({ projectId }: { projectId: string }) {
           ))}
           <p>
             Freshness: {detail.observation.state.replaceAll("_", " ")}{" "}
-            · scoped check {detail.observation.checked_at}
+            · scoped check {localTime(detail.observation.checked_at)}
           </p>
           <p>
             Origin:{" "}
@@ -885,7 +887,7 @@ export function Knowledge({ projectId }: { projectId: string }) {
                 item.selector.kind === "user_assertion"
               )
               ? "Includes a user assertion; no external verification is claimed for that assertion"
-              : "Source based statement"} · author {detail.revision.author}
+              : "Source based statement"} · author {workflowLabel(detail.revision.author)}
           </p>
           <pre>{detail.revision.statement}</pre>
           <p>{detail.revision.category} · {detail.revision.tags.join(", ")}</p>
@@ -1089,9 +1091,9 @@ export function Knowledge({ projectId }: { projectId: string }) {
             <ul>
               {detail.history.map((item) => (
                 <li key={item.entry_version}>
-                  {item.kind} · version {item.entry_version} · {item.actor} ·
+                  {item.kind} · version {item.entry_version} · {workflowLabel(item.actor)} ·
                   {" "}
-                  {item.created_at}
+                  {localTime(item.created_at)}
                   {item.revision_id && (
                     <button
                       disabled={busy}

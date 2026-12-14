@@ -18,6 +18,41 @@ export function providerLabel(provider: string | null | undefined): string {
     default: return provider || "Agent";
   }
 }
+
+/** Translate service codes only. Comments, reports and raw evidence stay verbatim. */
+export function workflowLabel(code: string): string {
+  switch (code) {
+    case "human":
+    case "human_control": return "User";
+    case "authenticated_human": return "Authenticated user";
+    case "human_rule": return "User-created rule";
+    case "authenticated_human_control": return "Authenticated user control";
+    case "human_command": return "User action";
+    case "human_annotation": return "Task note";
+    case "human_guidance_edited": return "Guidance updated";
+    case "human_abandoned_unconfirmed_delivery": return "Unconfirmed delivery abandoned";
+    case "human.command.applied": return "Your change was applied";
+    case "human.command.rejected": return "Your change was rejected";
+    case "human_review": return "Review result";
+    case "human_change": return "Change request";
+    case "awaiting_human":
+    case "awaiting_human_review":
+    case "needs_human_review":
+    case "workflow.awaiting_human_review": return "Awaiting your review";
+    case "workflow.awaiting_human_plan_approval": return "Awaiting plan approval";
+    case "workflow.awaiting_human_implementation_authorization": return "Awaiting permission to change files";
+    case "human_plan_approval": return "Approve plan";
+    case "human_implementation_authorization": return "Allow file changes";
+    case "human_accept_or_rework": return "Accept result or request changes";
+    case "restart.awaiting_human_authority": return "Awaiting your permission to restart";
+    case "restart.human_hold": return "Restart requires your approval";
+    case "restart.human_and_queue_holds": return "Restart approval and queue status";
+    case "no_human_acceptance": return "No acceptance recorded";
+    case "missing_or_ambiguous_human_acceptance": return "Acceptance is missing or unclear";
+    default: return code;
+  }
+}
+
 export interface ProtocolDescriptor {
   generation: number;
   server_version: string;

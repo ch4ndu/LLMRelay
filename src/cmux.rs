@@ -600,10 +600,10 @@ fn health_contract_error<T>(detail: &str) -> std::result::Result<T, CmuxCommandE
 fn attachment_opened_message(mode: CmuxAttachmentMode) -> &'static str {
     match mode {
         CmuxAttachmentMode::Watch => {
-            "Opened a read-only cmux watch attachment. It stays connected to output but does not acquire, renew, or resize an input lease; automatic manager guidance remains eligible. Use Take keyboard control only for an explicit human input action; Ctrl-] detaches."
+            "Opened a read-only cmux watch attachment. It stays connected to output but does not acquire, renew, or resize an input lease; automatic manager guidance remains eligible. Choose Take keyboard control when you need to type. Ctrl-] detaches."
         }
         CmuxAttachmentMode::Control => {
-            "Opened an explicit cmux keyboard-control attachment. It requests the existing exclusive human input lease without taking over another owner; if another human owns it, this attachment remains view-only. Rerun the copied control command with --takeover only to explicitly revoke that lease. Ctrl-] detaches and releases any lease without stopping the provider."
+            "Opened an explicit cmux keyboard-control attachment. If another terminal already has keyboard control, this attachment remains view-only. Rerun the copied control command with --takeover only to explicitly revoke that lease. Ctrl-] detaches and releases any lease without stopping the provider."
         }
     }
 }
@@ -614,7 +614,7 @@ fn attachment_detach_message(mode: CmuxAttachmentMode) -> &'static str {
             "It remains read-only, so it does not hold a keyboard lease; Ctrl-] detaches without stopping the provider."
         }
         CmuxAttachmentMode::Control => {
-            "Ctrl-] detaches and releases its human input lease without stopping the provider; --takeover remains an explicit copied-command action when another human owns input."
+            "Ctrl-] detaches and releases keyboard control without stopping the provider. To take control from another terminal, add --takeover to the copied command."
         }
     }
 }
@@ -1460,7 +1460,7 @@ fn live_surface_outcome(surface: CmuxSessionSurface, created: bool) -> CmuxViewO
     } else if surface.actual_input_state == "control" {
         "Focused the exact task terminal while its existing authenticated attachment retains keyboard control. View output did not acquire, release, renew, resize, or take over that lease."
     } else if surface.actual_input_state == "blocked" {
-        "Focused the exact task terminal. Keyboard control remains blocked by another authenticated human lease; View output did not take it over."
+        "Focused the exact task terminal. Another terminal still has keyboard control. View output left it unchanged."
     } else if created {
         "Created and focused one exact task terminal in view-only mode. It replays retained output for this exact epoch and does not restart the provider, resume a workflow, or restore prior keyboard control."
     } else {
@@ -3609,7 +3609,7 @@ mod g14_tests {
                 first_surface.binding_revision,
                 1,
                 "blocked",
-                Some("another exact human lease is active"),
+                Some("another terminal has keyboard control"),
             )
             .unwrap());
         let release = app
@@ -3671,7 +3671,7 @@ mod g14_tests {
                 first_surface.binding_revision,
                 3,
                 "lost",
-                Some("the exact human input lease could not be renewed"),
+                Some("the keyboard control lease could not be renewed"),
             )
             .unwrap());
         let recovered_control = app

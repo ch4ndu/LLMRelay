@@ -1200,7 +1200,7 @@ export function RoleSettings(
         effort must pass functional qualification before activation. Roles use
         separate sessions, and Final Verifier always starts fresh.
         Functional qualification does not attest OS confinement. Sandbox and
-        read-only restrictions remain configured; human approval controls still
+        read-only restrictions remain configured. Approval controls still
         apply.
         Main checkout access is verified separately in Overview for the selected
         checkout.
@@ -1620,7 +1620,7 @@ export function RoleSettings(
                     Implementer also leaves an owned writer artifact. Final
                     Verifier uses a fresh session. A permission prompt is not
                     required for qualification; any real prompt still uses the
-                    normal human approval controls.
+                    usual approval process.
                   </small>
                   {stopping && (
                     <small>

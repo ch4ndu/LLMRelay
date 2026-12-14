@@ -1,5 +1,6 @@
 /// <reference lib="deno.ns" />
 import { Window } from "happy-dom";
+import { localTime } from "./localTime";
 import type { ReactNode } from "react";
 import type { Root } from "react-dom/client";
 import { roleLabel, ROLES } from "./types";
@@ -243,6 +244,14 @@ const holdStorageLock = (storageKey: string) => {
   lockQueues.set(name, [holder]);
   return () => leaveLockQueue(name, holder);
 };
+
+Deno.test("Display timestamps use the browser clock and leave calendar dates intact", () => {
+  const local = new Date("2026-12-14T00:30:00Z").toLocaleString();
+  check(localTime("2026-12-14T00:30:00.000000+00:00") === local &&
+    localTime("2026-12-13T18:30:00-06:00") === local, "time zone offset was ignored");
+  check(localTime("2026-12-14") === "2026-12-14" && localTime("unknown") === "unknown" &&
+    localTime(null, "Not armed") === "Not armed", "a missing or date-only value became a timestamp");
+});
 
 Deno.test("ReviewPanel hides decisions for completed and cancelled tasks with retained review phases", () => {
   try {
@@ -1667,7 +1676,7 @@ Deno.test("M9 board and detail display exact scheduled draft provenance", () => 
     check(
       document.body.textContent?.includes("Exact recipe revision revision-2") &&
         document.body.textContent?.includes(
-          "schedule schedule-1 at 2026-09-25T09:00:00Z",
+          `schedule schedule-1 at ${new Date("2026-09-25T09:00:00Z").toLocaleString()}`,
         ),
       "detail omitted exact scheduled provenance",
     );
@@ -5491,7 +5500,7 @@ Deno.test("T15 role control and human review dispatch exact authority without fa
             next_action: {
               action: "retry_stop" as const,
               reason:
-                "The prior manager-only Stop delivery failed: exact manager process is unavailable. A fresh human Retry Stop will recheck the exact recorded manager identity; no automatic retry or replacement is scheduled.",
+                "The prior manager-only Stop delivery failed: exact manager process is unavailable. Choose Retry Stop to recheck the exact recorded manager identity. No automatic retry or replacement is scheduled.",
             },
           },
           target_inventory: {},
@@ -5518,7 +5527,7 @@ Deno.test("T15 role control and human review dispatch exact authority without fa
       !document.body.textContent?.includes(
         "exact manager process is unavailable",
       ) ||
-      !document.body.textContent.includes("no automatic retry or replacement")
+      !document.body.textContent.includes("No automatic retry or replacement")
     ) {
       throw new Error("failed setup manager delivery reason was not shown");
     }
@@ -7578,7 +7587,7 @@ Deno.test("T19 permission inbox scopes exact actions, refreshes conflicts, and r
         revision: 8,
         decision_kind: "matching_rule",
         decision_actor: "human_rule",
-        decision_reason: "matched active human-created command-family rule",
+        decision_reason: "matched an active command-family rule you created",
         decided_at: decidedAt,
         matching_rule_id: "rule-1",
         delivery_state: "delivered",
@@ -7721,10 +7730,11 @@ Deno.test("T19 permission inbox scopes exact actions, refreshes conflicts, and r
       );
     }
     const audit = document.body.textContent || "";
+    check(!/authenticated_human|human_rule/.test(audit), "permission audit showed raw actor codes");
     for (
       const expected of [
-        "authenticated_human",
-        "human_rule",
+        "Authenticated user",
+        "User-created rule",
         "rule-1",
         new Date(decidedAt).toLocaleString(),
         "response reserved",
@@ -14973,7 +14983,7 @@ Deno.test("Setup installation review explains the files and steps plainly and ke
           final_files: [],
           installation_source_binding_complete: false,
           installation_source_binding_reason:
-            "Finalize the post-preflight installation bytes before human approval",
+            "Finalize the post-preflight installation bytes before approval",
         }}
         onChanged={noop}
         onViewSession={cmuxFixture}
@@ -25934,7 +25944,7 @@ Deno.test("Workflow comparisons keep applied filters and older-run facts through
   const duration = { sum_millis: null, mean_millis: null, complete_samples: 0, unavailable_samples: 1, ongoing_samples: 0 };
   const page = (snapshot: string): WorkflowComparisonPage => ({
     selection, cohort: "run", total_selected_units: 2, displayed_group_units: 2, snapshot, next_cursor: null,
-    date_basis: "attempts.created_at UTC", outcome_scope: "Whole selected runs; acceptance requires human evidence.",
+    date_basis: "attempts.created_at UTC", outcome_scope: "Whole selected runs. Acceptance requires a recorded decision from you.",
     usage_scope: "Matching execution observations only.", timing_scope: "Observed interval latency is unmeasured.", wait_scope: "Recorded recovery waits only.",
     groups: [{
       key: "incomplete", attribution: { state: "incomplete", values: [] },
@@ -25998,7 +26008,7 @@ Deno.test("Workflow comparisons keep applied filters and older-run facts through
     const aggregate = requests.find((r) => r.url.pathname === "/api/history/comparisons")!;
     for (const [key, value] of Object.entries(selection)) if (value !== null) check(aggregate.url.searchParams.get(key) === value, `filter ${key} was lost`);
     check(aggregate.init?.credentials === "same-origin" && new Headers(aggregate.init.headers).get("x-llmrelay-protocol")?.includes("workflow_comparisons_v1"), "comparison read lost browser auth or capability");
-    check(document.body.textContent?.includes("incomplete attribution") && document.body.textContent.includes("2 human accepted") && document.body.textContent.includes("1 missing"), "coverage or human outcome was hidden");
+    check(document.body.textContent?.includes("incomplete attribution") && document.body.textContent.includes("2 accepted") && document.body.textContent.includes("1 missing"), "coverage or acceptance was hidden");
     check(document.body.textContent?.includes("Inspect evidence for recorded identities") && !document.body.textContent.includes("No recorded values"), "incomplete summary falsely claimed recorded identities were absent");
     field("Exact model", "unapplied-model");
     change(findSelect("Compare by"), "provider");
@@ -26108,8 +26118,9 @@ Deno.test("Task comparison detail shows held schedule origin without invented ex
     check(detail?.textContent?.includes("Historical research title") && detail.textContent.includes("historical-schedule") &&
       detail.textContent.includes("original-grant") && detail.textContent.includes("held-occurrence"), "historical schedule attribution was omitted");
     check(detail?.textContent?.includes("Start window ended before execution") && detail.textContent.includes("never executed"), "nonexecution reason was lost");
+    check(detail?.textContent?.includes("No acceptance recorded") && !detail.textContent.includes("no_human_acceptance"), "acceptance reason showed a raw code");
     check(!detail?.textContent?.includes("tokens") && !detail?.textContent?.includes("0 ms") &&
-      !detail?.textContent?.includes("Execution identity") && document.body.textContent?.includes("0 human accepted"), "held origin invented runtime, usage or success");
+      !detail?.textContent?.includes("Execution identity") && document.body.textContent?.includes("0 accepted"), "held origin invented runtime, usage or success");
     click("Close evidence");
     malformed = true;
     click("Inspect all evidence");
@@ -26579,7 +26590,7 @@ Deno.test("project knowledge revalidation keeps the open revision until an exact
     const text = detail() ?? "";
     const omission = text.match(/[^.\n]*\b(?:omitted|too large)\b[^.\n]*/i)?.[0] ?? "";
     return text.includes(revision.id) && text.includes("needs revalidation") &&
-      text.includes("2026-11-17T10:00:00Z") &&
+      text.includes(new Date("2026-11-17T10:00:00Z").toLocaleString()) &&
       /source|detail/i.test(omission) && omission.includes(String(oversizedSources.length));
   };
   try {

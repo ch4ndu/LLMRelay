@@ -2929,7 +2929,7 @@ export function ProjectSetup({
             report, and same-session recall for retained roles. Implementer also
             writes an owned artifact; Final Verifier starts fresh. These checks
             do not attest OS confinement. Sandbox, read-only role, and credential
-            restrictions remain configured; human approval controls still apply.
+            restrictions remain configured. Approval controls still apply.
             Main checkout actors also need verification for that checkout after
             authorization in the task's Overview.
           </p>

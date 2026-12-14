@@ -16,9 +16,11 @@ private func historyLabel(_ key: String) -> String {
     case "session.resume.rejected": return "Session resume refused"
     case "attempt.phase.changed": return "Workflow step changed"
     case "review.result.applied": return "Review result recorded"
-    case "human.command.applied": return "Human change applied"
+    case "human.command.applied": return "User change applied"
+    case "human.command.rejected": return "User change rejected"
+    case "scheduled_for_utc": return "Scheduled for"
     default:
-        let words = key.replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: ".", with: " ")
+        let words = desktopWords(key).replacingOccurrences(of: ".", with: " ")
         return words.prefix(1).uppercased() + words.dropFirst()
     }
 }
@@ -33,8 +35,13 @@ private extension J {
         }
     }
 
+    func historyField(_ key: String) -> String {
+        let value = self[key]
+        return value.displayField(key) ?? value.historyValue
+    }
+
     func historySummary(_ keys: [String]) -> String {
-        keys.map { historyLabel($0) + " " + self[$0].historyValue }.joined(separator: "  ·  ")
+        keys.map { historyLabel($0) + " " + historyField($0) }.joined(separator: "  ·  ")
     }
 
     func historyStrings(_ keys: String...) -> Bool {
@@ -67,7 +74,7 @@ private func historyFields(_ record: J, _ keys: [String]) -> some View {
             HStack(alignment: .firstTextBaseline) {
                 Text(verbatim: historyLabel(key)).foregroundColor(.secondary)
                     .frame(width: 185, alignment: .leading)
-                historyText(record[key].historyValue)
+                historyText(record.historyField(key))
             }
         }
     }.font(.callout)
@@ -231,7 +238,7 @@ struct HistoryView: View {
         }
         return VStack(alignment: .leading, spacing: 10) {
             Text("Recent task changes").font(.headline)
-            historyNote("Select a task to read its full timeline across attempts, including human notes and agent events.")
+            historyNote("Select a task to read its full timeline across attempts, including task notes and agent events.")
             if events.isEmpty { Text("No task changes in the recent activity window.") }
             ForEach(events, id: \.id) { event in
                 if let task = visible[event["entity_id"].text] {
@@ -452,7 +459,7 @@ private struct EventSummary: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             historyText(historyLabel(event["event_code"].text)).font(.headline)
-            historyNote(event["created_at"].text + "  ·  " + event["actor_kind"].historyValue
+            historyNote(event["created_at"].localTime + "  ·  " + event.historyField("actor_kind")
                 + "  ·  " + historyLabel(event["entity_kind"].text))
             if !event["attempt_id"].text.isEmpty { historyNote("Attempt " + event["attempt_id"].text) }
             if !event["body"].text.isEmpty { historyText(event["body"].text) }
@@ -570,9 +577,9 @@ private struct TaskReports: View {
         let isReport = row["kind"] == "report"
         let title = isReport ? historyLabel(row["role"].text) + " · " + historyLabel(row["outcome"].text) : "Your rework request"
         historyText(title).font(.headline)
-        historyNote(row["created_at"].text + "  ·  " + row.id)
+        historyNote(row["created_at"].localTime + "  ·  " + row.id)
         if !row["superseded_by_native_turn"].isNull {
-            historyNote("Superseded by a later turn at " + row["superseded_by_native_turn"]["superseded_at"].text)
+            historyNote("Superseded by a later turn at " + row["superseded_by_native_turn"]["superseded_at"].localTime)
         }
         historyText(row["summary"].historyValue)
         let run = task["workflow"]["run"]
@@ -660,7 +667,7 @@ private struct SavedSearch: View {
                 Divider()
                 historyText(hit["task_title"].text).font(.headline)
                 historyNote(historyLabel(hit["source"]["kind"].text) + "  ·  " + hit["project_name"].text
-                    + "  ·  " + hit["created_at"].text + (hit["archived"].flag ? "  ·  Archived" : ""))
+                    + "  ·  " + hit["created_at"].localTime + (hit["archived"].flag ? "  ·  Archived" : ""))
                 historyText(hit["snippet"].text)
                 HistoricalSource(model: model, key: hit["source"], project: hit["project_id"].text)
             }
@@ -910,7 +917,7 @@ private struct WorkflowGroup: View {
             historyNote("Recorded attribution · " + group["attribution"]["state"].historyValue + "  "
                 + group["attribution"]["values"].items.map(\.text).joined(separator: ", "))
             historyText(counts.historySummary(["units", "accepted", "cancelled", "failed", "incomplete"]))
-            historyNote("Acceptance requires recorded human evidence.")
+            historyNote("Acceptance requires a recorded decision.")
             DisclosureGroup("Changes, checks, timing and coverage") { metrics(counts) }
             historyNote(counts.historySummary(["matching_sessions", "sessions_with_usage", "sessions_without_usage"]))
             UsageReading(usage: group["usage"], label: "Matching executions")
@@ -1643,7 +1650,7 @@ private struct HistoryPanes: View {
             }
             if ready && views.isEmpty { historyNote("No history panes recorded for this invocation.") }
             ForEach(views, id: \.id) { view in
-                DisclosureGroup(historyLabel(view["state"].text) + " · " + view["created_at"].text) {
+                DisclosureGroup(historyLabel(view["state"].text) + " · " + view["created_at"].localTime) {
                     historyFields(view, ["id", "operation_id", "state", "high_water_sequence", "export_hash",
                                          "service_boot_id", "workspace_id", "surface_id", "retry_allowed", "updated_at"])
                     if !view["failure_reason"].text.isEmpty { historyText(view["failure_reason"].text) }

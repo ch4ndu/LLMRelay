@@ -1,3 +1,4 @@
+import { localTime } from "../localTime";
 import { Component, type ReactNode, useEffect, useRef } from "react";
 import { TechnicalDetails } from "./ErrorNotice";
 
@@ -57,7 +58,7 @@ function RenderFailureNotice({ failure }: { failure: RenderFailure }) {
         </div>
         <TechnicalDetails>
           <p>
-            Dashboard render error · {failure.errorType} · {failure.occurredAt}
+            Dashboard render error · {failure.errorType} · {localTime(failure.occurredAt)}
           </p>
           <p>
             The full error is in this browser's developer console until the

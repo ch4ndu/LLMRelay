@@ -12749,7 +12749,7 @@ fn trip_runtime_native_hook_commands_bind_report_acceptance_and_preserve_sibling
         (
             "missing-permission",
             None,
-            "permission_delivery lacks one exact delivered human denial",
+            "permission_delivery lacks one exact delivered user denial",
         ),
     ] {
         let (separation, _paths, _project, separation_admission) =
@@ -12825,7 +12825,7 @@ fn trip_runtime_native_hook_commands_bind_report_acceptance_and_preserve_sibling
         )
         .unwrap_err()
         .to_string();
-        assert!(error.contains("permission_delivery lacks one exact delivered human denial"));
+        assert!(error.contains("permission_delivery lacks one exact delivered user denial"));
     }
 }
 
@@ -21339,7 +21339,7 @@ fn exercise_independent_and_default_lanes() {
         .role_launch_context(&ordinary_plan.attempt_id, RoleKind::Implementer)
         .unwrap_err()
         .to_string()
-        .contains("human authorization"));
+        .contains("your authorization"));
     ordinary.assert_scalar::<i64>(
         &format!("SELECT COUNT(*) FROM launch_permits WHERE attempt_id='{owner_attempt}' AND role='implementer'", owner_attempt = ordinary_plan.attempt_id),
         0,
@@ -26653,7 +26653,7 @@ fn m5_restart_due_capacity_failures_and_recovery_writers_preserve_authority() {
         )
     };
     let unreserved_stale =
-        "exact restart authority changed before the resume was reserved; nothing was delivered and a human decision is required";
+        "Restart authorization changed before the resume was reserved. Nothing was delivered. Your decision is required.";
     for (operation, change, state, reason, after, decision) in [
         (
             "setup-session-admission",
@@ -47670,9 +47670,9 @@ fn single_agent_native_permission_is_granted_only_by_a_person_and_delivered_once
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    assert!(
-        reason.starts_with("policy_denied:This Single agent is not bound"),
-        "{reason}"
+    assert_eq!(
+        reason,
+        "policy_denied:This Single agent needs the workspace-writer policy before you can approve an action"
     );
     assert!(decide("grant-read-only", &read_only_id, 1).is_err());
 }
@@ -61243,7 +61243,7 @@ fn stale_restart_candidate_cancellation_keeps_result_hold_and_review_counts() {
     fixture.assert_scalar::<bool>(OPEN_RESTART_HOLD, false);
     fixture.assert_scalar::<String>(
         "SELECT state || ':' || source || ':' || requested_by || ':' || created_at || ':' ||
-                (reason LIKE 'explicit human cancellation of a stale skipped restart candidate%')
+                (reason LIKE 'explicit user cancellation of a stale skipped restart candidate%')
          FROM restart_candidates WHERE session_id='s-manager'",
         "cancelled:planned_shutdown:human_continue:2026-01-01T00:00:00Z:1".into(),
     );

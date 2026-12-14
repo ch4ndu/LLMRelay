@@ -8,7 +8,7 @@ private let checkCategories = ["focused", "broad", "cleanup"]
 
 private extension String {
     var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
-    var words: String { replacingOccurrences(of: "_", with: " ") }
+    var words: String { desktopWords(self) }
     var roleTitle: String { words.capitalized }
     var setupAuthority: String { self == "implementer" ? "workspace-write" : "read-only" }
     var setupMode: String { self == "final_verifier" ? "fresh" : "retained" }
@@ -1234,7 +1234,7 @@ private struct TripSetup: View {
                         ForEach(setupRoles, id: \.self) { role in
                             let receipt = setup.receipt(role)
                             let selection = setup.selection(role)
-                            Text("\(role.roleTitle) · \(receipt.isNull ? "No matching setup receipt" : "Setup receipt recorded \(receipt["created_at"].text)")")
+                            Text("\(role.roleTitle) · \(receipt.isNull ? "No matching setup receipt" : "Setup receipt recorded \(receipt["created_at"].localTime)")")
                             Text("Profile \(selection["profile_hash"].text)\nAdapter \(selection["current_adapter_hash"].text)")
                             if !receipt["reused_from_receipt_id"].isNull { Text("Reused proof \(receipt["reused_from_receipt_id"].text)") }
                         }
@@ -1763,7 +1763,7 @@ private struct ProjectRuntime: View {
                     Picker("Verification group", selection: $selection) {
                         Text("Choose a recorded group").tag("")
                         ForEach(admissions, id: \.id) { group in
-                            Text("\(group["created_at"].text) · \(group["state"].text.words) · \(group.id)").tag(group.id)
+                            Text("\(group["created_at"].localTime) · \(group["state"].text.words) · \(group.id)").tag(group.id)
                         }
                     }
                     if let admission = admissions.first(where: { $0.id == selection }) {

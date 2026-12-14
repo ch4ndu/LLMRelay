@@ -11,7 +11,7 @@ private func ticketLabel(_ value: String) -> String {
     case "backlog": return "Draft"
     case "ready": return "Queued"
     case "done": return "Completed"
-    default: return value.replacingOccurrences(of: "_", with: " ").capitalized
+    default: return desktopWords(value).capitalized
     }
 }
 
@@ -957,7 +957,7 @@ private struct TicketWorkflowFields: View {
             Text("Choose a configuration").tag("")
             if config.isNull && !value.configuration.isEmpty { Text("Unavailable configuration").tag(value.configuration) }
             ForEach(execution["configurations"].items, id: \.id) { row in
-                Text(verbatim: "Revision \(row["revision"].number ?? 0) · \(row["approved_at"].text)").tag(row.id)
+                Text(verbatim: "Revision \(row["revision"].number ?? 0) · \(row["approved_at"].localTime)").tag(row.id)
             }
         }
         Picker("Writer profile", selection: $value.profile) {
@@ -1257,7 +1257,7 @@ private struct TicketDetail: View {
             let name = other?.ticketName ?? id
             if let other { taskLink(other) } else { Text(verbatim: name) }
             if row["verified_at"].isNull { Text("Waiting for integration.") }
-            else { Text(verbatim: "Verified · \(row["integration_ref"].text) · \(row["verified_at"].text)").textSelection(.enabled) }
+            else { Text(verbatim: "Verified · \(row["integration_ref"].text) · \(row["verified_at"].localTime)").textSelection(.enabled) }
             if task.editable && !id.isEmpty {
                 HStack {
                     if row["verified_at"].isNull { Button("Record integration") { edit(.integration(id)) } }
@@ -1877,7 +1877,7 @@ private struct TicketRead: View {
             let row = records[index]
             let label = row["kind"] == "rework_request" ? "Rework request" : ticketLabel(row["role"].text)
             VStack(alignment: .leading, spacing: 6) {
-                Text(verbatim: label + " · " + row["created_at"].text).font(.headline)
+                Text(verbatim: label + " · " + row["created_at"].localTime).font(.headline)
                 if !row["superseded_by_native_turn"].isNull { Text("Superseded by a later native turn").bold() }
                 if !row["outcome"].text.isEmpty { Text(ticketLabel(row["outcome"].text)) }
                 Text(verbatim: row["summary"].text)

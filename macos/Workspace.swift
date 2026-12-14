@@ -281,7 +281,7 @@ final class WorkspaceModel: ObservableObject {
 }
 
 private func displayWords(_ code: String) -> String {
-    let words = code.replacingOccurrences(of: "_", with: " ")
+    let words = desktopWords(code)
     return words.prefix(1).uppercased() + String(words.dropFirst())
 }
 

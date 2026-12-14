@@ -72,6 +72,67 @@ enum J: Codable, Equatable, Sendable, ExpressibleByDictionaryLiteral, Expressibl
     }
 }
 
+// Keep the original strings for API requests, sorting and identity checks.
+extension J {
+    var timestampDate: Date? {
+        try? Date.ISO8601FormatStyle(includingFractionalSeconds: text.contains(".")).parse(text)
+    }
+
+    var localTime: String {
+        guard let date = timestampDate else { return text }
+        return date.formatted(.dateTime.year().month().day().hour().minute(.twoDigits).second(.twoDigits)
+            .timeZone(.specificName(.short)))
+    }
+
+    var actorName: String {
+        switch text {
+        case "human", "authenticated_human", "human_control", "human_rule": return desktopWords(text)
+        default: return text
+        }
+    }
+
+    func displayField(_ key: String) -> String? {
+        guard !text.isEmpty else { return nil }
+        if key.hasSuffix("_at") || ["scheduled_for_utc", "observed_start", "observed_end"].contains(key) {
+            return localTime
+        }
+        switch key {
+        case "actor", "author", "decision_actor": return actorName
+        case "phase", "source_phase", "actor_kind", "metric", "stage", "outcome", "classification_reason", "reason_code":
+            return desktopWords(text)
+        default: return nil
+        }
+    }
+}
+
+// Only translate app-owned identifiers. Notes, model output and raw exports
+// must preserve the exact text that was recorded.
+func desktopWords(_ code: String) -> String {
+    switch code {
+    case "awaiting_human_review", "awaiting_human", "workflow.awaiting_human_review": return "awaiting your review"
+    case "workflow.awaiting_human_plan_approval": return "awaiting plan approval"
+    case "workflow.awaiting_human_implementation_authorization": return "awaiting permission to change files"
+    case "restart.awaiting_human_authority", "restart.human_hold": return "restart requires your approval"
+    case "restart.human_and_queue_holds": return "restart approval and queue status"
+    case "human_control": return "user"
+    case "human_rule": return "user-created rule"
+    case "human_plan_approval": return "approve plan"
+    case "human_implementation_authorization": return "allow file changes"
+    case "human_accept_or_rework": return "accept result or request changes"
+    case "human_change", "human_changes": return "change requests"
+    case "human_guidance_edited": return "guidance updated"
+    case "needs_human_review": return "review required"
+    case "human_review": return "result review"
+    case "human_acceptance_at": return "accepted at"
+    case "human_only": return "manual only"
+    case "human_annotation": return "task note"
+    default:
+        let words = code.replacingOccurrences(of: "_", with: " ")
+        guard words.contains("human") else { return words }
+        return words.replacingOccurrences(of: #"\bhuman\b"#, with: "user", options: .regularExpression)
+    }
+}
+
 func desktopSegment(_ value: String) -> String {
     let unreserved = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
     return value.addingPercentEncoding(withAllowedCharacters: unreserved) ?? ""

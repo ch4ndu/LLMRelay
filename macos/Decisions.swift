@@ -6,7 +6,7 @@ private extension J {
     var no: Bool { self == false || number == 0 }
     var list: Bool { if case .array = self { return true }; return false }
     var filled: Bool { !text.trimmed.isEmpty }
-    var words: String { text.replacingOccurrences(of: "_", with: " ") }
+    var words: String { desktopWords(text) }
     var digits: String { number.map { String($0) } ?? "unknown" }
     var checkInProgress: Bool {
         ["launch_reserved", "running", "recovery_required", "launch_ambiguous"].contains(self["status"].text)
@@ -39,7 +39,8 @@ private func evidenceLines(_ value: J, depth: Int = 0) -> String {
         return fields.keys.sorted().map { key in
             let item = value[key]
             let separator = item.fields.isEmpty && item.items.isEmpty ? " · " : "\n"
-            return indent + key.replacingOccurrences(of: "_", with: " ") + separator + evidenceLines(item, depth: depth + 1)
+            let display = item.displayField(key) ?? evidenceLines(item, depth: depth + 1)
+            return indent + desktopWords(key) + separator + display
         }.joined(separator: "\n")
     }
 }
@@ -534,14 +535,19 @@ private struct TaskDecisions: View {
     private var status: some View {
         let progress = task["progress"]
         let family = context.single ? "Single agent" : "TRIP"
+        let reviewing = task["lifecycle"] == "awaiting_review" &&
+            ["awaiting_human", "awaiting_human_review"].contains(context.phase)
+        let status = reviewing ? [family, attempt["phase"].words]
+            : [family, task["lifecycle"].words, attempt["phase"].words, attempt["status"].words]
         return VStack(alignment: .leading, spacing: 7) {
-            prose([family, task["lifecycle"].words, attempt["phase"].words, attempt["status"].words]
-                .filter { !$0.isEmpty }.joined(separator: " · ")).font(.headline)
+            prose(status.filter { !$0.isEmpty }.joined(separator: " · ")).font(.headline)
             if context.terminal {
-                Text("This task is read-only. You can still add a human note.")
+                Text("This task is read-only. You can still add a note.")
             } else if progress["waiting_reason"].filled {
                 prose(progress["waiting_reason"].text)
-                facts("Waiting on \(progress["responsible"].words) \(progress["responsible_role"].words) · \(progress["activity"].words)")
+                let responsible = [progress["responsible"].words, progress["responsible_role"].words]
+                    .filter { !$0.isEmpty }.joined(separator: " ")
+                facts("Waiting on \(responsible) · \(progress["activity"].words)")
             }
             if context.retired { Text("This preset is retired. Its recorded work remains available for review.") }
             if task["permission_waiting"].flag {
@@ -554,7 +560,7 @@ private struct TaskDecisions: View {
                     prose(context.workspace)
                     facts("Task \(task.id) · version \(context.version.digits)\nAttempt \(attempt.id.isEmpty ? "not started" : attempt.id)")
                     if attempt["parent_attempt_id"].filled { facts("Rework of \(attempt["parent_attempt_id"].text)") }
-                    if attempt["human_acceptance_at"].filled { facts("Accepted \(attempt["human_acceptance_at"].text)") }
+                    if attempt["human_acceptance_at"].filled { facts("Accepted \(attempt["human_acceptance_at"].localTime)") }
                 }
             }
             if context.model.pending != nil {
@@ -661,7 +667,7 @@ private struct TaskDecisions: View {
                     loadingReports
                 } else if source["state"] == "available" {
                     let report = source["report"]
-                    prose("\(source["role"].words) · \(source["kind"].words) · \(report["created_at"].text)").font(.headline)
+                    prose("\(source["role"].words) · \(source["kind"].words) · \(report["created_at"].localTime)").font(.headline)
                     prose(report["summary"].text)
                     facts("Report \(report.id) · generation \(source["role_generation_id"].text)")
                     if context.single {
@@ -710,10 +716,10 @@ private struct TaskDecisions: View {
                 rows(Array(reports["records"].items.reversed())) { record in
                     let title = record["kind"] == "rework_request" ? "Your rework request" :
                         record["role"].words + " · " + record["outcome"].words
-                    DisclosureGroup(title + " · " + record["created_at"].text) {
+                    DisclosureGroup(title + " · " + record["created_at"].localTime) {
                         VStack(alignment: .leading, spacing: 6) {
                             if !record["superseded_by_native_turn"].isNull {
-                                prose("A later turn superseded this report at \(record["superseded_by_native_turn"]["superseded_at"].text).")
+                                prose("A later turn superseded this report at \(record["superseded_by_native_turn"]["superseded_at"].localTime).")
                             }
                             prose(record["summary"].text)
                             if record["plan"].filled && record["plan"] != record["summary"] {
@@ -793,9 +799,11 @@ private struct TaskControls: View {
             if context.decisions.isEmpty && !context.terminal {
                 Text("No current control policy is available. Refresh before continuing.")
             }
-            if let blocker = context.decision.fields["primary_blocker"], blocker["message"].filled {
+            if let blocker = context.decision.fields["primary_blocker"], blocker["message"].filled,
+               blocker["message"] != task["progress"]["waiting_reason"] || context.terminal {
                 prose(blocker["message"].text)
-                facts("Waiting on \(blocker["owner"].words) · \(blocker["state"].words)")
+                let owner = blocker["owner"] == "human" ? "you" : blocker["owner"].words
+                facts("Waiting on \(owner) · \(blocker["state"].words)")
             }
             if context.providerHeld {
                 Text("Continuation is on hold. Review the failed agent and its stop status in Sessions.")
@@ -812,7 +820,7 @@ private struct TaskControls: View {
             if !context.controls.isEmpty {
                 DisclosureGroup("Control requests (\(context.controls.count))") {
                     rows(context.controls) { control in
-                        prose("\(control["kind"].words) · \(control["state"].words) · \(control["updated_at"].text)")
+                        prose("\(control["kind"].words) · \(control["state"].words) · \(control["updated_at"].localTime)")
                         if control["payload"]["next_action"].filled { prose(control["payload"]["next_action"].text) }
                         if control["payload"]["failure"].filled { prose(control["payload"]["failure"].text) }
                         if control["payload"]["actor"].filled { prose("Actor · " + control["payload"]["actor"].words) }
@@ -825,9 +833,9 @@ private struct TaskControls: View {
                     rows(context.decisions) { decision in
                         Divider()
                         prose("\(decision["disposition"].words) · \(decision["ownership"]["owner"].words)")
-                        facts(decision["reason_code"].text)
+                        facts(decision["reason_code"].words)
                         rows(decision["prerequisites"].items) { item in
-                            let reason = item["message"].filled ? item["message"].text : item["code"].text
+                            let reason = item["message"].filled ? item["message"].text : item["code"].words
                             prose("\(item["state"].words) · \(item["owner"].words) · \(reason)")
                         }
                         if decision["next_action"]["operation"].filled {
@@ -966,7 +974,7 @@ private struct TaskControls: View {
             prose(action["reason"].text)
             if binding["session_id"].filled { facts("\(binding["role"].words) · session \(binding["session_id"].text)") }
             if action["waiting_for"].filled { prose("Waiting for " + action["waiting_for"].text) }
-            if action["deadline_at"].filled { facts("Deadline " + action["deadline_at"].text) }
+            if action["deadline_at"].filled { facts("Deadline " + action["deadline_at"].localTime) }
             if action["accounting_note"].filled { prose(action["accounting_note"].text) }
             if context.offered(action) {
                 continuation(action, binding)
@@ -1485,7 +1493,7 @@ private struct TripDecisions: View {
             rows(context.matching("trip_explorer")) { item in
                 DisclosureGroup("Explorer · \(item["stage"].words) · \(item["activated"].yes ? "activated" : "skipped")") {
                     prose(item["trigger"].text)
-                    facts("Decision \(item.id) · \(item["created_at"].text)\nCandidate \(item["candidate_hash"].text)")
+                    facts("Decision \(item.id) · \(item["created_at"].localTime)\nCandidate \(item["candidate_hash"].text)")
                     evidence("Scope", item["census"])
                     evidence("Limits", item["limits"])
                     evidence("Findings", item["outcome"])
@@ -1547,7 +1555,9 @@ private struct SingleRun: View {
                 Text("This run belongs to another attempt. Refresh before reviewing the result.")
             } else {
                 prose(run["stage"].words.capitalized).font(.headline)
-                prose(run["stage_reason"].text)
+                if context.terminal || run["stage_reason"] != context.task["progress"]["waiting_reason"] {
+                    prose(run["stage_reason"].text)
+                }
                 facts("Profile \(run["profile_revision_id"].text) · configuration \(run["execution_config_revision_id"].text)")
                 if run["probe_admission_id"].filled {
                     Text("This run checks profile admission. Its result cannot be accepted or sent back for changes.")
@@ -1587,7 +1597,7 @@ private struct SingleRun: View {
                     prose(item["kind"].words.capitalized + " · " + item["detail"].text)
                 }
             }
-            facts("Result \(result.id) · \(result["state"].words) · \(result["created_at"].text)\nSnapshot \(result["snapshot_id"].text)\nCandidate \(result["candidate_hash"].text)\nCheck selection \(result["selected_check_revision"].digits)")
+            facts("Result \(result.id) · \(result["state"].words) · \(result["created_at"].localTime)\nSnapshot \(result["snapshot_id"].text)\nCandidate \(result["candidate_hash"].text)\nCheck selection \(result["selected_check_revision"].digits)")
             if !context.boundResult { Text("The report or matching snapshot is incomplete. Refresh to check capture status.") }
         }
     }
@@ -1678,7 +1688,7 @@ private struct CandidateFiles: View {
             if saved.isNull {
                 Text("No snapshot is available for this candidate.")
             } else {
-                facts("Snapshot \(saved.id) · \(saved["created_at"].text)\nManifest \(saved["manifest_hash"].text)\nCandidate HEAD \(manifest["candidate_head"].text)")
+                facts("Snapshot \(saved.id) · \(saved["created_at"].localTime)\nManifest \(saved["manifest_hash"].text)\nCandidate HEAD \(manifest["candidate_head"].text)")
                 if !context.exactSnapshot {
                     Text("This inventory is incomplete or belongs to a different candidate.").foregroundColor(.orange)
                 }
@@ -1744,7 +1754,7 @@ private struct CheckEvidence: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            prose(status + " · " + run["created_at"].text).font(.headline)
+            prose(status + " · " + run["created_at"].localTime).font(.headline)
             if run["evidence"]["output_truncated"].flag || run["evidence"]["capture_incomplete"].flag {
                 Text("The saved output is incomplete.").foregroundColor(.orange)
             }
@@ -2039,7 +2049,7 @@ private struct GuidancePanel: View {
                 ForEach(messages, id: \.id) { item in
                     Divider()
                     prose(item["body"].text)
-                    facts("\(item["state"].words) · \(item["created_at"].text) · revision \(item["message_revision"].digits)")
+                    facts("\(item["state"].words) · \(item["created_at"].localTime) · revision \(item["message_revision"].digits)")
                     if item["state"] == "delivery_unknown" {
                         Text("Delivery is unconfirmed. Inspect the agent’s output before taking further action.")
                         Button("Open Sessions") { context.model.navigate(.sessions) }
@@ -2225,7 +2235,7 @@ private struct TaskComments: View {
     @State private var loading = false
 
     var body: some View {
-        panel("Human notes") {
+        panel("Task comments") {
             entry("Comment", $draft, limit: 16384)
             HStack {
                 Button("Add comment") { add() }.disabled(draft.trimmed.isEmpty || draft.utf8.count > 16384 || loading)
@@ -2240,7 +2250,7 @@ private struct TaskComments: View {
             if loaded && notes.isEmpty { Text("No comments in the activity loaded so far.") }
             rows(notes) { note in
                 Divider()
-                facts(note["created_at"].text + " · " + note["actor_kind"].words)
+                facts(note["created_at"].localTime + " · " + note["actor_kind"].words)
                 prose(note["body"].text)
             }
         }
@@ -2280,7 +2290,7 @@ private struct TaskComments: View {
     private func add() {
         let text = draft
         context.submit("Add comment", ["kind": "add_task_comment", "task_id": context.task["id"], "body": .string(text)],
-                       "Save a human note on this task.\n\n" + text) {
+                       "Save a note on this task.\n\n" + text) {
             if draft == text { draft = "" }
             reload()
         }

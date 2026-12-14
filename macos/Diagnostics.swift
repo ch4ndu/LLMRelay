@@ -5,7 +5,7 @@ import SwiftUI
 private extension J {
     var recorded: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     var asserted: Bool { flag || number == 1 }
-    var words: String { text.replacingOccurrences(of: "_", with: " ") }
+    var words: String { desktopWords(text) }
     var metric: String {
         switch self {
         case .int(let n): return String(n)
@@ -249,7 +249,7 @@ private struct ServiceDiagnostics: View {
             } else if code == "coordinator.tick" && event["outcome"] == "completed" {
                 Text("A workflow step completed.").font(.headline)
             }
-            Text(verbatim: [event["timestamp"].text, event["component"].words, event["severity"].words,
+            Text(verbatim: [event["timestamp"].localTime, event["component"].words, event["severity"].words,
                             event["outcome"].words].filter { !$0.isEmpty }.joined(separator: " · "))
             DiagnosticDetails(code, event["operation_id"].text, detail["reason"].text, detail["cause"].text,
                               detail["message"].text, detail["error"].text,
@@ -266,7 +266,7 @@ private struct ResourceSummary: View {
         let processes = resources["processes"].items
         GroupBox("Resources") {
             VStack(alignment: .leading, spacing: 6) {
-                Text(verbatim: resources["observed_at"].recorded ? resources["observed_at"].text : "Sample time unavailable")
+                Text(verbatim: resources["observed_at"].recorded ? resources["observed_at"].localTime : "Sample time unavailable")
                     .foregroundColor(.secondary)
                 Text("Sessions \(resources["active_sessions"].metric) · Checks \(resources["running_checks"].metric) · Queued guidance \(resources["queued_guidance"].metric) · Active controls \(resources["active_controls"].metric)")
                 Text("Occupied \(capacity["occupied_global"].metric) of \(capacity["global_processes"].metric) · Reservations \(capacity["issued_reservations"].metric)")
@@ -435,7 +435,7 @@ private struct AgentDiagnostics: View {
                     if row.setupProven { Text("Setup proof recorded") }
                     compatibility(row.selection["compatibility"])
                     if !verified.isNull {
-                        DiagnosticDetails(verified["version"].text, verified["checked_at"].text, verified["config_hash"].text)
+                        DiagnosticDetails(verified["version"].text, verified["checked_at"].localTime, verified["config_hash"].text)
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -445,7 +445,7 @@ private struct AgentDiagnostics: View {
                 let item = previous[index]
                 VStack(alignment: .leading, spacing: 4) {
                     Text(verbatim: "\(item["provider"].text) · \(item["role"].words) · \(item["mode"].words) · \(item["status"].words)")
-                    Text(verbatim: item["checked_at"].text).foregroundColor(.secondary)
+                    Text(verbatim: item["checked_at"].localTime).foregroundColor(.secondary)
                     compatibility(item["compatibility"])
                     DiagnosticDetails(item["version"].text, item["config_hash"].text,
                                       item["gaps"].items.map(\.words).joined(separator: "\n"))
@@ -465,7 +465,7 @@ private struct AgentDiagnostics: View {
                 ForEach(failures, id: \.id) { check in
                     VStack(alignment: .leading, spacing: 4) {
                         Text(verbatim: "\(check["provider"].text) · \(check["model"].text) · \(check["effort"].text) · \(check["state"].words)")
-                        Text(verbatim: check["updated_at"].text).foregroundColor(.secondary)
+                        Text(verbatim: check["updated_at"].localTime).foregroundColor(.secondary)
                         DiagnosticDetails(check["reason"].text, check.id)
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -681,7 +681,7 @@ private struct RestartPanel: View {
         return GroupBox("Restart preview") {
             VStack(alignment: .leading, spacing: 6) {
                 Text(verbatim: snapshot["notice"].text)
-                Text("Observed \(snapshot["captured_at"].text) · Process inventory \(snapshot["process_inventory"].words) · Boot identity \(snapshot["boot_identity"].words)")
+                Text("Observed \(snapshot["captured_at"].localTime) · Process inventory \(snapshot["process_inventory"].words) · Boot identity \(snapshot["boot_identity"].words)")
                 if snapshot["draining"].flag || snapshot["dispatch_enabled"] == false {
                     Text("The service is not accepting new work.")
                 }
@@ -700,7 +700,7 @@ private struct RestartPanel: View {
                             entry["could_resume_after_confirmed_shutdown"].flag
                             ? "May resume after confirmed shutdown." : "Cannot resume now.")
                     Text(verbatim: decision["primary_blocker"]["message"].text)
-                    DiagnosticDetails(subject["attempt_id"].text, decision["reason_code"].text)
+                    DiagnosticDetails(subject["attempt_id"].text, decision["reason_code"].words)
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -725,7 +725,7 @@ private struct RestartPanel: View {
             if row.candidate["state"] == "skipped" {
                 Text("Skipped sessions cannot resume. If this record still blocks work, review the stale candidate procedure in Operations.")
             }
-            DiagnosticDetails(row.candidate["state"].words, row.candidate["reason"].text, row.candidate["updated_at"].text,
+            DiagnosticDetails(row.candidate["state"].words, row.candidate["reason"].text, row.candidate["updated_at"].localTime,
                               row.candidate["attempt_id"].text, row.session["role_generation_id"].text, row.session["transcript_epoch"].text)
             Divider()
         }.frame(maxWidth: .infinity, alignment: .leading)
@@ -805,7 +805,7 @@ private struct RestartPanel: View {
                         Text("Delivery is uncertain. Refresh and inspect the session before taking further action.")
                     }
                     Text(verbatim: outcome["reason"].text)
-                    if outcome["next_due_at"].recorded { Text("Next check \(outcome["next_due_at"].text)") }
+                    if outcome["next_due_at"].recorded { Text("Next check \(outcome["next_due_at"].localTime)") }
                 }
                 DiagnosticDetails(receipt["operation_id"].text)
             }.frame(maxWidth: .infinity, alignment: .leading)
@@ -1069,7 +1069,7 @@ private struct RecoveryRecord: View {
                 }
                 if detail["check_id"].recorded { Text(verbatim: "Check " + detail["check_id"].text) }
                 DiagnosticDetails(detail["reason"].text, detail["observation"].text, detail["cause"].text,
-                                  detail["operation"].words, detail["failure_key"].text, record["updated_at"].text)
+                                  detail["operation"].words, detail["failure_key"].text, record["updated_at"].localTime)
                 if !current {
                     unavailable
                 } else {
@@ -1377,7 +1377,7 @@ private struct ProviderFailures: View {
         let failure = session["native_turn"]["failure"]
         if !failure.isNull {
             Text("Provider failure · \(failure["kind"].words). Check the session output before continuing.")
-            DiagnosticDetails(failure["provider_error"].text, failure["observed_at"].text)
+            DiagnosticDetails(failure["provider_error"].text, failure["observed_at"].localTime)
         }
         if !pause.isNull {
             switch pause["state"].text {
@@ -1441,12 +1441,12 @@ private struct ProviderFailures: View {
             Text(verbatim: hold["cause"].text).font(.headline)
             Text(verbatim: hold["remedy"].text)
             if hold["expires_at"].recorded {
-                Text("LLMRelay cooldown until \(hold["expires_at"].text). The provider's reset time may differ.")
+                Text("LLMRelay cooldown until \(hold["expires_at"].localTime). The provider's reset time may differ.")
             } else {
                 Text("This role needs your attention. Releasing the hold does not send input or restart the agent.")
             }
             Text(verbatim: "Hold " + hold.id).font(.caption.monospaced()).textSelection(.enabled)
-            DiagnosticDetails(hold["created_at"].text, hold["attribution"].words, hold["source"].words,
+            DiagnosticDetails(hold["created_at"].localTime, hold["attribution"].words, hold["source"].words,
                               hold["failure_hook_event_id"].text, hold["history_observation_id"].text,
                               hold["role_generation_id"].text, hold["transcript_epoch"].text)
             Button("Release provider hold…") { release(hold, session: session) }

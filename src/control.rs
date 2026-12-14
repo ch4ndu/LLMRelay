@@ -1006,7 +1006,7 @@ fn admit_human_control<T>(
     after_admission: impl FnOnce(PeerProcessIdentity) -> Result<T>,
 ) -> Result<T> {
     if classify_ancestry(&peer_identity)? {
-        bail!("managed role process ancestry cannot use human control authority")
+        bail!("managed role processes and their descendants cannot use the user control channel")
     }
     revalidate_kernel_generation()
         .context("control peer kernel generation changed after ancestry validation")?;
@@ -1718,7 +1718,7 @@ fn dispatch(
                                 cmux_surface_route_id: None,
                                 cmux_binding_revision: None,
                             });
-                            serde_json::json!({"mode":"view_only","reason":"another authenticated human control lease is active","active_owner_id":active_owner,"active_expires_at":active_expires_at,"takeover_available":true,"acquire_error":format!("{error:#}")})
+                            serde_json::json!({"mode":"view_only","reason":"another authenticated terminal has keyboard control","active_owner_id":active_owner,"active_expires_at":active_expires_at,"takeover_available":true,"acquire_error":format!("{error:#}")})
                         }
                         Ok(None) => {
                             if let Some(route_id) = claimed_route_id {
@@ -1915,7 +1915,7 @@ fn dispatch(
                     )?;
                     let surface = current_persistent_surface(app, &surface_route_id)?;
                     let message = if actual == "blocked" {
-                        "Keyboard control is blocked by another authenticated human lease. Release or detach from that exact terminal, or wait for bounded lease expiry before submitting a new explicit Take request. No takeover was attempted."
+                        "Another terminal has keyboard control. Release control there, detach that terminal, or wait for the lease to expire before choosing Take keyboard control again. No takeover was attempted."
                     } else {
                         "Keyboard control could not be acquired. This revision is applied view-only and will not retry automatically; submit a new explicit Take request after resolving the condition."
                     };
@@ -1953,7 +1953,7 @@ fn dispatch(
                         clear_and_reconcile_persistent_lease(
                             app,
                             connection,
-                            "the exact human input lease could not be renewed",
+                            "the keyboard control lease could not be renewed",
                         );
                     } else if let Some(attachment) = connection.attachment.as_mut() {
                         attachment.lease = None;
@@ -2344,7 +2344,7 @@ impl PeerAdmissionProof {
 #[cfg(not(target_os = "macos"))]
 impl PeerAdmissionProof {
     fn revalidate_after_inventory(&mut self) -> Result<()> {
-        bail!("human control peer identity requires the supported macOS audit-token connector")
+        bail!("verifying the control client requires the supported macOS audit-token connector")
     }
 }
 
@@ -2431,7 +2431,7 @@ fn peer_admission(stream: &UnixStream) -> Result<PeerAdmissionProof> {
 
 #[cfg(not(target_os = "macos"))]
 fn peer_admission(_stream: &UnixStream) -> Result<PeerAdmissionProof> {
-    bail!("human control peer identity requires the supported macOS audit-token connector")
+    bail!("verifying the control client requires the supported macOS audit-token connector")
 }
 
 #[cfg(test)]

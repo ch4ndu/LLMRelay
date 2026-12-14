@@ -579,7 +579,7 @@ impl RoleService {
             bail!("terminal, archived, or retired attempts cannot switch role authority")
         }
         if role == "manager" && lifecycle == "awaiting_review" {
-            bail!("awaiting human review accepts a requested manager revision only for a future task; it cannot switch, resume, or rerun final review")
+            bail!("While awaiting your review, manager changes apply only to future tasks. You cannot switch managers, resume, or rerun final review.")
         }
         let version_ok: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND version=?2)",

@@ -1,3 +1,4 @@
+import { localTime } from "../localTime";
 import { useEffect, useRef, useState } from "react";
 import { ApiError, historicalSource, historySearch } from "../api";
 import type {
@@ -13,7 +14,7 @@ import { ErrorNotice } from "./ErrorNotice";
 
 const sourceKinds: { value: HistorySourceKind; label: string }[] = [
   { value: "task", label: "Task text" },
-  { value: "comment", label: "Human comments" },
+  { value: "comment", label: "Comments" },
   { value: "report", label: "Reports and plans" },
   { value: "review", label: "Reviews" },
   { value: "explorer_decision", label: "Explorer decisions" },
@@ -151,7 +152,7 @@ export function HistorySearch(
   return (
     <section aria-label="Search history">
       <p>
-        Search saved task text, human comments, reports, reviews and decisions
+        Search saved task text, comments, reports, reviews and decisions
         across all attempts. Enter 1–256 UTF-8 bytes. ASCII letters ignore case;
         other letters match case exactly. %, _ and quotes are literal text.
       </p>
@@ -248,7 +249,7 @@ export function HistorySearch(
                 {hit.source.kind.replaceAll("_", " ")} · {hit.project_name}
                 {hit.archived ? " · Archived" : ""}
               </span>
-              <time>{hit.created_at}</time>
+              <time>{localTime(hit.created_at)}</time>
               <p>{hit.snippet}</p>
             </button>
           </article>
@@ -272,7 +273,7 @@ export function HistorySearch(
           <h2>{source.hit.task_title}</h2>
           <p>
             Historical {source.hit.source.kind.replaceAll("_", " ")} ·{" "}
-            {source.hit.created_at}
+            {localTime(source.hit.created_at)}
           </p>
           {source.hit.source.attempt_id && (
             <p>Attempt: {source.hit.source.attempt_id}</p>

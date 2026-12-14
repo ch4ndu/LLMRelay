@@ -6026,7 +6026,7 @@ fn block_unreserved_stale_admission(
     generation_current: bool,
     now: &str,
 ) -> Result<serde_json::Value> {
-    let reason = "exact restart authority changed before the resume was reserved; nothing was delivered and a human decision is required";
+    let reason = "Restart authorization changed before the resume was reserved. Nothing was delivered. Your decision is required.";
     candidate_result.restart.terminalize_batch();
     candidate_result.set(
         "startup_admission_reconciliation",
@@ -6269,7 +6269,7 @@ fn validate_request(request: &ValidationLaunchRequest) -> Result<()> {
         .join(".agenticjira-disposable")
         .is_file()
     {
-        bail!("capability project must contain a .agenticjira-disposable marker created by the human test driver")
+        bail!("capability project must contain a .agenticjira-disposable marker created by the test operator")
     }
     Ok(())
 }

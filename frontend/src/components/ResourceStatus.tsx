@@ -1,3 +1,4 @@
+import { localTime } from "../localTime";
 import { providerLabel, WORKFLOW_PROVIDERS } from "../types";
 
 export function ResourceStatus(
@@ -19,7 +20,7 @@ export function ResourceStatus(
     <section className="panel resources">
       <header>
         <h3>Resources</h3>
-        <span>{String(resources.observed_at || "Unavailable")}</span>
+        <span>{localTime(String(resources.observed_at || ""))}</span>
       </header>
       <div className="metrics">
         <div>

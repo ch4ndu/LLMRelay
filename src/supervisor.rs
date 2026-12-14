@@ -4251,7 +4251,7 @@ impl Supervisor {
             let error = std::io::Error::last_os_error();
             self.store.mark_session_delivery_ambiguous(
                 session_id,
-                &format!("human-authorized graceful-stop retry delivery failed: {error}"),
+                &format!("user-authorized graceful-stop retry delivery failed: {error}"),
             )?;
             return Err(error).context("retry signal verified provider process group");
         }

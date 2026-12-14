@@ -1,4 +1,4 @@
-import { providerLabel } from "../types";
+import { providerLabel, workflowLabel } from "../types";
 import { createPortal } from "react-dom";
 import { ErrorNotice, TechnicalDetails } from "./ErrorNotice";
 import { type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -753,7 +753,12 @@ function PermissionRequestCard(
         </small>
       )}
       {!isPending && request.decision_reason && (
-        <small className="hint">{request.decision_reason}</small>
+        <small className="hint">
+          {request.decision_kind === "matching_rule" &&
+              request.decision_reason === "matched active human-created command-family rule"
+            ? "matched an active command-family rule you created"
+            : request.decision_reason}
+        </small>
       )}
       <details>
         <summary>Technical details</summary>
@@ -809,7 +814,7 @@ function PermissionRequestCard(
           )}
           <div>
             <dt>Decided by</dt>
-            <dd>{request.decision_actor || "Not decided"}</dd>
+            <dd>{request.decision_actor ? workflowLabel(request.decision_actor) : "Not decided"}</dd>
           </div>
           <div>
             <dt>Decision time</dt>

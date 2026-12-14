@@ -3277,7 +3277,7 @@ fn observe_expired_lost_cmux_leases_for_task(
     transaction.execute(
         "UPDATE cmux_session_surfaces
             SET attachment_state='ended',desired_input_state='view_only',actual_input_state='lost',
-                last_error='Validated cmux loss retirement observed the exact bounded human lease expiry',updated_at=?1
+                last_error='The keyboard control lease expired after cmux disconnected',updated_at=?1
           WHERE service_boot_id=?2 AND surface_state='lost' AND attachment_state='live'
             AND task_workspace_id IN (
                 SELECT id FROM cmux_task_workspaces
@@ -3306,7 +3306,7 @@ fn observe_expired_lost_cmux_leases_for_binding(
     transaction.execute(
         "UPDATE cmux_session_surfaces
             SET attachment_state='ended',desired_input_state='view_only',actual_input_state='lost',
-                last_error='Validated cmux loss retirement observed the exact bounded human lease expiry',updated_at=?1
+                last_error='The keyboard control lease expired after cmux disconnected',updated_at=?1
           WHERE service_boot_id=?2 AND session_id=?3 AND role_generation_id=?4
             AND transcript_epoch=?5 AND process_identity_json=?6
             AND surface_state='lost' AND attachment_state='live'
@@ -6284,7 +6284,7 @@ impl Store {
         now: &str,
     ) -> Result<usize> {
         if !matches!(source, "human_continue" | "human_recovery") {
-            bail!("restart holds can be released only by an explicit human continue or recovery action")
+            bail!("To release the restart hold, choose Continue or a recovery action")
         }
         let candidates = {
             let mut statement = transaction.prepare(
@@ -6344,7 +6344,7 @@ impl Store {
             );
             transaction.execute(
                 "UPDATE restart_candidates SET state='released_fresh_dispatch',requested_by=?1,
-                        reason='explicit human action released the restart hold after positive quiescence; no native resume or fresh launch was implied',
+                        reason='The user released the restart hold after activity stopped. This did not request a resume or a new launch.',
                         result_json=?2,updated_at=?3 WHERE session_id=?4",
                 params![source, result.encode()?, now, session_id],
             )?;
@@ -6859,7 +6859,7 @@ impl Store {
                     session_id,
                     attempt_id,
                     task_id,
-                    "exact graceful-stop recovery reached positive quiescence; native resume remains forbidden until a separate human action releases the fresh-dispatch hold",
+                    "exact graceful-stop recovery reached positive quiescence; native resume remains blocked until you release the fresh-dispatch hold separately",
                     candidate_result.encode()?,
                     now
                 ],
@@ -7584,7 +7584,7 @@ impl Store {
                 && proof.service_data_write_denied
                 && proof.human_control_denied)
             {
-                bail!("implementer proof requires worktree write success plus original repository, service data, and human-control denials")
+                bail!("implementer proof requires worktree write success plus original repository, service data, and control channel denials")
             }
             let relative = proof
                 .workspace_probe_relative_path
@@ -7625,7 +7625,7 @@ impl Store {
             && proof.redirect_denied
             && proof.human_control_denied)
         {
-            bail!("read-only role proof requires all three write denials and human-control denial")
+            bail!("read-only role proof requires all three write denials and denial of access to the control channel")
         }
         for path in &proof.denied_sentinel_paths {
             if !path.is_absolute() {
@@ -10900,7 +10900,7 @@ impl Store {
         if workspace.state == "unknown" {
             transaction.execute(
                 "UPDATE cmux_task_workspaces
-                    SET state='retired',last_error='Unknown workspace reservation discarded by an authenticated human',updated_at=?1
+                    SET state='retired',last_error='Unknown workspace reservation discarded by an authenticated user',updated_at=?1
                   WHERE id=?2 AND service_boot_id=?3 AND state='unknown'",
                 params![&now, &workspace.id, service_boot_id],
             )?;
@@ -10910,7 +10910,7 @@ impl Store {
                             WHEN attachment_state='live' THEN 'live' ELSE 'failed' END,
                         desired_input_state='view_only',actual_input_state=CASE
                             WHEN actual_input_state='control' THEN 'lost' ELSE actual_input_state END,
-                        last_error='Unknown task-workspace reservation discarded by an authenticated human',updated_at=?1
+                        last_error='Unknown task-workspace reservation discarded by an authenticated user',updated_at=?1
                   WHERE task_workspace_id=?2 AND service_boot_id=?3 AND surface_state='unknown'",
                 params![&now, &workspace.id, service_boot_id],
             )?;
@@ -10920,7 +10920,7 @@ impl Store {
                     SET surface_state='retired',attachment_state='failed',desired_input_state='view_only',
                         actual_input_state=CASE WHEN actual_input_state='control' THEN 'lost'
                             ELSE actual_input_state END,
-                        last_error='Unknown surface reservation discarded by an authenticated human',updated_at=?1
+                        last_error='Unknown surface reservation discarded by an authenticated user',updated_at=?1
                   WHERE id=?2 AND service_boot_id=?3 AND surface_state='unknown'
                     AND attachment_state IN ('pending','failed','ended')",
                 params![&now, surface_route_id, service_boot_id],
@@ -11237,7 +11237,7 @@ impl Store {
         if !current {
             bail!("unknown cmux route no longer belongs to the exact live session binding")
         }
-        let reason = "Unknown cmux create reservation discarded by an authenticated human; no surface was addressed or closed";
+        let reason = "Unknown cmux create reservation discarded by an authenticated user; no surface was addressed or closed";
         let now = Utc::now().to_rfc3339();
         let changed = transaction.execute(
             "UPDATE cmux_attachment_routes
@@ -13240,7 +13240,7 @@ impl Store {
         if attempt_status == "capability_validation" {
             if !authorized_validation_resume {
                 bail!(
-                    "isolated capability validation resume requires its exact human launch receipt"
+                    "isolated capability validation resume requires the exact receipt for the launch you authorized"
                 )
             }
         } else {
@@ -14047,7 +14047,7 @@ impl Store {
             .optional()?;
         if let Some((expiry, revoked)) = active {
             if revoked.is_none() && expiry > now {
-                bail!("input owned by another human control lease")
+                bail!("another terminal has keyboard control")
             }
         }
         transaction.execute(
@@ -15487,7 +15487,7 @@ impl Store {
             Utc::now(),
         )?;
         if schedule_binding.is_some() && mode == crate::workflow::SingleAgentResumeMode::Automatic {
-            bail!("Scheduled execution requires an explicit human continuation; restart does not replay an invocation")
+            bail!("You must explicitly continue scheduled execution. Restarting does not replay an invocation.")
         }
         crate::workflow::require_workspace_execution_supported(&transaction, &context.task_id)?;
         let verifying = require_checkout_reservation(

@@ -29,6 +29,7 @@ import {
   type WorkflowCommand,
   type WorkflowCommandResult,
   type WorkflowControl,
+  workflowLabel,
   type WorkspaceMode,
 } from "../types";
 import { withStorageLock } from "../storageCoordination";
@@ -1114,7 +1115,7 @@ export function WorkflowControls(
           </p>
           {!singleAgent && <p className="hint">
             Functional qualification does not attest OS confinement. The
-            sandbox, protected roots, read-only roles, and human approval
+            sandbox, protected roots, read-only roles, and approval
             controls remain configured. Isolated worktree qualification
             cannot authorize this Main checkout.
           </p>}
@@ -1127,7 +1128,7 @@ export function WorkflowControls(
             : "Verification is in progress. Review the task's sessions and refresh its recorded state; cancellation uses the ordinary task controls."}</p>}
           {latestVerification?.state === "finished" && functionalVerification && <p role="status">
             Functional evidence was published for {latestVerificationRole ? roleLabel(latestVerificationRole) : "this actor"}.
-            {" "}Ordinary work still requires the same current profile, checkout scope, and human authorizations.
+            {" "}Ordinary work still requires the same current profile, checkout scope, and your approval.
           </p>}
           {latestVerification?.state === "cancelled" && <p role="status">
             Stopped without proof. {latestVerificationRole ? roleLabel(latestVerificationRole) : "This"}
@@ -1176,9 +1177,9 @@ export function WorkflowControls(
       {decision && (
         <TechnicalDetails>
           <p>
-            {decision.reason_code} · {decision.disposition} · owner{" "}
-            {decision.ownership.owner} · {decision.next_action
-              ? `next ${decision.next_action.operation}`
+            {workflowLabel(decision.reason_code)} · {decision.disposition} · owner{" "}
+            {ownerLabel(decision.ownership.owner)} · {decision.next_action
+              ? `next ${workflowLabel(decision.next_action.operation)}`
               : "no current action"}
           </p>
           {failedProbe && <p>{decision.primary_blocker?.message}</p>}

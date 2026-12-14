@@ -10,7 +10,7 @@ private func validText(_ text: String, limit: Int = 12 * 1024) -> Bool {
 }
 
 private extension J {
-    var readable: String { text.replacingOccurrences(of: "_", with: " ") }
+    var readable: String { desktopWords(text) }
     var isIdentifier: Bool { validText(text, limit: 128) }
     var isDigest: Bool { text.utf8.count == 64 && text.allSatisfy(\.isHexDigit) }
     var guidancePath: String { self["path"].text }
@@ -171,7 +171,7 @@ private struct ConversationProject: View {
 
     private func label(_ item: J) -> String {
         let name = item["is_probe"].flag ? "Probe" : "Conversation"
-        return "\(name) · \(item["state"].readable)\n\(item["created_at"].text) · \(item.id.prefix(8))"
+        return "\(name) · \(item["state"].readable)\n\(item["created_at"].localTime) · \(item.id.prefix(8))"
     }
 
     private var sidebar: some View {
@@ -883,7 +883,7 @@ private struct ConversationThread: View {
         let profile = history.detail["profile"]
         let requests = history.detail["requests"].items
         return VStack(alignment: .leading, spacing: 6) {
-            Text(verbatim: "\(profile["model"].text) · \(profile["effort"].text) · \(conversation["created_at"].text)")
+            Text(verbatim: "\(profile["model"].text) · \(profile["effort"].text) · \(conversation["created_at"].localTime)")
             Text("Bounded history with tool summaries. Raw tool output is unavailable.").foregroundColor(.secondary)
             DisclosureGroup("Retained session and profile") {
                 VStack(alignment: .leading) {
@@ -1154,7 +1154,7 @@ private struct ConversationComposer: View {
             Divider()
             Text(verbatim: name).font(.headline)
             Text(verbatim: note.revision["statement"].text).textSelection(.enabled)
-            Text(verbatim: "Revision \(note.revision.id) · \(fact["state"].readable) · \(fact["checked_at"].text)").font(.caption)
+            Text(verbatim: "Revision \(note.revision.id) · \(fact["state"].readable) · \(fact["checked_at"].localTime)").font(.caption)
             DisclosureGroup("Source identities") {
                 ForEach(note.revision["sources"].items.indices, id: \.self) { index in
                     let source = note.revision["sources"].items[index]

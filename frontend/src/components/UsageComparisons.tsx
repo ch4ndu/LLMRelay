@@ -1,3 +1,4 @@
+import { localTime } from "../localTime";
 import { useEffect, useRef, useState } from "react";
 import type { ReactElement } from "react";
 import { ApiError, comparisonEvidence, historicalSource, usageComparisons, workflowComparisons } from "../api";
@@ -20,7 +21,7 @@ import type {
   UsageComparisonGroup,
   UsageGroupBy,
 } from "../types";
-import { providerLabel, roleLabel, ROLES, WORKFLOW_PROVIDERS } from "../types";
+import { providerLabel, roleLabel, ROLES, WORKFLOW_PROVIDERS, workflowLabel } from "../types";
 import { ErrorNotice } from "./ErrorNotice";
 import { ObservedUsageDetails } from "./SessionTree";
 
@@ -357,7 +358,7 @@ const dimensions: { value: ComparisonDimension; label: string }[] = [
 const evidenceMetrics: { value: ComparisonEvidenceMetric; label: string }[] = [
   { value: "all", label: "All facts" }, { value: "outcome", label: "Outcomes and runs" },
   { value: "execution", label: "Executions" }, { value: "usage", label: "Usage observations" },
-  { value: "human_change", label: "Human changes" }, { value: "provider_verdict", label: "Provider verdicts" },
+  { value: "human_change", label: "Change requests" }, { value: "provider_verdict", label: "Provider verdicts" },
   { value: "repair", label: "Reviewer repairs" }, { value: "recovery", label: "Infrastructure recoveries" },
   { value: "check", label: "Selected checks" }, { value: "timing", label: "Timing and boundaries" },
 ];
@@ -366,7 +367,7 @@ const exactFilters: { key: "model" | "effort" | "profile_revision" | "adapter_id
   { key: "profile_revision", label: "Profile revision" }, { key: "adapter_id", label: "Adapter ID" },
   { key: "adapter_hash", label: "Adapter hash" },
 ];
-const words = (value: string) => value.replaceAll("_", " ");
+const words = (value: string) => workflowLabel(value).replaceAll("_", " ");
 const millis = (value: number | null) => value === null ? "Unavailable" : `${value.toLocaleString()} ms`;
 const messageOf = (cause: unknown) => cause instanceof Error ? cause.message : String(cause);
 const selectionKey = (query: WorkflowComparisonQuery) => JSON.stringify([
@@ -385,15 +386,15 @@ function Duration({ label, value }: { label: string; value: ComparisonDurationSu
 function GroupSummary({ group, inspect }: { group: WorkflowComparisonGroup; inspect: (metric: ComparisonEvidenceMetric) => void }) {
   const c = group.counts;
   return <div className="comparison-summary">
-    <div><h3>Outcomes</h3><p>{c.units} selected units · {c.accepted} human accepted · {c.cancelled} cancelled · {c.failed} failed · {c.incomplete} incomplete</p>
-      <p>Provider completion and reviewer approval do not establish human acceptance.</p>
+    <div><h3>Outcomes</h3><p>{c.units} selected units · {c.accepted} accepted · {c.cancelled} cancelled · {c.failed} failed · {c.incomplete} incomplete</p>
+      <p>Only your decision to accept a result counts here. An agent can finish and pass review while your decision is still pending.</p>
       <button onClick={() => inspect("outcome")}>Inspect outcomes</button></div>
     <div><h3>Changes, repairs and recovery</h3>
-      <p>Recorded human changes: {c.human_changes} · classification unavailable: {c.human_classification_unavailable}</p>
+      <p>Change requests recorded: {c.human_changes} · classification unavailable: {c.human_classification_unavailable}</p>
       <p>Recorded provider verdicts: {c.provider_verdicts} · negative: {c.provider_negative_verdicts} · classification unavailable: {c.provider_classification_unavailable}</p>
       <p>Known repairs authorized: {c.repairs_authorized} · known repairs started: {c.repairs_started} · classification unavailable: {c.repair_classification_unavailable}</p>
       <p>Recorded infrastructure recoveries: {c.infrastructure_recoveries}. Missing classification remains unavailable; recorded zero does not establish zero unrecorded events. These counts can overlap; they are not disjoint outcomes or completed repairs.</p>
-      <button onClick={() => inspect("human_change")}>Inspect human changes</button>{" "}
+      <button onClick={() => inspect("human_change")}>Inspect change requests</button>{" "}
       <button onClick={() => inspect("provider_verdict")}>Inspect provider verdicts</button>{" "}
       <button onClick={() => inspect("repair")}>Inspect repairs</button>{" "}
       <button onClick={() => inspect("recovery")}>Inspect recoveries</button></div>
@@ -403,7 +404,7 @@ function GroupSummary({ group, inspect }: { group: WorkflowComparisonGroup; insp
       <p>A known empty matrix has zero selected checks; an unknown matrix is unavailable. Accepted receipts stay pinned to their historical selection.</p>
       <button onClick={() => inspect("check")}>Inspect checks</button></div>
     <div><h3>Time and coverage</h3>
-      <Duration label="Task elapsed to human acceptance" value={group.elapsed_to_acceptance} />
+      <Duration label="Time to acceptance" value={group.elapsed_to_acceptance} />
       <Duration label="Complete run observed execution intervals (sum of invocations)" value={group.observed_execution_intervals} />
       <Duration label="Known partial execution intervals" value={group.known_partial_execution_intervals} />
       <p>Epoch coverage: {c.complete_execution_epochs} complete · {c.missing_execution_epochs} missing · {c.ongoing_execution_epochs} ongoing · {c.never_executed_epochs} never executed</p>
@@ -427,11 +428,11 @@ function FactFields({ fields }: { fields: FactField[] }) {
 function EvidenceFact({ fact }: { fact: ComparisonEvidenceFact }) {
   switch (fact.kind) {
     case "outcome": return <><h4>Recorded outcome: {words(fact.outcome)}</h4><FactFields fields={[
-      ["Task lifecycle", fact.lifecycle], ["Run status", fact.run_status], ["Archived task", fact.archived], ["Human acceptance at", fact.human_acceptance_at],
+      ["Task lifecycle", fact.lifecycle], ["Run status", fact.run_status], ["Archived task", fact.archived], ["Accepted at", localTime(fact.human_acceptance_at)],
     ]} /></>;
     case "run": return <><h4>Historical run</h4><FactFields fields={[
-      ["Run status", fact.status], ["Workflow", fact.workflow], ["Preset", fact.preset], ["Run created at (UTC)", fact.created_at],
-      ["Human acceptance at", fact.human_acceptance_at], ["Candidate hash", fact.candidate_hash], ["Selection revision", fact.selection_revision],
+      ["Run status", fact.status], ["Workflow", fact.workflow], ["Preset", fact.preset], ["Run created at", localTime(fact.created_at)],
+      ["Accepted at", localTime(fact.human_acceptance_at)], ["Candidate hash", fact.candidate_hash], ["Selection revision", fact.selection_revision],
     ]} /></>;
     case "execution": return <><h4>Recorded execution</h4><FactFields fields={[
       ["Role generation", fact.role_generation_id], ["Session", fact.session_id], ["Transcript epoch", fact.transcript_epoch], ["Matches execution filters", fact.matching],
@@ -443,42 +444,42 @@ function EvidenceFact({ fact }: { fact: ComparisonEvidenceFact }) {
     case "usage_observation": return <><h4>Response usage observation</h4><FactFields fields={[
       ["Provider", fact.provider], ["Native thread", fact.native_thread_id], ["Native turn", fact.native_turn_id], ["Response", fact.response_id],
       ["Session", fact.session_id], ["Transcript epoch", fact.transcript_epoch], ["Role generation", fact.role_generation_id],
-      ["Accepted hook event", fact.accepted_hook_event_id], ["Invalid observation", fact.invalid], ["Received at", fact.received_at],
+      ["Accepted hook event", fact.accepted_hook_event_id], ["Invalid observation", fact.invalid], ["Received at", localTime(fact.received_at)],
       ["Owner task", fact.owner_task_id], ["Owner attempt", fact.owner_attempt_id], ["Source version", fact.source_version], ["Contract revision", fact.contract_revision],
       ["Input tokens", fact.counters.input_tokens], ["Cached input tokens (subset)", fact.counters.cached_input_tokens],
       ["Cache write input tokens", fact.counters.cache_write_input_tokens], ["Output tokens", fact.counters.output_tokens], ["Reasoning tokens (subset)", fact.counters.reasoning_output_tokens], ["Total tokens", fact.counters.total_tokens],
     ]} /></>;
-    case "classification_unavailable": return <><h4>{words(fact.metric)} classification unavailable</h4><p>{fact.reason}</p></>;
-    case "human_change": return <><h4>Human request for changes</h4><FactFields fields={[["Decision", fact.decision_id], ["Child attempt", fact.child_attempt_id]]} /></>;
+    case "classification_unavailable": return <><h4>{words(fact.metric)} classification unavailable</h4><p>{workflowLabel(fact.reason)}</p></>;
+    case "human_change": return <><h4>Change request</h4><FactFields fields={[["Decision", fact.decision_id], ["Child attempt", fact.child_attempt_id]]} /></>;
     case "provider_verdict": return <><h4>Provider verdict: {words(fact.verdict)}</h4><FactFields fields={[["Decision", fact.decision_id], ["Result", fact.result_id]]} /></>;
     case "repair": return <><h4>Reviewer repair authorization</h4><FactFields fields={[
       ["Authorization", fact.authorization_id], ["Originating decision", fact.originating_decision_id], ["Started session", fact.started_session_id], ["Classification reason", fact.classification_reason],
     ]} /><p>{fact.started_session_id ? "Repair execution started; completion is not implied." : "No linked repair start is established by this authorization."}</p></>;
     case "recovery": return <><h4>Infrastructure recovery</h4><FactFields fields={[
-      ["Recovery", fact.recovery_id], ["Session", fact.session_id], ["State", fact.state], ["Reason", fact.reason], ["Created at", fact.created_at],
-      ["Resolved at", fact.resolved_at], ["Recorded wait", millis(fact.elapsed_millis)], ["Ongoing", fact.ongoing],
+      ["Recovery", fact.recovery_id], ["Session", fact.session_id], ["State", fact.state], ["Reason", fact.reason], ["Created at", localTime(fact.created_at)],
+      ["Resolved at", localTime(fact.resolved_at)], ["Recorded wait", millis(fact.elapsed_millis)], ["Ongoing", fact.ongoing],
     ]} /></>;
     case "check": return <><h4>Check: {words(fact.state)}</h4><FactFields fields={[
       ["Check", fact.check_id], ["Selection revision", fact.selection_revision], ["Receipt", fact.receipt_id], ["Selected in matrix", fact.selected],
       ["Candidate hash", fact.candidate_hash], ["Inputs hash", fact.inputs_hash], ["Check elapsed", millis(fact.elapsed_millis)], ["Reason", fact.reason],
       ["Recorded status", fact.recorded_status], ["Freshness", fact.freshness_state], ["Launch state", fact.launch_state], ["Exit code", fact.exit_code],
     ]} /></>;
-    case "unknown_check_matrix": return <><h4>Selected check matrix unavailable</h4><p>{fact.reason}</p></>;
+    case "unknown_check_matrix": return <><h4>Selected check matrix unavailable</h4><p>{workflowLabel(fact.reason)}</p></>;
     case "timing": {
       const t = fact.invocation;
       return <><h4>Invocation timing: {words(t.state)}</h4><FactFields fields={[
         ["Evidence basis", t.evidence_basis], ["Session", t.session_id], ["Role generation", t.role_generation_id], ["Transcript epoch", t.transcript_epoch],
         ["Process identity hash", t.process_identity_hash], ["Start boundary", t.start_boundary_id], ["End boundary", t.end_boundary_id],
-        ["Observed start", t.observed_start], ["Observed end", t.observed_end], ["Observed interval", millis(t.elapsed_millis)], ["Unavailable reason", t.unavailable_reason],
+        ["Observed start", localTime(t.observed_start)], ["Observed end", localTime(t.observed_end)], ["Observed interval", millis(t.elapsed_millis)], ["Unavailable reason", t.unavailable_reason],
       ]} /></>;
     }
     case "boundary": return <><h4>Execution boundary observation</h4><FactFields fields={[
       ["Boundary", fact.boundary_id], ["Session", fact.session_id], ["Transcript epoch", fact.transcript_epoch], ["Process identity hash", fact.process_identity_hash],
-      ["Boundary kind", fact.boundary_kind], ["Observed at", fact.observed_at],
+      ["Boundary kind", fact.boundary_kind], ["Observed at", localTime(fact.observed_at)],
     ]} /></>;
-    case "boundary_conflict": return <><h4>Conflicting boundary fact</h4><FactFields fields={[["Boundary", fact.boundary_id], ["Fact hash", fact.fact_hash], ["Observed at", fact.observed_at]]} /></>;
+    case "boundary_conflict": return <><h4>Conflicting boundary fact</h4><FactFields fields={[["Boundary", fact.boundary_id], ["Fact hash", fact.fact_hash], ["Observed at", localTime(fact.observed_at)]]} /></>;
     case "task_timing": return <><h4>Task elapsed timing: {words(fact.state)}</h4><FactFields fields={[
-      ["Elapsed to human acceptance", millis(fact.elapsed_millis)], ["First start coverage complete", fact.first_start_coverage_complete], ["Reason", fact.reason],
+      ["Time to acceptance", millis(fact.elapsed_millis)], ["First start coverage complete", fact.first_start_coverage_complete], ["Reason", fact.reason && workflowLabel(fact.reason)],
     ]} /></>;
     default: {
       const unhandled: never = fact;
@@ -681,12 +682,12 @@ function WorkflowComparisons({ projects, initialProjectId, tasks, onOpen, cohort
         ...exactFilters.map(({ key, label }): FactField => [`Applied ${label.toLowerCase()}`, result.selection[key] ?? "All values"]),
         ["Applied From (UTC)", result.selection.start_date ?? "Unbounded"], ["Applied Through (UTC)", result.selection.end_date ?? "Unbounded"]]} />
       <details><summary>Counting, timing and coverage scope</summary><p>{result.date_basis}</p><p>{result.outcome_scope}</p><p>{result.usage_scope}</p><p>{result.timing_scope}</p><p>{result.wait_scope}</p>
-        <p>Observed boundaries include unmeasured launch and reconciliation latency. Summed invocation intervals may overlap and are not task elapsed time or CPU time. Recorded recovery waits do not measure all queue or human waiting.</p></details>
+        <p>Observed boundaries include unmeasured launch and reconciliation latency. Summed invocation intervals may overlap and are not task elapsed time or CPU time. Recovery waits exclude some time spent in the queue or waiting for your input.</p></details>
       {!result.groups.length && <p className="empty">No {cohort === "task" ? "tasks" : "runs"} match the applied filters.</p>}
       {result.groups.map((g) => <article key={g.key} className="comparison-group">
         <h2>{attributionLabel(g)}</h2><p>Attribution: {words(g.attribution.state)} · {attributionDetail(g)}</p>
         <button disabled={stale || busy} onClick={() => void inspect(g.key, "all")}>Inspect all evidence</button>
-        <p>{g.counts.units} units · {g.counts.accepted} human accepted · {g.counts.cancelled} cancelled · {g.counts.failed} failed · {g.counts.incomplete} incomplete</p>
+        <p>{g.counts.units} units · {g.counts.accepted} accepted · {g.counts.cancelled} cancelled · {g.counts.failed} failed · {g.counts.incomplete} incomplete</p>
         <details><summary>Metrics, samples and coverage</summary><fieldset disabled={stale || busy}><legend>Metrics for {attributionLabel(g)}</legend><GroupSummary group={g} inspect={(m) => void inspect(g.key, m)} /></fieldset></details>
       </article>)}
       {result.next_cursor && !stale && <button disabled={busy} onClick={() => void apply(true)}>Load more groups</button>}
@@ -707,7 +708,7 @@ function WorkflowComparisons({ projects, initialProjectId, tasks, onOpen, cohort
           return <article key={row.key} className="comparison-fact"><FactFields fields={[["Unit", row.unit_id], ["Task", row.task_id], ["Exact attempt", row.attempt_id]]} />
             {row.recipe_attribution ? <><h4>Recorded recipe and schedule origin</h4><FactFields fields={[
               ["Recipe title", row.recipe_attribution.recipe_title], ["Recipe revision", row.recipe_attribution.recipe_revision_id],
-              ["Schedule", row.recipe_attribution.schedule_id], ["Scheduled for (UTC)", row.recipe_attribution.scheduled_for_utc],
+              ["Schedule", row.recipe_attribution.schedule_id], ["Scheduled for", localTime(row.recipe_attribution.scheduled_for_utc)],
               ["Occurrence", row.recipe_attribution.occurrence_id], ["Execution authorization", row.recipe_attribution.authorization_id],
               ["Claimed root attempt", row.recipe_attribution.root_attempt_id], ["Occurrence outcome", row.recipe_attribution.occurrence_outcome],
               ["Occurrence reason", row.recipe_attribution.occurrence_reason],
@@ -727,7 +728,7 @@ function WorkflowComparisons({ projects, initialProjectId, tasks, onOpen, cohort
       {sourceError && <ErrorNotice error={sourceError} />}
       {source && <section className="historical-source" aria-label="Historical comparison source">
         <h3>{source.hit.task_title}</h3><FactFields fields={[["Project", source.hit.project_name], ["Project ID", source.hit.project_id], ["Source kind", words(source.hit.source.kind)],
-          ["Source ID", source.hit.source.id], ["Task", source.hit.source.task_id], ["Exact attempt", source.hit.source.attempt_id], ["Archived", source.hit.archived], ["Created at", source.hit.created_at]]} />
+          ["Source ID", source.hit.source.id], ["Task", source.hit.source.task_id], ["Exact attempt", source.hit.source.attempt_id], ["Archived", source.hit.archived], ["Created at", localTime(source.hit.created_at)]]} />
         <p>Source content is read separately; it does not replace the applied snapshot facts.</p><pre>{source.text}</pre>
         {source.truncated && <p>Truncated historical source excerpt.</p>}<button onClick={clearSource}>Close source</button>
       </section>}

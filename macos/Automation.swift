@@ -102,7 +102,7 @@ private struct AutomationWorkspace: View {
 
 private extension J {
     var digits: String { number.map { String($0) } ?? "—" }
-    var words: String { text.replacingOccurrences(of: "_", with: " ") }
+    var words: String { desktopWords(text) }
     var stringList: String { items.map(\.text).joined(separator: ", ") }
     var list: Bool { if case .array = self { return true }; return false }
     var stringValue: Bool { if case .string = self { return true }; return false }
@@ -345,7 +345,7 @@ private struct NoteDetail: View {
             let entry = detail["entry"], revision = detail["revision"], observation = detail["observation"]
             VStack(alignment: .leading, spacing: 10) {
                 Text(verbatim: revision["title"].text).font(.headline)
-                noteText("\(revision["category"].text) · \(revision["tags"].stringList) · \(revision["author"].text) · \(revision["created_at"].text)")
+                noteText("\(revision["category"].text) · \(revision["tags"].stringList) · \(revision["author"].actorName) · \(revision["created_at"].localTime)")
                 noteText(revision["statement"].text)
                 noteText("\(status(entry)) · version \(entry["version"].digits) · revision \(revisionID.text)\nContent \(revision["content_hash"].text)").font(.caption)
                 freshness(observation)
@@ -367,7 +367,7 @@ private struct NoteDetail: View {
     }
 
     private func status(_ entry: J) -> String {
-        if !entry["archived_at"].isNull { return "Archived \(entry["archived_at"].text)" }
+        if !entry["archived_at"].isNull { return "Archived \(entry["archived_at"].localTime)" }
         if entry["approved_revision_id"] == revisionID { return "Approved" }
         return entry["latest_draft_id"] == revisionID ? "Latest draft" : "Historical revision"
     }
@@ -400,7 +400,7 @@ private struct NoteDetail: View {
     }
 
     @ViewBuilder private func freshness(_ observation: J) -> some View {
-        Text("Freshness · \(observation["state"].words) · checked \(observation["checked_at"].text)").font(.headline)
+        Text("Freshness · \(observation["state"].words) · checked \(observation["checked_at"].localTime)").font(.headline)
         if !observation["restore_operation_id"].isNull {
             Text("This evidence was restored. Revalidate this exact revision in Project knowledge before selecting it.")
         }
@@ -503,7 +503,7 @@ private struct NoteHistory: View {
             ForEach(events.items.indices, id: \.self) { index in
                 let event = events.items[index]
                 HStack {
-                    noteText("Version \(event["entry_version"].digits) · \(event["kind"].words) · \(event["actor"].text) · \(event["created_at"].text)")
+                    noteText("Version \(event["entry_version"].digits) · \(event["kind"].words) · \(event["actor"].actorName) · \(event["created_at"].localTime)")
                     if event["revision_id"].identifier {
                         Button("Open \(event["revision_id"].text)") { open(event["revision_id"]) }
                     }
@@ -525,7 +525,7 @@ private struct NoteHistory: View {
 private func evidenceText(_ value: J) -> String {
     switch value {
     case .object(let fields):
-        return fields.keys.sorted().map { "\($0.replacingOccurrences(of: "_", with: " ").capitalized) · \(evidenceText(value[$0]))" }
+        return fields.keys.sorted().map { "\(desktopWords($0).capitalized) · \(value[$0].displayField($0) ?? evidenceText(value[$0]))" }
             .joined(separator: "\n")
     case .array(let items): return items.map(evidenceText).joined(separator: "\n")
     case .bool(let flag): return flag ? "Yes" : "No"
@@ -559,7 +559,7 @@ private struct ExactSource: View {
                       desktopDigest(result["text"].text) == source["content_hash"].text else { throw DesktopError.stale }
                 return result
             }) { value in
-                Text("Original source checked \(value["checked_at"].text)")
+                Text("Original source checked \(value["checked_at"].localTime)")
                 noteText(sourceText(value["text"].text))
             }
         }
@@ -753,7 +753,7 @@ private struct NoteSourcePicker: View {
             AutomationRead(scope: scope, key: operation, load: { try await conversationRead(operation) }) { page in
                 if page["items"].items.isEmpty { Text("No conversations on this page.") }
                 ForEach(page["items"].items, id: \.id) { item in
-                    Button("Open \(item.id) · \(item["updated_at"].text) · \(item["state"].words)") {
+                    Button("Open \(item.id) · \(item["updated_at"].localTime) · \(item["state"].words)") {
                         conversation = item["id"]
                     }
                 }
@@ -1031,7 +1031,7 @@ private struct TaskNotes: View {
             Picker("Review result", selection: $reportID) {
                 Text("Choose a report").tag("")
                 ForEach(records, id: \.id) { report in
-                    Text(verbatim: "\(report["created_at"].text) · \(report.id)").tag(report.id)
+                    Text(verbatim: "\(report["created_at"].localTime) · \(report.id)").tag(report.id)
                 }
             }
             if let record = records.first(where: { $0.id == reportID }) {
@@ -1194,7 +1194,7 @@ private struct Attachment: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(item["disposition"] == "included" ? "Included in full" : "Omitted in full due to the byte limit").bold()
                         noteText(selectionLabel(item["selection"]))
-                        noteText("\(item["freshness"].words) · \(item["checked_at"].text)")
+                        noteText("\(item["freshness"].words) · \(item["checked_at"].localTime)")
                         if !item["warning"].isNull { noteText(item["warning"].text) }
                         if let entry {
                             noteText(entry["title"].text).font(.headline)
@@ -1272,7 +1272,7 @@ private struct FrozenNotes: View {
     @State private var showing = false
 
     var body: some View {
-        Button("\(showing ? "Hide" : "Inspect") frozen attachment · \(summary["created_at"].text) · \(summary["included_count"].digits) included") {
+        Button("\(showing ? "Hide" : "Inspect") frozen attachment · \(summary["created_at"].localTime) · \(summary["included_count"].digits) included") {
             showing.toggle()
         }
         if showing {
@@ -1714,12 +1714,12 @@ private struct RecipeEditor: View {
     }
 
     @ViewBuilder private var writerFields: some View {
-        Text("Single agent drafts use an isolated worktree. Check execution still needs human authorization.")
+        Text("Single agent drafts use an isolated worktree. Running checks still requires your approval.")
         Picker("Execution configuration", selection: $configuration) {
             Text("Choose a configuration").tag("")
             if !configuration.isEmpty && config.isNull { Text("Unavailable · \(configuration)").tag(configuration).disabled(true) }
             ForEach(configurations, id: \.id) { item in
-                Text("Revision \(item["revision"].digits) · approved \(item["approved_at"].text)").tag(item.id)
+                Text("Revision \(item["revision"].digits) · approved \(item["approved_at"].localTime)").tag(item.id)
             }
         }.onChange(of: configuration) { _ in selected = [] }
         Picker("Writer profile", selection: $profile) {
@@ -1803,9 +1803,7 @@ private func utcDate(_ text: String) -> Date? {
 
 private func scheduleTime(_ value: J) -> String {
     guard !value.isNull else { return "Not set" }
-    guard let date = utcDate(value.text) else { return value.text }
-    let local = DateFormatter.localizedString(from: date, dateStyle: .medium, timeStyle: .medium)
-    return "\(value.text) · local \(local)"
+    return value.localTime
 }
 
 private extension J {
@@ -1863,7 +1861,7 @@ private struct DraftSchedules: View {
         noteText("Last occurrence · \(fire["outcome"].words) · \(scheduleTime(fire["scheduled_for_utc"]))")
         if !fire["reason"].isNull { noteText(fire["reason"].text) }
         if (fire["missed_count"].number ?? 0) > 0 {
-            noteText("\(fire["missed_count"].digits) missed · \(fire["missed_first_utc"].text) to \(fire["missed_last_utc"].text)")
+            noteText("\(fire["missed_count"].digits) missed · \(fire["missed_first_utc"].localTime) to \(fire["missed_last_utc"].localTime)")
         }
     }
 
@@ -1988,14 +1986,14 @@ private struct HistoricalGrant: View {
         let grant = schedule["authorization"], scope = grant["scope"]
         Text("Historical grant · \(grant["reserved_occurrences"].digits) reserved of \(grant["max_occurrences"].digits) · \(grant["remaining_occurrences"].digits) unused")
         Text("Original limits · \(grant["max_invocations_per_occurrence"].digits) invocations per occurrence · \(grant["max_runtime_seconds"].digits) seconds runtime · \(grant["start_window_seconds"].digits) seconds to start")
-        if !grant["revoked_at"].isNull { noteText("Revoked \(grant["revoked_at"].text)") }
-        if !grant["restore_invalidated_at"].isNull { noteText("Invalidated by restore \(grant["restore_invalidated_at"].text)") }
+        if !grant["revoked_at"].isNull { noteText("Revoked \(grant["revoked_at"].localTime)") }
+        if !grant["restore_invalidated_at"].isNull { noteText("Invalidated by restore \(grant["restore_invalidated_at"].localTime)") }
         Text("Unused allowances cannot be spent.")
         DisclosureGroup("Historical scope and pins") {
-            noteText("Grant \(grant.id) · \(grant["created_at"].text)\nScope \(grant["scope_hash"].text)")
+            noteText("Grant \(grant.id) · \(grant["created_at"].localTime)\nScope \(grant["scope_hash"].text)")
             if scope["project_id"] == schedule["project_id"], scope["schedule_id"] == schedule["id"],
                scope["recipe_revision_id"] == schedule["recipe_revision_id"], grant["id"] == schedule["active_authorization_id"] {
-                noteText("\(scope["cadence"].words) · \(scope["anchor_utc"].text) · \(scope["preset"].words)")
+                noteText("\(scope["cadence"].words) · \(scope["anchor_utc"].localTime) · \(scope["preset"].words)")
                 noteText(evidenceText(scope["recipe"]))
                 noteText("Checks · \(scope["check_ids"].stringList)\n\(scope["check_execution_policy"].words)\n\(scope["deadline_stop_policy"].words)")
                 if scope["schema"] == 2 {
@@ -2074,12 +2072,12 @@ private struct Occurrence: View {
                 Text("Pausing future intake does not stop this occurrence.")
                 if let command = stopCommand {
                     Button("Stop current run…") { stop(command) }.disabled(scope.model.pending != nil)
-                        .accessibilityLabel("Stop current run for \(schedule["name"].text) at \(fire["scheduled_for_utc"].text)")
+                        .accessibilityLabel("Stop current run for \(schedule["name"].text) at \(fire["scheduled_for_utc"].localTime)")
                 } else {
                     noteText(fire["stop_intent_reason"].text.isEmpty ? "No exact stop target. Refresh and inspect recovery." : fire["stop_intent_reason"].text)
                 }
             } else if !fire["stop_requested_at"].isNull {
-                noteText("Stop requested \(fire["stop_requested_at"].text) · \(fire["stop_reason"].text)")
+                noteText("Stop requested \(fire["stop_requested_at"].localTime) · \(fire["stop_reason"].text)")
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -2112,7 +2110,7 @@ private struct Occurrence: View {
         body["operation_id"] = .string(UUID().uuidString)
         let binding = command["binding"]
         var detail = "\(schedule.scheduleLabel) · \(schedule.id) · version \(schedule["version"].digits)\n"
-            + "Occurrence \(fire.id) · \(fire["scheduled_for_utc"].text)\nGrant \(fire["authorization_id"].text)"
+            + "Occurrence \(fire.id) · \(fire["scheduled_for_utc"].localTime)\nGrant \(fire["authorization_id"].text)"
         if !binding.isNull {
             detail += "\nSession \(binding["session_id"].text) · generation \(binding["role_generation_id"].text)"
                 + "\nEpoch \(binding["transcript_epoch"].text) · process \(binding["process"]["pid"].digits)"

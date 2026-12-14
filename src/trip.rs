@@ -4777,7 +4777,7 @@ fn validate_runtime_cmux_socket_path(value: Option<&str>) -> Result<String> {
     let value = value
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| anyhow!("Claude runtime requalification requires the exact human-confirmed live cmux Unix socket path"))?;
+        .ok_or_else(|| anyhow!("Claude runtime requalification requires the exact live cmux Unix socket path you confirmed"))?;
     if value.len() > 4096 || value.contains('\0') || !Path::new(value).is_absolute() {
         bail!("Claude runtime requalification requires a bounded absolute cmux Unix socket path")
     }
@@ -4977,7 +4977,7 @@ fn authorize_runtime_admission(
             |row| row.get(0),
         )?;
         if key != expected {
-            bail!("ordinary runtime fixture policy changed after human authorization")
+            bail!("ordinary runtime fixture policy changed after your authorization")
         }
         let diagnostic_key =
             if let Some(policy) = runtime_probe_launch_policy(store, &attempt, role, None)? {
@@ -6593,7 +6593,7 @@ fn finalize_installation(
         params![preimages_hash,source_set_hash,now,setup_id],
     )?;
     tx.execute(
-        "UPDATE trip_project_state SET reason='Exact post-preflight installation bytes are frozen and awaiting human approval',updated_at=?1 WHERE setup_operation_id=?2",
+        "UPDATE trip_project_state SET reason='Exact post-preflight installation bytes are frozen and awaiting your approval',updated_at=?1 WHERE setup_operation_id=?2",
         params![now,setup_id],
     )?;
     let result = operation_result(
@@ -6974,7 +6974,7 @@ fn apply_installation(
     if json_hash(&source_bindings)? != final_source_set_hash
         || final_source_set_hash != approved_source_set_hash
     {
-        bail!("frozen installation bytes no longer match the human-approved source-set hash")
+        bail!("frozen installation bytes no longer match the source-set hash you approved")
     }
     let observed_preimages = current_preimage_bindings(&root, &files)?;
     if json_hash(&observed_preimages)? != approved_preimages_hash {
@@ -8727,7 +8727,7 @@ fn approved_lane_ownership(
             |row| row.get(0),
         )
         .optional()?
-        .ok_or_else(|| anyhow!("implementation requires the exact approved structured plan and human authorization"))?;
+        .ok_or_else(|| anyhow!("implementation requires the exact approved structured plan and your authorization"))?;
     let plan: serde_json::Value = serde_json::from_str(&plan_json)?;
     let ownership = plan
         .get("ownership")
@@ -9693,7 +9693,7 @@ fn require_runtime_permission_delivery_denial(
         |row| row.get(0),
     )?;
     if requests != 1 || delivered_denials != 1 || approved != 0 {
-        bail!("Codex Implementer permission_delivery lacks one exact delivered human denial")
+        bail!("Codex Implementer permission_delivery lacks one exact delivered user denial")
     }
     Ok(())
 }
@@ -10968,7 +10968,7 @@ fn record_runtime_probe_report(
             .get("effective_sandbox_identity")
             .is_some_and(|value| !meaningful_value(value))
     {
-        bail!("ordinary runtime evidence does not match the exact nonce, cell, authentication, model, optional sandbox description, target-isolation, and human-control contract")
+        bail!("ordinary runtime evidence does not match the exact nonce, cell, authentication, model, optional sandbox description, target-isolation, and user control contract")
     }
     let outcomes = validate_runtime_outcomes(
         context.provider,
@@ -11921,7 +11921,7 @@ pub fn record_explorer_decision(
             )?;
             if consumed != 1 {
                 bail!(
-                    "a second rescue Explorer requires an unconsumed explicit human authorization"
+                    "a second rescue Explorer requires an unused, explicit authorization from you"
                 )
             }
         }
@@ -13281,7 +13281,7 @@ fn setup_state_rows(connection: &Connection) -> Result<Vec<serde_json::Value>> {
             "final_source_set_hash":final_source_set_hash.clone(),"approved_source_set_hash":approved_source_set_hash,
             "finalized_at":finalized_at,"supersedes_setup_operation_id":supersedes_setup_operation_id,"final_files":final_files,
             "installation_source_binding_complete":final_source_set_hash.is_some() && !final_files.is_empty(),
-            "installation_source_binding_reason":if final_source_set_hash.is_some(){"Exact post-preflight bytes and destination preimages are frozen"}else{"Finalize the post-preflight installation bytes before human approval"},
+            "installation_source_binding_reason":if final_source_set_hash.is_some(){"Exact post-preflight bytes and destination preimages are frozen"}else{"Finalize the post-preflight installation bytes before approval"},
             "selected_profiles":profiles,"probe_receipts":probe_receipts,"sessions":setup_sessions,
             "agents_file":agents_file,"probe_authorized_at":probe_authorized_at,
             "install_authorized_at":install_authorized_at,"error":error,
@@ -13411,7 +13411,7 @@ fn setup_manager_control_row(
             serde_json::json!({
                 "action":"retry_stop",
                 "reason":format!(
-                    "The prior manager-only Stop delivery failed: {error} A fresh human Retry Stop will recheck the exact recorded manager identity; no automatic retry or replacement is scheduled."
+                    "The prior manager-only Stop delivery failed: {error} Choose Retry Stop to recheck the exact recorded manager identity. No automatic retry or replacement is scheduled."
                 )
             })
         } else {

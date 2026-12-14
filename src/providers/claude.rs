@@ -947,7 +947,7 @@ pub fn require_native_sandbox(
                 || argument.starts_with("--allow-dangerously-skip-permissions")
         })
     {
-        bail!("Claude launch requires restricted default permission mode and human decision timeout without bypass")
+        bail!("Claude launch requires restricted default permission mode and user decision timeout without bypass")
     }
     let allowed_operations: Vec<String> =
         serde_json::from_value(identity.security_policy["allowed_operations"].clone())?;

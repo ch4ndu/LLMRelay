@@ -1,3 +1,4 @@
+import { localTime } from "../localTime";
 import { useEffect, useRef, useState } from "react";
 import {
   ApiError,
@@ -265,7 +266,7 @@ export function KnowledgeSelector(
                 <>
                   <p>
                     Freshness: {observation?.state.replaceAll("_", " ")}{" "}
-                    · checked {observation?.checked_at}
+                    · checked {localTime(observation?.checked_at)}
                   </p>
                   {observation?.sources_omitted !== undefined && (
                     <p>Freshness details omitted for {observation.sources_omitted} sources.</p>
@@ -659,7 +660,7 @@ export function TaskKnowledgePanel(
             <option value="">Choose the recorded result for this review</option>
             {terminalReports.map((record) => (
               <option key={record.id} value={record.id}>
-                {record.id} · {record.created_at} ·{" "}
+                {record.id} · {localTime(record.created_at)} ·{" "}
                 {record.summary.slice(0, 120)}
               </option>
             ))}

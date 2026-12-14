@@ -1,3 +1,4 @@
+import { localTime } from "../localTime";
 import { ErrorNotice, TechnicalDetails } from "./ErrorNotice";
 import { useRef, useState } from "react";
 import { command, getRestartPreview, operation, operationId } from "../api";
@@ -16,6 +17,7 @@ import {
   roleLabel,
   type Task,
   type TaskAction,
+  workflowLabel,
 } from "../types";
 import { ActivityTimeline } from "./ActivityTimeline";
 import { ApprovalInbox, pendingApprovalCount } from "./ApprovalInbox";
@@ -409,8 +411,8 @@ export function Workspace(
                 <TechnicalDetails>
                   <p>
                     {session.classification.replaceAll("_", " ")} ·{" "}
-                    {session.decision.reason_code} · observed{" "}
-                    {preview.snapshot.captured_at} · process inventory{" "}
+                    {workflowLabel(session.decision.reason_code)} · observed{" "}
+                    {localTime(preview.snapshot.captured_at)} · process inventory{" "}
                     {preview.snapshot.process_inventory} · boot identity{" "}
                     {preview.snapshot.boot_identity}
                   </p>

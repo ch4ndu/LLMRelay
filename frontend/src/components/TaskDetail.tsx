@@ -1,3 +1,4 @@
+import { localTime } from "../localTime";
 import { FindingKnowledgeSource, knowledgeFindingText } from "./TaskReports";
 import { TaskKnowledgePanel } from "./KnowledgeSelector";
 import { SaveKnowledgeSource } from "./Knowledge";
@@ -34,9 +35,11 @@ import {
   type TaskSources,
   type TaskAction,
   type TaskProgress,
+  workflowLabel,
 } from "../types";
 import {
   isSingleAgentTask,
+  ownerLabel,
   projectSetupProblem,
   WorkflowControls,
 } from "./WorkflowControls";
@@ -191,12 +194,6 @@ const activityLabel: Record<TaskProgress["activity"], string> = {
     "An agent is running and producing activity; no newer workflow step is recorded.",
 };
 
-const when = (value: string | null) => {
-  if (!value) return undefined;
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
-};
-
 /** Who the task waits on, since when, and whether anything is advancing. */
 function ProgressFacts({ progress }: { progress: TaskProgress }) {
   return (
@@ -207,7 +204,7 @@ function ProgressFacts({ progress }: { progress: TaskProgress }) {
         {progress.next_operation && (
           <>
             <dt>Next step</dt>
-            <dd>{progress.next_operation}</dd>
+            <dd>{workflowLabel(progress.next_operation)}</dd>
           </>
         )}
         {progress.waiting_since && (
@@ -215,7 +212,7 @@ function ProgressFacts({ progress }: { progress: TaskProgress }) {
             <dt>Waiting since</dt>
             <dd>
               <time dateTime={progress.waiting_since}>
-                {when(progress.waiting_since)}
+                {localTime(progress.waiting_since)}
               </time>
             </dd>
           </>
@@ -225,7 +222,7 @@ function ProgressFacts({ progress }: { progress: TaskProgress }) {
             <dt>Last recorded step</dt>
             <dd>
               <time dateTime={progress.last_meaningful_at}>
-                {when(progress.last_meaningful_at)}
+                {localTime(progress.last_meaningful_at)}
               </time>
             </dd>
           </>
@@ -1707,8 +1704,8 @@ export function TaskDetail(
           {historicalProposals.map((proposal) => (
             <article className="review-row" key={proposal.id}>
               <strong>
-                {String(proposal.payload.source_phase)} →{" "}
-                {String(proposal.payload.phase)}
+                {workflowLabel(String(proposal.payload.source_phase))} →{" "}
+                {workflowLabel(String(proposal.payload.phase))}
               </strong>
               <TechnicalDetails>
                 <pre>{JSON.stringify(proposal.payload, null, 2)}</pre>
@@ -1747,7 +1744,7 @@ export function TaskDetail(
           </div>
         ))}
         <label>
-          Human note<textarea
+          Comment<textarea
             value={commentDraft}
             onChange={(event) => {
               setCommentDraft(event.target.value);
@@ -1778,8 +1775,8 @@ export function TaskDetail(
           Add comment
         </button>
         <p>
-          Comments are human notes. They do not send instructions or approve
-          work.
+          Comments stay on this task. They do not send instructions to agents
+          or approve work.
         </p>
         {activityError && <ErrorNotice error={activityError} />}
         <ActivityTimeline
@@ -1828,8 +1825,7 @@ export function TaskDetail(
           {task.recipe_provenance.schedule_id && (
             <p>
               Created by a schedule for{" "}
-              {new Date(String(task.recipe_provenance.scheduled_for_utc))
-                .toLocaleString()}.
+              {localTime(task.recipe_provenance.scheduled_for_utc)}.
             </p>
           )}
           <p className="hint">
@@ -1843,7 +1839,7 @@ export function TaskDetail(
               {" "}
               · {task.recipe_provenance.family === "single_agent" ? `${(task.recipe_provenance.preset ?? "single_agent").replaceAll("_", " ")} · primary ${task.recipe_provenance.primary_profile_revision_id}${task.recipe_provenance.reviewer_profile_revision_id ? ` · reviewer ${task.recipe_provenance.reviewer_profile_revision_id}` : ""}` : `profile revision ${task.recipe_provenance.profile_revision_id}`}
               {task.recipe_provenance.schedule_id
-                ? ` · schedule ${task.recipe_provenance.schedule_id} at ${task.recipe_provenance.scheduled_for_utc}`
+                ? ` · schedule ${task.recipe_provenance.schedule_id} at ${localTime(task.recipe_provenance.scheduled_for_utc)}`
                 : ""}
             </p>
           </TechnicalDetails>
@@ -2163,9 +2159,9 @@ export function TaskDetail(
               <div>
                 <dt>State</dt>
                 <dd>
-                  {task.lifecycle} · attention {task.attention}
+                  {task.lifecycle} · attention {workflowLabel(task.attention)}
                   {attempt
-                    ? ` · phase ${attempt.phase} · ${attempt.status}`
+                    ? ` · phase ${workflowLabel(attempt.phase)} · ${attempt.status}`
                     : ""}
                 </dd>
               </div>
@@ -2183,20 +2179,20 @@ export function TaskDetail(
               >
                 <strong>
                   {decision.disposition.replaceAll("_", " ")} ·{" "}
-                  {decision.reason_code}
+                  {workflowLabel(decision.reason_code)}
                 </strong>
                 <small>
-                  Owner {decision.ownership.owner} ·{" "}
-                  {decision.ownership.state.replaceAll("_", " ")}
+                  Owner {ownerLabel(decision.ownership.owner)} ·{" "}
+                  {workflowLabel(decision.ownership.state).replaceAll("_", " ")}
                 </small>
                 {decision.prerequisites.map((item, itemIndex) => (
                   <small key={`${item.code}:${itemIndex}`}>
-                    {item.state}: {item.message || item.code}
+                    {item.state}: {item.message || workflowLabel(item.code)}
                   </small>
                 ))}
                 {decision.next_action && (
                   <small>
-                    Next action {decision.next_action.operation}
+                    Next action {workflowLabel(decision.next_action.operation)}
                     {decision.next_action.enabled
                       ? " (available after current revalidation)"
                       : " (unavailable)"}

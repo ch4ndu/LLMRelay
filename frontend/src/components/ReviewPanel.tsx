@@ -1,3 +1,4 @@
+import { localTime } from "../localTime";
 import { ErrorNotice, TechnicalDetails } from "./ErrorNotice";
 import { MarkdownContent } from "./MarkdownContent";
 import { useRef, useState } from "react";
@@ -7,6 +8,7 @@ import {
   operationIntent,
   reuseOperationIdentity,
 } from "../api";
+import { workflowLabel } from "../types";
 import type {
   AcceptanceEvidence,
   ContinuationAction,
@@ -765,10 +767,10 @@ function SingleAgentRunPanel(
             </p>
             <TechnicalDetails>
               <p>
-                Result {result.id} · {result.state} · candidate{" "}
+                Result {result.id} · {workflowLabel(result.state)} · candidate{" "}
                 {result.candidate_hash ?? "not captured yet"} · snapshot{" "}
                 {result.snapshot_id ?? "none"} · check selection revision{" "}
-                {result.selected_check_revision} · submitted {result.created_at}
+                {result.selected_check_revision} · submitted {localTime(result.created_at)}
               </p>
             </TechnicalDetails>
           </div>

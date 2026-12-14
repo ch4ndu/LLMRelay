@@ -1810,7 +1810,7 @@ fn cancel_stale_restart_candidate(
     quiescence: &serde_json::Value,
     now: &str,
 ) -> Result<serde_json::Value> {
-    const CANCELLED_REASON: &str = "explicit human cancellation of a stale skipped restart candidate; no native resume or fresh dispatch was implied";
+    const CANCELLED_REASON: &str = "explicit user cancellation of a stale skipped restart candidate; no native resume or fresh dispatch was implied";
     // Queued, admitting, parked and failed candidates still carry restart
     // authority and keep their own recovery routes.
     if candidate.expected_state != "skipped" {
@@ -3426,7 +3426,7 @@ pub fn execute_with_runtime(
                 }
                 if action == "stop_manager" {
                     if lifecycle == "awaiting_review" {
-                        bail!("awaiting human review preserves final evidence and does not accept manager stop")
+                        bail!("You cannot stop the manager while the task awaits your review. Final evidence is preserved.")
                     }
                     let session: String = transaction.query_row(
                         "SELECT s.id FROM role_settings rs JOIN role_generations rg
@@ -3483,7 +3483,7 @@ pub fn execute_with_runtime(
                     "change_manager_safe_boundary" | "change_manager_interrupt"
                 ) {
                     if lifecycle == "awaiting_review" {
-                        bail!("awaiting human review accepts the requested manager configuration only as a future revision; it does not dispatch, resume, replace, or rerun final review")
+                        bail!("While the task awaits your review, manager settings apply only to future revisions. Saving them does not dispatch, resume, replace, or rerun final review.")
                     }
                     let settings_revision = requested_manager_revision(payload)?;
                     let current_manager = require_manager_replacement_authority(
@@ -3585,7 +3585,7 @@ pub fn execute_with_runtime(
                     )
                 } else if action == "continue_manager" {
                     if lifecycle == "awaiting_review" {
-                        bail!("awaiting human review does not release manager authority or alter the human gate")
+                        bail!("The manager retains authority while the task awaits your review. Your decision is still required.")
                     }
                     let stop_id: String = transaction.query_row(
                         "SELECT id FROM controls WHERE attempt_id=?1 AND kind='manager_stop' AND state='held'
@@ -3707,13 +3707,15 @@ pub fn execute_with_runtime(
                 params![attempt_id, plan_hash], |row| row.get(0),
             )?;
             if !approved_review {
-                bail!("human plan approval requires a finished independent plan-review approval")
+                bail!(
+                    "The independent plan reviewer must approve the plan before you can approve it"
+                )
             }
             let structured_plan: String = transaction.query_row(
                 "SELECT id FROM trip_structured_plans WHERE attempt_id=?1 AND plan_hash=?2
                  AND reviewed_at IS NOT NULL AND approved_at IS NULL",
                 params![attempt_id, plan_hash], |row| row.get(0),
-            ).optional()?.ok_or_else(|| anyhow!("human plan approval requires the exact independently reviewed structured plan"))?;
+            ).optional()?.ok_or_else(|| anyhow!("You can approve only the exact structured plan that was independently reviewed"))?;
             let changed = transaction.execute(
                 "UPDATE attempts SET phase='awaiting_implementation_authorization',plan_approved_at=?1,
                  structured_plan_id=?5,updated_at=?1
@@ -4069,7 +4071,7 @@ pub fn execute_with_runtime(
                         },
                     )
                 }
-                _ => bail!("human review decision must be accept or request_changes"),
+                _ => bail!("review decision must be accept or request_changes"),
             }
         }
         HumanCommand::ReplanMissingChecks {
@@ -4262,11 +4264,11 @@ pub fn execute_with_runtime(
                          AND EXISTS(SELECT 1 FROM snapshots s JOIN attempts a ON a.accepted_snapshot_id=s.id WHERE a.id=?1 AND s.manifest_hash=?2 AND s.complete=1)",
                         params![attempt,current.2],|row|row.get(0))?;
                     if !ready {
-                        bail!("human review requires final approval and exact accepted snapshot")
+                        bail!("Your review requires final approval and the exact accepted snapshot")
                     }
                 }
                 "implementation" => {
-                    bail!("implementation begins only through explicit human plan approval")
+                    bail!("Implementation begins only after you approve the plan")
                 }
                 "checks" => bail!("checks begin only through an authenticated code-review verdict"),
                 _ => bail!("transition is not valid from the current attempt phase"),
@@ -16421,7 +16423,7 @@ fn prepare_next_run_knowledge(
                 candidate_hash: &candidate,
             };
             if request.parent_review_binding_id.is_some() {
-                bail!("Human rework does not name an automatic reviewer binding")
+                bail!("Changes you request cannot include an automatic reviewer binding")
             }
             rework_basis(transaction, &decision)?;
             authorized.unwrap_or(NextRunAuthorization::SingleAgentRework {
@@ -16433,7 +16435,7 @@ fn prepare_next_run_knowledge(
             if family != crate::domain::WorkflowFamily::Trip
                 || request.parent_review_binding_id.is_some()
             {
-                bail!("Select the exact TRIP human-review continuation")
+                bail!("Select the TRIP continuation for your review")
             }
             require_task_state(
                 transaction,

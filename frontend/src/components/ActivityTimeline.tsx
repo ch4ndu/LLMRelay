@@ -1,4 +1,4 @@
-import type { Task } from "../types";
+import { type Task, workflowLabel } from "../types";
 
 const eventLabels: Record<string, string> = {
   "attempt.phase.changed": "Moved to the next step",
@@ -6,7 +6,6 @@ const eventLabels: Record<string, string> = {
   "review.result.applied": "Review result recorded",
   "rework.lineage.created": "Rework requested",
   "control.applied": "Your control was applied",
-  "human.command.applied": "Your change was applied",
   "trip.command.applied": "Your workflow decision was applied",
   "task.profile.activated": "Agent profile activated",
   "session.resume.rejected": "An agent session could not be resumed",
@@ -22,7 +21,7 @@ const eventLabels: Record<string, string> = {
 
 const eventLabel = (code: string) =>
   eventLabels[code] ||
-  code.replaceAll(".", " ").replaceAll("_", " ").replace(/^./, (first) =>
+  workflowLabel(code).replaceAll(".", " ").replaceAll("_", " ").replace(/^./, (first) =>
     first.toUpperCase()
   );
 
@@ -64,7 +63,7 @@ export function ActivityTimeline(
                 <strong>{eventLabel(String(event.event_code || "event"))}</strong>
                 <small>
                   {title ? `${title} · ` : ""}
-                  {String(event.actor_kind || "LLMRelay")}
+                  {workflowLabel(String(event.actor_kind || "LLMRelay"))}
                   {event.attempt_id
                     ? ` · Attempt ${String(event.attempt_id).slice(0, 8)}`
                     : ""}

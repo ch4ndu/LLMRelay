@@ -4,7 +4,7 @@ import SwiftUI
 private extension J {
     var recordedTrue: Bool { flag || number == 1 }
     var recordedFalse: Bool { self == false || number == 0 }
-    var label: String { text.replacingOccurrences(of: "_", with: " ") }
+    var label: String { desktopWords(text) }
     var valueLabel: String { number.map { String($0) } ?? (text.isEmpty ? "Unknown" : text) }
     var revisionValid: Bool { (number ?? -1) >= 0 && number != Int64.max }
     var epoch: String { self["transcript_epoch"].text }
@@ -328,7 +328,7 @@ private struct SessionBrowser: View {
                     } label: {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(verbatim: item.name)
-                            Text(verbatim: "\(item.project["display_name"].text) · \(item.session["updated_at"].text)")
+                            Text(verbatim: "\(item.project["display_name"].text) · \(item.session["updated_at"].localTime)")
                                 .font(.caption).foregroundColor(.secondary)
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -496,10 +496,10 @@ private struct SessionDetail: View {
             Text("No turn acceptance is confirmed for this run. Output alone does not confirm delivery.")
         }
         ForEach(session["unaccepted_inputs"].items, id: \.id) { input in
-            Text(verbatim: "\(input["kind"].label.capitalized) · acceptance unconfirmed since \(input["since"].text). Check output before sending more input.")
+            Text(verbatim: "\(input["kind"].label.capitalized) · acceptance unconfirmed since \(input["since"].localTime). Check output before sending more input.")
         }
         if !report.isNull {
-            Text(verbatim: "Report · \(report["outcome"].label) · \(report["created_at"].text). Verification and acceptance are separate.")
+            Text(verbatim: "Report · \(report["outcome"].label) · \(report["created_at"].localTime). Verification and acceptance are separate.")
         } else if session["status"] == "exited" {
             Text("This run stopped without a recorded report. Inspect its output and the current recovery options.")
         }
@@ -523,7 +523,7 @@ private struct SessionDetail: View {
                     Text(verbatim: "\(name.replacingOccurrences(of: "_", with: " ").capitalized) · partial usage").bold()
                     if usage["status"] == "observed", !count.isNull {
                         Text(verbatim: "\(count["total_tokens"].valueLabel) tokens · input \(count["input_tokens"].valueLabel) including cached \(count["cached_input_tokens"].valueLabel) · cache writes \(count["cache_write_input_tokens"].valueLabel) · output \(count["output_tokens"].valueLabel) including reasoning \(count["reasoning_output_tokens"].valueLabel)")
-                        Text(verbatim: "\(usage["observed_responses"].valueLabel) observed responses · \(usage["source"].text) · \(usage["last_observed_at"].text)")
+                        Text(verbatim: "\(usage["observed_responses"].valueLabel) observed responses · \(usage["source"].text) · \(usage["last_observed_at"].localTime)")
                     } else {
                         Text(verbatim: "Usage unavailable. " + usage["reason"].text)
                     }
@@ -553,7 +553,7 @@ private struct SessionDetail: View {
                 case "task_accepted": startup = "AGY started a model invocation with the released task."
                 case "native_turn_error": startup = "AGY reported a turn error. Check output and review provider limits before continuing."
                 case "conversation_mismatch": startup = "The conversation, workspace or model did not match. Inspect the terminal."
-                case "exited_before_task_release": startup = "AGY exited before task release."
+                case "exited_before_task_release": startup = "AGY exited before receiving the task. Check the recovery options in LLMRelay. Resuming directly in the CLI cannot reconnect this run."
                 case "exited_after_task_release": startup = "AGY exited after task release."
                 case "session_unattached": startup = "No live attachment is confirmed. Inspect recorded output."
                 case "stopping": startup = "Waiting for AGY to exit."
@@ -571,7 +571,7 @@ private struct SessionDetail: View {
         let binding = prompt["dismissal"]
         let dismissed = prompt["dismissed"].flag
         Text(verbatim: dismissed ? "Notice dismissed. The native prompt status is unknown." :
-                "Terminal notice · \(prompt["kind"].label) · \(prompt["observed_at"].text)").bold()
+                "Terminal notice · \(prompt["kind"].label) · \(prompt["observed_at"].localTime)").bold()
         Text("Inspect the prompt in cmux. Take keyboard control to answer there, then release it. Inbox and workflow approvals stay separate.")
         if !dismissed && binding.identifiesRun(session) && binding.containsText("displayed_boundary_hook_event_id")
             && binding["accepted_hook_event_id"] == session["native_turn"]["accepted_hook_event_id"] {
@@ -709,7 +709,7 @@ private struct TerminalAccess: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text(verbatim: status.explanation)
                 if !session["input_control"].isNull {
-                    Text("A human holds input. Automatic progress can wait until control is released.").bold()
+                    Text("Keyboard control is active. Release it to let automation continue.").bold()
                 }
                 HStack {
                     if status == .unknown {
@@ -1099,7 +1099,7 @@ private struct SessionFailures: View {
             Text(verbatim: "Provider error · \(failure["kind"].label)").bold()
             Text("Inspect the output and any completed work before continuing. This notice triggers no retry or model change.")
             DisclosureGroup("Provider details") {
-                Text(verbatim: "\(failure["provider_error"].text)\n\(failure["details"].text)\n\(failure["observed_at"].text) · \(failure["hook_event_id"].text)")
+                Text(verbatim: "\(failure["provider_error"].text)\n\(failure["details"].text)\n\(failure["observed_at"].localTime) · \(failure["hook_event_id"].text)")
                     .textSelection(.enabled)
             }
         }
@@ -1139,7 +1139,7 @@ private struct SessionFailures: View {
                     Text(verbatim: "Provider hold · \(hold["cause"].text)").bold()
                     Text(verbatim: hold["remedy"].text)
                     if hold.containsText("expires_at") {
-                        Text(verbatim: "LLMRelay cooldown until \(hold["expires_at"].text). The provider may use a different reset time.")
+                        Text(verbatim: "LLMRelay cooldown until \(hold["expires_at"].localTime). The provider may use a different reset time.")
                     }
                     Text("Existing changes and reports are retained. Releasing this hold sends no input and starts no session.")
                     if session.stopped && hold.identifiesRun(session) && hold.containsText("id")
@@ -1149,7 +1149,7 @@ private struct SessionFailures: View {
                         Text("Release requires a matching hold and a confirmed exit of the process group.")
                     }
                     DisclosureGroup("Hold details") {
-                        Text(verbatim: "\(hold.id) · \(hold["created_at"].text) · \(hold["attribution"].label)\n\(hold["source"].label) \(hold["failure_hook_event_id"].text)\(hold["history_observation_id"].text)")
+                        Text(verbatim: "\(hold.id) · \(hold["created_at"].localTime) · \(hold["attribution"].label)\n\(hold["source"].label) \(hold["failure_hook_event_id"].text)\(hold["history_observation_id"].text)")
                             .textSelection(.enabled)
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
@@ -1459,7 +1459,7 @@ private struct CheckpointSwitch: View {
 
     var body: some View {
         ForEach(intents, id: \.id) { intent in
-            Text(verbatim: "Checkpoint switch · \(intent["state"].label) · settings revision \(intent["requested_settings_revision"].valueLabel) · \(intent["updated_at"].text)")
+            Text(verbatim: "Checkpoint switch · \(intent["state"].label) · settings revision \(intent["requested_settings_revision"].valueLabel) · \(intent["updated_at"].localTime)")
         }
         if let kind {
             let config = requested["config"]
@@ -1476,7 +1476,7 @@ private struct CheckpointSwitch: View {
                         Picker("Checkpoint", selection: $snapshotID) {
                             Text("Choose a checkpoint").tag("")
                             ForEach(rows, id: \.id) { row in
-                                Text(verbatim: "\(row["created_at"].text) · \(row["manifest_hash"].text)").tag(row.id)
+                                Text(verbatim: "\(row["created_at"].localTime) · \(row["manifest_hash"].text)").tag(row.id)
                             }
                         }
                         if let selected {
@@ -1706,7 +1706,7 @@ private struct PermissionInbox: View {
             Text(verbatim: rule["display_family"].text).bold()
             Text(verbatim: description)
             Text(verbatim: boundary).textSelection(.enabled)
-            Text(verbatim: "Used \(rule["use_count"].valueLabel) times · created \(rule["created_at"].text) · last used \(rule["last_used_at"].valueLabel)")
+            Text(verbatim: "Used \(rule["use_count"].valueLabel) times · created \(rule["created_at"].localTime) · last used \(rule["last_used_at"].isNull ? "Never" : rule["last_used_at"].localTime)")
             Text(verbatim: "Rule \(rule.id) · revision \(rule["revision"].valueLabel)").font(.caption).textSelection(.enabled)
             if rule["revoked_at"].isNull {
                 Button("Revoke rule…") {
@@ -1720,7 +1720,7 @@ private struct PermissionInbox: View {
                     }
                 }.disabled(!rule.containsText("id", "project_id", "display_family") || !rule["revision"].revisionValid)
             } else {
-                Text(verbatim: "Revoked \(rule["revoked_at"].text)")
+                Text(verbatim: "Revoked \(rule["revoked_at"].localTime)")
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -1769,7 +1769,7 @@ private struct PermissionCard: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text(verbatim: subject).font(.headline)
                 Text(verbatim: "\(request["tool_name"].text) · \(request["state"].label) · revision \(request["revision"].valueLabel)")
-                Text(verbatim: "Requested \(request["created_at"].text) · deadline \(request["deadline_at"].text)").font(.callout)
+                Text(verbatim: "Requested \(request["created_at"].localTime) · deadline \(request["deadline_at"].localTime)").font(.callout)
                 if request.containsText("command_display") {
                     Text(verbatim: request["command_display"].text).font(.body.monospaced()).textSelection(.enabled)
                 }
@@ -1798,10 +1798,10 @@ private struct PermissionCard: View {
     @ViewBuilder private var audit: some View {
         let native = request["native_resolution"]
         if !native.isNull {
-            Text(verbatim: "Answered in the agent · \(native["kind"].label) · \(native["observed_at"].text)")
+            Text(verbatim: "Answered in the agent · \(native["kind"].label) · \(native["observed_at"].localTime)")
         }
         if request.containsText("decision_kind") {
-            Text(verbatim: "Decision · \(request["decision_kind"].label) · \(request["decision_actor"].text) · \(request["decided_at"].text)")
+            Text(verbatim: "Decision · \(request["decision_kind"].label) · \(request["decision_actor"].label) · \(request["decided_at"].localTime)")
         }
         switch request["delivery_state"].text {
         case "not_reserved": Text("No response reserved.")
@@ -1817,8 +1817,10 @@ private struct PermissionCard: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(verbatim: context)
                 if !native.isNull { Text(verbatim: "Tool call \(native["tool_use_id"].text) · hook \(native["hook_event_id"].text)") }
-                Text(verbatim: "Decision reason · \(request["decision_reason"].valueLabel)\nMatching rule · \(request["matching_rule_id"].valueLabel)")
-                Text(verbatim: "Reservation · \(request["reserved_behavior"].text) \(request["delivery_reserved_at"].text)\nDelivery · \(request["delivery_state"].label) \(request["delivered_at"].text)\(request["delivery_unknown_at"].text)\n\(request["delivery_reason"].text)")
+                let reason = request["decision_reason"] == "matched active human-created command-family rule"
+                    ? "Matched a user-created command-family rule" : request["decision_reason"].valueLabel
+                Text(verbatim: "Decision reason · \(reason)\nMatching rule · \(request["matching_rule_id"].valueLabel)")
+                Text(verbatim: "Reservation · \(request["reserved_behavior"].text) \(request["delivery_reserved_at"].localTime)\nDelivery · \(request["delivery_state"].label) \(request["delivered_at"].localTime)\(request["delivery_unknown_at"].localTime)\n\(request["delivery_reason"].text)")
             }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
         }.font(.callout)
     }

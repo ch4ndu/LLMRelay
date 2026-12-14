@@ -169,10 +169,7 @@ struct AttachArgs {
     data_dir: Option<PathBuf>,
     #[arg(long)]
     session: String,
-    #[arg(
-        long,
-        help = "Explicitly revoke the active human input lease and take control"
-    )]
+    #[arg(long, help = "Revoke the current keyboard lease and take control")]
     takeover: bool,
     #[arg(
         long,
@@ -2288,7 +2285,7 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
         attachment_notice("attached read-only; output remains connected without an input lease. Ctrl-] detaches, and dashboard Take keyboard control opens a separate explicit control attachment");
     } else {
         attachment_notice(
-            "attached view-only because another human owns input; rerun with --takeover to take control",
+            "Attached in view-only mode because another terminal has keyboard control. Rerun with --takeover to take control.",
         );
     }
 

@@ -1,3 +1,4 @@
+import { localTime } from "../localTime";
 import { ErrorNotice, TechnicalDetails } from "./ErrorNotice";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { diagnostics, diagnosticsRuntimeBindings } from "../api";
@@ -9,7 +10,7 @@ import type {
   Project,
   TripSetupState,
 } from "../types";
-import { roleLabel } from "../types";
+import { roleLabel, workflowLabel } from "../types";
 import { CompatibilityDetails } from "./RoleSettings";
 
 const providerName = (provider?: string) =>
@@ -261,12 +262,12 @@ export function DiagnosticsPanel(
           const summary = eventSummary(event);
           return (
             <article key={index}>
-              <time>{String(event.timestamp || event.created_at || "")}</time>
+              <time>{localTime(String(event.timestamp || event.created_at || ""), "")}</time>
               <strong>{summary.title}</strong>
               {summary.impact && <p>{summary.impact}</p>}
               <TechnicalDetails>
                 <pre>
-                  {String(event.event_code || event.code || "event")}
+                  {workflowLabel(String(event.event_code || event.code || "event"))}
                   {"\n"}
                   {JSON.stringify(event.detail || event, null, 2)}
                 </pre>
@@ -298,7 +299,7 @@ export function DiagnosticsPanel(
               {providerName(item.provider)} · {roleLabel(item.role)} ·{" "}
               Historical evidence · {verificationLabel(item.status)}
             </strong>
-            {item.checked_at && <p>Recorded <time>{item.checked_at}</time></p>}
+            {item.checked_at && <p>Recorded <time>{localTime(item.checked_at)}</time></p>}
             <CompatibilityDetails
               compatibility={item.compatibility}
               verification={item.status === "supported" ? "saved_record" : undefined}

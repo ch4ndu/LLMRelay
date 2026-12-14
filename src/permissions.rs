@@ -519,7 +519,7 @@ pub fn begin_actor_request(
         )
     } else if raw_bytes.len() > MAX_INPUT_BYTES {
         Some(
-            "Provider input exceeded 64 KiB and could not be fully represented for human review"
+            "Provider input exceeded 64 KiB and could not be displayed in full for review"
                 .to_owned(),
         )
     } else if let Err(error) = validate_exact_action(context.provider, &tool_name, &raw_input) {
@@ -596,7 +596,10 @@ pub fn begin_actor_request(
         && !role_protocol_action
         && context.actor == crate::domain::ExecutionActor::SINGLE_AGENT_KEY
     {
-        Some("This Single agent is not bound to the workspace-writer policy, so it cannot receive a human-granted action permission".to_owned())
+        Some(
+            "This Single agent needs the workspace-writer policy before you can approve an action"
+                .to_owned(),
+        )
     } else if !context.writer && !role_protocol_action {
         Some("Read-only roles may receive Approve once only for their exact Claude role report or paged context command".to_owned())
     } else if let Some(error) = context_error {
@@ -747,7 +750,7 @@ pub fn begin_actor_request(
             if let Some(rule_id) = matching_rule(&transaction, context, request_context, candidate)?
             {
                 transaction.execute(
-                    "UPDATE permission_requests SET state='approved_rule',decision_kind='matching_rule',matching_rule_id=?1,decision_actor='human_rule',decision_reason='matched active human-created command-family rule',decided_at=?2,revision=revision+1,updated_at=?2 WHERE id=?3 AND state='pending'",
+                    "UPDATE permission_requests SET state='approved_rule',decision_kind='matching_rule',matching_rule_id=?1,decision_actor='human_rule',decision_reason='matched an active command-family rule you created',decided_at=?2,revision=revision+1,updated_at=?2 WHERE id=?3 AND state='pending'",
                     params![rule_id,now.to_rfc3339(),request_id],
                 )?;
                 transaction.execute(

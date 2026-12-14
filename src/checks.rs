@@ -2014,7 +2014,7 @@ impl CheckService {
             let selected = selected
                 .ok_or_else(|| anyhow!("Scheduled checks require exact selected authority"))?;
             let SelectedCheckAuthority::SingleAgent(authorization) = &selected.authority else {
-                bail!("Scheduled checks require the run's exact human authorization")
+                bail!("Scheduled checks require your approval for this specific run")
             };
             let current =
                 single_agent_check_identity(&connection, &limit.attempt, &selected.check_id)?
@@ -2036,7 +2036,7 @@ impl CheckService {
                 || current.command_hash != selected.exact_command_hash
                 || current.scope_hash != selected.scope_hash
             {
-                bail!("Scheduled check command, candidate or human authorization changed before spawn")
+                bail!("The scheduled check command, candidate, or your authorization changed before launch")
             }
             limit.require_runtime()?;
             if Instant::now() >= limit.command_deadline {

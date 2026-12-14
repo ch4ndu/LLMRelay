@@ -1,3 +1,4 @@
+import { localTime } from "../localTime";
 import { isWorkflowProvider } from "../types";
 import { ErrorNotice } from "./ErrorNotice";
 import { useEffect, useRef, useState } from "react";
@@ -22,8 +23,6 @@ const blankRoles = (): Record<Role, RoleConfig> =>
       role,
     ) => [role, { provider: "codex", model: "", effort: "medium" }]),
   ) as Record<Role, RoleConfig>;
-const utcLabel = (value: string | null) =>
-  value ? `${value} UTC · ${new Date(value).toLocaleString()}` : "Not armed";
 type ProfileDraft = {
   id?: string;
   version?: number;
@@ -864,33 +863,33 @@ export function Recipes({ state, project, onChanged, onOpenTask }: {
               </p>
               <p>
                 Template version {item.recipe_revision_id} · Anchor{" "}
-                {utcLabel(item.anchor_utc)} · Next{" "}
-                {utcLabel(item.next_fire_utc)}
+                {localTime(item.anchor_utc, "Not armed")} · Next{" "}
+                {localTime(item.next_fire_utc, "Not armed")}
               </p>
               {item.last_fire && (
                 <p>
                   Last {item.last_fire.outcome.replaceAll("_", " ")} at{" "}
-                  {item.last_fire.scheduled_for_utc}
+                  {localTime(item.last_fire.scheduled_for_utc)}
                   {item.last_fire.task_id &&
                     ` · task ${item.last_fire.task_id}`}
                   {item.last_fire.reason && ` · ${item.last_fire.reason}`}
                   {item.last_fire.missed_count > 0 &&
-                    ` · ${item.last_fire.missed_count} missed (${item.last_fire.missed_first_utc} to ${item.last_fire.missed_last_utc})`}
+                    ` · ${item.last_fire.missed_count} missed (${localTime(item.last_fire.missed_first_utc)} to ${localTime(item.last_fire.missed_last_utc)})`}
                 </p>
               )}
               {(item.mode === "run_authorized_research" || item.mode === "run_authorized_recipe") && <p className="warning">Automatic execution is retired. This schedule and its grants are retained as history.</p>}
               <p>{item.mode === "run_authorized_research" ? "Run authorized research" : item.mode === "run_authorized_recipe" ? item.recipe_preset === "build_and_review" ? "Run authorized Build and review" : "Run authorized Single agent" : "Create draft"}</p>
               {item.authorization && <section aria-label="Historical schedule grant">
                 <p>Historical grant: {item.authorization.remaining_occurrences} occurrences remaining · {item.authorization.reserved_occurrences} reserved of {item.authorization.max_occurrences}.</p>
-                <p>At most {item.authorization.max_invocations_per_occurrence} invocations per occurrence · runtime {item.authorization.max_runtime_seconds} seconds · start window {item.authorization.start_window_seconds} seconds. Permission and human waits count toward runtime.</p>
+                <p>At most {item.authorization.max_invocations_per_occurrence} invocations per occurrence · runtime {item.authorization.max_runtime_seconds} seconds · start window {item.authorization.start_window_seconds} seconds. Time spent waiting for permissions or your input counts toward runtime.</p>
                 {(item.authorization.revoked_at || item.authorization.restore_invalidated_at) && <p className="warning">This grant is revoked or invalidated. Automatic execution has been retired.</p>}
                 <details><summary>Grant scope and pins</summary><pre>{JSON.stringify(item.authorization, null, 2)}</pre></details>
               </section>}
               {!!item.occurrences?.length && <section aria-label="Schedule occurrence history">
                 <h4>Occurrence history</h4>
                 <ol>{item.occurrences.map((occurrence) => <li key={occurrence.id}>
-                  <p>{utcLabel(occurrence.scheduled_for_utc)} · {occurrence.outcome.replaceAll("_", " ")} · {occurrence.invocations_spent} invocations spent · {occurrence.allowance_reserved ? "Occurrence allowance reserved" : "No occurrence allowance reserved"}</p>
-                  <p>Runtime deadline: {utcLabel(occurrence.runtime_deadline_utc)}</p>
+                  <p>{localTime(occurrence.scheduled_for_utc, "Not armed")} · {occurrence.outcome.replaceAll("_", " ")} · {occurrence.invocations_spent} invocations spent · {occurrence.allowance_reserved ? "Occurrence allowance reserved" : "No occurrence allowance reserved"}</p>
+                  <p>Runtime deadline: {localTime(occurrence.runtime_deadline_utc, "Not armed")}</p>
                   {occurrence.reason && <ErrorNotice error={occurrence.reason} />}
                   {occurrence.task_id && <button onClick={() => onOpenTask(occurrence.task_id!)}>Open occurrence task</button>}
                   {occurrence.attempt_id && <p>Recorded attempt: {occurrence.attempt_id}</p>}
@@ -1005,7 +1004,7 @@ export function Recipes({ state, project, onChanged, onOpenTask }: {
         </label>
         {schedule.anchorUtc && (
           <p className="hint">
-            Browser local: {new Date(schedule.anchorUtc).toLocaleString()}
+            Browser local: {localTime(schedule.anchorUtc)}
           </p>
         )}
         <div className="button-row">

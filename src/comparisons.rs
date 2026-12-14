@@ -2019,10 +2019,10 @@ pub fn workflow_comparisons(
         groups:Vec::new(),selection:query.clone(),total_selected_units:units.len(),displayed_group_units:0,
         cohort:query.cohort,
         date_basis:match query.cohort {ComparisonCohort::Task=>"tasks.created_at UTC",ComparisonCohort::Run=>"attempts.created_at UTC"}.into(),
-        outcome_scope:"Each selected task or run counts once; execution filters retain the whole unit and its mixed attribution. Acceptance requires persisted human evidence.".into(),
+        outcome_scope:"Each selected task or run counts once; execution filters retain the whole unit and its mixed attribution. Acceptance requires a recorded decision from you.".into(),
         usage_scope:"Lifetime response observations for matching sessions only; session creation is the date basis of the separate existing session-usage view. Cached input and reasoning are subsets.".into(),
-        timing_scope:"Observed process intervals, including overlapping processes, are distinct from task elapsed time and CPU time. Start/end observation latency is unmeasured. Task elapsed requires first-start coverage across all runs and exact human acceptance. Run interval samples include every contributing run; known partial sums have separate epoch coverage.".into(),
-        wait_scope:"Recorded recovery intervals only; this does not account for all human, queue or other wait time.".into(),
+        timing_scope:"Observed process intervals, including overlapping processes, are distinct from task elapsed time and CPU time. Start/end observation latency is unmeasured. Task elapsed requires first-start coverage across all runs and your acceptance of the exact result. Run interval samples include every contributing run; known partial sums have separate epoch coverage.".into(),
+        wait_scope:"Only recorded recovery intervals are included. Queue time, time awaiting decisions, and other delays may be missing.".into(),
         snapshot,next_cursor:None,
     };
     let mut reads = ComparisonReads::new(&transaction);

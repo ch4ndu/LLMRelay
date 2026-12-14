@@ -1,3 +1,4 @@
+import { localTime } from "../localTime";
 import { ErrorNotice, TechnicalDetails } from "./ErrorNotice";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getModelCatalog } from "../api";
@@ -150,7 +151,7 @@ export function ModelSelector(
       )}
       {catalog?.state === "available" && (
         <small className="hint">
-          Local Codex metadata fetched {catalog.fetched_at || "at an unknown time"}
+          Local Codex metadata fetched {localTime(catalog.fetched_at, "at an unknown time")}
           {catalog.stale ? " and is stale" : ""}. Suggestions are advisory;
           they do not establish account eligibility, capability evidence, or
           provider-launch authority.

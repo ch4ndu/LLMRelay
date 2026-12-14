@@ -53,7 +53,7 @@ struct ProvidersView: View {
 
 private extension String {
     var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
-    var readable: String { isEmpty ? "Unknown" : replacingOccurrences(of: "_", with: " ").capitalized }
+    var readable: String { isEmpty ? "Unknown" : desktopWords(self).capitalized }
     var providerWord: Bool {
         !isEmpty && utf8.count <= 128 && !hasPrefix("-") &&
             utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) ||
@@ -263,7 +263,7 @@ private struct WriterSetup: View {
             Picker("Use for admission", selection: $configID) {
                 if config.isNull { Text("Choose a revision").tag(configID) }
                 ForEach(scope.configs, id: \.id) { item in
-                    Text(verbatim: "Revision \(countText(item["revision"])) · \(item["approved_at"].text)" +
+                    Text(verbatim: "Revision \(countText(item["revision"])) · \(item["approved_at"].localTime)" +
                          (item.id == scope.latest.id ? " · latest" : "")).tag(item.id)
                 }
             }
@@ -829,7 +829,7 @@ private struct ModelFields: View {
         if !lookup.failure.isEmpty { Text(verbatim: lookup.failure) }
         if catalog["state"] == "available" {
             let freshness = catalog["stale"] == true ? "Stale" : catalog["stale"] == false ? "Cached" : "Freshness unknown"
-            facts("\(freshness) · \(catalog["fetched_at"].text). Suggestions do not confirm model access or change the effort.")
+            facts("\(freshness) · \(catalog["fetched_at"].localTime). Suggestions do not confirm model access or change the effort.")
             if let alias = entries.first(where: {
                 !$0["display_name"].text.isEmpty && $0["display_name"].text.caseInsensitiveCompare(choice.model.trimmed) == .orderedSame &&
                     $0["slug"].text != choice.model.trimmed
@@ -913,7 +913,7 @@ private struct AdmissionPanel: View {
             case "pending":
                 pending(task)
             case "activated":
-                facts("Activated \(admission["activated_at"].text). Queue task checks the selected configuration and checkout. A different executable, account or policy can require fresh evidence.")
+                facts("Activated \(admission["activated_at"].localTime). Queue task checks the selected configuration and checkout. A different executable, account or policy can require fresh evidence.")
                 HStack {
                     Button("Choose settings in Tickets") { model.navigate(.tickets) }
                     prepare
@@ -922,7 +922,7 @@ private struct AdmissionPanel: View {
                 Text("The admission state is unknown. Refresh before continuing.")
             }
             DisclosureGroup("Admission details") {
-                facts("Admission \(admission.id) · updated \(admission["updated_at"].text)\n" + bindingDetails)
+                facts("Admission \(admission.id) · updated \(admission["updated_at"].localTime)\n" + bindingDetails)
             }
         }
     }
@@ -947,7 +947,7 @@ private struct AdmissionPanel: View {
                 model.openOverview(.decisions, revision: scope.revision, project: scope.project.id, task: task.id)
             }
         }
-        if !run["stage_reason"].text.isEmpty { facts(run["stage_reason"].text) }
+        if admission["state"] != "activated", !run["stage_reason"].text.isEmpty { facts(run["stage_reason"].text) }
         if let evidence = model.state["capabilities"].items.first(where: {
             let proof = $0["proof"]
             return $0["provider"] == writer["provider"] && $0["role"] == "single_agent" &&
@@ -955,7 +955,7 @@ private struct AdmissionPanel: View {
                 proof["probe_task_id"].text == task.id && !run["attempt_id"].text.isEmpty &&
                 proof["attempt_id"] == run["attempt_id"]
         }) {
-            facts("Recorded writer evidence · \(evidence["status"].text.readable) · \(evidence["version"].text) · \(evidence["checked_at"].text). Current account access is checked separately.")
+            facts("Recorded writer evidence · \(evidence["status"].text.readable) · \(evidence["version"].text) · \(evidence["checked_at"].localTime). Current account access is checked separately.")
         }
     }
 
@@ -1287,10 +1287,8 @@ private struct AgyInspection: View {
         let percent = fraction > 0 && fraction < 0.01 ? "less than 1%" : "\(Int(fraction * 100))%"
         var line = "Gemini \(window == "5h" ? "5-hour" : "weekly") quota remaining · \(percent)"
         if let reset = item.fields["reset_time"] {
-            let parser = ISO8601DateFormatter()
-            if reset.text.contains(".") { parser.formatOptions.insert(.withFractionalSeconds) }
-            guard let date = parser.date(from: reset.text) else { return nil }
-            line += " · resets " + date.formatted(date: .abbreviated, time: .shortened)
+            guard reset.timestampDate != nil else { return nil }
+            line += " · resets " + reset.localTime
         } else {
             line += " · reset time unknown"
         }
@@ -1365,7 +1363,7 @@ private struct ValidationHistory: View {
                 let version = proof["executable_version"].text
                 let account = proof["account_identity"].text.isEmpty ? "Account unknown" : "Account recorded"
                 Text(verbatim: modelSummary(proof)).bold()
-                facts("Observed \(proof["observed_at"].text) · \(version.isEmpty ? "Version unknown" : version) · \(account) · \(expiry(proof))")
+                facts("Observed \(proof["observed_at"].localTime) · \(version.isEmpty ? "Version unknown" : version) · \(account) · \(expiry(proof))")
             }
         }
     }
@@ -1376,8 +1374,8 @@ private struct ValidationHistory: View {
 
     private func expiry(_ proof: J) -> String {
         guard !proof["expires_at"].text.isEmpty else { return "Expiry unknown" }
-        if proof["expired"] == true { return "Expired \(proof["expires_at"].text)" }
-        if proof["expired"] == false { return "Recorded expiry \(proof["expires_at"].text)" }
+        if proof["expired"] == true { return "Expired \(proof["expires_at"].localTime)" }
+        if proof["expired"] == false { return "Recorded expiry \(proof["expires_at"].localTime)" }
         return "Expiry unknown"
     }
 }
@@ -1401,7 +1399,7 @@ private struct ValidationBatch: View {
         let item = batch
         GroupBox {
             VStack(alignment: .leading, spacing: 8) {
-                Text(verbatim: "\(item["state"].text.readable) · \(item["created_at"].text)").font(.headline)
+                Text(verbatim: "\(item["state"].text.readable) · \(item["created_at"].localTime)").font(.headline)
                 facts(item["model_calls_authorized"].flag ?
                     "Original limit · \(countText(item["max_model_calls"])) new sessions" : "No new sessions authorized")
                 ForEach(item["checks"].items, id: \.id) { check in
@@ -1425,7 +1423,7 @@ private struct ValidationBatch: View {
                 }
                 if !lookup.failure.isEmpty { Text(verbatim: lookup.failure) }
                 DisclosureGroup("Batch details") {
-                    facts("Batch \(item.id)\nRequest \(item["operation_id"].text)\nUpdated \(item["updated_at"].text)")
+                    facts("Batch \(item.id)\nRequest \(item["operation_id"].text)\nUpdated \(item["updated_at"].localTime)")
                 }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
         }.onDisappear { lookup.reset() }
@@ -1445,7 +1443,7 @@ private struct ValidationBatch: View {
         default: EmptyView()
         }
         if !check["proof_expires_at"].text.isEmpty {
-            facts("Observed \(check["proof_observed_at"].text) · recorded expiry \(check["proof_expires_at"].text)")
+            facts("Observed \(check["proof_observed_at"].localTime) · recorded expiry \(check["proof_expires_at"].localTime)")
         }
         if !check["reason"].text.isEmpty {
             DisclosureGroup("Check details") { facts(check["reason"].text) }
@@ -1459,7 +1457,7 @@ private struct ValidationBatch: View {
             return
         }
         let body: J = ["kind": "provider_validation_cancel", "batch_id": item["id"]]
-        let detail = "Request a stop for unfinished checks from \(item["created_at"].text). A running session may continue until exit is confirmed.\n\nBatch \(item.id)\nOriginal request \(item["operation_id"].text)"
+        let detail = "Request a stop for unfinished checks from \(item["created_at"].localTime). A running session may continue until exit is confirmed.\n\nBatch \(item.id)\nOriginal request \(item["operation_id"].text)"
         model.submit("/api/operation", body: body, confirm: "Cancel remaining checks", detail: detail) { response in
             let result = response["result"]
             guard result.id == item.id, result["operation_id"] == item["operation_id"] else {
