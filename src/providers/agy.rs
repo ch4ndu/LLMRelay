@@ -35,7 +35,6 @@ pub(crate) enum Installation {
 pub(crate) enum Runtime {
     ManagedSignInBlockedInQualification,
     InteractiveRoleToolsObserved,
-    InteractiveCandidate,
     Unqualified,
 }
 
@@ -52,9 +51,7 @@ pub(crate) fn inspect() -> Installation {
     let mut installation = inspect_command(Command::new("agy"));
     if let Installation::Installed {
         runtime:
-            Runtime::ManagedSignInBlockedInQualification
-            | Runtime::InteractiveRoleToolsObserved
-            | Runtime::InteractiveCandidate,
+            Runtime::ManagedSignInBlockedInQualification | Runtime::InteractiveRoleToolsObserved,
         sign_in,
         gemini_quota,
         version,
@@ -158,8 +155,7 @@ fn inspect_command(mut command: Command) -> Installation {
     }
     let runtime = match (cfg!(target_os = "macos"), version) {
         (true, "1.5.20") => Runtime::ManagedSignInBlockedInQualification,
-        (true, INTERACTIVE_VERSION) => Runtime::InteractiveRoleToolsObserved,
-        (true, v) if supports_interactive(v) => Runtime::InteractiveCandidate,
+        (true, INTERACTIVE_VERSION | "1.5.30") => Runtime::InteractiveRoleToolsObserved,
         _ => Runtime::Unqualified,
     };
     Installation::Installed {
@@ -596,7 +592,7 @@ mod tests {
         for (version, runtime) in [
             ("1.5.20", Runtime::ManagedSignInBlockedInQualification),
             ("1.5.25", Runtime::InteractiveRoleToolsObserved),
-            ("1.5.30", Runtime::InteractiveCandidate),
+            ("1.5.30", Runtime::InteractiveRoleToolsObserved),
             ("1.5.31", Runtime::Unqualified),
         ] {
             assert_eq!(

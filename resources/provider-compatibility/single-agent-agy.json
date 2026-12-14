@@ -2,7 +2,7 @@
   "schema": 1,
   "provider": "agy",
   "pack_id": "llmrelay-agy-policies",
-  "pack_revision": "3",
+  "pack_revision": "4",
   "description": "Antigravity isolated Single agent writer.",
   "selectors": [
     {
@@ -53,8 +53,8 @@
             "single_agent_capability_proof"
           ],
           "qualification": {
-            "state": "unqualified",
-            "reason": "AGY 1.5.30 needs reviewed fresh and retained writer evidence before Single agent writing is available."
+            "state": "qualified",
+            "evidence_reference": "docs/provider-qualification-20261011.md#antigravity-1530-single-agent-writer"
           }
         }
       ]

@@ -30,7 +30,7 @@ export function AgyInstallationCheck() {
   return (
     <section aria-label="Google Antigravity">
       <h3>Google Antigravity (AGY)</h3>
-      <p>Check the installed CLI version and, on supported versions, whether AGY can use its saved CLI sign-in. AGY 1.5.30 also reports Gemini quota when available. You can save AGY role profiles. Each TRIP worktree role requires a published project verification. For a Single agent writer, use AGY 1.5.25 with gemini-4-neon-high, high effort and an isolated worktree. Verify and activate that profile in the project.</p>
+      <p>Check the installed CLI version and, on supported versions, whether AGY can use its saved CLI sign-in. AGY 1.5.30 also reports Gemini quota when available. You can save AGY role profiles. Each TRIP worktree role requires a published project verification. For a Single agent writer, use AGY 1.5.25 or 1.5.30 with gemini-4-neon-high, high effort and an isolated worktree. Verify and activate that profile in the project.</p>
       <button type="button" disabled={checking} onClick={() => void inspect()}>
         {checking ? "Checking AGY…" : "Check AGY status"}
       </button>

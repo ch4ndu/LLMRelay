@@ -486,7 +486,12 @@ private struct SessionDetail: View {
             Text("The process started. Readiness is unconfirmed. Inspect startup in cmux and review any folder or hook trust request there.")
         }
         if turn.containsText("accepted_hook_event_id", "accepted_at") {
-            Text(verbatim: "Latest confirmed turn accepted at \(turn["accepted_at"].text)")
+            Text(verbatim: "Latest confirmed turn accepted at \(turn["accepted_at"].localTime)")
+        } else if session["provider"] == "agy" && !session.epoch.isEmpty {
+            // AGY records delivery in PreInvocation, not UserPromptSubmit.
+            if report.isNull {
+                Text("Choose Check AGY session status to see whether LLMRelay released the task.")
+            }
         } else {
             Text("No turn acceptance is confirmed for this run. Output alone does not confirm delivery.")
         }
@@ -540,7 +545,7 @@ private struct SessionDetail: View {
                 switch result["stage"].text {
                 case "starting": startup = "AGY is starting."
                 case "waiting_for_role_tools":
-                    startup = "Check that the trust prompt names run/agy/\(session.id). In AGY, close the welcome card with Esc, then use /mcp to inspect the role tools."
+                    startup = "In the attached terminal, check that the folder ends in run/agy/\(session.id). AGY may ask again on resume because it cannot save global trust settings here. Dismiss the welcome card if shown, then enter /mcp to inspect the role tools."
                 case "return_keyboard": startup = "Role tools connected. Close the panel with Esc and release keyboard control to allow delivery."
                 case "reconnect_role_tools": startup = "The role tools disconnected. Inspect /mcp in AGY."
                 case "waiting_for_native_turn": startup = "Waiting for AGY to confirm the conversation."

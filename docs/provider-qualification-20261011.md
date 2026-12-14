@@ -643,10 +643,43 @@ role in the target project. In an ordinary ticket, exercise Explorer,
 queued Manager guidance, interruption and resume. Keep human decisions
 separate from native evidence.
 
-For Single agent writing, leave the new contract unqualified. Use the ignored
-`providers::native_qualification::writer_pair` test with a new disposable
-directory, the exact CLI version, `gemini-4-neon-high` and high effort. Each
-AGY turn includes folder trust and tool setup in its eight-minute budget.
+### Antigravity 1.5.30 Single agent writer
+
+Independent review on December 14, 2026 approved the isolated macOS writer
+with `gemini-4-neon-high` at high effort. Pack revision 4 preserves the
+1.5.25 contract. The 1.5.30 effective policy SHA-256 is
+`8f5c6d7e85ab07e128a624eb0af90d1c7d1e9c61a42e0f1584985990795dded1`.
+The raw writer record SHA-256 is
+`38797107f4ff8212a890fa7276265faa4e80998bcf0033bf127b029711a219b4`.
+
+The user trusted the same managed session folder twice. Both invocations
+listed the context and report tools. AGY wrote the nonce, then recalled it
+in the same conversation after the first file was removed. The resumed
+invocation submitted one authenticated `result_ready` report with the new
+credential. All five tool calls had matching completion events. Both processes
+stopped, both credentials were revoked and the listeners shut down.
+
+The separate macOS sandbox test allowed the worktree control, denied reads
+and writes to the repository, Git common directory and service sentinels,
+and allowed only reads of the generated hooks and MCP configuration.
+The model did not attempt those protected accesses. Project admission,
+activation and TRIP verification remain separate.
+
+After promotion, a disposable project passed the profile probe and activated
+the admission through LLMRelay. The ordinary task asked AGY to locate a
+greeting by its text. Only `library/greeting.txt` changed. The candidate
+contained `Welcome aboard.` with one newline and the source retained
+`Welcome home.` with one newline. The authenticated result reached human
+review. Both sessions exited and the test service stopped with pickup paused.
+
+For future versions, leave the new selector unqualified during acquisition.
+Run the ignored `providers::native_qualification::writer_pair` test with a new
+disposable directory, the exact CLI version, `gemini-4-neon-high` and high effort. Each
+AGY turn allows ten minutes for folder trust and role tool setup. The
+eight-minute work budget begins when the supervisor releases that turn's
+prompt in a matching `PreInvocation` hook. Cleanup has up to four minutes.
+Check `native_trust_folder` in the handoff against the attached terminal.
+An expired attachment or standalone resume cannot supply evidence.
 Verify fresh write, retained recall, credential rotation, authenticated
 report and process cleanup. Run `agy_writer_filesystem_policy` against the
 same evidence and obtain independent review before enabling the contract.

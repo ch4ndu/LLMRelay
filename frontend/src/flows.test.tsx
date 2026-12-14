@@ -22054,18 +22054,20 @@ Deno.test("Providers checks AGY only on request and distinguishes installation f
     const cases = [
       [{ state: "unavailable" }, "service could not find or start"],
       [{ state: "inspection_failed" }, "could not read the AGY version"],
-      [{ state: "installed", version: "1.5.30", runtime: "interactive_candidate", sign_in: "cli_available",
+      [{ state: "installed", version: "1.5.30", runtime: "interactive_role_tools_observed", sign_in: "cli_available",
         gemini_quota: [{ window: "weekly", remaining_fraction: 0.009, reset_time: "2026-12-12T22:16:16Z" }] },
         "Gemini weekly quota remaining less than 1%"],
-      [{ state: "installed", version: "1.5.30", runtime: "interactive_candidate", sign_in: "cli_available",
+      [{ state: "installed", version: "1.5.30", runtime: "interactive_role_tools_observed", sign_in: "cli_available",
         gemini_quota: [
           { window: "weekly", remaining_fraction: 0, reset_time: "2026-12-12T22:16:16Z" },
           { window: "5h", remaining_fraction: 0.98993 },
         ] },
         "Gemini weekly quota remaining 0%"],
-      [{ state: "installed", version: "1.5.30", runtime: "interactive_candidate", sign_in: "cli_available",
+      [{ state: "installed", version: "1.5.30", runtime: "interactive_role_tools_observed", sign_in: "cli_available",
         gemini_quota: [{ window: "5h", remaining_fraction: -1, reset_time: "invalid" }] },
         "Gemini quota unavailable"],
+      [{ state: "installed", version: "1.5.30", runtime: "interactive_candidate", sign_in: "cli_available" },
+        "Single agent writing is awaiting release review"],
       [{ state: "installed", version: "1.5.25", runtime: "interactive_role_tools_observed", sign_in: "cli_available" },
         "CLI sign-in available"],
       [{ state: "installed", version: "1.5.20", runtime: "managed_sign_in_blocked_in_qualification", sign_in: "authentication_required" },
@@ -22082,6 +22084,10 @@ Deno.test("Providers checks AGY only on request and distinguishes installation f
       await settle();
       const card = document.querySelector('[aria-label="Google Antigravity"]');
       check(card?.textContent?.includes(expected), `missing AGY status: ${expected}`);
+      if ("gemini_quota" in data) {
+        check(card?.textContent?.includes("1.5.25 or 1.5.30") && !card.textContent.includes("awaiting release review"),
+          "the reviewed AGY writer still appears unavailable");
+      }
       if ("gemini_quota" in data && data.gemini_quota.length === 2) {
         check(card?.textContent?.includes("Gemini 5-hour quota remaining 98%. AGY did not report a reset time.") &&
           card.querySelector("time")?.getAttribute("datetime") === "2026-12-12T22:16:16Z",

@@ -264,7 +264,9 @@ fn writer_inspection_checks_the_installed_version_without_contacting_a_model() {
         (Provider::Claude, "2.1.346 (Claude Code)", None),
         (Provider::Claude, "2.1.347 (Claude Code)", Some("2.1.346")),
         (Provider::Claude, "2.1.325 (Claude Code)", None),
-        (Provider::Agy, "1.5.30", Some("retained writer")),
+        (Provider::Agy, "1.5.25", None),
+        (Provider::Agy, "1.5.30", None),
+        (Provider::Agy, "1.5.31", Some("1.5.30")),
     ] {
         let mut local = inspection(&bundles, Provider::Claude, None);
         local.provider = provider;

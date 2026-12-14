@@ -602,7 +602,7 @@ private struct ModelChoice: Hashable {
 private func writerRequirements(_ provider: String) -> String {
     switch provider {
     case "agy":
-        return "AGY writing requires 1.5.25, gemini-4-neon-high, high effort and an isolated worktree. AGY 1.5.30 is a TRIP verification candidate only. Main checkout is unavailable for AGY."
+        return "AGY writing requires 1.5.25 or 1.5.30, gemini-4-neon-high, high effort and an isolated worktree. Verify and activate the profile in this project. Main checkout is unavailable for AGY."
     case "claude":
         return "Run Local inspection to check the installed Claude Code version, model and effort. Writer verification uses an isolated worktree. TRIP and Main checkout have separate requirements."
     case "codex":

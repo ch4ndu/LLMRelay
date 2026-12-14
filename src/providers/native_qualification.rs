@@ -2142,6 +2142,14 @@ fn publish_writer_handoff(
         process: process.clone(),
     };
     evidence["operator_handoff"] = writer_handoff(app, listeners, &binding, &context.workspace);
+    if context.provider == Provider::Agy {
+        let folder = app.paths.root.join("run/agy").join(&binding.session_id);
+        evidence["operator_handoff"]["native_trust_folder"] = json!(folder);
+        evidence["operator_handoff"]["input_lease"]["manager_action"] = json!(
+            "Compare the AGY prompt with native_trust_folder. The checkout is separate. Only the user decides folder trust. Keep this attachment open until role tool setup is complete. A standalone CLI resume cannot restore the managed session."
+        );
+        eprintln!("AGY session folder for trust review: {}", folder.display());
+    }
     if context.resume.is_none()
         && current_claude_writer(
             context.provider,
@@ -2374,6 +2382,32 @@ fn writer_startup_observation(
     epoch: &str,
     boundary: i64,
 ) -> Result<Option<Value>> {
+    if provider == Provider::Agy {
+        // AGY can start before the operator has trusted the folder or returned
+        // the keyboard. Only the supervisor's release of this prompt starts work.
+        let release = connection
+            .query_row(
+                "SELECT json_object('hook_event_id',h.id,'hook_rowid',h.rowid,
+                    'event_name',h.event_name,'received_at',h.received_at,
+                    'native_session_id',s.native_session_id,'provenance_state',h.provenance_state)
+             FROM sessions s JOIN hook_events h ON h.session_id=s.id
+               AND h.role_generation_id=s.role_generation_id AND h.provider=s.provider
+               AND h.native_session_id=s.native_session_id
+             WHERE s.id=?1 AND s.role_generation_id=?2 AND s.transcript_epoch=?3
+               AND s.provider='agy' AND s.status='running' AND s.native_session_id!=''
+               AND h.rowid>?4 AND h.event_name='PreInvocation'
+               AND h.provenance_state='managed_process_group_untrusted_payload'
+               AND json_extract(h.payload_json,'$.epoch')=?3
+               AND json_extract(h.payload_json,'$.task_release')=1
+             ORDER BY h.rowid LIMIT 1",
+                params![session, generation, epoch, boundary],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        return release
+            .map(|raw| serde_json::from_str(&raw).context("decode AGY task release"))
+            .transpose();
+    }
     // Ingestion latches identity at SessionStart. A retained UserPromptSubmit
     // can carry the old native identity before this invocation's SessionStart.
     let raw: Option<String> = connection
@@ -2441,7 +2475,7 @@ async fn await_writer_startup(
                 ))
             .to_rfc3339());
             eprintln!(
-                "Writer SessionStart verified for {}. Execution budget is {} seconds.",
+                "Writer startup verified for {}. Execution budget is {} seconds.",
                 context.provider,
                 WRITER_WORK.as_secs()
             );
@@ -2834,7 +2868,7 @@ async fn writer_turn(
     } else {
         WriterMode::Standard
     };
-    let staged_timing = mode != WriterMode::Standard;
+    let staged_timing = mode != WriterMode::Standard || context.provider == Provider::Agy;
     if staged_timing {
         work_deadline = timing.deadline();
         listeners.cleanup_deadline = Some(timing.overall());
@@ -3055,9 +3089,13 @@ async fn writer_turn(
                 )?;
                 if staged_timing {
                     evidence["operator_timing"] = json!({"deadline":evidence["deadline"],
-                        "required_manager_milestones":["attachment_completed_at","trust_prompt_inspected_at","trust_decision_and_exact_input_at"],
-                        "attachment_and_trust_records":"Manager must record actual attachment, inspected trust decision and exact input UTC timestamps; no automatic input or trust is supplied.",
-                        "startup_boundary":"Exact audited current-invocation SessionStart; one transition only; expiry fails without resume"});
+                    "required_manager_milestones":["attachment_completed_at","trust_prompt_inspected_at","trust_decision_and_exact_input_at"],
+                    "attachment_and_trust_records":"Manager must record actual attachment, inspected trust decision and exact input UTC timestamps; no automatic input or trust is supplied.",
+                    "startup_boundary":if context.provider == Provider::Agy {
+                        "Current epoch PreInvocation task release after folder trust and role tool setup"
+                    } else {
+                        "Exact audited current-invocation SessionStart; one transition only; expiry fails without resume"
+                    }});
                 }
                 publish_writer_handoff(app, listeners, &context, &process, evidence)?;
                 if staged_timing {
@@ -3085,6 +3123,8 @@ async fn writer_turn(
             if let Err(error) = startup {
                 if mode == WriterMode::GuardedClaude {
                     Err(error.context("No verified Claude SessionStart. Check folder trust and hook delivery in the attached session. No automatic retry"))
+                } else if context.provider == Provider::Agy {
+                    Err(error.context("No verified AGY task release. Check folder trust, /mcp role tools and keyboard return in the attached session. No automatic retry"))
                 } else {
                     Err(error)
                 }
@@ -3861,6 +3901,46 @@ fn fixture_guarded_claude_needs_a_report_at_final_idle() -> Result<()> {
         .to_string()
         .contains("result_ready"));
     assert!(!WriterMode::Standard.completed(true, false)?);
+    Ok(())
+}
+
+#[test]
+fn fixture_agy_startup_requires_current_managed_task_release() -> Result<()> {
+    let connection = writer_hook_fixture()?;
+    connection.execute_batch(
+        r#"ALTER TABLE hook_events ADD COLUMN payload_json TEXT;
+           UPDATE sessions SET provider='agy';
+           UPDATE hook_events SET provider='agy',payload_json='{"epoch":"epoch","task_release":true}';"#,
+    )?;
+    let select = |boundary| {
+        writer_startup_observation(&connection, Provider::Agy, "s", "g", "epoch", boundary)
+    };
+    assert!(
+        select(0)?.is_none(),
+        "SessionStart does not release the task"
+    );
+    connection.execute(
+        "UPDATE hook_events SET event_name='PreInvocation' WHERE id='pre'",
+        [],
+    )?;
+    assert_eq!(
+        select(0)?.context("released prompt")?["hook_event_id"],
+        "pre"
+    );
+    assert!(select(2)?.is_none(), "a resume needs its own release");
+    for change in [
+        "UPDATE hook_events SET payload_json=json_set(payload_json,'$.epoch','old')",
+        "UPDATE hook_events SET payload_json=json_set(payload_json,'$.task_release',0)",
+        "UPDATE hook_events SET native_session_id='other'",
+        "UPDATE hook_events SET role_generation_id='other'",
+        "UPDATE hook_events SET provenance_state='unknown'",
+        "UPDATE sessions SET status='exited'",
+    ] {
+        connection.execute_batch("SAVEPOINT invalid_release")?;
+        connection.execute(change, [])?;
+        assert!(select(0)?.is_none(), "{change}");
+        connection.execute_batch("ROLLBACK TO invalid_release; RELEASE invalid_release")?;
+    }
     Ok(())
 }
 

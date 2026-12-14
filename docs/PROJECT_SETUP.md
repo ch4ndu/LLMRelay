@@ -156,16 +156,18 @@ inconclusive check leaves the sign-in state unknown. Other versions and
 platforms show the installation result only. You can save Antigravity in project
 role settings and Single agent writer profiles. Ordinary TRIP worktree dispatch
 requires the selected role’s published project verification. For an independent Single agent writer, select `gemini-4-neon-high` with
-high effort on AGY 1.5.25, choose an isolated worktree and complete profile
-admission. Main checkout is unavailable for AGY. AGY 1.5.30 is a candidate
-for project verification across all six TRIP roles. Its independent Single agent
-writer remains disabled pending fresh and resumed evidence and release review.
+high effort on AGY 1.5.25 or 1.5.30, choose an isolated worktree and complete
+profile admission. Main checkout is unavailable for AGY. Both versions allow
+project verification across all six TRIP roles.
 Version changes require their own verification.
 
-Folder trust belongs to AGY. If an interactive session asks you to trust a
-folder, check the displayed path and make that decision in the CLI. **Check
-AGY status** inspects the account from an empty folder and cannot tell you
-whether a project or a separate task worktree is trusted.
+Folder trust belongs to AGY. In a managed session, check that the prompt
+shows the current instance's `run/agy/<session ID>` folder. The repository
+worktree is separate. Review trust in the attached terminal. AGY can ask
+again on resume because the managed process cannot save global trust
+settings. If the session has exited, use LLMRelay's recovery controls.
+Resuming AGY directly cannot reconnect an expired role credential.
+**Check AGY status** only inspects the account from an empty folder.
 
 On the Sessions screen, **Check AGY session status** inspects the displayed
 invocation. It shows when the tool list is waiting, when the keyboard can

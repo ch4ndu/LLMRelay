@@ -1354,9 +1354,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agy_exact_role_candidates_do_not_inherit_writer_release() {
+    fn agy_writer_releases_match_independently_reviewed_policies() {
         let bundles = BundleSet::embedded();
-        for version in ["1.5.25", "1.5.30"] {
+        for (version, reviewed_hash) in [
+            (
+                "1.5.25",
+                "37fcafea96b54f6201e82853aac84c46934f6e3304220118ece68ead1933cb5b",
+            ),
+            (
+                "1.5.30",
+                "8f5c6d7e85ab07e128a624eb0af90d1c7d1e9c61a42e0f1584985990795dded1",
+            ),
+        ] {
             for role in [
                 RoleKind::Manager,
                 RoleKind::Explorer,
@@ -1370,10 +1379,8 @@ mod tests {
             let writer = bundles
                 .resolve_policy(Provider::Agy, version, PolicyMode::SingleAgentWriter)
                 .unwrap();
-            assert_eq!(
-                writer.native_calls_disabled_reason().is_none(),
-                version == "1.5.25"
-            );
+            assert!(writer.native_calls_disabled_reason().is_none());
+            assert_eq!(writer.effective_hash, reviewed_hash);
         }
         for version in ["1.5.27", "1.5.30-beta", "1.5.31"] {
             assert!(bundles
