@@ -973,3 +973,22 @@ The shared action list now suppresses direct role resume during an ordinary
 pause. A regression test covers pause, pending pause and recovery, and
 preserves the held validation exception. The live ticket used the service
 before that display fix.
+
+The same disposable ticket (`AJ-17E3CB6B`) continued through the rebuilt
+service on December 15. The test authorized only the reviewed one-file
+plan and its implementation. AGY added `trip-summary.txt` with exactly
+`Local trip verified` and one LF (20 bytes). All 47 existing files
+retained their contents and modes. The original checkout was unchanged.
+
+Code Reviewer and a fresh Final Verifier approved candidate
+`b6325313169886a2f9af4dca93dde16cef003f9fe2379ff937ef13a7ab939f91`.
+The coordinator consumed the one-time approval for `focused_1` and ran it
+once on that candidate. The check exited 0 and remained current. The
+service rejected the test helper's redundant run request. After a service
+restart, the test enabled pickup on the disposable project and resumed
+the parked Manager without repeating the check.
+
+Manager submitted `handoff_ready` and the ticket reached **Your review**.
+All six roles ran AGY 1.5.31. All sessions exited with process groups
+quiescent. The test restored the project pause and stopped the service.
+No acceptance or merge was recorded.
