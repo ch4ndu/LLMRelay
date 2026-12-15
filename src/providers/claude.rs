@@ -196,14 +196,8 @@ pub(crate) fn prepare_with_bundles(
         super::executable_and_version(Provider::Claude)?
     };
     let contract_binding = bundles.resolve(Provider::Claude, &version, role)?;
+    super::require_trip_selection(Provider::Claude, &version, model, effort)?;
     let isolated = version == CURRENT_TRIP_VERSION;
-    if isolated
-        && (!cfg!(target_os = "macos")
-            || model != CURRENT_SINGLE_AGENT_MODEL
-            || effort != CURRENT_SINGLE_AGENT_EFFORT)
-    {
-        bail!("Claude Code 2.1.347 TRIP roles require claude-opus-5-5 at high effort in an isolated macOS worktree.")
-    }
     let report_prefix = format!("Bash({} role report:*)", executable_path.display());
     let context_command = format!("Bash({} role context)", executable_path.display());
     let readonly = role != RoleKind::Implementer;

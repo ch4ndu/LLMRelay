@@ -267,7 +267,8 @@ fn writer_inspection_checks_the_installed_version_without_contacting_a_model() {
         (Provider::Claude, "2.1.325 (Claude Code)", None),
         (Provider::Agy, "1.5.25", None),
         (Provider::Agy, "1.5.30", None),
-        (Provider::Agy, "1.5.31", Some("1.5.30")),
+        (Provider::Agy, "1.5.31", None),
+        (Provider::Agy, "1.5.32", Some("1.5.31")),
     ] {
         let mut local = inspection(&bundles, Provider::Claude, None);
         local.provider = provider;
@@ -303,6 +304,90 @@ fn writer_inspection_checks_the_installed_version_without_contacting_a_model() {
 }
 
 #[test]
+fn preview_lists_only_reviewed_versions_even_when_the_cli_is_missing() {
+    let bundles = BundleSet::embedded();
+    let mut local = inspection(&bundles, Provider::Claude, None);
+    local.installation = Err("Install Claude Code".into());
+    local.account = Err("Not inspected".into());
+    let preview = |bundles: &BundleSet| {
+        provider_validation_preview_in(
+            bundles,
+            &[select(Provider::Claude, "other")],
+            std::slice::from_ref(&local),
+        )
+        .unwrap()
+    };
+    let release = preview(&bundles);
+    let installation = &release.installations[0];
+    assert_eq!(
+        installation.trip_supported_versions,
+        [
+            "2.1.289 (Claude Code)",
+            "2.1.328 (Claude Code)",
+            "2.1.347 (Claude Code)"
+        ]
+    );
+    assert_eq!(
+        installation.writer_supported_versions,
+        [
+            "2.1.289 (Claude Code)",
+            "2.1.325 (Claude Code)",
+            "2.1.346 (Claude Code)",
+            "2.1.347 (Claude Code)"
+        ]
+    );
+    assert_eq!(installation.trip_requires_worktree, None);
+    assert!(release.checks[0].trip_profile_issue.is_none());
+    assert_eq!(release.model_calls_required, 0);
+    let synthetic = preview(&policy_bundles(true));
+    assert!(synthetic.installations[0]
+        .trip_supported_versions
+        .is_empty());
+    assert!(synthetic.installations[0]
+        .writer_supported_versions
+        .is_empty());
+}
+
+#[test]
+fn agy_trip_preview_allows_other_profiles_and_checks_effort_separately() {
+    let bundles = BundleSet::embedded();
+    let mut local = inspection(&bundles, Provider::Claude, None);
+    local.provider = Provider::Agy;
+    local.account = Err("Sign in with AGY".into());
+    let cli = local.installation.as_mut().unwrap();
+    cli.provider = Provider::Agy;
+    cli.executable_version = "1.5.31".into();
+    let valid = select(Provider::Agy, "other");
+    let invalid = ProviderValidationSelection {
+        effort: "unknown".into(),
+        ..valid.clone()
+    };
+    let preview = provider_validation_preview_in(&bundles, &[valid, invalid], &[local]).unwrap();
+    let installation = &preview.installations[0];
+    assert!(!installation.ready);
+    assert_eq!(
+        installation.trip_supported_versions,
+        ["1.5.25", "1.5.30", "1.5.31"]
+    );
+    assert_eq!(
+        installation.writer_supported_versions,
+        ["1.5.25", "1.5.30", "1.5.31"]
+    );
+    assert_eq!(installation.trip_requires_worktree, Some(true));
+    assert!(installation.writer_unavailable_reason.is_none());
+    assert!(preview.checks[0].writer_profile_issue.is_some());
+    assert!(preview.checks[0].trip_profile_issue.is_none());
+    if cfg!(target_os = "macos") {
+        assert!(installation.trip_unavailable_reason.is_none());
+        assert!(preview.checks[1]
+            .trip_profile_issue
+            .as_deref()
+            .unwrap()
+            .contains("Unknown AGY effort"));
+    }
+}
+
+#[test]
 fn structured_writer_preview_separates_version_account_and_profile() {
     let bundles = BundleSet::embedded();
     let mut local = inspection(&bundles, Provider::Codex, Some("chatgpt:fixture"));
@@ -328,6 +413,17 @@ fn structured_writer_preview_separates_version_account_and_profile() {
     let signed_in = preview(local.clone());
     assert_eq!(signed_in.model_calls_required, 0);
     assert!(signed_in.installations[0].ready);
+    let versions = ["codex-cli 0.162.1", "codex-cli 0.177.4"];
+    assert_eq!(signed_in.installations[0].trip_supported_versions, versions);
+    assert_eq!(
+        signed_in.installations[0].writer_supported_versions,
+        versions
+    );
+    assert_eq!(
+        signed_in.installations[0].trip_requires_worktree,
+        Some(true)
+    );
+    assert!(signed_in.checks[0].trip_profile_issue.is_none());
     assert_eq!(
         signed_in.installations[0].writer_requires_worktree,
         Some(true)
@@ -344,6 +440,13 @@ fn structured_writer_preview_separates_version_account_and_profile() {
         cfg!(target_os = "macos")
     );
     for check in &signed_in.checks[1..] {
+        if cfg!(target_os = "macos") {
+            assert!(check
+                .trip_profile_issue
+                .as_deref()
+                .unwrap()
+                .contains("gpt-6.3-astra"));
+        }
         assert!(check
             .writer_profile_issue
             .as_deref()
@@ -352,6 +455,7 @@ fn structured_writer_preview_separates_version_account_and_profile() {
     }
     local.account = Err("Codex credentials have expired".into());
     let expired = preview(local);
+    assert_eq!(expired.checks, signed_in.checks);
     assert!(!expired.installations[0].ready);
     assert!(expired.installations[0].authentication.is_none());
     assert!(expired.installations[0].writer_unavailable_reason.is_none());
@@ -398,11 +502,24 @@ fn writer_profile_preview_checks_each_selection_with_the_installed_cli() {
             Some(true)
         );
         if version == crate::providers::claude::CURRENT_TRIP_VERSION {
+            assert_eq!(preview.installations[0].trip_requires_worktree, Some(true));
+            assert!(preview.checks[0].trip_profile_issue.is_none());
+            if cfg!(target_os = "macos") {
+                assert!(preview.checks[1..].iter().all(|check| check
+                    .trip_profile_issue
+                    .as_deref()
+                    .is_some_and(|issue| issue.contains("claude-opus-5-5"))));
+            }
             assert_eq!(
                 preview.installations[0].trip_unavailable_reason.is_none(),
                 cfg!(target_os = "macos")
             );
         } else {
+            assert_eq!(preview.installations[0].trip_requires_worktree, None);
+            assert!(preview
+                .checks
+                .iter()
+                .all(|check| check.trip_profile_issue.is_none()));
             assert!(preview.installations[0]
                 .trip_unavailable_reason
                 .as_deref()
@@ -419,6 +536,11 @@ fn writer_profile_preview_checks_each_selection_with_the_installed_cli() {
     }
     local.installation.as_mut().unwrap().executable_version = "2.1.328 (Claude Code)".into();
     let preview = provider_validation_preview_in(&bundles, &selections, &[local]).unwrap();
+    assert_eq!(preview.installations[0].trip_requires_worktree, Some(false));
+    assert!(preview
+        .checks
+        .iter()
+        .all(|check| check.trip_profile_issue.is_none()));
     assert!(preview.installations[0].writer_unavailable_reason.is_some());
     assert!(preview
         .checks

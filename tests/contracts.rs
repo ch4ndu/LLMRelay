@@ -5295,6 +5295,7 @@ fn trip_runtime_functional_rejects_legacy_proof_even_under_the_new_key() {
         .find(|probe| probe["role"] == "explorer")
         .unwrap();
     assert_eq!(explorer["qualification_contract"], "functional-v99");
+    assert_eq!(explorer["executable_version"], unknown.executable_version);
 }
 
 #[test]
@@ -45260,6 +45261,71 @@ fn prepared_knowledge_is_consumed_and_the_next_rework_targets_the_child() {
 }
 
 #[test]
+fn single_agent_writer_reverification_preserves_activation_until_replaced() {
+    let (fixture, repository) = single_agent_fixture("single-agent-reverification");
+    let setup = admitted_single_agent_project(&fixture, &repository);
+    let active =
+        || fixture.scalar::<String>("SELECT id FROM profile_admissions WHERE state='activated'");
+    let original = active();
+    let prepare = |operation: &str, replace: Option<&str>| {
+        workflow_command(
+            &fixture,
+            serde_json::json!({
+                "kind":"prepare_profile_admission","operation_id":operation,"project_id":setup.project_id,
+                "profile_revision_id":setup.profile_revision_id,"execution_config_revision_id":setup.config_id,
+                "replace_admission_id": replace
+            }),
+        )
+    };
+    let pending = prepare("replace", Some(&original)).unwrap();
+    assert_eq!(pending.state, "pending");
+    assert_ne!(pending.entity_id, original);
+    assert_eq!(
+        prepare("retry", Some(&original)).unwrap().entity_id,
+        pending.entity_id
+    );
+    assert_eq!(prepare("lookup", None).unwrap().entity_id, original);
+    let activate = |operation: &str| {
+        workflow_command(
+            &fixture,
+            serde_json::json!({
+                "kind":"activate_profile_admission","operation_id":operation,
+                "project_id":setup.project_id,"admission_id":pending.entity_id
+            }),
+        )
+    };
+    assert!(activate("too-early").is_err());
+    assert_eq!(active(), original);
+    prove_single_agent_admission(&fixture, &setup.project_id, &pending.entity_id);
+    assert_eq!(active(), original);
+    assert_eq!(activate("activate-new").unwrap().state, "activated");
+    assert_eq!(active(), pending.entity_id);
+    assert!(prepare("stale", Some(&original)).is_err());
+
+    // A new probe supersedes the previous evidence even before the new task starts.
+    let next = prepare("again", Some(&pending.entity_id)).unwrap();
+    prove_single_agent_admission(&fixture, &setup.project_id, &next.entity_id);
+    workflow_command(
+        &fixture,
+        serde_json::json!({
+            "kind":"probe_profile_admission","operation_id":"repeat-probe",
+            "project_id":setup.project_id,"admission_id":next.entity_id
+        }),
+    )
+    .unwrap();
+    let stale = workflow_command(
+        &fixture,
+        serde_json::json!({
+            "kind":"activate_profile_admission","operation_id":"activate-stale",
+            "project_id":setup.project_id,"admission_id":next.entity_id
+        }),
+    )
+    .unwrap_err();
+    assert!(stale.to_string().contains("no recorded native"));
+    assert_eq!(active(), pending.entity_id);
+}
+
+#[test]
 fn single_agent_selection_admission_and_profiles_are_exact() {
     let (fixture, repository) = single_agent_fixture("single-agent-admission");
     let setup = admitted_single_agent_project(&fixture, &repository);
@@ -53091,6 +53157,20 @@ fn exited_sessions_offer_resume_only_while_current_and_unfinished() {
     assert_eq!(resume(), (None, None), "a finished turn offered resume");
     fixture.execute("DELETE FROM role_results WHERE id='finished'", []);
     assert!(resume().0.is_some());
+
+    for attention in ["pause_requested", "paused", "needs_recovery"] {
+        fixture.execute("UPDATE tasks SET attention=?1 WHERE id='t'", [attention]);
+        assert_eq!(resume(), (None, None), "{attention} still offered resume");
+    }
+    fixture.execute_batch(
+        "UPDATE tasks SET attention='paused',lifecycle='validation' WHERE id='t';
+         UPDATE attempts SET status='held' WHERE id='a';",
+    );
+    assert_eq!(resume().0, Some(("role_resume".into(), true)));
+    fixture.execute_batch(
+        "UPDATE tasks SET attention='none',lifecycle='in_progress' WHERE id='t';
+         UPDATE attempts SET status='running' WHERE id='a';",
+    );
 
     for (setup, cleanup) in [
         (

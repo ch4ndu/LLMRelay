@@ -188,6 +188,38 @@ pub struct ProviderInstallation {
     pub executable_version: String,
 }
 
+/// Shared by the zero-call preview and role preparation after exact version resolution.
+pub(crate) fn require_trip_selection(
+    provider: Provider,
+    version: &str,
+    model: &str,
+    effort: &str,
+) -> Result<()> {
+    match provider {
+        Provider::Codex if version == codex::STRUCTURED_WRITER_VERSION => {
+            if model != codex::structured_writer::MODEL || effort != "high" {
+                bail!("Codex CLI 0.177.4 TRIP roles require gpt-6.3-astra at high effort in an isolated worktree")
+            }
+        }
+        Provider::Claude if version == claude::CURRENT_TRIP_VERSION => {
+            if !cfg!(target_os = "macos")
+                || model != claude::CURRENT_SINGLE_AGENT_MODEL
+                || effort != claude::CURRENT_SINGLE_AGENT_EFFORT
+            {
+                bail!("Claude Code 2.1.347 TRIP roles require claude-opus-5-5 at high effort in an isolated macOS worktree.")
+            }
+        }
+        Provider::Agy => {
+            require_provider_word("model", model)?;
+            if !matches!(effort, "low" | "medium" | "high" | "xhigh" | "max") {
+                bail!("Unknown AGY effort. Choose low, medium, high, xhigh or max for TRIP roles.")
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Shared by the zero-call preview and writer launch. Version qualification,
 /// checkout authority and project admission are independent checks.
 pub(crate) fn require_writer_selection(
@@ -1565,10 +1597,7 @@ pub(crate) fn prepare_role_launch_with_policies(
                 None => executable_and_version(provider)?,
             };
             let binding = bundles.resolve(provider, &version, role)?;
-            require_provider_word("model", model)?;
-            if !matches!(effort, "low" | "medium" | "high" | "xhigh" | "max") {
-                bail!("Unknown AGY effort");
-            }
+            require_trip_selection(provider, &version, model, effort)?;
             if !cfg!(target_os = "macos") {
                 bail!("The AGY role candidate requires macOS");
             }

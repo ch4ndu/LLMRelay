@@ -30,7 +30,7 @@ export function AgyInstallationCheck() {
   return (
     <section aria-label="Google Antigravity">
       <h3>Google Antigravity (AGY)</h3>
-      <p>Check the installed CLI version and, on supported versions, whether AGY can use its saved CLI sign-in. AGY 1.5.30 also reports Gemini quota when available. You can save AGY role profiles. Each TRIP worktree role requires a published project verification. For a Single agent writer, use AGY 1.5.25 or 1.5.30 with gemini-4-neon-high, high effort and an isolated worktree. Verify and activate that profile in the project.</p>
+      <p>Check the installed CLI version and, on supported versions, whether AGY can use its saved CLI sign-in. AGY 1.5.30 and 1.5.31 also report Gemini quota when available. You can save AGY role profiles. Each TRIP worktree role requires a published project verification. For a Single agent writer, use AGY 1.5.25, 1.5.30 or 1.5.31 with gemini-4-neon-high, high effort and an isolated worktree. Verify and activate that profile in the project.</p>
       <button type="button" disabled={checking} onClick={() => void inspect()}>
         {checking ? "Checking AGY…" : "Check AGY status"}
       </button>
@@ -50,7 +50,7 @@ export function AgyInstallationCheck() {
                 : " AGY did not report a reset time."}
             </p>
           ))}
-          {result.version === "1.5.30" && result.sign_in === "cli_available" && !result.gemini_quota?.length &&
+          {["1.5.30", "1.5.31"].includes(result.version) && result.sign_in === "cli_available" && !result.gemini_quota?.length &&
             <p>Gemini quota unavailable. Run <code>agy usage --json</code> in a terminal to check.</p>}
           {result.sign_in === "authentication_required" && <p>AGY requested authentication. Open <code>agy</code> in a terminal under the account running LLMRelay, complete sign-in there, then check again.</p>}
           {result.sign_in === "undetermined" && <p>LLMRelay could not confirm CLI sign-in. Check AGY in a terminal under the account running LLMRelay, then try again.</p>}

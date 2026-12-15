@@ -13,7 +13,7 @@ use std::{
 pub(crate) const INTERACTIVE_VERSION: &str = "1.5.25";
 
 pub(crate) fn supports_interactive(version: &str) -> bool {
-    matches!(version, INTERACTIVE_VERSION | "1.5.30")
+    matches!(version, INTERACTIVE_VERSION | "1.5.30" | "1.5.31")
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -58,7 +58,7 @@ pub(crate) fn inspect() -> Installation {
     } = &mut installation
     {
         *sign_in = check_sign_in(version).unwrap_or(SignIn::Undetermined);
-        if version == "1.5.30" && *sign_in == SignIn::CliAvailable {
+        if matches!(version.as_str(), "1.5.30" | "1.5.31") && *sign_in == SignIn::CliAvailable {
             *gemini_quota = inspect_usage().unwrap_or_default();
         }
     }
@@ -155,7 +155,7 @@ fn inspect_command(mut command: Command) -> Installation {
     }
     let runtime = match (cfg!(target_os = "macos"), version) {
         (true, "1.5.20") => Runtime::ManagedSignInBlockedInQualification,
-        (true, INTERACTIVE_VERSION | "1.5.30") => Runtime::InteractiveRoleToolsObserved,
+        (true, version) if supports_interactive(version) => Runtime::InteractiveRoleToolsObserved,
         _ => Runtime::Unqualified,
     };
     Installation::Installed {
@@ -593,7 +593,8 @@ mod tests {
             ("1.5.20", Runtime::ManagedSignInBlockedInQualification),
             ("1.5.25", Runtime::InteractiveRoleToolsObserved),
             ("1.5.30", Runtime::InteractiveRoleToolsObserved),
-            ("1.5.31", Runtime::Unqualified),
+            ("1.5.31", Runtime::InteractiveRoleToolsObserved),
+            ("1.5.32", Runtime::Unqualified),
         ] {
             assert_eq!(
                 fixture(&format!("echo {version}")),

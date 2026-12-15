@@ -133,10 +133,17 @@ function InstallationFacts({ installation }: { installation: ProviderInstallatio
           ? ` · Sign-in: ${installation.authentication}`
           : ""}
       </small>
+      {installation.trip_supported_versions && (
+        <p className="hint">Supported TRIP versions · {installation.trip_supported_versions.join(", ") || "None reported"}</p>
+      )}
+      {installation.writer_supported_versions && (
+        <p className="hint">Supported Single agent versions · {installation.writer_supported_versions.join(", ") || "None reported"}</p>
+      )}
       {installation.trip_unavailable_reason
         ? <p className="hint">TRIP unavailable. {installation.trip_unavailable_reason}</p>
         : installation.trip_unavailable_reason === null && installation.executable_version && (
-          <p className="hint">This CLI version supports TRIP role verification. Verify each role in Project setup.</p>
+          <p className="hint">This CLI version supports TRIP role verification. Verify affected roles in Project setup.
+            {installation.trip_requires_worktree && " Use an isolated worktree."}</p>
         )}
       {installation.writer_unavailable_reason &&
         installation.writer_unavailable_reason !== installation.guidance && (
@@ -511,6 +518,9 @@ export function ProviderSettings(
                   : check.model_listed === false
                   ? "Not listed locally. An exact model ID can still be configured; access is not tested."
                   : "Local catalog availability is unknown; access is not tested."}</small>
+                {check.trip_profile_issue && (
+                  <p className="hint">TRIP profile · {check.trip_profile_issue}</p>
+                )}
                 {check.writer_profile_issue && (
                   <p className="hint">Edit this writer before probing. {check.writer_profile_issue}</p>
                 )}

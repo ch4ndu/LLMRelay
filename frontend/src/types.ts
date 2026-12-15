@@ -1455,6 +1455,9 @@ export interface ProviderInstallation {
   model_calls_disabled_reason: string | null;
   writer_unavailable_reason?: string | null;
   trip_unavailable_reason?: string | null;
+  trip_supported_versions?: string[];
+  writer_supported_versions?: string[];
+  trip_requires_worktree?: boolean | null;
   writer_requires_worktree?: boolean | null;
   guidance: string | null;
 }
@@ -1470,6 +1473,7 @@ export interface ProviderCheckPreview {
   /** Advisory only; never decides whether a check runs. */
   model_listed: boolean | null;
   writer_profile_issue?: string | null;
+  trip_profile_issue?: string | null;
 }
 export interface ProviderValidationPreview {
   preview_hash: string;

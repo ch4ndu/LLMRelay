@@ -22086,7 +22086,7 @@ Deno.test("Providers checks AGY only on request and distinguishes installation f
     const cases = [
       [{ state: "unavailable" }, "service could not find or start"],
       [{ state: "inspection_failed" }, "could not read the AGY version"],
-      [{ state: "installed", version: "1.5.30", runtime: "interactive_role_tools_observed", sign_in: "cli_available",
+      [{ state: "installed", version: "1.5.31", runtime: "interactive_role_tools_observed", sign_in: "cli_available",
         gemini_quota: [{ window: "weekly", remaining_fraction: 0.009, reset_time: "2026-12-12T22:16:16Z" }] },
         "Gemini weekly quota remaining less than 1%"],
       [{ state: "installed", version: "1.5.30", runtime: "interactive_role_tools_observed", sign_in: "cli_available",
@@ -22098,6 +22098,10 @@ Deno.test("Providers checks AGY only on request and distinguishes installation f
       [{ state: "installed", version: "1.5.30", runtime: "interactive_role_tools_observed", sign_in: "cli_available",
         gemini_quota: [{ window: "5h", remaining_fraction: -1, reset_time: "invalid" }] },
         "Gemini quota unavailable"],
+      [{ state: "installed", version: "1.5.31", runtime: "interactive_role_tools_observed", sign_in: "cli_available" },
+        "Gemini quota unavailable"],
+      [{ state: "installed", version: "1.5.32", runtime: "unqualified", sign_in: "unchecked" },
+        "no verified sign-in check"],
       [{ state: "installed", version: "1.5.30", runtime: "interactive_candidate", sign_in: "cli_available" },
         "Single agent writing is awaiting release review"],
       [{ state: "installed", version: "1.5.25", runtime: "interactive_role_tools_observed", sign_in: "cli_available" },
@@ -22117,7 +22121,7 @@ Deno.test("Providers checks AGY only on request and distinguishes installation f
       const card = document.querySelector('[aria-label="Google Antigravity"]');
       check(card?.textContent?.includes(expected), `missing AGY status: ${expected}`);
       if ("gemini_quota" in data) {
-        check(card?.textContent?.includes("1.5.25 or 1.5.30") && !card.textContent.includes("awaiting release review"),
+        check(card?.textContent?.includes("1.5.25, 1.5.30 or 1.5.31") && !card.textContent.includes("awaiting release review"),
           "the reviewed AGY writer still appears unavailable");
       }
       if ("gemini_quota" in data && data.gemini_quota.length === 2) {
@@ -22263,6 +22267,8 @@ Deno.test("Providers inspects local facts without sessions and preserves histori
             authentication: provider === "codex" ? "chatgpt_pro" : "not_inspected",
             writer_unavailable_reason: provider === "codex" ? null : "Writer review pending.",
             trip_unavailable_reason: provider === "codex" ? null : "Role verification unavailable for this version.",
+            trip_supported_versions: provider === "codex" ? ["codex-cli 0.162.1", "codex-cli 0.177.4"] : [],
+            writer_supported_versions: provider === "codex" ? ["codex-cli 0.162.1"] : [],
             model_calls_disabled_reason: disabled,
             guidance: null,
           })),
@@ -22270,6 +22276,7 @@ Deno.test("Providers inspects local facts without sessions and preserves histori
             ordinal, provider, model: model(provider), effort: "medium",
             plan: "unavailable", reason: disabled, model_listed: true,
             writer_profile_issue: provider === "codex" ? "Fixture model requires high effort." : null,
+            trip_profile_issue: provider === "codex" ? "Fixture role requires high effort." : null,
             proof_observed_at: null, proof_expires_at: null,
           })),
         } }));
@@ -22321,6 +22328,9 @@ Deno.test("Providers inspects local facts without sessions and preserves histori
       document.body.textContent.includes("TRIP unavailable. Role verification unavailable for this version.") &&
       document.body.textContent.includes("This CLI version supports TRIP role verification.") &&
       document.body.textContent.includes("Edit this writer before probing. Fixture model requires high effort.") &&
+      document.body.textContent.includes("Supported TRIP versions · codex-cli 0.162.1, codex-cli 0.177.4") &&
+      document.body.textContent.includes("Supported Single agent versions · codex-cli 0.162.1") &&
+      document.body.textContent.includes("TRIP profile · Fixture role requires high effort.") &&
       document.body.textContent.includes("Version codex-cli 0.162.1") &&
       document.body.textContent.includes("Listed in the local model catalog; account access is not tested") &&
       document.body.textContent.includes("No new app-wide coding checks") &&

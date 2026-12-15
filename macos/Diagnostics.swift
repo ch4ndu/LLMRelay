@@ -323,7 +323,7 @@ private struct RestoreHold: View {
     }
 }
 
-private struct ProfileEvidence {
+struct ProfileEvidence {
     let project: J
     let setup: J
     let selection: J
@@ -535,7 +535,7 @@ private struct RestartRow: Identifiable {
     }
     var label: String {
         let title = task["title"].recorded ? task["title"].text : candidate["task_id"].text
-        return [title, session["role"].words, session["provider"].text].filter { !$0.isEmpty }.joined(separator: " · ")
+        return [title, session["role"].words, session["provider"].text, session["launch"]["executable_version"].text].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     init(_ candidate: J, state: J) {
@@ -626,6 +626,7 @@ private struct RestartPanel: View {
         let stale = chosen.count != selection.count || chosen.contains { !$0.resumable || selection[$0.id] != $0.selectionKey }
         Text("Waiting after restart · All projects").font(.headline)
         TextField("Filter by task, role or session", text: $filter)
+        Text("Each session keeps its original CLI identity. After an upgrade, check compatibility in Providers and review blocked sessions in Decisions.")
         Text("Choose sessions to resume. One selection requests an immediate check. Multiple selections queue up to four for separate checks. The service lists any it omits.")
         HStack {
             Button("Select eligible matches") {

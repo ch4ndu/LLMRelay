@@ -362,6 +362,13 @@ const providerCheckStates = [
 const isNonNegativeInteger = (value: unknown) =>
   Number.isSafeInteger(value) && Number(value) >= 0;
 const providerInstallationIsCurrent = (value: unknown) =>
+  ["trip_supported_versions", "writer_supported_versions"].every((key) => {
+    const versions = field(value, key);
+    return versions === undefined || (Array.isArray(versions) &&
+      versions.every((version) => typeof version === "string" && version.trim().length > 0));
+  }) &&
+  (field(value, "trip_requires_worktree") == null ||
+    typeof field(value, "trip_requires_worktree") === "boolean") &&
   (field(value, "writer_requires_worktree") == null ||
     typeof field(value, "writer_requires_worktree") === "boolean") &&
   (field(value, "trip_unavailable_reason") === undefined ||
@@ -388,6 +395,8 @@ const providerCheckPreviewIsCurrent = (value: unknown) => {
     isNonNegativeInteger(field(value, "ordinal")) &&
     hasNullableString(value, "proof_observed_at") &&
     hasNullableString(value, "proof_expires_at") &&
+    (field(value, "trip_profile_issue") === undefined ||
+      hasNullableString(value, "trip_profile_issue")) &&
     (field(value, "writer_profile_issue") === undefined ||
       hasNullableString(value, "writer_profile_issue")) &&
     (listed === null || typeof listed === "boolean");

@@ -13577,6 +13577,9 @@ fn runtime_admission_rows(
             .into_iter()
             .map(|(mut probe, identity)| -> Result<_> {
                 let identity: serde_json::Value = serde_json::from_str(&identity)?;
+                if let Some(version) = identity["executable_version"].as_str() {
+                    probe["executable_version"] = version.into();
+                }
                 if let Some(contract) = identity.pointer("/security_policy/qualification_contract")
                 {
                     probe["qualification_contract"] = contract.clone();

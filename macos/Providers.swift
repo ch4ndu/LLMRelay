@@ -139,7 +139,7 @@ private struct WriterScope {
 
     @MainActor func submit(_ model: DesktopModel, _ fields: J, _ title: String, _ detail: String,
                            saved: @escaping (J) -> Void = { _ in }) {
-        guard model.project == project, model.state["revision"].text == revision,
+        guard model.page == .providers, model.project == project, model.state["revision"].text == revision,
               WriterScope(model)?.execution == execution else {
             model.showError(DesktopError.stale.localizedDescription)
             return
@@ -175,7 +175,8 @@ private struct WriterScope {
                 version - 1 == command["expected_version"].number
         case "prepare_profile_admission":
             return kind == "profile_admission" && result.fields["version"] == J.null &&
-                (state == "pending" || state == "activated")
+                (command["replace_admission_id"].isNull ? (state == "pending" || state == "activated") :
+                    state == "pending" && result["entity_id"] != command["replace_admission_id"])
         case "probe_profile_admission", "activate_profile_admission":
             guard kind == "profile_admission", result["entity_id"] == command["admission_id"],
                   result.fields["version"] == J.null else { return false }
@@ -344,11 +345,10 @@ private struct WriterSetup: View {
             DisclosureGroup("Profile details") {
                 facts("Profile \(profile.id) · version \(countText(profile["version"]))\nRevision \(writer.id)\nProfile hash \(writer["profile_hash"].text)\nPolicy \(writer["policy_id"].text) · \(writer["policy_hash"].text)\nAdapter \(writer["adapter_hash"].text)")
             }
+            LocalPreview(model: model, selections: [ModelChoice(writer)], title: "Inspect this installation")
+                .id(writer.id)
             if writer["provider"] == "agy" {
                 AgyInspection(model: model).id(writer.id)
-            } else {
-                LocalPreview(model: model, selections: [ModelChoice(writer)], title: "Inspect this installation")
-                    .id(writer.id)
             }
             if config.isNull {
                 Text("Save or select a configuration to prepare admission.")
@@ -602,11 +602,11 @@ private struct ModelChoice: Hashable {
 private func writerRequirements(_ provider: String) -> String {
     switch provider {
     case "agy":
-        return "AGY writing requires 1.5.25 or 1.5.30, gemini-4-neon-high, high effort and an isolated worktree. Verify and activate the profile in this project. Main checkout is unavailable for AGY."
+        return "Use gemini-4-neon-high at high effort in an isolated worktree. Check AGY status separately for sign-in and quota."
     case "claude":
-        return "Sign in through Claude Code. Use claude-opus-5-5 at high effort in an isolated worktree. Version 2.1.347 supports Single agent writing and all six TRIP roles. Versions 2.1.325 and 2.1.346 support Single agent writing only. Verify each role in Project setup."
+        return "Use claude-opus-5-5 at high effort in an isolated worktree for current Claude Code. Check supported versions in Local inspection."
     case "codex":
-        return "Codex CLI 0.177.4 supports Single agent and all six TRIP roles with gpt-6.3-astra at high effort in an isolated worktree. Sign in through the Codex CLI. Verify TRIP roles in Project setup. Codex CLI 0.162.1 remains supported."
+        return "Use gpt-6.3-astra at high effort in an isolated worktree for current Codex. Check supported versions in Local inspection."
     default:
         return "The service has no known writer contract for this provider."
     }
@@ -846,6 +846,47 @@ private struct ModelFields: View {
     }
 }
 
+private func writerEvidence(_ state: J, admission: J, task: J, writer: J) -> J? {
+    let run = task["workflow"]["run"]
+    return state["capabilities"].items.first {
+        let proof = $0["proof"]
+        return $0["provider"] == writer["provider"] && $0["role"] == "single_agent" &&
+            $0["mode"] == "single_agent_writer" && proof["admission_id"].text == admission.id &&
+            proof["probe_task_id"].text == task.id && !run["attempt_id"].text.isEmpty &&
+            proof["attempt_id"] == run["attempt_id"]
+    }
+}
+
+@MainActor
+func preflightWriterActivation(_ model: DesktopModel, admission: J, task: J, writer: J, submit: @escaping () -> Void) {
+    guard let evidence = writerEvidence(model.state, admission: admission, task: task, writer: writer),
+          evidence["status"] == "supported", !evidence["version"].text.isEmpty,
+          writer["id"] == admission["profile_revision_id"], task["id"] == admission["probe_task_id"] else {
+        model.showError("No matching writer proof. Refresh and review the latest probe in Providers.")
+        return
+    }
+    let revision = model.state["revision"], identity = model.identity, page = model.page
+    Task {
+        do {
+            let (installation, check) = try await inspectSelection(writer, model: model)
+            guard revision == model.state["revision"], identity == model.identity, page == model.page else {
+                throw DesktopError.stale
+            }
+            if let issue = try writerProbeIssue(installation, check: check) {
+                model.showError(issue)
+            } else if evidence["version"] != installation["executable_version"] {
+                model.showError("The CLI changed after verification. Run a new probe in Providers before activating this writer.")
+            } else {
+                submit()
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            model.showError(error.localizedDescription)
+        }
+    }
+}
+
 @MainActor
 private struct AdmissionPanel: View {
     @ObservedObject var model: DesktopModel
@@ -907,6 +948,11 @@ private struct AdmissionPanel: View {
             Text(verbatim: "Admission · " + admission["state"].text.readable)
             if !admission["state_reason"].text.isEmpty { facts(admission["state_reason"].text) }
             if !task.isNull { probeStatus(task) }
+            if admission["state"] == "pending", scope.execution["admissions"].items.contains(where: {
+                $0["profile_revision_id"] == writer["id"] && $0["execution_config_revision_id"] == config["id"] && $0["state"] == "activated"
+            }) {
+                facts("Your previous activation remains in place. Activating this replacement can prevent older tasks from resuming. Finish those tasks first or plan to start a new task.")
+            }
             switch admission["state"].text {
             case "invalidated":
                 prepare
@@ -916,7 +962,14 @@ private struct AdmissionPanel: View {
                 facts("Activated \(admission["activated_at"].localTime). Queue task checks the selected configuration and checkout. A different executable, account or policy can require fresh evidence.")
                 HStack {
                     Button("Choose settings in Tickets") { model.navigate(.tickets) }
-                    prepare
+                    Button("Reverify writer…") {
+                        let fields: J = ["kind": "prepare_profile_admission", "profile_revision_id": writer["id"],
+                                         "execution_config_revision_id": config["id"], "replace_admission_id": admission["id"]]
+                        scope.submit(model, fields, "Prepare writer reverification",
+                                     "Prepare a separate probe for this pair. This makes no model call. The current activation stays in place until you activate the replacement. Existing conversations keep their original binding.\n\n" + bindingDetails) {
+                            receipt = $0
+                        }
+                    }.disabled(model.pending != nil)
                 }
             default:
                 Text("The admission state is unknown. Refresh before continuing.")
@@ -928,7 +981,7 @@ private struct AdmissionPanel: View {
     }
 
     private var prepare: some View {
-        Button(admission.isNull || admission["state"] == "invalidated" ? "Prepare admission…" : "Recheck admission scope…") {
+        Button("Prepare admission…") {
             let fields: J = ["kind": "prepare_profile_admission", "profile_revision_id": writer["id"],
                              "execution_config_revision_id": config["id"]]
             scope.submit(model, fields, "Prepare admission",
@@ -948,13 +1001,7 @@ private struct AdmissionPanel: View {
             }
         }
         if admission["state"] != "activated", !run["stage_reason"].text.isEmpty { facts(run["stage_reason"].text) }
-        if let evidence = model.state["capabilities"].items.first(where: {
-            let proof = $0["proof"]
-            return $0["provider"] == writer["provider"] && $0["role"] == "single_agent" &&
-                $0["mode"] == "single_agent_writer" && proof["admission_id"].text == admission.id &&
-                proof["probe_task_id"].text == task.id && !run["attempt_id"].text.isEmpty &&
-                proof["attempt_id"] == run["attempt_id"]
-        }) {
+        if let evidence = writerEvidence(model.state, admission: admission, task: task, writer: writer) {
             facts("Recorded writer evidence · \(evidence["status"].text.readable) · \(evidence["version"].text) · \(evidence["checked_at"].localTime). Current account access is checked separately.")
         }
     }
@@ -968,17 +1015,19 @@ private struct AdmissionPanel: View {
             facts("Finish or cancel this probe before starting another. Use Decisions to review a blocked run.")
         } else if task["lifecycle"] == "done" && run["stage"] == "probe_evidence_recorded" && !run["attempt_id"].text.isEmpty {
             Button("Activate admission…") {
-                let fields: J = ["kind": "activate_profile_admission", "admission_id": admission["id"]]
-                scope.submit(model, fields, "Activate admission",
-                    "Use the recorded probe for this pair. This replaces any earlier activation for the same pair. It does not queue work.\n\n" +
-                    bindingDetails + "\nAdmission \(admission.id)\nProbe \(task.id) · attempt \(run["attempt_id"].text)") {
-                    receipt = $0
+                preflightWriterActivation(model, admission: admission, task: task, writer: writer) {
+                    let fields: J = ["kind": "activate_profile_admission", "admission_id": admission["id"]]
+                    scope.submit(model, fields, "Activate admission",
+                        "Use the recorded probe for this pair. This replaces any earlier activation for the same pair. It does not queue work.\n\n" +
+                        bindingDetails + "\nAdmission \(admission.id)\nProbe \(task.id) · attempt \(run["attempt_id"].text)") {
+                        receipt = $0
+                    }
                 }
             }.disabled(model.pending != nil)
-            if !canProbe { unavailable }
-        } else if !canProbe {
+        }
+        if !canProbe {
             unavailable
-        } else {
+        } else if admission["probe_task_id"].isNull || task["lifecycle"] == "done" || task["lifecycle"] == "cancelled" {
             let warning = "Queue one disposable task in an isolated worktree. The writer can edit files there. This uses a paid model call and provides evidence only for this admission."
             facts(warning)
             if scope.project["queue_paused"].flag { facts("Pickup is paused. Manage pickup in Projects.") }
@@ -986,6 +1035,9 @@ private struct AdmissionPanel: View {
                 Text(verbatim: probeIssue)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
+            }
+            if task["lifecycle"] == "done" {
+                facts("Only probe again if your CLI or account changed. Starting another probe replaces the pending evidence.")
             }
             Button(checkingWriter ? "Checking writer version…" : "Check version and probe…") {
                 checkingWriter = true
@@ -996,23 +1048,14 @@ private struct AdmissionPanel: View {
                 guard checkingWriter else { return }
                 defer { checkingWriter = false }
                 do {
-                    let selection = ModelChoice(writer).payload
-                    let (installed, check) = try await inspectSelection(selection, model: model)
-                    if let reason = try writerProbeIssue(installed, check: check) {
+                    let result = try await inspectWriterProbe(writer, model: model)
+                    if let reason = result.issue {
                         probeIssue = "Probe unavailable. " + reason
                         return
                     }
-                    if installed["provider"] == "agy" {
-                        let status = try await model.read("/api/providers/agy/installation")
-                        try Task.checkCancellation()
-                        if let reason = agyProbeIssue(installed, status: status) {
-                            probeIssue = "Probe unavailable. " + reason
-                            return
-                        }
-                    }
                     let fields: J = ["kind": "probe_profile_admission", "admission_id": admission["id"]]
                     scope.submit(model, fields, "Queue the probe run",
-                                 warning + "\n\nInstalled version \(installed["executable_version"].text)\n" +
+                                 warning + "\n\nInstalled version \(result.version)\n" +
                                  bindingDetails + "\nAdmission \(admission.id)") {
                         receipt = $0
                     }
@@ -1055,13 +1098,22 @@ private struct ProviderInspection: View {
         })
     }
 
+    // The preview API takes model selections. Only display installation facts for this comparison.
+    private static let installations = [
+        ModelChoice(["provider": "codex", "model": "gpt-6.3-astra", "effort": "high"]),
+        ModelChoice(["provider": "claude", "model": "claude-opus-5-5", "effort": "high"]),
+        ModelChoice(["provider": "agy", "model": "gemini-4-neon-high", "effort": "high"])
+    ]
+
     private var selections: [ModelChoice] { rows.filter(\.included).map(\.choice) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Local inspection").font(.title2.bold())
-            facts("Sign in through each provider’s CLI as the user running LLMRelay. Inspect providers checks installation and local catalog facts. It starts no model session, grants no permissions and cannot confirm current model access.")
-            GroupBox("Codex and Claude") {
+            facts("Sign in through each provider’s CLI as the user running LLMRelay. These checks read installation and local catalog details. They start no model sessions and cannot confirm model access.")
+            LocalPreview(model: model, selections: Self.installations, title: "Compare CLI versions", versionsOnly: true)
+            facts("After an upgrade, check affected roles in Projects → TRIP setup → Runtime verification. For Single agent, select the writer and configuration in Providers and choose Reverify writer. Quota, folder trust and project verification are separate checks.")
+            GroupBox("Codex and Claude model inspection") {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach($rows) { $row in
                         let id = row.id
@@ -1108,6 +1160,7 @@ private struct LocalPreview: View {
     @ObservedObject var model: DesktopModel
     let selections: [ModelChoice]
     let title: String
+    var versionsOnly = false
     @StateObject private var lookup = ProviderLookup()
 
     var body: some View {
@@ -1122,7 +1175,7 @@ private struct LocalPreview: View {
             if !lookup.failure.isEmpty { Text(verbatim: lookup.failure) }
             if !lookup.result.isNull {
                 let installations = lookup.result["installations"].items
-                let checks = lookup.result["checks"].items
+                let checks = versionsOnly ? [] : lookup.result["checks"].items
                 ForEach(installations.indices, id: \.self) { index in
                     InstallationFacts(installation: installations[index])
                 }
@@ -1131,6 +1184,9 @@ private struct LocalPreview: View {
                     let listed = check["model_listed"]
                     let status = listed == true ? "Listed locally" : listed == false ? "Not listed locally" : "Local catalog unknown"
                     facts(modelSummary(check) + " · " + status + ". Model access was not tested.")
+                    if !check["trip_profile_issue"].text.isEmpty {
+                        Text(verbatim: "TRIP profile · " + check["trip_profile_issue"].text)
+                    }
                     if !check["writer_profile_issue"].text.isEmpty {
                         Text(verbatim: "Edit this writer before probing. " + check["writer_profile_issue"].text)
                     }
@@ -1158,103 +1214,123 @@ private struct LocalPreview: View {
 }
 
 @MainActor
-func inspectSelection(_ selection: J, model: DesktopModel) async throws -> (J, J) {
-    let request: J = ["kind": "provider_validation_preview", "selections": [selection]]
-    let reply = try await model.read("/api/operation", body: request)
+func inspectSelections(_ selections: [J], model: DesktopModel) async throws -> J {
+    let request: J = ["kind": "provider_validation_preview", "selections": .array(selections)]
+    let result = try await model.read("/api/operation", body: request)["result"]
     try Task.checkCancellation()
-    let result = reply["result"]
-    guard LocalPreview.matches(result, [selection]),
-          let installation = result["installations"].items.first,
+    guard !selections.isEmpty, LocalPreview.matches(result, selections) else { throw DesktopError.invalid }
+    return result
+}
+
+@MainActor
+func inspectSelection(_ selection: J, model: DesktopModel) async throws -> (J, J) {
+    let result = try await inspectSelections([ModelChoice(selection).payload], model: model)
+    guard let installation = result["installations"].items.first,
           let check = result["checks"].items.first else { throw DesktopError.invalid }
     return (installation, check)
 }
 
 @MainActor
-func preflightTripProbe(_ profile: J, model: DesktopModel, submit: @escaping () -> Void) {
-    guard profile["provider"] == "claude" else {
-        submit()
-        return
-    }
-    let selection: J = ["provider": profile["provider"], "model": profile["model"], "effort": profile["effort"]]
+func inspectWriterProbe(_ profile: J, model: DesktopModel) async throws -> (version: String, issue: String?) {
+    let (installation, check) = try await inspectSelection(profile, model: model)
+    let version = installation["executable_version"].text
+    if let issue = try writerProbeIssue(installation, check: check) { return (version, issue) }
+    return (version, try await checkAgySignIn(installation, model: model))
+}
+
+@MainActor
+private func checkAgySignIn(_ installation: J, model: DesktopModel) async throws -> String? {
+    guard installation["provider"] == "agy" else { return nil }
+    let status = try await model.read("/api/providers/agy/installation")
+    try Task.checkCancellation()
+    return agyProbeIssue(installation, status: status)
+}
+
+@MainActor
+func preflightTripProbe(_ profile: J, model: DesktopModel, expectedVersion: String = "", submit: @escaping () -> Void) {
+    checkTripCLI(profile, model: model, expectedVersion: expectedVersion, resume: false) { _ in submit() }
+}
+
+@MainActor
+func preflightTripResume(_ profile: J, model: DesktopModel, expectedVersion: String, submit: @escaping (String) -> Void) {
+    checkTripCLI(profile, model: model, expectedVersion: expectedVersion, resume: true, submit: submit)
+}
+
+@MainActor
+private func checkTripCLI(_ profile: J, model: DesktopModel, expectedVersion: String, resume: Bool,
+                          submit: @escaping (String) -> Void) {
+    let project = model.projectID, revision = model.state["revision"], identity = model.identity, page = model.page
     Task {
         do {
-            let (installation, _) = try await inspectSelection(selection, model: model)
-            if let reason = try claudeTripIssue(installation, selection: selection) {
-                model.showError(reason)
-                return
+            let (installation, check) = try await inspectSelection(profile, model: model)
+            let version = installation["executable_version"].text
+            let changed = resume && !expectedVersion.isEmpty && !version.isEmpty && version != expectedVersion
+            // Only the service can record a permanent rejection and decide if a fresh retry is available.
+            if !changed {
+                if let reason = try tripProbeIssue(installation, check: check, expectedVersion: expectedVersion) {
+                    model.showError(reason)
+                    return
+                }
+                if let reason = try await checkAgySignIn(installation, model: model) {
+                    model.showError(reason)
+                    return
+                }
             }
-            submit()
+            guard project == model.projectID, revision == model.state["revision"],
+                  identity == model.identity, page == model.page else { throw DesktopError.stale }
+            if changed {
+                submit("This conversation used \(expectedVersion). The service now sees \(version). Request an exact resume only to check the original identity. The service may refuse and record the reason. Review recovery options in Sessions if that happens.")
+            } else {
+                submit("")
+            }
         } catch is CancellationError {
             return
         } catch {
-            model.showError("Could not check Claude Code. " + error.localizedDescription)
+            model.showError("Could not check the role’s CLI. " + error.localizedDescription)
         }
     }
 }
 
-func claudeTripIssue(_ installation: J, selection: J) throws -> String? {
-    guard installation["provider"] == "claude", selection["provider"] == "claude",
-          let reason = installation.fields["trip_unavailable_reason"] else { throw DesktopError.invalid }
-    if !installation["ready"].flag {
-        let guidance = installation["guidance"].text.trimmed
-        return guidance.isEmpty ? "Check Claude Code sign-in and run Local inspection again." : guidance
+func tripProbeIssue(_ installation: J, check: J, expectedVersion: String = "") throws -> String? {
+    if let reason = try versionIssue(installation, mode: "trip") { return reason }
+    let version = installation["executable_version"].text
+    if !expectedVersion.isEmpty && version != expectedVersion {
+        return "Prepared with \(expectedVersion). The service now sees \(version). Prepare verification again for the affected role."
     }
-    if !reason.isNull {
-        guard !reason.text.trimmed.isEmpty else { throw DesktopError.invalid }
-        return reason.text
-    }
-    guard !installation["executable_version"].text.trimmed.isEmpty else { throw DesktopError.invalid }
-    if installation["executable_version"] == "2.1.347 (Claude Code)" {
-        if installation["authentication"] != "cli_available" {
-            return "Update the service and run Local inspection again to check Claude Code sign-in."
-        }
-        if selection["model"] != "claude-opus-5-5" || selection["effort"] != "high" {
-            return "Choose claude-opus-5-5 at high effort for Claude Code 2.1.347."
-        }
-    }
-    return nil
+    return try profileIssue(installation, check: check, mode: "trip")
 }
 
 func mainCheckoutIssue(_ installation: J, check: J, single: Bool) throws -> String? {
-    guard !installation["executable_version"].text.isEmpty else {
-        return "Check the CLI installation in Providers, then try again."
+    let mode = single ? "writer" : "trip"
+    if let issue = try versionIssue(installation, mode: mode) { return issue }
+    if installation[mode + "_requires_worktree"].flag {
+        return "\(installation["executable_version"].text) requires a task with an isolated worktree."
     }
-    if installation["provider"] == "agy" {
-        return "AGY requires a task with an isolated worktree."
-    }
-    if installation["provider"] == "codex" && installation["executable_version"] == "codex-cli 0.177.4" {
-        return "Codex CLI 0.177.4 requires a task with an isolated worktree."
-    }
-    if installation["provider"] == "claude" && installation["executable_version"] == "2.1.347 (Claude Code)" {
-        return "Claude Code 2.1.347 requires a task with an isolated worktree."
-    }
-    if single {
-        if let issue = try writerVersionIssue(installation) { return issue }
-        guard let isolated = installation.fields["writer_requires_worktree"], isolated == true || isolated == false
-        else { throw DesktopError.invalid }
-        if isolated.flag { return "This writer requires a task with an isolated worktree." }
-        return try writerProbeIssue(installation, check: check)
-    }
-    guard let issue = installation.fields["trip_unavailable_reason"], issue.isNull || !issue.text.trimmed.isEmpty
-    else { throw DesktopError.invalid }
-    return issue.isNull ? nil : issue.text
+    return try profileIssue(installation, check: check, mode: mode)
 }
 
-// A missing compatibility field from an older service cannot authorize a probe.
-func writerVersionIssue(_ installation: J) throws -> String? {
-    guard let reason = installation.fields["writer_unavailable_reason"] else { throw DesktopError.invalid }
+private func versionIssue(_ installation: J, mode: String) throws -> String? {
+    let version = installation["executable_version"].text
+    if version.trimmed.isEmpty { return "Check the CLI installation in Providers, then try again." }
+    guard let reason = installation.fields[mode + "_unavailable_reason"] else { throw DesktopError.invalid }
     if !reason.text.trimmed.isEmpty { return reason.text }
-    guard reason.isNull, !installation["executable_version"].text.trimmed.isEmpty else { throw DesktopError.invalid }
+    let isolated = installation[mode + "_requires_worktree"]
+    guard reason.isNull, isolated == true || isolated == false,
+          installation[mode + "_supported_versions"].items.contains(.string(version)) else {
+        return "Update the service and run Local inspection again to confirm support for \(version)."
+    }
     return nil
 }
 
-func writerProbeIssue(_ installation: J, check: J) throws -> String? {
-    if let issue = try writerVersionIssue(installation) { return issue }
-    guard installation["provider"] == check["provider"],
-          let issue = check.fields["writer_profile_issue"] else {
-        return "Update the service and run Local inspection again to verify this writer profile."
+private func profileIssue(_ installation: J, check: J, mode: String) throws -> String? {
+    guard installation["provider"] == check["provider"], ["codex", "claude", "agy"].contains(check["provider"].text),
+          let issue = check.fields[mode + "_profile_issue"] else { throw DesktopError.invalid }
+    if !issue.isNull {
+        guard !issue.text.trimmed.isEmpty else { throw DesktopError.invalid }
+        return issue.text
     }
-    if installation["provider"] != "agy", !installation["ready"].flag {
+    if installation["provider"] == "agy" { return nil } // Separate CLI status check.
+    if !installation["ready"].flag {
         let guidance = installation["guidance"].text.trimmed
         return guidance.isEmpty ? "Check CLI sign-in and run Local inspection again." : guidance
     }
@@ -1263,9 +1339,12 @@ func writerProbeIssue(_ installation: J, check: J) throws -> String? {
        installation["authentication"] != "cli_available" {
         return "Update the service and run Local inspection again to check Claude Code sign-in."
     }
-    if issue.isNull { return nil }
-    guard !issue.text.trimmed.isEmpty else { throw DesktopError.invalid }
-    return issue.text
+    return nil
+}
+
+func writerProbeIssue(_ installation: J, check: J) throws -> String? {
+    if let reason = try versionIssue(installation, mode: "writer") { return reason }
+    return try profileIssue(installation, check: check, mode: "writer")
 }
 
 func agyProbeIssue(_ installation: J, status: J) -> String? {
@@ -1283,11 +1362,30 @@ func agyProbeIssue(_ installation: J, status: J) -> String? {
 private struct InstallationFacts: View {
     let installation: J
 
-    private var signIn: String {
-        if installation["authentication"] == "not_inspected" {
-            return "Installed. LLMRelay did not inspect CLI sign-in."
+    private func compatibility(_ name: String, mode: String) -> some View {
+        let versions = installation[mode + "_supported_versions"].items.map(\.text).filter { !$0.isEmpty }
+        let workspace = installation[mode + "_requires_worktree"].flag ? " · isolated worktree required" : ""
+        let status: String
+        do {
+            if let reason = try versionIssue(installation, mode: mode) {
+                status = reason
+            } else {
+                status = "Eligible for project verification" + workspace
+            }
+        } catch {
+            status = "Compatibility unknown. Check for a service update."
         }
-        guard installation["ready"].flag else { return "Local setup needs attention. Check your CLI in Terminal." }
+        return VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: name + " · " + status).fixedSize(horizontal: false, vertical: true)
+            facts(versions.isEmpty ? "No supported versions reported." : "Supported versions · " + versions.joined(separator: ", "))
+        }
+    }
+
+    private var signIn: String {
+        if installation["executable_version"].text.isEmpty { return "Sign-in unchecked. Check the CLI installation first." }
+        if installation["provider"] == "agy" { return "Use Check AGY status below to inspect sign-in and quota." }
+        if installation["authentication"] == "not_inspected" { return "CLI sign-in was not inspected." }
+        guard installation["ready"].flag else { return "CLI sign-in unconfirmed. Check the local setup details below." }
         switch installation["authentication"].text {
         case "cli_available": return "CLI sign-in confirmed for this service."
         case "chatgpt_free", "chatgpt_plus", "chatgpt_pro":
@@ -1300,23 +1398,14 @@ private struct InstallationFacts: View {
 
     var body: some View {
         let version = installation["executable_version"].text
-        Text(verbatim: providerName(installation["provider"].text) + " · " + (version.isEmpty ? "Version unknown" : version)).bold()
+        Divider()
+        Text(verbatim: providerName(installation["provider"].text) + " · " + (version.isEmpty ? "Version unknown" : "Installed " + version)).bold()
+        compatibility("TRIP", mode: "trip")
+        compatibility("Single agent", mode: "writer")
         Text(verbatim: signIn)
-        if let trip = installation.fields["trip_unavailable_reason"], !version.isEmpty {
-            if trip.isNull {
-                facts("This CLI version supports TRIP role verification. Verify each role in Project setup.")
-            } else if !trip.text.isEmpty {
-                facts("TRIP unavailable. " + trip.text)
-            }
+        if !installation["guidance"].text.isEmpty && (version.isEmpty || installation["provider"] != "agy") {
+            facts(installation["guidance"].text)
         }
-        let reason = installation["writer_unavailable_reason"].text
-        if !reason.isEmpty && reason != installation["guidance"].text {
-            facts("Single agent writing unavailable. " + reason)
-        } else if installation.fields["writer_unavailable_reason"] == J.null && !version.isEmpty {
-            let workspace = installation["writer_requires_worktree"].flag ? " in an isolated worktree" : ""
-            facts("This CLI version supports Single agent writer verification" + workspace + ". Each project profile needs its own probe.")
-        }
-        if !installation["guidance"].text.isEmpty { facts(installation["guidance"].text) }
         DisclosureGroup("Installation details") {
             let path = installation["executable_path"].text
             facts(installation["account_identity"].text.isEmpty ? "Account identity unavailable" : "Account identity reported by the CLI")
@@ -1332,7 +1421,7 @@ private struct AgyInspection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            facts("Check AGY’s CLI version and saved sign-in where supported. AGY 1.5.30 also checks Gemini quota. Folder trust and role verification are separate.")
+            facts("Check AGY’s CLI version and saved sign-in where supported. AGY 1.5.30 and 1.5.31 also check Gemini quota. Folder trust and role verification are separate.")
             Button(lookup.loading ? "Checking AGY…" : "Check AGY status") {
                 lookup.load(model, "/api/providers/agy/installation") { item in
                     if item["state"] == "unavailable" || item["state"] == "inspection_failed" { return true }
@@ -1362,7 +1451,7 @@ private struct AgyInspection: View {
         switch item["sign_in"].text {
         case "cli_available":
             Text("AGY accepted the CLI account check.")
-            if item["version"] == "1.5.30" { quota(item["gemini_quota"].items) }
+            if ["1.5.30", "1.5.31"].contains(item["version"].text) { quota(item["gemini_quota"].items) }
         case "authentication_required":
             Text("Open agy in Terminal as the user running LLMRelay. Complete sign-in there, then check again.")
         case "unchecked":
@@ -1372,6 +1461,9 @@ private struct AgyInspection: View {
         }
         switch item["runtime"].text {
         case "interactive_role_tools_observed", "interactive_candidate":
+            if item["runtime"] == "interactive_candidate" {
+                facts("This version can run TRIP project verification. Single agent writing is unavailable until qualification and review are complete.")
+            }
             facts("Each TRIP role requires published verification. During interactive verification, open /mcp in the managed terminal. Close the panel and return keyboard control when the LLMRelay tools appear.")
         case "managed_sign_in_blocked_in_qualification":
             facts("The managed read-only check could not use the saved CLI sign-in with Keychain files protected.")

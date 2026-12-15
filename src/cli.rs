@@ -413,6 +413,9 @@ enum WorkflowCliCommand {
         profile_revision: String,
         #[arg(long)]
         configuration: String,
+        /// Prepare a new probe for this activated admission, preserving it until activation.
+        #[arg(long)]
+        replace_admission_id: Option<String>,
     },
     /// Queues the disposable probe run that proves a pending admission.
     ProbeAdmission {
@@ -2530,11 +2533,13 @@ async fn run_workflow(args: WorkflowArgs) -> Result<()> {
             project,
             profile_revision,
             configuration,
+            replace_admission_id,
         } => WorkflowCommand::PrepareProfileAdmission {
             operation_id,
             project_id: project,
             profile_revision_id: profile_revision,
             execution_config_revision_id: configuration,
+            replace_admission_id,
         },
         WorkflowCliCommand::ProbeAdmission { project, admission } => {
             WorkflowCommand::ProbeProfileAdmission {

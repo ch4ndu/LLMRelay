@@ -1451,13 +1451,17 @@ private extension J {
     func admission(profile: String, configuration: String) -> J {
         self["admissions"].items.filter {
             $0["profile_revision_id"].text == profile && $0["execution_config_revision_id"].text == configuration
-        }.max { $0["updated_at"].text < $1["updated_at"].text } ?? .null
+        }.max {
+            if $0["updated_at"] == $1["updated_at"] { return $0["state"] != "activated" && $1["state"] == "activated" }
+            return $0["updated_at"].text < $1["updated_at"].text
+        } ?? .null
     }
 }
 
 @MainActor
 private struct TicketWriter: View {
     let scope: TicketScope
+    @State private var checkingWriter = false
 
     var body: some View {
         let workflow = scope.task["workflow"]
@@ -1486,16 +1490,25 @@ private struct TicketWriter: View {
             }
             Text("Task admission · " + ticketLabel(workflow["admission_state"].text))
             if !scope.task.finished && !scope.task.retired && !profile.isEmpty && !config.isEmpty {
-                admission(profile: profile, config: config)
+                admission(profile: profile, config: config, writer: writer?["current_revision"] ?? workflow["selected_profile_revision"])
+                if !run["attempt_id"].isNull {
+                    Text("After a CLI change, review the writer and configuration in Providers. If you replace its verification, start a new task. This run keeps its original evidence and history.")
+                }
             }
             Button("Manage profiles and configurations in Providers") { scope.open(.providers) }
         }
     }
 
-    @ViewBuilder private func admission(profile: String, config: String) -> some View {
+    @ViewBuilder private func admission(profile: String, config: String, writer: J) -> some View {
         let admission = scope.execution.admission(profile: profile, configuration: config)
-        let probe = scope.model.state["tasks"].items.first {
-            $0.id == admission["probe_task_id"].text && $0["project_id"].text == scope.project.id
+        let probe = scope.model.state["tasks"].items.first { task in
+            let workflow = task["workflow"]
+            let run = workflow["run"]
+            return task.id == admission["probe_task_id"].text && task["project_id"].text == scope.project.id &&
+                task.single && workflow["preset"] == "single_agent" && workflow["workspace_mode"] == "isolated_worktree" &&
+                workflow["profile_revision_id"].text == profile && workflow["execution_config_revision_id"].text == config &&
+                (run.isNull || (run["probe_admission_id"] == admission["id"] &&
+                    run["profile_revision_id"].text == profile && run["execution_config_revision_id"].text == config))
         }
         let run = probe?["workflow"]["run"] ?? .null
         let binding = "Profile \(profile)\nConfiguration \(config)"
@@ -1512,20 +1525,46 @@ private struct TicketWriter: View {
             if let probe {
                 Text(verbatim: "Probe · \(probe.ticketName)\n\(run["stage_reason"].text)")
             }
-            if run["stage"] == "probe_evidence_recorded" && run["probe_admission_id"].text == admission.id {
+            if let probe, probe["lifecycle"] == "done" && run["stage"] == "probe_evidence_recorded" && !run["attempt_id"].text.isEmpty {
                 Button("Activate admission") {
-                    let command: J = ["kind": "activate_profile_admission", "project_id": .string(scope.project.id),
-                                      "admission_id": .string(admission.id)]
-                    scope.submit(TicketRequest(command, "Activate admission", "Use the recorded probe evidence for this writer and configuration.\n" + binding, route: .workflow))
+                    preflightWriterActivation(scope.model, admission: admission, task: probe, writer: writer) {
+                        let command: J = ["kind": "activate_profile_admission", "project_id": .string(scope.project.id),
+                                          "admission_id": .string(admission.id)]
+                        scope.submit(TicketRequest(command, "Activate admission",
+                            "Use this probe for the writer and configuration. This replaces any previous activation for this pair. Runs tied to the old verification may require a new task.\n" + binding, route: .workflow))
+                    }
                 }
-            } else if probe == nil || probe?.finished == true {
-                Button("Queue probe run…") {
-                    let command: J = ["kind": "probe_profile_admission", "project_id": .string(scope.project.id),
-                                      "admission_id": .string(admission.id)]
-                    scope.submit(TicketRequest(command, "Queue probe run",
-                        "Queue one disposable task in its own worktree. This uses a paid model call. Activation remains separate.\n" + binding, route: .workflow))
-                }.disabled(!admission["probe_available"].flag || !admission["probe_unavailable_reason"].isNull)
+            } else if admission["probe_task_id"].isNull || probe?.finished == true {
+                let selection = TicketRole(writer)
+                Button(checkingWriter ? "Checking writer version…" : "Check version and probe…") {
+                    checkingWriter = true
+                }
+                .disabled(checkingWriter || writer.id != profile || !selection.complete ||
+                          !admission["probe_available"].flag || admission.fields["probe_unavailable_reason"] != J.null)
+                .task(id: checkingWriter) {
+                    guard checkingWriter else { return }
+                    defer { checkingWriter = false }
+                    do {
+                        let result = try await inspectWriterProbe(selection.config, model: scope.model)
+                        try Task.checkCancellation()
+                        guard scope.current, TicketScope(scope.model).execution == scope.execution else { throw DesktopError.stale }
+                        if let issue = result.issue {
+                            scope.model.showError("Probe unavailable. " + issue)
+                            return
+                        }
+                        let command: J = ["kind": "probe_profile_admission", "project_id": .string(scope.project.id),
+                                          "admission_id": .string(admission.id)]
+                        scope.submit(TicketRequest(command, "Queue probe run",
+                            "Queue one disposable task in its own worktree. This uses a paid model call. Activation remains separate.\nInstalled version \(result.version)\n" + binding, route: .workflow))
+                    } catch {
+                        guard !Task.isCancelled, scope.identity == scope.model.identity,
+                              scope.model.page == .tickets, scope.model.taskID == scope.task.id else { return }
+                        scope.model.showError("Could not verify the installed writer. " + error.localizedDescription)
+                    }
+                }
                 if !admission["probe_unavailable_reason"].text.isEmpty { Text(verbatim: admission["probe_unavailable_reason"].text) }
+            } else if probe == nil {
+                Text("The earlier probe could not be matched to this project. Refresh and review this writer in Providers.")
             }
         }
     }
@@ -1558,7 +1597,7 @@ private struct TicketRoles: View {
                 if !complete { Text("Complete the six role choices in Projects to use the defaults.") }
             }
             if !task.finished {
-                Text("Verify each exact role before activation. A running session keeps its current settings until a safe change.")
+                Text("After a CLI update, check role preparation. Verify only the roles that need it. A running session keeps its current settings until a safe change.")
                 if !focused { Toggle("Show role preparation and verification", isOn: $preparing) }
             }
             if !task.finished && (preparing || focused) {
@@ -1616,14 +1655,26 @@ private struct TicketRoleRows: View {
 private struct TicketVerification: View {
     let scope: TicketScope
     let preparation: J
+    @State private var checkingGroup = false
 
     private var role: String { preparation["role"].text }
     private var revision: J { preparation["requested_revision"] }
     private var projectDefault: Bool { preparation["task_profile_source"] == "project_default" }
     private var admission: J { preparation["runtime_admission"] }
+    private var observedVersion: String { preparation["compatibility"]["observed_version"].text }
+    private var effectiveSession: J? {
+        let generation = scope.task.setting(role, effective: true)["effective_generation_id"].text
+        guard !generation.isEmpty, !scope.task["active_attempt"].id.isEmpty else { return nil }
+        return scope.model.state["active_sessions"].items.first {
+            $0["task_id"] == scope.task["id"] && $0["attempt_id"] == scope.task["active_attempt"]["id"] &&
+                $0["role"].text == role && $0["role_generation_id"].text == generation &&
+                $0["provider"] == preparation["config"]["provider"] && $0["validation_cell"].isNull
+        }
+    }
     private var summary: String {
         let source = projectDefault ? "project default" : "task override"
-        return "\(ticketLabel(role)) · \(source) · revision \(revision.number ?? 0)\n\(TicketRole(preparation["config"]).summary)"
+        let version = observedVersion.isEmpty ? "" : "\nCLI at preparation · \(observedVersion)"
+        return "\(ticketLabel(role)) · \(source) · revision \(revision.number ?? 0)\n\(TicketRole(preparation["config"]).summary)" + version
     }
     private var proof: Bool {
         let key = preparation["capability_key"]
@@ -1649,6 +1700,13 @@ private struct TicketVerification: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if !observedVersion.isEmpty {
+                Text(verbatim: "CLI at preparation · " + observedVersion)
+                if let session = effectiveSession, !session["launch"]["executable_version"].text.isEmpty,
+                   session["launch"]["executable_version"].text != observedVersion {
+                    versionChange(session)
+                }
+            }
             if proof && projectDefault {
                 Text("Project default · verified")
             } else if proof && preparation["task_profile_source"] == "task_override" {
@@ -1665,10 +1723,14 @@ private struct TicketVerification: View {
                 }
             } else if preparation["status"] == "unverified" && preparation["compatibility"]["status"] == "matched" &&
                 (projectDefault || preparation["task_profile_source"] == "task_override") {
-                Text(projectDefault ? "Project default needs verification." : "Task override needs verification.")
+                Text(projectDefault ? "Verify this project default for the current CLI." : "Verify this task override, then activate it for this ticket.")
                 runtime
             } else {
-                Text("Current verification is unavailable. Review this role in Projects or choose a supported profile.")
+                Text("Verification is unavailable. Check CLI compatibility in Providers or edit this role to choose a supported profile.")
+                if !preparation["compatibility"]["message"].text.isEmpty {
+                    Text(verbatim: preparation["compatibility"]["message"].text)
+                }
+                Button("Check providers") { scope.open(.providers) }
             }
             DisclosureGroup("Verification details") {
                 VStack(alignment: .leading, spacing: 4) {
@@ -1681,6 +1743,30 @@ private struct TicketVerification: View {
                     if !admission["failure_reason"].text.isEmpty { Text(verbatim: admission["failure_reason"].text) }
                 }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
             }.font(.callout)
+        }
+    }
+
+    @ViewBuilder private func versionChange(_ session: J) -> some View {
+        Text(verbatim: "CLI changed since this session started with " + session["launch"]["executable_version"].text + ".")
+            .foregroundColor(.orange)
+        Text("Verification applies to new launches. It does not upgrade the existing session or guarantee it can resume.")
+        if role == "manager" || ["implementer", "plan_reviewer", "code_reviewer", "final_verifier"].contains(role) {
+            if revision == session["config_revision"] && scope.task.canEditRoles {
+                Text("For a replacement, use Edit and save a new role revision first. You can keep the same model and effort.")
+            }
+            if role == "manager" {
+                Text("After verification and any required activation, use Change manager at safe boundary in Decisions when offered.")
+                Button("Review manager controls") { scope.open(.decisions) }
+            } else {
+                Text("After verification and any required activation, check replacement eligibility in Sessions. Use a verified checkpoint and handoff when offered.")
+            }
+        } else {
+            Text("Check Decisions for available continuation options. Keep this task and its recorded work.")
+        }
+        Button("Review this session") {
+            guard scope.current else { scope.model.showError(DesktopError.stale.localizedDescription); return }
+            scope.model.sessionID = session.id
+            scope.model.navigate(.sessions)
         }
     }
 
@@ -1720,15 +1806,32 @@ private struct TicketVerification: View {
             Text("Verification · " + ticketLabel(state))
             if admission["state"] == "pending_approval", let count = recorded["fresh_call_count"].number, count > 0 {
                 let profiles = recorded["probes"].items.map {
-                    ticketLabel($0["role"].text) + " · " + TicketRole($0["profile"]).summary
+                    ticketLabel($0["role"].text) + " · " + TicketRole($0["profile"]).summary + " · " + $0["executable_version"].text
                 }.joined(separator: "\n")
                 Text("New model calls · \(count)")
-                Button("Approve verification calls…") {
-                    let command: J = ["kind": "trip", "action": "authorize_runtime_admission",
-                                      "admission_id": .string(admission.id), "scope_hash": admission["scope_hash"]]
-                    let detail = "\(summary)\n\nAuthorize \(count) paid verification calls in the disposable workspace. This does not authorize implementation.\n\(profiles)"
-                    scope.submit(TicketRequest(command, "Approve verification calls", detail))
-                }
+                Button(checkingGroup ? "Checking CLI versions…" : "Approve verification calls…") { checkingGroup = true }
+                    .disabled(checkingGroup)
+                    .task(id: checkingGroup) {
+                        guard checkingGroup else { return }
+                        defer { checkingGroup = false }
+                        do {
+                            let issue = try await RuntimeInspection.authorizationIssue(recorded, model: scope.model)
+                            try Task.checkCancellation()
+                            guard scope.current, recordedAdmission == recorded else { throw DesktopError.stale }
+                            if let issue {
+                                scope.model.showError(issue)
+                                return
+                            }
+                            let command: J = ["kind": "trip", "action": "authorize_runtime_admission",
+                                              "admission_id": .string(admission.id), "scope_hash": admission["scope_hash"]]
+                            let detail = "\(summary)\n\nAuthorize \(count) paid verification calls in the disposable workspace. This does not authorize implementation.\n\(profiles)"
+                            scope.submit(TicketRequest(command, "Approve verification calls", detail))
+                        } catch is CancellationError {
+                            return
+                        } catch {
+                            scope.model.showError("Could not check the CLIs for this group. " + error.localizedDescription)
+                        }
+                    }
             } else if state == "authorized" {
                 Button("Start verification…") { run(resume: false) }
             } else if state == "evidence_recorded" {
@@ -1769,15 +1872,18 @@ private struct TicketVerification: View {
 
     private func run(resume: Bool) {
         let recorded = recordedAdmission
-        guard let profile = recorded["probes"].items.first(where: { $0["role"].text == role })?["profile"],
+        let probe = recorded["probes"].items.first { $0["role"].text == role } ?? .null
+        let profile = probe["profile"]
+        let version = probe["executable_version"].text
+        guard !version.isEmpty, version == observedVersion,
               TicketRole(profile).complete, TicketRole(profile) == TicketRole(preparation["config"]),
-              resume ? canResume : admission["probe_state"] == "authorized" else {
+              resume ? canResume && session?["launch"]["executable_version"].text == version : admission["probe_state"] == "authorized" else {
             scope.model.showError(DesktopError.stale.localizedDescription)
             return
         }
         let command: J = ["kind": resume ? "runtime_probe_resume" : "runtime_probe_launch",
                           "admission_id": .string(admission.id), "role": .string(role)]
-        preflightTripProbe(profile, model: scope.model) {
+        preflightTripProbe(profile, model: scope.model, expectedVersion: version) {
             guard recordedAdmission == recorded, !resume || canResume else {
                 scope.model.showError(DesktopError.stale.localizedDescription)
                 return

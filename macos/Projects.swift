@@ -126,10 +126,12 @@ private struct ProjectContext {
                      confirm: title, detail: source + detail, onSuccess: success)
     }
 
-    func sendProbe(_ request: J, _ title: String, _ detail: String, profile: J,
+    func sendProbe(_ request: J, _ title: String, _ detail: String, profile: J, expectedVersion: String = "",
+                   stillSelected: @escaping () -> Bool = { true },
                    success: ((J) -> Void)? = nil) {
         guard verifySelection() else { return }
-        preflightTripProbe(profile, model: model) {
+        preflightTripProbe(profile, model: model, expectedVersion: expectedVersion) {
+            guard stillSelected() else { return }
             send(request, title, detail, operation: true, success: success)
         }
     }
@@ -1450,14 +1452,16 @@ private struct SetupInvocation: View {
             launch(discovery ? "Launch manager discovery" : "Launch \(role.roleTitle) probe")
         } else if role != "final_verifier" && session["status"] == "exited" && session["has_native_session"].flag &&
                     session["resume_count"] == 0 && compatible {
-            if live["transcript_epoch"].text.isEmpty || live["has_newer_generation"].checked {
+            if live["transcript_epoch"].text.isEmpty || live["has_newer_generation"].checked ||
+                live["launch"]["executable_version"].text.trimmed.isEmpty {
                 Text("The exact stopped session is unavailable. Refresh or review Diagnostics.")
             } else {
                 Button("Resume \(role.roleTitle) reporting turn") {
                     context.sendProbe(["kind": "role_resume", "session_id": session["id"], "prompt": "",
                                   "expected_epoch": live["transcript_epoch"]], "Resume \(role.roleTitle) reporting turn",
                                  source + "\nResume this exact stopped session once. This can spend provider quota.\nSession \(session.id) · \(live["transcript_epoch"].text)",
-                                 profile: selected["profile"]) { response in
+                                 profile: selected["profile"], expectedVersion: live["launch"]["executable_version"].text,
+                                 success: { response in
                         let result = response["result"]
                         guard result["status"] == "running_resumed_unverified", result["attempt_id"] == attempt,
                               result["task_id"] == live["task_id"], result["role_generation_id"] == live["role_generation_id"],
@@ -1465,7 +1469,7 @@ private struct SetupInvocation: View {
                             context.model.showError("The retained resume receipt did not match this setup session. Check Sessions before continuing.")
                             return
                         }
-                    }
+                    })
                 }
             }
         } else if ["launch_failed", "exited"].contains(session["status"].text) {
@@ -1719,12 +1723,79 @@ private struct InstallationReview: View {
     }
 }
 
+struct RuntimeInspection {
+    let preview: J
+    let bindings: [J]
+    let revision: J
+
+    @MainActor
+    static func inspect(_ profiles: [J], model: DesktopModel) async throws -> J {
+        var selections: [J] = []
+        for profile in profiles where profile.completeProfile {
+            let selection: J = ["provider": profile["provider"], "model": profile["model"], "effort": profile["effort"]]
+            if !selections.contains(selection) { selections.append(selection) }
+        }
+        guard !selections.isEmpty else { throw DesktopError.invalid }
+        return try await inspectSelections(selections, model: model)
+    }
+
+    @MainActor
+    static func authorizationIssue(_ admission: J, model: DesktopModel) async throws -> String? {
+        let probes = admission["probes"].items
+        let requested = probes.filter { ["pending_approval", "authorized"].contains($0["state"].text) }
+        guard !requested.isEmpty, admission["fresh_call_count"].number == Int64(requested.count),
+              Set(probes.map { $0["role"].text }).count == probes.count,
+              probes.allSatisfy({ setupRoles.contains($0["role"].text) && $0["profile"].completeProfile &&
+                  !$0["executable_version"].text.trimmed.isEmpty &&
+                  ["pending_approval", "authorized", "current"].contains($0["state"].text) }) else {
+            return "The verification group is incomplete. Refresh or prepare the affected role again."
+        }
+        let preview = try await inspect(probes.map { $0["profile"] }, model: model)
+        let local = RuntimeInspection(preview: preview, bindings: [], revision: model.state["revision"])
+        for probe in probes {
+            if let issue = local.issue(probe["profile"], expectedVersion: probe["executable_version"].text) {
+                return probe["role"].text.roleTitle + " · " + issue
+            }
+        }
+        if let agy = requested.first(where: { $0["profile"]["provider"] == "agy" }) {
+            let status = try await model.read("/api/providers/agy/installation")
+            try Task.checkCancellation()
+            return agyProbeIssue(local.installation(agy["profile"]), status: status)
+        }
+        return nil
+    }
+
+    func installation(_ profile: J) -> J {
+        preview["installations"].items.first { $0["provider"] == profile["provider"] } ?? .null
+    }
+
+    @MainActor
+    func issue(_ profile: J, expectedVersion: String = "") -> String? {
+        let check = preview["checks"].items.first { row in
+            ["provider", "model", "effort"].allSatisfy { row[$0] == profile[$0] }
+        }
+        guard let check else { return "No local check matched this profile." }
+        do {
+            return try tripProbeIssue(installation(profile), check: check, expectedVersion: expectedVersion)
+        } catch {
+            return "The service could not confirm compatibility. Check the service version and inspect again."
+        }
+    }
+}
+
 @MainActor
 private struct ProjectRuntime: View {
     let context: ProjectContext
     @State private var selection = ""
     @State private var role = ""
     @State private var socket = ""
+    @State private var inspection: RuntimeInspection?
+    @State private var inspecting = false
+    @State private var inspectionError = ""
+
+    private var current: RuntimeInspection? {
+        inspection?.revision == context.state["revision"] ? inspection : nil
+    }
 
     private var active: J {
         if context.setup["state"] == "activated" { return context.setup }
@@ -1761,9 +1832,12 @@ private struct ProjectRuntime: View {
                             .id([record["record_id"].text, record["session_id"].text, String(record["task_version"].number ?? -1)])
                     }
                 }
-                ForEach(setupRoles, id: \.self) { key in
-                    Text("\(key.roleTitle) · \(defaults[key].profileLabel)")
-                }
+                Button(inspecting ? "Checking…" : "Check CLI versions and runtime proofs") { inspect() }
+                    .disabled(inspecting)
+                Text("Local checks use no model calls. Check again after a CLI update. Sign-in, folder trust and quota may still need attention.")
+                    .font(.caption).foregroundColor(.secondary)
+                if !inspectionError.isEmpty { Text(verbatim: inspectionError) }
+                ForEach(setupRoles, id: \.self) { key in runtimeRole(key) }
                 prepareControls
                 if admissions.isEmpty {
                     Text("No project verification group has been prepared.")
@@ -1794,30 +1868,102 @@ private struct ProjectRuntime: View {
         }
     }
 
+    private func inspect() {
+        guard context.verifySelection(), !inspecting else { return }
+        inspection = nil
+        inspectionError = ""
+        inspecting = true
+        Task {
+            defer { inspecting = false }
+            do {
+                let preview = try await RuntimeInspection.inspect(setupRoles.map { defaults[$0] }, model: context.model)
+                let reply = try await context.model.read("/api/diagnostics/runtime-bindings")
+                guard case let .array(bindings) = reply["bindings"] else { throw DesktopError.invalid }
+                guard context.verifySelection() else { return }
+                inspection = RuntimeInspection(preview: preview, bindings: bindings, revision: context.state["revision"])
+            } catch is CancellationError {
+                return
+            } catch {
+                inspectionError = "Could not check CLI versions and proofs. " + error.localizedDescription
+            }
+        }
+    }
+
+    private func runtimeRole(_ key: String) -> some View {
+        let profile = defaults[key]
+        let selected = active.selection(key)
+        let publications = admissions.flatMap { $0["probes"].items }.filter {
+            $0["role"].text == key && $0["state"] == "published" && matchesActive($0)
+        }
+        let version = publications.first?["executable_version"].text ?? ""
+        let setupVersion = selected["compatibility"]["observed_version"].text
+        let installed = current?.installation(profile)["executable_version"].text ?? ""
+        let installedLabel = current == nil ? "Unchecked" : (installed.isEmpty ? "Unknown" : installed)
+        let recordedLabel = publications.isEmpty ? "No proof" : (version.isEmpty ? "Unknown" : version)
+        let capability = ProfileEvidence(project: context.project, setup: active, selection: selected)
+            .currentCapability(current?.bindings ?? [], capabilities: context.state["capabilities"].items)
+        let proven = !installed.isEmpty && capability["version"].text == installed && selected["profile_hash"].isDigest &&
+            publications.contains { probe in
+                probe["executable_version"].text == installed && probe["capability_id"].text == capability.id &&
+                    probe["capability_key"] == capability["config_hash"]
+            }
+        return VStack(alignment: .leading, spacing: 4) {
+            Text("\(key.roleTitle) · \(profile.profileLabel)").font(.headline)
+            Text("Installed · \(installedLabel)    Last published CLI · \(recordedLabel)")
+            if publications.isEmpty && !setupVersion.isEmpty {
+                Text("Setup observed \(setupVersion). Runtime verification is separate.")
+            }
+            if current != nil {
+                if proven {
+                    Text("Current runtime proof · \(capability["checked_at"].localTime)")
+                } else if !version.isEmpty && !installed.isEmpty && version != installed {
+                    Text("The CLI version changed. This proof does not cover the installed version.")
+                } else {
+                    Text("No current runtime proof confirmed for this profile.")
+                }
+                if let issue = prepareIssue(key) {
+                    Text(verbatim: issue)
+                } else if !proven {
+                    Button("Prepare \(key.roleTitle) verification only") { prepare(key) }
+                        .disabled(!socketValid)
+                }
+            }
+        }
+    }
+
+    private func prepareIssue(_ key: String) -> String? {
+        let selected = active.selection(key)
+        guard defaults[key].completeProfile, selected["profile_hash"].isDigest, selected["current_adapter_hash"].isDigest,
+              ["provider", "model", "effort"].allSatisfy({ defaults[key][$0] == selected["profile"][$0] }) else {
+            return "The active profile is incomplete or changed. Check project settings."
+        }
+        guard let current else { return "Check CLI versions and proofs first." }
+        return current.issue(defaults[key])
+    }
+
     private var prepareControls: some View {
         let requested = role.isEmpty ? setupRoles : [role]
-        let blocked = requested.filter { !defaults[$0].completeProfile || !active.selection($0)["compatibility"].allowsFreshCheck }
+        let blocked = requested.contains { prepareIssue($0) != nil }
         return VStack(alignment: .leading, spacing: 8) {
             Picker("Profiles to verify", selection: $role) {
                 Text("All six defaults").tag("")
                 ForEach(setupRoles, id: \.self) { key in Text(key.roleTitle).tag(key) }
             }
-            ForEach(blocked, id: \.self) { key in
-                Text("\(key.roleTitle) unavailable · \(active.selection(key)["compatibility"]["message"].text)")
-            }
+            if current == nil { Text("Check CLI versions and proofs before preparing verification.") }
             if setupRoles.contains(where: { defaults[$0]["provider"] == "claude" }) {
                 TextField("Confirmed absolute cmux socket path for legacy Claude checks only", text: $socket)
                 if !socketValid { Text("Use an absolute socket path or leave it blank for functional verification.") }
             }
-            Button("Prepare exact runtime verification") { prepare(role) }.disabled(!blocked.isEmpty || !socketValid)
+            Button("Prepare exact runtime verification") { prepare(role) }.disabled(blocked || !socketValid)
         }
     }
 
     private func prepare(_ role: String) {
+        let roles = role.isEmpty ? setupRoles : [role]
+        guard socketValid, roles.allSatisfy({ prepareIssue($0) == nil }) else { return }
         var body: J = ["action": "prepare_runtime_admission", "project_id": context.project["id"],
                        "expected_version": context.project["version"]]
         if !role.isEmpty { body["role"] = .string(role) }
-        let roles = role.isEmpty ? setupRoles : [role]
         let profiles = roles.map { "\($0.roleTitle) · \(defaults[$0].profileLabel)" }.joined(separator: "\n")
         let useSocket = !socket.isEmpty && roles.contains { defaults[$0]["provider"] == "claude" }
         if useSocket { body["cmux_socket_path"] = .string(socket) }
@@ -1841,13 +1987,46 @@ private struct ProjectRuntime: View {
             ["provider", "model", "effort"].allSatisfy { profile[$0] == defaults[key][$0] }
     }
 
+    private func superseded(_ probe: J, in admission: J) -> Bool {
+        admissions.prefix { $0.id != admission.id }.contains { newer in
+            ["authorized", "running", "awaiting_publication", "ready"].contains(newer["state"].text) &&
+                newer["probes"].items.contains {
+                    $0["role"] == probe["role"] && ["authorized", "running", "awaiting_resume", "evidence_recorded", "current", "published"].contains($0["state"].text)
+                }
+        }
+    }
+
+    private func authorize(_ admission: J, requested: Int, detail: String) {
+        guard context.verifySelection(), !inspecting else { return }
+        inspecting = true
+        Task {
+            defer { inspecting = false }
+            do {
+                let issue = try await RuntimeInspection.authorizationIssue(admission, model: context.model)
+                guard selection == admission.id, context.verifySelection() else { return }
+                if let issue {
+                    inspection = nil
+                    context.model.showError(issue)
+                    return
+                }
+                context.setupAction(["action": "authorize_runtime_admission", "admission_id": admission["id"],
+                                     "scope_hash": admission["scope_hash"]],
+                                    "Approve \(requested) fresh runtime calls", detail)
+            } catch is CancellationError {
+                return
+            } catch {
+                context.model.showError("Could not check the CLIs for this group. " + error.localizedDescription)
+            }
+        }
+    }
+
     private func group(_ admission: J) -> some View {
         let probes = admission["probes"].items
         let roles = probes.map { $0["role"].text }
         let count = admission["fresh_call_count"].number
         let valid = !probes.isEmpty && Set(roles).count == roles.count && probes.allSatisfy(matchesActive) &&
             admission["scope_hash"].isDigest && (count ?? -1) >= 0
-        let summary = probes.map { "\($0["role"].text.roleTitle) · \($0["profile"].profileLabel) · \($0["state"].text.words)" }.joined(separator: "\n")
+        let summary = probes.map { "\($0["role"].text.roleTitle) · \($0["profile"].profileLabel) · \($0["executable_version"].text) · \($0["state"].text.words)" }.joined(separator: "\n")
         let requested = probes.filter { ["pending_approval", "authorized"].contains($0["state"].text) }.count
         let source = "Group \(admission.id)\nScope \(admission["scope_hash"].text)\nActive setup \(active["setup_operation_id"].text)\nConfiguration \(configuration.id)"
         let repairs = corrections(admission)
@@ -1858,11 +2037,13 @@ private struct ProjectRuntime: View {
             if !admission["failure_reason"].text.isEmpty { Text(verbatim: admission["failure_reason"].text) }
             if valid && admission["state"] == "pending_approval" && count == Int64(requested) && requested > 0 &&
                 probes.allSatisfy({ ["pending_approval", "authorized", "current"].contains($0["state"].text) }) {
-                Button("Approve \(requested) fresh runtime calls") {
-                    context.setupAction(["action": "authorize_runtime_admission", "admission_id": admission["id"],
-                                         "scope_hash": admission["scope_hash"]],
-                                        "Approve \(requested) fresh runtime calls",
-                                        "Allow only the displayed disposable checks. Launch each separately. Calls can use provider quota.\n\(summary)\n\n\(source)")
+                if probes.contains(where: { superseded($0, in: admission) || groupIssue($0) != nil }) {
+                    Text("This group cannot be approved. Check each role below and prepare only the roles that need verification.")
+                } else {
+                    Button("Approve \(requested) fresh runtime calls") {
+                        authorize(admission, requested: requested,
+                                  detail: "Allow only the displayed disposable checks. Launch each separately. Calls can use provider quota.\n\(summary)\n\n\(source)")
+                    }.disabled(inspecting)
                 }
             }
             ForEach(probes.indices, id: \.self) { index in
@@ -1874,7 +2055,8 @@ private struct ProjectRuntime: View {
                 let key = action["binding"]["role"].text
                 Text(verbatim: action["reason"].text)
                 Button("Prepare corrected runtime verification · \(key.isEmpty ? "All roles" : key.roleTitle)") { prepare(key) }
-                    .disabled(!action["enabled"].flag || !socketValid || !active.selection(key)["compatibility"].allowsFreshCheck)
+                    .disabled(!action["enabled"].flag || !socketValid ||
+                              (key.isEmpty ? setupRoles : [key]).contains { prepareIssue($0) != nil })
             }
         }
     }
@@ -1888,27 +2070,27 @@ private struct ProjectRuntime: View {
         }
     }
 
+    private func groupIssue(_ probe: J) -> String? {
+        let version = probe["executable_version"].text
+        if version.trimmed.isEmpty { return "This group has no recorded CLI version. Update the service and prepare a new check." }
+        return current?.issue(probe["profile"], expectedVersion: version)
+    }
+
     private func probeRow(_ probe: J, admission: J, valid: Bool, source: String) -> some View {
         let key = probe["role"].text, status = probe["state"].text
-        let compatibility = active.selection(key)["compatibility"]
         let session = active["sessions"].items.first {
             !$0.id.isEmpty && $0["id"] == probe["session_id"] && $0["role"] == probe["role"] &&
                 $0["attempt_id"] == probe["attempt_id"] && $0["status"] == probe["session_status"]
         }
-        let superseded = admissions.prefix { $0.id != admission.id }.contains { newer in
-            ["authorized", "running", "awaiting_publication", "ready"].contains(newer["state"].text) &&
-                newer["probes"].items.contains {
-                    $0["role"] == probe["role"] && ["authorized", "running", "awaiting_resume", "evidence_recorded", "current", "published"].contains($0["state"].text)
-                }
-        }
         let recovery = active["recoveries"].items.contains { $0["runtime_admission_id"] == admission["id"] && $0["role"] == probe["role"] }
         let conflict = conflictingRole(key, attempt: probe["attempt_id"], sessions: active["sessions"].items)
-        let profile = "\(key.roleTitle) · \(probe["profile"].profileLabel)"
+        let version = probe["executable_version"].text
+        let profile = "\(key.roleTitle) · \(probe["profile"].profileLabel) · CLI \(version.isEmpty ? "unknown" : version)"
         let detail = "\(profile)\n\(source)\nProfile \(probe["profile_hash"].text)\nAttempt \(probe["attempt_id"].text)\n\(probe["workspace_path"].text)"
         return VStack(alignment: .leading, spacing: 5) {
             Divider()
             Text(verbatim: profile).font(.headline)
-            Text("\(status.words) · \(probe["qualification_contract"] == "functional-v2" ? "Functional qualification" : "Legacy or unknown qualification") · \(key.setupMode)")
+            Text("\(status == "current" ? "Verified at preparation" : status.words) · \(probe["qualification_contract"] == "functional-v2" ? "Functional qualification" : "Legacy or unknown qualification") · \(key.setupMode)")
             if !probe["workspace_path"].text.isEmpty { Text(verbatim: probe["workspace_path"].text).textSelection(.enabled) }
             if let session {
                 Text("\(probe["session_status"].text.words) · \(probe["readiness"].text.words) · \(probe["hook_trust"].text.words)")
@@ -1917,30 +2099,32 @@ private struct ProjectRuntime: View {
             if !probe["failure_reason"].text.isEmpty { Text(verbatim: probe["failure_reason"].text) }
             if recovery {
                 Text("Resolve this session’s recovery record before continuing.")
-            } else if superseded {
+            } else if superseded(probe, in: admission) {
                 Text("A newer verification covers this role. Select that group to continue.")
             } else if let conflict {
                 Text("Wait for \(conflict) to exit before continuing.")
+            } else if let issue = groupIssue(probe) {
+                Text(verbatim: issue)
             } else if valid && !admission["authorized_at"].text.isEmpty && !probe["attempt_id"].text.isEmpty {
                 if status == "evidence_recorded" && probe["session_status"] == "exited" && session != nil {
                     Button("Publish \(key.roleTitle) runtime proof") {
                         context.setupAction(["action": "publish_runtime_proof", "admission_id": admission["id"], "role": probe["role"]],
                                             "Publish runtime proof", "Publish this recorded evidence for the exact selected profile.\n\(detail)\nSession \(probe["session_id"].text)")
                     }
-                } else if !compatibility.allowsFreshCheck {
-                    Text(verbatim: compatibility["message"].text)
                 } else if status == "authorized" && probe["session_id"].isNull && ["authorized", "running"].contains(admission["state"].text) {
                     Button("Launch \(key.roleTitle) runtime check") {
                         context.sendProbe(["kind": "runtime_probe_launch", "admission_id": admission["id"], "role": probe["role"]],
-                                     "Launch runtime check", "Spend one authorized fresh provider call.\n\(detail)", profile: probe["profile"])
+                                     "Launch runtime check", "Spend one authorized fresh provider call.\n\(detail)",
+                                     profile: probe["profile"], expectedVersion: version, stillSelected: { selection == admission.id })
                     }
                 } else if ["running", "awaiting_resume"].contains(status) && key != "final_verifier" &&
                             probe["session_status"] == "exited" && probe["has_native_session"].flag &&
                             session?["resume_count"] == 0 && ["running", "awaiting_publication"].contains(admission["state"].text) {
                     Button("Resume \(key.roleTitle) runtime check") {
                         context.sendProbe(["kind": "runtime_probe_resume", "admission_id": admission["id"], "role": probe["role"]],
-                                     "Resume runtime check", "Resume this exact retained provider session for its report.\n\(detail)\nSession \(probe["session_id"].text)", profile: probe["profile"])
-                    }.disabled(!compatibility.allowsCheckResume)
+                                     "Resume runtime check", "Resume this exact retained provider session for its report.\n\(detail)\nSession \(probe["session_id"].text)",
+                                     profile: probe["profile"], expectedVersion: version, stillSelected: { selection == admission.id })
+                    }
                 }
             }
         }

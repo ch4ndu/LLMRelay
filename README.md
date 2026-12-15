@@ -2,7 +2,7 @@
 
 LLMRelay is a native macOS app for assigning development tasks to coding agents. Describe a change, choose a workflow, answer questions and permission requests, and review the result before accepting it.
 
-LLMRelay uses your existing CLI sign-in on your Mac. TRIP roles can use Codex, Claude Code, or Google Antigravity (AGY), individually or in combination. AGY 1.5.25 and 1.5.30 require a successful project check for each selected TRIP role in an isolated worktree. Both versions support Single agent writing after profile verification and activation. Model calls use your account’s allowance and go through the selected CLI.
+LLMRelay uses your existing CLI sign-in on your Mac. TRIP roles can use Codex, Claude Code, or Google Antigravity (AGY), individually or in combination. AGY 1.5.25, 1.5.30 and 1.5.31 require a successful project check for each selected TRIP role in an isolated worktree. All three versions support Single agent writing after profile verification and activation. Model calls use your account’s allowance and go through the selected CLI.
 
 ## Choose how you want to work
 

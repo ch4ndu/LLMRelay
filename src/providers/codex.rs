@@ -166,10 +166,8 @@ pub(crate) fn prepare_with_bundles(
         None => super::executable_and_version(Provider::Codex)?,
     };
     let contract_binding = bundles.resolve(Provider::Codex, &version, role)?;
+    super::require_trip_selection(Provider::Codex, &version, model, effort)?;
     if version == STRUCTURED_WRITER_VERSION {
-        if model != structured_writer::MODEL || effort != "high" {
-            bail!("Codex CLI 0.177.4 TRIP roles require gpt-6.3-astra at high effort in an isolated worktree")
-        }
         let root = assets
             .runner
             .ancestors()

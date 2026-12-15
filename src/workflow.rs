@@ -9455,6 +9455,23 @@ fn continuation_actions(
                             == Some(true)
                     });
                 let resumable = quiescent && native_session && production_capability_current;
+                // Continue releases an ordinary task pause. Direct role resume
+                // is only permitted during a pause for held validation work.
+                if resumable
+                    && ordinary_task.is_some_and(|task| match task.attention.as_str() {
+                        "pause_requested" | "needs_recovery" => true,
+                        "paused" => {
+                            task.lifecycle != "validation"
+                                || !task
+                                    .active_attempt
+                                    .as_ref()
+                                    .is_some_and(|a| a["status"] == "held")
+                        }
+                        _ => false,
+                    })
+                {
+                    continue;
+                }
                 actions.push(continuation(
                     if resumable {
                         ContinuationActionKind::ExactResume
@@ -11800,6 +11817,9 @@ fn validated_profile_capability(
              WHERE provider=?1 AND role=?2 AND mode=?5 AND status='supported'
                AND json_extract(proof_json,'$.admission_id')=?3
                AND json_extract(proof_json,'$.prepared_scope_hash')=?4
+               AND json_extract(proof_json,'$.probe_task_id')=(
+                   SELECT t.id FROM profile_admissions pa JOIN tasks t ON t.id=pa.probe_task_id
+                   WHERE pa.id=?3 AND pa.state='pending' AND t.lifecycle='done')
              ORDER BY checked_at DESC,rowid DESC LIMIT 1",
             params![
                 profile.provider.to_string(),
@@ -14815,7 +14835,8 @@ fn workflow_execution_projection(
             let mut statement = connection.prepare(
                 "SELECT id,profile_revision_id,execution_config_revision_id,state,state_reason,activated_at,updated_at,
                         probe_task_id
-                 FROM profile_admissions WHERE project_id=?1 ORDER BY updated_at DESC LIMIT 50",
+                 FROM profile_admissions WHERE project_id=?1
+                 ORDER BY updated_at DESC,state='activated' DESC,rowid DESC LIMIT 50",
             )?;
             let rows = statement
                 .query_map(params![project_id], |row| {
@@ -15243,6 +15264,7 @@ pub fn execute_workflow_command(
             project_id,
             profile_revision_id,
             execution_config_revision_id,
+            replace_admission_id,
             ..
         } => {
             let profile = writer_profile_revision(&transaction, project_id, profile_revision_id)?;
@@ -15262,13 +15284,38 @@ pub fn execute_workflow_command(
                 execution_config_revision_id,
                 &config_hash,
             )?;
+            if let Some(active) = replace_admission_id {
+                let current: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM profile_admissions
+                     WHERE id=?1 AND project_id=?2 AND profile_revision_id=?3
+                       AND execution_config_revision_id=?4 AND state='activated')",
+                    params![
+                        active,
+                        project_id,
+                        profile_revision_id,
+                        execution_config_revision_id
+                    ],
+                    |row| row.get(0),
+                )?;
+                if !current {
+                    bail!(
+                        "The activated writer changed. Refresh the profile before reverifying it."
+                    )
+                }
+            }
             let existing: Option<(String, String, Option<String>)> = transaction
                 .query_row(
                     "SELECT id,state,state_reason FROM profile_admissions
                      WHERE profile_revision_id=?1 AND execution_config_revision_id=?2
-                       AND prepared_scope_hash=?3 AND state IN ('pending','activated')
-                     ORDER BY created_at DESC LIMIT 1",
-                    params![profile_revision_id, execution_config_revision_id, scope],
+                       AND prepared_scope_hash=?3
+                       AND (state='pending' OR (state='activated' AND ?4 IS NULL))
+                     ORDER BY state='activated' DESC, created_at DESC LIMIT 1",
+                    params![
+                        profile_revision_id,
+                        execution_config_revision_id,
+                        scope,
+                        replace_admission_id
+                    ],
                     |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;

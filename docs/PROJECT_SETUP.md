@@ -142,6 +142,14 @@ A reviewed configuration correction can add verification checks while the projec
 
 ## Providers: local inspection
 
+On macOS, choose **Providers → Local inspection → Compare CLI versions**.
+This shows the CLI each service lookup found and the exact versions supported
+by the running release for TRIP and Single agent. No model ID or paid call
+is needed. A version can support only one workflow or require an isolated
+worktree. A missing CLI or an unsupported version is separate from sign-in.
+Use the provider's own CLI to sign in. Check quota separately and respond
+to folder trust requests in the provider session.
+
 Open **Providers**, select local catalog entries, and choose **Inspect providers**.
 This reads installation, version, authentication and local catalog facts. It
 starts no provider conversation and does not establish model availability,
@@ -155,7 +163,7 @@ sign-in status as the user running the service. It keeps only the sign-in
 outcome from this check. If the check fails, run `claude auth status` in
 Terminal and sign in through Claude Code if needed.
 
-For Google Antigravity, choose **Check AGY status**. On macOS with AGY 1.5.20, 1.5.25 or 1.5.30,
+For Google Antigravity, choose **Check AGY status**. On macOS with AGY 1.5.20, 1.5.25, 1.5.30 or 1.5.31,
 LLMRelay checks the service account's saved CLI sign-in with a session-list
 request for an empty folder. The check does not use API keys from the environment. If AGY requests authentication, open `agy` in a terminal
 as the service account, complete sign-in there, then run the check again. An
@@ -163,8 +171,8 @@ inconclusive check leaves the sign-in state unknown. Other versions and
 platforms show the installation result only. You can save Antigravity in project
 role settings and Single agent writer profiles. Ordinary TRIP worktree dispatch
 requires the selected role’s published project verification. For an independent Single agent writer, select `gemini-4-neon-high` with
-high effort on AGY 1.5.25 or 1.5.30, choose an isolated worktree and complete
-profile admission. Main checkout is unavailable for AGY. Both versions allow
+high effort on AGY 1.5.25, 1.5.30 or 1.5.31, choose an isolated worktree and complete
+profile admission. Main checkout is unavailable for AGY. AGY 1.5.25, 1.5.30 and 1.5.31 allow
 project verification across all six TRIP roles.
 Version changes require their own verification.
 
@@ -181,7 +189,7 @@ invocation. It shows when the tool list is waiting, when the keyboard can
 be returned, and when the native hook received the task release. If AGY
 reports that a turn ended with an error while the session is still open,
 choose **View output** to read the CLI's message. Automatic guidance waits
-after a turn error. Check the actual effects before resuming. On 1.5.30,
+after a turn error. Check the actual effects before resuming. On 1.5.30 and 1.5.31,
 **Providers → Check AGY status** also requests `agy usage --json` after
 successful sign-in and shows available Gemini quota windows and local reset
 times. Quota is a snapshot. A turn error alone does not identify its cause.
@@ -324,7 +332,7 @@ Both workflows use a view-only terminal. Review one-time command requests
 in **Sessions**. Main checkout and interactive Codex TRIP sessions remain
 unavailable for this version.
 
-AGY 1.5.25 and [1.5.30](provider-qualification-20261011.md#antigravity-1530-single-agent-writer) support isolated writing with `gemini-4-neon-high` at high effort.
+AGY 1.5.25, [1.5.30](provider-qualification-20261011.md#antigravity-1530-single-agent-writer) and [1.5.31](provider-qualification-20261011.md#antigravity-1531-single-agent-writer) support isolated writing with `gemini-4-neon-high` at high effort.
 
 Upgrading requires a fresh matching profile probe and admission. A proof for
 an earlier version cannot authorize 2.1.346. The native qualification records describe the tested
@@ -502,8 +510,30 @@ or setup authority requires its own replacement/verification flow. Runtime
 probes instead use **Prepare a new verification**; final-verifier
 invocations remain fresh-only.
 
-An adapter update alone does not qualify existing profiles. After a CLI upgrade,
-complete the current setup/runtime verification for each exact role identity you
-intend to activate. Historical Supported rows remain evidence for their original
-identity and cannot substitute for current proof. A failed retained runtime probe
-uses **Prepare a new verification** rather than silently restarting.
+### After a provider CLI upgrade on macOS
+
+1. Compare versions in Providers. If the installed version is unsupported,
+   use a supported CLI or a release of LLMRelay that supports it. Refresh the
+   inspection after changing the service environment.
+2. For project defaults, open **Projects → TRIP setup → Runtime verification** and
+   choose **Check CLI versions and runtime proofs**. Compare the installed
+   version with each role's last published version. Prepare only roles missing
+   current proof. Preparation makes no model calls. Review the call count before
+   approving, then run and publish each required check.
+3. For a task override, open **Tickets → Workflow** and show role preparation.
+   Verify the affected revision and activate it for the ticket. Main checkout
+   access requires separate verification. A CLI change after preparation
+   requires a new check for that role.
+4. For Single agent, select the same writer and execution configuration in
+   **Providers → Single agent**. Choose **Reverify writer** to prepare a
+   replacement without a paid call. **Check version and probe** queues a paid
+   disposable task after confirmation. Only the latest completed probe can
+   activate the replacement. The previous activation remains in place until
+   then. Each launch still checks the current installation and account.
+
+Existing conversations keep their original identity. Review **Sessions** or
+**Decisions** for an exact resume, a fresh session or an eligible replacement
+at a safe boundary. The service can reject a changed identity. A failed
+runtime probe needs a new verification. Finish existing Single agent runs
+before replacing their activation when possible. A run bound to a superseded
+activation needs a new task.

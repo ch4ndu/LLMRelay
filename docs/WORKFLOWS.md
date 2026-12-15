@@ -35,7 +35,7 @@ for a first task. The sections below include detailed behavior for troubleshooti
 ## Provider-independent TRIP roles
 
 Manager, Explorer, Plan Reviewer, Implementer, Code Reviewer and Final Verifier
-can each use Codex, Claude, or Antigravity. Antigravity 1.5.25 or 1.5.30 on macOS
+can each use Codex, Claude, or Antigravity. Antigravity 1.5.25, 1.5.30 or 1.5.31 on macOS
 requires a published functional check for each selected role in the project’s
 isolated worktree configuration. Each role
 keeps its own session and review authority; using one provider does not merge
@@ -158,7 +158,7 @@ again unchanged reuses the same request, and a changed request after a refresh
 is sent only after you choose it again.
 
 Single agent is available for supported Codex and Claude writers and for AGY
-1.5.25 or 1.5.30 on macOS with `gemini-4-neon-high`, high effort, and an isolated worktree.
+1.5.25, 1.5.30 or 1.5.31 on macOS with `gemini-4-neon-high`, high effort, and an isolated worktree.
 The [native verification record](provider-qualification-20261011.md) documents
 provider checks and ordinary task execution, including a controlled Claude
 restart and dashboard acceptance. Your own profile must still pass its admission

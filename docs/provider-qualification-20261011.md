@@ -907,3 +907,69 @@ Verify fresh write, retained recall, credential rotation, authenticated
 report and process cleanup. Run `agy_writer_filesystem_policy` against the
 same evidence and obtain independent review before enabling the contract.
 Then verify ordinary profile activation and a disposable task in the app.
+
+### Antigravity 1.5.31 Single agent writer
+
+Independent review on December 14, 2026 approved pack revision 5 for the
+isolated macOS writer with `gemini-4-neon-high` at high effort. The 1.5.25
+and 1.5.30 policies are unchanged. The 1.5.31 effective policy SHA-256 is
+`fc485fb2daa5e0c6b5717344b82e9f442d95f495cfc55b09abfcb02e1899df13`.
+The raw writer evidence SHA-256 is
+`c20354ff47455782773ef1829d2052aabc2a2b5c63cbba59410885a9cd280c61`.
+
+An earlier pair expired at the second folder trust prompt. A new pair
+used a managed attachment to confirm the exact disposable session folder
+in each invocation. The first attachment attempt found no existing input
+lease. The helper acquired one in the same run. Both transcripts showed
+the context and report tools. AGY recalled the nonce after the original
+file was removed and submitted one authenticated `result_ready` report
+in the same conversation with a new epoch and credential. All five tool
+calls matched completion events. Both process groups stopped, credentials
+were revoked and listeners shut down.
+
+The raw diagnostic stopped at its required review gate. Native hook
+provenance remains `observed_unverified`. Review correlated all 27 hook
+records with the database, both transcripts, released inputs and file
+contents. A separate macOS sandbox test allowed worktree access, denied
+reads and writes to repository, Git common directory and service sentinels,
+and restricted generated hooks and MCP configuration to read access.
+The model did not attempt those protected accesses. This qualification
+does not cover Main checkout or grant project or TRIP admission.
+
+The rebuilt service read the existing CLI sign-in and both weekly and
+five-hour quota windows. The disposable project passed its writer probe
+and activated the profile. An ordinary task found the greeting by text
+and changed only `library/greeting.txt` to `Welcome aboard.` with one
+newline. The source retained `Welcome home.` with one newline. The native
+hook denied a `run_command` request. AGY submitted `result_ready` and the
+task reached review without acceptance. Both sessions exited with their
+process groups stopped. The service stopped with pickup paused.
+
+### Antigravity 1.5.31 TRIP verification
+
+On December 14, 2026 a disposable macOS project using the same model and
+effort passed Project Setup and published all six project runtime proofs
+under TRIP pack revision 3. Each stage exercised fresh and retained turns
+for Manager, Explorer, Plan Reviewer, Code Reviewer and Implementer, plus
+a fresh Final Verifier. All 22 releases matched accepted inputs and scoped
+folder confirmations. All 12 sessions recorded `capability_observed`,
+exited and reported process-group quiescence. Resumes rotated credentials.
+Some final credential rows retained no revocation timestamp. Role tool
+requests still require a live supervisor attachment and matching peer.
+
+The test helper confirmed only the managed session directory shown by
+the native prompt for the matching generation and epoch. It did not change
+global trust settings. Each project still needs its own verification.
+
+On December 15, an ordinary disposable planning ticket exercised Pause now
+after the Manager accepted its task. The service refused direct resume
+while paused. Continue released the pause and resumed the same conversation
+in a new epoch. One guidance message moved from queued to submitted to
+acknowledged. Explorer returned evidence, Manager submitted the plan and
+Plan Reviewer approved it. The ticket stopped at user plan approval with
+no implementation or acceptance. All three sessions exited cleanly.
+
+The shared action list now suppresses direct role resume during an ordinary
+pause. A regression test covers pause, pending pause and recovery, and
+preserves the held validation exception. The live ticket used the service
+before that display fix.

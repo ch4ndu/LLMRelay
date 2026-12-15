@@ -353,6 +353,18 @@ pub struct PolicySelector {
     pub contracts: Vec<PolicyContract>,
 }
 
+impl PolicySelector {
+    fn qualified_for(&self, mode: PolicyMode) -> bool {
+        self.contracts.iter().any(|contract| {
+            contract.mode == mode
+                && matches!(
+                    contract.qualification,
+                    PolicyQualification::Qualified { .. }
+                )
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyMode {
@@ -674,6 +686,35 @@ impl BundleSet {
         }
     }
 
+    /// Release guidance only. The installed CLI still needs exact resolution and project proof.
+    pub(crate) fn trip_supported_versions(&self, provider: Provider) -> Vec<String> {
+        let Ok(pack) = serde_json::from_str::<Pack>(self.bytes(provider)) else {
+            return Vec::new();
+        };
+        // Validation checks all six roles for every selector.
+        if self.synthetic || validate_pack(&pack, provider).is_err() {
+            return Vec::new();
+        }
+        pack.selectors
+            .into_iter()
+            .map(|selector| selector.exact_version)
+            .collect()
+    }
+
+    pub(crate) fn writer_supported_versions(&self, provider: Provider) -> Vec<String> {
+        let Ok(pack) = serde_json::from_str::<PolicyPack>(self.policy_bytes(provider)) else {
+            return Vec::new();
+        };
+        if self.synthetic || validate_policy_pack(&pack, provider).is_err() {
+            return Vec::new();
+        }
+        pack.selectors
+            .into_iter()
+            .filter(|selector| selector.qualified_for(PolicyMode::SingleAgentWriter))
+            .map(|selector| selector.exact_version)
+            .collect()
+    }
+
     pub fn resolve_policy(
         &self,
         provider: Provider,
@@ -698,15 +739,7 @@ impl BundleSet {
             let reviewed = pack
                 .selectors
                 .iter()
-                .filter(|selector| {
-                    selector.contracts.iter().any(|contract| {
-                        contract.mode == mode
-                            && matches!(
-                                contract.qualification,
-                                PolicyQualification::Qualified { .. }
-                            )
-                    })
-                })
+                .filter(|selector| selector.qualified_for(mode))
                 .map(|selector| selector.exact_version.as_str())
                 .collect::<Vec<_>>();
             let guidance = if reviewed.is_empty() {
@@ -796,15 +829,7 @@ impl BundleSet {
             .selectors
             .iter()
             .rev()
-            .find(|selector| {
-                selector.contracts.iter().any(|contract| {
-                    contract.mode == mode
-                        && matches!(
-                            contract.qualification,
-                            PolicyQualification::Qualified { .. }
-                        )
-                })
-            })
+            .find(|selector| selector.qualified_for(mode))
             .or_else(|| {
                 pack.selectors.iter().rev().find(|selector| {
                     selector
@@ -1441,6 +1466,10 @@ mod tests {
                 "1.5.30",
                 "8f5c6d7e85ab07e128a624eb0af90d1c7d1e9c61a42e0f1584985990795dded1",
             ),
+            (
+                "1.5.31",
+                "fc485fb2daa5e0c6b5717344b82e9f442d95f495cfc55b09abfcb02e1899df13",
+            ),
         ] {
             for role in [
                 RoleKind::Manager,
@@ -1458,7 +1487,7 @@ mod tests {
             assert!(writer.native_calls_disabled_reason().is_none());
             assert_eq!(writer.effective_hash, reviewed_hash);
         }
-        for version in ["1.5.27", "1.5.30-beta", "1.5.31"] {
+        for version in ["1.5.27", "1.5.30-beta", "1.5.31-beta", "1.5.32"] {
             assert!(bundles
                 .resolve(Provider::Agy, version, RoleKind::Manager)
                 .is_err());

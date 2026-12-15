@@ -355,6 +355,18 @@ fn provider_validation_preview_in(
         .map(|inspection| {
             let installation = inspection.installation.as_ref().ok();
             let account = inspection.account.as_ref().ok();
+            let trip_supported_versions = bundles.trip_supported_versions(inspection.provider);
+            let trip_requires_worktree = installation
+                .filter(|cli| trip_supported_versions.contains(&cli.executable_version))
+                .map(|cli| match cli.provider {
+                    Provider::Codex => {
+                        cli.executable_version == crate::providers::codex::STRUCTURED_WRITER_VERSION
+                    }
+                    Provider::Claude => {
+                        cli.executable_version == crate::providers::claude::CURRENT_TRIP_VERSION
+                    }
+                    Provider::Agy => true,
+                });
             ProviderInstallationDto {
                 provider: inspection.provider,
                 ready: installation.is_some() && account.is_some(),
@@ -382,6 +394,9 @@ fn provider_validation_preview_in(
                     _ => None,
                 },
                 model_calls_disabled_reason: Some(PROVIDER_CHECK_PROJECT_REQUIRED.into()),
+                trip_supported_versions,
+                writer_supported_versions: bundles.writer_supported_versions(inspection.provider),
+                trip_requires_worktree,
                 writer_requires_worktree: installation.map(|cli| match cli.provider {
                     Provider::Codex => {
                         cli.executable_version == crate::providers::codex::STRUCTURED_WRITER_VERSION
@@ -405,6 +420,9 @@ fn provider_validation_preview_in(
                         && cli.executable_version == crate::providers::claude::CURRENT_TRIP_VERSION
                     {
                         return Some("Claude Code 2.1.347 TRIP roles require macOS.".into());
+                    }
+                    if !cfg!(target_os = "macos") && cli.provider == Provider::Agy {
+                        return Some("AGY TRIP roles require macOS.".into());
                     }
                     bundles
                         .resolve(
@@ -442,6 +460,20 @@ fn provider_validation_preview_in(
             .position(|inspection| inspection.provider == selection.provider)
             .ok_or_else(|| anyhow!("{} was not inspected", selection.provider))?;
         let installed = &installations[index];
+        let trip_profile_issue = installed
+            .executable_version
+            .as_deref()
+            .filter(|_| installed.trip_unavailable_reason.is_none())
+            .and_then(|version| {
+                crate::providers::require_trip_selection(
+                    selection.provider,
+                    version,
+                    &selection.model,
+                    &selection.effort,
+                )
+                .err()
+            })
+            .map(|error| error.to_string());
         let writer_profile_issue = installed
             .executable_version
             .as_deref()
@@ -465,6 +497,7 @@ fn provider_validation_preview_in(
             reason: PROVIDER_CHECK_PROJECT_REQUIRED.into(),
             proof_observed_at: None,
             proof_expires_at: None,
+            trip_profile_issue,
             writer_profile_issue,
             model_listed: inspections[index].catalog.as_ref().map(|catalog| {
                 catalog.iter().any(|(model, efforts)| {

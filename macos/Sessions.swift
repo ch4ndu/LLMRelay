@@ -355,9 +355,10 @@ private struct SessionLaunches: View {
         setup["selected_profiles"].items.filter { $0["selection_state"] == "selected" }
     }
 
-    private func compatible(_ role: J) -> Bool {
+    private func compatible(_ role: J, profile: J) -> Bool {
         !profiles.contains {
-            $0["role"] == role && ["unknown_version", "ambiguous_manifest", "manifest_invalid"]
+            $0["role"] == role && $0["profile"].sameProfile(as: profile) &&
+                ["unknown_version", "ambiguous_manifest", "manifest_invalid"]
                 .contains($0["compatibility"]["status"].text)
         }
     }
@@ -407,7 +408,10 @@ private struct SessionLaunches: View {
         let purpose = admission.isNull ? (setup["state"] == "discovery" ? "discovery" : "setup verification") : "runtime verification"
         let title = "Launch \(role.label) for \(purpose)"
         let config = "\(profile["provider"].text) · \(profile["model"].text) · \(profile["effort"].text)"
-        if compatible(role) && !role.text.isEmpty && profile.containsText("provider", "model", "effort") {
+        let version = selection["executable_version"].text
+        if !admission.isNull && version.isEmpty {
+            Text("This verification has no recorded CLI version. Update the service and prepare the role again.")
+        } else if compatible(role, profile: profile) && !role.text.isEmpty && profile.containsText("provider", "model", "effort") {
             VStack(alignment: .leading, spacing: 4) {
                 Text(verbatim: "\(config) · attempt \(attempt.text)").font(.callout)
                 Button(title + "…") {
@@ -417,9 +421,9 @@ private struct SessionLaunches: View {
                         input = ["kind": "trip_setup_dispatch", "attempt_id": attempt, "role": role]
                     } else {
                         input = ["kind": "runtime_probe_launch", "admission_id": admission["id"], "role": role]
-                        detail += "\nAdmission \(admission.id) · scope \(admission["scope_hash"].text)"
+                        detail += "\nPrepared CLI · \(version)\nAdmission \(admission.id) · scope \(admission["scope_hash"].text)"
                     }
-                    preflightTripProbe(profile, model: scope.model) {
+                    preflightTripProbe(profile, model: scope.model, expectedVersion: version) {
                         scope.submit("/api/operation", input, title, detail) { result in
                             guard result["attempt_id"] == attempt, result["task_id"] == setup["validation_task_id"],
                                   result["launch"]["provider"] == profile["provider"], result["launch"]["model"] == profile["model"]
@@ -485,6 +489,9 @@ private struct SessionDetail: View {
         let turn = session["native_turn"]
         let report = session["latest_invocation_report"]
         Text(verbatim: "Launch · \(session["launch_state"].label)     Readiness · \(session["readiness"].label)     Capture · \(session["capture_state"].label)")
+        if session["launch"].containsText("executable_version") {
+            Text(verbatim: "CLI used for this session · " + session["launch"]["executable_version"].text)
+        }
         if running && session.acceptsTerminalInput && session["readiness"] == "unknown" {
             Text("The process started. Readiness is unconfirmed. Inspect startup in cmux and review any folder or hook trust request there.")
         }
@@ -610,9 +617,16 @@ private struct SessionDetail: View {
                 Button("Task controls · Pause, Cancel or recover") {
                     scope.open(.decisions, project: project, task: agent.task.id, session: session.id)
                 }
-                Button("Change agent settings") {
-                    scope.open(.tickets, project: project, task: agent.task.id)
+                if agent.task["workflow"]["family"] == "single_agent" {
+                    Button("Review writer in Providers") { scope.open(.providers, project: project) }
+                } else {
+                    Button("Review role in Tickets") {
+                        scope.open(.tickets, project: project, task: agent.task.id)
+                    }
                 }
+            }
+            if agent.currentTask && agent.task["workflow"]["family"] != "single_agent" && session["validation_cell"].isNull {
+                Text(verbatim: "After a CLI update, open Workflow in Tickets and show role preparation. Check \(session.roleKey.replacingOccurrences(of: "_", with: " ")) and activate the verified override if requested. A replacement starts a new session.")
             }
             if session["role"] == "manager" {
                 Text("Use the manager change controls in Decisions after verifying the requested profile.")
@@ -1303,26 +1317,30 @@ private struct SessionContinuation: View {
     }
 
     private func launch(_ input: J, _ title: String) {
-        guard input["kind"] == "runtime_probe_resume" || input["kind"] == "trip_setup_dispatch" ||
-              (agent.isSetup && input["kind"] == "role_resume") else {
-            submitLaunch(input, title)
-            return
-        }
         let profile = session["launch"]
-        guard profile["provider"] == session["provider"], profile.containsText("provider", "model", "effort") else {
+        guard task["workflow"]["family"] != "single_agent",
+              profile["provider"] == session["provider"], profile.containsText("provider", "model", "effort") else {
             scope.model.showError(DesktopError.stale.localizedDescription)
             return
         }
-        preflightTripProbe(profile, model: scope.model) {
-            submitLaunch(input, title)
+        if input["kind"] == "runtime_probe_resume" {
+            let version = profile["executable_version"].text
+            guard !version.isEmpty else { return scope.model.showError(DesktopError.stale.localizedDescription) }
+            preflightTripProbe(profile, model: scope.model, expectedVersion: version) { submitLaunch(input, title, warning: "") }
+        } else if input["kind"] == "trip_setup_dispatch" {
+            preflightTripProbe(profile, model: scope.model) { submitLaunch(input, title, warning: "") }
+        } else {
+            preflightTripResume(profile, model: scope.model, expectedVersion: profile["executable_version"].text) {
+                submitLaunch(input, title, warning: $0)
+            }
         }
     }
 
-    private func submitLaunch(_ input: J, _ title: String) {
+    private func submitLaunch(_ input: J, _ title: String, warning: String) {
         let fresh = input["kind"] == "trip_setup_dispatch"
         let detail = fresh ? "Start a new paid invocation with the reviewed profile. This uses another call." :
-            "Continue this exact retained session under its existing permissions. Check the new turn separately."
-        scope.submit("/api/operation", input, title, detail + "\n" + agent.details) { result in
+            "Request this retained session under its existing permissions. The service checks eligibility before launch. This can use provider quota."
+        scope.submit("/api/operation", input, title, [detail, warning, agent.details].filter { !$0.isEmpty }.joined(separator: "\n")) { result in
             if input["kind"] == "restart_resume" {
                 guard result["selected_ids"] == [session["id"]] else { return nil }
                 if result["queued_ids"] == [session["id"]] && result["outcomes"].items.isEmpty {
@@ -1377,6 +1395,7 @@ private struct SessionContinuation: View {
                 }.disabled(held || message.utf8.count > 16384)
             } else if resume.containsText("reason") {
                 Text(verbatim: resume["reason"].text)
+                Text("If the CLI changed, review the writer and configuration in Providers. Replacing the proof requires a new task. This run keeps its recorded work.")
             }
         }
     }
@@ -1556,7 +1575,15 @@ private struct CheckpointSwitch: View {
                       row.containsText("capability_key"), row["qualification_contract"] == "functional-v2",
                       (row["task_profile_activated"].flag && row["task_profile_source"] == "task_override")
                         || agent.project["settings"]["roles"][role].sameProfile(as: config)
-                else { notice = "Verify and activate the requested profile in Tickets. " + row["reason"].text; return }
+                else {
+                    let version = row["compatibility"]["observed_version"].text
+                    let reason = row["compatibility"]["message"].text
+                    let action = row["status"] == "unsupported" ? "Check CLI compatibility in Providers." :
+                        "Verify this role in Tickets and activate it if requested."
+                    notice = [version.isEmpty ? "" : "CLI at preparation · " + version, action,
+                              reason.isEmpty ? row["reason"].text : reason].filter { !$0.isEmpty }.joined(separator: "\n")
+                    return
+                }
                 checkedRevision = revision
             } catch { notice = (error as? DesktopError ?? .stale).localizedDescription }
         }
@@ -1617,10 +1644,14 @@ private struct CheckpointSwitch: View {
         let config = requested["config"]
         let detail = "Retire the current agent and request \(config["provider"].text) · \(config["model"].text) · \(config["effort"].text) with the reviewed handoff.\n\(agent.details)\nSettings revision \(requested["revision"].valueLabel) · checkpoint \(row["manifest_hash"].text)"
         let operationID = UUID().uuidString
-        scope.submit("/api/operation", input, "Request checkpoint switch", detail, operationID: operationID) { result in
-            guard result["operation_id"].text == operationID, result.containsText("intent_id"),
-                  result["state"] == "stopping_old" else { return nil }
-            return "Switch requested. The previous agent is stopping. Check the replacement separately."
+        preflightTripProbe(config, model: scope.model) {
+            guard checkedRevision == revision, snapshotID == row.id, verifiedSnapshot == row.id,
+                  summary["summary"].text == handoff else { notice = DesktopError.stale.localizedDescription; return }
+            scope.submit("/api/operation", input, "Request checkpoint switch", detail, operationID: operationID) { result in
+                guard result["operation_id"].text == operationID, result.containsText("intent_id"),
+                      result["state"] == "stopping_old" else { return nil }
+                return "Switch requested. The previous agent is stopping. Check the replacement separately."
+            }
         }
     }
 }

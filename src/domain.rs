@@ -294,6 +294,12 @@ pub struct ProviderInstallationDto {
     pub writer_unavailable_reason: Option<String>,
     /// Installed CLI compatibility only. Project verification is separate.
     pub trip_unavailable_reason: Option<String>,
+    /// Exact versions in this release, independent of which CLI was found.
+    #[serde(default)]
+    pub trip_supported_versions: Vec<String>,
+    #[serde(default)]
+    pub writer_supported_versions: Vec<String>,
+    pub trip_requires_worktree: Option<bool>,
     pub writer_requires_worktree: Option<bool>,
     pub guidance: Option<String>,
 }
@@ -312,6 +318,7 @@ pub struct ProviderCheckPreviewDto {
     pub model_listed: Option<bool>,
     /// Model and effort restrictions for this selection, separate from installation and sign-in.
     pub writer_profile_issue: Option<String>,
+    pub trip_profile_issue: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -817,6 +824,9 @@ pub enum WorkflowCommand {
         project_id: String,
         profile_revision_id: String,
         execution_config_revision_id: String,
+        /// Prepare a separate probe without withdrawing the current activation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replace_admission_id: Option<String>,
     },
     /// Queues a disposable probe run proving a pending admission natively.
     /// Refused while the release has not qualified the writer contract.

@@ -925,6 +925,9 @@ private struct TaskControls: View {
             if !active.isNull { prose("Effective · " + profile(active)) }
             if pending { prose("Requested · " + profile(requested)) }
             if !session.isNull { facts("Session \(session.id) · \(session["status"].words)") }
+            if session["launch"]["executable_version"].filled {
+                facts("Manager session CLI · " + session["launch"]["executable_version"].text)
+            }
             if !hold.isNull {
                 prose("\(hold["kind"].words) · \(hold["state"].words)")
                 if hold["payload"]["next_action"].filled { prose(hold["payload"]["next_action"].text) }
@@ -952,13 +955,17 @@ private struct TaskControls: View {
                     HStack {
                         if !failedSwitch || stopped {
                             Button("Change manager at safe boundary") {
-                                context.control("change_manager_safe_boundary", "Change manager at safe boundary",
-                                                "Wait for a verified boundary before replacing the manager.\n" + detail, payload: payload)
+                                preflightTripProbe(requested["config"], model: context.model) {
+                                    context.control("change_manager_safe_boundary", "Change manager at safe boundary",
+                                                    "Wait for a verified boundary before replacing the manager. The new session can use provider quota.\n" + detail, payload: payload)
+                                }
                             }
                         }
                         Button("Interrupt and change manager", role: .destructive) {
-                            context.control("change_manager_interrupt", "Interrupt and change manager",
-                                            "Interrupt this turn and replace the manager after verified exit.\n" + detail, payload: payload)
+                            preflightTripProbe(requested["config"], model: context.model) {
+                                context.control("change_manager_interrupt", "Interrupt and change manager",
+                                                "Interrupt this turn and replace the manager after verified exit. The new session can use provider quota.\n" + detail, payload: payload)
+                            }
                         }
                     }
                 }
@@ -976,13 +983,38 @@ private struct TaskControls: View {
             if action["waiting_for"].filled { prose("Waiting for " + action["waiting_for"].text) }
             if action["deadline_at"].filled { facts("Deadline " + action["deadline_at"].localTime) }
             if action["accounting_note"].filled { prose(action["accounting_note"].text) }
-            if context.offered(action) {
+            if action["kind"] == "replace_stale_authority" && context.matches(binding) && !context.terminal {
+                if context.single {
+                    Button("Review writer in Providers") { context.model.navigate(.providers) }
+                } else {
+                    Text("Open Workflow in Tickets and show role preparation. Verify the affected role and activate its override if requested. A new session needs separate approval.")
+                    Button("Review role in Tickets") { context.model.navigate(.tickets) }
+                }
+            } else if context.offered(action) {
                 continuation(action, binding)
             } else if !action["enabled"].flag {
                 Text("This action is currently unavailable.").foregroundColor(.secondary)
             } else if !context.matches(binding) {
                 Text("The request no longer matches this task. Refresh to see the current decision.").foregroundColor(.orange)
             }
+        }
+    }
+
+    private func confirmResume(_ session: J, _ title: String, _ input: J, _ detail: String) {
+        if context.single {
+            context.submit(title, input, detail, route: .operation)
+            return
+        }
+        let launch = session["launch"]
+        guard !session.isNull, launch["provider"] == session["provider"], launch["provider"].filled,
+              launch["model"].filled, launch["effort"].filled else {
+            context.model.showError("The retained CLI profile is unavailable. Refresh and review restart options in Diagnostics.")
+            return
+        }
+        preflightTripResume(launch, model: context.model, expectedVersion: launch["executable_version"].text) { warning in
+            let effect = [detail, warning, "The service checks whether this session can resume. A successful launch can use provider quota."]
+                .filter { !$0.isEmpty }.joined(separator: "\n")
+            context.submit(title, input, effect, route: .operation)
         }
     }
 
@@ -999,8 +1031,8 @@ private struct TaskControls: View {
             if exact && !context.single && context.live && !context.providerHeld && session["status"] == "exited" &&
                 session["process_group_quiescent"].yes && session["has_newer_generation"].no && session["validation_cell"].isNull {
                 Button("Resume the stopped session") {
-                    context.submit("Resume the stopped session", ["kind": "role_resume", "session_id": session["id"],
-                        "expected_epoch": session["transcript_epoch"], "prompt": ""], detail + "\nEpoch \(session["transcript_epoch"].text)", route: .operation)
+                    confirmResume(session, "Resume the stopped session", ["kind": "role_resume", "session_id": session["id"],
+                        "expected_epoch": session["transcript_epoch"], "prompt": ""], detail + "\nEpoch \(session["transcript_epoch"].text)")
                 }
             }
         case ("exact_resume", "restart_resume"), ("continue_fresh_dispatch", "continue"):
@@ -1011,8 +1043,8 @@ private struct TaskControls: View {
                     binding["settings_revision"] == session["config_revision"])) {
                 if action["operation"] == "restart_resume" {
                     Button("Resume after restart") {
-                        context.submit("Resume after restart", ["kind": "restart_resume", "session_ids": [binding["session_id"]]],
-                                       "Request this session only. Admission may be queued.\n" + detail, route: .operation)
+                        confirmResume(session, "Resume after restart", ["kind": "restart_resume", "session_ids": [binding["session_id"]]],
+                                      "Request this session only. Admission may be queued.\n" + detail)
                     }
                 } else {
                     Button("Continue with a new session") { context.control("continue", "Continue with a new session", detail) }
@@ -1023,8 +1055,10 @@ private struct TaskControls: View {
                 binding["resume_count"] == session["resume_count"] && binding["config_revision"] == session["config_revision"] &&
                 binding["role"] == session["role"] && session["has_newer_generation"].no {
                 Button("Start a fresh session") {
-                    context.control("continue", "Start a fresh session", "Use one of the remaining calls or reviews.\n" + detail,
-                                    payload: ["resume_rejection": binding])
+                    preflightTripProbe(session["launch"], model: context.model) {
+                        context.control("continue", "Start a fresh session", "Use one of the remaining paid calls or reviews. The earlier session stays in history.\n" + detail,
+                                        payload: ["resume_rejection": binding])
+                    }
                 }
             }
         case ("authorization_required", "extend_review_budget"):
@@ -1056,8 +1090,6 @@ private struct TaskControls: View {
                         "expected_version": context.version], "Prepare this imported task for the normal queue checks. This does not launch an agent.")
                 }
             }
-        case ("replace_stale_authority", _):
-            Button("Review agent settings in Tickets") { context.model.navigate(.tickets) }
         case ("prepare_corrected_runtime", _), ("recover_setup_apply", _), ("exact_resume", "runtime_probe_resume"):
             Button("Review verification in Projects") { context.model.navigate(.projects) }
         case ("refresh_and_reconcile", _):
@@ -1115,6 +1147,7 @@ private struct CheckoutVerification: View {
     let pending: J
     @State private var role = "implementer"
     @State private var notice = ""
+    @State private var inspecting = false
 
     private var workflow: J { context.task["workflow"] }
     private var scope: J { workflow["checkout_scope"] }
@@ -1157,7 +1190,7 @@ private struct CheckoutVerification: View {
                         ForEach(["manager", "explorer", "plan_reviewer", "implementer", "code_reviewer", "final_verifier"], id: \.self) {
                             Text(verbatim: $0.replacingOccurrences(of: "_", with: " ").capitalized).tag($0)
                         }
-                    }.disabled(!pending.isNull).onChange(of: role) { _ in notice = "" }
+                    }.disabled(!pending.isNull || inspecting).onChange(of: role) { _ in notice = "" }
                 }
                 if !notice.isEmpty { prose(notice) }
                 if !pending.isNull {
@@ -1178,7 +1211,26 @@ private struct CheckoutVerification: View {
                     prose(actorDetail)
                     facts(scope["checkout_root"].text + "\nScope " + scope["scope_hash"].text)
                     prose(effect)
-                    Button("Request access verification") { verify() }
+                    Button(inspecting ? "Checking CLI…" : "Request access verification") { inspecting = true }
+                        .disabled(inspecting)
+                        .task(id: inspecting) {
+                            guard inspecting else { return }
+                            defer { inspecting = false }
+                            let selected = actorName
+                            let profile: J = ["provider": setting["provider"], "model": setting["model"], "effort": setting["effort"]]
+                            do {
+                                let (installation, check) = try await inspectSelection(profile, model: context.model)
+                                guard context.current, selected == actorName else { throw DesktopError.stale }
+                                if let issue = try mainCheckoutIssue(installation, check: check, single: context.single) {
+                                    notice = "Main checkout verification unavailable. " + issue
+                                    return
+                                }
+                                verify()
+                            } catch {
+                                guard !Task.isCancelled else { return }
+                                notice = "Could not verify CLI compatibility. " + error.localizedDescription
+                            }
+                        }
                 }
             }
         }
@@ -1668,6 +1720,8 @@ private struct SingleRun: View {
             } else if ["blocked", "needs_action"].contains(run["stage"].text) {
                 Text("Resume agent is currently unavailable.")
                 if writer["reason"].filled { DisclosureGroup("Resume requirements") { prose(writer["reason"].text) } }
+                Text("If the CLI changed, review the writer and configuration in Providers. After replacing the verification, start a new task and keep this run for reference.")
+                Button("Review writer in Providers") { context.model.navigate(.providers) }
             }
         }
     }
