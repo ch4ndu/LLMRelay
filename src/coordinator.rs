@@ -232,21 +232,33 @@ fn tick_steps(app: &Application) -> Result<serde_json::Value> {
                 continue;
             }
             Err(error) if format!("{error:#}").contains("capability") => {
+                let manager = error
+                    .chain()
+                    .any(|cause| cause.to_string() == MANAGER_RESUME_UNAVAILABLE);
+                let reason = if manager {
+                    "manager_resume_unavailable"
+                } else {
+                    "agent_profile_unverified"
+                };
                 set_attention(
                     app,
                     &attempt.task_id,
                     &attempt.id,
                     "blocked",
                     AttentionHold {
-                        code: "agent_profile_unverified",
-                        message: "An agent profile for this task needs verification before work can continue. Open the task's agent settings or Project setup and run the offered verification.".into(),
+                        code: reason,
+                        message: if manager {
+                            "The previous Manager session can’t resume. Verify the Manager profile, then use Change manager after the previous session stops.".into()
+                        } else {
+                            "An agent profile for this task needs verification before work can continue. Open the task's agent settings or Project setup and run the offered verification.".into()
+                        },
                     },
                 )
                 .map_err(&advance_failure)?;
                 serde_json::json!({
                     "action":"held",
                     "hold_recorded":true,
-                    "reason":"agent_profile_unverified",
+                    "reason":reason,
                     "attempt_id":attempt.id,
                 })
             }
@@ -6008,11 +6020,70 @@ enum ManagerChangeBoundary {
     NativeIdle(crate::roles::ManagerSafeIdleBoundary),
 }
 
+/// A stopped Manager can lose its resume proof when a new profile is verified.
+/// Only the requested replacement may release this hold. Recheck under the
+/// switch transaction so another reason for stopping cannot be cleared.
+pub(crate) fn blocked_manager_change(
+    connection: &Connection,
+    attempt: &str,
+    generation: &str,
+    operation: &str,
+) -> Result<Option<String>> {
+    let row: Option<(String, String)> = connection.query_row(
+        &format!("SELECT change.id,s.id FROM attempts a JOIN tasks t ON t.id=a.task_id
+         JOIN controls change ON change.attempt_id=a.id AND change.kind='manager_change'
+         JOIN role_generations rg ON rg.attempt_id=a.id AND rg.role='manager'
+         JOIN role_settings rs ON rs.task_id=t.id AND rs.role='manager'
+           AND rs.effective_generation_id=rg.id
+         JOIN sessions s ON s.role_generation_id=rg.id
+         WHERE a.id=?1 AND a.status='needs_input' AND a.phase='planning' AND a.plan_hash IS NULL
+           AND t.lifecycle='in_progress' AND t.attention='blocked' AND t.archived_at IS NULL
+           AND rg.id=?2 AND rg.status='exited'
+           AND change.state IN ('waiting_safe_boundary','switch_requested')
+           AND json_extract(change.payload_json,'$.switch_operation_id')=?3
+           AND json_extract(change.payload_json,'$.old_generation_id')=rg.id
+           AND NOT EXISTS(SELECT 1 FROM trip_explorer_decisions d
+             LEFT JOIN role_generations g ON g.id=d.role_generation_id
+             WHERE d.attempt_id=a.id AND d.activated=1 AND d.candidate_hash IS a.candidate_hash
+               AND (d.outcome_json IS NULL OR g.status IN ('launch_reserved','running','stopping')))
+           AND NOT EXISTS(SELECT 1 FROM recovery_records r WHERE r.attempt_id=a.id AND r.state='attention_required')
+           AND NOT EXISTS(SELECT 1 FROM claims cl WHERE cl.attempt_id=a.id AND cl.state='unknown')
+           AND NOT EXISTS(SELECT 1 FROM controls c WHERE c.attempt_id=a.id AND c.id!=change.id
+             AND c.state NOT IN ('finished','cancelled','superseded','rejected')
+             AND NOT ({settled_failed}))
+           AND NOT EXISTS(SELECT 1 FROM sessions other WHERE other.role_generation_id=rg.id
+             AND (other.status!='exited' OR COALESCE(json_extract(other.exit_json,'$.process_group_quiescent'),0)!=1))
+           AND s.id=(SELECT latest.id FROM sessions latest WHERE latest.role_generation_id=rg.id
+                     ORDER BY latest.created_at DESC,latest.rowid DESC LIMIT 1)
+           AND s.capability_key IS NOT NULL AND s.capability_identity_json IS NOT NULL
+           AND NOT EXISTS(SELECT 1 FROM restart_candidates rc WHERE rc.session_id=s.id
+             AND rc.state NOT IN ('resumed','released_fresh_dispatch','cancelled'))
+         ",
+            settled_failed = crate::workflow::SETTLED_FAILED_MAIN_VERIFICATION_SQL),
+        params![attempt, generation, operation],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    let Some((control, session)) = row else {
+        return Ok(None);
+    };
+    if !current_attention_hold(connection, attempt, "blocked")?.is_some_and(|hold| {
+        matches!(
+            hold.reason.as_str(),
+            "manager_resume_unavailable" | "agent_profile_unverified"
+        ) && hold.source.is_none()
+    }) || crate::store::session_capability_is_current_in(connection, &session)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(control))
+}
+
 fn manager_change_boundary(
     app: &Application,
     control_id: &str,
     attempt: &str,
     old_generation: &str,
+    operation: &str,
 ) -> Result<Option<ManagerChangeBoundary>> {
     let unblocked: bool = {
         let connection = app.store.lock()?;
@@ -6032,7 +6103,11 @@ fn manager_change_boundary(
         )?
     };
     if !unblocked {
-        return Ok(None);
+        let connection = app.store.lock()?;
+        return Ok(
+            blocked_manager_change(&connection, attempt, old_generation, operation)?
+                .map(|_| ManagerChangeBoundary::Quiescent),
+        );
     }
     let quiescent: bool = {
         let connection = app.store.lock()?;
@@ -6326,7 +6401,9 @@ fn run_manager_control(
     let safe_boundary =
         payload.get("mode").and_then(serde_json::Value::as_str) == Some("safe_boundary");
     let boundary = if safe_boundary {
-        let Some(boundary) = manager_change_boundary(app, id, attempt, old_generation)? else {
+        let Some(boundary) =
+            manager_change_boundary(app, id, attempt, old_generation, operation_id)?
+        else {
             return Ok(Some(
                 serde_json::json!({"action":"manager_change_waiting_safe_boundary","control_id":id,"attempt_id":attempt,"old_generation_id":old_generation}),
             ));
@@ -7185,6 +7262,8 @@ fn manager_completion_boundary(
     connection: &Connection,
     attempt: &Attempt,
 ) -> Result<ManagerCompletionBoundary> {
+    // Earlier settings revisions retain their historical generation after a
+    // switch. Only the newest effective Manager can finish checks or handoff.
     let current: Option<(String, String, String, String, bool)> = connection
         .query_row(
             "SELECT s.id,rg.status,s.status,s.readiness_state,
@@ -7196,9 +7275,11 @@ fn manager_completion_boundary(
              JOIN sessions s ON s.role_generation_id=rg.id
              WHERE a.id=?1 AND a.phase=?2 AND a.status='running'
                AND t.attention='none' AND t.archived_at IS NULL
+               AND rg.status!='replaced'
                AND s.id=(SELECT latest.id FROM sessions latest
                  WHERE latest.role_generation_id=rg.id
-                 ORDER BY latest.created_at DESC,latest.rowid DESC LIMIT 1)",
+                 ORDER BY latest.created_at DESC,latest.rowid DESC LIMIT 1)
+             ORDER BY rg.generation DESC LIMIT 1",
             params![attempt.id, attempt.phase],
             |row| {
                 Ok((
@@ -7630,6 +7711,8 @@ fn quiesce_manager_for_obligation(
     })))
 }
 
+const MANAGER_RESUME_UNAVAILABLE: &str = "current manager native resume capability or quiescence is unavailable; explicit replacement is required";
+
 fn dispatch_or_resume_manager(
     app: &Application,
     attempt: &str,
@@ -7695,7 +7778,7 @@ fn dispatch_or_resume_retained_role(
     }
     if current_role {
         if role == RoleKind::Manager {
-            bail!("current manager native resume capability or quiescence is unavailable; explicit replacement is required")
+            bail!(MANAGER_RESUME_UNAVAILABLE)
         }
         bail!("current {role} cannot resume its recorded native session; verify its exact identity and quiescence or choose an explicit replacement")
     }
@@ -8397,6 +8480,50 @@ fn running_attempt_store(
         )
         .unwrap();
     (root, database, store)
+}
+
+#[test]
+fn manager_completion_uses_the_replacement_session() {
+    let (root, _, store) = running_attempt_store("manager-replacement");
+    {
+        let connection = store.lock().unwrap();
+        connection.execute_batch(
+            r#"UPDATE attempts SET phase='checks' WHERE id='a';
+             INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,
+               status,authority_generation,created_at,updated_at) VALUES
+               ('old','a','manager','claude',1,1,'replaced','old','now','now'),
+               ('new','a','manager','claude',2,2,'running','new','now','now');
+             INSERT INTO role_settings(id,task_id,role,revision,config_json,effective_generation_id,created_at) VALUES
+               ('first','t','manager',1,'{}','old','now'),('second','t','manager',2,'{}','new','now');
+             INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,
+               executable_version,transcript_epoch,exit_json,created_at,updated_at) VALUES
+               ('prior','old','claude','exited','{}','fixture','one','{"process_group_quiescent":true}','now','now'),
+               ('current','new','claude','running','{}','fixture','two',NULL,'now','now');"#,
+        ).unwrap();
+        let mut attempt = active_attempts_from_connection(&connection)
+            .unwrap()
+            .remove(0);
+        for phase in ["checks", "manager_handoff"] {
+            attempt.phase = phase.into();
+            connection
+                .execute("UPDATE attempts SET phase=?1", [phase])
+                .unwrap();
+            assert!(
+                matches!(manager_completion_boundary(&connection, &attempt).unwrap(),
+                ManagerCompletionBoundary::Waiting { session_id: Some(id), .. } if id == "current")
+            );
+        }
+        connection.execute_batch(
+            "UPDATE role_generations SET status='exited' WHERE id='new';
+             UPDATE sessions SET status='exited',exit_json='{\"process_group_quiescent\":true}' WHERE id='current';",
+        ).unwrap();
+        assert!(matches!(
+            manager_completion_boundary(&connection, &attempt).unwrap(),
+            ManagerCompletionBoundary::Ready
+        ));
+    }
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

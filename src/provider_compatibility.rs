@@ -1731,7 +1731,7 @@ mod tests {
             .resolve(Provider::Claude, version, RoleKind::Implementer)
             .is_err());
         let candidate_version = crate::providers::claude::WRITER_VERSION_347;
-        let pending = embedded
+        let qualified = embedded
             .resolve_policy(
                 Provider::Claude,
                 candidate_version,
@@ -1747,13 +1747,18 @@ mod tests {
                     PolicyMode::SingleAgentWriter,
                 )
                 .unwrap();
-        assert!(pending.native_calls_disabled_reason().is_some());
+        assert!(qualified.native_calls_disabled_reason().is_none());
+        assert!(candidate_fixture.native_calls_disabled_reason().is_some());
         assert_eq!(
-            pending.native_policy_revision,
+            qualified.effective_hash,
+            "c8e8f8db48c097d6b1e3e9a3f9a2a034015cd0cfed6a37585f87bd0535b51775"
+        );
+        assert_eq!(
+            qualified.native_policy_revision,
             writer.native_policy_revision
         );
-        assert_eq!(candidate_fixture.effective_hash, pending.effective_hash);
-        assert_ne!(writer.effective_hash, pending.effective_hash);
+        assert_eq!(candidate_fixture.effective_hash, qualified.effective_hash);
+        assert_ne!(writer.effective_hash, qualified.effective_hash);
         let role = embedded
             .resolve(
                 Provider::Claude,

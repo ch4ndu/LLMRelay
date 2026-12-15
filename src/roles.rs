@@ -816,6 +816,30 @@ impl RoleService {
         if !checkpoint_valid {
             bail!("switch checkpoint is not the typed immutable state bound to the current role generation")
         }
+        if origin == SwitchOrigin::ManagerChange
+            && manager_preplan
+            && attempt_status == "needs_input"
+        {
+            let control = crate::coordinator::blocked_manager_change(
+                &transaction,
+                attempt,
+                old_generation,
+                operation_id,
+            )?
+            .context("manager replacement cannot clear this workflow hold")?;
+            transaction.execute(
+                "UPDATE attempts SET status='running',updated_at=?1 WHERE id=?2",
+                params![now, attempt],
+            )?;
+            transaction.execute("UPDATE tasks SET attention='none' WHERE id=?1", [&task_id])?;
+            crate::coordinator::record_hold_release(
+                &transaction,
+                attempt,
+                "manager_profile_replaced",
+                Some(&control),
+                &now,
+            )?;
+        }
         let id = uuid::Uuid::new_v4().to_string();
         transaction.execute("INSERT INTO switch_intents(id,attempt_id,role,old_generation_id,requested_settings_revision,checkpoint_snapshot_id,handoff_json,state,created_at,updated_at,operation_id,expected_task_version,config_json,authority_fence) VALUES(?1,?2,?3,?4,?5,?6,?7,'stopping_old',?8,?8,?9,?10,?11,?12)",params![id,attempt,role,old_generation,settings_revision,snapshot_id,handoff.to_string(),now,operation_id,expected_task_version,config,authority_fence])?;
         // A corrected, version-checked switch is the only operation that can

@@ -604,7 +604,7 @@ private func writerRequirements(_ provider: String) -> String {
     case "agy":
         return "AGY writing requires 1.5.25 or 1.5.30, gemini-4-neon-high, high effort and an isolated worktree. Verify and activate the profile in this project. Main checkout is unavailable for AGY."
     case "claude":
-        return "Sign in through Claude Code. Use claude-opus-5-5 at high effort in an isolated worktree. Versions 2.1.325 and 2.1.346 support Single agent writing. Version 2.1.347 supports TRIP roles. Verify each role in Project setup."
+        return "Sign in through Claude Code. Use claude-opus-5-5 at high effort in an isolated worktree. Version 2.1.347 supports Single agent writing and all six TRIP roles. Versions 2.1.325 and 2.1.346 support Single agent writing only. Verify each role in Project setup."
     case "codex":
         return "Codex CLI 0.177.4 supports Single agent and all six TRIP roles with gpt-6.3-astra at high effort in an isolated worktree. Sign in through the Codex CLI. Verify TRIP roles in Project setup. Codex CLI 0.162.1 remains supported."
     default:

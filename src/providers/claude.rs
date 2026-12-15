@@ -423,7 +423,9 @@ pub(crate) fn prepare_with_bundles(
         )
         })
         .unwrap_or_default();
-    let permission_owner = if readonly {
+    let permission_owner = if isolated && role == RoleKind::Manager {
+        "One-time user approval is available for exact reports, paged context and ordinary plan check selection"
+    } else if readonly {
         "Read-only PermissionRequest grants are human-only, once, for the exact role report command through AgenticJira"
     } else {
         "Implementer PermissionRequest decisions are human-only through AgenticJira"
@@ -1433,16 +1435,27 @@ pub(crate) fn literal_guidance_submission(
     if !compatibility.is_some_and(|binding| {
         binding.provider == Provider::Claude
             && !binding.synthetic_origin
-            && binding.predicate_id == LITERAL_GUIDANCE_PREDICATE
-            && binding.exact_version == EXACT_CLAUDE_VERSION
+            && ((binding.predicate_id == LITERAL_GUIDANCE_PREDICATE
+                && binding.exact_version == EXACT_CLAUDE_VERSION)
+                || qualified_manager_guidance(binding))
     }) {
-        bail!("literal guidance delivery is qualified only for the admitted Claude Code 2.1.289 contract, and this session is not bound to it")
+        bail!("literal guidance delivery is qualified only for the admitted Claude Code 2.1.289 contract or the isolated 2.1.347 Manager. This session matches neither.")
     }
     let encoded = serde_json::to_string(guidance)?
         .replace('@', "\\u0040")
         .replace('!', "\\u0021")
         .replace('/', "\\u002f");
     Ok(format!("{LITERAL_GUIDANCE_PREFIX}{encoded}"))
+}
+
+fn qualified_manager_guidance(binding: &crate::provider_compatibility::AuthorityBinding) -> bool {
+    use crate::provider_compatibility::{AuthorityBinding, BundleSet};
+    binding.exact_version == WRITER_VERSION_347
+        && binding.predicate_id == "claude-code-2.1.347"
+        && binding.contract_revision == "claude-isolated-role-v2"
+        && BundleSet::embedded()
+            .resolve(Provider::Claude, WRITER_VERSION_347, RoleKind::Manager)
+            .is_ok_and(|current| AuthorityBinding::from(&current) == *binding)
 }
 
 #[cfg(test)]
@@ -1559,6 +1572,39 @@ mod tests {
             assert!(!encoded.contains(&['/', '@', '!'][..]), "{encoded}");
             assert_eq!(serde_json::from_str::<String>(encoded).unwrap(), original);
         }
+    }
+
+    #[test]
+    fn isolated_manager_guidance_requires_the_exact_retained_binding() {
+        use crate::provider_compatibility::{AuthorityBinding, BundleSet};
+        let resolve = |role| {
+            let pack = BundleSet::embedded();
+            AuthorityBinding::from(
+                &pack
+                    .resolve(Provider::Claude, WRITER_VERSION_347, role)
+                    .unwrap(),
+            )
+        };
+        let mut manager = resolve(RoleKind::Manager);
+        let text = "/relay-test\n@relay-test.txt\n!relay-test\nCode Q7BZ";
+        let message = literal_guidance_submission(Some(&manager), text).unwrap();
+        let value = message.strip_prefix(LITERAL_GUIDANCE_PREFIX).unwrap();
+        assert!(!value.contains(&['/', '@', '!', '\n'][..]));
+        assert_eq!(serde_json::from_str::<String>(value).unwrap(), text);
+        for role in [
+            RoleKind::Implementer,
+            RoleKind::Explorer,
+            RoleKind::PlanReviewer,
+            RoleKind::CodeReviewer,
+            RoleKind::FinalReviewer,
+        ] {
+            assert!(literal_guidance_submission(Some(&resolve(role)), text).is_err());
+        }
+        manager.synthetic_origin = true;
+        assert!(literal_guidance_submission(Some(&manager), text).is_err());
+        manager.synthetic_origin = false;
+        manager.effective_hash.push('0');
+        assert!(literal_guidance_submission(Some(&manager), text).is_err());
     }
 
     #[test]

@@ -265,7 +265,8 @@ generation stopped; the affected controls explain the wait.
 Use **Continue**, **Run next**, **Pause after this step**, **Pause now**, **Retry**, or **Cancel** from task details. These are versioned requests. A draining control remains visible until owned process state is reconciled. **Run next** arms one coordinator action and then pauses again.
 
 
-For the admitted Claude Code 2.1.289 contract, automatic guidance uses a
+For the admitted Claude Code 2.1.289 contract and the isolated Claude Code
+2.1.347 Manager, automatic guidance uses a
 JSON-encoded text envelope so slash commands, mentions, shell prefixes and image
 paths remain guidance text instead of native terminal actions. The original
 body remains unchanged in the dashboard and audit. Before writing, the service

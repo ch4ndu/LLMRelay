@@ -308,8 +308,8 @@ and CLI sign-in before asking you to launch or resume a paid TRIP check in
 Projects, Sessions or Tickets. If sign-in expires during a run, sign in with
 Claude Code, confirm **Local inspection** succeeds and check **Sessions**
 for a provider hold. Release the hold only after the failed process exits.
-A changed CLI version needs fresh checks. The same version must pass separate
-qualification before you can use it as a Single agent writer.
+A changed CLI version needs fresh checks. For [Single agent writing](provider-qualification-20261011.md#claude-21347-single-agent-writer)
+on 2.1.347, probe and activate the writer profile separately.
 
 For [Codex CLI 0.177.4](provider-qualification-20261011.md#codex-01774-supervised-trip),
 sign in through the normal Codex CLI. Use **gpt-6.3-astra** at **high**

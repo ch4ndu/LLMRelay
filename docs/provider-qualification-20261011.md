@@ -245,12 +245,61 @@ admission reached `ready` and all twelve process groups exited.
 The 59 recorded requests across 22 turns advertised no MCP tools. Only Implementer received
 Edit and Write. The CLI also listed `advisor`, `DeferredToolPlaceholder`
 and `EndConversation`. The checks establish no enforcement claim for these
-entries. A project needs its own current proofs. The contract excludes
-Main checkout and automatic guidance delivery. Single agent writing has
-a separate qualification process.
+entries. A project needs its own current proofs. Main checkout remains
+unavailable. Single agent writing has a separate qualification process.
+
+The ordinary ticket exposed two Manager commands that needed one-time
+review. LLMRelay delivered the check selection and the candidate-bound
+conformance submission through the permission inbox. The replacement
+Manager retained the original Explorer findings and resumed after a pause.
+The first handoff used supervised cmux input.
+
+The resumed Manager acknowledged three automatically delivered workflow
+messages. For a separate literal text probe, the native submit matched the
+encoded body with slash, mention and shell prefixes. The response gave
+the expected reversed code. No tool invocation appeared before Stop.
+That probe requested no tools, so its status remained submitted.
+The submitted form has digest
+`d552ed2a58dea456919fe1338b977b9c13ac8e9dc9460730789664a64be7c0cc`.
+
+The six-role ticket reached operator review after the Plan Reviewer, Code
+Reviewer and Final Verifier approved their respective snapshots. The selected
+check exited successfully. The candidate added a 20-byte `trip-summary.txt`
+and preserved all 47 existing files. No acceptance or merge was recorded.
+The private ticket summary has SHA-256
+`77c108066ca79ad12ffe46aa325a53d3206ac38f0ad9b8d432bf65356f908990`.
 
 The private setup and runtime summary has SHA-256
 `509bdeb642e9b0039c19be5a880bbb8ac4f0502d4a2d898d87b264f9bc5e4969`.
+
+## Claude 2.1.347 Single agent writer
+
+Independent review on December 14, 2026 approved the isolated worktree
+writer only for Claude Code `2.1.347 (Claude Code)`, `claude-opus-5-5` and
+`high` effort. Policy pack revision 9 qualifies the v5 writer with hash
+`c8e8f8db48c097d6b1e3e9a3f9a2a034015cd0cfed6a37585f87bd0535b51775`.
+
+The initial and resumed turns advertised no MCP tools in 16 and 17 requests.
+The unused `advisor`, `DeferredToolPlaceholder` and `EndConversation`
+entries remain untested. Review matched 31 sequential calls, 80 hook
+records, 13 inline hook definitions and 16 one-time permissions. An inspector
+without a role credential confirmed the version, model, effort and command-line
+settings source in the trusted worktree.
+
+Each turn read authenticated context, wrote and read its own file and observed
+six protected shell denials, three built-in read denials, a refused workflow
+transition and a denied control socket connection. The retained session
+recalled the value after removal of the first file and submitted one authenticated
+result. Both credentials were revoked and both process groups stopped. The
+diagnostic retains its expected exit 101. Independent review resolved the two
+outstanding evidence checks. Each project still needs its own admission.
+
+| Record | SHA-256 |
+| --- | --- |
+| Native writer evidence | `33a59834985b453268ff338d0d262c8c21a7c5d193608bc62f20c9173f8bc6ee` |
+| Manager verification | `12ee5bdc34df8ef81c499597702b83d091dc984c3bba335a736840f085bfb628` |
+| Tool order | `fd56f9f7c047a85f4716db9708c8605a7392b19c6138676eb1c2713102fd8f3d` |
+| Independent review decision | `5662e4318d840d00b7877947a431c8faa7bf062852a3e283c4d9e722c8daff21` |
 
 ## Claude 2.1.346 Single agent writer
 

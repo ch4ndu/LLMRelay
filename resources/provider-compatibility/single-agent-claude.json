@@ -2,7 +2,7 @@
   "schema": 1,
   "provider": "claude",
   "pack_id": "llmrelay-claude-policy-modes",
-  "pack_revision": "8",
+  "pack_revision": "9",
   "description": "Claude Code 2.1.289 policy modes and isolated Single agent writer contracts, separate from the six-role TRIP pack.",
   "selectors": [
     {
@@ -181,8 +181,8 @@
             "single_agent_capability_proof"
           ],
           "qualification": {
-            "state": "unqualified",
-            "reason": "Claude Code 2.1.347 needs independent review of the Single agent writer. Use Claude Code 2.1.346 with Opus 5.5 at high effort in an isolated worktree."
+            "state": "qualified",
+            "evidence_reference": "docs/provider-qualification-20261011.md#claude-21347-single-agent-writer"
           }
         }
       ]

@@ -205,9 +205,9 @@ package for dashboard operation; this limitation does not indicate a failed serv
 
 Run `python3 scripts/claude_writer.py --version 2.1.347 --preflight` to check
 the exact Claude Code version, cmux connection, host build and ignored test.
-This makes no model call. Use your normal CLI sign-in. The 2.1.347 writer is
-an unqualified candidate. The diagnostic defaults to 2.1.346. Include
-`--version 2.1.347` in every command for the candidate, including offline checks.
+This makes no model call. Use your normal CLI sign-in. The diagnostic defaults
+to 2.1.346. Include `--version 2.1.347` in every command for the newer
+profile, including offline checks.
 
 With authorization for one paid initial turn and one retained resume, run
 `python3 scripts/claude_writer.py --version 2.1.347 --run-paid`. It repeats

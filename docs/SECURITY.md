@@ -221,13 +221,15 @@ other models or efforts are refused before launch. Native revisions follow
 the exact executable version. Each profile needs fresh admission for that
 fingerprint, settings and native policy.
 
-Claude Code 2.1.347 has a separate six-role TRIP contract on macOS.
+Claude Code [2.1.347](provider-qualification-20261011.md#claude-21347-single-agent-writer)
+supports the same v5 writer restrictions and has a separate six-role TRIP
+contract on macOS.
 Its managed launches use the CLI's default permission mode, a restricted tool
 list, the native sandbox, the worktree path check and the plugin and MCP
 restrictions described above. The five read-only roles deny workspace writes.
 The Implementer can write inside the task worktree. LLMRelay requires separate
-runtime evidence for each role. Automatic delivery of typed guidance remains
-limited to the [qualified Claude binding](WORKFLOWS.md).
+runtime evidence for each role. On 2.1.347, [automatic guidance](WORKFLOWS.md)
+requires the exact retained Manager contract from the embedded TRIP pack.
 
 In an isolated worktree, Git may follow the `.git` pointer into the protected
 original repository. Even `git diff --no-index` can fail there. Ordinary Claude
@@ -251,7 +253,13 @@ displayed as Manual for managed role sessions. Implementers retain human
 permission ownership. For a read-only Claude role, the Approval inbox permits
 **Approve once** only for one direct `role report`, `role context --index`, or
 `role context --page <cursor>` invocation of that session's configured LLMRelay
-executable. The two context forms read only the caller's own authenticated
+executable. An ordinary Claude 2.1.347 Manager can also request one-time
+approval for `role select-checks --json` during planning and
+`role submit-conformance --json` during checks. The latter must name the
+current candidate and active project configuration. The service still
+validates the submitted evidence.
+Selecting a configured check leaves execution subject to its own approval.
+The two context forms read only the caller's own authenticated
 ordinary role projection. They have exact index and direct page-prefix native
 grants, with strict cursor and command parsing at the app boundary. There is no
 reusable rule, bare-context approval exception, wrapper, or shell-filter grant.
@@ -304,7 +312,7 @@ A reusable command-family rule identifies one stable, verified absolute or proje
 
 The scope dialog also accepts a sample command for a read-only coverage preview. The service checks the recorded request revision, current session and worktree, executable family, and selected lifetime, and explains eligible, ineligible, or unavailable results. Saved-rule diagnostics describe current matching conditions separately from the request’s recorded decision. Previewing never runs the command, creates an approval, consumes a rule use, or changes the request. A compatible executable family does not override an exact denial. Service-owned check explanations keep family compatibility separate from effective authorization, candidate freshness, and selection state. Native provider approvals remain outside this preview’s authority.
 
-Inspect saved rules in **Reusable permission rules** and choose **Revoke** to stop their future matching decisions. Revocation cannot undo an already dispatched command and does not revoke native Codex approvals. Requests are bound to the current role generation, native session, and live hook connection; stale or restarted requests cannot replay an allow. Workspace writers can receive action grants; read-only Claude roles can receive only the exact one-time report permission described above. Their workflow authority remains read-only, with the hook-unavailable native-prompt residual and sandbox limits stated above. For Codex, every role uses a strict named profile that denies the exact canonical sibling `control.sock` and sets `network.enabled=true` only so Codex retains an enforcing limited proxy. The complete proxy override has no allowed domains, allows only the exact canonical `role.sock`, and explicitly disables local binding, upstream proxies, SOCKS5 and SOCKS5 UDP, credential brokerage, non-loopback proxy exposure, and arbitrary Unix sockets. `features.exec_permission_approvals` and `features.request_permissions_tool` are pinned off, so the under-development additive-permission path is not admitted. An approval or inherited native allow can skip an inbox interaction, but it cannot discard the local-command sandbox; arbitrary approved writes outside the Implementer worktree are not supported.
+Inspect saved rules in **Reusable permission rules** and choose **Revoke** to stop their future matching decisions. Revocation cannot undo an already dispatched command and does not revoke native Codex approvals. Requests are bound to the current role generation, native session, and live hook connection; stale or restarted requests cannot replay an allow. Workspace writers can receive action grants. Read-only Claude roles can receive only the exact one-time command permissions described above. Their workflow authority remains read-only, with the hook-unavailable native-prompt residual and sandbox limits stated above. For Codex, every role uses a strict named profile that denies the exact canonical sibling `control.sock` and sets `network.enabled=true` only so Codex retains an enforcing limited proxy. The complete proxy override has no allowed domains, allows only the exact canonical `role.sock`, and explicitly disables local binding, upstream proxies, SOCKS5 and SOCKS5 UDP, credential brokerage, non-loopback proxy exposure, and arbitrary Unix sockets. `features.exec_permission_approvals` and `features.request_permissions_tool` are pinned off, so the under-development additive-permission path is not admitted. An approval or inherited native allow can skip an inbox interaction, but it cannot discard the local-command sandbox; arbitrary approved writes outside the Implementer worktree are not supported.
 
 Codex Implementer is currently **eligible and validation-required**, not fixed Unsupported. LLMRelay pins `--strict-config`, `--ask-for-approval on-request`, `approvals_reviewer="user"`, the denied-read floor, the complete restricted-proxy configuration with an empty domain allowlist and one identity-bound role socket, and both additive-permission features false. Native approvals are honored; only new requests Codex actually emits can reach the inbox. Under the legacy diagnostic contract, a `Supported` proof additionally requires an actual completed decision whose response was delivered for the exact session and generation, alongside the existing worktree-write, protected-path-denial, native-history, quiescence, provenance, and typed-checkpoint contracts. Those legacy observations do not qualify functional-v2. New functional proof requires the permitted write, authenticated report, native continuity and correlated evidence described above; it does not require an artificial denial or a permission request that the provider never emits. For actual permission delivery, pending, reserved, unknown, stale, or other-generation requests do not count. The app neither claims that every action produces an inbox request nor introduces an API-key fallback.
 

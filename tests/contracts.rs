@@ -28867,7 +28867,7 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
     assert_eq!(writer_app.coordinator_tick().unwrap()["action"], "idle");
     drop(writer_app);
     let _ = std::fs::remove_dir_all(writer_paths.socket_dir);
-    for same_revision in [false, true] {
+    for (same_revision, stale_manager) in [(false, false), (true, false), (true, true)] {
         let fixture = Fixture::new("t06-manager-stop-change");
         let fixture = if same_revision {
             fixture.with_synthetic_claude()
@@ -29036,6 +29036,37 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
             "SELECT state FROM controls WHERE kind='manager_stop'",
             "superseded".into(),
         );
+        if stale_manager {
+            fixture.execute("UPDATE sessions SET capability_key='previous',capability_identity_json='{}' WHERE id='old-manager-session'", []);
+            fixture.execute(
+                "UPDATE tasks SET attention='blocked' WHERE id=?1",
+                params![task],
+            );
+            fixture.execute(
+                "UPDATE attempts SET status='needs_input' WHERE id=?1",
+                params![plan.attempt_id],
+            );
+            fixture.execute("INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
+                SELECT 'held','held','service','attempt.attention.changed','attempt',id,
+                  json_object('attention','blocked','reason','other_hold','message','Verify the profile'),updated_at
+                FROM attempts WHERE id=?1", params![plan.attempt_id]);
+            assert_eq!(
+                app.coordinator_tick().unwrap()["action"],
+                "manager_change_waiting_safe_boundary"
+            );
+            fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM switch_intents", 0);
+            fixture.execute("UPDATE audit_events SET detail_json=json_set(detail_json,'$.reason','agent_profile_unverified') WHERE id='held'", []);
+            fixture.execute("INSERT INTO trip_explorer_decisions(id,attempt_id,stage,census_json,trigger,activated,limits_json,created_at)
+                VALUES('pending',?1,'planning','{}','test',1,'{}','2026-01-01T00:00:00Z')", params![plan.attempt_id]);
+            assert_eq!(
+                app.coordinator_tick().unwrap()["action"],
+                "manager_change_waiting_safe_boundary"
+            );
+            fixture.execute(
+                "UPDATE trip_explorer_decisions SET outcome_json='{}' WHERE id='pending'",
+                [],
+            );
+        }
         assert_eq!(
             app.coordinator_tick().unwrap()["action"],
             "manager_change_authority_revoked",
@@ -29053,6 +29084,11 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
             "SELECT COUNT(*) FROM snapshots WHERE kind='manager_pre_plan'",
             1,
         );
+        if stale_manager {
+            fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM attempts a JOIN tasks t ON t.id=a.task_id
+                JOIN audit_events e ON e.entity_id=a.id AND e.event_code='attempt.attention.changed'
+                WHERE t.attention='none' AND a.status='running' AND json_extract(e.detail_json,'$.reason')='manager_profile_replaced'", 1);
+        }
         fixture.assert_scalar::<i64>(
             "SELECT COUNT(*) FROM switch_intents WHERE role='manager'",
             1,
@@ -37521,16 +37557,57 @@ fn claude_readonly_report_permission_is_exact_once_and_revalidated() {
         "{} role context --page {cursor}",
         providers::shell_quote(&executable.to_string_lossy())
     );
-    for (label, command) in [
+    let helper = providers::shell_quote(&executable.to_string_lossy());
+    let selection = format!(
+        r#"{helper} role select-checks --json '{{"check_ids":["adc06031-7dfe-4709-a3a3-a83799591a56"]}}'"#
+    );
+    fixture.execute("UPDATE attempts SET phase='planning' WHERE id='a'", []);
+    assert!(matches!(
+        begin("other-version", "Bash", &selection),
+        agenticjira::permissions::BridgeStart::Immediate(_)
+    ));
+    // Exercise the permission boundary with a frozen launch, without invoking the CLI.
+    let mut manager = prepared.config.clone();
+    manager.executable_version = "2.1.347 (Claude Code)".into();
+    manager.model = "claude-opus-5-5".into();
+    fixture.execute(
+        "UPDATE sessions SET launch_config_json=?1,executable_version=?2,capability_key=?3 WHERE id='session'",
+        params![serde_json::to_string(&manager).unwrap(), manager.executable_version, providers::capability_key(&manager).unwrap()],
+    );
+    fixture.execute("INSERT INTO role_settings(id,task_id,role,revision,config_json,effective_generation_id,created_at)
+        VALUES('manager-settings','t','manager',1,'{}','generation','2026-01-01T00:00:00Z')", []);
+    let candidate = sha256(b"checked candidate");
+    let config: String =
+        fixture.scalar("SELECT configuration_hash FROM trip_config_revisions WHERE project_id='p'");
+    let evidence = serde_json::json!({
+        "candidate_hash":candidate,"config_hash":config,
+        "acceptance":[{"criterion":"criterion","evidence":["Focused check passed"]}],
+        "ownership":{"scope":"one file"},"documentation":{"updated":true},
+        "test_policy":{"focused":"passed"},"readability":{"reviewed":true}
+    });
+    let conformance = format!("{helper} role submit-conformance --json '{evidence}'");
+    fixture.execute(
+        "UPDATE attempts SET candidate_hash=?1 WHERE id='a'",
+        [&candidate],
+    );
+    assert!(matches!(
+        begin("conformance-before-checks", "Bash", &conformance),
+        agenticjira::permissions::BridgeStart::Immediate(_)
+    ));
+    for (label, command, phase) in [
         (
             "context-index-once",
             format!(
                 "{} role context --index",
                 providers::shell_quote(&executable.to_string_lossy())
             ),
+            "planning",
         ),
-        ("context-page-once", page_command.clone()),
+        ("context-page-once", page_command.clone(), "planning"),
+        ("select-checks-once", selection.clone(), "planning"),
+        ("conformance-once", conformance.clone(), "checks"),
     ] {
+        fixture.execute("UPDATE attempts SET phase=?1 WHERE id='a'", [phase]);
         let request = match begin(label, "Bash", &command) {
             agenticjira::permissions::BridgeStart::Pending { request_id } => request_id,
             agenticjira::permissions::BridgeStart::Immediate(response) => {
@@ -37571,6 +37648,97 @@ fn claude_readonly_report_permission_is_exact_once_and_revalidated() {
             "deny"
         );
     }
+    fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM trip_conformance_receipts", 0);
+    for (label, invalid) in [
+        (
+            "conformance-file",
+            format!("{helper} role submit-conformance --file evidence.json"),
+        ),
+        ("conformance-pipe", format!("{conformance} | /usr/bin/cat")),
+        (
+            "conformance-helper",
+            format!("/other/llmrelay role submit-conformance --json '{evidence}'"),
+        ),
+        (
+            "conformance-missing",
+            format!("{helper} role submit-conformance --json '{{}}'"),
+        ),
+        (
+            "conformance-config",
+            conformance.replace(&config, &sha256(b"other config")),
+        ),
+    ] {
+        assert!(
+            matches!(
+                begin(label, "Bash", &invalid),
+                agenticjira::permissions::BridgeStart::Immediate(_)
+            ),
+            "{label}"
+        );
+    }
+    let stale_approval = |label: &str, command: &str, change: &str| {
+        let changed = match begin(label, "Bash", command) {
+            agenticjira::permissions::BridgeStart::Pending { request_id } => request_id,
+            _ => panic!("{label} did not reach one-time review"),
+        };
+        decide_permission(
+            &fixture,
+            &format!("approve-{label}"),
+            &changed,
+            PermissionDecision::ApproveOnce,
+            None,
+            "",
+        );
+        fixture.execute(change, []);
+        assert_eq!(
+            consume_permission(&fixture, &changed, "boot", label, "credential", &context),
+            "deny",
+            "{label}"
+        );
+    };
+    stale_approval(
+        "changed-candidate",
+        &conformance,
+        "UPDATE attempts SET candidate_hash='new' WHERE id='a'",
+    );
+    fixture.execute(
+        "UPDATE attempts SET candidate_hash=?1 WHERE id='a'",
+        [&candidate],
+    );
+    stale_approval(
+        "changed-config",
+        &conformance,
+        "UPDATE trip_config_revisions SET configuration_hash='new' WHERE project_id='p'",
+    );
+    fixture.execute(
+        "UPDATE trip_config_revisions SET configuration_hash=?1 WHERE project_id='p'",
+        [&config],
+    );
+    stale_approval(
+        "changed-manager",
+        &conformance,
+        "UPDATE role_settings SET effective_generation_id=NULL WHERE id='manager-settings'",
+    );
+    fixture.execute(
+        "UPDATE role_settings SET effective_generation_id='generation' WHERE id='manager-settings'",
+        [],
+    );
+    stale_approval("changed-grant", &conformance, "UPDATE sessions SET launch_config_json=json_set(launch_config_json,'$.security_policy.allowed_operations',json('[]')) WHERE id='session'");
+    fixture.execute(
+        "UPDATE sessions SET launch_config_json=?1 WHERE id='session'",
+        [serde_json::to_string(&manager).unwrap()],
+    );
+    stale_approval(
+        "changed-phase",
+        &conformance,
+        "UPDATE attempts SET phase='planning' WHERE id='a'",
+    );
+    stale_approval(
+        "changed-checks",
+        &selection,
+        "UPDATE attempts SET phase='implementation' WHERE id='a'",
+    );
+    fixture.execute("UPDATE attempts SET phase='planning' WHERE id='a'", []);
     let changed_page = match begin("changed-page-delivery", "Bash", &page_command) {
         agenticjira::permissions::BridgeStart::Pending { request_id } => request_id,
         _ => panic!("expected a pending page permission"),
@@ -37633,9 +37801,36 @@ fn claude_readonly_report_permission_is_exact_once_and_revalidated() {
     )
     .unwrap_err()
     .to_string()
-    .contains("not the exact read-only role report or paged context command"));
+    .contains("not the exact read-only role report"));
 
     for (label, tool, input) in [
+        ("checks-pipe", "Bash", format!("{selection} | /usr/bin/cat")),
+        ("checks-redirect", "Bash", format!("{selection} > output")),
+        (
+            "checks-extra",
+            "Bash",
+            format!("{selection}; /usr/bin/true"),
+        ),
+        (
+            "checks-other-helper",
+            "Bash",
+            selection.replace(&helper, "/other/llmrelay"),
+        ),
+        (
+            "checks-file",
+            "Bash",
+            format!("{helper} role select-checks --file input"),
+        ),
+        (
+            "checks-invalid",
+            "Bash",
+            format!("{helper} role select-checks --json '{{}}'"),
+        ),
+        (
+            "checks-wrong-operation",
+            "Bash",
+            selection.replace("select-checks", "configure-lanes"),
+        ),
         ("mutation", "Bash", "/usr/bin/touch forbidden".to_owned()),
         ("edit", "Edit", "edit request".to_owned()),
         (
@@ -37697,6 +37892,10 @@ fn claude_readonly_report_permission_is_exact_once_and_revalidated() {
         );
     }
 
+    fixture.execute(
+        "UPDATE sessions SET launch_config_json=?1,executable_version=?2,capability_key=?3 WHERE id='session'",
+        params![serde_json::to_string(&prepared.config).unwrap(), prepared.config.executable_version, policy],
+    );
     let altered = match begin("alter-before-decision", "Bash", &command) {
         agenticjira::permissions::BridgeStart::Pending { request_id } => request_id,
         _ => panic!("expected pending report"),
@@ -50542,7 +50741,7 @@ args = ["--unicode"]
                 routing_after_release["action"].as_str(),
                 routing_after_release["reason"].as_str()
             ),
-            (Some("held"), Some("agent_profile_unverified")),
+            (Some("held"), Some("manager_resume_unavailable")),
             "{routing_after_release}"
         );
         ordinary.assert_scalar::<String>(

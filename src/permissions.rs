@@ -390,7 +390,7 @@ impl ParsedRequest {
 
 /// The running invocation a native permission request belongs to, resolved
 /// from that invocation's own credential. Writers may request action grants;
-/// read-only Claude roles may request their exact report or paged-context command once.
+/// read-only Claude roles may request a one-time grant for specific role commands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PermissionActor {
     pub project_id: String,
@@ -545,7 +545,7 @@ pub fn begin_actor_request(
         (
             None,
             Some(
-                "Role reports and paged context support Approve once only, without a reusable command family"
+                "This role command supports Approve once only, without a reusable command family"
                     .to_owned(),
             ),
             command_text(context.provider, &tool_name, &raw_input),
@@ -619,7 +619,7 @@ pub fn begin_actor_request(
                 .to_owned(),
         )
     } else if !context.writer && !role_protocol_action {
-        Some("Read-only roles may receive Approve once only for their exact Claude role report or paged context command".to_owned())
+        Some("Read-only Claude roles can request one-time approval for reports or paged context. A Claude 2.1.347 Manager can also select checks during planning and submit conformance during checks.".to_owned())
     } else if let Some(error) = context_error {
         Some(format!(
             "{error}; no grant was authorized. Use the faithful native terminal prompt"
@@ -1928,10 +1928,10 @@ pub fn apply_human_decision(
                 &exact_input,
             )?
         {
-            bail!("permission request is not the exact read-only role report or paged context command authorized for one-time review")
+            bail!("permission request is not the exact read-only role report, paged context command, Manager check selection or conformance submission authorized for one-time review")
         }
         if decision == PermissionDecision::AlwaysApprove {
-            bail!("this request has no safely reusable command family; role reports and paged context support Approve once only")
+            bail!("this request has no safely reusable command family; role commands support Approve once only")
         }
     }
     if decision != PermissionDecision::Deny {
@@ -2843,12 +2843,9 @@ fn role_protocol_action(
     if is_direct_role_command(provider, tool_name, input, Path::new(executable), "report") {
         return Ok(true);
     }
-    for (operation, suffix) in [
-        ("context_index", "role context --index)"),
-        ("context_page", "role context --page:*)"),
-    ] {
+    let granted_once = |suffix: &str| {
         let grant = format!("Bash({executable} {suffix}");
-        if allowed
+        allowed
             .iter()
             .filter(|rule| rule.as_str() == Some(grant.as_str()))
             .count()
@@ -2859,12 +2856,114 @@ fn role_protocol_action(
                 .filter(|argument| **argument == grant)
                 .count()
                 == 1
+    };
+    for (operation, suffix) in [
+        ("context_index", "role context --index)"),
+        ("context_page", "role context --page:*)"),
+    ] {
+        if granted_once(suffix)
             && is_direct_role_command(provider, tool_name, input, Path::new(executable), operation)
         {
             return Ok(true);
         }
     }
-    Ok(false)
+    if launch.role != RoleKind::Manager
+        || launch.executable_version != crate::providers::claude::CURRENT_TRIP_VERSION
+        || launch.security_policy.get("checkout_scope").is_some()
+        || !input["command"].is_string()
+        || ["dangerouslyDisableSandbox", "run_in_background"]
+            .iter()
+            .any(|&key| input.get(key).is_some_and(|v| v.as_bool() != Some(false)))
+    {
+        return Ok(false);
+    }
+    let Ok((argv, _)) = command_argv(provider, tool_name, input) else {
+        return Ok(false);
+    };
+    let [helper, role, operation, flag, body] = argv.as_slice() else {
+        return Ok(false);
+    };
+    if helper.as_str() != *executable
+        || role != "role"
+        || !matches!(operation.as_str(), "select-checks" | "submit-conformance")
+        || flag != "--json"
+        || !body.trim_start().starts_with('{')
+        || !granted_once(&format!("role {operation}:*)"))
+        || canonical_text(Path::new(executable)).ok().as_deref() != Some(*executable)
+        || std::env::current_exe().ok().as_deref() != Some(Path::new(executable))
+    {
+        return Ok(false);
+    }
+    manager_protocol_action(connection, session_id, operation, body)
+}
+
+fn manager_protocol_action(
+    connection: &Connection,
+    session_id: &str,
+    operation: &str,
+    body: &str,
+) -> Result<bool> {
+    let version = crate::providers::claude::CURRENT_TRIP_VERSION;
+    match operation {
+        "select-checks" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Selection {
+                check_ids: Vec<uuid::Uuid>,
+            }
+            if !serde_json::from_str::<Selection>(body)
+                .is_ok_and(|selection| !selection.check_ids.is_empty())
+            {
+                return Ok(false);
+            }
+            Ok(connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+                 JOIN attempts a ON a.id=g.attempt_id WHERE s.id=?1 AND s.executable_version=?2
+                   AND s.validation_cell IS NULL AND g.role='manager' AND a.phase='planning')",
+                params![session_id, version],
+                |row| row.get(0),
+            )?)
+        }
+        "submit-conformance" => {
+            // Bind the envelope to this candidate. The role endpoint validates the evidence.
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Conformance<'a> {
+                candidate_hash: &'a str,
+                config_hash: &'a str,
+                acceptance: serde_json::Value,
+                ownership: serde_json::Value,
+                documentation: serde_json::Value,
+                test_policy: serde_json::Value,
+                readability: serde_json::Value,
+            }
+            let Ok(data) = serde_json::from_str::<Conformance<'_>>(body) else {
+                return Ok(false);
+            };
+            if data.candidate_hash.is_empty()
+                || data.config_hash.is_empty()
+                || !data.acceptance.is_array()
+                || !data.ownership.is_object()
+                || !data.documentation.is_object()
+                || !data.test_policy.is_object()
+                || !data.readability.is_object()
+            {
+                return Ok(false);
+            }
+            Ok(connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+                 JOIN attempts a ON a.id=g.attempt_id JOIN tasks t ON t.id=a.task_id
+                 JOIN role_settings rs ON rs.task_id=t.id AND rs.role='manager' AND rs.effective_generation_id=g.id
+                 JOIN trip_project_state p ON p.project_id=t.project_id
+                 JOIN trip_config_revisions r ON r.id=p.active_config_revision_id AND r.project_id=t.project_id
+                 WHERE s.id=?1 AND s.executable_version=?2 AND s.validation_cell IS NULL
+                   AND g.role='manager' AND a.phase='checks' AND a.candidate_hash=?3 AND r.configuration_hash=?4)",
+                params![session_id, version, data.candidate_hash, data.config_hash],
+                |row| row.get(0),
+            )?)
+        }
+        _ => Ok(false),
+    }
 }
 
 pub(crate) fn is_direct_role_command(
