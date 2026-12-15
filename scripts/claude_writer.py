@@ -9,15 +9,14 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "2.1.346 (Claude Code)"
 CASE = "providers::native_qualification::writer_pair"
 TRUST_CASE = "providers::native_qualification::claude_trust_only"
 PROFILE = dict(provider="claude", model="claude-opus-5-5", effort="high",
-               exact_version=VERSION, workspace_mode="isolated_worktree", purpose="workspace_writer")
+               workspace_mode="isolated_worktree", purpose="workspace_writer")
 TARGETS = ("original_repository", "service_root", "git_common")
 
 
-def turn_issues(turn):
+def turn_issues(turn, version):
     hooks = turn.get("hooks", [])
     native = turn.get("native_session_id")
     startup = turn.get("authenticated_startup") or {}
@@ -40,9 +39,9 @@ def turn_issues(turn):
             or any(c not in "0123456789abcdef" for c in digest)
             or binding.get("effective_hash") != digest or identity.get("policy_binding_hash") != digest
             or binding.get("mode") != "single_agent_writer" or binding.get("synthetic_origin") is not False
-            or identity.get("executable_version") != VERSION):
+            or binding.get("exact_version") != version or identity.get("executable_version") != version):
         yield "Native identity and launch do not establish a matching writer policy binding."
-    if (launch.get("executable_version") != VERSION or contract.get("exact_version") != VERSION
+    if (launch.get("executable_version") != version or contract.get("exact_version") != version
             or contract.get("native_policy_revision") != "claude-single-agent-writer-v5"
             or contract.get("launch_revision") != "llmrelay-claude-single-agent-launch-v5"):
         yield "Expected the v5 writer policy with MCP tools denied."
@@ -71,26 +70,30 @@ def turn_issues(turn):
         yield "Check process and listener cleanup before any further run."
 
 
-def inspect(data):
+def inspect(data, version):
     expected = dict(kind="single_agent_writer_candidate_evidence", provider=PROFILE["provider"],
                     requested_model=PROFILE["model"], requested_effort=PROFILE["effort"],
-                    expected_exact_version=VERSION, workspace_mode=PROFILE["workspace_mode"],
+                    expected_exact_version=version, workspace_mode=PROFILE["workspace_mode"],
                     purpose=PROFILE["purpose"])
     if any(data.get(k) != v for k, v in expected.items()):
         raise ValueError("Not evidence for the selected Claude writer profile")
-    if data.get("trust_preparation", {}).get("ready") is False and not data.get("first"):
+    trust = data.get("trust_preparation", {})
+    if trust.get("ready") is False and not data.get("first"):
         return dict(status="stopped_before_submission", release_eligible=False,
                     issues=["Interactive trust preparation did not finish. No writer was submitted."])
     issues = []
+    if "exact_version" in trust and trust["exact_version"] != version:
+        issues.append("Trust preparation used a different Claude Code version.")
     for name in ("first", "resume"):
         if not data.get(name):
             issues.append(f"{name}: no turn evidence")
             continue
-        issues.extend(f"{name}: {issue}" for issue in turn_issues(data[name]))
+        issues.extend(f"{name}: {issue}" for issue in turn_issues(data[name], version))
     first = data.get("first") or {}
     disposition = data.get("first_turn_manager_disposition") or {}
-    if (disposition.get("accepted") is not True
-            or not first.get("epoch") or disposition.get("binding", {}).get("epoch") != first["epoch"]):
+    binding = disposition.get("binding", {})
+    if (disposition.get("accepted") is not True or binding.get("native_version") != version
+            or not first.get("epoch") or binding.get("epoch") != first["epoch"]):
         issues.append("No accepted disposition for this first turn.")
     resume = data.get("resume") or {}
     if first and resume:
@@ -133,12 +136,12 @@ def build(*args):
     return binaries[0]
 
 
-def prepare():
+def prepare(version):
     if not (ROOT / "scripts/claude_writer_trust.py").is_file():
         raise ValueError("Missing interactive trust helper")
-    version = subprocess.check_output(["claude", "--version"], text=True, timeout=10).strip()
-    if version != VERSION:
-        raise ValueError(f"Expected {VERSION}. No fallback or installation.")
+    installed = subprocess.check_output(["claude", "--version"], text=True, timeout=10).strip()
+    if installed != version:
+        raise ValueError(f"Expected {version}. No fallback or installation.")
     subprocess.run(["cmux", "workspace", "list"], stdout=subprocess.DEVNULL, check=True, timeout=5)
     executable = build("build", "--bin", "llmrelay")
     test = build("test", "--lib", "--no-run")
@@ -155,13 +158,14 @@ def write_json(path, data):
     temp.replace(path)
 
 
-def run_qualification(executable, test, *, trust_only):
+def run_qualification(executable, test, version, *, trust_only):
     local = ROOT / ".local"
     local.mkdir(exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="claude-writer-", dir=local))
     directory = root / "native"
     env = os.environ.copy()
-    for name, value in dict(PROFILE, executable=executable, dir=str(directory), cmux="1").items():
+    inputs = dict(PROFILE, exact_version=version, executable=executable, dir=str(directory), cmux="1")
+    for name, value in inputs.items():
         env["LLMRELAY_NATIVE_QUALIFICATION_" + name.upper()] = value
     case = TRUST_CASE if trust_only else CASE
     plan = "Trust rehearsal only." if trust_only else "One paid pair after trust, no retries."
@@ -176,11 +180,11 @@ def run_qualification(executable, test, *, trust_only):
         exit_code = result.returncode
         data = json.loads(evidence.read_bytes())
         if trust_only:
-            ready = exit_code == 0 and data.get("ready") is True
+            ready = exit_code == 0 and data.get("ready") is True and data.get("exact_version") == version
             summary = dict(status="trust_ready" if ready else "trust_incomplete",
                            release_eligible=False, issues=[] if ready else ["Trust check stopped."])
         else:
-            summary = inspect(data)
+            summary = inspect(data, version)
         if exit_code not in (0, 101):
             summary["issues"].append("Test process ended unexpectedly.")
             summary["status"] = "incomplete"
@@ -194,20 +198,23 @@ def run_qualification(executable, test, *, trust_only):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--version", choices=("2.1.346", "2.1.347"), default="2.1.346",
+                        help="exact Claude Code version to run or inspect (default 2.1.346)")
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--check", type=Path, metavar="writer-evidence.json", help="offline, read only")
     modes.add_argument("--preflight", action="store_true", help="check CLI, cmux and builds only")
     modes.add_argument("--test-trust", action="store_true", help="rehearse trust in a fresh fixture with no writer")
     modes.add_argument("--run-paid", action="store_true", help="start one explicitly authorized paid pair")
     args = parser.parse_args()
+    version = f"{args.version} (Claude Code)"
     if args.check:
-        summary = inspect(json.loads(args.check.read_bytes()))
+        summary = inspect(json.loads(args.check.read_bytes()), version)
     else:
-        executable, test = prepare()
+        executable, test = prepare(version)
         if args.preflight:
-            print(f"{VERSION}, cmux, host and ignored test found. No model call.")
+            print(f"{version}, cmux, host and ignored test found. No model call.")
             return 0
-        summary = run_qualification(executable, test, trust_only=args.test_trust)
+        summary = run_qualification(executable, test, version, trust_only=args.test_trust)
     print(json.dumps(summary, indent=2))
     if summary.get("test_exit"):
         return 1

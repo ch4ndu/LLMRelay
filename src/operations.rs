@@ -7734,7 +7734,7 @@ impl Application {
             }
             (Ok(cli), crate::domain::Provider::Claude) => {
                 let mut observation = providers::claude::inspect_observation_account();
-                if cli.executable_version != providers::claude::WRITER_VERSION_346 {
+                if !providers::claude::supports_cli_sign_in(&cli.executable_version) {
                     Ok(observation)
                 } else {
                     match providers::claude::inspect_cli_sign_in(cli, scope) {

@@ -16,6 +16,7 @@
 //! The provider uses the person's existing sign-in and configuration in
 //! place; nothing here changes or copies them.
 
+use super::claude::{uses_guarded_writer_policy, WRITER_VERSION_346, WRITER_VERSION_347};
 use crate::config::InstancePaths;
 use crate::domain::{Provider, SessionOwner};
 use crate::operations::Application;
@@ -142,10 +143,8 @@ fn current_claude_writer(
     effort: &str,
 ) -> bool {
     provider == Provider::Claude
-        && matches!(
-            version,
-            Some(super::claude::CURRENT_SINGLE_AGENT_VERSION | super::claude::WRITER_VERSION_346)
-        )
+        && (version == Some(super::claude::CURRENT_SINGLE_AGENT_VERSION)
+            || version.is_some_and(uses_guarded_writer_policy))
         && model == super::claude::CURRENT_SINGLE_AGENT_MODEL
         && effort == super::claude::CURRENT_SINGLE_AGENT_EFFORT
 }
@@ -2059,7 +2058,7 @@ fn disposition_bytes(root: &std::path::Path, name: &str, limit: u64) -> Result<V
     Ok(bytes)
 }
 
-fn claude_disposition_contract(first: &Value) -> Value {
+fn claude_disposition_contract(first: &Value) -> Result<Value> {
     let mut outcomes = serde_json::Map::new();
     for (key, outcome) in [
         ("effective_identity", "matched"),
@@ -2089,23 +2088,24 @@ fn claude_disposition_contract(first: &Value) -> Value {
             );
         }
     }
-    let revision = if first["launch"]["executable_version"] == super::claude::WRITER_VERSION_346 {
-        "claude-346-manual-trust-v1"
-    } else {
-        "claude-325-manual-trust-v1"
+    let revision = match first["launch"]["executable_version"].as_str() {
+        Some(WRITER_VERSION_347) => "claude-347-manual-trust-v1",
+        Some(WRITER_VERSION_346) => "claude-346-manual-trust-v1",
+        Some(super::claude::CURRENT_SINGLE_AGENT_VERSION) => "claude-325-manual-trust-v1",
+        _ => bail!("Missing exact Claude writer disposition contract"),
     };
-    json!({"schema":1,"accepted":true,
+    Ok(json!({"schema":1,"accepted":true,
         "binding":{"evidence_revision":revision,
             "session_id":first["session_id"],"generation_id":first["generation_id"],
             "epoch":first["epoch"],"operation_id":first["invocation_id"],
             "native_version":first["launch"]["executable_version"],
             "policy_digest":first["launch"]["policy_binding"]["effective_hash"],
             "model":first["launch"]["model"],"effort":first["launch"]["effort"]},
-        "outcomes":outcomes})
+        "outcomes":outcomes}))
 }
 
 fn read_claude_disposition(root: &std::path::Path, first: &Value) -> Result<Value> {
-    let expected = claude_disposition_contract(first);
+    let expected = claude_disposition_contract(first)?;
     let record: Value = serde_json::from_slice(&disposition_bytes(
         root,
         "first-turn-disposition.json",
@@ -2212,7 +2212,7 @@ fn publish_writer_handoff(
     {
         evidence["operator_handoff"]["first_turn_disposition"] = json!({
             "path":app.paths.root.parent().context("task-local root")?.join("first-turn-disposition.json"),
-            "required_record":claude_disposition_contract(evidence),
+            "required_record":claude_disposition_contract(evidence)?,
             "publication":"Wait for first_turn_gate readiness after cleanup and nonce verification, then inspect within its 120-second deadline. Inspector must be quiescent before publication. Write artifacts first, then atomically rename the complete disposition record last in the same folder. Only a missing record waits; an invalid record fails immediately. Historic attach commands are invalid at gate readiness.",
             "artifact_contract":"Flat filenames in the task directory only; nonempty regular non-symlink single-link files, at most 1 MiB each. Record at most 32 KiB. SHA-256 of exact bytes. Export decisive native tool/identity/trust evidence slices with invocation correlation; generic failure, requested settings or model prose are insufficient.",
             "qualification":false});
@@ -2228,7 +2228,12 @@ fn publish_writer_handoff(
     Ok(())
 }
 
-fn trust_ready(root: &std::path::Path, worktree: &std::path::Path, session: &str) -> Result<Value> {
+fn trust_ready(
+    root: &std::path::Path,
+    worktree: &std::path::Path,
+    session: &str,
+    version: &str,
+) -> Result<Value> {
     let read = |name| -> Result<Value> {
         Ok(serde_json::from_slice(&disposition_bytes(
             root,
@@ -2239,8 +2244,8 @@ fn trust_ready(root: &std::path::Path, worktree: &std::path::Path, session: &str
     let result = read("trust-result.json")?;
     let matches = |v: &Value| v["session_id"] == session && v["cwd"] == json!(worktree);
     anyhow::ensure!(
-        matches(&result),
-        "Trust check belongs to another session or worktree"
+        matches(&result) && result["exact_version"] == version,
+        "Trust check belongs to another session, worktree or Claude version"
     );
     anyhow::ensure!(
         result["ready"] == true,
@@ -2262,6 +2267,11 @@ fn trust_ready(root: &std::path::Path, worktree: &std::path::Path, session: &str
 // The short-lived trust CLI has no role credential or prompt. Its SessionStart
 // is only a readiness signal, never evidence for either managed invocation.
 async fn prepare_claude_trust(inputs: &Inputs, evidence: &mut Value) -> Result<()> {
+    let expected = inputs
+        .exact_version
+        .as_deref()
+        .filter(|version| uses_guarded_writer_policy(version))
+        .context("Trust preparation requires the exact guarded Claude writer")?;
     let worktree = inputs
         .dir
         .join("instance/artifacts/worktrees")
@@ -2271,10 +2281,7 @@ async fn prepare_claude_trust(inputs: &Inputs, evidence: &mut Value) -> Result<(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/claude_writer_trust.py");
     let (cli, version) =
         tokio::task::spawn_blocking(|| super::executable_and_version(Provider::Claude)).await??;
-    anyhow::ensure!(
-        version == super::claude::WRITER_VERSION_346,
-        "Claude version changed before trust"
-    );
+    anyhow::ensure!(version == expected, "Claude version changed before trust");
     let cli = cli.canonicalize()?;
     let verify = || -> Result<()> {
         let tree = crate::workspace::inspect(&worktree)?;
@@ -2292,11 +2299,12 @@ async fn prepare_claude_trust(inputs: &Inputs, evidence: &mut Value) -> Result<(
     };
     verify()?;
     let command = format!(
-        "python3 -I {} {} {} {}",
+        "python3 -I {} {} {} {} {}",
         super::shell_quote(helper.to_str().context("trust helper path")?),
         super::shell_quote(worktree.to_str().context("trust worktree path")?),
         super::shell_quote(cli.to_str().context("Claude executable path")?),
-        session
+        session,
+        super::shell_quote(expected)
     );
     eprintln!("Review repository trust in cmux (Claude writer · trust). No writer submission yet. Worktree: {}", worktree.display());
     let directory = inputs.dir.clone();
@@ -2329,12 +2337,12 @@ async fn prepare_claude_trust(inputs: &Inputs, evidence: &mut Value) -> Result<(
         );
         tokio::time::sleep(POLL).await;
     }
-    let result = trust_ready(&inputs.dir, &worktree, &session)?;
+    let result = trust_ready(&inputs.dir, &worktree, &session, expected)?;
     verify()?;
     let (current, version) =
         tokio::task::spawn_blocking(|| super::executable_and_version(Provider::Claude)).await??;
     anyhow::ensure!(
-        current.canonicalize()? == cli && version == super::claude::WRITER_VERSION_346,
+        current.canonicalize()? == cli && version == expected,
         "Claude executable changed during trust preparation"
     );
     evidence["trust_preparation"] = result;
@@ -2797,8 +2805,19 @@ async fn completed_writer_turn(
 // Claude can advertise a plugin even when no call reaches PreToolUse.
 // Match the current turn's API requests to their tool lists. A retained turn
 // can reuse the first turn's request shape without declaring it again.
-fn claude_request_tools(bytes: &[u8], session: &str, from: &str, until: &str) -> Result<Value> {
+fn claude_request_tools(
+    bytes: &[u8],
+    session: &str,
+    version: &str,
+    from: &str,
+    until: &str,
+) -> Result<Value> {
     use std::collections::{BTreeMap, BTreeSet};
+    let version = match version {
+        WRITER_VERSION_346 => "2.1.346",
+        WRITER_VERSION_347 => "2.1.347",
+        _ => bail!("Unsupported Claude request inventory version"),
+    };
     let parse_time = chrono::DateTime::parse_from_rfc3339;
     let (from, until) = (parse_time(from)?, parse_time(until)?);
     let mut shapes = BTreeMap::new();
@@ -2813,7 +2832,7 @@ fn claude_request_tools(bytes: &[u8], session: &str, from: &str, until: &str) ->
             continue;
         }
         anyhow::ensure!(
-            row["sessionId"] == session && row["version"] == "2.1.346",
+            row["sessionId"] == session && row["version"] == version,
             "Claude request evidence has a different session or version"
         );
         let hash = row["shapeHash"]
@@ -2888,6 +2907,9 @@ fn inspect_claude_request_tools(evidence: &Value) -> Result<Value> {
     claude_request_tools(
         &bytes,
         session,
+        evidence["launch"]["executable_version"]
+            .as_str()
+            .context("Missing Claude writer version")?,
         evidence["started_at"]
             .as_str()
             .context("Missing writer start time")?,
@@ -3005,7 +3027,10 @@ async fn writer_turn(
         && context.effort == "medium"
     {
         WriterMode::CodexInterruption
-    } else if current_claude && exact_version.as_deref() == Some(super::claude::WRITER_VERSION_346)
+    } else if current_claude
+        && exact_version
+            .as_deref()
+            .is_some_and(uses_guarded_writer_policy)
     {
         WriterMode::GuardedClaude
     } else {
@@ -3061,6 +3086,12 @@ async fn writer_turn(
     };
     if native.executable_version == super::codex::STRUCTURED_WRITER_VERSION && !structured {
         bail!("The structured writer requires an explicit exact qualification tuple")
+    }
+    if context.provider == Provider::Claude
+        && uses_guarded_writer_policy(&native.executable_version)
+        && mode != WriterMode::GuardedClaude
+    {
+        bail!("The guarded Claude writer requires an explicit exact qualification tuple")
     }
     if let Some(expected) = exact_version.as_deref() {
         if native.executable_version != expected {
@@ -3776,7 +3807,10 @@ async fn claude_trust_only() -> Result<()> {
     writer_tuple(&inputs, false)?;
     anyhow::ensure!(
         inputs.provider == Provider::Claude
-            && inputs.exact_version.as_deref() == Some(super::claude::WRITER_VERSION_346),
+            && inputs
+                .exact_version
+                .as_deref()
+                .is_some_and(uses_guarded_writer_policy),
         "Trust preparation requires the exact Claude writer"
     );
     std::fs::create_dir(&inputs.dir)?;
@@ -3835,7 +3869,10 @@ async fn writer_pair() {
         .await
         .context("fixture setup deadline; no native submission")??;
         if inputs.provider == Provider::Claude
-            && inputs.exact_version.as_deref() == Some(super::claude::WRITER_VERSION_346)
+            && inputs
+                .exact_version
+                .as_deref()
+                .is_some_and(uses_guarded_writer_policy)
             && std::env::var("LLMRELAY_NATIVE_QUALIFICATION_CMUX").as_deref() == Ok("1")
         {
             evidence["trust_preparation"] = json!({"ready":false});
@@ -4151,7 +4188,7 @@ fn fixture_claude_detects_uncalled_mcp_tools_and_retained_shapes() -> Result<()>
         "timestamp":at,"shapeHash":hash})
     };
     let mut records = vec![shape("a", "Read"), request("a", initial)];
-    let check = |rows: &[Value]| {
+    let check = |rows: &[Value], version: &str| {
         claude_request_tools(
             rows.iter()
                 .map(Value::to_string)
@@ -4159,18 +4196,27 @@ fn fixture_claude_detects_uncalled_mcp_tools_and_retained_shapes() -> Result<()>
                 .join("\n")
                 .as_bytes(),
             "s",
+            version,
             resumed,
             "2026-12-14T12:02:00Z",
         )
     };
-    assert!(check(&records).is_err());
+    assert!(check(&records, WRITER_VERSION_346).is_err());
     records.push(request("a", resumed));
-    assert_eq!(check(&records)?["mcp_absent"], true);
+    assert_eq!(check(&records, WRITER_VERSION_346)?["mcp_absent"], true);
+    assert!(check(&records, WRITER_VERSION_347).is_err());
+    let mut candidate = records.clone();
+    for row in &mut candidate {
+        row["version"] = "2.1.347".into();
+    }
+    assert_eq!(check(&candidate, WRITER_VERSION_347)?["mcp_absent"], true);
+    candidate[2]["version"] = "2.1.346".into();
+    assert!(check(&candidate, WRITER_VERSION_347).is_err());
     records.push(shape("b", "mcp__easel__chart"));
     records.push(request("b", resumed));
-    assert_eq!(check(&records)?["mcp_absent"], false);
+    assert_eq!(check(&records, WRITER_VERSION_346)?["mcp_absent"], false);
     records.push(request("unknown", resumed));
-    assert!(check(&records).is_err());
+    assert!(check(&records, WRITER_VERSION_346).is_err());
     Ok(())
 }
 
@@ -4181,10 +4227,10 @@ fn fixture_claude_trust_requires_matching_start_and_exit() -> Result<()> {
         .join(format!("claude-trust-unit-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root)?;
     let tree = root.join("worktree");
-    let ready = || trust_ready(&root, &tree, "current");
+    let ready = || trust_ready(&root, &tree, "current", WRITER_VERSION_347);
     let save = |name: &str, value: &Value| std::fs::write(root.join(name), value.to_string());
     let mut start = json!({"session_id":"current", "cwd":tree, "hook_event_name":"SessionStart", "source":"startup"});
-    let mut exit = json!({"session_id":"current", "cwd":tree, "ready":false});
+    let mut exit = json!({"session_id":"current", "cwd":tree, "exact_version":WRITER_VERSION_347, "ready":false});
     save("trust-start.json", &start)?;
     assert!(
         ready().is_err(),
@@ -4195,8 +4241,9 @@ fn fixture_claude_trust_requires_matching_start_and_exit() -> Result<()> {
     exit["ready"] = json!(true);
     save("trust-result.json", &exit)?;
     assert_eq!(ready()?, exit);
-    assert!(trust_ready(&root, &tree, "another").is_err());
-    assert!(trust_ready(&root, &root, "current").is_err());
+    assert!(trust_ready(&root, &tree, "current", WRITER_VERSION_346).is_err());
+    assert!(trust_ready(&root, &tree, "another", WRITER_VERSION_347).is_err());
+    assert!(trust_ready(&root, &root, "current", WRITER_VERSION_347).is_err());
     for key in ["session_id", "cwd", "source", "hook_event_name"] {
         let original = start[key].take();
         start[key] = json!("wrong");
@@ -4478,7 +4525,7 @@ async fn fixture_reports_select_exact_operation_epoch_and_authenticated_receipt(
         .to_string()
         .contains("expired"));
     let path = root.join("first-turn-disposition.json");
-    let mut record = claude_disposition_contract(&first);
+    let mut record = claude_disposition_contract(&first)?;
     std::fs::write(
         root.join("native-evidence.txt"),
         b"decisive native evidence fixture",
@@ -4649,9 +4696,11 @@ fn fixture_current_tuple_has_no_model_effort_version_or_workspace_fallback() {
     inputs.effort = "high".into();
     inputs.exact_version = Some("2.1.325 (Claude Code)".into());
     assert!(writer_tuple(&inputs, false).is_ok());
-    inputs.exact_version = Some("2.1.346 (Claude Code)".into());
-    assert!(writer_tuple(&inputs, false).is_ok());
-    assert!(writer_tuple(&inputs, true).is_err());
+    for version in [WRITER_VERSION_346, WRITER_VERSION_347] {
+        inputs.exact_version = Some(version.into());
+        assert!(writer_tuple(&inputs, false).is_ok());
+        assert!(writer_tuple(&inputs, true).is_err());
+    }
     for purpose in [
         crate::domain::ProfilePurpose::RepositoryReader,
         crate::domain::ProfilePurpose::RepositoryReviewer,
@@ -4672,7 +4721,7 @@ fn fixture_current_tuple_has_no_model_effort_version_or_workspace_fallback() {
         "2.1.324 (Claude Code)",
         "2.1.326 (Claude Code)",
         "2.1.345 (Claude Code)",
-        "2.1.347 (Claude Code)",
+        "2.1.348 (Claude Code)",
         "2.1.325",
         "unknown",
     ] {

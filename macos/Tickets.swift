@@ -1768,14 +1768,23 @@ private struct TicketVerification: View {
     }
 
     private func run(resume: Bool) {
-        guard !recordedAdmission.isNull, resume ? canResume : admission["probe_state"] == "authorized" else {
+        let recorded = recordedAdmission
+        guard let profile = recorded["probes"].items.first(where: { $0["role"].text == role })?["profile"],
+              TicketRole(profile).complete, TicketRole(profile) == TicketRole(preparation["config"]),
+              resume ? canResume : admission["probe_state"] == "authorized" else {
             scope.model.showError(DesktopError.stale.localizedDescription)
             return
         }
         let command: J = ["kind": resume ? "runtime_probe_resume" : "runtime_probe_launch",
                           "admission_id": .string(admission.id), "role": .string(role)]
-        scope.submit(TicketRequest(command, resume ? "Resume verification" : "Start verification",
-            summary + "\nRun the approved functional check in the disposable workspace. This can use a paid model call.", route: .probe))
+        preflightTripProbe(profile, model: scope.model) {
+            guard recordedAdmission == recorded, !resume || canResume else {
+                scope.model.showError(DesktopError.stale.localizedDescription)
+                return
+            }
+            scope.submit(TicketRequest(command, resume ? "Resume verification" : "Start verification",
+                summary + "\nRun the approved functional check in the disposable workspace. This can use a paid model call.", route: .probe))
+        }
     }
 }
 

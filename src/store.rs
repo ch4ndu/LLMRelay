@@ -400,6 +400,12 @@ fn provider_validation_preview_in(
                     {
                         return Some("Codex CLI 0.177.4 TRIP roles require macOS.".into());
                     }
+                    if !cfg!(target_os = "macos")
+                        && cli.provider == Provider::Claude
+                        && cli.executable_version == crate::providers::claude::CURRENT_TRIP_VERSION
+                    {
+                        return Some("Claude Code 2.1.347 TRIP roles require macOS.".into());
+                    }
                     bundles
                         .resolve(
                             inspection.provider,

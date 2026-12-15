@@ -203,15 +203,18 @@ package for dashboard operation; this limitation does not indicate a failed serv
 
 ## Claude writer diagnostic
 
-Run `python3 scripts/claude_writer.py --preflight` to check the installed
-Claude Code 2.1.346 version, cmux connection, host build and ignored test.
-This makes no model call. Use your normal CLI sign-in.
+Run `python3 scripts/claude_writer.py --version 2.1.347 --preflight` to check
+the exact Claude Code version, cmux connection, host build and ignored test.
+This makes no model call. Use your normal CLI sign-in. The 2.1.347 writer is
+an unqualified candidate. The diagnostic defaults to 2.1.346. Include
+`--version 2.1.347` in every command for the candidate, including offline checks.
 
 With authorization for one paid initial turn and one retained resume, run
-`python3 scripts/claude_writer.py --run-paid`. It repeats preflight, creates a
-disposable repository and opens **Claude writer · trust** in cmux. Review the
-repository shown there. This restricted CLI receives no model prompt or role
-credential and has no tools. It waits up to 30 minutes for interactive startup.
+`python3 scripts/claude_writer.py --version 2.1.347 --run-paid`. It repeats
+preflight, creates a disposable repository and opens **Claude writer · trust**
+in cmux. Review the repository shown there. This restricted CLI receives no
+model prompt or role credential and has no tools. It waits up to 30 minutes
+for interactive startup.
 Declining trust or timing out stops the run before any writer submission.
 
 After startup the helper stops Claude. The runner checks the session, worktree
@@ -223,14 +226,15 @@ minutes for startup, eight minutes for work (including tool approvals), and
 four minutes for cleanup. A safe final Stop without an authenticated report
 ends the test.
 
-The 2.1.346 diagnostic reads the matching local Claude session transcript
+The diagnostic reads the matching local Claude session transcript
 after each turn to check the tools advertised to the model. The session ID,
 worktree, version and request timestamps must match. The evidence records
 the request count and tool names. Missing request records or an advertised
 MCP tool block further progress even if the writer never called that tool.
 
-For a standalone rehearsal, `python3 scripts/claude_writer.py --test-trust`
-only runs the preparation step. This uses a separate disposable repository.
+For a standalone rehearsal, run
+`python3 scripts/claude_writer.py --version 2.1.347 --test-trust`.
+This only runs preparation in a separate disposable repository.
 It cannot start a writer or carry trust over to another run.
 
 After the first turn, the test prints the deadline for manager review.
@@ -238,10 +242,11 @@ Follow the current `operator-<epoch>.json` disposition contract within 120
 seconds. Resume requires an independently inspected first turn. Keep the
 private files under the printed `.local/claude-writer-*/` directory.
 
-Run `python3 scripts/claude_writer.py --check <path-to-writer-evidence.json>`
-for read-only diagnosis. It cross-checks each turn's startup hook, launch
-profile, policy binding and tool inventory. It also compares identities across
-turns and matches the final report to the resumed invocation and epoch.
+For read-only diagnosis, run
+`python3 scripts/claude_writer.py --version 2.1.347 --check <path-to-writer-evidence.json>`.
+It cross-checks each turn's startup hook, launch profile, policy binding and
+tool inventory. It also compares identities across turns and matches the
+final report to the resumed invocation and epoch.
 These consistency checks cannot authenticate an edited evidence file.
 
 The runner saves `result.json` and then

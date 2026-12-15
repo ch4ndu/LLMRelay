@@ -9,7 +9,6 @@ import subprocess
 import sys
 import time
 
-VERSION = "2.1.346 (Claude Code)"
 WAIT_SECONDS = 1800
 
 
@@ -28,7 +27,7 @@ def trust_command(cli, session, marker):
             "--session-id", session, "--settings", json.dumps({"hooks": hooks})]
 
 
-def check(worktree, cli, session, root):
+def check(worktree, cli, session, root, expected_version):
     if not all(os.isatty(fd) for fd in (0, 1, 2)):
         raise ValueError("Trust requires an interactive terminal")
     marker = root / "trust-start.json"
@@ -38,7 +37,7 @@ def check(worktree, cli, session, root):
     env.update(DISABLE_AUTOUPDATER="1", DISABLE_UPDATES="1")
     version = subprocess.check_output([cli, "--version"], text=True, cwd=worktree,
                                       env=env, timeout=10).strip()
-    if version != VERSION:
+    if version != expected_version:
         raise ValueError("Claude version changed before trust")
     print("Review this disposable repository in Claude. No prompt is needed.", flush=True)
     deadline = time.monotonic() + WAIT_SECONDS
@@ -67,7 +66,9 @@ def check(worktree, cli, session, root):
 
 
 def main():
-    worktree, cli, session = sys.argv[1:]
+    worktree, cli, session, version = sys.argv[1:]
+    if version not in ("2.1.346 (Claude Code)", "2.1.347 (Claude Code)"):
+        sys.exit("Unsupported Claude writer version")
     worktree = Path(worktree)
     root = worktree.parents[3]
     if (worktree != root / "instance/artifacts/worktrees/diagnostic-writer-attempt"
@@ -78,9 +79,9 @@ def main():
     receipt = root / "trust-result.json"
     if receipt.exists():
         sys.exit("Trust preparation already finished")
-    result = dict(session_id=session, cwd=str(worktree), ready=False)
+    result = dict(session_id=session, cwd=str(worktree), exact_version=version, ready=False)
     try:
-        check(worktree, cli, session, root)
+        check(worktree, cli, session, root, version)
         result["ready"] = True
     except KeyboardInterrupt:
         result["error"] = "Trust preparation cancelled"

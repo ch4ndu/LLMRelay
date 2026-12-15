@@ -604,7 +604,7 @@ private func writerRequirements(_ provider: String) -> String {
     case "agy":
         return "AGY writing requires 1.5.25 or 1.5.30, gemini-4-neon-high, high effort and an isolated worktree. Verify and activate the profile in this project. Main checkout is unavailable for AGY."
     case "claude":
-        return "Claude Code 2.1.325 and 2.1.346 support claude-opus-5-5 at high effort in an isolated worktree. These versions cannot run TRIP roles or write to Main checkout. Sign in through Claude Code."
+        return "Sign in through Claude Code. Use claude-opus-5-5 at high effort in an isolated worktree. Versions 2.1.325 and 2.1.346 support Single agent writing. Version 2.1.347 supports TRIP roles. Verify each role in Project setup."
     case "codex":
         return "Codex CLI 0.177.4 supports Single agent and all six TRIP roles with gpt-6.3-astra at high effort in an isolated worktree. Sign in through the Codex CLI. Verify TRIP roles in Project setup. Codex CLI 0.162.1 remains supported."
     default:
@@ -1169,6 +1169,52 @@ func inspectSelection(_ selection: J, model: DesktopModel) async throws -> (J, J
     return (installation, check)
 }
 
+@MainActor
+func preflightTripProbe(_ profile: J, model: DesktopModel, submit: @escaping () -> Void) {
+    guard profile["provider"] == "claude" else {
+        submit()
+        return
+    }
+    let selection: J = ["provider": profile["provider"], "model": profile["model"], "effort": profile["effort"]]
+    Task {
+        do {
+            let (installation, _) = try await inspectSelection(selection, model: model)
+            if let reason = try claudeTripIssue(installation, selection: selection) {
+                model.showError(reason)
+                return
+            }
+            submit()
+        } catch is CancellationError {
+            return
+        } catch {
+            model.showError("Could not check Claude Code. " + error.localizedDescription)
+        }
+    }
+}
+
+func claudeTripIssue(_ installation: J, selection: J) throws -> String? {
+    guard installation["provider"] == "claude", selection["provider"] == "claude",
+          let reason = installation.fields["trip_unavailable_reason"] else { throw DesktopError.invalid }
+    if !installation["ready"].flag {
+        let guidance = installation["guidance"].text.trimmed
+        return guidance.isEmpty ? "Check Claude Code sign-in and run Local inspection again." : guidance
+    }
+    if !reason.isNull {
+        guard !reason.text.trimmed.isEmpty else { throw DesktopError.invalid }
+        return reason.text
+    }
+    guard !installation["executable_version"].text.trimmed.isEmpty else { throw DesktopError.invalid }
+    if installation["executable_version"] == "2.1.347 (Claude Code)" {
+        if installation["authentication"] != "cli_available" {
+            return "Update the service and run Local inspection again to check Claude Code sign-in."
+        }
+        if selection["model"] != "claude-opus-5-5" || selection["effort"] != "high" {
+            return "Choose claude-opus-5-5 at high effort for Claude Code 2.1.347."
+        }
+    }
+    return nil
+}
+
 func mainCheckoutIssue(_ installation: J, check: J, single: Bool) throws -> String? {
     guard !installation["executable_version"].text.isEmpty else {
         return "Check the CLI installation in Providers, then try again."
@@ -1178,6 +1224,9 @@ func mainCheckoutIssue(_ installation: J, check: J, single: Bool) throws -> Stri
     }
     if installation["provider"] == "codex" && installation["executable_version"] == "codex-cli 0.177.4" {
         return "Codex CLI 0.177.4 requires a task with an isolated worktree."
+    }
+    if installation["provider"] == "claude" && installation["executable_version"] == "2.1.347 (Claude Code)" {
+        return "Claude Code 2.1.347 requires a task with an isolated worktree."
     }
     if single {
         if let issue = try writerVersionIssue(installation) { return issue }
@@ -1209,7 +1258,8 @@ func writerProbeIssue(_ installation: J, check: J) throws -> String? {
         let guidance = installation["guidance"].text.trimmed
         return guidance.isEmpty ? "Check CLI sign-in and run Local inspection again." : guidance
     }
-    if installation["provider"] == "claude", installation["executable_version"] == "2.1.346 (Claude Code)",
+    if installation["provider"] == "claude",
+       ["2.1.346 (Claude Code)", "2.1.347 (Claude Code)"].contains(installation["executable_version"].text),
        installation["authentication"] != "cli_available" {
         return "Update the service and run Local inspection again to check Claude Code sign-in."
     }

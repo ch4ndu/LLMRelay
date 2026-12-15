@@ -126,6 +126,14 @@ private struct ProjectContext {
                      confirm: title, detail: source + detail, onSuccess: success)
     }
 
+    func sendProbe(_ request: J, _ title: String, _ detail: String, profile: J,
+                   success: ((J) -> Void)? = nil) {
+        guard verifySelection() else { return }
+        preflightTripProbe(profile, model: model) {
+            send(request, title, detail, operation: true, success: success)
+        }
+    }
+
     func configure(_ request: J, _ title: String, _ detail: String, success: ((J) -> Void)? = nil) {
         var body = request
         body["project_id"] = project["id"]
@@ -1446,10 +1454,10 @@ private struct SetupInvocation: View {
                 Text("The exact stopped session is unavailable. Refresh or review Diagnostics.")
             } else {
                 Button("Resume \(role.roleTitle) reporting turn") {
-                    context.send(["kind": "role_resume", "session_id": session["id"], "prompt": "",
+                    context.sendProbe(["kind": "role_resume", "session_id": session["id"], "prompt": "",
                                   "expected_epoch": live["transcript_epoch"]], "Resume \(role.roleTitle) reporting turn",
                                  source + "\nResume this exact stopped session once. This can spend provider quota.\nSession \(session.id) · \(live["transcript_epoch"].text)",
-                                 operation: true) { response in
+                                 profile: selected["profile"]) { response in
                         let result = response["result"]
                         guard result["status"] == "running_resumed_unverified", result["attempt_id"] == attempt,
                               result["task_id"] == live["task_id"], result["role_generation_id"] == live["role_generation_id"],
@@ -1476,7 +1484,7 @@ private struct SetupInvocation: View {
             if !rejection.isNull { body["fresh_resume_rejection"] = rejection }
             let effect = discovery ? "Allow bounded discovery of this repository from the isolated fixture." :
                 "Run a \(role.setupAuthority) check in the isolated fixture. This does not authorize installation."
-            context.send(body, title, source + "\n\(effect) A fresh provider session can spend quota.", operation: true)
+            context.sendProbe(body, title, source + "\n\(effect) A fresh provider session can spend quota.", profile: selected["profile"])
         }
     }
 }
@@ -1923,15 +1931,15 @@ private struct ProjectRuntime: View {
                     Text(verbatim: compatibility["message"].text)
                 } else if status == "authorized" && probe["session_id"].isNull && ["authorized", "running"].contains(admission["state"].text) {
                     Button("Launch \(key.roleTitle) runtime check") {
-                        context.send(["kind": "runtime_probe_launch", "admission_id": admission["id"], "role": probe["role"]],
-                                     "Launch runtime check", "Spend one authorized fresh provider call.\n\(detail)", operation: true)
+                        context.sendProbe(["kind": "runtime_probe_launch", "admission_id": admission["id"], "role": probe["role"]],
+                                     "Launch runtime check", "Spend one authorized fresh provider call.\n\(detail)", profile: probe["profile"])
                     }
                 } else if ["running", "awaiting_resume"].contains(status) && key != "final_verifier" &&
                             probe["session_status"] == "exited" && probe["has_native_session"].flag &&
                             session?["resume_count"] == 0 && ["running", "awaiting_publication"].contains(admission["state"].text) {
                     Button("Resume \(key.roleTitle) runtime check") {
-                        context.send(["kind": "runtime_probe_resume", "admission_id": admission["id"], "role": probe["role"]],
-                                     "Resume runtime check", "Resume this exact retained provider session for its report.\n\(detail)\nSession \(probe["session_id"].text)", operation: true)
+                        context.sendProbe(["kind": "runtime_probe_resume", "admission_id": admission["id"], "role": probe["role"]],
+                                     "Resume runtime check", "Resume this exact retained provider session for its report.\n\(detail)\nSession \(probe["session_id"].text)", profile: probe["profile"])
                     }.disabled(!compatibility.allowsCheckResume)
                 }
             }

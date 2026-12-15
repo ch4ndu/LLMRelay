@@ -221,6 +221,14 @@ other models or efforts are refused before launch. Native revisions follow
 the exact executable version. Each profile needs fresh admission for that
 fingerprint, settings and native policy.
 
+Claude Code 2.1.347 has a separate six-role TRIP contract on macOS.
+Its managed launches use the CLI's default permission mode, a restricted tool
+list, the native sandbox, the worktree path check and the plugin and MCP
+restrictions described above. The five read-only roles deny workspace writes.
+The Implementer can write inside the task worktree. LLMRelay requires separate
+runtime evidence for each role. Automatic delivery of typed guidance remains
+limited to the [qualified Claude binding](WORKFLOWS.md).
+
 In an isolated worktree, Git may follow the `.git` pointer into the protected
 original repository. Even `git diff --no-index` can fail there. Ordinary Claude
 tasks receive guidance to inspect the files and compare available copies

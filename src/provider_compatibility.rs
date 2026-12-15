@@ -1136,7 +1136,7 @@ fn exact_policy(provider: Provider, version: &str, mode: PolicyMode) -> Result<C
         && mode == PolicyMode::SingleAgentWriter
     {
         let mut policy = compiled_policy(provider, mode);
-        if version == crate::providers::claude::WRITER_VERSION_346 {
+        if crate::providers::claude::uses_guarded_writer_policy(version) {
             policy.2 = "llmrelay-claude-single-agent-launch-v5";
             policy.3 = "claude-single-agent-writer-v5";
         } else {
@@ -1383,6 +1383,20 @@ fn validate_compiled(
                 crate::providers::codex::RESUME_CONTRACT_REVISION,
                 crate::providers::codex::CREDENTIAL_CONTRACT_REVISION,
                 crate::providers::CODEX_HOOK_REVISION,
+            )
+        }
+        Provider::Claude
+            if selector.exact_version == crate::providers::claude::CURRENT_TRIP_VERSION =>
+        {
+            if contract.contract_revision != "claude-isolated-role-v2" {
+                return Err(());
+            }
+            (
+                crate::providers::claude::ISOLATED_ROLE_POLICY,
+                "llmrelay-claude-launch-v3",
+                "llmrelay-claude-resume-v3",
+                crate::providers::claude::CREDENTIAL_CONTRACT_REVISION,
+                crate::providers::CLAUDE_HOOK_REVISION,
             )
         }
         Provider::Claude => (
@@ -1715,6 +1729,46 @@ mod tests {
             .is_err());
         assert!(embedded
             .resolve(Provider::Claude, version, RoleKind::Implementer)
+            .is_err());
+        let candidate_version = crate::providers::claude::WRITER_VERSION_347;
+        let pending = embedded
+            .resolve_policy(
+                Provider::Claude,
+                candidate_version,
+                PolicyMode::SingleAgentWriter,
+            )
+            .unwrap();
+        let candidate_fixture =
+            BundleSet::provisional_native_fixture_for(Provider::Claude, candidate_version)
+                .unwrap()
+                .resolve_policy(
+                    Provider::Claude,
+                    candidate_version,
+                    PolicyMode::SingleAgentWriter,
+                )
+                .unwrap();
+        assert!(pending.native_calls_disabled_reason().is_some());
+        assert_eq!(
+            pending.native_policy_revision,
+            writer.native_policy_revision
+        );
+        assert_eq!(candidate_fixture.effective_hash, pending.effective_hash);
+        assert_ne!(writer.effective_hash, pending.effective_hash);
+        let role = embedded
+            .resolve(
+                Provider::Claude,
+                crate::providers::claude::CURRENT_TRIP_VERSION,
+                RoleKind::Implementer,
+            )
+            .unwrap();
+        assert_eq!(role.contract_revision, "claude-isolated-role-v2");
+        assert_ne!(role.effective_hash, writer.effective_hash);
+        assert!(embedded
+            .resolve(
+                Provider::Claude,
+                "2.1.348 (Claude Code)",
+                RoleKind::Implementer
+            )
             .is_err());
 
         for binding in [&candidate, &production] {

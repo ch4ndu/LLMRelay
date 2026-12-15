@@ -262,7 +262,7 @@ fn writer_inspection_checks_the_installed_version_without_contacting_a_model() {
     for (provider, version, expected) in [
         (Provider::Codex, "codex-cli 0.177.1", Some("0.162.1")),
         (Provider::Claude, "2.1.346 (Claude Code)", None),
-        (Provider::Claude, "2.1.347 (Claude Code)", Some("2.1.346")),
+        (Provider::Claude, "2.1.347 (Claude Code)", Some("2.1.347")),
         (Provider::Claude, "2.1.325 (Claude Code)", None),
         (Provider::Agy, "1.5.25", None),
         (Provider::Agy, "1.5.30", None),
@@ -405,6 +405,17 @@ fn writer_profile_preview_checks_each_selection_with_the_installed_cli() {
             );
         }
     }
+    local.installation.as_mut().unwrap().executable_version =
+        crate::providers::claude::CURRENT_TRIP_VERSION.into();
+    let preview =
+        provider_validation_preview_in(&bundles, &selections, std::slice::from_ref(&local))
+            .unwrap();
+    assert_eq!(preview.model_calls_required, 0);
+    assert_eq!(
+        preview.installations[0].trip_unavailable_reason.is_none(),
+        cfg!(target_os = "macos")
+    );
+    assert!(preview.installations[0].writer_unavailable_reason.is_some());
     local.installation.as_mut().unwrap().executable_version = "2.1.328 (Claude Code)".into();
     let preview = provider_validation_preview_in(&bundles, &selections, &[local]).unwrap();
     assert!(preview.installations[0].writer_unavailable_reason.is_some());

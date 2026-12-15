@@ -4,6 +4,7 @@ use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 
 pub const NATIVE_SANDBOX_POLICY_REVISION: &str = "claude-native-sandbox-role-socket-v1";
+pub(crate) const ISOLATED_ROLE_POLICY: &str = "claude-isolated-role-sandbox-v2";
 pub const LAUNCH_CONTRACT_REVISION: &str = "llmrelay-claude-launch-v2";
 pub const RESUME_CONTRACT_REVISION: &str = "llmrelay-claude-resume-v2";
 pub const CREDENTIAL_CONTRACT_REVISION: &str = "llmrelay-local-credential-v1";
@@ -11,12 +12,20 @@ pub const EXACT_CLAUDE_VERSION: &str = "2.1.289 (Claude Code)";
 pub(crate) const CURRENT_SINGLE_AGENT_VERSION: &str = "2.1.325 (Claude Code)";
 pub(crate) const WRITER_VERSION_328: &str = "2.1.328 (Claude Code)";
 pub(crate) const WRITER_VERSION_346: &str = "2.1.346 (Claude Code)";
+pub(crate) const WRITER_VERSION_347: &str = "2.1.347 (Claude Code)";
+pub(crate) const CURRENT_TRIP_VERSION: &str = WRITER_VERSION_347;
+
+pub(crate) fn supports_cli_sign_in(version: &str) -> bool {
+    matches!(version, WRITER_VERSION_346 | WRITER_VERSION_347)
+}
+
+pub(crate) fn uses_guarded_writer_policy(version: &str) -> bool {
+    matches!(version, WRITER_VERSION_346 | WRITER_VERSION_347)
+}
 
 pub(crate) fn uses_isolated_writer_policy(version: &str) -> bool {
-    matches!(
-        version,
-        CURRENT_SINGLE_AGENT_VERSION | WRITER_VERSION_328 | WRITER_VERSION_346
-    )
+    matches!(version, CURRENT_SINGLE_AGENT_VERSION | WRITER_VERSION_328)
+        || uses_guarded_writer_policy(version)
 }
 
 pub(crate) const CURRENT_SINGLE_AGENT_MODEL: &str = "claude-opus-5-5";
@@ -32,7 +41,7 @@ pub(crate) fn inspect_cli_sign_in(
     scope: &Path,
 ) -> Option<bool> {
     if installation.provider != Provider::Claude
-        || installation.executable_version != WRITER_VERSION_346
+        || !supports_cli_sign_in(&installation.executable_version)
     {
         return None;
     }
@@ -151,6 +160,14 @@ pub fn prepare_with_runtime_probe_policy(
     )
 }
 
+fn role_tools(role: RoleKind) -> &'static str {
+    if role == RoleKind::Implementer {
+        "Read,Grep,Glob,Edit,Write,Bash"
+    } else {
+        "Read,Grep,Glob,Bash"
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_with_bundles(
     role: RoleKind,
@@ -179,14 +196,18 @@ pub(crate) fn prepare_with_bundles(
         super::executable_and_version(Provider::Claude)?
     };
     let contract_binding = bundles.resolve(Provider::Claude, &version, role)?;
+    let isolated = version == CURRENT_TRIP_VERSION;
+    if isolated
+        && (!cfg!(target_os = "macos")
+            || model != CURRENT_SINGLE_AGENT_MODEL
+            || effort != CURRENT_SINGLE_AGENT_EFFORT)
+    {
+        bail!("Claude Code 2.1.347 TRIP roles require claude-opus-5-5 at high effort in an isolated macOS worktree.")
+    }
     let report_prefix = format!("Bash({} role report:*)", executable_path.display());
     let context_command = format!("Bash({} role context)", executable_path.display());
     let readonly = role != RoleKind::Implementer;
-    let tools = if readonly {
-        "Read,Grep,Glob,Bash"
-    } else {
-        "Read,Grep,Glob,Edit,Write,Bash"
-    };
+    let tools = role_tools(role);
     let mut denied = if readonly {
         "Edit,Write,NotebookEdit,WebFetch,WebSearch,Task,Agent"
     } else {
@@ -230,6 +251,22 @@ pub(crate) fn prepare_with_bundles(
     let effective_read_denials = runtime_probe_policy
         .map(|policy| policy.read_denials.as_slice())
         .unwrap_or(read_denials);
+    let mut reads = effective_read_denials.to_vec();
+    if isolated {
+        let instance = assets
+            .runner
+            .ancestors()
+            .nth(3)
+            .context("Missing service root")?
+            .canonicalize()?;
+        if executable_path.starts_with(&instance) || canonical_role_socket.starts_with(&instance) {
+            bail!("Claude requires the helper and role socket outside protected service data.")
+        }
+        // Keep the instance last for quoted hook normalization.
+        reads.retain(|root| root != &instance);
+        reads.push(instance);
+    }
+    let effective_read_denials = reads.as_slice();
     let write_denials = if readonly {
         let mut roots = vec![cwd.to_path_buf()];
         roots.extend_from_slice(effective_read_denials);
@@ -238,17 +275,32 @@ pub(crate) fn prepare_with_bundles(
         }
         roots.sort();
         roots.dedup();
+        if isolated {
+            // The ordinary project can sort before the service root while the
+            // disposable probe sorts after it. Keep the normalized slot stable.
+            roots.retain(|path| path != cwd);
+            roots.push(cwd.to_path_buf());
+        }
         Some(roots)
     } else {
         runtime_probe_policy.map(|policy| policy.write_denials.clone())
     };
-    let settings_argument = native_sandbox_settings_argument(
+    let mut settings_argument = native_sandbox_settings_argument(
         settings,
         &canonical_role_socket,
         effective_read_denials,
         write_denials.as_deref(),
         None,
     )?;
+    if isolated {
+        let mut inline: serde_json::Value = serde_json::from_str(&settings_argument)?;
+        restrict_worktree_reads(&mut inline, cwd, None)?;
+        bind_writer_guard(
+            &mut inline,
+            cwd.to_str().context("Invalid Claude worktree path")?,
+        )?;
+        settings_argument = serde_json::to_string(&inline)?;
+    }
     let relative = cwd.strip_prefix("/").unwrap_or(cwd);
     let mut allowed = vec![
         format!("Read(//{}/**)", relative.display()),
@@ -380,7 +432,7 @@ pub(crate) fn prepare_with_bundles(
     let mut security_policy = serde_json::json!({"restricted":true,"permission_mode":"default","permission_request_timeout_seconds":crate::permissions::PROVIDER_PERMISSION_TIMEOUT_SECONDS,"tools":tools,"allowed_operations":allowed,"denied":denied,"mcp":"strict_empty","chrome":false,"slash_commands":false,"prompt_suggestions":false,"settings_kind":if readonly{"reviewer"}else{"implementer"},"hooks":"native_explicit_trust","update_environment":{"DISABLE_AUTOUPDATER":"1","DISABLE_UPDATES":"1"},"update_scope":"managed_claude_child_only"});
     security_policy["qualification_contract"] = "functional-v2".into();
     security_policy["native_sandbox"] = serde_json::json!({
-        "policy_revision": NATIVE_SANDBOX_POLICY_REVISION,
+        "policy_revision": if isolated { ISOLATED_ROLE_POLICY } else { NATIVE_SANDBOX_POLICY_REVISION },
         "enabled": true,
         "fail_if_unavailable": true,
         "auto_allow_bash_if_sandboxed": false,
@@ -479,7 +531,7 @@ pub(crate) fn single_agent_native(
         Some(&scope),
     )?;
     let mut settings_identity: serde_json::Value = serde_json::from_str(&settings_argument)?;
-    if version == WRITER_VERSION_346 {
+    if uses_guarded_writer_policy(&version) {
         let mut settings = settings_identity.clone();
         bind_writer_guard(
             &mut settings,
@@ -758,21 +810,29 @@ fn native_sandbox_settings_argument(
         }
     }
     if let Some(scope) = single_agent_scope {
-        let mut allowed_reads = vec![scope.worktree.clone()];
-        allowed_reads.extend(scope.executable_read.iter().cloned());
-        filesystem.insert("allowRead".to_owned(), serde_json::json!(allowed_reads));
-        let permissions = root
-            .entry("permissions")
-            .or_insert_with(|| serde_json::json!({}))
-            .as_object_mut()
-            .context("Claude permissions must be an object")?;
-        permissions.insert(
-            "blockReadsOutsideWorkingDirectories".to_owned(),
-            serde_json::json!(true),
-        );
-        permissions.insert("additionalDirectories".to_owned(), serde_json::json!([]));
+        restrict_worktree_reads(
+            &mut value,
+            &scope.worktree,
+            scope.executable_read.as_deref(),
+        )?;
     }
     serde_json::to_string(&value).context("serialize native-sandboxed Claude settings")
+}
+
+fn restrict_worktree_reads(
+    settings: &mut serde_json::Value,
+    worktree: &Path,
+    helper: Option<&Path>,
+) -> Result<()> {
+    let reads = std::iter::once(worktree).chain(helper).collect::<Vec<_>>();
+    settings["sandbox"]["filesystem"]["allowRead"] = serde_json::json!(reads);
+    let permissions = settings
+        .get_mut("permissions")
+        .and_then(serde_json::Value::as_object_mut)
+        .context("Claude permissions must be a JSON object")?;
+    permissions.insert("blockReadsOutsideWorkingDirectories".into(), true.into());
+    permissions.insert("additionalDirectories".into(), serde_json::json!([]));
+    Ok(())
 }
 
 fn validate_runtime_probe_policy(policy: &RuntimeProbeCommandPolicy) -> Result<()> {
@@ -1238,6 +1298,41 @@ pub fn require_native_sandbox(
         .ok_or_else(|| {
             anyhow::anyhow!("Claude effective inline settings lost native permission denials")
         })?;
+    if identity.executable_version == CURRENT_TRIP_VERSION {
+        let roots: Vec<PathBuf> = serde_json::from_value(
+            identity.security_policy["native_sandbox"]["filesystem_deny_read"].clone(),
+        )?;
+        let tools = role_tools(identity.role);
+        let mut tool_flags = identity
+            .effective_argv
+            .windows(2)
+            .filter(|pair| pair[0] == "--tools");
+        if !cfg!(target_os = "macos")
+            || identity.model != CURRENT_SINGLE_AGENT_MODEL
+            || identity.effort != CURRENT_SINGLE_AGENT_EFFORT
+            || identity.security_policy["native_sandbox"]["policy_revision"] != ISOLATED_ROLE_POLICY
+            || identity.security_policy.get("checkout_scope").is_some()
+            || value["enabledPlugins"]["cc-plugin-easel@builtin"] != false
+            || !denied_tools.contains("mcp__*")
+            || value["permissions"]["blockReadsOutsideWorkingDirectories"] != true
+            || value["permissions"]["additionalDirectories"] != serde_json::json!([])
+            || value["sandbox"]["filesystem"]["allowRead"]
+                != serde_json::json!(["<attempt-worktree>"])
+            || roots.is_empty()
+            || !roots.iter().all(|root| denied.contains(root))
+            || identity.security_policy["tools"] != tools
+            || tool_flags.next().is_none_or(|pair| pair[1] != tools)
+            || tool_flags.next().is_some()
+            || value["hooks"]["PreToolUse"]
+                != serde_json::json!([{"hooks":[{
+                    "type":"command",
+                    "command":"'<agenticjira-hook>' --event 'PreToolUse' --writer-root '<attempt-worktree>'",
+                    "timeout":5
+                }]}])
+        {
+            bail!("Claude Code 2.1.347 needs the isolated worktree policy. Verify this profile again.")
+        }
+    }
     let required_denials: &[&str] = if identity.role == RoleKind::Implementer {
         &["NotebookEdit", "WebFetch", "WebSearch", "Task", "Agent"]
     } else {
@@ -1494,6 +1589,118 @@ mod tests {
         ] {
             assert!(literal_guidance_submission(binding, "/compact").is_err());
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn isolated_trip_roles_bind_the_worktree_guard_to_both_launches() -> Result<()> {
+        let root = std::env::temp_dir()
+            .canonicalize()?
+            .join(uuid::Uuid::new_v4().to_string());
+        let paths = crate::config::InstancePaths::resolve(Some(
+            root.join("Library/Application Support/LLMRelay/Instances/Default"),
+        ))?;
+        paths.create()?;
+        let exe = std::env::current_exe()?;
+        let assets = super::super::install_hook_assets(&paths, &exe)?;
+        let bundles = crate::provider_compatibility::BundleSet::embedded();
+        let project = root.join("Documents/My Project");
+        let fixture = paths.artifacts.join("worktrees/probe");
+        std::fs::create_dir_all(&project)?;
+        std::fs::create_dir_all(&fixture)?;
+        let prepare = |cwd: &Path, role, model: &str, effort: &str, resume| {
+            prepare_with_bundles(
+                role,
+                model,
+                effort,
+                cwd,
+                "test",
+                &paths.role_socket,
+                "fixture-token",
+                "generation",
+                "session",
+                resume,
+                &assets,
+                &exe,
+                &[],
+                None,
+                &bundles,
+                Some((&exe, CURRENT_TRIP_VERSION)),
+            )
+        };
+        for role in [
+            RoleKind::Manager,
+            RoleKind::Explorer,
+            RoleKind::PlanReviewer,
+            RoleKind::Implementer,
+            RoleKind::CodeReviewer,
+            RoleKind::FinalReviewer,
+        ] {
+            let launch = prepare(&project, role, CURRENT_SINGLE_AGENT_MODEL, "high", None)?;
+            let mut identity = super::super::capability_identity(&launch.config)?;
+            require_current_native_policy(&identity)?;
+            let probe = prepare(&fixture, role, CURRENT_SINGLE_AGENT_MODEL, "high", None)?;
+            let probe_identity = super::super::capability_identity(&probe.config)?;
+            require_current_native_policy(&probe_identity)?;
+            assert_eq!(
+                serde_json::to_value(&identity)?,
+                serde_json::to_value(&probe_identity)?
+            );
+            if role != RoleKind::FinalReviewer {
+                let resumed = prepare(
+                    &project,
+                    role,
+                    CURRENT_SINGLE_AGENT_MODEL,
+                    "high",
+                    Some("native"),
+                )?;
+                assert_eq!(
+                    super::super::capability_key(&launch.config)?,
+                    super::super::capability_key(&resumed.config)?
+                );
+            }
+            let settings = identity
+                .effective_argv
+                .iter()
+                .position(|arg| arg.starts_with('{'))
+                .unwrap();
+            let mut value: serde_json::Value =
+                serde_json::from_str(&identity.effective_argv[settings])?;
+            assert_eq!(
+                value["permissions"]["deny"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&"Write".into()),
+                role != RoleKind::Implementer
+            );
+            value["enabledPlugins"]["cc-plugin-easel@builtin"] = true.into();
+            identity.effective_argv[settings] = value.to_string();
+            assert!(require_current_native_policy(&identity).is_err());
+            value["enabledPlugins"]["cc-plugin-easel@builtin"] = false.into();
+            value["hooks"]["PreToolUse"][0]["hooks"][0]["command"] =
+                "other --writer-root '<attempt-worktree>'".into();
+            identity.effective_argv[settings] = value.to_string();
+            assert!(require_current_native_policy(&identity).is_err());
+            let mut altered = probe_identity;
+            let index = altered
+                .effective_argv
+                .iter()
+                .position(|arg| arg == "--tools")
+                .unwrap();
+            altered.effective_argv[index + 1].push_str(",WebFetch");
+            assert!(require_current_native_policy(&altered).is_err());
+        }
+        assert!(prepare(&project, RoleKind::Manager, "other", "high", None).is_err());
+        assert!(prepare(
+            &project,
+            RoleKind::Manager,
+            CURRENT_SINGLE_AGENT_MODEL,
+            "low",
+            None
+        )
+        .is_err());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
@@ -1755,10 +1962,12 @@ mod tests {
             single_agent_revision_and_write_denials(CURRENT_SINGLE_AGENT_VERSION, &request, &scope)
                 .unwrap();
         assert_eq!(revision, "claude-single-agent-writer-v3");
-        assert_eq!(
-            single_agent_revision_and_write_denials(WRITER_VERSION_346, &request, &scope).unwrap(),
-            ("claude-single-agent-writer-v5", write_denials)
-        );
+        for version in [WRITER_VERSION_346, WRITER_VERSION_347] {
+            assert_eq!(
+                single_agent_revision_and_write_denials(version, &request, &scope).unwrap(),
+                ("claude-single-agent-writer-v5", write_denials)
+            );
+        }
         assert_eq!(write_denials, Some(expected_roots.as_slice()));
         assert_eq!(
             single_agent_revision_and_write_denials(WRITER_VERSION_328, &request, &scope).unwrap(),

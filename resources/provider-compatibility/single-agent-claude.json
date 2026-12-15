@@ -2,7 +2,7 @@
   "schema": 1,
   "provider": "claude",
   "pack_id": "llmrelay-claude-policy-modes",
-  "pack_revision": "7",
+  "pack_revision": "8",
   "description": "Claude Code 2.1.289 policy modes and isolated Single agent writer contracts, separate from the six-role TRIP pack.",
   "selectors": [
     {
@@ -156,6 +156,33 @@
           "qualification": {
             "state": "qualified",
             "evidence_reference": "docs/provider-qualification-20261011.md#claude-21346-single-agent-writer"
+          }
+        }
+      ]
+    },
+    {
+      "predicate_id": "claude-code-2.1.347-writer",
+      "exact_version": "2.1.347 (Claude Code)",
+      "contracts": [
+        {
+          "mode": "single_agent_writer",
+          "contract_id": "claude-single-agent-writer-2-1-347",
+          "contract_revision": "claude-single-agent-writer-v5",
+          "authority": "workspace_write",
+          "session_contract": "retained",
+          "launch_revision": "llmrelay-claude-single-agent-launch-v5",
+          "native_policy_revision": "claude-single-agent-writer-v5",
+          "credential_revision": "llmrelay-single-agent-credential-v1",
+          "evidence_revision": "llmrelay-single-agent-proof-v1",
+          "required_evidence": [
+            "exact_native_policy",
+            "hook_trust",
+            "local_credential",
+            "single_agent_capability_proof"
+          ],
+          "qualification": {
+            "state": "unqualified",
+            "reason": "Claude Code 2.1.347 needs independent review of the Single agent writer. Use Claude Code 2.1.346 with Opus 5.5 at high effort in an isolated worktree."
           }
         }
       ]

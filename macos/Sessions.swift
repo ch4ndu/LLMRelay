@@ -419,11 +419,13 @@ private struct SessionLaunches: View {
                         input = ["kind": "runtime_probe_launch", "admission_id": admission["id"], "role": role]
                         detail += "\nAdmission \(admission.id) · scope \(admission["scope_hash"].text)"
                     }
-                    scope.submit("/api/operation", input, title, detail) { result in
-                        guard result["attempt_id"] == attempt, result["task_id"] == setup["validation_task_id"],
-                              result["launch"]["provider"] == profile["provider"], result["launch"]["model"] == profile["model"]
-                        else { return nil }
-                        return "Process started for session \(result["session_id"].text). Check readiness and turn acceptance separately."
+                    preflightTripProbe(profile, model: scope.model) {
+                        scope.submit("/api/operation", input, title, detail) { result in
+                            guard result["attempt_id"] == attempt, result["task_id"] == setup["validation_task_id"],
+                                  result["launch"]["provider"] == profile["provider"], result["launch"]["model"] == profile["model"]
+                            else { return nil }
+                            return "Process started for session \(result["session_id"].text). Check readiness and turn acceptance separately."
+                        }
                     }
                 }.disabled(blocked)
                 if blocked { Text("Wait for the conflicting reader or implementer to stop.") }
@@ -1301,6 +1303,22 @@ private struct SessionContinuation: View {
     }
 
     private func launch(_ input: J, _ title: String) {
+        guard input["kind"] == "runtime_probe_resume" || input["kind"] == "trip_setup_dispatch" ||
+              (agent.isSetup && input["kind"] == "role_resume") else {
+            submitLaunch(input, title)
+            return
+        }
+        let profile = session["launch"]
+        guard profile["provider"] == session["provider"], profile.containsText("provider", "model", "effort") else {
+            scope.model.showError(DesktopError.stale.localizedDescription)
+            return
+        }
+        preflightTripProbe(profile, model: scope.model) {
+            submitLaunch(input, title)
+        }
+    }
+
+    private func submitLaunch(_ input: J, _ title: String) {
         let fresh = input["kind"] == "trip_setup_dispatch"
         let detail = fresh ? "Start a new paid invocation with the reviewed profile. This uses another call." :
             "Continue this exact retained session under its existing permissions. Check the new turn separately."

@@ -962,6 +962,11 @@ pub(crate) fn bind_checkout_launch(
     readonly_policy: Option<&RuntimeProbeCommandPolicy>,
 ) -> Result<()> {
     let config = &mut launch.config;
+    if config.provider == Provider::Claude
+        && config.executable_version == claude::CURRENT_TRIP_VERSION
+    {
+        bail!("Claude Code 2.1.347 requires a task with an isolated worktree.")
+    }
     if config.provider == Provider::Codex
         && config.executable_version == codex::STRUCTURED_WRITER_VERSION
     {
@@ -1903,8 +1908,25 @@ fn normalize_text(value: &str, config: &LaunchConfig) -> String {
     if config.provider == Provider::Claude {
         normalize_path_ending(&mut normalized, "/role.sock", "<role-socket>");
     }
+    if config.provider == Provider::Claude
+        && config.executable_version == claude::CURRENT_TRIP_VERSION
+    {
+        // The quoted runner in inline JSON may contain whitespace (Application Support).
+        // Only normalize the runner in the protected instance, never a lookalike suffix.
+        if let Some(root) = config.security_policy["native_sandbox"]["filesystem_deny_read"]
+            .as_array()
+            .and_then(|roots| roots.last())
+            .and_then(|root| root.as_str())
+        {
+            let runner = Path::new(root).join("hooks/v1/agenticjira-hook");
+            let quoted = shell_quote(&runner.to_string_lossy());
+            let escaped = serde_json::Value::String(quoted).to_string();
+            normalized = normalized.replace(&escaped[1..escaped.len() - 1], "'<agenticjira-hook>'");
+        }
+    } else {
+        normalize_path_ending(&mut normalized, "/agenticjira-hook", "<agenticjira-hook>");
+    }
     for (suffix, replacement) in [
-        ("/agenticjira-hook", "<agenticjira-hook>"),
         (
             "/claude-reviewer-settings.json",
             "<claude-reviewer-settings>",

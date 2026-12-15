@@ -227,6 +227,31 @@ Implementer approval route was checked with local contracts.
 The private run summary has SHA-256
 `4be127a22ce7b6fbe5ec718028fed64e15c7e5abf69d698d7a57dd912ed27664`.
 
+## Claude 2.1.347 TRIP
+
+On December 14, 2026 the macOS service ran Claude Code `2.1.347 (Claude Code)`
+with `claude-opus-5-5` at high effort in a disposable project. TRIP pack
+revision 6 adds an isolated worktree contract. A failed login on 2.1.346
+produced no proof. After CLI sign-in and an upgrade, the operator released
+the failure hold and restarted discovery using the previously trusted fixture.
+
+All six setup checks and six functional runtime checks passed. Manager,
+Explorer, Plan Reviewer, Code Reviewer and Implementer each resumed their
+original session once per stage. Final Verifier used a fresh session in
+each stage. The Implementer received one-time permission for its setup
+report and the runtime challenge copy. The file matched exactly, the
+admission reached `ready` and all twelve process groups exited.
+
+The 59 recorded requests across 22 turns advertised no MCP tools. Only Implementer received
+Edit and Write. The CLI also listed `advisor`, `DeferredToolPlaceholder`
+and `EndConversation`. The checks establish no enforcement claim for these
+entries. A project needs its own current proofs. The contract excludes
+Main checkout and automatic guidance delivery. Single agent writing has
+a separate qualification process.
+
+The private setup and runtime summary has SHA-256
+`509bdeb642e9b0039c19be5a880bbb8ac4f0502d4a2d898d87b264f9bc5e4969`.
+
 ## Claude 2.1.346 Single agent writer
 
 Independent review on 2026-12-14 approved only Claude Code `2.1.346 (Claude Code)`,
