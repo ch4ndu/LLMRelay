@@ -294,8 +294,18 @@ result. Both credentials were revoked and both process groups stopped. The
 diagnostic retains its expected exit 101. Independent review resolved the two
 outstanding evidence checks. Each project still needs its own admission.
 
+In a separate disposable project, the desktop service completed the profile
+probe, activated the writer and captured an ordinary task for review. The
+probe's byte check succeeded. Its Git status command could not read the
+protected repository metadata. An independent comparison confirmed that
+only `sample.txt` changed. The snapshot contained exactly `Local trip verified`
+and a trailing newline in that file. The original checkout stayed clean.
+Both sessions exited and both credentials were revoked. The result remained
+unaccepted and unmerged.
+
 | Record | SHA-256 |
 | --- | --- |
+| Ordinary task verification | `09684b4c76ebffc53bb7261ba3772b87e3d04a98c25c05231a2d82b2e5e7e587` |
 | Native writer evidence | `33a59834985b453268ff338d0d262c8c21a7c5d193608bc62f20c9173f8bc6ee` |
 | Manager verification | `12ee5bdc34df8ef81c499597702b83d091dc984c3bba335a736840f085bfb628` |
 | Tool order | `fd56f9f7c047a85f4716db9708c8605a7392b19c6138676eb1c2713102fd8f3d` |
