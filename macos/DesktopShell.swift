@@ -3,6 +3,8 @@ import SwiftUI
 private extension DesktopPage {
     var symbol: String {
         switch self {
+        case .inbox: return "tray"
+        case .board: return "rectangle.split.3x1"
         case .overview: return "rectangle.3.offgrid"
         case .tickets: return "checklist"
         case .decisions: return "checkmark.circle"
@@ -15,6 +17,8 @@ private extension DesktopPage {
         case .diagnostics: return "stethoscope"
         }
     }
+
+    var label: String { self == .board ? "Project board" : rawValue.capitalized }
 }
 
 @MainActor
@@ -22,78 +26,225 @@ struct DesktopShell: View {
     @ObservedObject var model: DesktopModel
     @ObservedObject var workspace: WorkspaceModel
     let send: (WorkspaceAction) -> Void
+    @State private var settings = false
+    @AppStorage("workspaceAppearance") private var appearance = "system"
 
     var body: some View {
-        VStack(spacing: 0) {
-            WorkspaceHeader(model: workspace, send: send).disabled(model.busy)
-            if !workspace.notice.isEmpty {
-                Text(verbatim: workspace.notice)
-                    .font(.callout).lineLimit(3).help(workspace.notice)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16).padding(.bottom, 10)
-            }
-            Divider()
-            if model.readOnly && model.hasDraft {
-                HStack {
-                    Text(model.draftDetached
-                        ? "This draft belongs to a previous service session. It cannot be submitted here."
-                        : "Your draft is read-only until the workspace refreshes.")
-                    Spacer()
-                    Button("Discard draft…") { model.reviewDiscard() }
-                }.padding(10)
-                Divider()
-            }
-            HSplitView {
-                navigation.frame(minWidth: 148, idealWidth: 172, maxWidth: 238)
+        HSplitView {
+            navigation.frame(minWidth: 182, idealWidth: 216, maxWidth: 232)
+            VStack(spacing: 0) {
+                if model.page == .overview || model.readOnly {
+                    WorkspaceHeader(model: workspace, send: send).disabled(model.busy)
+                    Divider()
+                }
+                if !workspace.notice.isEmpty {
+                    Text(verbatim: workspace.notice)
+                        .font(.callout).lineLimit(3).help(workspace.notice)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                    Divider()
+                }
+                if model.readOnly && model.hasDraft {
+                    HStack {
+                        Text(model.draftDetached
+                            ? "This draft belongs to a previous service session. It cannot be submitted here."
+                            : "Your draft is read-only until the workspace refreshes.")
+                        Spacer()
+                        Button("Discard draft…") { model.reviewDiscard() }
+                    }.padding(10)
+                    Divider()
+                }
+                if let error = model.problem {
+                    notice(error.localizedDescription)
+                }
+                if !model.message.isEmpty {
+                    notice(model.message, dismiss: true)
+                }
+                if let pending = model.pending {
+                    recovery(pending).disabled(model.busy || model.readOnly)
+                }
                 VStack(spacing: 0) {
-                    if let error = model.problem {
-                        notice(error.localizedDescription)
-                    }
-                    if !model.message.isEmpty {
-                        notice(model.message, dismiss: true)
-                    }
-                    if let pending = model.pending {
-                        recovery(pending)
-                    }
-                    if model.page != .overview && !model.state.isNull {
+                    if ![.overview, .inbox, .board].contains(model.page) && !model.state.isNull {
                         selection
                         Divider()
                     }
                     content.frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-                .frame(minWidth: 750, maxWidth: .infinity, maxHeight: .infinity)
+                }.background(Color(nsColor: .windowBackgroundColor))
+                .disabled(model.busy || model.readOnly)
             }
-            .disabled(model.busy || model.readOnly)
+            .frame(minWidth: 750, maxWidth: .infinity, maxHeight: .infinity)
         }
+        .onAppear { applyAppearance() }
+        .onChange(of: appearance) { _ in applyAppearance() }
         .sheet(item: Binding(get: { model.confirmation }, set: { if $0 == nil { model.cancelConfirmation() } })) { review in
             confirmation(review)
         }
     }
 
+    private func applyAppearance() {
+        switch appearance {
+        case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
+        case "light": NSApp.appearance = NSAppearance(named: .aqua)
+        default: NSApp.appearance = nil
+        }
+    }
+
     private var navigation: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            List(selection: Binding<DesktopPage?>(get: { model.page }, set: { page in
-                if let page, page != model.page { model.navigate(page) }
-            })) {
-                ForEach(DesktopPage.allCases, id: \.self) { page in
-                    Label(page.rawValue.capitalized, systemImage: page.symbol)
-                        .tag(page)
-                        .disabled(page != .overview && model.state.isNull)
+        let index = model.workspaceIndex
+        let count = index.tickets.filter { $0.lane == .attention }.count + index.notices.count
+        return VStack(spacing: 0) {
+            HStack(spacing: 9) {
+                Image(systemName: "chevron.forward.2")
+                    .font(.system(size: 14, weight: .bold)).foregroundColor(.white)
+                    .frame(width: 28, height: 28)
+                    .background(LinearGradient(colors: [.blue, .indigo], startPoint: .topLeading,
+                                               endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 8))
+                    .accessibilityHidden(true)
+                Text("LLMRelay").font(.title3.bold())
+                Spacer()
+                Button { model.newTicket() } label: { Image(systemName: "plus") }
+                    .buttonStyle(.plain).help("New ticket").accessibilityLabel("New ticket")
+                    .disabled(model.state.isNull || model.hasDraft || model.state["projects"].items.isEmpty)
+            }.padding(.horizontal, 18).frame(height: 62)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 3) {
+                    destination(.inbox, count: count)
+                    destination(.board)
+                    destination(.sessions, count: index.runningSessions)
+                    destination(.conversations)
+                    section("Projects")
+                    if !model.state["projects"].items.isEmpty {
+                        projectFilter(nil)
+                        ForEach(model.state["projects"].items, id: \.id) { project in
+                            projectFilter(project)
+                        }
+                    }
+                    destination(.projects)
+                    section("Workspace")
+                    ForEach([DesktopPage.tickets, .decisions, .providers, .history, .automation, .diagnostics, .overview], id: \.self) {
+                        destination($0)
+                    }
+                }.padding(.horizontal, 11).padding(.bottom, 14)
+            }
+            Divider()
+            HStack(spacing: 8) {
+                if model.busy || (model.refreshing && model.state.isNull) {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Circle().fill(statusColor).frame(width: 8, height: 8)
+                }
+                Text(verbatim: serviceLabel).font(.callout.weight(.medium)).lineLimit(2)
+                Spacer(minLength: 0)
+                Button { send(.refresh) } label: { Image(systemName: "arrow.clockwise") }
+                    .help("Refresh (⌘R)").accessibilityLabel("Refresh").disabled(workspace.busy || model.busy)
+                Button { settings.toggle() } label: { Image(systemName: "slider.horizontal.3") }
+                    .help("Workspace settings").accessibilityLabel("Workspace settings")
+                    .popover(isPresented: $settings, arrowEdge: .trailing) { preferences }
+            }
+            .buttonStyle(.plain).padding(.horizontal, 15).frame(height: 50)
+        }
+        .background(.regularMaterial)
+        .background(Color.accentColor.opacity(0.08))
+        .disabled(model.busy || model.readOnly)
+    }
+
+    private var serviceLabel: String {
+        if model.busy { return "Working…" }
+        if workspace.status?.observed == .running { return "Service running" }
+        return workspace.status?.label ?? (workspace.problem == nil ? "Connecting" : "Unavailable")
+    }
+
+    private var statusColor: Color {
+        switch workspace.status?.observed {
+        case .running: return .green
+        case .draining: return .orange
+        default: return .secondary
+        }
+    }
+
+    private var preferences: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Workspace settings").font(.headline)
+            Picker("Appearance", selection: $appearance) {
+                Text("System").tag("system")
+                Text("Light").tag("light")
+                Text("Dark").tag("dark")
+            }.pickerStyle(.segmented)
+            Divider()
+            Label(serviceLabel, systemImage: "server.rack")
+            Text(verbatim: workspace.path).font(.caption).textSelection(.enabled).foregroundColor(.secondary)
+            Button("Open dashboard") { settings = false; send(.dashboard) }
+                .disabled(workspace.status?.online != true || workspace.busy)
+        }.padding(18).frame(width: 340)
+    }
+
+    private func section(_ title: String) -> some View {
+        Text(title).font(.callout.weight(.semibold)).foregroundColor(.secondary)
+            .padding(.leading, 10).padding(.top, 17).padding(.bottom, 4)
+    }
+
+    private func destination(_ page: DesktopPage, count: Int = 0) -> some View {
+        let selected = model.page == page
+        return Button {
+            if page == .sessions && !selected {
+                showSessions()
+            } else if !selected {
+                model.navigate(page)
+            }
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: page.symbol).frame(width: 18)
+                Text(page == .projects ? "Manage projects" : page.label)
+                Spacer(minLength: 0)
+                if count > 0 {
+                    Text("\(count)").font(.caption.weight(.semibold)).monospacedDigit()
+                        .foregroundColor(selected ? .white : .secondary)
+                        .padding(.horizontal, 6).frame(height: 18)
+                        .background(selected ? Color.accentColor : Color.secondary.opacity(0.10), in: Capsule())
                 }
             }
-            .listStyle(.sidebar)
-            if model.busy || (model.refreshing && model.state.isNull) {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(model.busy ? "Working…" : "Refreshing…").font(.callout)
-                }.padding(12)
-            }
+            .foregroundColor(selected ? .accentColor : .primary)
+            .padding(.horizontal, 10).frame(height: 34)
+            .background(selected ? Color.accentColor.opacity(0.15) : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+        .disabled(page != .overview && model.state.isNull)
+    }
+
+    private func showSessions() {
+        let scope = model.visibleProjectID
+        let tickets = model.workspaceIndex.tickets.filter { scope.isEmpty || $0.project.id == scope }
+        let running = tickets.flatMap(\.sessions).filter { $0["status"] == "running" }
+        if let session = running.first(where: { $0["task_id"].text == model.taskID }) ?? running.first,
+           let ticket = tickets.first(where: { $0.id == session["task_id"].text }) {
+            model.openOverview(.sessions, revision: model.state["revision"].text, project: ticket.project.id,
+                               task: ticket.id, session: session.id)
+        } else {
+            model.openOverview(.sessions, revision: model.state["revision"].text, project: scope)
+        }
+    }
+
+    private func projectFilter(_ project: J?) -> some View {
+        let id = project?.id ?? ""
+        let selected = (model.page == .board || model.page == .inbox) && model.workspaceProjectID == id
+        return Button { model.filterWorkspace(id) } label: {
+            HStack(spacing: 9) {
+                if let project { ProjectBadge(project: project) }
+                else { Image(systemName: "square.grid.2x2").frame(width: 18) }
+                Text(verbatim: project?["display_name"].text ?? "All projects").lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 2)
+                if let count = model.workspaceIndex.projectCounts[id] {
+                    Text("\(count)").font(.caption.monospacedDigit()).foregroundColor(.secondary)
+                }
+                if selected { Image(systemName: "checkmark").font(.caption.bold()).foregroundColor(.accentColor) }
+            }
+            .padding(.horizontal, 10).frame(height: 33).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var selection: some View {
         HStack(spacing: 12) {
-            Text(model.page.rawValue.capitalized).font(.title2.bold())
+            Text(model.page.label).font(.title2.bold())
             Spacer(minLength: 4)
             Picker("Project", selection: $model.projectID) {
                 Text("All projects").tag("")
@@ -116,6 +267,8 @@ struct DesktopShell: View {
 
     @ViewBuilder private var content: some View {
         switch model.page {
+        case .inbox: Inbox(model: model)
+        case .board: ProjectBoard(model: model)
         case .overview: WorkspaceView(model: workspace, desktop: model, send: send)
         case .tickets:
             if model.draftDetached && !model.promotion.isNull {

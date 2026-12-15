@@ -23,7 +23,9 @@ A separate read-only conversation runtime has experimental split-evidence qualif
 
 You need macOS, Git, and an installed CLI signed in to the provider you selected. A CLI is a program you run in a terminal. Rust and Deno are needed only if you [build LLMRelay from source](docs/BUILDING.md).
 
-Extract the local package and open **LLMRelay.app**. Use **Overview** to find work that needs attention. Add a repository under **Projects**, configure your agent under **Providers**, then create a task in **Tickets**. Use **Decisions** for approvals and results and **Sessions** for output, permissions and cmux access. **Open dashboard** remains available for browser access and older services.
+Extract the local package and open **LLMRelay.app**. Add a repository under **Manage projects**, configure your agent under **Providers**, then choose **New ticket**. The **Inbox** groups tickets by what needs your attention, what is running, what is ready and what has finished.
+
+Select a ticket to review saved files, verification and agent activity. **Show on board** highlights that ticket on its **Project board**. Select a timeline row to inspect the matching session, or choose **Sessions** for output, permissions and cmux access. **Decisions** keeps the full approval and recovery controls. Use **Overview** for service details and **Open dashboard** for browser access.
 
 Opening the app leaves the service in its current state. For a new background installation, check the displayed data directory, choose **Install dormant service**, then **Start service**. Login startup and notifications are separate choices. See [background service and menu bar](docs/OPERATIONS.md#background-service-and-menu-bar) for instance selection, stopping the service and cmux pairing.
 

@@ -90,13 +90,17 @@ private func evidenceLines(_ value: J, depth: Int = 0) -> String {
 private enum DecisionRoute { case command, workflow, operation }
 
 @MainActor
-private struct DecisionContext {
+struct DecisionContext {
     let model: DesktopModel
+    let page: DesktopPage
     let state, task, project, attempt, target: J
     let identity: DesktopIdentity?
+    private let sessionID: String
 
-    init(_ model: DesktopModel) {
+    init(_ model: DesktopModel, page: DesktopPage = .decisions) {
         self.model = model
+        self.page = page
+        sessionID = model.sessionID
         state = model.state
         task = model.task
         project = model.project
@@ -129,7 +133,7 @@ private struct DecisionContext {
         return "Main checkout · \(root.isEmpty ? project["repository_path"].text : root)\nWork can change existing uncommitted files."
     }
     var current: Bool {
-        model.page == .decisions && identity != nil && model.identity == identity && model.target == target &&
+        model.page == page && model.sessionID == sessionID && identity != nil && model.identity == identity && model.target == target &&
             model.taskID == task.id && model.projectID == project.id && model.state == state
     }
 
@@ -139,6 +143,16 @@ private struct DecisionContext {
     }
 
     var sessions: [J] { matching("active_sessions").filter { $0["task_id"] == task["id"] } }
+    // Reviews span all attempts of a task. Identical content can recur in rework.
+    func currentReview(_ kind: String) -> J? {
+        let hash = attempt["candidate_hash"]
+        guard hash.digest else { return nil }
+        return task["reviews"].items.last { review in
+            review["kind"].text == kind && review["candidate_hash"] == hash &&
+                sessions.contains { $0["id"] == review["session_id"] && $0["role_generation_id"] == review["role_generation_id"] }
+        }
+    }
+
     var controls: [J] { matching("controls") }
     var recoveries: [J] { matching("recovery").filter { $0["state"] == "attention_required" } }
     var decisions: [J] {
@@ -181,6 +195,11 @@ private struct DecisionContext {
         let current = manager
         return live && !single && current["id"].filled && current["status"] == "running" &&
             current["generation_status"] == "running" && current["has_newer_generation"].no
+    }
+    var canGuideManager: Bool {
+        runningManager && !state["attention"].items.contains {
+            $0["action"]["kind"] == "answer_question" && $0["target"]["attempt_id"] == attempt["id"]
+        }
     }
     var snapshot: J {
         let id = single ? run["result"]["snapshot_id"] : attempt["accepted_snapshot_id"]
@@ -306,9 +325,11 @@ private struct DecisionContext {
         }
     }
 
-    func submit(_ title: String, _ request: J, _ effect: String, route: DecisionRoute = .command,
+    fileprivate func submit(_ title: String, _ request: J, _ effect: String, route: DecisionRoute = .command,
                 success: (() -> Void)? = nil) {
-        guard current, targetMatches, !task.id.isEmpty, !project.id.isEmpty, project["id"] == task["project_id"],
+        let permitted = page == .decisions || (page == .sessions && request["kind"] == "guidance") ||
+            (page == .inbox && ["human_review", "accept_result", "request_rework"].contains(request["kind"].text))
+        guard permitted, current, targetMatches, !task.id.isEmpty, !project.id.isEmpty, project["id"] == task["project_id"],
               version.number != nil, matches(request), request.permits("expected_version", version),
               !terminal || request["kind"] == "add_task_comment" else {
             model.showError(DesktopError.stale.localizedDescription)
@@ -1271,8 +1292,63 @@ private struct ReviewExtension: View {
 }
 
 @MainActor
+struct InboxReviewBar: View {
+    let context: DecisionContext
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if context.single && context.boundResult && context.live && !context.retired &&
+                context.run["probe_admission_id"].isNull && context.run["guidance_changes"] == .array([]) &&
+                context.offersRun("accept_result") {
+                SingleRun(context: context)
+            } else if !context.single && context.live && context.phase == "awaiting_human_review" &&
+                        !context.actions.contains(where: { $0["kind"] == "migrate_attempt" }) {
+                TripDecisions(context: context)
+            } else {
+                HStack {
+                    if context.single && context.run["probe_admission_id"].filled {
+                        Text("Profile checks have no result to accept.")
+                        Spacer()
+                        Button("Review profile") { context.model.navigate(.providers) }
+                    } else if context.terminal {
+                        Text("This ticket is read-only.")
+                        Spacer()
+                        Button("Open History") { context.model.navigate(.history) }
+                    } else if context.attempt.id.isEmpty {
+                        Text("Review the workflow and queue this task in Tickets.")
+                        Spacer()
+                        Button("Open Tickets") { context.model.navigate(.tickets) }
+                    } else {
+                        Text(verbatim: nextStep)
+                        Spacer()
+                        Button("Review in Decisions") { context.model.navigate(.decisions) }
+                    }
+                }
+            }
+        }
+        .id(context.key + [context.phase, context.version.digits, context.attempt["candidate_hash"].text,
+                           context.run["result"].id, context.run["guidance_change_hash"].text])
+        .font(.callout)
+    }
+
+    private var nextStep: String {
+        switch context.phase {
+        case "awaiting_plan_approval": return "Review the complete plan before approval."
+        case "awaiting_implementation_authorization": return "Review the approved file scope."
+        case "checks", "awaiting_checks": return "Review each command and its permissions."
+        default:
+            if context.single && !context.run["guidance_changes"].items.isEmpty {
+                return "Review the instruction file changes before acceptance."
+            }
+            return "Review reports, controls and approvals."
+        }
+    }
+}
+
+@MainActor
 private struct TripDecisions: View {
     let context: DecisionContext
+    @State private var composing = false
     @State private var feedback = ""
     @State private var carry = false
     @State private var justification = ""
@@ -1292,6 +1368,29 @@ private struct TripDecisions: View {
     }
 
     var body: some View {
+        if context.page == .inbox {
+            if composing {
+                reworkEditor
+                HStack {
+                    Button("Cancel") { composing = false }
+                    reworkButton
+                }
+            } else {
+                HStack {
+                    Text(canAccept ? "Acceptance won’t merge changes." : "Check missing evidence in Decisions.")
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Button("Request rework…") { composing = true }
+                        .disabled(!reviewReady || context.providerHeld)
+                    acceptButton.buttonStyle(.borderedProminent)
+                }
+            }
+        } else {
+            fullReview
+        }
+    }
+
+    private var fullReview: some View {
         VStack(alignment: .leading, spacing: 16) {
             if attempt["plan"].filled || ["awaiting_plan_approval", "awaiting_implementation_authorization"].contains(context.phase) {
                 plan
@@ -1454,23 +1553,44 @@ private struct TripDecisions: View {
         }
     }
 
-    private var result: some View {
-        let canAccept = reviewReady && ["running", "held"].contains(attempt["status"].text) &&
+    private var canAccept: Bool {
+        // Older review sessions may be outside the service's bounded session list.
+        // Keep those cases in the full Decisions workflow for inspection.
+        if context.page == .inbox {
+            guard let final = context.currentReview("final"), final["verdict"] == "approved",
+                  final["delivery_state"] == "finished" else { return false }
+        }
+        return reviewReady && ["running", "held"].contains(attempt["status"].text) &&
             approved("final", attempt["candidate_hash"]) && checksPassed && attempt["manager_conformance_revision"].number != nil &&
             !lanes.contains { $0["required"].yes && $0["state"] != "yielded" }
-        return panel("Review the result") {
+    }
+
+    @ViewBuilder private var reworkEditor: some View {
+        entry("Rework feedback", $feedback)
+        Toggle("Keep plan approval if the task scope and role settings are unchanged", isOn: $carry)
+            .disabled(!attempt["plan_hash"].filled)
+    }
+
+    private var reworkButton: some View {
+        Button("Request rework") { humanReview(rework: true) }
+            .disabled(!reviewReady || feedback.trimmed.isEmpty || context.providerHeld)
+    }
+
+    private var acceptButton: some View {
+        Button("Accept result") { humanReview(rework: false) }.disabled(!canAccept)
+    }
+
+    private var result: some View {
+        panel("Review the result") {
             Text("Check the reports, saved files and verification results against your criteria. Acceptance completes the task without merging or publishing.")
             facts("Candidate \(attempt["candidate_hash"].text)\nSnapshot \(attempt["accepted_snapshot_id"].text)\nManager conformance revision \(attempt["manager_conformance_revision"].digits)")
             if !canAccept {
                 Text("Acceptance requires the exact saved snapshot, current passing checks, completed work, manager handoff and final approval. Refresh if evidence is missing.")
             }
-            entry("Rework feedback", $feedback)
-            Toggle("Keep plan approval if the task scope and role settings are unchanged", isOn: $carry)
-                .disabled(!attempt["plan_hash"].filled)
+            reworkEditor
             HStack {
-                Button("Request rework") { humanReview(rework: true) }
-                    .disabled(!reviewReady || feedback.trimmed.isEmpty || context.providerHeld)
-                Button("Accept result") { humanReview(rework: false) }.disabled(!canAccept)
+                reworkButton
+                acceptButton
             }
             if !feedback.trimmed.isEmpty {
                 Text("Only Request rework saves this feedback. Use Add comment to keep a separate note.").font(.callout)
@@ -1561,7 +1681,7 @@ private struct TripDecisions: View {
 }
 
 @MainActor
-private extension DecisionContext {
+extension DecisionContext {
     var currentRun: Bool { single && !attempt.id.isEmpty && run["attempt_id"] == attempt["id"] }
     var boundResult: Bool {
         let result = run["result"]
@@ -1581,9 +1701,27 @@ private extension DecisionContext {
     }
 }
 
+struct AgentResultSummary: View {
+    let result: J
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            prose(result["summary"].text)
+            rows(result["acceptance_rows"].items) { row in
+                prose("\(row["criterion"].text) · reported \(row["status"].words)").font(.headline)
+                if row["evidence"].items.isEmpty { Text("No supporting evidence was reported.") }
+                rows(row["evidence"].items) { item in
+                    prose(item["kind"].words.capitalized + " · " + item["detail"].text)
+                }
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 @MainActor
 private struct SingleRun: View {
     let context: DecisionContext
+    @State private var composing = false
     @State private var feedback = ""
     @State private var message = ""
     private var run: J { context.run }
@@ -1600,6 +1738,31 @@ private struct SingleRun: View {
     }
 
     var body: some View {
+        if context.page == .inbox {
+            if composing {
+                entry("Changes to request", $feedback, limit: 16384)
+                HStack {
+                    Button("Cancel") { composing = false }
+                    if context.offersRun("request_rework") && !context.providerHeld { reworkButton }
+                }
+            } else {
+                HStack {
+                    Text("Acceptance won’t merge changes.").foregroundColor(.secondary)
+                    Spacer()
+                    if context.offersRun("request_rework") && !context.providerHeld {
+                        Button("Request changes…") { composing = true }
+                    }
+                    if context.offersRun("accept_result") {
+                        acceptButton.buttonStyle(.borderedProminent)
+                    }
+                }
+            }
+        } else {
+            fullReview
+        }
+    }
+
+    private var fullReview: some View {
         panel("Single agent") {
             if run.isNull {
                 Text("No run is recorded yet.")
@@ -1641,14 +1804,7 @@ private struct SingleRun: View {
         VStack(alignment: .leading, spacing: 8) {
             Divider()
             Text("Agent’s report").font(.headline)
-            prose(result["summary"].text)
-            rows(result["acceptance_rows"].items) { row in
-                prose("\(row["criterion"].text) · reported \(row["status"].words)").font(.headline)
-                if row["evidence"].items.isEmpty { Text("No supporting evidence was reported.") }
-                rows(row["evidence"].items) { item in
-                    prose(item["kind"].words.capitalized + " · " + item["detail"].text)
-                }
-            }
+            AgentResultSummary(result: result)
             facts("Result \(result.id) · \(result["state"].words) · \(result["created_at"].localTime)\nSnapshot \(result["snapshot_id"].text)\nCandidate \(result["candidate_hash"].text)\nCheck selection \(result["selected_check_revision"].digits)")
             if !context.boundResult { Text("The report or matching snapshot is incomplete. Refresh to check capture status.") }
         }
@@ -1664,36 +1820,47 @@ private struct SingleRun: View {
         }
     }
 
+    private var checksComplete: Bool {
+        let selected = run["selected_check_ids"].items
+        let checks = run["checks"].items
+        return run["selected_check_ids"].list && run["checks"].list &&
+            Set(selected.map(\.text)).count == selected.count && selected.count == checks.count && selected.allSatisfy { id in
+                checks.contains { $0["check_id"] == id && $0["latest_run_passed"].flag }
+            }
+    }
+
+    private var reworkButton: some View {
+        Button("Request changes") {
+            context.submit("Request changes", ["kind": "request_rework", "task_id": task["id"], "attempt_id": run["attempt_id"],
+                "expected_version": context.version, "result_binding_id": result["id"], "candidate_hash": result["candidate_hash"],
+                "feedback": .string(feedback.trimmed)],
+                "Start a linked run with a fresh conversation and new check permissions.\nResult \(result.id)\n\n" + feedback.trimmed,
+                route: .workflow)
+        }.disabled(feedback.trimmed.isEmpty || feedback.utf8.count > 16384)
+    }
+
+    private var acceptButton: some View {
+        Button("Accept result") {
+            let instructions = changes.isEmpty ? "" :
+                "\nThis also accepts changes to instruction files.\n" + changes.map { $0["path"].text }.joined(separator: "\n") +
+                "\nChange hash " + run["guidance_change_hash"].text
+            context.submit("Accept result", ["kind": "accept_result", "task_id": task["id"], "attempt_id": run["attempt_id"],
+                "expected_version": context.version, "result_binding_id": result["id"], "candidate_hash": result["candidate_hash"],
+                "guidance_change_hash": run["guidance_change_hash"]],
+                "Complete this task without merging.\nResult \(result.id) · snapshot \(result["snapshot_id"].text)" + instructions,
+                route: .workflow)
+        }.disabled(!guidanceValid || !checksComplete)
+    }
+
     @ViewBuilder private var resultActions: some View {
         if context.offersRun("request_rework") && !context.providerHeld {
             entry("Changes to request", $feedback, limit: 16384)
-            Button("Request changes") {
-                context.submit("Request changes", ["kind": "request_rework", "task_id": task["id"], "attempt_id": run["attempt_id"],
-                    "expected_version": context.version, "result_binding_id": result["id"], "candidate_hash": result["candidate_hash"],
-                    "feedback": .string(feedback.trimmed)],
-                    "Start a linked run with a fresh conversation and new check permissions.\nResult \(result.id)\n\n" + feedback.trimmed,
-                    route: .workflow)
-            }.disabled(feedback.trimmed.isEmpty || feedback.utf8.count > 16384)
+            reworkButton
         }
         if context.offersRun("accept_result") {
-            let selected = run["selected_check_ids"].items
-            let checks = run["checks"].items
-            let complete = run["selected_check_ids"].list && run["checks"].list &&
-                Set(selected.map(\.text)).count == selected.count && selected.count == checks.count && selected.allSatisfy { id in
-                checks.contains { $0["check_id"] == id && $0["latest_run_passed"].flag }
-            }
             Text("Accepting completes the task. Integration is a separate decision.")
-            Button("Accept result") {
-                let instructions = changes.isEmpty ? "" :
-                    "\nThis also accepts changes to instruction files.\n" + changes.map { $0["path"].text }.joined(separator: "\n") +
-                    "\nChange hash " + run["guidance_change_hash"].text
-                context.submit("Accept result", ["kind": "accept_result", "task_id": task["id"], "attempt_id": run["attempt_id"],
-                    "expected_version": context.version, "result_binding_id": result["id"], "candidate_hash": result["candidate_hash"],
-                    "guidance_change_hash": run["guidance_change_hash"]],
-                    "Complete this task without merging.\nResult \(result.id) · snapshot \(result["snapshot_id"].text)" + instructions,
-                    route: .workflow)
-            }.disabled(!guidanceValid || !complete)
-            if !guidanceValid || !complete {
+            acceptButton
+            if !guidanceValid || !checksComplete {
                 Text("Review the instruction changes and selected checks. Some required evidence is missing.")
             }
         } else if run["stage"] == "awaiting_human" {
@@ -1767,7 +1934,7 @@ private struct CandidateFiles: View {
     }
 }
 
-private func passedCheck(_ run: J, _ candidate: J) -> Bool {
+func passedCheck(_ run: J, _ candidate: J) -> Bool {
     candidate.filled && run["candidate_hash"] == candidate && run["status"] == "finished" &&
         run["exit_code"] == 0 && run["freshness_state"] == "current"
 }
@@ -2056,6 +2223,22 @@ private struct SingleChecks: View {
 private let guidanceByteLimit = 64 * 1024 - 13 // The provider input also contains paste framing and Enter.
 
 @MainActor
+struct SessionGuidance: View {
+    @ObservedObject var model: DesktopModel
+
+    var body: some View {
+        let context = DecisionContext(model, page: .sessions)
+        let manager = context.manager
+        if context.canGuideManager && context.target.isNull {
+            ManagerMessage(context: context, session: manager, question: "")
+                .id(context.key + [manager.id, manager["role_generation_id"].text, manager["transcript_epoch"].text])
+        } else {
+            Button("Review manager controls in Decisions") { model.navigate(.decisions) }
+        }
+    }
+}
+
+@MainActor
 private struct ManagerMessage: View {
     let context: DecisionContext
     let session: J
@@ -2089,9 +2272,7 @@ private struct GuidancePanel: View {
 
     var body: some View {
         let messages = context.matching("guidance")
-        let available = context.runningManager && !context.state["attention"].items.contains {
-            $0["action"]["kind"] == "answer_question" && $0["target"]["attempt_id"] == context.attempt["id"]
-        }
+        let available = context.canGuideManager
         if available || !messages.isEmpty {
             panel("Manager guidance and replies") {
                 if available {

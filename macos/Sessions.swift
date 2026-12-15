@@ -71,7 +71,7 @@ private struct AgentSession: Identifiable {
     }
     var name: String {
         let owner = isSetup ? "Project setup" : task["title"].text
-        let agent = session["role"].label.capitalized + " · " + session["provider"].text + " " + session["launch"]["model"].text
+        let agent = session["role"].label.capitalized + " · " + WorkspaceTicket.providerName(session["provider"].text) + " " + session["launch"]["model"].text
         return [owner, agent, session["status"].label, String(id.prefix(8))].filter { !$0.isEmpty }.joined(separator: " · ")
     }
     var details: String {
@@ -107,6 +107,22 @@ private struct SessionScope {
 
     func includes(project: String, task: String) -> Bool {
         (projectID.isEmpty || projectID == project) && (taskID.isEmpty || taskID == task)
+    }
+
+    func selectAgent(_ id: String) {
+        guard current, !model.busy, model.confirmation == nil else {
+            model.showError(DesktopError.stale.localizedDescription)
+            return
+        }
+        guard id != sessionID else { return }
+        if !id.isEmpty, let row = state["active_sessions"].items.first(where: { $0.id == id }) {
+            let selection = agent(row)
+            if !selection.isSetup && !selection.task.isNull && !selection.project.isNull {
+                open(.sessions, project: selection.project.id, task: selection.task.id, session: id)
+                return
+            }
+        }
+        model.sessionID = id
     }
 
     func agent(_ session: J) -> AgentSession {
@@ -225,7 +241,7 @@ private struct SessionBrowser: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 if focused {
-                    Button("Back to inbox") {
+                    Button("Back to approval inbox") {
                         inbox = true
                         scope.model.navigate(.sessions)
                     }
@@ -237,7 +253,15 @@ private struct SessionBrowser: View {
                     }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 370)
                 }
                 Spacer()
-                Button("Refresh session state") { scope.model.refresh() }
+                if !scope.projectID.isEmpty || !scope.taskID.isEmpty || !scope.sessionID.isEmpty {
+                    Button("All sessions") {
+                        scope.open(.sessions, project: "")
+                        if focused { inbox = true }
+                    }.help("Show all projects, agents and approvals")
+                }
+                Button { scope.model.refresh() } label: {
+                    Label("Refresh session state", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
+                }.help("Refresh session state")
                 Button("Search history") {
                     if let selected, !selected.project.isNull, !selected.task.isNull, !selected.isSetup {
                         scope.open(.history, project: selected.project.id, task: selected.task.id, session: selected.id)
@@ -290,9 +314,7 @@ private struct SessionBrowser: View {
 
     @ViewBuilder private func selection(_ selected: AgentSession?) -> some View {
         HStack {
-            Picker("Agent", selection: Binding(get: { scope.sessionID }, set: { id in
-                scope.model.sessionID = id
-            })) {
+            Picker("Agent", selection: Binding(get: { scope.sessionID }, set: { scope.selectAgent($0) })) {
                 Text("All agents in scope").tag("")
                 if selected == nil && !scope.sessionID.isEmpty {
                     Text(verbatim: scope.sessionID).tag(scope.sessionID)
@@ -300,7 +322,7 @@ private struct SessionBrowser: View {
                 ForEach(agents) { item in Text(verbatim: item.name).tag(item.id) }
             }.lineLimit(1)
             if !scope.sessionID.isEmpty {
-                Button("All agents") { scope.model.sessionID = "" }
+                Button("All agents") { scope.selectAgent("") }
             }
         }
     }
@@ -310,6 +332,10 @@ private struct SessionBrowser: View {
             .localizedCaseInsensitiveContains(search) }
         return VStack(alignment: .leading, spacing: 12) {
             TextField("Filter by agent, task, project or session", text: $search)
+                .textFieldStyle(.roundedBorder)
+            if search.isEmpty, !scope.model.task["active_attempt"].id.isEmpty {
+                RunTimeline(state: scope.state, task: scope.model.task, selectedSessionID: "", onSelect: scope.selectAgent)
+            }
             if let project = scope.state["projects"].items.first(where: { $0.id == scope.projectID }),
                let setup = scope.state["trip_setups"].items.first(where: {
                    $0["project_id"] == project["id"] && $0.containsText("setup_operation_id", "validation_task_id")
@@ -321,19 +347,32 @@ private struct SessionBrowser: View {
                 let rows = filtered.filter {
                     ["running", "launch_reserved", "interrupt_requested", "recovery_required"].contains($0.session["status"].text) == active
                 }
-                Text(active ? "Current sessions" : "Earlier sessions").font(.headline)
+                HStack {
+                    Text(active ? "Current sessions" : "Earlier sessions").font(.headline)
+                    Text("\(rows.count)").foregroundColor(.secondary)
+                }
                 if rows.isEmpty { Text("No matching sessions.").foregroundColor(.secondary) }
                 ForEach(rows) { item in
                     Button {
-                        scope.model.sessionID = item.id
+                        scope.selectAgent(item.id)
                     } label: {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(verbatim: item.name)
-                            Text(verbatim: "\(item.project["display_name"].text) · \(item.session["updated_at"].localTime)")
-                                .font(.caption).foregroundColor(.secondary)
-                        }.frame(maxWidth: .infinity, alignment: .leading)
+                        HStack(spacing: 12) {
+                            let role = item.session.roleKey
+                            Image(systemName: RunRole.symbol(role)).foregroundColor(RunRole.color(role))
+                                .frame(width: 34, height: 34)
+                                .background(RunRole.color(role).opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(verbatim: item.name).fontWeight(.medium)
+                                Text(verbatim: "\(item.project["display_name"].text) · \(item.session["updated_at"].localTime)")
+                                    .font(.caption).foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right").foregroundColor(.secondary)
+                        }.padding(10).background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.18)))
+                        .contentShape(Rectangle())
                     }
-                    Divider()
+                    .buttonStyle(.plain)
                 }
             }
             HStack {
@@ -451,37 +490,116 @@ private struct SessionDetail: View {
     private var session: J { agent.session }
     private var running: Bool { session["status"] == "running" }
     private var waiting: Bool { requests.contains { $0["actionable"].flag } }
+    private var latestAttempt: Bool {
+        !agent.isSetup && !agent.task.isNull && agent.task["active_attempt"]["id"] == session["attempt_id"]
+    }
 
     var body: some View {
         let earlier = !run.isEmpty && run != session.epoch
-        VStack(alignment: .leading, spacing: 10) {
-            Text(verbatim: agent.name).font(.headline)
-            if earlier {
-                Text("Earlier run · read only. Return to the latest run to inspect its controls.")
-            } else {
-                status
-                if waiting {
-                    Button("Review waiting permissions") { inbox = true }
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(verbatim: agent.isSetup ? "Project setup" : (agent.task.isNull ? agent.name : agent.task["title"].text))
+                    .font(.title2.bold())
+                Spacer()
+                if !earlier && !agent.isSetup && !agent.task.isNull {
+                    Button("Open ticket") {
+                        let page: DesktopPage = agent.task["archived"].flag ? .tickets : .inbox
+                        scope.model.openOverview(page, revision: scope.state["revision"].text,
+                                                 project: agent.project.id, task: agent.task.id)
+                    }
+                    Button(agent.currentTask ? "Pause or recover…" : "Task controls…") {
+                        scope.open(.decisions, project: agent.project.id, task: agent.task.id, session: session.id)
+                    }.help("Review pause, cancellation and recovery options in Decisions")
                 }
+            }
+            if !earlier {
+                if waiting {
+                    Button("Review waiting permissions") { inbox = true }.buttonStyle(.borderedProminent)
+                }
+                let prompt = session["native_prompt"]
+                if running && !session.epoch.isEmpty && !prompt.isNull && !(waiting && prompt["kind"] == "permission_prompt") {
+                    promptNotice(prompt)
+                }
+                SessionFailures(scope: scope, agent: agent)
+                ForEach(recoveryRecords, id: \.id) { record in recoveryRow(record) }
+            }
+            HStack(alignment: .top, spacing: 16) {
+                if !earlier {
+                    VStack(alignment: .leading, spacing: 16) {
+                        if latestAttempt {
+                            RunTimeline(state: scope.state, task: agent.task, selectedSessionID: session.id,
+                                        onSelect: scope.selectAgent)
+                            RecentSessionActivity(state: scope.state, task: agent.task)
+                            Divider()
+                        }
+                        status
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+                VStack(alignment: .leading, spacing: 12) {
+                    if earlier {
+                        Text("Earlier run · read only. Return to the latest run to inspect its controls.")
+                    } else {
+                        inspector
+                        Divider()
+                    }
+                    Text("Session output").font(.headline)
+                    RecordedOutput(scope: scope, sessionID: session.id, latest: session.epoch, running: running, selected: $run)
+                    if !earlier && latestAttempt && agent.currentTask && agent.task["workflow"]["family"] != "single_agent" {
+                        Divider()
+                        if scope.taskID == agent.task.id && scope.projectID == agent.project.id {
+                            SessionGuidance(model: scope.model)
+                        } else {
+                            Button("Open task for manager guidance") {
+                                scope.open(.sessions, project: agent.project.id, task: agent.task.id, session: session.id)
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14).frame(width: earlier ? nil : 306)
+                .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+            }
+            if !earlier {
                 if running && session.containsText("transcript_epoch") {
                     TerminalAccess(scope: scope, agent: agent)
-                    let prompt = session["native_prompt"]
-                    if !prompt.isNull && !(waiting && prompt["kind"] == "permission_prompt") {
-                        promptNotice(prompt)
-                    }
                 } else if running {
                     Text("The live run is missing its identity. Refresh before opening cmux.")
                 }
-                navigation
-                SessionFailures(scope: scope, agent: agent)
-            }
-            RecordedOutput(scope: scope, sessionID: session.id, latest: session.epoch, running: running, selected: $run)
-            if !earlier {
+                ownerControls
                 SessionContinuation(scope: scope, agent: agent)
                 if agent.currentTask && !agent.isSetup && agent.task["workflow"]["family"] != "single_agent" {
                     CheckpointSwitch(scope: scope, agent: agent)
                 }
             }
+        }
+    }
+
+    @ViewBuilder private var inspector: some View {
+        let role = session.roleKey
+        let launch = session["launch"]
+        HStack(spacing: 10) {
+            Image(systemName: RunRole.symbol(role)).font(.title3).foregroundColor(RunRole.color(role))
+                .frame(width: 38, height: 38)
+                .background(RunRole.color(role).opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: session["role"].label.capitalized).font(.title3.bold())
+                Text(verbatim: WorkspaceTicket.providerName(session["provider"].text) + " · " + launch["model"].valueLabel)
+                    .foregroundColor(.secondary).font(.callout)
+            }
+        }
+        HStack {
+            Text("Status").foregroundColor(.secondary)
+            Spacer()
+            Text(verbatim: session["status"].label.capitalized).fontWeight(.medium)
+        }
+        HStack {
+            Text("Effort").foregroundColor(.secondary)
+            Spacer()
+            Text(verbatim: launch["effort"].valueLabel.capitalized).fontWeight(.medium)
+        }
+        DisclosureGroup("Launch permissions") {
+            Text(verbatim: launch["permission_policy"].valueLabel).textSelection(.enabled)
+                .font(.callout).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -598,13 +716,6 @@ private struct SessionDetail: View {
         }
     }
 
-    @ViewBuilder private var navigation: some View {
-        ownerControls
-        ForEach(recoveryRecords, id: \.id) { record in
-            recoveryRow(record)
-        }
-    }
-
     @ViewBuilder private var ownerControls: some View {
         let project = agent.project.id
         if agent.isSetup {
@@ -613,16 +724,11 @@ private struct SessionDetail: View {
                 scope.open(.projects, project: project, session: session.id)
             }.disabled(project.isEmpty || agent.setup.isNull)
         } else if !agent.task.isNull {
-            HStack {
-                Button("Task controls · Pause, Cancel or recover") {
-                    scope.open(.decisions, project: project, task: agent.task.id, session: session.id)
-                }
-                if agent.task["workflow"]["family"] == "single_agent" {
-                    Button("Review writer in Providers") { scope.open(.providers, project: project) }
-                } else {
-                    Button("Review role in Tickets") {
-                        scope.open(.tickets, project: project, task: agent.task.id)
-                    }
+            if agent.task["workflow"]["family"] == "single_agent" {
+                Button("Review writer in Providers") { scope.open(.providers, project: project) }
+            } else {
+                Button("Review role in Tickets") {
+                    scope.open(.tickets, project: project, task: agent.task.id)
                 }
             }
             if agent.currentTask && agent.task["workflow"]["family"] != "single_agent" && session["validation_cell"].isNull {
@@ -802,7 +908,7 @@ private struct TerminalAccess: View {
                 return "Keyboard change requested. Check the refreshed terminal state before typing."
             }
             switch result["state"].text {
-            case "recorded_output": return "The session stopped. Read its recorded output below."
+            case "recorded_output": return "The session stopped. Choose Read recorded output in Session output."
             case "failed", "lost": return "The terminal could not open. Check cmux and the terminal details or read the recorded output."
             case "unknown", "unknown_live": return "The terminal display is unconfirmed. Check the refreshed reservation before continuing."
             case "pending": return "The terminal connection is pending. Refresh to check its status."
@@ -828,14 +934,18 @@ private struct RecordedOutput: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Button(showing ? "Close recorded output" : "Read recorded output") {
-                    showing.toggle()
-                    if !showing { selected = "" }
-                }.disabled(selected.isEmpty && latest.isEmpty)
-                Button(discovery ? "Looking for runs…" : "Find earlier runs") { discovery = true }
-                    .disabled(discovery)
+            Button {
+                showing.toggle()
+                if !showing { selected = "" }
+            } label: {
+                Label(showing ? "Close recorded output" : "Read recorded output", systemImage: "terminal")
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                    .foregroundColor(.white)
+                    .background(Color(white: 0.12), in: RoundedRectangle(cornerRadius: 8))
             }
+            .buttonStyle(.plain).disabled(selected.isEmpty && latest.isEmpty)
+            Button(discovery ? "Looking for runs…" : "Find earlier runs") { discovery = true }
+                .disabled(discovery).controlSize(.small)
             if !runs.isEmpty {
                 Picker("Run", selection: Binding(get: { selected.isEmpty ? latest : selected }, set: { run in
                     selected = run
@@ -846,7 +956,7 @@ private struct RecordedOutput: View {
                         let prefix = latest.isEmpty ? "Retained" : (run == latest ? "Latest" : "Earlier")
                         Text(verbatim: "\(prefix) · \(run)").tag(run)
                     }
-                }
+                }.lineLimit(1)
             }
             if !note.isEmpty { Text(verbatim: note).font(.callout) }
             if showing {
@@ -1025,29 +1135,29 @@ private struct OutputReader: View {
             Text(verbatim: "\(live ? "Current" : "Recorded") run · \(epoch)").textSelection(.enabled)
             Text("Only the latest run has live controls. Reading output never sends input or restarts work.").font(.callout)
             HStack {
-                Button("Previous page") {
+                Button("Previous") {
                     if let before = prior.popLast() { move(to: before) }
                 }.disabled(prior.isEmpty || (live && following))
-                Button("Next page") {
+                Button("Next") {
                     prior.append(start)
                     move(to: next)
                 }.disabled(!loaded || !more || (live && following))
                 Button("Reload page") { move(to: start) }
-                if live { Toggle("Follow live output", isOn: $following) }
                 if !loaded && error.isEmpty { ProgressView().controlSize(.small) }
-            }
+            }.controlSize(.small)
+            if live { Toggle("Follow live output", isOn: $following) }
             if !error.isEmpty { Text(verbatim: error).foregroundColor(.orange) }
             if loaded {
                 Text("Page \(prior.count + 1) · through frame \(next.sequence)").font(.caption)
                 ScrollViewReader { proxy in
                     ScrollView {
                         Text(verbatim: output.isEmpty ? "No visible text on this page." : output)
-                            .font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                            .font(.system(.callout, design: .monospaced)).foregroundColor(.white).textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .accessibilityLabel(Text(verbatim: output.isEmpty ? "No visible output" : output))
                         Color.clear.frame(height: 1).id("end")
                     }
-                    .padding(8).frame(height: 300).background(Color.secondary.opacity(0.08))
+                    .padding(8).frame(height: 260).background(Color(white: 0.12), in: RoundedRectangle(cornerRadius: 8))
                     .onChange(of: next.sequence) { _ in
                         if following { proxy.scrollTo("end", anchor: .bottom) }
                     }

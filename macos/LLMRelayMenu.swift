@@ -311,7 +311,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         edit.addItem(.separator())
-        edit.addItem(withTitle: "Find in Overview", action: #selector(find), keyEquivalent: "f").target = self
+        edit.addItem(withTitle: "Find in workspace", action: #selector(find), keyEquivalent: "f").target = self
         submenu("View").addItem(withTitle: "Refresh", action: #selector(refresh), keyEquivalent: "r").target = self
         let windows = submenu("Window")
         windows.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
@@ -335,7 +335,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             window.title = "LLMRelay"
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
             window.contentMinSize = NSSize(width: 968, height: 540)
-            window.setContentSize(NSSize(width: 1220, height: 780))
+            window.setContentSize(NSSize(width: 1330, height: 808))
             window.isReleasedWhenClosed = false
             window.isRestorable = false
             window.tabbingMode = .disallowed
@@ -353,8 +353,8 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private var canFind: Bool {
-        workspaceVisible && window?.isKeyWindow == true && desktop.page == .overview &&
-            workspace.snapshot?.isEmpty == false && !desktop.busy && !desktop.readOnly && desktop.confirmation == nil
+        workspaceVisible && window?.isKeyWindow == true && ([.inbox, .board].contains(desktop.page)
+            || (desktop.page == .overview && workspace.snapshot?.isEmpty == false)) && !desktop.busy && !desktop.readOnly && desktop.confirmation == nil
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
@@ -363,7 +363,8 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
 
     @objc private func find() {
         guard canFind else { return }
-        workspace.searchRequested = true
+        if desktop.page == .overview { workspace.searchRequested = true }
+        else { desktop.workspaceSearchRequested = true }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

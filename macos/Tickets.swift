@@ -1,7 +1,7 @@
 import Combine
 import SwiftUI
 
-private let ticketRoles = ["manager", "explorer", "plan_reviewer", "implementer", "code_reviewer", "final_verifier"]
+private let ticketRoles = RunRole.tripOrder
 
 private func ticketLabel(_ value: String) -> String {
     switch value {
@@ -533,6 +533,7 @@ struct TicketsView: View {
     @State private var section = "Active"
     @State private var search = ""
     @State private var grouped = true
+    @State private var choosingProject = false
     @FocusState private var searching: Bool
 
     var body: some View {
@@ -547,6 +548,29 @@ struct TicketsView: View {
             } else if model.state["projects"].items.isEmpty {
                 Text("Add a project before creating tickets.")
                 Button("Open Projects") { model.navigate(.projects) }
+            } else if choosingProject {
+                Text("Choose a project for the new ticket").font(.title2.bold())
+                List(model.state["projects"].items, id: \.id) { project in
+                    Button {
+                        guard scope.current, model.state["projects"].items.contains(project) else {
+                            model.showError(DesktopError.stale.localizedDescription)
+                            return
+                        }
+                        choosingProject = false
+                        model.projectID = project.id
+                        begin(.create, scope: TicketScope(model))
+                    } label: {
+                        HStack {
+                            ProjectBadge(project: project)
+                            Text(verbatim: project["display_name"].text).font(.headline)
+                            Text(verbatim: project["repository_path"].text)
+                                .foregroundColor(.secondary).lineLimit(1).truncationMode(.middle)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                }
+                Button("Cancel") { choosingProject = false }.keyboardShortcut(.cancelAction)
             } else {
                 toolbar(scope)
                 Divider()
@@ -563,7 +587,11 @@ struct TicketsView: View {
             }
         }
         .padding(12).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .onAppear { followSelection() }
+        .onAppear {
+            followSelection()
+            beginRequestedTicket()
+        }
+        .onChange(of: model.creatingTicket) { _ in beginRequestedTicket() }
         .onChange(of: model.taskID) { _ in followSelection() }
         .onChange(of: model.task["archived"]) { _ in followSelection() }
         .onChange(of: model.task["lifecycle"]) { _ in followSelection() }
@@ -580,9 +608,18 @@ struct TicketsView: View {
         }
     }
 
+    private func beginRequestedTicket() {
+        guard model.creatingTicket, model.page == .tickets else { return }
+        model.creatingTicket = false
+        guard !model.hasDraft, !model.state["projects"].items.isEmpty else { return }
+        choosingProject = model.project.isNull
+        if !choosingProject { begin(.create, scope: TicketScope(model)) }
+    }
+
     private func followSelection() {
         let task = model.task
         if !task.isNull {
+            choosingProject = false
             section = task["archived"].flag ? "Archive" : task.finished ? "Completed" : "Active"
         }
     }

@@ -35,6 +35,28 @@ Open the packaged `LLMRelay.app` to manage one instance. New installations use
 instance, launch the app executable with `--data-dir /absolute/path`. Verify
 the path before installing or starting the service.
 
+When the service connects, **Inbox** opens with tickets across projects.
+Select a project in the sidebar to narrow the Inbox or **Project board**.
+Choose **All projects** to clear the scope. **New ticket** uses the selected
+project or asks you to choose one. **Tickets** includes archived work.
+Use **Workspace settings** at the bottom of the sidebar to choose System,
+Light or Dark appearance.
+
+Select a ticket to see the files and checks recorded for the result. A saved
+inventory can include unchanged files. Choose **Decisions** for the full
+evidence, plan approval and permission to change files. **Accept result**
+asks for confirmation and never merges the changes. **Show on board**
+selects the ticket in its project. Selecting a card returns to its Inbox detail.
+
+Select an agent on the timeline to open its session. Spans show the latest
+observed run from start to the last update or current snapshot. They can
+include idle time. The service keeps a bounded list of sessions. Use **History**
+for earlier activity. In **Sessions**, choose **All sessions** to clear the
+project, task and agent filters before checking the **Approval inbox**.
+Choose **Read recorded output** to inspect the transcript and follow live
+output when available. **Queue guidance** sends instructions to the running
+Manager at a safe pause. It grants no permission.
+
 In **Overview**, search tasks, check **Needs attention** or select **Running**
 to see sessions, including conversations. Overview descriptions are limited to
 8,192 characters and the overview response to 8 MiB. Use the sidebar to open
@@ -59,7 +81,8 @@ that the conversation is history only and its reservation has been released,
 privately. This leaves the original delivery unresolved and lets you start
 a separate conversation.
 
-Use **⌘F** in **Overview** to search and **⌘R** to refresh. Hiding, minimizing
+Use **⌘F** in **Inbox**, **Project board** or **Overview** to search and **⌘R**
+to refresh. Hiding, minimizing
 or closing the window keeps an unsaved ticket draft in memory. If the running
 service changes, copy the text before discarding the detached draft. Closing the
 window with **⌘W** leaves the menu bar available. Choose **Show workspace**

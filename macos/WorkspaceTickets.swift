@@ -1,0 +1,203 @@
+import SwiftUI
+
+enum TicketLane: CaseIterable {
+    case ready, running, attention, done
+
+    var title: String {
+        switch self {
+        case .ready: return "Ready"
+        case .running: return "In progress"
+        case .attention: return "Needs attention"
+        case .done: return "Done"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .ready: return "circle"
+        case .running: return "play.circle"
+        case .attention: return "bell"
+        case .done: return "checkmark.circle"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .ready: return .secondary
+        case .running: return .blue
+        case .attention: return .orange
+        case .done: return .green
+        }
+    }
+}
+
+// Build the two views from one service revision. A ticket can have multiple
+// decisions, in service precedence order, and a notice may have no ticket.
+struct WorkspaceIndex {
+    let tickets: [WorkspaceTicket]
+    let notices: [J]
+    let projectCounts: [String: Int]
+    let runningSessions: Int
+
+    init(_ state: J) {
+        let projects = Dictionary(state["projects"].items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let sessions = state["active_sessions"].items
+        let attempts = Dictionary(grouping: sessions, by: { $0["attempt_id"].text })
+        let items = state["attention"].items
+        let actions = Dictionary(grouping: items.filter { item in
+            // Generic task notices can describe an automatic wait. A separate
+            // permission or recovery item on that ticket still takes priority.
+            let target = item["target"]
+            let automatic = ["queued_capacity", "run_next_requested", "pause_requested"]
+            return target["kind"] != "task" || !automatic.contains { item.id == "task:\(target["task_id"].text):\($0)" }
+        }, by: { $0["target"]["task_id"].text })
+        let rows = state["tasks"].items.filter { !$0["archived"].flag }
+        let ids = Set(rows.map(\.id))
+        notices = items.filter { !ids.contains($0["target"]["task_id"].text) }
+        tickets = rows.map { task in
+            let attemptID = task["active_attempt"].id
+            let related = (attempts[attemptID] ?? []).filter {
+                $0["task_id"].text == task.id && $0["setup_operation_id"].isNull
+            }
+            return WorkspaceTicket(task: task, project: projects[task["project_id"].text] ?? .null,
+                                   sessions: related, action: actions[task.id]?.first ?? .null)
+        }
+        projectCounts = rows.reduce(into: [:]) { $0[$1["project_id"].text, default: 0] += 1 }
+        runningSessions = sessions.filter { $0["status"] == "running" }.count
+    }
+}
+
+struct WorkspaceTicket: Identifiable {
+    let task: J
+    let project: J
+    let sessions: [J]
+    let lane: TicketLane
+    let status: String
+    let lastActivity: Date?
+    var id: String { task.id }
+    var statusColor: Color { status == "Your review" ? .purple : lane.color }
+    var statusSymbol: String { status == "Your review" ? "eye" : lane.symbol }
+    var workflow: String { task["workflow"]["family"] == "single_agent" ? "Single agent" : "TRIP" }
+    var timestamp: String {
+        guard let date = lastActivity else { return "" }
+        return Calendar.current.isDateInToday(date)
+            ? date.formatted(date: .omitted, time: .shortened)
+            : date.formatted(.dateTime.month(.abbreviated).day().year(.twoDigits))
+    }
+
+    func matches(_ query: String) -> Bool {
+        query.isEmpty || [task["title"].text, task["description"].text, id,
+                          project["display_name"].text, status, workflow, provider]
+            .contains { $0.localizedCaseInsensitiveContains(query) }
+    }
+
+    var provider: String {
+        let active = sessions.filter { $0["status"] == "running" }
+        var providers = Set((active.isEmpty ? sessions : active).map { $0["provider"].text })
+        if providers.isEmpty {
+            if task["workflow"]["family"] == "single_agent" {
+                providers.insert(task["workflow"]["selected_profile_revision"]["provider"].text)
+            } else {
+                for role in RunRole.tripOrder {
+                    let setting = task["role_settings"].items.filter { $0["role"].text == role }.max {
+                        ($0["revision"].number ?? 0) < ($1["revision"].number ?? 0)
+                    }
+                    let override = task["role_overrides"][role]
+                    let fallback = override.isNull ? project["settings"]["roles"][role] : override
+                    providers.insert((setting?["config"] ?? fallback)["provider"].text)
+                }
+            }
+        }
+        providers.remove("")
+        if providers.count > 1 { return "Multiple providers" }
+        return Self.providerName(providers.first)
+    }
+
+    static func providerName(_ provider: String?) -> String {
+        switch provider {
+        case "agy": return "AGY"
+        case "codex": return "Codex"
+        case "claude": return "Claude Code"
+        default: return provider ?? "Provider unknown"
+        }
+    }
+
+    init(task: J, project: J, sessions: [J], action: J) {
+        self.task = task
+        self.project = project
+        self.sessions = sessions
+        (lane, status) = Self.classify(task, action, sessions)
+        let progress = task["progress"]
+        let times = [progress["last_meaningful_at"], progress["waiting_since"],
+                     task["active_attempt"]["human_acceptance_at"]] + sessions.map { $0["updated_at"] }
+        lastActivity = times.compactMap(\.timestampDate).max()
+    }
+
+    private static func classify(_ task: J, _ item: J, _ sessions: [J]) -> (TicketLane, String) {
+        let lifecycle = task["lifecycle"].text
+        let phase = task["active_attempt"]["phase"].text
+        let attention = task["attention"].text
+        let run = task["workflow"]["run"]
+        let stage = run["stage"].text
+        let active = sessions.filter { $0["status"] == "running" }
+        if !item.isNull {
+            switch item["action"]["kind"].text {
+            case "review_plan" where phase == "awaiting_plan_approval": return (.attention, "Approve plan")
+            case "review_plan" where phase == "awaiting_implementation_authorization": return (.attention, "Allow file changes")
+            case "review_result" where phase == "awaiting_checks": return (.attention, "Review checks")
+            case "review_result": return (.attention, "Your review")
+            default: return (.attention, item["title"].text)
+            }
+        }
+        if lifecycle == "cancelled" { return (.done, "Cancelled") }
+        if lifecycle == "done" { return (.done, stage == "probe_evidence_recorded" ? "Probe finished" : "Done") }
+        if task["permission_waiting"].flag { return (.attention, "Review request") }
+        if active.contains(where: { !$0["native_turn"]["failure"].isNull }) { return (.attention, "Agent turn stopped") }
+        if active.contains(where: { !$0["native_prompt"].isNull && !$0["native_prompt"]["dismissed"].flag }) {
+            return (.attention, "Check agent terminal")
+        }
+        switch attention {
+        case "paused": return (.attention, "Paused")
+        case "pause_requested": return (.running, "Pausing")
+        case "queued_capacity": return (.ready, "Waiting for capacity")
+        case "run_next_requested": return (.ready, "Preparing")
+        case "needs_input": return (.attention, "Needs your input")
+        case "needs_human_review": return (.attention, "Your review")
+        case "needs_review_budget", "needs_recovery", "resume_failed", "restart_parked", "blocked":
+            return (.attention, desktopWords(attention).capitalized)
+        default: break
+        }
+        if lifecycle == "backlog" { return (.ready, "Draft") }
+        if lifecycle == "ready" { return (.ready, "Queued") }
+        switch stage.isEmpty ? phase : stage {
+        case "awaiting_plan_approval": return (.attention, "Approve plan")
+        case "awaiting_implementation_authorization": return (.attention, "Allow file changes")
+        case "awaiting_human" where !run["probe_admission_id"].isNull: return (.running, "Recording probe")
+        case "awaiting_human", "awaiting_human_review": return (.attention, "Your review")
+        case "needs_action", "review_blocked", "blocked": return (.attention, desktopWords(stage.isEmpty ? phase : stage).capitalized)
+        case "awaiting_review": return (.running, "Waiting for independent review")
+        case "implementation":
+            if active.contains(where: { $0["role"] == "implementer" }) { return (.running, "Implementing") }
+            return (.running, task["active_attempt"]["candidate_hash"].isNull ? "Between steps" : "Waiting for code review")
+        case "checks": return (.running, "Running checks")
+        case "final_review": return (.running, "Final verification")
+        case "manager_handoff": return (.running, "Preparing result")
+        default:
+            let code = [stage, phase, lifecycle].first { !$0.isEmpty } ?? "unknown"
+            return (.running, desktopWords(code).capitalized)
+        }
+    }
+}
+
+struct ProjectBadge: View {
+    let project: J
+
+    var body: some View {
+        let colors: [Color] = [.blue, .purple, .teal, .indigo, .pink, .orange]
+        let index = project.id.utf8.reduce(0) { ($0 + Int($1)) % colors.count }
+        return Image(systemName: "folder.fill")
+            .font(.system(size: 9, weight: .semibold)).foregroundColor(.white)
+            .frame(width: 18, height: 18).background(colors[index], in: Circle())
+            .accessibilityHidden(true)
+    }
+}

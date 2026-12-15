@@ -1,0 +1,247 @@
+import SwiftUI
+
+enum RunRole {
+    static let tripOrder = ["manager", "explorer", "plan_reviewer", "implementer", "code_reviewer", "final_verifier"]
+
+    static func color(_ role: String) -> Color {
+        switch role {
+        case "manager", "final_verifier": return .purple
+        case "explorer": return .blue
+        case "plan_reviewer": return .orange
+        case "implementer", "single_agent": return .teal
+        case "code_reviewer": return .pink
+        default: return .secondary
+        }
+    }
+
+    static func symbol(_ role: String) -> String {
+        switch role {
+        case "manager": return "square.stack.3d.up"
+        case "explorer": return "magnifyingglass"
+        case "plan_reviewer": return "checklist"
+        case "implementer", "single_agent": return "chevron.left.forwardslash.chevron.right"
+        case "code_reviewer": return "eye"
+        case "final_verifier": return "checkmark.seal"
+        default: return "terminal"
+        }
+    }
+}
+
+private func attemptSessions(_ state: J, _ task: J) -> [J] {
+    let attempt = task["active_attempt"].id
+    guard !task.id.isEmpty, !attempt.isEmpty else { return [] }
+    return state["active_sessions"].items.filter {
+        $0["task_id"].text == task.id && $0["attempt_id"].text == attempt && $0["setup_operation_id"].isNull
+    }
+}
+
+// The state snapshot describes each session's latest invocation. Its last update
+// can be later than process exit, so these spans are observations, not runtime.
+private struct SessionSpan: Identifiable {
+    let session: J
+    let start: Date?
+    let end: Date?
+    var id: String { session.id }
+    var role: String { session["role"].text }
+    var name: String { role.isEmpty ? "Agent" : desktopWords(role).capitalized }
+
+    init(_ session: J, snapshot: Date?) {
+        self.session = session
+        start = session["process_identity"]["observed_started_at"].timestampDate
+        let updated = session["updated_at"].timestampDate
+        let observation = session["status"] == "running" ? snapshot ?? updated : updated
+        if let start, let observation, observation < start { end = nil }
+        else { end = observation }
+    }
+
+    var span: String {
+        guard let start, let end else { return "—" }
+        let seconds = Int(end.timeIntervalSince(start))
+        if seconds >= 3600 { return "\(seconds / 3600)h \(seconds / 60 % 60)m" }
+        if seconds >= 60 { return "\(seconds / 60)m \(seconds % 60)s" }
+        return seconds == 0 ? "<1s" : "\(seconds)s"
+    }
+
+    var detail: String {
+        let from = start?.formatted(date: .abbreviated, time: .standard) ?? "Unknown start"
+        let to = end?.formatted(date: .abbreviated, time: .standard) ?? "Unknown end"
+        return "\(name) · \(desktopWords(session["status"].text)) · \(id)\n\(from) – \(to)"
+    }
+}
+
+@MainActor
+struct RunTimeline: View {
+    let state: J
+    let task: J
+    let selectedSessionID: String
+    let onSelect: (String) -> Void
+
+    var body: some View {
+        let snapshot = state["generated_at"].timestampDate
+        let rows = attemptSessions(state, task).map { SessionSpan($0, snapshot: snapshot) }.sorted {
+            let lhs = RunRole.tripOrder.firstIndex(of: $0.role) ?? RunRole.tripOrder.count
+            let rhs = RunRole.tripOrder.firstIndex(of: $1.role) ?? RunRole.tripOrder.count
+            if lhs != rhs { return lhs < rhs }
+            return ($0.start ?? .distantPast, $0.id) < ($1.start ?? .distantPast, $1.id)
+        }
+        let times = rows.flatMap { [$0.start, $0.end].compactMap { $0 } }
+        let byRole = Dictionary(grouping: rows, by: \.role)
+        let first = times.min()
+        let last = times.max()
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Run timeline").font(.headline)
+                Spacer()
+                if !rows.isEmpty {
+                    Text(rows.count == 1 ? "1 session" : "\(rows.count) sessions")
+                        .font(.callout).foregroundColor(.secondary)
+                }
+            }
+            if rows.isEmpty {
+                Text("No sessions are available for this attempt.").foregroundColor(.secondary)
+            } else {
+                VStack(spacing: 0) {
+                    HStack(spacing: 8) {
+                        Text("Agent").frame(width: 118, alignment: .leading)
+                        if let first, let last {
+                            Text(verbatim: tick(first, last))
+                            Spacer(minLength: 0)
+                            if first != last { Text(verbatim: tick(last, first)) }
+                        } else { Spacer() }
+                        Text("Span").frame(width: 60, alignment: .trailing)
+                    }
+                    .font(.caption).foregroundColor(.secondary)
+                    .padding(.horizontal, 10).padding(.vertical, 8)
+                    .background(Color.secondary.opacity(0.06))
+                    Divider()
+                    ForEach(rows) { row in
+                        Button { onSelect(row.id) } label: {
+                            HStack(spacing: 8) {
+                                HStack(spacing: 5) {
+                                    Image(systemName: RunRole.symbol(row.role)).foregroundColor(RunRole.color(row.role))
+                                        .frame(width: 16)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(verbatim: row.name).fontWeight(.medium)
+                                        if (byRole[row.role]?.count ?? 0) > 1 {
+                                            Text(verbatim: "\(desktopWords(row.session["status"].text)) · \(row.id.prefix(6))")
+                                                .font(.caption2).foregroundColor(.secondary)
+                                        } else if row.session["status"] == "running" {
+                                            Text("Running").font(.caption2).foregroundColor(.secondary)
+                                        }
+                                    }
+                                }.frame(width: 118, alignment: .leading)
+                                track(row, first: first, last: last)
+                                Text(verbatim: row.span).font(.caption.monospacedDigit()).foregroundColor(.secondary)
+                                    .frame(width: 60, alignment: .trailing)
+                            }
+                            .font(.callout).padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(row.id == selectedSessionID ? Color.accentColor.opacity(0.10) : .clear)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).help(row.detail).accessibilityLabel(Text(verbatim: row.detail))
+                        .accessibilityAddTraits(row.id == selectedSessionID ? .isSelected : [])
+                    }
+                }
+                .background(Color(nsColor: .controlBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.2)))
+                Text("Local time · Latest run from observed start to last update or current snapshot.")
+                    .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func tick(_ date: Date, _ other: Date) -> String {
+        let sameDay = Calendar.current.isDate(date, inSameDayAs: other)
+        let short = abs(other.timeIntervalSince(date)) < 60
+        return date.formatted(date: sameDay ? .omitted : .abbreviated, time: short ? .standard : .shortened)
+    }
+
+    private func track(_ row: SessionSpan, first: Date?, last: Date?) -> some View {
+        GeometryReader { geometry in
+            let width = geometry.size.width
+            let color = RunRole.color(row.role)
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.secondary.opacity(0.08)).frame(height: 3)
+                if let first, let last, let point = row.start ?? row.end {
+                    let range = max(last.timeIntervalSince(first), 0.001)
+                    let x = width * point.timeIntervalSince(first) / range
+                    let length = width * (row.end ?? point).timeIntervalSince(point) / range
+                    if length > 5 {
+                        RoundedRectangle(cornerRadius: 4).fill(color.opacity(0.78)).frame(width: length, height: 14)
+                            .offset(x: x)
+                    } else {
+                        Circle().fill(color).frame(width: 6, height: 6).offset(x: max(0, min(width - 6, x - 3)))
+                    }
+                }
+            }.frame(maxHeight: .infinity)
+        }.frame(height: 19)
+    }
+}
+
+@MainActor
+struct RecentSessionActivity: View {
+    let state: J
+    let task: J
+
+    private struct Event {
+        let time: Date
+        let title: String
+        let role: String
+    }
+
+    private var events: [Event] {
+        let attempt = task["active_attempt"].id
+        guard !attempt.isEmpty else { return [] }
+        var result = [Event]()
+        func add(_ timestamp: J, _ title: String, role: String = "") {
+            guard let time = timestamp.timestampDate else { return }
+            result.append(Event(time: time, title: title, role: role))
+        }
+        for session in attemptSessions(state, task) {
+            let role = session["role"].text
+            let name = desktopWords(role).capitalized
+            let turn = session["native_turn"]
+            let report = session["latest_invocation_report"]
+            add(session["process_identity"]["observed_started_at"], "\(name) started", role: role)
+            add(turn["accepted_at"], "\(name) accepted the turn", role: role)
+            add(turn["failure"]["observed_at"], "\(name) reported a provider error", role: role)
+            add(report["created_at"], "\(name) reported \(desktopWords(report["outcome"].text))", role: role)
+        }
+        for item in state["guidance"].items where item["attempt_id"].text == attempt {
+            add(item["created_at"], "Manager guidance recorded · " + desktopWords(item["state"].text), role: "manager")
+        }
+        for item in state["checks"].items where item["attempt_id"].text == attempt {
+            add(item["finished_at"], item["suite_name"].text + " · " + desktopWords(item["status"].text))
+        }
+        for item in task["snapshots"].items where item["attempt_id"].text == attempt {
+            add(item["created_at"], desktopWords(item["kind"].text).capitalized + " snapshot recorded")
+        }
+        return result.sorted { $0.time > $1.time }
+    }
+
+    var body: some View {
+        let recent = events.prefix(8)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Recent activity").font(.headline)
+                Spacer()
+                Text("Local time").font(.caption).foregroundColor(.secondary)
+            }
+            if recent.isEmpty { Text("No recent activity for this attempt.").foregroundColor(.secondary) }
+            ForEach(recent.indices, id: \.self) { index in
+                let item = recent[index]
+                HStack(alignment: .firstTextBaseline, spacing: 9) {
+                    Text(verbatim: item.time.formatted(
+                        date: Calendar.current.isDateInToday(item.time) ? .omitted : .abbreviated, time: .shortened
+                    )).font(.caption.monospacedDigit()).foregroundColor(.secondary)
+                        .frame(minWidth: 64, alignment: .leading)
+                        .help(item.time.formatted(date: .complete, time: .standard))
+                    Image(systemName: item.role.isEmpty ? "clock" : RunRole.symbol(item.role))
+                        .foregroundColor(RunRole.color(item.role)).frame(width: 16)
+                    Text(verbatim: item.title).font(.callout)
+                }
+            }
+        }
+    }
+}

@@ -150,7 +150,7 @@ func desktopDigest(_ text: String) -> String {
 }
 
 enum DesktopPage: String, CaseIterable {
-    case overview, tickets, decisions, sessions, conversations, projects, providers, history, automation, diagnostics
+    case inbox, board, overview, tickets, decisions, sessions, conversations, projects, providers, history, automation, diagnostics
 }
 
 struct DesktopIdentity: Codable, Equatable {
@@ -1643,7 +1643,27 @@ struct DesktopConfirmation: Identifiable {
 
 @MainActor
 final class DesktopModel: ObservableObject {
-    @Published private(set) var state: J = .null
+    @Published private(set) var state: J = .null {
+        didSet { workspaceIndex = WorkspaceIndex(state) }
+    }
+    private(set) var workspaceIndex = WorkspaceIndex(.null)
+    @Published private(set) var workspaceProjectID = ""
+    @Published var workspaceSearchRequested = false
+    @Published var creatingTicket = false
+
+    var visibleProjectID: String {
+        switch page {
+        case .inbox, .board: return workspaceProjectID
+        case .overview: return ""
+        default: return projectID
+        }
+    }
+
+    var workspaceTickets: [WorkspaceTicket] {
+        workspaceProjectID.isEmpty ? workspaceIndex.tickets
+            : workspaceIndex.tickets.filter { $0.project.id == workspaceProjectID }
+    }
+
     @Published private(set) var busy = false
     @Published private(set) var refreshing = false
     @Published private(set) var page = DesktopPage.overview
@@ -1734,6 +1754,8 @@ final class DesktopModel: ObservableObject {
     }
 
     private func invalidateConnection() {
+        creatingTicket = false
+        workspaceSearchRequested = false
         generation = UUID()
         refreshTask?.cancel()
         mutationTask?.cancel()
@@ -1773,6 +1795,9 @@ final class DesktopModel: ObservableObject {
         promotion = .null
         ticketHasEdits = false
         page = .overview
+        workspaceProjectID = ""
+        creatingTicket = false
+        workspaceSearchRequested = false
         state = .null
         projectID = ""
         taskID = ""
@@ -1817,7 +1842,7 @@ final class DesktopModel: ObservableObject {
                     }
                 }
                 guard !Task.isCancelled, !self.busy else { return }
-                try self.apply(snapshot)
+                try self.apply(snapshot, selectInitial: activation == nil)
                 if let activation {
                     let origin = self.binding
                     do {
@@ -1837,7 +1862,7 @@ final class DesktopModel: ObservableObject {
         }
     }
 
-    private func apply(_ snapshot: J) throws {
+    private func apply(_ snapshot: J, selectInitial: Bool) throws {
         if let previous = Int64(state["revision"].text), let current = Int64(snapshot["revision"].text),
            current < previous { throw DesktopError.changed }
         let first = state.isNull
@@ -1847,7 +1872,18 @@ final class DesktopModel: ObservableObject {
         draftIdentity = nil
         problem = nil
         state = snapshot
-        if first { projectID = state["projects"].items.first?.id ?? "" }
+        if first {
+            page = .inbox
+            if selectInitial && activation == nil && message.isEmpty {
+                let tickets = workspaceIndex.tickets
+                let initial = tickets.first { $0.lane == .attention } ?? tickets.first { $0.lane == .running } ?? tickets.first
+                taskID = initial?.id ?? ""
+                if taskID.isEmpty && state["projects"].items.count == 1 { projectID = state["projects"].items[0].id }
+            }
+        }
+        if !workspaceProjectID.isEmpty && state.row("projects", workspaceProjectID).isNull {
+            workspaceProjectID = ""
+        }
         if !projectID.isEmpty && project.isNull { projectID = "" }
         if !taskID.isEmpty && task.isNull { taskID = "" }
         if !session.isNull {
@@ -1859,7 +1895,7 @@ final class DesktopModel: ObservableObject {
         if staleTarget {
             clearTarget()
             if !hasDraft {
-                page = .overview
+                page = .inbox
                 taskID = ""
                 sessionID = ""
             }
@@ -1908,7 +1944,32 @@ final class DesktopModel: ObservableObject {
             return
         }
         clearTarget()
+        if (page == .inbox || page == .board) && !workspaceProjectID.isEmpty && projectID != workspaceProjectID {
+            projectID = workspaceProjectID
+        }
         self.page = page
+    }
+
+    // Browsing a ticket binds its actual project without narrowing an all-project list.
+    func filterWorkspace(_ project: String) {
+        let destination: DesktopPage = page == .board ? .board : .inbox
+        guard canLeave(destination), !ticketHasEdits,
+              project.isEmpty || !state.row("projects", project).isNull else { return }
+        let selected = !task.isNull && (project.isEmpty || task["project_id"].text == project)
+        select(destination, project: selected ? projectID : project, task: selected ? taskID : "", session: "")
+        workspaceProjectID = project
+    }
+
+    func newTicket() {
+        guard canLeave(.tickets), !hasDraft else {
+            showError("Finish your draft or discard the pending import in Tickets first.")
+            return
+        }
+        let projects = state["projects"].items
+        guard !projects.isEmpty else { navigate(.projects); return }
+        let project = projects.count == 1 ? projects[0].id : visibleProjectID
+        creatingTicket = true
+        select(.tickets, project: project, task: "", session: "")
     }
 
     func navigate(_ page: DesktopPage, target: J) {
@@ -1952,6 +2013,10 @@ final class DesktopModel: ObservableObject {
                 && (task.isEmpty || active["task_id"].text == task)))) else {
             showError("This selection is no longer available in the current snapshot. Refresh and choose it again.")
             return
+        }
+        if page == .board || (page == .inbox && !workspaceProjectID.isEmpty) {
+            guard canLeave(page), !ticketHasEdits else { return }
+            workspaceProjectID = project
         }
         select(page, project: project, task: task, session: session)
         if !session.isEmpty && active.isNull {
