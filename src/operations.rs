@@ -7686,7 +7686,7 @@ fn codex_observation_account(
     if installed_version != supported {
         return Err(format!(
             "LLMRelay cannot check the local account for {installed_version}. Run codex login status in Terminal to check your account. This release can check {supported} and {}.",
-            providers::codex::STRUCTURED_WRITER_VERSION
+            providers::codex::STRUCTURED_VERSIONS.join(", ")
         ));
     }
     providers::codex::inspect_observation_account(scope, installed_version)
@@ -7715,11 +7715,23 @@ impl Application {
         let installation = providers::inspect_installation(provider).map_err(|error| {
             format!("{name} was not found or its version could not be read ({error:#}). Install it or fix PATH, then preview again.")
         });
+        let package_issue = installation
+            .as_ref()
+            .ok()
+            .filter(|cli| cli.provider == crate::domain::Provider::Codex)
+            .and_then(|cli| {
+                providers::codex::require_structured_package(
+                    &cli.executable.canonical_path,
+                    &cli.executable_version,
+                )
+                .err()
+            })
+            .map(|error| error.to_string());
         let account = match (&installation, provider) {
             (Err(reason), _) => Err(reason.clone()),
             (Ok(installation), crate::domain::Provider::Codex)
-                if installation.executable_version
-                    == providers::codex::STRUCTURED_WRITER_VERSION =>
+                if providers::codex::STRUCTURED_VERSIONS
+                    .contains(&installation.executable_version.as_str()) =>
             {
                 providers::codex::inspect_structured_writer_account(
                     scope,
@@ -7767,6 +7779,7 @@ impl Application {
         crate::store::ProviderLocalInspection {
             provider,
             installation,
+            package_issue,
             account,
             #[cfg(test)]
             policy,

@@ -1,5 +1,5 @@
 //! Standalone bridge diagnostic. Never publishes project qualification.
-use super::{evidence, field, live_turn, MODEL, TRIP_TRANSPORT, VERSION};
+use super::{evidence, field, live_turn, StructuredRelease, MODEL, TRIP_TRANSPORT};
 use crate::{
     config::atomic_write_mode,
     domain::{Provider, RoleKind},
@@ -38,6 +38,7 @@ async fn receive(listener: &UnixListener, credential: &str) -> Result<(UnixStrea
 }
 
 struct Fixture<'a> {
+    release: StructuredRelease,
     root: &'a Path,
     cwd: &'a Path,
     socket: &'a Path,
@@ -57,7 +58,14 @@ impl Fixture<'_> {
             &["context", "exec_command"]
         };
         let listener = UnixListener::bind(self.socket)?;
-        let driver = live_turn(self.root, self.cwd, self.socket, &credential, resume);
+        let driver = live_turn(
+            self.release,
+            self.root,
+            self.cwd,
+            self.socket,
+            &credential,
+            resume,
+        );
         tokio::pin!(driver);
         let mut events = Vec::<Value>::new();
         let mut identified = false;
@@ -217,6 +225,8 @@ async fn pair(root: &Path, result: &mut Value) -> Result<()> {
     fs::create_dir_all(&cwd)?;
     let challenge = cwd.join("functional-challenge.txt");
     let fixture = Fixture {
+        release: StructuredRelease::parse(field(result, "version")?)
+            .context("Unknown probe version")?,
         root,
         cwd: &cwd,
         socket: &socket,
@@ -259,7 +269,9 @@ async fn explorer_pair() -> Result<()> {
         "Use a fresh directory under the project .local folder"
     );
     fs::DirBuilder::new().mode(0o700).create(&root)?;
-    let mut result = json!({"success":false,"role":"explorer","model":MODEL,"version":VERSION,
+    let version = std::env::var("LLMRELAY_CODEX_TRIP_PAIR_VERSION")
+        .unwrap_or_else(|_| super::ORIGINAL_BRIDGE_VERSION.into());
+    let mut result = json!({"success":false,"role":"explorer","model":MODEL,"version":version,
         "bridge_pid":std::process::id(),"first":{"events":[]},"recall":{"events":[]}});
     let outcome = pair(&root, &mut result).await;
     result["success"] = outcome.is_ok().into();

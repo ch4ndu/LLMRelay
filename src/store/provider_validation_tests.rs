@@ -46,6 +46,7 @@ pub(crate) fn inspection(
     };
     ProviderLocalInspection {
         provider,
+        package_issue: None,
         installation: Ok(ProviderInstallation {
             provider,
             executable: ExecutableFingerprint {
@@ -297,6 +298,7 @@ fn writer_inspection_checks_the_installed_version_without_contacting_a_model() {
     let bundles = BundleSet::embedded();
     for (provider, version, expected) in [
         (Provider::Codex, "codex-cli 0.177.1", Some("0.162.1")),
+        (Provider::Codex, "codex-cli 0.178.0-beta.1", Some("0.178.0")),
         (Provider::Claude, "2.1.346 (Claude Code)", None),
         (Provider::Claude, "2.1.347 (Claude Code)", None),
         (Provider::Claude, "2.1.348 (Claude Code)", Some("2.1.347")),
@@ -427,8 +429,7 @@ fn agy_trip_preview_allows_other_profiles_and_checks_effort_separately() {
 fn structured_writer_preview_separates_version_account_and_profile() {
     let bundles = BundleSet::embedded();
     let mut local = inspection(&bundles, Provider::Codex, Some("chatgpt:fixture"));
-    local.installation.as_mut().unwrap().executable_version =
-        crate::providers::codex::STRUCTURED_WRITER_VERSION.into();
+    local.installation.as_mut().unwrap().executable_version = "codex-cli 0.177.4".into();
     let selection = ProviderValidationSelection {
         provider: Provider::Codex,
         model: "gpt-6.3-astra".into(),
@@ -449,7 +450,27 @@ fn structured_writer_preview_separates_version_account_and_profile() {
     let signed_in = preview(local.clone());
     assert_eq!(signed_in.model_calls_required, 0);
     assert!(signed_in.installations[0].ready);
-    let versions = ["codex-cli 0.162.1", "codex-cli 0.177.4"];
+    #[cfg(target_os = "macos")]
+    {
+        let mut incomplete = local.clone();
+        let issue = "Incomplete Codex package";
+        incomplete.package_issue = Some(issue.into());
+        let blocked = preview(incomplete);
+        let cli = &blocked.installations[0];
+        assert!(cli.ready);
+        assert_eq!(
+            cli.authentication,
+            signed_in.installations[0].authentication
+        );
+        assert_eq!(cli.trip_unavailable_reason.as_deref(), Some(issue));
+        assert_eq!(cli.writer_unavailable_reason.as_deref(), Some(issue));
+        assert_eq!(blocked.model_calls_required, 0);
+    }
+    let versions = [
+        "codex-cli 0.162.1",
+        "codex-cli 0.177.4",
+        "codex-cli 0.178.0",
+    ];
     assert_eq!(signed_in.installations[0].trip_supported_versions, versions);
     assert_eq!(
         signed_in.installations[0].writer_supported_versions,

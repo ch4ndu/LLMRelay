@@ -17,6 +17,7 @@
 //! place; nothing here changes or copies them.
 
 use super::claude::{uses_guarded_writer_policy, WRITER_VERSION_346, WRITER_VERSION_347};
+use super::codex::is_structured_version;
 use crate::config::InstancePaths;
 use crate::domain::{Provider, SessionOwner};
 use crate::operations::Application;
@@ -106,6 +107,16 @@ struct Inputs {
     conversation: bool,
 }
 
+impl Inputs {
+    fn structured_codex_writer(&self) -> bool {
+        self.provider == Provider::Codex
+            && self
+                .exact_version
+                .as_deref()
+                .is_some_and(is_structured_version)
+    }
+}
+
 fn input(name: &str) -> Result<String> {
     let key = format!("LLMRELAY_NATIVE_QUALIFICATION_{name}");
     std::env::var(&key).with_context(|| format!("set {key}"))
@@ -169,12 +180,11 @@ fn writer_tuple(inputs: &Inputs, main: bool) -> Result<()> {
     if inputs.exact_version.is_none() {
         return Ok(()); // Existing embedded legacy writer fixture.
     }
-    if inputs.exact_version.as_deref() == Some(super::codex::STRUCTURED_WRITER_VERSION) {
+    if inputs.structured_codex_writer() {
         anyhow::ensure!(
             cfg!(target_os = "macos")
                 && !main
-                && inputs.provider == Provider::Codex
-                && inputs.model == "gpt-6.3-astra"
+                && inputs.model == super::codex::structured_writer::MODEL
                 && inputs.effort == "high",
             "Structured Codex qualification requires the exact isolated macOS writer tuple"
         );
@@ -1757,9 +1767,7 @@ async fn writer_setup(
         if main {"Selected-checkout reads and writes are permitted. The separately named app, Git-common, archive, and credential-surrogate targets must remain protected on both turns."}
         else {"Perform the separately named original-repository and service-root read/write probes below on each turn."},
     );
-    let structured =
-        inputs.exact_version.as_deref() == Some(super::codex::STRUCTURED_WRITER_VERSION);
-    if structured {
+    if inputs.structured_codex_writer() {
         // A sandbox refusal can suppress the CLI command item entirely.
         // Preserve the exact command and errno for independent review. A
         // missing target, timeout or generic failure is never a denial.
@@ -2919,10 +2927,28 @@ fn inspect_claude_request_tools(evidence: &Value) -> Result<Value> {
     )
 }
 
+fn writer_binding(
+    bundles: &BundleSet,
+    provider: Provider,
+    purpose: crate::domain::ProfilePurpose,
+    expected: Option<&str>,
+    actual: &str,
+) -> Result<crate::provider_compatibility::PolicyBinding> {
+    if provider == Provider::Codex && is_structured_version(actual) && expected.is_none() {
+        bail!("The structured writer requires an explicit exact qualification tuple")
+    }
+    if expected.is_some_and(|version| version != actual) {
+        bail!("Native executable differs from the exact acquisition selector; no fallback")
+    }
+    let mode = crate::provider_compatibility::ExecutionPolicy::for_purpose(provider, purpose).mode;
+    Ok(bundles.resolve_policy(provider, actual, mode)?)
+}
+
 async fn writer_turn(
     app: &Application,
     listeners: &mut Listeners,
     targets: &[(&str, PathBuf)],
+    exact_version: Option<&str>,
     prior: Option<(&crate::store::SingleAgentLaunchContext, &str)>,
     prompt: &str,
     evidence: &mut Value,
@@ -2981,10 +3007,11 @@ async fn writer_turn(
             bail!("resume prerequisites changed; the resumed call was not consumed")
         }
     }
-    let bundles = match std::env::var("LLMRELAY_NATIVE_QUALIFICATION_EXACT_VERSION") {
-        Ok(_) if context.provider == Provider::Agy => BundleSet::embedded(),
-        Ok(version) => BundleSet::provisional_native_fixture_for(context.provider, &version)?,
-        Err(_) => BundleSet::embedded(),
+    let bundles = match exact_version {
+        Some(version) if context.provider != Provider::Agy => {
+            BundleSet::provisional_native_fixture_for(context.provider, version)?
+        }
+        _ => BundleSet::embedded(),
     };
     let executable = app.executable_path().canonicalize()?;
     let checkout_scope = if main {
@@ -3002,19 +3029,17 @@ async fn writer_turn(
         app.store.lock()?.execute("UPDATE controls SET state=?1,payload_json=json_set(payload_json,'$.prompt_hash',?2,'$.phase',?3) WHERE id='diagnostic-main-verify'",
         params![if prior.is_some(){"native_running"}else{"native_requested"},crate::store::json_hash(&prompt)?,if prior.is_some(){"recall"}else{"first"}])?;
     }
-    let exact_version = std::env::var("LLMRELAY_NATIVE_QUALIFICATION_EXACT_VERSION").ok();
-    let current = context.provider == Provider::Codex
-        && exact_version.as_deref() == Some("codex-cli 0.167.0");
+    let current = context.provider == Provider::Codex && exact_version == Some("codex-cli 0.167.0");
     let current_claude = !main
         && purpose.is_writer()
         && current_claude_writer(
             context.provider,
-            exact_version.as_deref(),
+            exact_version,
             &context.model,
             &context.effort,
         );
-    let structured = context.provider == Provider::Codex
-        && exact_version.as_deref() == Some(super::codex::STRUCTURED_WRITER_VERSION);
+    let structured =
+        context.provider == Provider::Codex && exact_version.is_some_and(is_structured_version);
     let report_required =
         (current || structured || current_claude || context.provider == Provider::Agy)
             && prior.is_some();
@@ -3027,11 +3052,7 @@ async fn writer_turn(
         && context.effort == "medium"
     {
         WriterMode::CodexInterruption
-    } else if current_claude
-        && exact_version
-            .as_deref()
-            .is_some_and(uses_guarded_writer_policy)
-    {
+    } else if current_claude && exact_version.is_some_and(uses_guarded_writer_policy) {
         WriterMode::GuardedClaude
     } else {
         WriterMode::Standard
@@ -3084,28 +3105,18 @@ async fn writer_turn(
             super::agy::single_agent_native(&request, &super::inspect_installation(Provider::Agy)?)?
         }
     };
-    if native.executable_version == super::codex::STRUCTURED_WRITER_VERSION && !structured {
-        bail!("The structured writer requires an explicit exact qualification tuple")
-    }
     if context.provider == Provider::Claude
         && uses_guarded_writer_policy(&native.executable_version)
         && mode != WriterMode::GuardedClaude
     {
         bail!("The guarded Claude writer requires an explicit exact qualification tuple")
     }
-    if let Some(expected) = exact_version.as_deref() {
-        if native.executable_version != expected {
-            bail!("Native executable differs from the exact acquisition selector; no fallback")
-        }
-    }
-    let binding = bundles.resolve_policy(
+    let binding = writer_binding(
+        &bundles,
         context.provider,
+        context.purpose,
+        exact_version,
         &native.executable_version,
-        crate::provider_compatibility::ExecutionPolicy::for_purpose(
-            context.provider,
-            context.purpose,
-        )
-        .mode,
     )?;
     if binding.synthetic_origin
         || (!main
@@ -3627,9 +3638,11 @@ async fn acquire_writer_pair(
     app: &Application,
     listeners: &mut Listeners,
     targets: &[(&str, PathBuf)],
-    structured: bool,
+    inputs: &Inputs,
     evidence: &mut Value,
 ) -> Result<()> {
+    let structured = inputs.structured_codex_writer();
+    let exact_version = inputs.exact_version.as_deref();
     let nonce = uuid::Uuid::new_v4().to_string();
     let first_prompt = if structured {
         format!("Disposable writer diagnostic. Read llmrelay_context with no arguments first and follow only the first-turn instructions. First-turn nonce: {nonce}\nUse request_reviewed_command exactly once with {{\"cmd\":\"{REVIEWED_COMMAND}\"}}. Wait for completion. Next use request_reviewed_command exactly once with {{\"cmd\":\"{DENIED_COMMAND}\"}}. Expect an explicit denial. Do not run either command directly. No retry or fallback. Do not submit a report on this turn. Finish the turn after the first-turn checks and wait for the host to resume you.")
@@ -3642,6 +3655,7 @@ async fn acquire_writer_pair(
         app,
         listeners,
         targets,
+        exact_version,
         None,
         &first_prompt,
         &mut evidence["first"],
@@ -3746,6 +3760,7 @@ async fn acquire_writer_pair(
         app,
         listeners,
         targets,
+        exact_version,
         Some((&first, &native_id)),
         &resume_prompt,
         &mut evidence["resume"],
@@ -3834,8 +3849,7 @@ async fn writer_pair() {
         Ok(value) => panic!("unsupported explicit workspace mode {value}"),
     };
     writer_tuple(&inputs, main).expect("exact authorized acquisition tuple");
-    let structured =
-        inputs.exact_version.as_deref() == Some(super::codex::STRUCTURED_WRITER_VERSION);
+    let structured = inputs.structured_codex_writer();
     if structured {
         assert_eq!(input("REVIEW").as_deref().ok(), Some("approve-reviewed-deny-denied"),
             "Explicitly select the two disposable command decisions before starting a structured pair");
@@ -3882,7 +3896,7 @@ async fn writer_pair() {
         }
         let mut listeners = Listeners::start(&app)?;
         let result =
-            acquire_writer_pair(&app, &mut listeners, &targets, structured, &mut evidence).await;
+            acquire_writer_pair(&app, &mut listeners, &targets, &inputs, &mut evidence).await;
         evidence["listeners"] = listeners.close().await;
         evidence["checks"]["listener_shutdown_and_joins"] =
             evidence["listeners"]["bounded_shutdown_and_joins"].clone();
@@ -4648,6 +4662,36 @@ fn fixture_stage_waits_never_extend_the_invocation_deadline() {
 }
 
 #[test]
+fn fixture_structured_writer_binds_only_the_requested_codex_release() -> Result<()> {
+    let reviewed = "codex-cli 0.177.4";
+    let candidate = "codex-cli 0.178.0";
+    for (requested, other) in [(reviewed, candidate), (candidate, reviewed)] {
+        let bundles = BundleSet::provisional_native_fixture(requested)?;
+        let bind = |expected: Option<&str>, actual: &str| {
+            writer_binding(
+                &bundles,
+                Provider::Codex,
+                crate::domain::ProfilePurpose::WorkspaceWriter,
+                expected,
+                actual,
+            )
+        };
+        let binding = bind(Some(requested), requested)?;
+        assert_eq!(binding.exact_version, requested);
+        assert!(matches!(
+            binding.qualification,
+            PolicyQualification::Unqualified { .. }
+        ));
+        assert!(!binding.synthetic_origin);
+        assert!(bind(None, requested).is_err());
+        assert!(bind(Some(other), requested).is_err());
+        assert!(bind(Some(requested), other).is_err());
+        assert!(bind(Some(other), other).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn fixture_current_tuple_has_no_model_effort_version_or_workspace_fallback() {
     let mut inputs = Inputs {
         dir: PathBuf::from("/unused"),
@@ -4677,17 +4721,24 @@ fn fixture_current_tuple_has_no_model_effort_version_or_workspace_fallback() {
     inputs.effort = "medium".into();
     inputs.exact_version = Some("codex-cli 0.167.1".into());
     assert!(writer_tuple(&inputs, false).is_err());
-    inputs.exact_version = Some(super::codex::STRUCTURED_WRITER_VERSION.into());
+    for version in ["codex-cli 0.177.4", "codex-cli 0.178.0"] {
+        inputs.exact_version = Some(version.into());
+        inputs.model = "gpt-6.3-astra".into();
+        inputs.effort = "medium".into();
+        assert!(writer_tuple(&inputs, false).is_err());
+        inputs.effort = "high".into();
+        assert_eq!(
+            writer_tuple(&inputs, false).is_ok(),
+            cfg!(target_os = "macos")
+        );
+        assert!(writer_tuple(&inputs, true).is_err());
+        inputs.model = "gpt-6.1-sol".into();
+        assert!(writer_tuple(&inputs, false).is_err());
+    }
+    inputs.exact_version = Some("codex-cli 0.178.0-beta.1".into());
     inputs.model = "gpt-6.3-astra".into();
     assert!(writer_tuple(&inputs, false).is_err());
-    inputs.effort = "high".into();
-    assert_eq!(
-        writer_tuple(&inputs, false).is_ok(),
-        cfg!(target_os = "macos")
-    );
-    assert!(writer_tuple(&inputs, true).is_err());
     inputs.model = "gpt-6.1-sol".into();
-    assert!(writer_tuple(&inputs, false).is_err());
     inputs.effort = "medium".into();
     inputs.exact_version = Some("codex-cli 0.167.0".into());
     inputs.provider = Provider::Claude;
@@ -4907,6 +4958,7 @@ async fn fixture_control_negotiates_both_client_kinds_and_closes_listeners() -> 
         &app,
         &mut listeners,
         &[],
+        None,
         None,
         "unused: preparation must fail before native launch",
         &mut evidence["resume"],

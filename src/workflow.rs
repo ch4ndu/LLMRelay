@@ -11872,6 +11872,9 @@ fn validated_profile_capability(
     if let Some(reason) = binding.native_calls_disabled_reason() {
         bail!("{reason}")
     }
+    if native.policy_binding_hash != binding.effective_hash {
+        bail!("The writer contract changed since the probe. Verify the profile again before activation.")
+    }
     Ok((capability_key, proof))
 }
 

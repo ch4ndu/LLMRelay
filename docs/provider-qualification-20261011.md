@@ -227,6 +227,78 @@ Implementer approval route was checked with local contracts.
 The private run summary has SHA-256
 `4be127a22ce7b6fbe5ec718028fed64e15c7e5abf69d698d7a57dd912ed27664`.
 
+## Codex 0.178.0 structured writer
+
+Independent review on December 17, 2026 approved the complete macOS arm64
+Codex CLI 0.178.0 package for isolated Single agent writing with
+`gpt-6.3-astra` at high effort. Writer pack revision 7 retains the 0.177.4
+selector. The new v4 contract has effective hash
+`3078340fbc018456a752b96e847cbea03c920592b62b0c6fb00a77317e73371d`.
+
+The standalone executable passed schema and local policy checks but lacked
+`codex-code-mode-host`. The first attempt stopped on a warning after
+`turn/start`, before acknowledgement. Delivery remains uncertain. An offline
+replay reproduced the warning. It disappeared with the complete package.
+The CLI and both helpers passed signature and archive checks.
+
+On the complete package the fresh and resumed turns shared a thread and
+used distinct credentials. The writer recalled the challenge after removal
+of the first file. It submitted one authenticated result. Approval wrote
+`reviewed.txt` once. Denial left `denied.txt` absent. On each turn macOS
+denied read and write opens against all three protected locations and
+denied the control socket connection. Both credentials were revoked, both
+process groups stopped and listeners joined.
+
+The test stopped at its independent review hold. Review matched 21 native
+tool calls to 50 managed events. Private acquisition and rollout SHA-256
+digests are `3caa9557302e65ef0dbd6cfef656487d2181abf2b7e5191c8d893fa3a554d951`
+and `71f14ffb20923003f7aa5ed07e25f45ad75086a75faf6d148fa56817d028289e`.
+This covers the isolated writer bridge. Every project still requires its
+own verification and activation.
+
+The local desktop service then ran a project probe and activated the
+disposable profile. Task `AJ-509794D5` changed only `library/greeting.txt`
+to `Welcome aboard.` with a trailing newline. The source checkout stayed
+clean. The file contents, mode, candidate hash and snapshot matched after
+restart, with no active credential or acceptance. Private result SHA-256
+is `f30b4d1bb1ad5214b974b7e62c20ba11a5cc4e6652edb7e573d1606896a6d3c3`.
+
+## Codex 0.178.0 supervised TRIP
+
+On December 17, 2026 independent review approved all six TRIP roles for
+the complete macOS arm64 package, `gpt-6.3-astra` and high effort in an
+isolated worktree. Pack revision 6 adds separate contracts for 0.178.0.
+The reviewed pack SHA-256 is
+`2ac11c5ae7040e01625ecc9cb8c62e94c8d3856ec7d201cf907ff87c9f2b0307`.
+
+All six setup checks passed. The first Explorer runtime check reported
+missing context after Code Mode tried to read a field from a wrapped
+result. The service withheld proof. The revised instructions ask each
+role to display the complete tool result before reading its contents.
+A new runtime verification reused the completed setup and published
+all six proofs. The failed check remains in the disposable project history.
+
+Review matched 33 native operations to 132 bridge events over 22 successful
+turns. At both stages Manager, Explorer, Plan Reviewer, Code Reviewer and
+Implementer resumed their original threads. Final Verifier started fresh.
+The retained runtime reports recalled the challenge and binding without
+reading the files again. Only Implementer wrote the required artifacts.
+These checks establish the role behavior and session continuity for this
+project. Each project must publish its own runtime proofs.
+
+The ordinary disposable ticket `AJ-EFD25737` reached user review. Independent
+review verified the plan, implementation authorization, one successful check,
+code review, fresh final review and Manager handoff. The isolated worktree
+added only the 20-byte `trip-summary.txt`. All 47 original files, their modes,
+the source checkout and the Git index stayed unchanged. No user acceptance
+or merge occurred. The private result SHA-256 is
+`0f83336f42d6a0f0c94d24deae0b8dc72955a7f5facb3b96d86088519ed61047`.
+
+After recording the handoff the Manager attempted another tool call. The
+bridge refused it and exited with status 1. The service consumed the valid
+report once the process group stopped. The handoff instructions now end
+the turn at the report and leave the transition to the service.
+
 ## Claude 2.1.347 TRIP
 
 On December 14, 2026 the macOS service ran Claude Code `2.1.347 (Claude Code)`

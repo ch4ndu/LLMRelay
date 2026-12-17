@@ -12,11 +12,12 @@ Local account checks now cover Claude Code 2.1.351 and AGY 1.5.32. AGY also
 supports Gemini usage checks. Keep each new version out of the runtime packs
 until its TRIP roles and Single agent writer have separate live evidence.
 
-The isolated Codex 0.178.0 candidate passed the local policy checks against
-0.177.4. Nine schemas changed. Review found a new spend-limit error, an
-optional resume revision and two metadata description changes. The next step
-is a version-specific candidate build that preserves 0.177.4 support, followed
-by live qualification. See [candidate checks](BUILDING.md#check-a-codex-candidate-locally).
+Codex 0.178.0 passed independent review for [isolated writing](provider-qualification-20261011.md#codex-01780-structured-writer)
+and [six TRIP roles](provider-qualification-20261011.md#codex-01780-supervised-trip)
+on macOS. The 0.177.4 contracts remain available. Use the complete package
+for [local upgrade checks](BUILDING.md#check-a-codex-candidate-locally).
+After upgrading the installed CLI, verify the affected project profiles
+and check the native app with the new installation.
 
 ## Active qualification update — October 15, 2026
 

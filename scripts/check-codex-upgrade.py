@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,8 +26,79 @@ DynamicToolCallParams DynamicToolCallResponse CommandExecutionRequestApprovalPar
 FileChangeRequestApprovalParams PermissionsRequestApprovalParams
 """.split()
 
+# Each release has a distinct contract ID. The policy and evidence format
+# identify which releases can serve as structured writer baselines.
+STRUCTURED_WRITER = {
+    "mode": "single_agent_writer",
+    "contract_revision": "codex-single-agent-writer-v4",
+    "authority": "workspace_write",
+    "session_contract": "retained",
+    "launch_revision": "llmrelay-codex-single-agent-launch-v4",
+    "native_policy_revision": "codex-single-agent-writer-v4",
+    "credential_revision": "llmrelay-single-agent-credential-v1",
+    "evidence_revision": "llmrelay-single-agent-proof-v1",
+    "required_evidence": ["exact_native_policy", "structured_writer_session",
+                          "local_credential", "single_agent_capability_proof"],
+}
 
-def schemas(binary, directory, expected):
+
+def unique_index(rows, key):
+    index = {}
+    for row in rows:
+        value = row[key]
+        if not isinstance(value, str) or not value.strip() or value in index:
+            raise ValueError(f"Missing or duplicate {key}")
+        index[value] = row
+    return index
+
+
+def qualified_writer(contract):
+    reference = contract["qualification"].get("evidence_reference")
+    if not isinstance(reference, str) or not reference.strip():
+        return False
+    return contract == {
+        **STRUCTURED_WRITER,
+        "contract_id": contract["contract_id"],
+        "qualification": {"state": "qualified", "evidence_reference": reference},
+    }
+
+
+def require_reviewed_baseline(version):
+    try:
+        pack = json.loads((ROOT / "resources/provider-compatibility/single-agent-codex.json").read_text())
+        if type(pack["schema"]) is not int or pack["schema"] != 1 or pack["provider"] != "codex":
+            raise ValueError("Expected a schema 1 Codex policy pack")
+        for key in ("pack_id", "pack_revision"):
+            if not isinstance(pack[key], str) or not pack[key].strip():
+                raise ValueError(f"Missing {key}")
+        selectors = pack["selectors"]
+        unique_index(selectors, "predicate_id")
+        unique_index((c for row in selectors for c in row["contracts"]), "contract_id")
+        baseline = unique_index(selectors, "exact_version").get(version)
+        if baseline and re.fullmatch(r"codex-cli [0-9]+\.[0-9]+\.[0-9]+", version):
+            contracts = baseline["contracts"]
+            if len(contracts) == 1 and qualified_writer(contracts[0]):
+                return
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise SystemExit(f"Invalid Codex writer policy pack. {error}") from error
+    raise SystemExit("The baseline CLI must match a qualified structured Codex writer release.")
+
+
+def check_macos_package(binary, version):
+    # A standalone CLI can generate schemas but fail when a turn starts.
+    # Only enforce the sibling layout verified for these macOS releases.
+    if sys.platform != "darwin" or version not in ("codex-cli 0.177.4", "codex-cli 0.178.0"):
+        return
+    for name in ("codex-code-mode-host", "codex-exec-server"):
+        helper = binary.with_name(name)
+        if not helper.is_file() or not os.access(helper, os.X_OK):
+            raise SystemExit(
+                f"Incomplete macOS package for {version}. Missing or non-executable helper {helper}. "
+                "Use bin/codex from the complete matching macOS package and keep its helpers alongside it."
+            )
+
+
+def schemas(binary, directory, expected=None):
     directory.mkdir()
     (directory / 'tmp').mkdir()
     env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(directory),
@@ -37,8 +109,11 @@ def schemas(binary, directory, expected):
                                        text=True, timeout=45).strip()
 
     version = cli("--version")
-    if version != "codex-cli " + expected:
+    if expected is None:
+        require_reviewed_baseline(version)
+    elif version != "codex-cli " + expected:
         raise SystemExit(f"Unexpected version for {binary}. Expected codex-cli {expected}.")
+    check_macos_package(binary, version)
     print(f"{directory.name}: {version}", flush=True)
     output = directory / "schemas"
     cli("app-server", "generate-json-schema", "--experimental", "--out", str(output))
@@ -86,16 +161,11 @@ def main():
     args = parser.parse_args()
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.version):
         parser.error("Use a stable X.Y.Z version.")
-    pack = json.loads((ROOT / "resources/provider-compatibility/single-agent-codex.json").read_text())
-    reviewed = [row["exact_version"].removeprefix("codex-cli ") for row in pack["selectors"]
-                if any(c["contract_id"] == "codex-structured-single-agent-writer" for c in row["contracts"])]
-    if len(reviewed) != 1:
-        parser.error("Expected one reviewed structured writer baseline.")
     candidate = args.candidate.resolve(strict=True)
     scratch = ROOT / ".local"
     scratch.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=scratch) as temp:
-        before = schemas(args.baseline.resolve(strict=True), Path(temp) / "baseline", reviewed[0])
+        before = schemas(args.baseline.resolve(strict=True), Path(temp) / "baseline")
         after = schemas(candidate, Path(temp) / "candidate", args.version)
     changes = {key: list(changed_fields(before[key], after[key])) for key in before}
     changed = [key for key in changes if changes[key]]

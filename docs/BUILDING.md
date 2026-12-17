@@ -6,21 +6,51 @@ These instructions are for contributors and anyone building a local package. To 
 
 ## Check a Codex candidate locally
 
-Use a trusted candidate executable in a separate directory. Keep the reviewed
-CLI installed while comparing versions. For example, run this on an Apple
-Silicon Mac with a Homebrew installation and Python 3.9 or newer.
+Extract the complete, verified Codex package to a separate directory.
+Keep the reviewed CLI installed while comparing versions. On macOS,
+0.177.4 and 0.178.0 need both `codex-code-mode-host` and
+`codex-exec-server` beside the executable. The standalone binary can
+generate schemas even when it cannot start a managed turn. On an Apple
+Silicon Mac with Homebrew and Python 3.9 or newer, run the following.
 
 ```sh
 python3 scripts/check-codex-upgrade.py --baseline /opt/homebrew/bin/codex \
-  --candidate /path/to/uninstalled/codex --version 0.178.0
+  --candidate /path/to/codex-package/bin/codex --version 0.178.0
 ```
 
 The script checks exact versions, reports changed fields in app-server
 schemas, replays protocol events and tests local read and write permissions.
+It uses the baseline executable's reported version to select a qualified
+structured writer contract. The order of selectors in the pack is immaterial.
 It requests no model turns. Any schema change, including a description edit,
 produces a nonzero exit even when the replay and policy tests pass. Review
 the reported JSON paths before live qualification. Running this check leaves
 the supported versions unchanged.
+
+### Build the isolated Codex qualification host
+
+For a new structured writer, set `QUALIFICATION_VERSION` in
+`src/providers/codex.rs` to the exact CLI string under review. Leave the
+released versions and both runtime packs unchanged. After building the
+dashboard, prepare the host in its own output directory.
+
+```sh
+cargo build --locked --release --bin llmrelay --features codex-qualification \
+  --target-dir .local/codex-qualification
+```
+
+The feature lets the bridge recognize the candidate during isolated testing.
+The writer fixture requires an exact
+CLI version such as `codex-cli 0.178.0` and the corresponding executable on
+its private PATH. Its provisional contract cannot activate a project. The
+separate Explorer fixture accepts the full version in
+`LLMRELAY_CODEX_TRIP_PAIR_VERSION`. Both live fixtures use model quota.
+
+When promoting a reviewed release, add its exact version to
+`STRUCTURED_VERSIONS`, clear `QUALIFICATION_VERSION` and add separate selectors for the workflows with
+reviewed evidence. Keep existing selector IDs and contract IDs stable.
+Changing an existing contract requires fresh project proof. A new sibling
+selector leaves that proof intact.
 
 ## Requirements and verification
 

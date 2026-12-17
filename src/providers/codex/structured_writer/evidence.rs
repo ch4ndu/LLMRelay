@@ -1,5 +1,5 @@
 //! Replay the bridge's functional probe events at report time and again at publication.
-use super::{field, MODEL, TRIP_TRANSPORT as TRANSPORT, VERSION};
+use super::{field, MODEL, TRIP_TRANSPORT as TRANSPORT};
 use crate::domain::{same_process_start, ProcessIdentity, RoleKind, RoleResultReport};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection};
@@ -8,12 +8,17 @@ use std::path::Path;
 
 pub(crate) fn verify_runtime(
     db: &Connection,
+    version: &str,
     session: &str,
     generation: &str,
     role: RoleKind,
     report: &RoleResultReport,
     workspace: &Path,
 ) -> Result<()> {
+    ensure!(
+        crate::providers::codex::is_structured_version(version),
+        "Unknown Codex probe version"
+    );
     let retained = role != RoleKind::FinalReviewer;
     // Recovery anchors identify the wrapper. The bridge sends hooks and its own
     // identity survives a resume in the previous epoch's execution boundary.
@@ -28,15 +33,22 @@ pub(crate) fn verify_runtime(
              FROM sessions s LEFT JOIN resume_invocations r ON r.session_id=s.id AND r.resume_ordinal=1
              WHERE s.id=?1 AND s.role_generation_id=?2 AND s.provider='codex'
                AND s.validation_cell='trip_runtime_probe' AND s.status IN ('running','exited')
-               AND s.executable_version=?3 AND json_extract(s.launch_config_json,'$.security_policy.transport')=?4
+               AND s.executable_version=?3 AND json_extract(s.launch_config_json,'$.executable_version')=?3
+               AND json_extract(s.capability_identity_json,'$.executable_version')=?3
+               AND json_extract(s.launch_config_json,'$.security_policy.transport')=?4
                AND json_extract(s.launch_config_json,'$.role')=?5 AND s.resume_count=?6
                AND ((?6=0 AND r.id IS NULL) OR (?6=1 AND r.state IN ('running','exited')
+                  AND r.capability_key=s.capability_key AND r.capability_identity_json=s.capability_identity_json
+                  AND json_extract(r.launch_config_json,'$.provider')='codex'
+                  AND json_extract(r.launch_config_json,'$.executable_version')=?3
+                  AND json_extract(r.launch_config_json,'$.security_policy.transport')=?4
+                  AND json_extract(r.launch_config_json,'$.role')=?5
                   AND r.transcript_epoch=s.transcript_epoch AND r.prior_transcript_epoch!=s.transcript_epoch
                   AND r.process_identity_json=s.process_identity_json
                   AND json_extract(r.prior_exit_json,'$.process_group_quiescent')=1
                   AND r.hook_event_boundary_rowid>s.initial_hook_event_boundary_rowid
                   AND r.prior_recovery_anchor_json IS NOT NULL))",
-            params![session,generation,VERSION,TRANSPORT,role.to_string(),retained],
+            params![session,generation,version,TRANSPORT,role.to_string(),retained],
             |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
         ).context("Codex verification lacks the bound worker invocation")?;
     let current: ProcessIdentity = serde_json::from_str(&current)?;
@@ -293,23 +305,26 @@ mod tests {
         let process = |pid| {
             json!({"pid":pid,"process_group_id":pid,"native_start_marker":"start","observed_started_at":"now"}).to_string()
         };
-        let launch = json!({"security_policy":{"transport":TRANSPORT},"role":"explorer"});
+        let version = "codex-cli 0.177.4";
+        let launch = json!({"provider":"codex","executable_version":version,"security_policy":{"transport":TRANSPORT},"role":"explorer"});
         db.execute(
             "CREATE TABLE sessions AS SELECT 's' id,'g' role_generation_id,'codex' provider,
             'trip_runtime_probe' validation_cell, ?1 executable_version,?2 launch_config_json,
+            'first-key' capability_key, json_object('executable_version',?1) capability_identity_json,
             'native' native_session_id,'running' status,0 initial_hook_event_boundary_rowid,
             1 resume_count,'second' transcript_epoch,?3 process_identity_json",
-            params![VERSION, launch.to_string(), process(42)],
+            params![version, launch.to_string(), process(42)],
         )?;
         db.execute("CREATE TABLE workflow_execution_boundaries AS SELECT 's' session_id,'g' role_generation_id,
             'first' transcript_epoch,'started' kind,?1 process_identity_json", [process(41)])?;
         db.execute_batch(r#"CREATE TABLE resume_invocations AS SELECT 'r' id,'s' session_id,1 resume_ordinal,
+            launch_config_json, capability_key, capability_identity_json,
             'running' state,'second' transcript_epoch,'first' prior_transcript_epoch,process_identity_json,
             '{"process_group_quiescent":true}' prior_exit_json,'{}' prior_recovery_anchor_json,
             7 hook_event_boundary_rowid FROM sessions;
             CREATE TABLE hook_events(session_id,role_generation_id,provider,native_session_id,provenance_state,
                 event_name,payload_json,peer_pid,peer_process_group_id,peer_start_marker);"#)?;
-        let check = || verify_runtime(&db, "s", "g", RoleKind::Explorer, &report, &cwd);
+        let check = || verify_runtime(&db, version, "s", "g", RoleKind::Explorer, &report, &cwd);
         for (pid, tools) in [
             (41, &["context", "exec_command"][..]),
             (42, &["report_functional"][..]),
@@ -344,6 +359,23 @@ mod tests {
             }
             event("Stop", "", Value::Null)?;
         }
+        check()?;
+        let other = "codex-cli 0.178.0";
+        assert!(verify_runtime(&db, other, "s", "g", RoleKind::Explorer, &report, &cwd).is_err());
+        db.execute("UPDATE sessions SET executable_version=?1", [other])?;
+        assert!(verify_runtime(&db, other, "s", "g", RoleKind::Explorer, &report, &cwd).is_err());
+        db.execute("UPDATE sessions SET executable_version=?1", [version])?;
+        db.execute("UPDATE resume_invocations SET launch_config_json=json_set(launch_config_json,'$.executable_version',?1)", [other])?;
+        assert!(check().is_err());
+        db.execute(
+            "UPDATE resume_invocations SET launch_config_json=?1, capability_key='other-key'",
+            [launch.to_string()],
+        )?;
+        assert!(check().is_err());
+        db.execute(
+            "UPDATE resume_invocations SET capability_key='first-key'",
+            [],
+        )?;
         check()?;
         db.execute(
             "UPDATE resume_invocations SET hook_event_boundary_rowid=6",

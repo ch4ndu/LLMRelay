@@ -603,20 +603,34 @@ impl BundleSet {
             anyhow::bail!("No provisional predicate for this exact native version")
         }
         let mut bundles = Self::embedded();
-        if provider == Provider::Claude
-            || version == crate::providers::codex::STRUCTURED_WRITER_VERSION
-        {
+        if provider == Provider::Claude || crate::providers::codex::is_structured_version(version) {
             let policy = if provider == Provider::Claude {
                 &mut bundles.claude_policy
             } else {
                 &mut bundles.codex_policy
             };
             let mut pack: serde_json::Value = serde_json::from_str(policy)?;
+            let candidate = provider == Provider::Codex
+                && Some(version) == crate::providers::codex::QUALIFICATION_VERSION;
+            let template = if candidate {
+                crate::providers::codex::ORIGINAL_BRIDGE_VERSION
+            } else {
+                version
+            };
             let mut selector = pack["selectors"]
                 .as_array()
-                .and_then(|selectors| selectors.iter().find(|s| s["exact_version"] == version))
+                .and_then(|selectors| selectors.iter().find(|s| s["exact_version"] == template))
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("Missing exact {provider} writer selector"))?;
+            if candidate {
+                selector["exact_version"] = version.into();
+                selector["predicate_id"] = version.replace(' ', "-").into();
+                selector["contracts"][0]["contract_id"] = format!(
+                    "codex-structured-single-agent-writer-{}",
+                    version.trim_start_matches("codex-cli ")
+                )
+                .into();
+            }
             selector["contracts"][0]["qualification"] = serde_json::json!({"state":"unqualified","reason":"Test-only acquisition; independent native evidence review required"});
             pack["selectors"] = serde_json::json!([selector]);
             *policy = serde_json::to_string(&pack)?;
@@ -1055,7 +1069,7 @@ fn validate_policy_pack(pack: &PolicyPack, provider: Provider) -> Result<(), ()>
             return Err(());
         }
         let structured_writer = provider == Provider::Codex
-            && selector.exact_version == crate::providers::codex::STRUCTURED_WRITER_VERSION;
+            && crate::providers::codex::is_structured_version(&selector.exact_version);
         let mut modes = BTreeSet::new();
         for contract in &selector.contracts {
             let (authority, session, launch, native, credential, evidence, required) =
@@ -1116,8 +1130,7 @@ type CompiledPolicy = (
 );
 
 fn exact_policy(provider: Provider, version: &str, mode: PolicyMode) -> Result<CompiledPolicy, ()> {
-    if provider == Provider::Codex && version == crate::providers::codex::STRUCTURED_WRITER_VERSION
-    {
+    if provider == Provider::Codex && crate::providers::codex::is_structured_version(version) {
         if mode != PolicyMode::SingleAgentWriter {
             return Err(());
         }
@@ -1379,7 +1392,7 @@ fn validate_compiled(
             )
         }
         Provider::Codex
-            if selector.exact_version == crate::providers::codex::STRUCTURED_WRITER_VERSION =>
+            if crate::providers::codex::is_structured_version(&selector.exact_version) =>
         {
             if contract.contract_revision != "codex-stdio-trip-v1" {
                 return Err(());
@@ -1455,6 +1468,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn structured_codex_versions_coexist_without_sharing_authority() {
+        const ORIGINAL: &str = "codex-cli 0.177.4";
+        const NEXT: &str = "codex-cli 0.178.0";
+        let combined = BundleSet::embedded();
+        let mut release = combined.clone();
+        // Reconstruct the prior packs without the new sibling selectors.
+        for bytes in [&mut release.codex, &mut release.codex_policy] {
+            let mut pack: serde_json::Value = serde_json::from_str(bytes).unwrap();
+            pack["selectors"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|s| s["exact_version"] != NEXT);
+            *bytes = pack.to_string();
+        }
+        let writer = |bundles: &BundleSet, version: &str| {
+            bundles.resolve_policy(Provider::Codex, version, PolicyMode::SingleAgentWriter)
+        };
+        assert!(writer(&release, NEXT).is_err());
+        let fixture = BundleSet::provisional_native_fixture(NEXT).unwrap();
+        let pending = writer(&fixture, NEXT).unwrap();
+        assert!(pending.native_calls_disabled_reason().is_some());
+        let qualified = writer(&combined, NEXT).unwrap();
+        assert_eq!(
+            qualified.effective_hash,
+            "3078340fbc018456a752b96e847cbea03c920592b62b0c6fb00a77317e73371d"
+        );
+        assert_eq!(qualified.effective_hash, pending.effective_hash);
+        assert!(qualified.native_calls_disabled_reason().is_none());
+        assert_eq!(
+            writer(&combined, ORIGINAL).unwrap().effective_hash,
+            writer(&release, ORIGINAL).unwrap().effective_hash
+        );
+        assert_ne!(
+            writer(&combined, ORIGINAL).unwrap().effective_hash,
+            qualified.effective_hash
+        );
+        for role in [
+            RoleKind::Manager,
+            RoleKind::Explorer,
+            RoleKind::PlanReviewer,
+            RoleKind::Implementer,
+            RoleKind::CodeReviewer,
+            RoleKind::FinalReviewer,
+        ] {
+            assert!(release.resolve(Provider::Codex, NEXT, role).is_err());
+            let before = release.resolve(Provider::Codex, ORIGINAL, role).unwrap();
+            let after = combined.resolve(Provider::Codex, ORIGINAL, role).unwrap();
+            let sibling = combined.resolve(Provider::Codex, NEXT, role).unwrap();
+            assert_eq!(before.effective_hash, after.effective_hash);
+            assert_ne!(after.effective_hash, sibling.effective_hash);
+            assert_eq!(sibling.session_class, after.session_class);
+        }
+        for versions in [
+            combined.trip_supported_versions(Provider::Codex),
+            combined.writer_supported_versions(Provider::Codex),
+        ] {
+            assert!(versions.iter().any(|v| v == ORIGINAL));
+            assert!(versions.iter().any(|v| v == NEXT));
+        }
+        assert!(writer(&combined, "codex-cli 0.178.0-beta.1").is_err());
+    }
+
+    #[test]
     fn agy_writer_releases_match_independently_reviewed_policies() {
         let bundles = BundleSet::embedded();
         for (version, reviewed_hash) in [
@@ -1499,7 +1575,7 @@ mod tests {
 
     #[test]
     fn structured_codex_separates_trip_from_the_reviewed_single_agent_writer() {
-        let version = crate::providers::codex::STRUCTURED_WRITER_VERSION;
+        let version = "codex-cli 0.177.4";
         let release = BundleSet::embedded();
         let fixture = BundleSet::provisional_native_fixture(version).unwrap();
         let writer = |bundles: &BundleSet| {
@@ -1557,7 +1633,7 @@ mod tests {
                 .admission_policy(Provider::Codex, PolicyMode::SingleAgentWriter)
                 .unwrap()
                 .exact_version,
-            version
+            "codex-cli 0.178.0"
         );
         let mut altered: serde_json::Value = serde_json::from_str(&fixture.codex_policy).unwrap();
         altered["selectors"][0]["contracts"][0]["required_evidence"][1] = "hook_trust".into();

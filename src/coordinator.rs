@@ -4672,6 +4672,10 @@ fn advance_checks(
         }
     }
 }
+// The service consumes the bound report once the Manager reaches a safe
+// boundary. A second request after that report would violate the role contract.
+const MANAGER_HANDOFF: &str = "Inspect the approved final review, exact candidate and check results. Submit handoff_ready once as your last action and end the turn. The service moves the task to user review. Do not propose a transition.";
+
 fn advance_handoff(
     app: &Application,
     attempt: &Attempt,
@@ -4718,7 +4722,7 @@ fn advance_handoff(
                     "attempt_id":attempt.id,
                     "phase":attempt.phase,
                     "candidate_hash":attempt.candidate_hash,
-                    "coordination_contract":"inspect the exact final-review request and checks, report handoff_ready, then propose human_review"
+                    "coordination_contract":MANAGER_HANDOFF
                 }),
             )?;
             let (launch, resumed) = dispatch_or_resume_manager(app, &attempt.id, &prompt)?;
@@ -4747,7 +4751,7 @@ fn advance_handoff(
                 app,
                 attempt,
                 &format!(
-                    "Final review approved. Read context and report handoff_ready using this exact approved tuple: {final_review}. Inspect the exact candidate and checks before proposing phase human_review."
+                    "Final review approved. Read context and use this exact approved tuple: {final_review}. {MANAGER_HANDOFF}"
                 ),
                 false,
             )?;

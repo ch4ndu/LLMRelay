@@ -35,6 +35,9 @@ projects. **Check AGY status** checks sign-in and Gemini quota separately.
 If account checks succeed but the installed version has no reviewed runtime,
 you can save the profile and use a reviewed version for project verification.
 Repeating login or folder trust cannot add support for a new CLI version.
+If Codex reports an incomplete installation, install the complete matching
+macOS package and run **Local inspection** again. A standalone executable
+can pass sign-in checks while missing the helpers needed to start a task.
 See [local inspection](PROJECT_SETUP.md#providers-local-inspection) for coverage.
 
 ## Start here when something needs attention

@@ -20112,7 +20112,8 @@ fn coordinator_waits_for_reviewed_parallel_lane_admission_and_preserves_default_
         &format!(
             "SELECT COUNT(*) FROM guidance_messages
          WHERE role_generation_id='{owner_generation}'
-           AND body LIKE '%Final review approved%'",
+           AND body LIKE '%Final review approved%handoff_ready once as your last action%'
+           AND body NOT LIKE '%proposing phase human_review%'",
             owner_generation = resumed_handoff_manager.role_generation_id
         ),
         1,
@@ -40533,6 +40534,12 @@ fn single_agent_fixture(name: &str) -> (Fixture, PathBuf) {
 }
 
 fn single_agent_bundles() -> agenticjira::provider_compatibility::BundleSet {
+    single_agent_bundles_with_codex(include_str!(
+        "../resources/provider-compatibility/single-agent-codex.json"
+    ))
+}
+
+fn single_agent_bundles_with_codex(codex: &str) -> agenticjira::provider_compatibility::BundleSet {
     let qualify = |manifest: &str| {
         let mut pack: serde_json::Value = serde_json::from_str(manifest).unwrap();
         for selector in pack["selectors"].as_array_mut().unwrap() {
@@ -40551,9 +40558,7 @@ fn single_agent_bundles() -> agenticjira::provider_compatibility::BundleSet {
         pack.to_string()
     };
     agenticjira::provider_compatibility::BundleSet::embedded().with_policy_packs_for_tests(
-        &qualify(include_str!(
-            "../resources/provider-compatibility/single-agent-codex.json"
-        )),
+        &qualify(codex),
         &qualify(include_str!(
             "../resources/provider-compatibility/single-agent-claude.json"
         )),
@@ -45297,6 +45302,24 @@ fn single_agent_writer_reverification_preserves_activation_until_replaced() {
     assert!(activate("too-early").is_err());
     assert_eq!(active(), original);
     prove_single_agent_admission(&fixture, &setup.project_id, &pending.entity_id);
+    // A newly qualified policy for the same CLI cannot activate a prior proof.
+    let changed = include_str!("../resources/provider-compatibility/single-agent-codex.json")
+        .replace("codex-cli-0.162.1", "changed-writer-predicate");
+    let updated = fixture
+        .store
+        .clone()
+        .with_synthetic_bundles_for_tests(single_agent_bundles_with_codex(&changed))
+        .unwrap();
+    let command = serde_json::from_value(serde_json::json!({
+        "kind":"activate_profile_admission","operation_id":"activate-changed-policy",
+        "project_id":setup.project_id,"admission_id":pending.entity_id
+    }))
+    .unwrap();
+    let failed = workflow::execute_workflow_command(&updated, &command).unwrap_err();
+    assert!(
+        failed.to_string().contains("writer contract changed"),
+        "{failed:#}"
+    );
     assert_eq!(active(), original);
     assert_eq!(activate("activate-new").unwrap().state, "activated");
     assert_eq!(active(), pending.entity_id);

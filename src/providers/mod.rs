@@ -70,7 +70,7 @@ impl PreparedLaunch {
             return crate::store::json_hash(&prompt);
         }
         if self.config.provider == Provider::Codex
-            && self.config.executable_version == codex::STRUCTURED_WRITER_VERSION
+            && codex::is_structured_version(&self.config.executable_version)
         {
             if self.config.argv != self.arguments
                 || self.arguments.first().map(String::as_str) != Some(CODEX_TRIP_BRIDGE)
@@ -196,11 +196,11 @@ pub(crate) fn require_trip_selection(
     effort: &str,
 ) -> Result<()> {
     match provider {
-        Provider::Codex if version == codex::STRUCTURED_WRITER_VERSION => {
+        Provider::Codex if codex::is_structured_version(version) => {
             if model != codex::structured_writer::MODEL || effort != "high" {
                 bail!(
                     "Codex CLI {} TRIP roles require {} at high effort in an isolated worktree",
-                    codex::structured_writer_release(),
+                    version.trim_start_matches("codex-cli "),
                     codex::structured_writer::MODEL
                 )
             }
@@ -233,14 +233,14 @@ pub(crate) fn require_writer_selection(
     effort: &str,
 ) -> Result<()> {
     match provider {
-        Provider::Codex if version == codex::STRUCTURED_WRITER_VERSION => {
+        Provider::Codex if codex::is_structured_version(version) => {
             if !cfg!(target_os = "macos")
                 || model != codex::structured_writer::MODEL
                 || effort != "high"
             {
                 bail!(
                     "Codex {} requires macOS, {} and high effort in an isolated worktree.",
-                    codex::structured_writer_release(),
+                    version.trim_start_matches("codex-cli "),
                     codex::structured_writer::MODEL
                 )
             }
@@ -1011,11 +1011,11 @@ pub(crate) fn bind_checkout_launch(
         bail!("Claude Code 2.1.347 requires a task with an isolated worktree.")
     }
     if config.provider == Provider::Codex
-        && config.executable_version == codex::STRUCTURED_WRITER_VERSION
+        && codex::is_structured_version(&config.executable_version)
     {
         bail!(
             "Codex CLI {} requires a task with an isolated worktree.",
-            codex::structured_writer_release()
+            config.executable_version.trim_start_matches("codex-cli ")
         )
     }
     if config.cwd.canonicalize()?.to_str() != scope["root"].as_str() {
@@ -1467,7 +1467,7 @@ fn assemble_single_agent_launch(
         }
     }
     let structured = request.provider == Provider::Codex
-        && identity.executable_version == codex::STRUCTURED_WRITER_VERSION;
+        && codex::is_structured_version(&identity.executable_version);
     let mut arguments = native.arguments;
     if structured {
         if binding.exact_version != identity.executable_version
@@ -1483,7 +1483,10 @@ fn assemble_single_agent_launch(
             [
                 CODEX_WRITER_BRIDGE.to_owned(),
                 "--".to_owned(),
-                serde_json::to_string(&identity.executable)?,
+                codex::structured_writer::bridge_executable(
+                    &identity.executable_version,
+                    &identity.executable,
+                )?,
                 request.native_session_id.unwrap_or_default().to_owned(),
             ],
         );

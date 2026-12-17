@@ -323,7 +323,8 @@ for a provider hold. Release the hold only after the failed process exits.
 A changed CLI version needs fresh checks. For [Single agent writing](provider-qualification-20261011.md#claude-21347-single-agent-writer)
 on 2.1.347, probe and activate the writer profile separately.
 
-For [Codex CLI 0.177.4](provider-qualification-20261011.md#codex-01774-supervised-trip),
+For Codex CLI [0.177.4](provider-qualification-20261011.md#codex-01774-supervised-trip)
+or [0.178.0](provider-qualification-20261011.md#codex-01780-supervised-trip),
 sign in through the normal Codex CLI. Use **gpt-6.3-astra** at **high**
 effort in an isolated worktree on macOS. Run **Local inspection** first.
 
@@ -334,7 +335,8 @@ effort in an isolated worktree on macOS. Run **Local inspection** first.
 
 Both workflows use a view-only terminal. Review one-time command requests
 in **Sessions**. Main checkout and interactive Codex TRIP sessions remain
-unavailable for this version.
+unavailable for both versions. After a CLI change, verify the new version
+before running the affected roles.
 
 AGY 1.5.25, [1.5.30](provider-qualification-20261011.md#antigravity-1530-single-agent-writer) and [1.5.31](provider-qualification-20261011.md#antigravity-1531-single-agent-writer) support isolated writing with `gemini-4-neon-high` at high effort.
 

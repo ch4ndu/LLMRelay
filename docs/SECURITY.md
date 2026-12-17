@@ -332,16 +332,19 @@ Codex 0.162.1 launches and resumes with `--no-daemon`, with daemon auto-start an
 
 Interactive launches use standalone `--no-daemon` execution and do not attach to a shared app-server; a shared control socket may be present. Observation exec still requires its absence. The updated local MCP coverage identity invalidates historical TRIP and Single agent proofs; it does not establish live standalone coexistence or native enforcement.
 
-The [Codex CLI 0.177.4 adapter](provider-qualification-20261011.md#codex-01774-supervised-trip)
-uses a dedicated local app server over standard input and output. LLMRelay
+The structured Codex adapter for [0.177.4](provider-qualification-20261011.md#codex-01774-supervised-trip)
+and [0.178.0](provider-qualification-20261011.md#codex-01780-supervised-trip) uses a dedicated local app server over standard input and output. LLMRelay
 keeps the role credential in the bridge. The CLI uses the existing personal
 ChatGPT sign-in and can load the user's regular global `~/.codex/AGENTS.md`.
 The adapter binds its digest to profile evidence, disables native hooks and
 subagents, and refuses unexpected instruction sources. Only the Single
 agent writer and the TRIP Implementer may edit the isolated worktree. The
 other five TRIP roles run read-only. Ordinary writer sessions can request
-one-time command review. Approved commands remain in that sandbox. This
-version cannot use saved approval rules or native privilege escalation.
+one-time command review. Approved commands remain in that sandbox. Neither
+release can use saved approval rules or native privilege escalation.
+The service checks that both package helpers are executable. It binds
+launch and resume to the CLI fingerprint and exact reported release.
+The package check does not authenticate the helper binaries.
 
 TRIP uses role-specific tools over private pipes. Setup and runtime probes
 have separate tool restrictions. LLMRelay checks the bridge process, role,

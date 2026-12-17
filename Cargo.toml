@@ -8,6 +8,10 @@ description = "LLMRelay local task and agent workflow host"
 build = "build.rs"
 default-run = "llmrelay"
 
+[features]
+# Build an isolated bridge for opt-in qualification. No candidate release packs.
+codex-qualification = []
+
 [[bin]]
 name = "llmrelay"
 path = "src/main.rs"

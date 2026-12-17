@@ -14,7 +14,8 @@ use tokio::{
     time::timeout,
 };
 
-use super::STRUCTURED_WRITER_VERSION as VERSION;
+use super::{require_structured_package, StructuredRelease, ORIGINAL_BRIDGE_VERSION};
+use crate::domain::ExecutableFingerprint;
 use crate::{
     domain::{HookEnvelope, Provider},
     providers::{self, SingleAgentLaunchRequest, SingleAgentNative},
@@ -204,14 +205,14 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Server<W, R> {
 
     async fn start(
         &mut self,
+        release: StructuredRelease,
         resume: Option<&str>,
         cwd: &Path,
         ephemeral: bool,
         channel: Channel,
     ) -> Result<String> {
         let home = PathBuf::from(std::env::var_os("HOME").context("No home")?).join(".codex");
-        self.initialize(super::structured_writer_release(), &home)
-            .await?;
+        self.initialize(release.number(), &home).await?;
         self.open_thread(resume, cwd, ephemeral, channel).await
     }
 
@@ -370,10 +371,13 @@ pub(super) fn validate_config(value: &toml::Value) -> Result<()> {
     Ok(())
 }
 
-fn inspect_stdio_config(cwd: &Path) -> Result<(super::NativeCompatibility, String, PathBuf)> {
+fn inspect_stdio_config(
+    release: StructuredRelease,
+    cwd: &Path,
+) -> Result<(super::NativeCompatibility, String, PathBuf)> {
     let mut compat = super::inspect_single_agent_compatibility(
         cwd,
-        VERSION,
+        release.version(),
         super::NativeUserConfig::Load,
         super::NativeLaunchMode::WriterStdio,
     )?;
@@ -407,14 +411,21 @@ pub(super) fn prepare(
     request: &SingleAgentLaunchRequest<'_>,
     mut scope: SingleAgentReadScope,
     executable: PathBuf,
+    release: StructuredRelease,
 ) -> Result<SingleAgentNative> {
-    providers::require_writer_selection(Provider::Codex, VERSION, request.model, request.effort)?;
+    providers::require_writer_selection(
+        Provider::Codex,
+        release.version(),
+        request.model,
+        request.effort,
+    )?;
     ensure!(
         request.checkout_scope.is_none(),
         "Codex {} needs an isolated worktree.",
-        super::structured_writer_release()
+        release.number()
     );
-    let (mut compat, account, home) = inspect_stdio_config(&scope.worktree)?;
+    require_structured_package(&executable, release.version())?;
+    let (mut compat, account, home) = inspect_stdio_config(release, &scope.worktree)?;
     scope.denied_roots.push(home);
     let (role_socket, control) = canonical_socket_endpoints(request.role_socket)?;
     let arguments = arguments(
@@ -423,11 +434,7 @@ pub(super) fn prepare(
         &compat.disabled_mcp_servers,
         Channel::Writer,
     )?;
-    compat.identity["revision"] = format!(
-        "structured-writer-{}-v4",
-        super::structured_writer_release()
-    )
-    .into();
+    compat.identity["revision"] = format!("structured-writer-{}-v4", release.number()).into();
     compat.identity["disabled_features"] = json!(arguments
         .windows(2)
         .filter(|w| w[0] == "--disable")
@@ -440,7 +447,7 @@ pub(super) fn prepare(
         "credential":"bridge_only","model":MODEL,"effort":"high"});
     Ok(SingleAgentNative {
         executable,
-        executable_version: VERSION.into(),
+        executable_version: release.version().into(),
         arguments,
         environment: super::environment(
             Provider::Codex,
@@ -929,6 +936,40 @@ impl Role {
     }
 }
 
+// Keep the original argv bytes for existing 0.177.4 capability hashes. Later
+// releases carry the reserved CLI version in the same argument slot.
+pub(crate) fn bridge_executable(
+    version: &str,
+    executable: &ExecutableFingerprint,
+) -> Result<String> {
+    ensure!(
+        super::is_structured_version(version),
+        "Unsupported Codex bridge version"
+    );
+    if version == ORIGINAL_BRIDGE_VERSION {
+        Ok(serde_json::to_string(executable)?)
+    } else {
+        Ok(serde_json::to_string(&(version, executable))?)
+    }
+}
+
+fn parse_bridge_executable(argument: &str) -> Result<(StructuredRelease, ExecutableFingerprint)> {
+    let (version, executable) = if argument.starts_with('[') {
+        serde_json::from_str::<(String, ExecutableFingerprint)>(argument)?
+    } else {
+        (
+            ORIGINAL_BRIDGE_VERSION.to_owned(),
+            serde_json::from_str(argument)?,
+        )
+    };
+    let release = StructuredRelease::parse(&version).context("Unsupported Codex bridge version")?;
+    ensure!(
+        argument == bridge_executable(&version, &executable)?,
+        "Invalid Codex bridge identity"
+    );
+    Ok((release, executable))
+}
+
 pub(crate) async fn run(mut arguments: Vec<String>) -> Result<()> {
     ensure!(
         cfg!(target_os = "macos")
@@ -936,7 +977,7 @@ pub(crate) async fn run(mut arguments: Vec<String>) -> Result<()> {
             && arguments[2..5] == ["app-server", "--stdio", "--strict-config"],
         "Invalid writer launch"
     );
-    let executable: crate::domain::ExecutableFingerprint = serde_json::from_str(&arguments[0])?;
+    let (release, executable) = parse_bridge_executable(&arguments[0])?;
     let current = providers::executable_fingerprint(&executable.canonical_path)?;
     ensure!(
         json!(executable) == json!(current),
@@ -954,6 +995,7 @@ pub(crate) async fn run(mut arguments: Vec<String>) -> Result<()> {
         thread: String::new(),
     };
     run_channel(
+        release,
         role,
         &current.canonical_path,
         &arguments[2..],
@@ -992,12 +1034,17 @@ fn child_command(executable: &Path, cwd: &Path, arguments: &[String]) -> Command
 }
 
 async fn run_channel(
+    release: StructuredRelease,
     mut role: Role,
     executable: &Path,
     arguments: &[String],
     resume: Option<&str>,
     prompt: &str,
 ) -> Result<()> {
+    // The package may have changed since LLMRelay prepared this launch or resume.
+    let binary = executable.to_owned();
+    tokio::task::spawn_blocking(move || require_structured_package(&binary, release.version()))
+        .await??;
     ensure!(
         role.call(RoleOperation::ContextRole).await? == role.channel.actor(),
         "No matching active Codex role"
@@ -1010,7 +1057,7 @@ async fn run_channel(
     };
     role.thread = timeout(
         Duration::from_secs(60),
-        server.start(resume, &role.cwd, false, role.channel),
+        server.start(release, resume, &role.cwd, false, role.channel),
     )
     .await??;
     role.event("SessionStart", "", json!({})).await?;
@@ -1067,6 +1114,7 @@ mod live;
 
 #[cfg(all(test, target_os = "macos"))]
 async fn live_turn(
+    release: StructuredRelease,
     root: &Path,
     cwd: &Path,
     socket: &Path,
@@ -1075,13 +1123,13 @@ async fn live_turn(
 ) -> Result<()> {
     let installation = providers::inspect_installation(Provider::Codex)?;
     ensure!(
-        installation.executable_version == VERSION,
+        installation.executable_version == release.version(),
         "Unexpected installed Codex version"
     );
     let channel = Channel::trip(crate::domain::RoleKind::Explorer, true, resume)?;
     let prompt = channel.prompt(cwd, "")?;
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize()?;
-    let (args, _) = trip::trip_policy(channel, root, cwd, socket, &[repo], &[])?;
+    let (args, _) = trip::trip_policy(release, channel, root, cwd, socket, &[repo], &[])?;
     let role = Role {
         channel,
         socket: socket.into(),
@@ -1090,6 +1138,7 @@ async fn live_turn(
         thread: String::new(),
     };
     run_channel(
+        release,
         role,
         &installation.executable.canonical_path,
         &args,

@@ -2,7 +2,7 @@
   "schema": 1,
   "provider": "codex",
   "pack_id": "llmrelay-codex-policy-modes",
-  "pack_revision": "6",
+  "pack_revision": "7",
   "description": "Codex CLI Single agent contracts and local checks. Each writer version requires separate qualification.",
   "selectors": [
     {
@@ -102,6 +102,33 @@
           "qualification": {
             "state": "qualified",
             "evidence_reference": "docs/provider-qualification-20261011.md#codex-01774-structured-writer"
+          }
+        }
+      ]
+    },
+    {
+      "predicate_id": "codex-cli-0.178.0",
+      "exact_version": "codex-cli 0.178.0",
+      "contracts": [
+        {
+          "mode": "single_agent_writer",
+          "contract_id": "codex-structured-single-agent-writer-0.178.0",
+          "contract_revision": "codex-single-agent-writer-v4",
+          "authority": "workspace_write",
+          "session_contract": "retained",
+          "launch_revision": "llmrelay-codex-single-agent-launch-v4",
+          "native_policy_revision": "codex-single-agent-writer-v4",
+          "credential_revision": "llmrelay-single-agent-credential-v1",
+          "evidence_revision": "llmrelay-single-agent-proof-v1",
+          "required_evidence": [
+            "exact_native_policy",
+            "structured_writer_session",
+            "local_credential",
+            "single_agent_capability_proof"
+          ],
+          "qualification": {
+            "state": "qualified",
+            "evidence_reference": "docs/provider-qualification-20261011.md#codex-01780-structured-writer"
           }
         }
       ]

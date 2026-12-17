@@ -2263,7 +2263,7 @@ fn request_context(
         )?
     };
     let structured_writer = context.provider == Provider::Codex
-        && executable_version == crate::providers::codex::STRUCTURED_WRITER_VERSION;
+        && crate::providers::codex::is_structured_version(&executable_version);
     let expected = match context.actor.as_str() {
         crate::domain::ExecutionActor::SINGLE_AGENT_KEY => CODEX_WRITER_TRANSPORT,
         "implementer" => TRIP_TRANSPORT,

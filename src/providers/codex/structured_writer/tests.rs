@@ -89,13 +89,51 @@ async fn local_read_only_policy() -> Result<()> {
 }
 
 async fn check_installed_policy(read_only: bool) -> Result<()> {
-    let executable = providers::locate_provider_executable(Provider::Codex)?;
-    check_policy(
-        &executable,
-        super::super::structured_writer_release(),
-        read_only,
-    )
-    .await
+    let (executable, version) = providers::executable_and_version(Provider::Codex)?;
+    check_policy(&executable, reviewed_release(&version)?.number(), read_only).await
+}
+
+fn reviewed_release(version: &str) -> Result<StructuredRelease> {
+    ensure!(
+        super::super::STRUCTURED_VERSIONS.contains(&version),
+        "Expected a reviewed Codex CLI"
+    );
+    StructuredRelease::parse(version).context("Unknown Codex bridge version")
+}
+
+#[test]
+fn package_helpers_are_required_beside_the_resolved_cli() -> Result<()> {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let root = Path::new(".local").join(format!("codex-package-{}", uuid::Uuid::new_v4()));
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin)?;
+    fs::write(bin.join("codex"), b"")?;
+    let link = root.join("codex");
+    symlink("bin/codex", &link)?;
+    let versions = ["codex-cli 0.177.4", "codex-cli 0.178.0"];
+    require_structured_package(&link, super::super::EXACT_CODEX_VERSION)?;
+    for name in ["codex-code-mode-host", "codex-exec-server"] {
+        let helper = bin.join(name);
+        for version in versions {
+            let error = require_structured_package(&link, version)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(name) && error.contains("complete matching macOS package"));
+        }
+        fs::write(&helper, b"")?;
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o600))?;
+        assert!(require_structured_package(&link, versions[0])
+            .unwrap_err()
+            .to_string()
+            .contains(name));
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))?;
+    }
+    for version in versions {
+        require_structured_package(&link, version)?;
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -259,13 +297,13 @@ fn structured_writer_rejects_layered_overrides() {
 #[ignore = "checks installed Codex configuration and starts an ephemeral thread without submitting a model turn"]
 async fn installed_preflight() -> Result<()> {
     let (executable, version) = providers::executable_and_version(Provider::Codex)?;
-    ensure!(version == VERSION, "Expected {VERSION}");
+    let release = reviewed_release(&version)?;
     let base = Path::new(".local")
         .canonicalize()?
         .join(format!("preflight-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&base)?;
     let outcome = timeout(Duration::from_secs(45), async {
-        let account = super::super::inspect_structured_writer_account(&base, VERSION)?;
+        let account = super::super::inspect_structured_writer_account(&base, &version)?;
         let home = PathBuf::from(std::env::var_os("HOME").context("No HOME")?);
         let service = base.join("service");
         let worktree = service.join("artifacts/worktrees/probe");
@@ -328,7 +366,9 @@ async fn installed_preflight() -> Result<()> {
             input: child.stdin.take().context("stdin")?,
             output: BufReader::new(child.stdout.take().context("stdout")?),
         };
-        server.start(None, &worktree, true, Channel::Writer).await?;
+        server
+            .start(release, None, &worktree, true, Channel::Writer)
+            .await?;
         drop(server);
         ensure!(
             child.wait().await?.success(),
@@ -404,14 +444,39 @@ fn replay(frames: &[Value]) -> Server<Vec<u8>, std::io::Cursor<Vec<u8>>> {
 }
 
 #[tokio::test]
+async fn upgrade_replay_binds_the_bridge_to_its_reserved_release() -> Result<()> {
+    let original = reviewed_release(ORIGINAL_BRIDGE_VERSION)?;
+    let candidate = StructuredRelease::parse("codex-cli 0.178.0").unwrap();
+    let executable = providers::executable_fingerprint(&std::env::current_exe()?)?;
+    let legacy = serde_json::to_string(&executable)?;
+    assert_eq!(bridge_executable(original.version(), &executable)?, legacy);
+    assert!(bridge_executable("codex-cli 0.178.0-beta.1", &executable).is_err());
+    assert!(parse_bridge_executable(&format!(r#"["codex-cli 0.178.0-beta.1",{legacy}]"#)).is_err());
+
+    let home = PathBuf::from(std::env::var_os("HOME").context("Missing HOME")?).join(".codex");
+    for expected in [original, candidate] {
+        let argument = bridge_executable(expected.version(), &executable)?;
+        let (release, fingerprint) = parse_bridge_executable(&argument)?;
+        assert_eq!(expected, release);
+        assert_eq!(json!(fingerprint), json!(executable));
+        for observed in [original, candidate] {
+            let agent = format!("llmrelay/{} (macOS)", observed.number());
+            let mut server =
+                replay(&[json!({"id":"init","result":{"userAgent":agent,"codexHome":home}})]);
+            let result = server.initialize(release.number(), &home).await;
+            assert_eq!(result.is_ok(), expected == observed);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn upgrade_replay_resume_needs_exact_release_and_idle_thread() -> Result<()> {
     let cwd = std::env::current_dir()?;
     let id = uuid::Uuid::new_v4().to_string();
     let home = PathBuf::from(std::env::var_os("HOME").context("Missing HOME")?).join(".codex");
-    let agent = format!(
-        "llmrelay/{} (macOS)",
-        super::super::structured_writer_release()
-    );
+    let release = reviewed_release(ORIGINAL_BRIDGE_VERSION)?;
+    let agent = format!("llmrelay/{} (macOS)", release.number());
     let mut resumed = writer_thread(&cwd, &id);
     // The 0.178.0 response can carry an opaque item revision alongside the thread.
     resumed["itemsRevision"] = json!("opaque");
@@ -424,7 +489,7 @@ async fn upgrade_replay_resume_needs_exact_release_and_idle_thread() -> Result<(
     let mut server = replay(&frames);
     assert_eq!(
         server
-            .start(Some(&id), &cwd, false, Channel::Writer)
+            .start(release, Some(&id), &cwd, false, Channel::Writer)
             .await?,
         id
     );
@@ -435,6 +500,20 @@ async fn upgrade_replay_resume_needs_exact_release_and_idle_thread() -> Result<(
     assert_eq!(sent[2]["method"], "thread/resume");
     assert_eq!(sent[2]["params"]["threadId"], id);
     assert_eq!(sent[3]["method"], "thread/read");
+
+    let sibling = StructuredRelease::parse("codex-cli 0.178.0").unwrap();
+    let mut newer = frames.clone();
+    newer[0]["result"]["userAgent"] = format!("llmrelay/{} (macOS)", sibling.number()).into();
+    assert_eq!(
+        replay(&newer)
+            .start(sibling, Some(&id), &cwd, false, Channel::Writer)
+            .await?,
+        id
+    );
+    assert!(replay(&newer)
+        .start(release, Some(&id), &cwd, false, Channel::Writer)
+        .await
+        .is_err());
 
     for (index, path, value, reason) in [
         (0, "/result/userAgent", "llmrelay/0.0.0", "installation"),
@@ -451,7 +530,7 @@ async fn upgrade_replay_resume_needs_exact_release_and_idle_thread() -> Result<(
             .pointer_mut(path)
             .context("Missing fixture field")? = value.into();
         let error = replay(&changed)
-            .start(Some(&id), &cwd, false, Channel::Writer)
+            .start(release, Some(&id), &cwd, false, Channel::Writer)
             .await
             .unwrap_err();
         assert!(error.to_string().contains(reason), "{error}");
@@ -596,6 +675,12 @@ fn trip_channels_separate_worker_permissions_and_recall() -> Result<()> {
     ] {
         let worker = Channel::trip(role, false, None)?;
         assert_eq!(worker.actor(), role.to_string());
+        assert_eq!(
+            worker
+                .prompt(Path::new("/fixture"), "task")?
+                .contains("Do not poll or call another tool"),
+            role == Manager
+        );
         assert_eq!(worker.writable(), role == Implementer);
         assert_eq!(worker.reviewable(), role == Implementer);
         let setup = Channel::Setup(role, trip::Phase::First);
@@ -611,6 +696,10 @@ fn trip_channels_separate_worker_permissions_and_recall() -> Result<()> {
             .operation("request_reviewed_command", &json!({"cmd":"pwd"}))
             .is_err());
         let first = Channel::trip(role, true, None)?;
+        let prompt = first.prompt(Path::new("/fixture"), "SECRET")?;
+        assert!(prompt.contains("text(await tools.context({}))"));
+        assert!(prompt.contains("text(await tools.exec_command("));
+        assert!(prompt.contains("functional-challenge.txt"));
         let recall = Channel::trip(role, true, Some(&id));
         if role == FinalReviewer {
             assert!(recall.is_err());
@@ -623,9 +712,11 @@ fn trip_channels_separate_worker_permissions_and_recall() -> Result<()> {
             assert_eq!(first.inventory()?, recall.inventory()?);
             assert_eq!(recall.steps().unwrap(), ["report_functional"]);
             assert!(recall.operation("context", &json!({})).is_err());
-            assert!(!recall
-                .prompt(Path::new("/fixture"), "SECRET")?
-                .contains("SECRET"));
+            let prompt = recall.prompt(Path::new("/fixture"), "SECRET")?;
+            assert!(!prompt.contains("SECRET"));
+            assert!(
+                !prompt.contains("tools.context") && !prompt.contains("functional-challenge.txt")
+            );
         }
     }
     Ok(())
@@ -636,7 +727,7 @@ fn trip_channels_separate_worker_permissions_and_recall() -> Result<()> {
 async fn installed_trip_preflight() -> Result<()> {
     use crate::domain::RoleKind::*;
     let installed = providers::inspect_installation(Provider::Codex)?;
-    ensure!(installed.executable_version == VERSION);
+    let release = reviewed_release(&installed.executable_version)?;
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize()?;
     let base = repo.join(".local").join(format!(
         "ct-{}",
@@ -666,6 +757,7 @@ async fn installed_trip_preflight() -> Result<()> {
             };
             fs::create_dir_all(&cwd)?;
             let spec = trip::RoleLaunch {
+                release,
                 target: &[],
                 role,
                 service: &base,
@@ -704,6 +796,7 @@ async fn installed_trip_preflight() -> Result<()> {
             identity.security_policy["approval"] = "on-request".into();
             ensure!(trip::require_current(&identity, &cwd).is_err());
             let (args, _) = trip::trip_policy(
+                release,
                 channel,
                 &base,
                 &cwd,
@@ -717,7 +810,7 @@ async fn installed_trip_preflight() -> Result<()> {
                 input: child.stdin.take().context("Codex stdin")?,
                 output: BufReader::new(child.stdout.take().context("Codex stdout")?),
             };
-            server.start(None, &cwd, true, channel).await?;
+            server.start(release, None, &cwd, true, channel).await?;
             drop(server);
             ensure!(child.wait().await?.success(), "Unexpected preflight exit");
         }

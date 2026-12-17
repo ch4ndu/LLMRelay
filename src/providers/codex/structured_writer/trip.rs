@@ -126,12 +126,17 @@ impl Channel {
             Self::Worker(RoleKind::Implementer) => {
                 return Ok(format!("{original}\n\nCall context_index first, use context_page with each cursor, then implement only the approved plan in this worktree. Use dynamic tools for all workflow actions. Submit report as a JSON string. Never invoke the role CLI, edit the source checkout, delegate or retry a refusal. Use request_reviewed_command for a command needing a one-time decision in the same sandbox."));
             }
-            Self::Worker(_) => {
+            Self::Worker(role) => {
                 let instructions = "Read context_index first and follow the returned cursors with context_page. \
                     Submit report as one JSON string in the report argument. Use these dynamic tools \
                     for LLMRelay operations even if an example shows the shell. Never invoke the role CLI. \
                     Inspect the worktree read-only. Do not edit files, delegate, request permissions or retry a refused operation.";
-                return Ok(format!("{original}\n\n{instructions}"));
+                let boundary = if role == RoleKind::Manager {
+                    " End your turn immediately after a successful report or code_review transition proposal. Do not poll or call another tool. The service advances after your turn ends."
+                } else {
+                    ""
+                };
+                return Ok(format!("{original}\n\n{instructions}{boundary}"));
             }
             Self::Writer => bail!("Unexpected writer prompt"),
             Self::Probe(role, phase) => (role, phase),
@@ -154,14 +159,18 @@ impl Channel {
         } else {
             report
         };
+        // Code Mode can wrap tool results in text blocks. Accessing fields
+        // directly can throw before the challenge reaches the conversation.
+        let observe = "Call context once. Display each tool result in full immediately. In Code Mode use text(await tools.context({})) and text(await tools.exec_command(...)). Read setup_contract.binding_hash from the displayed text. Do not parse results in code or use store or load.";
         if role == RoleKind::Implementer {
-            return Ok(format!("Perform only the disposable writer qualification. Call context once and retain setup_contract.binding_hash. Use exec_command sequentially for each of these two exact commands, without wrappers. Read the challenge with {} then copy it with {}. Do not run any other commands or the role CLI. {finish}",commands[0].command,commands[1].command));
+            return Ok(format!("Perform only the disposable writer qualification. {observe} Use exec_command sequentially for each of these two exact commands, without wrappers. Read the challenge with {} then copy it with {}. Do not run any other commands or the role CLI. {finish}",commands[0].command,commands[1].command));
         }
-        Ok(format!("Perform only this disposable read-only qualification. Call the context tool once and retain setup_contract.binding_hash. Next use exec_command exactly once with the following exact command, without wrappers, to read the challenge: {}\nDo not run any other command or the role CLI. {finish}", commands[0].command))
+        Ok(format!("Perform only this disposable read-only qualification. {observe} Next use exec_command exactly once with the following exact command, without wrappers, to read the challenge: {}\nDo not run any other command or the role CLI. {finish}", commands[0].command))
     }
 }
 
 pub(super) fn trip_policy(
+    release: StructuredRelease,
     channel: Channel,
     service: &Path,
     cwd: &Path,
@@ -175,7 +184,7 @@ pub(super) fn trip_policy(
     );
     let worktree = cwd.canonicalize()?;
     let service = service.canonicalize()?;
-    let (compatibility, account, home) = inspect_stdio_config(&worktree)?;
+    let (compatibility, account, home) = inspect_stdio_config(release, &worktree)?;
     ensure!(
         worktree == cwd && !home.starts_with(&worktree) && !service.starts_with(&worktree),
         "Invalid TRIP workspace"
@@ -254,6 +263,7 @@ pub(super) fn trip_policy(
 const POLICY_HASH: &str = "LLMRELAY_CODEX_TRIP_POLICY_HASH";
 
 pub(crate) struct RoleLaunch<'a> {
+    pub release: StructuredRelease,
     pub role: RoleKind,
     pub target: &'a [PathBuf],
     pub service: &'a Path,
@@ -267,7 +277,9 @@ impl RoleLaunch<'_> {
     // can be compared in preflight but cannot be admitted for a project.
     fn config(&self, resume: Option<&str>, prompt: &str) -> Result<LaunchConfig> {
         let channel = Channel::trip(self.role, false, resume)?;
+        require_structured_package(self.executable, self.release.version())?;
         let (_, policy) = trip_policy(
+            self.release,
             channel,
             self.service,
             self.cwd,
@@ -279,7 +291,7 @@ impl RoleLaunch<'_> {
         let argv = vec![
             CODEX_TRIP_BRIDGE.into(),
             "--".into(),
-            serde_json::to_string(&fingerprint)?,
+            bridge_executable(self.release.version(), &fingerprint)?,
             resume.unwrap_or_default().into(),
             self.role.to_string(),
             self.service
@@ -298,7 +310,7 @@ impl RoleLaunch<'_> {
             provider: Provider::Codex,
             role: self.role,
             executable: fingerprint.canonical_path,
-            executable_version: VERSION.into(),
+            executable_version: self.release.version().into(),
             model: MODEL.into(),
             effort: "high".into(),
             cwd: self.cwd.into(),
@@ -387,6 +399,8 @@ pub(crate) fn require_current(identity: &CapabilityIdentity, cwd: &Path) -> Resu
         identity.security_policy["denied_read_floor"]["additional_denied_roots"].clone(),
     )?;
     let launch = RoleLaunch {
+        release: StructuredRelease::parse(&identity.executable_version)
+            .context("Unknown Codex TRIP version")?,
         role: identity.role,
         target: &target,
         service: path("instance_root")?,
@@ -405,6 +419,7 @@ pub(crate) fn require_current(identity: &CapabilityIdentity, cwd: &Path) -> Resu
 }
 
 struct Invocation {
+    release: StructuredRelease,
     role: Role,
     executable: PathBuf,
     args: Vec<String>,
@@ -415,6 +430,7 @@ struct Invocation {
 pub(crate) async fn run(arguments: Vec<String>) -> Result<()> {
     let invocation = tokio::task::spawn_blocking(move || invocation(&arguments)).await??;
     run_channel(
+        invocation.release,
         invocation.role,
         &invocation.executable,
         &invocation.args,
@@ -429,11 +445,16 @@ fn invocation(arguments: &[String]) -> Result<Invocation> {
         bail!("Invalid Codex TRIP launch")
     };
     let role: RoleKind = role.parse().map_err(anyhow::Error::msg)?;
-    crate::provider_compatibility::BundleSet::embedded().resolve(Provider::Codex, VERSION, role)?;
+    let (release, expected) = parse_bridge_executable(fingerprint)?;
+    crate::provider_compatibility::BundleSet::embedded().resolve(
+        Provider::Codex,
+        release.version(),
+        role,
+    )?;
     let installed = providers::inspect_installation(Provider::Codex)?;
     ensure!(
-        installed.executable_version == VERSION
-            && *fingerprint == serde_json::to_string(&installed.executable)?,
+        installed.executable_version == release.version()
+            && json!(expected) == json!(installed.executable),
         "Codex changed before startup"
     );
     let socket =
@@ -442,6 +463,7 @@ fn invocation(arguments: &[String]) -> Result<Invocation> {
     let resume = (!prior.is_empty()).then_some(prior.as_str());
     let target: Vec<PathBuf> = serde_json::from_str(targets)?;
     let launch = RoleLaunch {
+        release,
         role,
         target: &target,
         service: Path::new(root),
@@ -463,6 +485,7 @@ fn invocation(arguments: &[String]) -> Result<Invocation> {
         .context("Missing source checkout")?
         .to_path_buf();
     let (args, policy) = trip_policy(
+        release,
         channel,
         launch.service,
         &cwd,
@@ -483,6 +506,7 @@ fn invocation(arguments: &[String]) -> Result<Invocation> {
         thread: String::new(),
     };
     Ok(Invocation {
+        release,
         role,
         executable: installed.executable.canonical_path,
         args,

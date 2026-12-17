@@ -12,10 +12,61 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 pub(crate) mod structured_writer;
-pub(crate) const STRUCTURED_WRITER_VERSION: &str = "codex-cli 0.177.4";
+// Compiled bridge support. The TRIP and writer packs independently authorize
+// each exact release. An isolated qualification build adds no account checks.
+pub(crate) const ORIGINAL_BRIDGE_VERSION: &str = "codex-cli 0.177.4";
+pub(crate) const STRUCTURED_VERSIONS: &[&str] = &[ORIGINAL_BRIDGE_VERSION, "codex-cli 0.178.0"];
+// Add only the exact release under live evaluation, then clear it on promotion.
+#[cfg(any(test, feature = "codex-qualification"))]
+pub(crate) const QUALIFICATION_VERSION: Option<&str> = None;
 
-pub(crate) fn structured_writer_release() -> &'static str {
-    STRUCTURED_WRITER_VERSION.trim_start_matches("codex-cli ")
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StructuredRelease(&'static str);
+
+impl StructuredRelease {
+    pub(crate) fn parse(version: &str) -> Option<Self> {
+        #[cfg(any(test, feature = "codex-qualification"))]
+        if let Some(candidate) = QUALIFICATION_VERSION.filter(|v| *v == version) {
+            return Some(Self(candidate));
+        }
+        STRUCTURED_VERSIONS
+            .iter()
+            .find(|&&v| v == version)
+            .copied()
+            .map(Self)
+    }
+
+    fn version(self) -> &'static str {
+        self.0
+    }
+
+    fn number(self) -> &'static str {
+        self.0.trim_start_matches("codex-cli ")
+    }
+}
+
+pub(crate) fn is_structured_version(version: &str) -> bool {
+    StructuredRelease::parse(version).is_some()
+}
+
+/// A standalone binary can report its version and sign-in but fail on turn/start.
+/// Resolve PATH symlinks before looking beside the CLI for package helpers.
+pub(crate) fn require_structured_package(executable: &Path, version: &str) -> Result<()> {
+    use nix::unistd::{access, AccessFlags};
+
+    if !cfg!(target_os = "macos") || !is_structured_version(version) {
+        return Ok(());
+    }
+    let binary = executable
+        .canonicalize()
+        .context("Cannot locate the Codex CLI. Check its installation and try again.")?;
+    for name in ["codex-code-mode-host", "codex-exec-server"] {
+        let helper = binary.with_file_name(name);
+        if !helper.is_file() || access(helper.as_path(), AccessFlags::X_OK).is_err() {
+            bail!("Incomplete installation of {version}. The {name} helper is missing or cannot run. Install the complete matching macOS package and run Local inspection again.")
+        }
+    }
+    Ok(())
 }
 
 pub const IMPLEMENTER_NATIVE_POLICY_STATUS: &str = "unknown_unattested";
@@ -171,7 +222,7 @@ pub(crate) fn prepare_with_bundles(
     };
     let contract_binding = bundles.resolve(Provider::Codex, &version, role)?;
     super::require_trip_selection(Provider::Codex, &version, model, effort)?;
-    if version == STRUCTURED_WRITER_VERSION {
+    if let Some(release) = StructuredRelease::parse(&version) {
         let root = assets
             .runner
             .ancestors()
@@ -179,6 +230,7 @@ pub(crate) fn prepare_with_bundles(
             .context("Missing service root")?
             .canonicalize()?;
         let spec = structured_writer::trip::RoleLaunch {
+            release,
             target: read_denials,
             role,
             service: &root,
@@ -462,8 +514,13 @@ pub(crate) fn single_agent_native(
     } else {
         super::executable_and_version(Provider::Codex)?
     };
-    if !synthetic && version == STRUCTURED_WRITER_VERSION {
-        return structured_writer::prepare(request, scope, executable);
+    if let Some(release) = StructuredRelease::parse(&version) {
+        request.bundles.resolve_policy(
+            Provider::Codex,
+            &version,
+            crate::provider_compatibility::PolicyMode::SingleAgentWriter,
+        )?;
+        return structured_writer::prepare(request, scope, executable, release);
     }
     let (disabled_mcp_servers, config_identity, account_identity) = if synthetic {
         // Synthetic preparation never reads the person's Codex configuration.
@@ -865,7 +922,7 @@ pub fn require_current_native_policy(identity: &CapabilityIdentity, cwd: &Path) 
     if identity.provider != Provider::Codex {
         return Ok(());
     }
-    if identity.executable_version == STRUCTURED_WRITER_VERSION {
+    if is_structured_version(&identity.executable_version) {
         return structured_writer::trip::require_current(identity, cwd);
     }
     require_native_policy_identity(identity)?;
@@ -992,7 +1049,7 @@ fn inspect_native_compatibility(
 
 fn native_version_supported(version: &str, launch_mode: NativeLaunchMode) -> bool {
     match launch_mode {
-        NativeLaunchMode::WriterStdio => version == STRUCTURED_WRITER_VERSION,
+        NativeLaunchMode::WriterStdio => is_structured_version(version),
         NativeLaunchMode::ConversationStdio => {
             super::codex_app_server::schema_for_version(version).is_some()
         }
@@ -1704,7 +1761,8 @@ mod executor_environment_tests {
                 false,
             ),
             ("0.167.0", false, false, false),
-            (STRUCTURED_WRITER_VERSION, false, false, false),
+            ("codex-cli 0.177.4", false, false, false),
+            ("codex-cli 0.178.0", false, false, false),
         ] {
             assert_eq!(
                 native_version_supported(version, NativeLaunchMode::ConversationStdio),
@@ -1713,7 +1771,7 @@ mod executor_environment_tests {
             );
             assert_eq!(
                 native_version_supported(version, NativeLaunchMode::WriterStdio),
-                version == STRUCTURED_WRITER_VERSION
+                matches!(version, "codex-cli 0.177.4" | "codex-cli 0.178.0")
             );
             for (mode, expected) in [
                 (NativeLaunchMode::InteractiveStandalone, standalone),

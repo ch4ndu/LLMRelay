@@ -114,7 +114,7 @@ fn codex_check_reasons_name_the_actual_blocker_without_sign_in_advice() {
     // account is read.
     let scope =
         std::env::temp_dir().join(format!("llmrelay-unused-scope-{}", uuid::Uuid::new_v4()));
-    let mismatch = codex_observation_account(&scope, "codex-cli 0.178.0").unwrap_err();
+    let mismatch = codex_observation_account(&scope, "codex-cli 0.178.0-beta.1").unwrap_err();
     let bundles = crate::provider_compatibility::BundleSet::embedded();
     for version in ["codex-cli 0.177.1", "codex-cli 0.177.4"] {
         let reason = codex_observation_account(&scope, version).unwrap_err();
@@ -130,7 +130,7 @@ fn codex_check_reasons_name_the_actual_blocker_without_sign_in_advice() {
             version,
             crate::domain::RoleKind::Manager,
         );
-        if version == providers::codex::STRUCTURED_WRITER_VERSION {
+        if providers::codex::is_structured_version(version) {
             assert!(writer.unwrap().native_calls_disabled_reason().is_none());
             assert_eq!(manager.unwrap().contract_revision, "codex-stdio-trip-v1");
         } else {
@@ -141,8 +141,10 @@ fn codex_check_reasons_name_the_actual_blocker_without_sign_in_advice() {
     assert!(!mismatch.contains("realtime conversation"));
     assert!(
         mismatch.contains(providers::codex::EXACT_CODEX_VERSION)
-            && mismatch.contains(providers::codex::STRUCTURED_WRITER_VERSION)
-            && mismatch.contains("codex-cli 0.178.0")
+            && providers::codex::STRUCTURED_VERSIONS
+                .iter()
+                .all(|version| mismatch.contains(version))
+            && mismatch.contains("codex-cli 0.178.0-beta.1")
             && mismatch.contains("codex login status"),
         "{mismatch}"
     );

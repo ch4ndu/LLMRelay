@@ -5463,10 +5463,14 @@ fn publish_runtime_proof(
     let operation_id = receipt.operation_id;
     let contract = {
         let connection = store.lock()?;
-        let identity: String = connection.query_row(
-            "SELECT capability_identity_json FROM trip_runtime_probes WHERE admission_id=?1 AND role=?2",
-            params![admission_id,role.to_string()], |row| row.get(0),
-        )?;
+        let identity: String = connection
+            .query_row(
+                "SELECT capability_identity_json FROM trip_runtime_probes WHERE admission_id=?1 AND role=?2",
+                params![admission_id, role.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .with_context(|| format!("No runtime check was prepared for {} in this group.", role.label()))?;
         let identity: CapabilityIdentity = serde_json::from_str(&identity)?;
         QualificationContract::from_record(&identity.security_policy).map_err(anyhow::Error::msg)?
     };
@@ -5754,6 +5758,55 @@ fn publish_runtime_proof(
     Ok(result)
 }
 
+const FAILED_FUNCTIONAL_RECALL: &str =
+    "retained native conversation did not recall the functional challenge";
+
+fn functional_publication_session(
+    connection: &Connection,
+    admission_id: &str,
+    role: RoleKind,
+) -> Result<String> {
+    if let Some(session) = connection
+        .query_row(
+            "SELECT session_id FROM trip_runtime_probes WHERE admission_id=?1 AND role=?2 AND state='evidence_recorded'",
+            params![admission_id, role.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?
+    {
+        return Ok(session);
+    }
+    let (state, reason): (String, Option<String>) = connection
+        .query_row(
+            "SELECT state,failure_reason FROM trip_runtime_probes WHERE admission_id=?1 AND role=?2",
+            params![admission_id, role.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .context("This runtime check is no longer available. Refresh the project.")?;
+    let label = role.label();
+    match state.as_str() {
+        "failed" => {
+            // Never echo arbitrary provider text or paths from a failure record.
+            let detail = match reason.as_deref() {
+                Some(FAILED_FUNCTIONAL_RECALL) => "The resumed session could not recall the verification challenge.",
+                Some("functional qualification reported authentication_missing") => "The provider reported missing authentication. Sign in through its CLI.",
+                Some("functional qualification reported os_denial") => "The operating system denied the check.",
+                Some("functional qualification reported provider_denial") => "The provider denied the check.",
+                Some("functional qualification reported model_refusal") => "The model declined the check.",
+                Some("functional qualification reported observation_unavailable") => "The session could not verify a required observation.",
+                Some("functional qualification reported unexpected_result") => "The check returned an unexpected result.",
+                Some("functional qualification reported shell_construction") => "The session could not construct the verification command.",
+                _ => "The runtime check failed. Review the session for details.",
+            };
+            bail!("Cannot publish runtime proof for {label}. {detail} Prepare corrected runtime verification for this role.")
+        }
+        "current" | "published" => bail!("Runtime proof for {label} is already current."),
+        "awaiting_resume" => bail!("Resume the {label} runtime check before publishing proof."),
+        _ => bail!("No recorded evidence is available for {label}. Complete runtime verification before publishing proof."),
+    }
+}
+
 fn publish_functional_runtime_proof(
     store: &Store,
     runtime: &CapabilityRuntime,
@@ -5776,10 +5829,7 @@ fn publish_functional_runtime_proof(
             }
         }
     };
-    let session: String = store.lock()?.query_row(
-        "SELECT session_id FROM trip_runtime_probes WHERE admission_id=?1 AND role=?2 AND state='evidence_recorded'",
-        params![admission_id,role.to_string()], |row| row.get(0),
-    )?;
+    let session = functional_publication_session(&*store.lock()?, admission_id, role)?;
     require_runtime_probe_session_policy(&*store.lock()?, &session, role, None)?;
     let proof = FunctionalCapabilityProofInput {
         qualification_contract: FunctionalQualificationContract::V2,
@@ -10229,6 +10279,32 @@ fn decode_cmux_socket_stderr(value: &str) -> Result<Vec<u8>> {
     hex::decode(value).context("decode cmux socket native stderr")
 }
 
+#[test]
+fn functional_publication_requires_recorded_evidence_and_explains_failed_recall() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(
+        "CREATE TABLE trip_runtime_probes(admission_id,role,state,session_id,failure_reason);
+         INSERT INTO trip_runtime_probes VALUES
+         ('a','explorer','failed','old','retained native conversation did not recall the functional challenge'),
+         ('a','manager','failed','other','functional qualification reported /private/detail'),
+         ('b','explorer','evidence_recorded','passed',NULL);",
+    )?;
+    let recall = functional_publication_session(&db, "a", RoleKind::Explorer)
+        .unwrap_err()
+        .to_string();
+    assert!(recall.contains("Explorer") && recall.contains("could not recall"));
+    assert!(recall.contains("Prepare corrected runtime verification"));
+    let other = functional_publication_session(&db, "a", RoleKind::Manager)
+        .unwrap_err()
+        .to_string();
+    assert!(!other.contains("/private"));
+    assert_eq!(
+        functional_publication_session(&db, "b", RoleKind::Explorer)?,
+        "passed"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod check_correction_tests {
     use super::only_adds_verification_checks;
@@ -10650,10 +10726,11 @@ pub(crate) fn validate_functional_runtime_evidence(
     }
     require_runtime_probe_session_policy(connection, session, launch.role, None)?;
     if launch.provider == Provider::Codex
-        && launch.executable_version == crate::providers::codex::STRUCTURED_WRITER_VERSION
+        && crate::providers::codex::is_structured_version(&launch.executable_version)
     {
         crate::providers::codex::structured_writer::evidence::verify_runtime(
             connection,
+            &launch.executable_version,
             session,
             generation,
             launch.role,
@@ -10754,13 +10831,7 @@ fn record_functional_runtime_report(
             if context.role == RoleKind::FinalReviewer || !resumed {
                 bail!("missing_context requires a retained functional recall invocation")
             }
-            (
-                "failed",
-                Some(
-                    "retained native conversation did not recall the functional challenge"
-                        .to_owned(),
-                ),
-            )
+            ("failed", Some(FAILED_FUNCTIONAL_RECALL.to_owned()))
         }
         FunctionalObservation::Failed { failure_category } => (
             "failed",
@@ -11331,7 +11402,7 @@ pub(crate) fn require_setup_session_confinement(
             .context("AGY setup launch lacks structured target read denials")?
         }
         Provider::Codex => {
-            if identity.executable_version == crate::providers::codex::STRUCTURED_WRITER_VERSION {
+            if crate::providers::codex::is_structured_version(&identity.executable_version) {
                 crate::providers::codex::structured_writer::trip::require_current(
                     &identity, &workspace,
                 )?;
