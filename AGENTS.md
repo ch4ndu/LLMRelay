@@ -22,5 +22,3 @@ Read the current implementation and only the guides relevant to the task.
 All engineering tasks follow [Engineering workflow](docs/ENGINEERING_WORKFLOW.md)
 and the applicable [Coding standards](docs/CODING_STANDARDS.md).
 Completion requires verifying the actual requested behavior, separately from build success.
-When TRIP Explorer is invoked, follow the [installed skill](.agents/skills/trip-explorer-workflow/SKILL.md)
-and its configured roles, approval boundaries and review gates.
