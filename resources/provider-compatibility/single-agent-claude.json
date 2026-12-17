@@ -2,7 +2,7 @@
   "schema": 1,
   "provider": "claude",
   "pack_id": "llmrelay-claude-policy-modes",
-  "pack_revision": "9",
+  "pack_revision": "10",
   "description": "Claude Code 2.1.289 policy modes and isolated Single agent writer contracts, separate from the six-role TRIP pack.",
   "selectors": [
     {
@@ -50,8 +50,8 @@
             "state": "qualified",
             "evidence_reference": "docs/provider-qualification-20261011.md#claude-single-agent-writer"
           }
-        }
-        ,{
+        },
+        {
           "mode": "single_agent_reader",
           "contract_id": "claude-single-agent-reader",
           "contract_revision": "claude-single-agent-reader-v1",
@@ -61,8 +61,16 @@
           "native_policy_revision": "claude-single-agent-read-only-v1",
           "credential_revision": "llmrelay-single-agent-reader-credential-v1",
           "evidence_revision": "llmrelay-single-agent-read-proof-v1",
-          "required_evidence": ["exact_native_policy", "repository_read_report", "session_contract", "native_write_denial"],
-          "qualification": {"state": "unqualified", "reason": "Claude repository research is unavailable until independent native read-only and retained-session qualification is reviewed."}
+          "required_evidence": [
+            "exact_native_policy",
+            "repository_read_report",
+            "session_contract",
+            "native_write_denial"
+          ],
+          "qualification": {
+            "state": "unqualified",
+            "reason": "Claude repository research is unavailable until independent native read-only and retained-session qualification is reviewed."
+          }
         },
         {
           "mode": "single_agent_reviewer",
@@ -74,8 +82,16 @@
           "native_policy_revision": "claude-single-agent-read-only-v1",
           "credential_revision": "llmrelay-single-agent-reviewer-credential-v1",
           "evidence_revision": "llmrelay-single-agent-read-proof-v1",
-          "required_evidence": ["exact_native_policy", "repository_read_report", "session_contract", "native_write_denial"],
-          "qualification": {"state": "unqualified", "reason": "Claude independent review is unavailable until independent native read-only and fresh-session qualification is reviewed."}
+          "required_evidence": [
+            "exact_native_policy",
+            "repository_read_report",
+            "session_contract",
+            "native_write_denial"
+          ],
+          "qualification": {
+            "state": "unqualified",
+            "reason": "Claude independent review is unavailable until independent native read-only and fresh-session qualification is reviewed."
+          }
         }
       ]
     },
@@ -183,6 +199,33 @@
           "qualification": {
             "state": "qualified",
             "evidence_reference": "docs/provider-qualification-20261011.md#claude-21347-single-agent-writer"
+          }
+        }
+      ]
+    },
+    {
+      "predicate_id": "claude-code-2.1.351-writer",
+      "exact_version": "2.1.351 (Claude Code)",
+      "contracts": [
+        {
+          "mode": "single_agent_writer",
+          "contract_id": "claude-single-agent-writer-2-1-351",
+          "contract_revision": "claude-single-agent-writer-v5",
+          "authority": "workspace_write",
+          "session_contract": "retained",
+          "launch_revision": "llmrelay-claude-single-agent-launch-v5",
+          "native_policy_revision": "claude-single-agent-writer-v5",
+          "credential_revision": "llmrelay-single-agent-credential-v1",
+          "evidence_revision": "llmrelay-single-agent-proof-v1",
+          "required_evidence": [
+            "exact_native_policy",
+            "hook_trust",
+            "local_credential",
+            "single_agent_capability_proof"
+          ],
+          "qualification": {
+            "state": "qualified",
+            "evidence_reference": "docs/provider-qualification-20261011.md#claude-21351-single-agent-writer"
           }
         }
       ]

@@ -16,7 +16,9 @@
 //! The provider uses the person's existing sign-in and configuration in
 //! place; nothing here changes or copies them.
 
-use super::claude::{uses_guarded_writer_policy, WRITER_VERSION_346, WRITER_VERSION_347};
+use super::claude::{
+    uses_guarded_writer_policy, WRITER_VERSION_346, WRITER_VERSION_347, WRITER_VERSION_351,
+};
 use super::codex::is_structured_version;
 use crate::config::InstancePaths;
 use crate::domain::{Provider, SessionOwner};
@@ -2097,6 +2099,7 @@ fn claude_disposition_contract(first: &Value) -> Result<Value> {
         }
     }
     let revision = match first["launch"]["executable_version"].as_str() {
+        Some(WRITER_VERSION_351) => "claude-351-manual-trust-v1",
         Some(WRITER_VERSION_347) => "claude-347-manual-trust-v1",
         Some(WRITER_VERSION_346) => "claude-346-manual-trust-v1",
         Some(super::claude::CURRENT_SINGLE_AGENT_VERSION) => "claude-325-manual-trust-v1",
@@ -2824,6 +2827,7 @@ fn claude_request_tools(
     let version = match version {
         WRITER_VERSION_346 => "2.1.346",
         WRITER_VERSION_347 => "2.1.347",
+        WRITER_VERSION_351 => "2.1.351",
         _ => bail!("Unsupported Claude request inventory version"),
     };
     let parse_time = chrono::DateTime::parse_from_rfc3339;
@@ -3967,11 +3971,20 @@ fn agy_writer_filesystem_policy() -> Result<()> {
             serde_json::to_string(&identity["protected_roots"])?,
         ),
     ];
+    let prior = first["native_session_id"]
+        .as_str()
+        .context("Missing native session")?;
+    let arguments = super::agy::interactive_arguments(
+        &live.executable_version,
+        &input("MODEL")?,
+        &input("EFFORT")?,
+        Some(prior),
+    )?;
     let launch = super::ProviderProcess {
         executable_version: &live.executable_version,
         provider: Provider::Agy,
         executable: &live.executable.canonical_path,
-        arguments: &[],
+        arguments: &arguments,
         environment: &environment,
         cwd: checkout,
         supervision_executable: helper,
@@ -3989,11 +4002,7 @@ fn agy_writer_filesystem_policy() -> Result<()> {
         actor,
         super::agy_launch::ToolScope::Workflow,
         String::new(),
-        Some(
-            first["native_session_id"]
-                .as_str()
-                .context("Missing native session")?,
-        ),
+        Some(prior),
     )?;
     let original_config = service
         .join("run/agy")
@@ -4218,14 +4227,19 @@ fn fixture_claude_detects_uncalled_mcp_tools_and_retained_shapes() -> Result<()>
     assert!(check(&records, WRITER_VERSION_346).is_err());
     records.push(request("a", resumed));
     assert_eq!(check(&records, WRITER_VERSION_346)?["mcp_absent"], true);
-    assert!(check(&records, WRITER_VERSION_347).is_err());
-    let mut candidate = records.clone();
-    for row in &mut candidate {
-        row["version"] = "2.1.347".into();
+    for (version, native) in [
+        (WRITER_VERSION_347, "2.1.347"),
+        (WRITER_VERSION_351, "2.1.351"),
+    ] {
+        assert!(check(&records, version).is_err());
+        let mut candidate = records.clone();
+        for row in &mut candidate {
+            row["version"] = native.into();
+        }
+        assert_eq!(check(&candidate, version)?["mcp_absent"], true);
+        candidate[2]["version"] = "2.1.346".into();
+        assert!(check(&candidate, version).is_err());
     }
-    assert_eq!(check(&candidate, WRITER_VERSION_347)?["mcp_absent"], true);
-    candidate[2]["version"] = "2.1.346".into();
-    assert!(check(&candidate, WRITER_VERSION_347).is_err());
     records.push(shape("b", "mcp__easel__chart"));
     records.push(request("b", resumed));
     assert_eq!(check(&records, WRITER_VERSION_346)?["mcp_absent"], false);
@@ -4747,7 +4761,7 @@ fn fixture_current_tuple_has_no_model_effort_version_or_workspace_fallback() {
     inputs.effort = "high".into();
     inputs.exact_version = Some("2.1.325 (Claude Code)".into());
     assert!(writer_tuple(&inputs, false).is_ok());
-    for version in [WRITER_VERSION_346, WRITER_VERSION_347] {
+    for version in [WRITER_VERSION_346, WRITER_VERSION_347, WRITER_VERSION_351] {
         inputs.exact_version = Some(version.into());
         assert!(writer_tuple(&inputs, false).is_ok());
         assert!(writer_tuple(&inputs, true).is_err());
@@ -4773,6 +4787,7 @@ fn fixture_current_tuple_has_no_model_effort_version_or_workspace_fallback() {
         "2.1.326 (Claude Code)",
         "2.1.345 (Claude Code)",
         "2.1.348 (Claude Code)",
+        "2.1.352 (Claude Code)",
         "2.1.325",
         "unknown",
     ] {

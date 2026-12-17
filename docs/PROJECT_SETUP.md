@@ -161,23 +161,21 @@ agent writing. A supported TRIP version still needs project verification
 for each selected role. For Claude Code 2.1.346, 2.1.347 and 2.1.351, LLMRelay checks the CLI's
 sign-in status as the user running the service. It keeps only the sign-in
 outcome from this check. If the check fails, run `claude auth status` in
-Terminal and sign in through Claude Code if needed. Version 2.1.351 supports
-this account check only.
+Terminal and sign in through Claude Code if needed.
 
-For Google Antigravity, choose **Check AGY status**. On macOS with AGY 1.5.20, 1.5.25, 1.5.30, 1.5.31 or 1.5.32,
-LLMRelay checks the service account's saved CLI sign-in with a session-list
-request for an empty folder. The check does not use API keys from the environment. If AGY requests authentication, open `agy` in a terminal
-as the service account, complete sign-in there, then run the check again. An
-inconclusive check leaves the sign-in state unknown. Other versions and
-platforms show the installation result only. You can save Antigravity in project
-role settings and Single agent writer profiles. On 1.5.32, sign-in and Gemini
-usage can be checked while both workflows await runtime qualification.
-Ordinary TRIP worktree dispatch
-requires the selected role’s published project verification. For an independent Single agent writer, select `gemini-4-neon-high` with
-high effort on AGY 1.5.25, 1.5.30 or 1.5.31, choose an isolated worktree and complete
-profile admission. Main checkout is unavailable for AGY. AGY 1.5.25, 1.5.30 and 1.5.31 allow
-project verification across all six TRIP roles.
-Version changes require their own verification.
+For Google Antigravity, choose **Check AGY status**. On macOS, LLMRelay
+can check the CLI sign-in for AGY 1.5.20, 1.5.25, 1.5.30, 1.5.31, 1.5.32 and
+1.6.0. It asks the CLI to list sessions for an empty folder. If sign-in is
+required, open `agy` in a terminal under the same Mac account, sign in there
+and check again. An inconclusive check leaves the sign-in state unknown.
+Other versions and platforms show only the installation result.
+
+For AGY 1.5.25, 1.5.30, 1.5.31, 1.5.32 and 1.6.0, choose an isolated
+worktree and `gemini-4-neon-high` at high effort. Main checkout is unavailable.
+For Single agent, verify and activate the writer profile. For TRIP, verify
+each selected role in the project and publish its runtime check. All six
+roles are supported. Repeat verification if the CLI version changes.
+On 1.6.0 each managed session uses its own embedded language server.
 
 Folder trust belongs to AGY. In a managed session, check that the prompt
 shows the current instance's `run/agy/<session ID>` folder. The repository
@@ -192,7 +190,7 @@ invocation. It shows when the tool list is waiting, when the keyboard can
 be returned, and when the native hook received the task release. If AGY
 reports that a turn ended with an error while the session is still open,
 choose **View output** to read the CLI's message. Automatic guidance waits
-after a turn error. Check the actual effects before resuming. On 1.5.30, 1.5.31 and 1.5.32,
+after a turn error. Check the actual effects before resuming. On 1.5.30, 1.5.31, 1.5.32 and 1.6.0,
 **Providers → Check AGY status** also requests `agy usage --json` after
 successful sign-in and shows available Gemini quota windows and local reset
 times. Quota is a snapshot. If the usage check fails, retry or check usage in
@@ -314,14 +312,17 @@ update the service first. Sign-in is reported separately.
 The Mac app checks AGY sign-in again before a paid AGY probe. It also
 checks version compatibility before requesting Main checkout verification.
 
-For Claude Code 2.1.347 on macOS, select `claude-opus-5-5` at `high`
+For Claude Code 2.1.347 or 2.1.351 on macOS, select `claude-opus-5-5` at `high`
 effort in an isolated worktree. The Mac app checks the selected Claude profile
 and CLI sign-in before asking you to launch or resume a paid TRIP check in
 Projects, Sessions or Tickets. If sign-in expires during a run, sign in with
 Claude Code, confirm **Local inspection** succeeds and check **Sessions**
 for a provider hold. Release the hold only after the failed process exits.
-A changed CLI version needs fresh checks. For [Single agent writing](provider-qualification-20261011.md#claude-21347-single-agent-writer)
-on 2.1.347, probe and activate the writer profile separately.
+A changed CLI version needs fresh checks. For Single agent writing on
+[2.1.347](provider-qualification-20261011.md#claude-21347-single-agent-writer)
+or [2.1.351](provider-qualification-20261011.md#claude-21351-single-agent-writer),
+verify and activate the writer profile separately. Claude may ask you to
+trust the entire repository. Check both folder names before you agree.
 
 For Codex CLI [0.177.4](provider-qualification-20261011.md#codex-01774-supervised-trip)
 or [0.178.0](provider-qualification-20261011.md#codex-01780-supervised-trip),
@@ -338,10 +339,10 @@ in **Sessions**. Main checkout and interactive Codex TRIP sessions remain
 unavailable for both versions. After a CLI change, verify the new version
 before running the affected roles.
 
-AGY 1.5.25, [1.5.30](provider-qualification-20261011.md#antigravity-1530-single-agent-writer) and [1.5.31](provider-qualification-20261011.md#antigravity-1531-single-agent-writer) support isolated writing with `gemini-4-neon-high` at high effort.
+AGY 1.5.25, [1.5.30](provider-qualification-20261011.md#antigravity-1530-single-agent-writer), [1.5.31](provider-qualification-20261011.md#antigravity-1531-single-agent-writer), [1.5.32](provider-qualification-20261011.md#antigravity-1532-single-agent-writer) and [1.6.0](provider-qualification-20261011.md#antigravity-160-single-agent-writer) support isolated writing with `gemini-4-neon-high` at high effort.
 
-Upgrading requires a fresh matching profile probe and admission. A proof for
-an earlier version cannot authorize 2.1.346. The native qualification records describe the tested
+Upgrading requires a fresh matching profile probe and admission. Proof applies only to
+the verified CLI version. The native qualification records describe the tested
 [Codex profile](provider-qualification-20261011.md#codex-single-agent-writer)
 and [Claude profile](provider-qualification-20261011.md#claude-single-agent-writer)
 and their evidence limits. Qualification allows the app to attempt a profile's

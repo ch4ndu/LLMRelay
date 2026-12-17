@@ -205,12 +205,12 @@ pub(crate) fn require_trip_selection(
                 )
             }
         }
-        Provider::Claude if version == claude::CURRENT_TRIP_VERSION => {
+        Provider::Claude if claude::uses_isolated_trip_policy(version) => {
             if !cfg!(target_os = "macos")
                 || model != claude::CURRENT_SINGLE_AGENT_MODEL
                 || effort != claude::CURRENT_SINGLE_AGENT_EFFORT
             {
-                bail!("Claude Code 2.1.347 TRIP roles require claude-opus-5-5 at high effort in an isolated macOS worktree.")
+                bail!("These Claude Code TRIP roles require claude-opus-5-5 at high effort in an isolated macOS worktree.")
             }
         }
         Provider::Agy => {
@@ -1006,9 +1006,9 @@ pub(crate) fn bind_checkout_launch(
 ) -> Result<()> {
     let config = &mut launch.config;
     if config.provider == Provider::Claude
-        && config.executable_version == claude::CURRENT_TRIP_VERSION
+        && claude::uses_isolated_trip_policy(&config.executable_version)
     {
-        bail!("Claude Code 2.1.347 requires a task with an isolated worktree.")
+        bail!("This Claude Code version requires a task with an isolated worktree.")
     }
     if config.provider == Provider::Codex
         && codex::is_structured_version(&config.executable_version)
@@ -1637,20 +1637,8 @@ pub(crate) fn prepare_role_launch_with_policies(
                 ),
                 ("LLMRELAY_AGY_PROMPT".into(), prompt.to_owned()),
             ];
-            let mut argv = vec![
-                "--sandbox".to_owned(),
-                "--model".into(),
-                model.into(),
-                "--effort".into(),
-                effort.into(),
-            ];
-            if let Some(id) = native_session_id {
-                argv.extend([
-                    "--conversation".into(),
-                    uuid::Uuid::parse_str(id)?.to_string(),
-                ]);
-            }
-            let config=LaunchConfig{provider,role,executable:exe.canonicalize()?,executable_version:version,
+            let argv = agy::interactive_arguments(&version, model, effort, native_session_id)?;
+            let mut config=LaunchConfig{provider,role,executable:exe.canonicalize()?,executable_version:version,
                 model:model.into(),effort:effort.into(),cwd:cwd.canonicalize()?,argv:argv.clone(),
                 environment_keys:vec!["TMPDIR".into()],
                 permission_policy:"AGY interactive, attended role tools, per-conversation storage and macOS checkout restrictions".into(),
@@ -1658,6 +1646,9 @@ pub(crate) fn prepare_role_launch_with_policies(
                     "policy_revision":"agy-native-role-v2","role_tools":agy_role_tools::role_tool_names(&role.to_string())?,
                     "native_task_delivery":"conversation_bound_pre_invocation","native_storage":"one_reserved_database","workspace_write":role==RoleKind::Implementer}),
                 hook_revision:"llmrelay-agy-hook-v1".into(),capability_status:crate::domain::CapabilityStatus::Unverified, compatibility:Some(binding)};
+            if config.executable_version == agy::EMBEDDED_SERVER_VERSION {
+                config.security_policy["language_server"] = "embedded".into();
+            }
             Ok(PreparedLaunch {
                 executable: config.executable.clone(),
                 arguments: argv,
@@ -1955,7 +1946,7 @@ fn normalize_text(value: &str, config: &LaunchConfig) -> String {
         normalize_path_ending(&mut normalized, "/role.sock", "<role-socket>");
     }
     if config.provider == Provider::Claude
-        && config.executable_version == claude::CURRENT_TRIP_VERSION
+        && claude::uses_isolated_trip_policy(&config.executable_version)
     {
         // The quoted runner in inline JSON may contain whitespace (Application Support).
         // Only normalize the runner in the protected instance, never a lookalike suffix.

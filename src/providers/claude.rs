@@ -13,17 +13,25 @@ pub(crate) const CURRENT_SINGLE_AGENT_VERSION: &str = "2.1.325 (Claude Code)";
 pub(crate) const WRITER_VERSION_328: &str = "2.1.328 (Claude Code)";
 pub(crate) const WRITER_VERSION_346: &str = "2.1.346 (Claude Code)";
 pub(crate) const WRITER_VERSION_347: &str = "2.1.347 (Claude Code)";
-pub(crate) const CURRENT_TRIP_VERSION: &str = WRITER_VERSION_347;
+pub(crate) const WRITER_VERSION_351: &str = "2.1.351 (Claude Code)";
+
+pub(crate) fn uses_isolated_trip_policy(version: &str) -> bool {
+    matches!(version, WRITER_VERSION_347 | WRITER_VERSION_351)
+}
 
 pub(crate) fn supports_cli_sign_in(version: &str) -> bool {
+    // Account inspection is independent of runtime qualification.
     matches!(
         version,
-        WRITER_VERSION_346 | WRITER_VERSION_347 | "2.1.351 (Claude Code)"
+        WRITER_VERSION_346 | WRITER_VERSION_347 | WRITER_VERSION_351
     )
 }
 
 pub(crate) fn uses_guarded_writer_policy(version: &str) -> bool {
-    matches!(version, WRITER_VERSION_346 | WRITER_VERSION_347)
+    matches!(
+        version,
+        WRITER_VERSION_346 | WRITER_VERSION_347 | WRITER_VERSION_351
+    )
 }
 
 pub(crate) fn uses_isolated_writer_policy(version: &str) -> bool {
@@ -200,7 +208,7 @@ pub(crate) fn prepare_with_bundles(
     };
     let contract_binding = bundles.resolve(Provider::Claude, &version, role)?;
     super::require_trip_selection(Provider::Claude, &version, model, effort)?;
-    let isolated = version == CURRENT_TRIP_VERSION;
+    let isolated = uses_isolated_trip_policy(&version);
     let report_prefix = format!("Bash({} role report:*)", executable_path.display());
     let context_command = format!("Bash({} role context)", executable_path.display());
     let readonly = role != RoleKind::Implementer;
@@ -1297,7 +1305,7 @@ pub fn require_native_sandbox(
         .ok_or_else(|| {
             anyhow::anyhow!("Claude effective inline settings lost native permission denials")
         })?;
-    if identity.executable_version == CURRENT_TRIP_VERSION {
+    if uses_isolated_trip_policy(&identity.executable_version) {
         let roots: Vec<PathBuf> = serde_json::from_value(
             identity.security_policy["native_sandbox"]["filesystem_deny_read"].clone(),
         )?;
@@ -1329,7 +1337,7 @@ pub fn require_native_sandbox(
                     "timeout":5
                 }]}])
         {
-            bail!("Claude Code 2.1.347 needs the isolated worktree policy. Verify this profile again.")
+            bail!("This Claude Code version needs the isolated worktree policy. Verify this profile again.")
         }
     }
     let required_denials: &[&str] = if identity.role == RoleKind::Implementer {
@@ -1436,7 +1444,7 @@ pub(crate) fn literal_guidance_submission(
                 && binding.exact_version == EXACT_CLAUDE_VERSION)
                 || qualified_manager_guidance(binding))
     }) {
-        bail!("literal guidance delivery is qualified only for the admitted Claude Code 2.1.289 contract or the isolated 2.1.347 Manager. This session matches neither.")
+        bail!("literal guidance delivery is qualified only for the admitted Claude Code 2.1.289 contract or a reviewed isolated Manager. This session matches neither.")
     }
     let encoded = serde_json::to_string(guidance)?
         .replace('@', "\\u0040")
@@ -1447,11 +1455,10 @@ pub(crate) fn literal_guidance_submission(
 
 fn qualified_manager_guidance(binding: &crate::provider_compatibility::AuthorityBinding) -> bool {
     use crate::provider_compatibility::{AuthorityBinding, BundleSet};
-    binding.exact_version == WRITER_VERSION_347
-        && binding.predicate_id == "claude-code-2.1.347"
+    uses_isolated_trip_policy(&binding.exact_version)
         && binding.contract_revision == "claude-isolated-role-v2"
         && BundleSet::embedded()
-            .resolve(Provider::Claude, WRITER_VERSION_347, RoleKind::Manager)
+            .resolve(Provider::Claude, &binding.exact_version, RoleKind::Manager)
             .is_ok_and(|current| AuthorityBinding::from(&current) == *binding)
 }
 
@@ -1460,22 +1467,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_sign_in_for_351_does_not_enable_trip_or_writer_launches() {
-        let version = "2.1.351 (Claude Code)";
-        assert!(supports_cli_sign_in(version));
-        assert!(!supports_cli_sign_in("2.1.352 (Claude Code)"));
-        assert!(!uses_isolated_writer_policy(version));
-        let bundles = crate::provider_compatibility::BundleSet::embedded();
-        assert!(bundles
-            .resolve(Provider::Claude, version, RoleKind::Manager)
-            .is_err());
-        assert!(bundles
-            .resolve_policy(
-                Provider::Claude,
-                version,
-                crate::provider_compatibility::PolicyMode::SingleAgentWriter,
-            )
-            .is_err());
+    fn claude_351_is_admitted_without_extending_support_to_unknown_versions() {
+        use crate::provider_compatibility::{BundleSet, PolicyMode};
+        let bundles = BundleSet::embedded();
+        for (version, supported) in [(WRITER_VERSION_351, true), ("2.1.352 (Claude Code)", false)] {
+            assert_eq!(supports_cli_sign_in(version), supported);
+            assert_eq!(uses_isolated_trip_policy(version), supported);
+            assert_eq!(uses_guarded_writer_policy(version), supported);
+            assert_eq!(
+                bundles
+                    .resolve(Provider::Claude, version, RoleKind::Manager)
+                    .is_ok(),
+                supported
+            );
+            assert_eq!(
+                bundles
+                    .resolve_policy(Provider::Claude, version, PolicyMode::SingleAgentWriter)
+                    .is_ok(),
+                supported
+            );
+        }
     }
 
     #[test]
@@ -1592,14 +1603,16 @@ mod tests {
 
     #[test]
     fn isolated_manager_guidance_requires_the_exact_retained_binding() {
+        for version in [WRITER_VERSION_347, WRITER_VERSION_351] {
+            assert_isolated_manager_guidance(version);
+        }
+    }
+
+    fn assert_isolated_manager_guidance(version: &str) {
         use crate::provider_compatibility::{AuthorityBinding, BundleSet};
         let resolve = |role| {
             let pack = BundleSet::embedded();
-            AuthorityBinding::from(
-                &pack
-                    .resolve(Provider::Claude, WRITER_VERSION_347, role)
-                    .unwrap(),
-            )
+            AuthorityBinding::from(&pack.resolve(Provider::Claude, version, role).unwrap())
         };
         let mut manager = resolve(RoleKind::Manager);
         let text = "/relay-test\n@relay-test.txt\n!relay-test\nCode Q7BZ";
@@ -1656,6 +1669,14 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn isolated_trip_roles_bind_the_worktree_guard_to_both_launches() -> Result<()> {
+        for version in [WRITER_VERSION_347, WRITER_VERSION_351] {
+            check_isolated_trip_launches(version)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn check_isolated_trip_launches(version: &str) -> Result<()> {
         let root = std::env::temp_dir()
             .canonicalize()?
             .join(uuid::Uuid::new_v4().to_string());
@@ -1687,7 +1708,7 @@ mod tests {
                 &[],
                 None,
                 &bundles,
-                Some((&exe, CURRENT_TRIP_VERSION)),
+                Some((&exe, version)),
             )
         };
         for role in [
@@ -2024,7 +2045,7 @@ mod tests {
             single_agent_revision_and_write_denials(CURRENT_SINGLE_AGENT_VERSION, &request, &scope)
                 .unwrap();
         assert_eq!(revision, "claude-single-agent-writer-v3");
-        for version in [WRITER_VERSION_346, WRITER_VERSION_347] {
+        for version in [WRITER_VERSION_346, WRITER_VERSION_347, WRITER_VERSION_351] {
             assert_eq!(
                 single_agent_revision_and_write_denials(version, &request, &scope).unwrap(),
                 ("claude-single-agent-writer-v5", write_denials)

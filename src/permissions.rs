@@ -619,7 +619,7 @@ pub fn begin_actor_request(
                 .to_owned(),
         )
     } else if !context.writer && !role_protocol_action {
-        Some("Read-only Claude roles can request one-time approval for reports or paged context. A Claude 2.1.347 Manager can also select checks during planning and submit conformance during checks.".to_owned())
+        Some("Read-only Claude roles can request one-time approval for reports or paged context. An isolated Claude 2.1.347 or 2.1.351 Manager can also select checks during planning and submit conformance during checks.".to_owned())
     } else if let Some(error) = context_error {
         Some(format!(
             "{error}; no grant was authorized. Use the faithful native terminal prompt"
@@ -2868,7 +2868,7 @@ fn role_protocol_action(
         }
     }
     if launch.role != RoleKind::Manager
-        || launch.executable_version != crate::providers::claude::CURRENT_TRIP_VERSION
+        || !crate::providers::claude::uses_isolated_trip_policy(&launch.executable_version)
         || launch.security_policy.get("checkout_scope").is_some()
         || !input["command"].is_string()
         || ["dangerouslyDisableSandbox", "run_in_background"]
@@ -2894,16 +2894,22 @@ fn role_protocol_action(
     {
         return Ok(false);
     }
-    manager_protocol_action(connection, session_id, operation, body)
+    manager_protocol_action(
+        connection,
+        session_id,
+        &launch.executable_version,
+        operation,
+        body,
+    )
 }
 
 fn manager_protocol_action(
     connection: &Connection,
     session_id: &str,
+    version: &str,
     operation: &str,
     body: &str,
 ) -> Result<bool> {
-    let version = crate::providers::claude::CURRENT_TRIP_VERSION;
     match operation {
         "select-checks" => {
             #[derive(Deserialize)]

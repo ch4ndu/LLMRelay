@@ -258,7 +258,7 @@ fn check_state(store: &Store, invocation: &str) -> String {
 }
 
 #[test]
-fn claude_account_inspection_does_not_qualify_a_new_runtime() {
+fn claude_account_inspection_distinguishes_writer_trip_and_unknown_versions() {
     let bundles = BundleSet::embedded();
     for (version, authentication, ready, requires_sign_in) in [
         ("2.1.325 (Claude Code)", "not_inspected", true, false),
@@ -286,9 +286,12 @@ fn claude_account_inspection_does_not_qualify_a_new_runtime() {
         }
         assert_eq!(
             item.writer_unavailable_reason.is_some(),
-            version != "2.1.325 (Claude Code)"
+            version == "2.1.352 (Claude Code)"
         );
-        assert!(item.trip_unavailable_reason.is_some());
+        assert_eq!(
+            item.trip_unavailable_reason.is_none(),
+            cfg!(target_os = "macos") && version == "2.1.351 (Claude Code)"
+        );
         assert_eq!(preview.model_calls_required, 0);
     }
 }
@@ -302,11 +305,15 @@ fn writer_inspection_checks_the_installed_version_without_contacting_a_model() {
         (Provider::Claude, "2.1.346 (Claude Code)", None),
         (Provider::Claude, "2.1.347 (Claude Code)", None),
         (Provider::Claude, "2.1.348 (Claude Code)", Some("2.1.347")),
+        (Provider::Claude, "2.1.351 (Claude Code)", None),
+        (Provider::Claude, "2.1.352 (Claude Code)", Some("2.1.351")),
         (Provider::Claude, "2.1.325 (Claude Code)", None),
         (Provider::Agy, "1.5.25", None),
         (Provider::Agy, "1.5.30", None),
         (Provider::Agy, "1.5.31", None),
-        (Provider::Agy, "1.5.32", Some("1.5.31")),
+        (Provider::Agy, "1.5.32", None),
+        (Provider::Agy, "1.6.0", None),
+        (Provider::Agy, "1.6.0-beta", Some("1.6.0")),
     ] {
         let mut local = inspection(&bundles, Provider::Claude, None);
         local.provider = provider;
@@ -362,7 +369,8 @@ fn preview_lists_only_reviewed_versions_even_when_the_cli_is_missing() {
         [
             "2.1.289 (Claude Code)",
             "2.1.328 (Claude Code)",
-            "2.1.347 (Claude Code)"
+            "2.1.347 (Claude Code)",
+            "2.1.351 (Claude Code)"
         ]
     );
     assert_eq!(
@@ -371,7 +379,8 @@ fn preview_lists_only_reviewed_versions_even_when_the_cli_is_missing() {
             "2.1.289 (Claude Code)",
             "2.1.325 (Claude Code)",
             "2.1.346 (Claude Code)",
-            "2.1.347 (Claude Code)"
+            "2.1.347 (Claude Code)",
+            "2.1.351 (Claude Code)"
         ]
     );
     assert_eq!(installation.trip_requires_worktree, None);
@@ -394,7 +403,7 @@ fn agy_trip_preview_allows_other_profiles_and_checks_effort_separately() {
     local.account = Err("Sign in with AGY".into());
     let cli = local.installation.as_mut().unwrap();
     cli.provider = Provider::Agy;
-    cli.executable_version = "1.5.31".into();
+    cli.executable_version = "1.6.0".into();
     let valid = select(Provider::Agy, "other");
     let invalid = ProviderValidationSelection {
         effort: "unknown".into(),
@@ -403,14 +412,9 @@ fn agy_trip_preview_allows_other_profiles_and_checks_effort_separately() {
     let preview = provider_validation_preview_in(&bundles, &[valid, invalid], &[local]).unwrap();
     let installation = &preview.installations[0];
     assert!(!installation.ready);
-    assert_eq!(
-        installation.trip_supported_versions,
-        ["1.5.25", "1.5.30", "1.5.31"]
-    );
-    assert_eq!(
-        installation.writer_supported_versions,
-        ["1.5.25", "1.5.30", "1.5.31"]
-    );
+    let reviewed = ["1.5.25", "1.5.30", "1.5.31", "1.5.32", "1.6.0"];
+    assert_eq!(installation.trip_supported_versions, reviewed);
+    assert_eq!(installation.writer_supported_versions, reviewed);
     assert_eq!(installation.trip_requires_worktree, Some(true));
     assert!(installation.writer_unavailable_reason.is_none());
     assert!(preview.checks[0].writer_profile_issue.is_some());
@@ -546,6 +550,7 @@ fn writer_profile_preview_checks_each_selection_with_the_installed_cli() {
         "2.1.325 (Claude Code)",
         "2.1.346 (Claude Code)",
         "2.1.347 (Claude Code)",
+        "2.1.351 (Claude Code)",
     ] {
         local.installation.as_mut().unwrap().executable_version = version.into();
         let preview =
@@ -558,7 +563,7 @@ fn writer_profile_preview_checks_each_selection_with_the_installed_cli() {
             preview.installations[0].writer_requires_worktree,
             Some(true)
         );
-        if version == crate::providers::claude::CURRENT_TRIP_VERSION {
+        if matches!(version, "2.1.347 (Claude Code)" | "2.1.351 (Claude Code)") {
             assert_eq!(preview.installations[0].trip_requires_worktree, Some(true));
             assert!(preview.checks[0].trip_profile_issue.is_none());
             if cfg!(target_os = "macos") {

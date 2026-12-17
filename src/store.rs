@@ -372,7 +372,7 @@ fn provider_validation_preview_in(
                 .map(|cli| match cli.provider {
                     Provider::Codex => codex::is_structured_version(&cli.executable_version),
                     Provider::Claude => {
-                        cli.executable_version == crate::providers::claude::CURRENT_TRIP_VERSION
+                        crate::providers::claude::uses_isolated_trip_policy(&cli.executable_version)
                     }
                     Provider::Agy => true,
                 });
@@ -427,9 +427,9 @@ fn provider_validation_preview_in(
                     }
                     if !cfg!(target_os = "macos")
                         && cli.provider == Provider::Claude
-                        && cli.executable_version == crate::providers::claude::CURRENT_TRIP_VERSION
+                        && crate::providers::claude::uses_isolated_trip_policy(&cli.executable_version)
                     {
-                        return Some("Claude Code 2.1.347 TRIP roles require macOS.".into());
+                        return Some("These Claude Code TRIP roles require macOS.".into());
                     }
                     if !cfg!(target_os = "macos") && cli.provider == Provider::Agy {
                         return Some("AGY TRIP roles require macOS.".into());

@@ -222,13 +222,13 @@ the exact executable version. Each profile needs fresh admission for that
 fingerprint, settings and native policy.
 
 Claude Code [2.1.347](provider-qualification-20261011.md#claude-21347-single-agent-writer)
-supports the same v5 writer restrictions and has a separate six-role TRIP
-contract on macOS.
-Its managed launches use the CLI's default permission mode, a restricted tool
+and [2.1.351](provider-qualification-20261011.md#claude-21351-single-agent-writer)
+support the same v5 writer restrictions. Each version has a separate
+six-role TRIP contract on macOS. Managed launches use the CLI's default permission mode, a restricted tool
 list, the native sandbox, the worktree path check and the plugin and MCP
 restrictions described above. The five read-only roles deny workspace writes.
 The Implementer can write inside the task worktree. LLMRelay requires separate
-runtime evidence for each role. On 2.1.347, [automatic guidance](WORKFLOWS.md)
+runtime evidence for each role. For both versions, [automatic guidance](WORKFLOWS.md)
 requires the exact retained Manager contract from the embedded TRIP pack.
 
 In an isolated worktree, Git may follow the `.git` pointer into the protected
@@ -253,7 +253,7 @@ displayed as Manual for managed role sessions. Implementers retain human
 permission ownership. For a read-only Claude role, the Approval inbox permits
 **Approve once** only for one direct `role report`, `role context --index`, or
 `role context --page <cursor>` invocation of that session's configured LLMRelay
-executable. An ordinary Claude 2.1.347 Manager can also request one-time
+executable. An ordinary Claude 2.1.347 or 2.1.351 Manager can also request one-time
 approval for `role select-checks --json` during planning and
 `role submit-conformance --json` during checks. The latter must name the
 current candidate and active project configuration. The service still

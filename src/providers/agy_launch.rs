@@ -214,13 +214,15 @@ fn quoted(path: &Path) -> Result<String> {
 
 pub(crate) fn require_candidate(id: &crate::domain::CapabilityIdentity) -> Result<()> {
     let tools = agy_role_tools::role_tool_names(&id.role.to_string())?;
-    let args = ["--sandbox", "--model", &id.model, "--effort", &id.effort];
+    let args = agy::interactive_arguments(&id.executable_version, &id.model, &id.effort, None)?;
+    let embedded = id.executable_version == agy::EMBEDDED_SERVER_VERSION;
     ensure!(
         cfg!(target_os = "macos")
             && agy::supports_interactive(&id.executable_version)
             && id.hook_revision == "llmrelay-agy-hook-v1"
             && id.environment_contract == ["TMPDIR"]
             && id.effective_argv == args
+            && id.security_policy["language_server"].as_str() == embedded.then_some("embedded")
             && id.security_policy["qualification_contract"] == "functional-v2"
             && id.security_policy["policy_revision"] == "agy-native-role-v2"
             && id.security_policy["native_task_delivery"] == "conversation_bound_pre_invocation"
@@ -266,6 +268,11 @@ pub(crate) fn prepare(
     };
     let model = env("LLMRELAY_AGY_MODEL")?;
     let effort = env("LLMRELAY_AGY_EFFORT")?;
+    ensure!(
+        launch.arguments
+            == agy::interactive_arguments(launch.executable_version, model, effort, prior_native)?,
+        "AGY arguments differ from the reserved interactive policy"
+    );
     super::require_provider_word("model", model)?;
     ensure!(
         matches!(effort, "low" | "medium" | "high" | "xhigh" | "max"),
@@ -454,7 +461,7 @@ pub(crate) fn prepare(
         quoted(&socket.with_file_name("control.sock"))?
     ));
     let settings = json!({"enableTerminalSandbox":true,"toolPermission":"request-review","permissions":{"allow":allow,"deny":deny}});
-    let arguments = vec![
+    let mut arguments = vec![
         "-p".into(),
         policy,
         path_string(launch.executable)?.into(),
@@ -470,6 +477,9 @@ pub(crate) fn prepare(
         "--log-file".into(),
         path_string(&scratch.join("terminal.log"))?.into(),
     ];
+    if launch.executable_version == agy::EMBEDDED_SERVER_VERSION {
+        arguments.push("--no-server".into());
+    }
     Ok(ManagedRole {
         session: RoleSession {
             workspace,

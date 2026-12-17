@@ -37435,6 +37435,12 @@ fn codex_trip_implementer_reviews_only_the_exact_structured_command() {
 
 #[test]
 fn claude_readonly_report_permission_is_exact_once_and_revalidated() {
+    for version in ["2.1.347 (Claude Code)", "2.1.351 (Claude Code)"] {
+        check_claude_readonly_permissions(version);
+    }
+}
+
+fn check_claude_readonly_permissions(version: &str) {
     let (fixture, _, native, workspace) =
         trusted_implementer_hooks_fixture("claude-report-permission", Provider::Claude);
     let fixture = fixture.with_synthetic_claude();
@@ -37570,7 +37576,7 @@ fn claude_readonly_report_permission_is_exact_once_and_revalidated() {
     ));
     // Exercise the permission boundary with a frozen launch, without invoking the CLI.
     let mut manager = prepared.config.clone();
-    manager.executable_version = "2.1.347 (Claude Code)".into();
+    manager.executable_version = version.into();
     manager.model = "claude-opus-5-5".into();
     fixture.execute(
         "UPDATE sessions SET launch_config_json=?1,executable_version=?2,capability_key=?3 WHERE id='session'",
@@ -56033,6 +56039,45 @@ fn an_ordinary_manager_stop_is_reconciled_only_at_an_exact_current_boundary() {
     assert!(!eligible());
     drop(app);
     let _ = std::fs::remove_dir_all(paths.socket_dir);
+}
+
+#[test]
+fn candidate_freeze_waits_for_the_interrupted_implementer_to_exit() {
+    let fixture = Fixture::new("candidate-writer-stop");
+    let (_, _, plan) = new_task(&fixture, "writer-stop", "writer-stop-task");
+    authorize_ordinary_implementation(&fixture, &plan);
+    let app = synthetic_coordinator(&fixture);
+    assert_eq!(
+        app.coordinator_tick().unwrap()["action"],
+        "manager_dispatched"
+    );
+    let dispatch = app.coordinator_tick().unwrap();
+    assert_eq!(dispatch["action"], "implementer_dispatched");
+    let session = dispatch["session_id"].as_str().unwrap();
+    let implementer = app.synthetic_role_context_for_tests(session).unwrap();
+    manager_report(
+        &fixture,
+        &implementer,
+        "candidate-before-exit",
+        "candidate_ready",
+        serde_json::json!({}),
+    );
+    let stop = app.coordinator_tick().unwrap();
+    assert_eq!(stop["action"], "quiescing_completed_role", "{stop}");
+    for _ in 0..2 {
+        let wait = app.coordinator_tick().unwrap();
+        assert_eq!(wait["for"], "implementer_stop_quiescence", "{wait}");
+        assert_eq!(wait["session_id"], session);
+    }
+    assert!(app.reviews.freeze(&plan.attempt_id, "candidate").is_err());
+    fixture.assert_scalar::<i64>(
+        "SELECT COUNT(*) FROM freeze_intents WHERE kind='candidate'",
+        0,
+    );
+    let (epoch, process) = runtime_session_identity(&fixture, session);
+    exit_session(&fixture, session, &epoch, &process);
+    let frozen = app.coordinator_tick().unwrap();
+    assert_eq!(frozen["action"], "candidate_frozen", "{frozen}");
 }
 
 #[test]

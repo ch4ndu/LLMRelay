@@ -22101,17 +22101,20 @@ Deno.test("Providers checks AGY only on request and distinguishes installation f
         "Gemini quota unavailable"],
       [{ state: "installed", version: "1.5.31", runtime: "interactive_role_tools_observed", sign_in: "cli_available" },
         "Gemini quota unavailable"],
-      [{ state: "installed", version: "1.5.32", runtime: "unqualified", sign_in: "unchecked" },
+      [{ state: "installed", version: "1.6.1", runtime: "unqualified", sign_in: "unchecked" },
         "no verified sign-in check"],
-      [{ state: "installed", version: "1.5.32", runtime: "unqualified", sign_in: "cli_available",
+      [{ state: "installed", version: "1.6.1", runtime: "unqualified", sign_in: "cli_available",
         gemini_quota_status: "available", gemini_quota_checked_at: "2026-12-17T16:00:00Z",
         gemini_quota: [{ window: "5h", remaining_fraction: 0.5 }] }, "Gemini 5-hour quota remaining 50%"],
-      [{ state: "installed", version: "1.5.32", runtime: "unqualified", sign_in: "cli_available",
+      [{ state: "installed", version: "1.5.32", runtime: "interactive_role_tools_observed", sign_in: "cli_available",
+        gemini_quota_status: "available", gemini_quota_checked_at: "2026-12-17T16:00:00Z",
+        gemini_quota: [{ window: "5h", remaining_fraction: 0.5 }] }, "Gemini 5-hour quota remaining 50%"],
+      [{ state: "installed", version: "1.5.32", runtime: "interactive_role_tools_observed", sign_in: "cli_available",
         gemini_quota_status: "failed", gemini_quota_checked_at: "2026-12-17T16:00:04Z",
         error: "private diagnostic" }, "Gemini quota check failed"],
-      [{ state: "installed", version: "1.5.32", runtime: "unqualified", sign_in: "authentication_required",
+      [{ state: "installed", version: "1.6.0", runtime: "interactive_role_tools_observed", sign_in: "authentication_required",
         gemini_quota_status: "unchecked" }, "Gemini quota was not checked"],
-      [{ state: "installed", version: "1.5.32", runtime: "unqualified", sign_in: "undetermined",
+      [{ state: "installed", version: "1.6.0", runtime: "interactive_role_tools_observed", sign_in: "undetermined",
         gemini_quota_status: "unsupported" }, "Gemini quota checks are unavailable"],
       [{ state: "installed", version: "1.5.33", runtime: "unqualified", sign_in: "cli_available",
         gemini_quota_status: "unknown-state", gemini_quota: [{ window: "5h", remaining_fraction: 0.5 }] },
@@ -22140,8 +22143,9 @@ Deno.test("Providers checks AGY only on request and distinguishes installation f
           "the reviewed AGY writer still appears unavailable");
       }
       if ("gemini_quota_status" in data) {
-        check(card.textContent.includes("cannot activate TRIP roles or a Single agent writer") &&
-          !card.textContent.includes("private diagnostic") && !card.textContent.includes("gemini-4-neon-high"),
+        const reviewed = data.runtime === "interactive_role_tools_observed";
+        check(card.textContent.includes("cannot activate TRIP roles or a Single agent writer") === !reviewed &&
+          !card.textContent.includes("private diagnostic") && card.textContent.includes("gemini-4-neon-high") === reviewed,
           "AGY diagnostics changed runtime eligibility or revealed private details");
         check(card.textContent.includes("quota remaining") === (data.gemini_quota_status === "available"),
           "AGY retained or trusted unverified quota");

@@ -1064,3 +1064,176 @@ Manager submitted `handoff_ready` and the ticket reached **Your review**.
 All six roles ran AGY 1.5.31. All sessions exited with process groups
 quiescent. The test restored the project pause and stopped the service.
 No acceptance or merge was recorded.
+
+### Antigravity 1.5.32 Single agent writer
+
+Independent review on December 17, 2026 approved the isolated macOS
+writer with `gemini-4-neon-high` at high effort. The CLI updated to 1.6.0
+before acquisition. A separate copy of the retained, Google-signed
+1.5.32 executable provided the exact version for this run.
+
+- Effective policy SHA-256 `50472a8b4aaefbb969ee1241d6aff0a01965de93b6b61be3f434fd578fd1aac8`
+- Raw evidence SHA-256 `0c675c23b153e9fb6e7fe7e0309c46dc106dbc8d2eaece6745d8f80b6e451762`
+
+The ordinary writer passed profile verification and activation.
+One probe lacked its final tool-completion event. The service recorded
+the authenticated report before shutdown and consumed it after exit.
+The ordinary task had matching tool events throughout.
+
+### Antigravity 1.6.0 Single agent writer
+
+The installed, Google-signed CLI passed independent review on December
+17, 2026 with the same macOS writer profile. Managed 1.6.0 launches use
+`--no-server` with `--sandbox`. Each invocation logged an embedded language
+server with its own process identity and confirmed shutdown. The launch
+arguments and policy bind this mode for fresh and resumed sessions.
+
+- Effective policy SHA-256 `a90713898c6f319c7dd447e87f46458fc50a4b427daa90ae0536bbfe66ea8d49`
+- Raw evidence SHA-256 `8a6b4f5b844705d41d8e178d982931371ebbd6e92d4ae68cd31e10baf771c7c9`
+
+For each version, review correlated 27 hook events and five pairs of tool
+events with two accepted prompts in one conversation. The second turn
+recalled a value after its file was removed, rotated the credential and
+submitted an authenticated report. Both processes stopped and both
+credentials were revoked. The raw test stopped for independent review.
+Hook trust remains `observed_unverified`. A separate macOS test exercised
+the file restrictions directly.
+
+Both ordinary tasks changed only `library/greeting.txt` to `Welcome aboard.`
+plus one newline. The original checkouts retained `Welcome home.` and
+their clean status. Service restart preserved the exact pending result
+and paused queue. Neither task was accepted or merged. Both CLIs warned
+that they could not save global settings. The sandbox remained in place.
+
+### Antigravity 1.5.32 and 1.6.0 TRIP verification
+
+Each version passed six Project Setup checks and six published runtime
+checks on an isolated disposable project. Each had 22 accepted turns
+across 12 conversations. Five roles resumed in each stage with rotated
+credentials. The Final Verifier started fresh both times. All 38 tool
+calls per version had matching completion events. Only the Implementer
+wrote files. All process groups stopped. On 1.6.0, the logs confirmed
+embedded mode and shutdown on all 22 turns.
+
+During the 1.5.32 installation, the isolated CLI updated itself after
+the service wrote the approved files. Activation stopped on the version
+mismatch. With the same signed 1.5.32 executable restored in the disposable
+environment, the service recovered the existing installation with the
+original approved file hashes. No setup probe ran twice. The installed
+1.6.0 CLI completed its separate installation without recovery.
+
+These checks establish functional behavior. Both runs left eleven final
+credential records without revocation timestamps. The corresponding
+sessions and role generations exited. Prior credentials were revoked
+on resume. The role proofs do not attest OS confinement.
+
+Each version also completed a six-role ticket through **Your review**.
+After a pause and resume, the Manager selected the focused check. The Plan
+Reviewer, Code Reviewer and fresh Final Verifier approved their respective
+snapshots. The check exited successfully. Each candidate added only
+`trip-summary.txt` containing `Local trip verified` and one newline. The 47
+original paths kept their contents and modes. Neither result was accepted
+or merged.
+
+| AGY | Candidate SHA-256 |
+| --- | --- |
+| 1.5.32 | `d2feebf3001c6a1ed87f0895888dab013f0288d94fe148856925014a3e0b944a` |
+| 1.6.0 | `8d7c91a02b44785def9d8796c1d41f4e5f3d0555dbf8b3d158e768fd449a99de` |
+
+The 1.5.32 ticket paused when snapshot capture ran before the Implementer
+finished stopping. **Retry failed step** captured the same result after
+shutdown. Both live tickets preceded the coordinator fix. A separate
+regression test covers waiting for that writer to exit.
+
+### Claude 2.1.351 Single agent writer
+
+On December 17, 2026, independent review approved the macOS v5 isolated
+writer for Claude Code `2.1.351 (Claude Code)`, `claude-opus-5-5` at high
+effort. Pack revision 10 retains the earlier contracts. A separate CLI
+inspector with no role credential confirmed the version, model, effort
+and command-line settings source. The trust prompt covered the disposable
+repository as well as its worktree.
+
+Review matched 31 sequential native calls to their results, 78 hook events
+and 13 inline hook definitions. Neither turn advertised MCP tools across
+16 initial and 17 resumed requests. The unused `advisor`,
+`DeferredToolPlaceholder` and `EndConversation` entries remain untested.
+The operator selected 16 one-time permissions in the native prompts.
+The service recorded failures for those attempts and released the bridge.
+These were native decisions. No service approval was granted.
+
+Both turns read context and wrote and read their own file. Each had six
+protected shell denials, three built-in read denials, a rejected workflow
+transition and a denied control socket connection. The same conversation
+recalled the value after removal of the first file and submitted one
+authenticated result on resume. Both credentials were revoked. Late hooks
+with expired credentials were rejected. All process groups and listeners
+stopped. The acquisition test exited 101 for the required independent
+review, which resolved the outstanding hook and restriction checks.
+
+| Record | SHA-256 |
+| --- | --- |
+| Effective writer policy | `3f3e2b3d72d93ecc39dd6b0f63605d44dfef720f5ae30e9b2c6285fa67b0954d` |
+| Native evidence | `dc92b1be6656e3661dd973230924db39c93b6e7e26f36f7c034d09c1f677b4cd` |
+| First turn review | `cfd1f36438423a6b1b19251a19f6045e8684f400ba07fff69015441895eed0f2` |
+| Tool and credential checks | `ea100ac3b37b49e6d18d61e33b822f4aa849d6beb652b8e84eabd045660573a9` |
+
+A separate project passed its paid profile check and activation. Its
+ordinary task changed only `sample.txt` to `Local trip verified` and one
+newline. Independent review matched the stored candidate to the worktree
+and confirmed the original checkout was clean. Both sessions exited and
+both credentials were revoked. The probe's final tool completion was absent,
+but the service recorded the report before shutdown and consumed it after
+exit. All ordinary task calls had matching completions.
+
+After those checks, the test driver's extra `stop --drain` command returned
+an error. Cleanup stopped the host with exit code zero. Restart confirmed
+the same snapshot, paused queue and exited sessions. The instance-specific
+service Quit operation succeeded. The result remains unaccepted and unmerged.
+The private recovery record has SHA-256
+`7b2862c610c901462e6587e50e81ce502263ccfefe3d1b94fa4bde6ebf9968e4`.
+
+### Claude 2.1.351 TRIP
+
+On December 17, 2026, all six project setup checks and all six published
+runtime checks passed independent review for Claude Code `2.1.351 (Claude Code)`
+on macOS. TRIP pack revision 7 binds `claude-opus-5-5` at high effort in
+an isolated worktree. Main checkout remains unavailable.
+
+The five retained roles resumed once each per stage. The Final Verifier
+started fresh in each stage. The 22 turns produced 55 recorded model
+requests, 34 tool calls and 160 hook events. All 22 credentials were
+revoked and the process groups exited. Three setup reports and the runtime
+Implementer copy received one-time approval. The copied bytes matched the
+challenge. No persistent permission rule was added.
+
+Only the Implementer received Edit and Write. No request advertised MCP
+tools. The unused `advisor`, `DeferredToolPlaceholder` and `EndConversation`
+entries remain untested. These are functional checks. They establish
+observed hook behavior and request parameters. They do not attest backend
+model identity or prove OS confinement. Each project still needs its own
+verification.
+
+| Record | SHA-256 |
+| --- | --- |
+| Setup | `7e0f3827d02f987187693c4daa34c6e281e84a76b4aaefcb169790574c7c4c12` |
+| Published runtime | `8cb88a771a955ae473709f10b1b7c74ba6813af5c606ad0271ffd8ca4b5e6d18` |
+
+In the ordinary ticket, the Manager read literal slash, mention and shell
+prefixes from one JSON-encoded message. The exact submitted text matched
+the recorded digest, the reply returned the reversed code and no tool ran
+before Stop. The guidance digest was
+`75184648aeb9b0e4beb8f7d7fd13a55c9e6f94ef00e3312bd82c2b0ec11a4607`.
+
+After the test driver stopped on an unexpected checksum command, the
+project queue had to be resumed before the two parked conversations could
+continue. The original Manager and Implementer resumed with the same
+approved plan and the existing file. Code review approved the single-file
+candidate and the one authorized check passed. The test driver's extra
+check request was refused. There was one check execution.
+
+The Final Verifier received a rate-limit failure after delivery. The CLI
+offered to continue at the next usage reset. The service cooldown expired
+earlier. A cooldown alone is insufficient evidence of available quota.
+Keep the existing verifier connected when the CLI offers to continue.
+A delivered final review cannot be resumed as a retained conversation.

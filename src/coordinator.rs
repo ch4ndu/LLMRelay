@@ -766,6 +766,9 @@ enum ImplementationSelection {
     QuiesceCompletedImplementer {
         session_id: String,
     },
+    WaitForImplementerStop {
+        session_id: String,
+    },
     FreezeCandidate,
     DispatchImplementer,
     ProviderHeld(ProviderFailureHeld),
@@ -2183,16 +2186,22 @@ fn classify_implementation(
                 Some(IntegrationRequest::Dispatchable { .. } | IntegrationRequest::Dispatched) => {}
             }
         }
-        if has_result_on(connection, &attempt.id, "implementer", "candidate_ready")? {
-            return Ok(
-                if let Some(session_id) =
-                    running_result_session_on(connection, &attempt.id, "implementer")?
-                {
-                    ImplementationSelection::QuiesceCompletedImplementer { session_id }
-                } else {
-                    ImplementationSelection::FreezeCandidate
-                },
-            );
+        if let Some((_, _, session_id)) =
+            crate::store::eligible_implementer_candidate(connection, &attempt.id, false)?
+        {
+            let status: String = connection.query_row(
+                "SELECT status FROM sessions WHERE id=?1",
+                params![session_id],
+                |row| row.get(0),
+            )?;
+            return Ok(match status.as_str() {
+                "running" => ImplementationSelection::QuiesceCompletedImplementer { session_id },
+                "interrupt_requested" => {
+                    ImplementationSelection::WaitForImplementerStop { session_id }
+                }
+                // Freeze still requires a verified exit and rejects unresolved writers.
+                _ => ImplementationSelection::FreezeCandidate,
+            });
         }
         if no_configured_lanes && !active_role_on(connection, &attempt.id, "implementer")? {
             if let Some(blocker) = crate::repair_handoff::feedback(connection, &attempt.id)?.blocker
@@ -2412,6 +2421,21 @@ fn evaluate_implementation(
             RoleKind::Implementer,
             "workflow.integration_dispatch_available",
         )?,
+        ImplementationSelection::WaitForImplementerStop { session_id } => phase_wait_decision(
+            attempt,
+            prerequisites,
+            "workflow.implementer_stop_quiescence",
+            DecisionDisposition::Waiting,
+            DecisionEvidenceState::Pending,
+            DecisionOwner::Service,
+            serde_json::json!({"session_id":session_id}),
+            serde_json::json!({
+                "action":"waiting",
+                "for":"implementer_stop_quiescence",
+                "attempt_id":attempt.id,
+                "session_id":session_id,
+            }),
+        ),
         ImplementationSelection::QuiesceCompletedImplementer { .. }
         | ImplementationSelection::FreezeCandidate => ready_attempt_decision(
             attempt,
@@ -3361,6 +3385,7 @@ fn legacy_wait_is_visible(value: &serde_json::Value) -> bool {
                 | "accepted_lane_yield_receipts"
                 | "manager_integration_request"
                 | "integration_dispatch_uncertain"
+                | "implementer_stop_quiescence"
                 | "manager_service_stop_quiescence"
                 | "current_manager_completion_boundary"
                 | "manager_quiescence_or_recovery"
@@ -3729,6 +3754,12 @@ fn advance_implementation(
                 "session_id":session_id,
             }))
         }
+        ImplementationSelection::WaitForImplementerStop { session_id } => Ok(serde_json::json!({
+            "action":"waiting",
+            "for":"implementer_stop_quiescence",
+            "attempt_id":attempt.id,
+            "session_id":session_id,
+        })),
         ImplementationSelection::FreezeCandidate => {
             let snapshot = app.reviews.freeze(&attempt.id, "candidate")?;
             queue_manager_notice(app, attempt, CANDIDATE_FROZEN_NOTICE, false)?;
@@ -7809,20 +7840,6 @@ fn running_result_session_on(
     attempt: &str,
     role: &str,
 ) -> Result<Option<String>> {
-    if role == "implementer" {
-        if let Some((_, _, session)) =
-            crate::store::eligible_implementer_candidate(connection, attempt, false)?
-        {
-            return Ok(connection
-                .query_row(
-                    "SELECT id FROM sessions WHERE id=?1 AND status='running'",
-                    params![session],
-                    |row| row.get(0),
-                )
-                .optional()?);
-        }
-        return Ok(None);
-    }
     Ok(connection.query_row("SELECT s.id FROM role_results rr JOIN role_generations rg ON rg.id=rr.role_generation_id JOIN sessions s ON s.id=rr.session_id JOIN attempts a ON a.id=rg.attempt_id JOIN role_settings rs ON rs.effective_generation_id=rg.id AND rs.role=rg.role WHERE rg.attempt_id=?1 AND rg.role=?2 AND s.status='running' AND rr.consumed_at IS NULL AND rr.created_at>=a.updated_at ORDER BY rr.created_at DESC LIMIT 1",params![attempt,role],|row|row.get(0)).optional()?)
 }
 fn exact_handoff_ready_on(connection: &Connection, attempt: &Attempt) -> Result<bool> {
@@ -7903,7 +7920,29 @@ fn queue_manager_notice_on(
     }
     let generation:Option<String>=connection.query_row("SELECT rg.id FROM role_generations rg JOIN attempts a ON a.id=rg.attempt_id JOIN role_settings rs ON rs.task_id=a.task_id AND rs.role='manager' AND rs.effective_generation_id=rg.id WHERE rg.attempt_id=?1 AND rg.role='manager' AND rg.status='running' ORDER BY rg.generation DESC LIMIT 1",params![attempt.id],|row|row.get(0)).optional()?;
     if let Some(generation) = generation {
-        let changed=connection.execute("INSERT INTO guidance_messages(id,attempt_id,role_generation_id,body,state,reason,created_at) SELECT ?1,?2,?3,?4,'queued','awaiting_supported_idle_boundary',?6 WHERE NOT EXISTS(SELECT 1 FROM guidance_messages WHERE attempt_id=?2 AND role_generation_id=?3 AND body=?4 AND (?5 OR state IN ('queued','delivery_reserved','written_awaiting_submit','submitted')))",params![uuid::Uuid::new_v4().to_string(),attempt.id,generation,body,one_shot,Utc::now().to_rfc3339()])?;
+        // The Manager can acknowledge a notice before completing its action in
+        // the same turn. Let that turn finish before retrying a missing action.
+        let changed = connection.execute(
+            "INSERT INTO guidance_messages(id,attempt_id,role_generation_id,body,state,reason,created_at)
+             SELECT ?1,?2,?3,?4,'queued','awaiting_supported_idle_boundary',?6
+             WHERE NOT EXISTS(
+               SELECT 1 FROM guidance_messages g
+               WHERE g.attempt_id=?2 AND g.role_generation_id=?3 AND g.body=?4
+                 AND (?5 OR g.state IN ('queued','delivery_reserved','written_awaiting_submit','submitted')
+                   OR (g.state='acknowledged' AND EXISTS(
+                     SELECT 1 FROM sessions s WHERE s.id=g.delivery_session_id
+                       AND s.role_generation_id=g.role_generation_id
+                       AND s.transcript_epoch=g.delivery_transcript_epoch
+                       AND s.status='running' AND s.readiness_state='busy'))))",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                attempt.id,
+                generation,
+                body,
+                one_shot,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
         return Ok(changed == 1);
     }
     Ok(false)
@@ -8484,6 +8523,49 @@ fn running_attempt_store(
         )
         .unwrap();
     (root, database, store)
+}
+
+#[test]
+fn acknowledged_manager_notice_waits_for_idle_before_retrying() {
+    let (root, _, store) = running_attempt_store("manager-notice");
+    {
+        let connection = store.lock().unwrap();
+        connection.execute_batch(
+            "UPDATE attempts SET phase='checks' WHERE id='a';
+             INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,
+               status,authority_generation,created_at,updated_at)
+               VALUES('g','a','manager','agy',1,1,'running','g','now','now');
+             INSERT INTO role_settings(id,task_id,role,revision,config_json,effective_generation_id,created_at)
+               VALUES('manager','t','manager',1,'{}','g','now');
+             INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,
+               executable_version,transcript_epoch,readiness_state,created_at,updated_at)
+               VALUES('s','g','agy','running','{}','1.6.0','epoch','busy','now','now');",
+        ).unwrap();
+        let attempt = active_attempts_from_connection(&connection)
+            .unwrap()
+            .remove(0);
+        let queue = |body| queue_manager_notice_on(&connection, &attempt, body, false).unwrap();
+        assert!(queue(CONFORMANCE_NOTICE));
+        connection
+            .execute(
+                "UPDATE guidance_messages SET state='acknowledged',acknowledged_at='now',
+                   delivery_session_id='s',delivery_transcript_epoch='epoch' WHERE attempt_id='a'",
+                [],
+            )
+            .unwrap();
+        assert!(!queue(CONFORMANCE_NOTICE));
+        assert!(queue(FINAL_EXPLORER_NOTICE));
+        connection
+            .execute(
+                "UPDATE sessions SET readiness_state='idle_candidate' WHERE id='s'",
+                [],
+            )
+            .unwrap();
+        assert!(queue(CONFORMANCE_NOTICE));
+        assert!(!queue(CONFORMANCE_NOTICE));
+    }
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

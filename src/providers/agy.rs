@@ -11,9 +11,43 @@ use std::{
 };
 
 pub(crate) const INTERACTIVE_VERSION: &str = "1.5.25";
+pub(super) const EMBEDDED_SERVER_VERSION: &str = "1.6.0";
 
 pub(crate) fn supports_interactive(version: &str) -> bool {
-    matches!(version, INTERACTIVE_VERSION | "1.5.30" | "1.5.31")
+    matches!(
+        version,
+        INTERACTIVE_VERSION | "1.5.30" | "1.5.31" | "1.5.32" | EMBEDDED_SERVER_VERSION
+    )
+}
+
+/// Keep the supervised language server inside the per-session sandbox.
+pub(super) fn interactive_arguments(
+    version: &str,
+    model: &str,
+    effort: &str,
+    conversation: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
+    anyhow::ensure!(
+        supports_interactive(version),
+        "Unsupported interactive AGY release"
+    );
+    let mut args = vec![
+        "--sandbox".into(),
+        "--model".into(),
+        model.into(),
+        "--effort".into(),
+        effort.into(),
+    ];
+    if version == EMBEDDED_SERVER_VERSION {
+        args.push("--no-server".into());
+    }
+    if let Some(id) = conversation {
+        args.extend([
+            "--conversation".into(),
+            uuid::Uuid::parse_str(id)?.to_string(),
+        ]);
+    }
+    Ok(args)
 }
 
 // Local diagnostics have a smaller contract than an interactive role or writer.
@@ -28,7 +62,9 @@ impl Diagnostics {
     fn for_version(version: &str) -> Self {
         match (cfg!(target_os = "macos"), version) {
             (true, "1.5.20" | "1.5.25") => Self::Account,
-            (true, "1.5.30" | "1.5.31" | "1.5.32") => Self::AccountAndUsage,
+            (true, "1.5.30" | "1.5.31" | "1.5.32" | EMBEDDED_SERVER_VERSION) => {
+                Self::AccountAndUsage
+            }
             _ => Self::VersionOnly,
         }
     }
@@ -472,24 +508,20 @@ pub(crate) fn single_agent_native(
         request.effort,
     )?;
     let scope = super::single_agent_read_scope(request)?;
-    let mut arguments = vec![
-        "--sandbox".into(),
-        "--model".into(),
-        request.model.into(),
-        "--effort".into(),
-        request.effort.into(),
-    ];
-    if let Some(id) = request.native_session_id {
-        arguments.extend([
-            "--conversation".into(),
-            uuid::Uuid::parse_str(id)?.to_string(),
-        ]);
-    }
+    let arguments = interactive_arguments(
+        &installation.executable_version,
+        request.model,
+        request.effort,
+        request.native_session_id,
+    )?;
     let socket = request.role_socket.canonicalize()?;
-    let security_policy = json!({"policy_revision":"agy-single-agent-writer-v1",
+    let mut security_policy = json!({"policy_revision":"agy-single-agent-writer-v1",
         "execution_actor":"single_agent","workspace_write":true,"worktree":"<worktree>",
         "protected_roots":scope.denied_roots,"role_tools":["context","report"],
         "native_task_delivery":"conversation_bound_pre_invocation","native_storage":"one_reserved_database"});
+    if installation.executable_version == EMBEDDED_SERVER_VERSION {
+        security_policy["language_server"] = "embedded".into();
+    }
     let environment = vec![
         (
             "AGENTICJIRA_ROLE_SOCKET".into(),
@@ -649,6 +681,26 @@ mod tests {
     }
 
     #[test]
+    fn interactive_arguments_keep_the_versioned_server_mode_on_resume() -> anyhow::Result<()> {
+        let id = uuid::Uuid::new_v4().to_string();
+        for version in ["1.5.25", "1.5.30", "1.5.31", "1.5.32", "1.6.0"] {
+            let args = |session| interactive_arguments(version, "model", "high", session);
+            let mut expected = vec!["--sandbox", "--model", "model", "--effort", "high"];
+            if version == "1.6.0" {
+                expected.push("--no-server");
+            }
+            assert_eq!(args(None)?, expected);
+            expected.extend(["--conversation", id.as_str()]);
+            assert_eq!(args(Some(&id))?, expected);
+            assert!(args(Some("invalid")).is_err());
+        }
+        for version in ["1.5.32-beta", "1.5.33", "1.6.0-beta", "1.6.1"] {
+            assert!(interactive_arguments(version, "model", "high", Some(&id)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     #[cfg(target_os = "macos")]
     fn local_status_is_independent_of_role_qualification() {
         let command = |version: &str| {
@@ -656,6 +708,21 @@ mod tests {
             command.args(["-c", "echo \"$1\"", "fixture", version]);
             command
         };
+        let account_only = inspect_with(
+            command("1.5.20"),
+            |_| Ok(SignIn::CliAvailable),
+            || panic!("account inspection cannot request usage on this release"),
+        );
+        assert!(matches!(
+            account_only,
+            Installation::Installed {
+                runtime: Runtime::ManagedSignInBlockedInQualification,
+                sign_in: SignIn::CliAvailable,
+                quota: QuotaInspection::Unsupported,
+                ..
+            }
+        ));
+        assert!(!supports_interactive("1.5.20"));
         let status = inspect_with(
             command("1.5.32"),
             |version| {
@@ -673,22 +740,21 @@ mod tests {
         assert!(matches!(
             status,
             Installation::Installed {
-                runtime: Runtime::Unqualified,
+                runtime: Runtime::InteractiveRoleToolsObserved,
                 sign_in: SignIn::CliAvailable,
                 quota: QuotaInspection::Available { .. },
                 ..
             }
         ));
-        assert!(!supports_interactive("1.5.32"));
-
         let uncertain = inspect_with(
-            command("1.5.32"),
+            command("1.6.0"),
             |_| anyhow::bail!("timeout"),
             || panic!("cannot check usage"),
         );
         assert!(matches!(
             uncertain,
             Installation::Installed {
+                runtime: Runtime::InteractiveRoleToolsObserved,
                 sign_in: SignIn::Undetermined,
                 quota: QuotaInspection::Unchecked,
                 ..
@@ -752,7 +818,8 @@ mod tests {
             ("1.5.25", Runtime::InteractiveRoleToolsObserved),
             ("1.5.30", Runtime::InteractiveRoleToolsObserved),
             ("1.5.31", Runtime::InteractiveRoleToolsObserved),
-            ("1.5.32", Runtime::Unqualified),
+            ("1.5.32", Runtime::InteractiveRoleToolsObserved),
+            ("1.6.0", Runtime::InteractiveRoleToolsObserved),
         ] {
             assert_eq!(
                 fixture(&format!("echo {version}")),
@@ -760,7 +827,7 @@ mod tests {
                     version: version.into(),
                     runtime,
                     sign_in: SignIn::AuthenticationRequired,
-                    quota: if matches!(version, "1.5.30" | "1.5.31" | "1.5.32") {
+                    quota: if matches!(version, "1.5.30" | "1.5.31" | "1.5.32" | "1.6.0") {
                         QuotaInspection::Unchecked
                     } else {
                         QuotaInspection::Unsupported

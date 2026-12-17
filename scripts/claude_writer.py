@@ -212,8 +212,8 @@ def main():
     args = parser.parse_args()
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.version):
         parser.error("Use a stable X.Y.Z version.")
-    if not args.preflight and args.version not in ("2.1.346", "2.1.347"):
-        parser.error("Only --preflight is available for this CLI version. Writer evidence, trust and paid checks require 2.1.346 or 2.1.347.")
+    if not args.preflight and args.version not in ("2.1.346", "2.1.347", "2.1.351"):
+        parser.error("Only --preflight is available for this CLI version. Writer evidence, trust and paid checks require 2.1.346, 2.1.347 or 2.1.351.")
     version = f"{args.version} (Claude Code)"
     if args.check:
         summary = inspect(json.loads(args.check.read_bytes()), version)

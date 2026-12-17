@@ -264,11 +264,11 @@ Run `python3 scripts/claude_writer.py --version 2.1.351 --preflight` to check
 the exact installed Claude Code version, cmux connection, host build and
 test tools. This accepts any stable X.Y.Z version and makes no model call.
 It does not test sign-in or authorize a writer. Trust, paid and saved evidence
-checks remain limited to 2.1.346 and 2.1.347. The diagnostic defaults to
-2.1.346. Include `--version 2.1.347` for that profile, including offline checks.
+checks support 2.1.346, 2.1.347 and 2.1.351. The diagnostic defaults to
+2.1.346. Specify the exact version for every step, including offline checks.
 
 With authorization for one paid initial turn and one retained resume, run
-`python3 scripts/claude_writer.py --version 2.1.347 --run-paid`. It repeats
+`python3 scripts/claude_writer.py --version 2.1.351 --run-paid`. It repeats
 preflight, creates a disposable repository and opens **Claude writer · trust**
 in cmux. Review the repository shown there. This restricted CLI receives no
 model prompt or role credential and has no tools. It waits up to 30 minutes
@@ -291,7 +291,7 @@ the request count and tool names. Missing request records or an advertised
 MCP tool block further progress even if the writer never called that tool.
 
 For a standalone rehearsal, run
-`python3 scripts/claude_writer.py --version 2.1.347 --test-trust`.
+`python3 scripts/claude_writer.py --version 2.1.351 --test-trust`.
 This only runs preparation in a separate disposable repository.
 It cannot start a writer or carry trust over to another run.
 
@@ -301,7 +301,7 @@ seconds. Resume requires an independently inspected first turn. Keep the
 private files under the printed `.local/claude-writer-*/` directory.
 
 For read-only diagnosis, run
-`python3 scripts/claude_writer.py --version 2.1.347 --check <path-to-writer-evidence.json>`.
+`python3 scripts/claude_writer.py --version 2.1.351 --check <path-to-writer-evidence.json>`.
 It cross-checks each turn's startup hook, launch profile, policy binding and
 tool inventory. It also compares identities across turns and matches the
 final report to the resumed invocation and epoch.

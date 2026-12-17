@@ -8,9 +8,11 @@ before changing CLIs.
 
 ## Provider qualification
 
-Local account checks now cover Claude Code 2.1.351 and AGY 1.5.32. AGY also
-supports Gemini usage checks. Keep each new version out of the runtime packs
-until its TRIP roles and Single agent writer have separate live evidence.
+AGY 1.5.32 and 1.6.0 passed separate [writer and six-role checks](provider-qualification-20261011.md#antigravity-1532-single-agent-writer)
+on macOS. CLI updates require fresh verification for each affected project.
+Claude Code 2.1.351 passed independent review for [isolated writing](provider-qualification-20261011.md#claude-21351-single-agent-writer)
+and [all six TRIP roles](provider-qualification-20261011.md#claude-21351-trip)
+with Opus 5.5 at high effort. Projects need fresh checks for this version.
 
 Codex 0.178.0 passed independent review for [isolated writing](provider-qualification-20261011.md#codex-01780-structured-writer)
 and [six TRIP roles](provider-qualification-20261011.md#codex-01780-supervised-trip)
