@@ -1429,6 +1429,10 @@ export interface GeminiQuotaWindow {
   remaining_fraction: number;
   reset_time?: string;
 }
+export type GeminiQuota =
+  | { state: "unsupported" | "unchecked" | "unknown" }
+  | { state: "failed"; checkedAt: string }
+  | { state: "available"; checkedAt?: string; windows: GeminiQuotaWindow[] };
 export type AgyInstallation =
   | { state: "unavailable" | "inspection_failed" }
   | {
@@ -1436,7 +1440,7 @@ export type AgyInstallation =
     version: string;
     runtime: "managed_sign_in_blocked_in_qualification" | "interactive_role_tools_observed" | "interactive_candidate" | "unqualified";
     sign_in: "unchecked" | "cli_available" | "authentication_required" | "undetermined";
-    gemini_quota?: GeminiQuotaWindow[];
+    quota: GeminiQuota;
   };
 export interface ProviderValidationSelection {
   provider: ValidationProvider;
@@ -1452,6 +1456,7 @@ export interface ProviderInstallation {
   executable_version: string | null;
   account_identity: string | null;
   authentication: string | null;
+  requires_cli_sign_in?: boolean | null;
   model_calls_disabled_reason: string | null;
   writer_unavailable_reason?: string | null;
   trip_unavailable_reason?: string | null;

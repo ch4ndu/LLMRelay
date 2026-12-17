@@ -35,7 +35,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use subtle::{Choice, ConstantTimeEq};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
 pub(crate) mod desktop;
@@ -655,6 +655,12 @@ pub(crate) async fn serve(
     .await
 }
 
+fn bind_local_sockets(app: &Application) -> Result<(UnixListener, UnixListener)> {
+    // A managed instance survives cleanup of its temporary socket directory.
+    crate::config::create_private_socket_directory(&app.paths.socket_dir)?;
+    Ok((control::bind(app)?, crate::task_cli::bind(app)?))
+}
+
 pub(crate) async fn serve_locked(
     paths: InstancePaths,
     requested_port: u16,
@@ -740,13 +746,8 @@ pub(crate) async fn serve_locked(
     .with_context(|| format!("bind loopback port {requested_port}"))?;
     let bound = listener.local_addr()?;
     let endpoint_app = app.clone();
-    let (control_listener, role_listener) = tokio::task::spawn_blocking(move || -> Result<_> {
-        Ok((
-            control::bind(&endpoint_app)?,
-            crate::task_cli::bind(&endpoint_app)?,
-        ))
-    })
-    .await??;
+    let (control_listener, role_listener) =
+        tokio::task::spawn_blocking(move || bind_local_sockets(&endpoint_app)).await??;
     let instance_id = uuid::Uuid::new_v4().to_string();
     let boot_id = app.service_boot_id().to_owned();
     let bootstrap = if background {
@@ -3434,6 +3435,43 @@ pub(crate) mod web_operation_tests {
         let error = serve(paths.clone(), 0, false, options).await.unwrap_err();
         assert!(error.to_string().contains("overlap"));
         assert!(!paths.root.exists());
+    }
+
+    #[tokio::test]
+    async fn socket_bind_recovers_missing_directory_and_refuses_unsafe_paths() -> Result<()> {
+        use std::fs;
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+        let (root, app, _, _) = server_test_application();
+        let paths = &app.paths;
+        fs::remove_dir(&paths.socket_dir)?;
+        let listeners = bind_local_sockets(&app)?;
+        assert_eq!(fs::metadata(&paths.socket_dir)?.mode() & 0o777, 0o700);
+        assert_eq!(
+            listeners.0.local_addr()?.as_pathname(),
+            Some(paths.control_socket.as_path())
+        );
+        assert_eq!(
+            listeners.1.local_addr()?.as_pathname(),
+            Some(paths.role_socket.as_path())
+        );
+        drop(listeners);
+
+        let original = fs::metadata(&paths.control_socket)?.ino();
+        fs::set_permissions(&paths.socket_dir, fs::Permissions::from_mode(0o755))?;
+        let error = bind_local_sockets(&app).unwrap_err();
+        assert!(error.to_string().contains("group/world permissions"));
+        assert_eq!(fs::metadata(&paths.control_socket)?.ino(), original);
+        fs::remove_dir_all(&paths.socket_dir)?;
+
+        symlink(&paths.runtime, &paths.socket_dir)?;
+        let error = bind_local_sockets(&app).unwrap_err();
+        assert!(error.to_string().contains("must not be a symlink"));
+        assert!(!paths.runtime.join("control.sock").exists());
+        fs::remove_file(&paths.socket_dir)?;
+        drop(app);
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

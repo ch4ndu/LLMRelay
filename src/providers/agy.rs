@@ -16,6 +16,24 @@ pub(crate) fn supports_interactive(version: &str) -> bool {
     matches!(version, INTERACTIVE_VERSION | "1.5.30" | "1.5.31")
 }
 
+// Local diagnostics have a smaller contract than an interactive role or writer.
+#[derive(Clone, Copy, PartialEq)]
+enum Diagnostics {
+    VersionOnly,
+    Account,
+    AccountAndUsage,
+}
+
+impl Diagnostics {
+    fn for_version(version: &str) -> Self {
+        match (cfg!(target_os = "macos"), version) {
+            (true, "1.5.20" | "1.5.25") => Self::Account,
+            (true, "1.5.30" | "1.5.31" | "1.5.32") => Self::AccountAndUsage,
+            _ => Self::VersionOnly,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum Installation {
@@ -25,8 +43,8 @@ pub(crate) enum Installation {
         version: String,
         runtime: Runtime,
         sign_in: SignIn,
-        #[serde(skip_serializing_if = "Vec::is_empty")]
-        gemini_quota: Vec<QuotaWindow>,
+        #[serde(flatten)]
+        quota: QuotaInspection,
     },
 }
 
@@ -48,21 +66,50 @@ pub(crate) enum SignIn {
 }
 
 pub(crate) fn inspect() -> Installation {
-    let mut installation = inspect_command(Command::new("agy"));
-    if let Installation::Installed {
-        runtime:
-            Runtime::ManagedSignInBlockedInQualification | Runtime::InteractiveRoleToolsObserved,
-        sign_in,
-        gemini_quota,
-        version,
-    } = &mut installation
-    {
-        *sign_in = check_sign_in(version).unwrap_or(SignIn::Undetermined);
-        if matches!(version.as_str(), "1.5.30" | "1.5.31") && *sign_in == SignIn::CliAvailable {
-            *gemini_quota = inspect_usage().unwrap_or_default();
+    // Resolve the same entry point for version, account and quota.
+    let executable = match super::locate_provider_executable(crate::domain::Provider::Agy) {
+        Ok(path) if path.is_absolute() => path,
+        Err(error) if missing_executable(&error) => return Installation::Unavailable,
+        _ => return Installation::InspectionFailed,
+    };
+    inspect_with(
+        Command::new(&executable),
+        |version| check_sign_in(&executable, version),
+        || inspect_usage(&executable),
+    )
+}
+
+fn missing_executable(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<io::Error>().map(io::Error::kind) == Some(io::ErrorKind::NotFound)
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(tag = "gemini_quota_status", rename_all = "snake_case")]
+pub(crate) enum QuotaInspection {
+    Unsupported,
+    Unchecked,
+    Failed {
+        gemini_quota_checked_at: chrono::DateTime<chrono::Utc>,
+    },
+    Available {
+        gemini_quota_checked_at: chrono::DateTime<chrono::Utc>,
+        gemini_quota: Vec<QuotaWindow>,
+    },
+}
+
+impl QuotaInspection {
+    fn observed(windows: Option<Vec<QuotaWindow>>) -> Self {
+        let gemini_quota_checked_at = chrono::Utc::now();
+        match windows.filter(|rows| !rows.is_empty()) {
+            Some(gemini_quota) => Self::Available {
+                gemini_quota_checked_at,
+                gemini_quota,
+            },
+            None => Self::Failed {
+                gemini_quota_checked_at,
+            },
         }
     }
-    installation
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -73,13 +120,21 @@ pub(crate) struct QuotaWindow {
     reset_time: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-fn inspect_usage() -> Option<Vec<QuotaWindow>> {
-    let executable = super::locate_provider_executable(crate::domain::Provider::Agy).ok()?;
+// A wrapper such as cmux needs to locate the underlying CLI. Keep only
+// absolute search paths so the inspection workspace cannot supply commands.
+fn inspection_path() -> anyhow::Result<std::ffi::OsString> {
+    let path = std::env::var_os("PATH").ok_or_else(|| anyhow::anyhow!("missing PATH"))?;
+    Ok(std::env::join_paths(
+        std::env::split_paths(&path).filter(|p| p.is_absolute()),
+    )?)
+}
+
+fn inspect_usage(executable: &Path) -> Option<Vec<QuotaWindow>> {
     let (status, bytes) = bounded_inspection(
         Command::new(executable)
             .env_clear()
             .env("HOME", std::env::var_os("HOME")?)
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("PATH", inspection_path().ok()?)
             .current_dir("/")
             .args(["usage", "--json"]),
         "inspect AGY quota",
@@ -125,7 +180,11 @@ fn gemini_windows(reply: &Value) -> Option<Vec<QuotaWindow>> {
     Some(windows)
 }
 
-fn inspect_command(mut command: Command) -> Installation {
+fn inspect_with(
+    mut command: Command,
+    account: impl FnOnce(&str) -> anyhow::Result<SignIn>,
+    usage: impl FnOnce() -> Option<Vec<QuotaWindow>>,
+) -> Installation {
     let result = bounded_inspection(
         command.current_dir("/").arg("--version"),
         "inspect AGY version",
@@ -133,12 +192,7 @@ fn inspect_command(mut command: Command) -> Installation {
     );
     let bytes = match result {
         Ok((status, bytes)) if status.success() => bytes,
-        Err(error)
-            if error.downcast_ref::<io::Error>().map(io::Error::kind)
-                == Some(io::ErrorKind::NotFound) =>
-        {
-            return Installation::Unavailable;
-        }
+        Err(error) if missing_executable(&error) => return Installation::Unavailable,
         _ => return Installation::InspectionFailed,
     };
     let Ok(output) = std::str::from_utf8(&bytes) else {
@@ -158,17 +212,31 @@ fn inspect_command(mut command: Command) -> Installation {
         (true, version) if supports_interactive(version) => Runtime::InteractiveRoleToolsObserved,
         _ => Runtime::Unqualified,
     };
+    let diagnostics = Diagnostics::for_version(version);
+    let sign_in = match diagnostics {
+        Diagnostics::VersionOnly => SignIn::Unchecked,
+        Diagnostics::Account | Diagnostics::AccountAndUsage => {
+            account(version).unwrap_or(SignIn::Undetermined)
+        }
+    };
+    let quota = match diagnostics {
+        Diagnostics::AccountAndUsage if sign_in == SignIn::CliAvailable => {
+            QuotaInspection::observed(usage())
+        }
+        Diagnostics::AccountAndUsage => QuotaInspection::Unchecked,
+        _ => QuotaInspection::Unsupported,
+    };
     Installation::Installed {
         version: version.to_owned(),
         runtime,
-        sign_in: SignIn::Unchecked,
-        gemini_quota: Vec::new(),
+        sign_in,
+        quota,
     }
 }
 
 // AGY resolves --gemini-dir relative to HOME. Keep its credential lookup intact,
 // but give this inspection its own empty workspace, logs and session storage.
-fn check_sign_in(version: &str) -> anyhow::Result<SignIn> {
+fn check_sign_in(executable: &Path, version: &str) -> anyhow::Result<SignIn> {
     let home = std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("missing home"))?;
     let home = Path::new(&home);
     anyhow::ensure!(home.is_absolute(), "relative home");
@@ -186,13 +254,11 @@ fn check_sign_in(version: &str) -> anyhow::Result<SignIn> {
             config.join("settings.json"),
             br#"{"enableTerminalSandbox":true,"toolPermission":"request-review"}"#,
         )?;
-        let path = std::env::var_os("PATH").ok_or_else(|| anyhow::anyhow!("missing PATH"))?;
-        let path = std::env::join_paths(std::env::split_paths(&path).filter(|p| p.is_absolute()))?;
-        let mut command = Command::new("agy");
+        let mut command = Command::new(executable);
         command
             .env_clear()
             .env("HOME", home)
-            .env("PATH", path)
+            .env("PATH", inspection_path()?)
             .env("TMPDIR", &root)
             .env("LANG", "en_US.UTF-8")
             .current_dir(&workspace)
@@ -462,6 +528,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn agy_quota_distinguishes_missing_usage_from_exhaustion() {
+        for missing in [None, Some(vec![])] {
+            let failed = json!(QuotaInspection::observed(missing));
+            assert_eq!(failed["gemini_quota_status"], "failed");
+            assert!(failed["gemini_quota_checked_at"].is_string());
+            assert!(failed.get("gemini_quota").is_none());
+        }
+        let observed = json!(Installation::Installed {
+            version: "1.5.31".into(),
+            runtime: Runtime::InteractiveRoleToolsObserved,
+            sign_in: SignIn::CliAvailable,
+            quota: QuotaInspection::observed(Some(vec![QuotaWindow {
+                window: "5h",
+                remaining_fraction: 0.0,
+                reset_time: None,
+            }])),
+        });
+        assert_eq!(observed["gemini_quota_status"], "available");
+        assert_eq!(observed["gemini_quota"][0]["remaining_fraction"], 0.0);
+        assert!(observed["gemini_quota_checked_at"].is_string());
+    }
+
+    #[test]
     fn agy_quota_preserves_exhausted_week_when_short_window_has_no_reset() {
         let reply = json!({"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
             {"name":"Gemini Models","buckets":[
@@ -560,7 +649,76 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn local_status_is_independent_of_role_qualification() {
+        let command = |version: &str| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "echo \"$1\"", "fixture", version]);
+            command
+        };
+        let status = inspect_with(
+            command("1.5.32"),
+            |version| {
+                assert_eq!(version, "1.5.32");
+                Ok(SignIn::CliAvailable)
+            },
+            || {
+                Some(vec![QuotaWindow {
+                    window: "5h",
+                    remaining_fraction: 0.5,
+                    reset_time: None,
+                }])
+            },
+        );
+        assert!(matches!(
+            status,
+            Installation::Installed {
+                runtime: Runtime::Unqualified,
+                sign_in: SignIn::CliAvailable,
+                quota: QuotaInspection::Available { .. },
+                ..
+            }
+        ));
+        assert!(!supports_interactive("1.5.32"));
+
+        let uncertain = inspect_with(
+            command("1.5.32"),
+            |_| anyhow::bail!("timeout"),
+            || panic!("cannot check usage"),
+        );
+        assert!(matches!(
+            uncertain,
+            Installation::Installed {
+                sign_in: SignIn::Undetermined,
+                quota: QuotaInspection::Unchecked,
+                ..
+            }
+        ));
+        let unknown = inspect_with(
+            command("1.5.33"),
+            |_| panic!("no account check"),
+            || panic!("no usage check"),
+        );
+        assert!(matches!(
+            unknown,
+            Installation::Installed {
+                runtime: Runtime::Unqualified,
+                sign_in: SignIn::Unchecked,
+                quota: QuotaInspection::Unsupported,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn agy_inspection_distinguishes_absence_failure_and_release_evidence() {
+        fn inspect_command(command: Command) -> Installation {
+            inspect_with(
+                command,
+                |_| Ok(SignIn::AuthenticationRequired),
+                || panic!("no signed-in account"),
+            )
+        }
         fn fixture(script: &str) -> Installation {
             let mut command = Command::new("/bin/sh");
             command.args(["-c", script, "fixture"]);
@@ -585,7 +743,7 @@ mod tests {
                 version: "1.5.21".into(),
                 runtime: Runtime::Unqualified,
                 sign_in: SignIn::Unchecked,
-                gemini_quota: Vec::new(),
+                quota: QuotaInspection::Unsupported,
             }
         );
         #[cfg(target_os = "macos")]
@@ -601,8 +759,12 @@ mod tests {
                 Installation::Installed {
                     version: version.into(),
                     runtime,
-                    sign_in: SignIn::Unchecked,
-                    gemini_quota: Vec::new(),
+                    sign_in: SignIn::AuthenticationRequired,
+                    quota: if matches!(version, "1.5.30" | "1.5.31" | "1.5.32") {
+                        QuotaInspection::Unchecked
+                    } else {
+                        QuotaInspection::Unsupported
+                    },
                 }
             );
         }

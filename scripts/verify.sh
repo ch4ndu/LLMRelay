@@ -24,6 +24,7 @@ cargo test --locked
 if [ "$(uname -s)" = Darwin ]; then
     cargo build --locked --release
     sh "$root/scripts/build-macos-menu.sh" compile
+    python3 "$root/scripts/check-macos-startup.py"
     sh "$root/scripts/build-macos-menu.sh" receipt
 fi
 echo "LLMRelay source, Rust tests, DOM flows, and frontend asset build verified."

@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     process::{ChildStdin, ChildStdout, Command},
     time::timeout,
 };
@@ -143,12 +143,12 @@ fn validate_thread(
     Ok(())
 }
 
-struct Server {
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
+struct Server<W = ChildStdin, R = ChildStdout> {
+    input: W,
+    output: BufReader<R>,
 }
 
-impl Server {
+impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Server<W, R> {
     async fn send(&mut self, request: &Value) -> Result<()> {
         let mut bytes = serde_json::to_vec(request)?;
         bytes.push(b'\n');
@@ -209,6 +209,13 @@ impl Server {
         ephemeral: bool,
         channel: Channel,
     ) -> Result<String> {
+        let home = PathBuf::from(std::env::var_os("HOME").context("No home")?).join(".codex");
+        self.initialize(super::structured_writer_release(), &home)
+            .await?;
+        self.open_thread(resume, cwd, ephemeral, channel).await
+    }
+
+    async fn initialize(&mut self, release: &str, home: &Path) -> Result<()> {
         let mut init = rpc::initialize("init");
         init["params"]["capabilities"]["experimentalApi"] = true.into();
         let result = self.request(init).await?;
@@ -216,15 +223,22 @@ impl Server {
             result["userAgent"]
                 .as_str()
                 .and_then(|s| s.split_whitespace().next())
-                == Some("llmrelay/0.177.4")
-                && result["codexHome"]
-                    == json!(
-                        PathBuf::from(std::env::var_os("HOME").context("No home")?).join(".codex")
-                    ),
+                .and_then(|agent| agent.strip_prefix("llmrelay/"))
+                == Some(release)
+                && result["codexHome"] == json!(home),
             "Unexpected Codex installation or home"
         );
         self.send(&json!({"method":"initialized","params":{}}))
-            .await?;
+            .await
+    }
+
+    async fn open_thread(
+        &mut self,
+        resume: Option<&str>,
+        cwd: &Path,
+        ephemeral: bool,
+        channel: Channel,
+    ) -> Result<String> {
         let mut params = json!({"model":MODEL,"modelProvider":"openai","cwd":cwd,"approvalPolicy":"never","approvalsReviewer":"user"});
         let method = if let Some(id) = resume {
             uuid::Uuid::parse_str(id)?;
@@ -397,7 +411,8 @@ pub(super) fn prepare(
     providers::require_writer_selection(Provider::Codex, VERSION, request.model, request.effort)?;
     ensure!(
         request.checkout_scope.is_none(),
-        "Codex 0.177.4 needs an isolated worktree."
+        "Codex {} needs an isolated worktree.",
+        super::structured_writer_release()
     );
     let (mut compat, account, home) = inspect_stdio_config(&scope.worktree)?;
     scope.denied_roots.push(home);
@@ -408,7 +423,11 @@ pub(super) fn prepare(
         &compat.disabled_mcp_servers,
         Channel::Writer,
     )?;
-    compat.identity["revision"] = "structured-writer-0.177.4-v4".into();
+    compat.identity["revision"] = format!(
+        "structured-writer-{}-v4",
+        super::structured_writer_release()
+    )
+    .into();
     compat.identity["disabled_features"] = json!(arguments
         .windows(2)
         .filter(|w| w[0] == "--disable")

@@ -370,6 +370,7 @@ fn read_committed_files(
     }
     read_git_batch(
         root,
+        workspace_git_command(root)?,
         paths.iter().map(|path| format!("{revision}:{path}")),
         max_output_bytes,
         None,
@@ -378,12 +379,14 @@ fn read_committed_files(
 
 pub(crate) fn snapshot_blobs(
     root: &Path,
+    command: Command,
     objects: &[(&str, &str)],
     file_limit: usize,
     total_limit: usize,
 ) -> Result<Vec<Option<Vec<u8>>>> {
     read_git_batch(
         root,
+        command,
         objects.iter().map(|&(oid, _)| oid.to_owned()),
         None,
         Some((objects, file_limit, total_limit)),
@@ -404,13 +407,14 @@ impl Drop for GitBatchChild {
 
 fn read_git_batch(
     root: &Path,
+    mut command: Command,
     requests: impl IntoIterator<Item = String>,
     max_output_bytes: Option<usize>,
     snapshot_limits: Option<(&[(&str, &str)], usize, usize)>,
 ) -> Result<Option<Vec<Option<Vec<u8>>>>> {
     use std::io::{BufRead, Read, Write};
     let mut child = GitBatchChild(
-        workspace_git_command(root)?
+        command
             .args(["cat-file", "--batch"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())

@@ -107,6 +107,8 @@ elif mode == 'compile':
         str(root / 'macos/WorkspaceTickets.swift'), str(root / 'macos/Inbox.swift'),
         str(root / 'macos/InboxDetail.swift'), str(root / 'macos/ProjectBoard.swift'),
         str(root / 'macos/RunTimeline.swift'),
+        str(root / 'macos/ChangesWindow.swift'), str(root / 'macos/DiffViewer.swift'),
+        str(root / 'macos/ProviderUpgrade.swift'),
         str(root / 'macos/Tickets.swift'), str(root / 'macos/Decisions.swift'),
         str(root / 'macos/Sessions.swift'), str(root / 'macos/Conversations.swift'),
         str(root / 'macos/Projects.swift'), str(root / 'macos/Providers.swift'),

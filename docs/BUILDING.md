@@ -4,6 +4,24 @@
 
 These instructions are for contributors and anyone building a local package. To use an already-built package, follow [the README](../README.md#start-llmrelay); Rust and Deno are not runtime requirements. Run the commands below from the repository root unless a command changes directory.
 
+## Check a Codex candidate locally
+
+Use a trusted candidate executable in a separate directory. Keep the reviewed
+CLI installed while comparing versions. For example, run this on an Apple
+Silicon Mac with a Homebrew installation and Python 3.9 or newer.
+
+```sh
+python3 scripts/check-codex-upgrade.py --baseline /opt/homebrew/bin/codex \
+  --candidate /path/to/uninstalled/codex --version 0.178.0
+```
+
+The script checks exact versions, reports changed fields in app-server
+schemas, replays protocol events and tests local read and write permissions.
+It requests no model turns. Any schema change, including a description edit,
+produces a nonzero exit even when the replay and policy tests pass. Review
+the reported JSON paths before live qualification. Running this check leaves
+the supported versions unchanged.
+
 ## Requirements and verification
 
 Requirements:
@@ -26,6 +44,15 @@ cd ..
 ```
 
 `scripts/verify.sh` compiles the locked Rust application, runs the Rust causal cases, type-checks and tests the dashboard, and builds the frontend assets. On macOS it also builds the release executables and runs `scripts/build-macos-menu.sh` to compile the AppKit controller, native service client and all SwiftUI pages for macOS 12 or later. Keep its explicit Swift source list in sync when adding a page. It checks the foreground app metadata, executable identities and bundled CLI, then records the exact source, build configuration and artifact hashes in `.local/native-menu/verification.json`.
+
+The macOS verification step requires a logged-in desktop session with access
+to launchd. Before writing the receipt it runs `python3 scripts/check-macos-startup.py`
+with the release service. It registers a temporary service for a unique
+`.local/` instance, checks the workspace across restarts and replacement,
+simulates temporary folder cleanup and a failed launch, and uninstalls the
+test service. It leaves the default instance and start at login unchanged.
+On failure, the script reports the retained test path and instance-specific
+commands. To check a packaged copy, pass the path to its `Contents/MacOS/llmrelay`.
 
 `build.rs` registers the complete Vite output in the executable. The server serves only those registered paths with fixed MIME types, loopback origin checks, and a restrictive content-security policy. Verification does not launch a provider, change global provider configuration, install a login service, open the workspace or request notification permission.
 
@@ -203,11 +230,12 @@ package for dashboard operation; this limitation does not indicate a failed serv
 
 ## Claude writer diagnostic
 
-Run `python3 scripts/claude_writer.py --version 2.1.347 --preflight` to check
-the exact Claude Code version, cmux connection, host build and ignored test.
-This makes no model call. Use your normal CLI sign-in. The diagnostic defaults
-to 2.1.346. Include `--version 2.1.347` in every command for the newer
-profile, including offline checks.
+Run `python3 scripts/claude_writer.py --version 2.1.351 --preflight` to check
+the exact installed Claude Code version, cmux connection, host build and
+test tools. This accepts any stable X.Y.Z version and makes no model call.
+It does not test sign-in or authorize a writer. Trust, paid and saved evidence
+checks remain limited to 2.1.346 and 2.1.347. The diagnostic defaults to
+2.1.346. Include `--version 2.1.347` for that profile, including offline checks.
 
 With authorization for one paid initial turn and one retained resume, run
 `python3 scripts/claude_writer.py --version 2.1.347 --run-paid`. It repeats

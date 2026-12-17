@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -139,7 +140,10 @@ def build(*args):
 def prepare(version):
     if not (ROOT / "scripts/claude_writer_trust.py").is_file():
         raise ValueError("Missing interactive trust helper")
-    installed = subprocess.check_output(["claude", "--version"], text=True, timeout=10).strip()
+    installed = subprocess.check_output(
+        ["claude", "--version"], text=True, timeout=10,
+        env=dict(os.environ, DISABLE_AUTOUPDATER="1", DISABLE_UPDATES="1"),
+    ).strip()
     if installed != version:
         raise ValueError(f"Expected {version}. No fallback or installation.")
     subprocess.run(["cmux", "workspace", "list"], stdout=subprocess.DEVNULL, check=True, timeout=5)
@@ -198,7 +202,7 @@ def run_qualification(executable, test, version, *, trust_only):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--version", choices=("2.1.346", "2.1.347"), default="2.1.346",
+    parser.add_argument("--version", default="2.1.346",
                         help="exact Claude Code version to run or inspect (default 2.1.346)")
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--check", type=Path, metavar="writer-evidence.json", help="offline, read only")
@@ -206,13 +210,17 @@ def main():
     modes.add_argument("--test-trust", action="store_true", help="rehearse trust in a fresh fixture with no writer")
     modes.add_argument("--run-paid", action="store_true", help="start one explicitly authorized paid pair")
     args = parser.parse_args()
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.version):
+        parser.error("Use a stable X.Y.Z version.")
+    if not args.preflight and args.version not in ("2.1.346", "2.1.347"):
+        parser.error("Only --preflight is available for this CLI version. Writer evidence, trust and paid checks require 2.1.346 or 2.1.347.")
     version = f"{args.version} (Claude Code)"
     if args.check:
         summary = inspect(json.loads(args.check.read_bytes()), version)
     else:
         executable, test = prepare(version)
         if args.preflight:
-            print(f"{version}, cmux, host and ignored test found. No model call.")
+            print(f"{version}, cmux, host and test tools found. No model call. Writer support still requires separate qualification.")
             return 0
         summary = run_qualification(executable, test, version, trust_only=args.test_trust)
     print(json.dumps(summary, indent=2))

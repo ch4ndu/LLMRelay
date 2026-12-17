@@ -1,0 +1,430 @@
+import SwiftUI
+
+// LF is a byte delimiter. Swift String equality would also treat differently
+// encoded Unicode as equal, and Character splitting would miss CRLF.
+private struct DiffLine {
+    let text: String
+    let ending: String
+    let key: Data
+
+    static func parse(_ source: String, ignoreWhitespace: Bool) -> [Self]? {
+        var lines: [Self] = []
+        let bytes = source.utf8
+        var start = bytes.startIndex
+        while start < bytes.endIndex {
+            let stop = bytes[start...].firstIndex(of: 10) ?? bytes.endIndex
+            let hasLF = stop != bytes.endIndex
+            let end = hasLF ? bytes.index(after: stop) : stop
+            guard lines.count < 20_000, bytes.distance(from: start, to: end) <= 16_384 else { return nil }
+            let crlf = hasLF && bytes[start..<stop].last == 13
+            let content = bytes[start..<(crlf ? bytes.index(before: stop) : stop)]
+            let raw = bytes[start..<end]
+            let key = ignoreWhitespace ? Data(raw.filter { $0 != 9 && $0 != 32 && $0 != 13 }) : Data(raw)
+            lines.append(Self(text: String(decoding: content, as: UTF8.self),
+                              ending: hasLF ? (crlf ? "  CRLF" : "") : "  No final newline",
+                              key: key))
+            start = end
+        }
+        return lines
+    }
+}
+
+private struct FileDiff {
+    struct Row {
+        let before: Int?
+        let after: Int?
+        let changed: Bool
+    }
+
+    let before: [DiffLine]
+    let after: [DiffLine]
+    var rows: [Row] = []
+    var additions = 0
+    var deletions = 0
+    var grouped = false
+    let split: Bool
+    let ignoreWhitespace: Bool
+
+    init?(before: String, after: String, split: Bool, ignoreWhitespace: Bool) {
+        guard let old = DiffLine.parse(before, ignoreWhitespace: ignoreWhitespace),
+              let new = DiffLine.parse(after, ignoreWhitespace: ignoreWhitespace) else { return nil }
+        self.split = split
+        self.ignoreWhitespace = ignoreWhitespace
+        self.before = old
+        self.after = new
+        compare(old.indices, new.indices, split: split, depth: 0)
+    }
+
+    private mutating func equal(_ old: Int, _ new: Int) {
+        rows.append(Row(before: old, after: new, changed: false))
+    }
+
+    private mutating func edit(_ old: Range<Int>, _ new: Range<Int>, split: Bool) {
+        additions += new.count
+        deletions += old.count
+        if split {
+            for offset in 0..<max(old.count, new.count) {
+                rows.append(Row(before: offset < old.count ? old.lowerBound + offset : nil,
+                                after: offset < new.count ? new.lowerBound + offset : nil, changed: true))
+            }
+        } else {
+            for i in old { rows.append(Row(before: i, after: nil, changed: true)) }
+            for j in new { rows.append(Row(before: nil, after: j, changed: true)) }
+        }
+    }
+
+    private mutating func compare(_ old: Range<Int>, _ new: Range<Int>, split: Bool, depth: Int) {
+        var i = old.lowerBound, j = new.lowerBound
+        while i < old.upperBound && j < new.upperBound && before[i].key == after[j].key {
+            equal(i, j)
+            i += 1
+            j += 1
+        }
+        var a = old.upperBound, b = new.upperBound
+        while a > i && b > j && before[a - 1].key == after[b - 1].key {
+            a -= 1
+            b -= 1
+        }
+        defer { for k in a..<old.upperBound { equal(k, b + (k - a)) } }
+        guard i < a && j < b else { return edit(i..<a, j..<b, split: split) }
+
+        // Bound the quadratic worst case of difference(from:). Divide large
+        // regions at a shared line, or show the whole replacement explicitly.
+        if (a - i) + (b - j) > 1_536 {
+            if depth < 8 {
+                let mid = (i + a) / 2
+                if let pivot = (j..<b).first(where: { before[mid].key == after[$0].key }) {
+                    compare(i..<mid, j..<pivot, split: split, depth: depth + 1)
+                    equal(mid, pivot)
+                    compare((mid + 1)..<a, (pivot + 1)..<b, split: split, depth: depth + 1)
+                    return
+                }
+            }
+            grouped = true
+            return edit(i..<a, j..<b, split: split)
+        }
+        let changes = after[j..<b].map(\.key).difference(from: before[i..<a].map(\.key))
+        var removed = Set<Int>(), inserted = Set<Int>()
+        for change in changes {
+            switch change {
+            case .remove(let offset, _, _): removed.insert(i + offset)
+            case .insert(let offset, _, _): inserted.insert(j + offset)
+            }
+        }
+        while i < a || j < b {
+            let start = i, target = j
+            while removed.contains(i) { i += 1 }
+            while inserted.contains(j) { j += 1 }
+            edit(start..<i, target..<j, split: split)
+            if i < a && j < b {
+                equal(i, j)
+                i += 1
+                j += 1
+            }
+        }
+    }
+}
+
+private struct DiffSelection {
+    let visible: [Int]
+    let matches: [Int]
+    let changes: [Int]
+
+    init(_ diff: FileDiff, context: Int, query: String) {
+        var show = IndexSet()
+        var matches = [Int](), changes = [Int]()
+        for (index, row) in diff.rows.enumerated() {
+            let found = !query.isEmpty && (row.before.map { diff.before[$0].text.localizedCaseInsensitiveContains(query) } == true ||
+                                          row.after.map { diff.after[$0].text.localizedCaseInsensitiveContains(query) } == true)
+            if found { matches.append(index) }
+            if row.changed && (index == 0 || !diff.rows[index - 1].changed) { changes.append(index) }
+            if context >= 0 && (row.changed || found) {
+                show.insert(integersIn: max(0, index - context)..<min(diff.rows.count, index + context + 1))
+            }
+        }
+        self.visible = context < 0 ? Array(diff.rows.indices) : Array(show)
+        self.matches = matches
+        self.changes = changes
+    }
+}
+
+private struct DiffAnchor: Identifiable {
+    let side: String
+    let line: Int
+    let count: Int
+    var id: String { side + String(line) }
+}
+
+private struct DiffNote: View {
+    let path: String
+    let anchor: DiffAnchor
+    let submit: (String, Int, Int, String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var note = ""
+    @State private var through = ""
+
+    var body: some View {
+        let last = through.isEmpty ? anchor.line : Int(through) ?? 0
+        let valid = (anchor.line...anchor.count).contains(last)
+        let body = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Review comment").font(.headline)
+            Text(verbatim: path).font(.callout.monospaced()).lineLimit(2).truncationMode(.middle)
+            HStack {
+                Text("\(anchor.side.capitalized) · Line \(anchor.line) through")
+                TextField(String(anchor.line), text: $through).frame(width: 70).accessibilityLabel("Last line")
+            }
+            if !valid { Text("Choose a line from \(anchor.line) to \(anchor.count).").foregroundColor(.orange) }
+            TextEditor(text: $note).frame(height: 90).accessibilityLabel("Review comment")
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Add comment") {
+                    submit(anchor.side, anchor.line, last, body)
+                    dismiss()
+                }.keyboardShortcut(.defaultAction).disabled(!valid || body.isEmpty)
+            }
+        }.padding(20).frame(width: 400)
+    }
+}
+
+struct DiffViewer: View {
+    let path: String
+    let before: String
+    let after: String
+    let onComment: (String, Int, Int, String) -> Void
+    var initialSearch: String = ""
+    var canComment: Bool = true
+
+    @AppStorage("diff.split") private var split = false
+    @AppStorage("diff.ignoreWhitespace") private var ignoreWhitespace = false
+    @AppStorage("diff.wrap") private var wrap = true
+    @AppStorage("diff.context") private var context = 3
+    @AppStorage("diff.fontSize") private var fontSize = 13
+    @AppStorage("diff.accessibleColors") private var accessibleColors = false
+    @AppStorage("diff.syntax") private var syntax = true
+    @State private var search = ""
+    @FocusState private var searching: Bool
+    @State private var selected: Int?
+    @State private var anchor: DiffAnchor?
+    @State private var file: FileDiff?
+    @State private var tooLarge = false
+    @State private var selection: DiffSelection?
+
+    private var removal: Color { accessibleColors ? .orange : .red }
+    private var addition: Color { accessibleColors ? .blue : .green }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            VStack(spacing: 0) {
+                controls(proxy)
+                Divider()
+                if tooLarge {
+                    Text("File too large to display. Each version can contain up to 20,000 lines and 16 KiB per line.")
+                        .foregroundColor(.secondary).padding()
+                } else if let file, let selection, file.split == split, file.ignoreWhitespace == ignoreWhitespace {
+                    results(file, selection)
+                } else {
+                    ProgressView("Comparing saved lines…").padding()
+                }
+            }
+            .onAppear { search = initialSearch }
+            .task(id: Query(context: context, search: search, split: split, ignore: ignoreWhitespace)) {
+                let previous = file?.split == split && file?.ignoreWhitespace == ignoreWhitespace ? file : nil
+                let (next, filter) = await Task.detached(priority: .userInitiated) { [before, after, split, ignoreWhitespace, context, search] in
+                    let diff = previous ?? FileDiff(before: before, after: after, split: split, ignoreWhitespace: ignoreWhitespace)
+                    return (diff, diff.map { DiffSelection($0, context: context, query: search) })
+                }.value
+                guard !Task.isCancelled else { return }
+                tooLarge = next == nil
+                file = next
+                selection = filter
+                selected = filter?.matches.first
+                if let selected {
+                    await Task.yield()
+                    if !Task.isCancelled { proxy.scrollTo("line-\(selected)", anchor: .center) }
+                }
+            }
+        }
+        .sheet(item: $anchor) { DiffNote(path: path, anchor: $0, submit: onComment) }
+        .onChange(of: canComment) { if !$0 { anchor = nil } }
+    }
+
+    private struct Query: Equatable {
+        let context: Int
+        let search: String
+        let split: Bool
+        let ignore: Bool
+    }
+
+    private func controls(_ proxy: ScrollViewProxy) -> some View {
+        let targets = search.isEmpty ? selection?.changes ?? [] : selection?.matches ?? []
+        let position = selected.flatMap { targets.firstIndex(of: $0) }
+        func move(_ delta: Int) {
+            guard !targets.isEmpty else { return }
+            let current = position ?? (delta > 0 ? -1 : 0)
+            let target = targets[(current + delta + targets.count) % targets.count]
+            selected = target
+            proxy.scrollTo("line-\(target)", anchor: .center)
+        }
+        return HStack(spacing: 8) {
+            Picker("Layout", selection: $split) {
+                Text("Unified").tag(false)
+                Text("Split").tag(true)
+            }.pickerStyle(.segmented).labelsHidden().frame(width: 140)
+            Button { searching = true } label: { Image(systemName: "magnifyingglass") }
+                .buttonStyle(.plain).keyboardShortcut("f").accessibilityLabel("Find in file")
+            TextField("Find in file", text: $search).focused($searching)
+                .onSubmit { move(NSEvent.modifierFlags.contains(.shift) ? -1 : 1) }
+            if !search.isEmpty {
+                Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain).accessibilityLabel("Clear search")
+            }
+            Text("\(position.map { String($0 + 1) + " / " } ?? "")\(targets.count) \(search.isEmpty ? "changes" : "matches")")
+                .foregroundColor(.secondary).font(.caption.monospacedDigit()).fixedSize()
+            Group {
+                Button { move(-1) } label: { Image(systemName: "chevron.up") }
+                    .keyboardShortcut("g", modifiers: [.shift, .command])
+                    .accessibilityLabel(search.isEmpty ? "Previous change" : "Previous match")
+                Button { move(1) } label: { Image(systemName: "chevron.down") }
+                    .keyboardShortcut("g")
+                    .accessibilityLabel(search.isEmpty ? "Next change" : "Next match")
+            }.disabled(targets.isEmpty)
+            options
+        }.padding(.horizontal, 10).padding(.vertical, 8)
+    }
+
+    private var options: some View {
+        Menu {
+            Toggle("Wrap lines", isOn: $wrap)
+            Toggle("Ignore whitespace", isOn: $ignoreWhitespace)
+            Toggle("Colorblind-friendly colors", isOn: $accessibleColors)
+            Toggle("Syntax highlighting", isOn: $syntax)
+            Picker("Context", selection: $context) {
+                ForEach([0, 3, 5, 10, 20], id: \.self) { Text("\($0) lines").tag($0) }
+                Text("Entire file").tag(-1)
+            }
+            Picker("Font size", selection: $fontSize) {
+                ForEach([10, 11, 12, 13, 14, 16, 18, 20, 24], id: \.self) { Text("\($0) pt").tag($0) }
+            }
+        } label: {
+            Image(systemName: "slider.horizontal.3")
+        }.menuStyle(.borderlessButton).fixedSize().accessibilityLabel("Diff settings")
+    }
+
+    @ViewBuilder private func results(_ diff: FileDiff, _ filter: DiffSelection) -> some View {
+        HStack(spacing: 10) {
+            Text("+\(diff.additions)").foregroundColor(addition)
+            Text("−\(diff.deletions)").foregroundColor(removal)
+            if ignoreWhitespace { Text("Ignoring whitespace").foregroundColor(.orange) }
+            Spacer()
+            if canComment { Text("Click a line number to comment").foregroundColor(.secondary) }
+        }.font(.caption.monospacedDigit()).padding(.horizontal, 12).padding(.vertical, 6)
+        if diff.grouped {
+            Text("Large edits are shown as whole replacements. Counts include all lines in those sections.")
+                .font(.callout).foregroundColor(.orange).padding(.bottom, 6)
+        }
+        if filter.changes.isEmpty {
+            Text(diff.before.isEmpty && diff.after.isEmpty ? "No text in either version." :
+                (ignoreWhitespace ? "No line changes with whitespace ignored." : "No text changes."))
+                .foregroundColor(.secondary).padding(10)
+        }
+        Divider()
+        if split {
+            HStack(spacing: 0) {
+                Text("Before").frame(maxWidth: .infinity, alignment: .leading)
+                Text("After").frame(maxWidth: .infinity, alignment: .leading)
+            }.font(.callout.weight(.medium)).padding(.horizontal, 12).padding(.vertical, 6)
+            Divider()
+        }
+        ScrollView(.vertical) {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(filter.visible.indices, id: \.self) { position in
+                    let index = filter.visible[position]
+                    let previous = position > 0 ? filter.visible[position - 1] : -1
+                    if previous + 1 < index { folded(index - previous - 1) }
+                    row(diff, index).id("line-\(index)")
+                }
+                if let last = filter.visible.last, last + 1 < diff.rows.count {
+                    folded(diff.rows.count - last - 1)
+                }
+            }
+        }.background(Color(nsColor: .textBackgroundColor))
+    }
+
+    private func folded(_ count: Int) -> some View {
+        Button { context = -1 } label: {
+            Label("\(count) hidden · Show entire file", systemImage: "arrow.up.and.down")
+                .padding(.vertical, 5).padding(.leading, 14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.secondary.opacity(0.07))
+        }.buttonStyle(.plain).foregroundColor(.secondary).font(.caption)
+    }
+
+    private func row(_ diff: FileDiff, _ index: Int) -> some View {
+        let row = diff.rows[index]
+        return HStack(alignment: .top, spacing: 0) {
+            if split {
+                cell(diff, row.before, nil, row.changed)
+                Divider()
+                cell(diff, nil, row.after, row.changed)
+            } else {
+                cell(diff, row.before, row.after, row.changed)
+            }
+        }
+        .font(.system(size: CGFloat(fontSize), design: .monospaced))
+        .overlay(Rectangle().stroke(selected == index ? Color.accentColor : .clear, lineWidth: 1)
+            .allowsHitTesting(false))
+    }
+
+    private func cell(_ diff: FileDiff, _ old: Int?, _ new: Int?, _ changed: Bool) -> some View {
+        let line = new.map { diff.after[$0] } ?? old.map { diff.before[$0] }
+        let color: Color = changed && line != nil ? (new == nil ? removal : addition) : .secondary
+        return HStack(alignment: .top, spacing: 0) {
+            if !split || old != nil { number(old, count: diff.before.count, side: "before") }
+            if !split || new != nil { number(new, count: diff.after.count, side: "after") }
+            if let line {
+                Text(changed ? (new == nil ? "−" : "+") : " ").bold().foregroundColor(color)
+                    .padding(.horizontal, 7)
+                let code = (highlight(line.text) + Text(verbatim: line.ending).foregroundColor(.secondary))
+                    .textSelection(.enabled).fixedSize(horizontal: !wrap, vertical: true)
+                if wrap {
+                    code
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) { code }
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.trailing, 5).padding(.vertical, 3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(color.opacity(changed && line != nil ? 0.12 : 0))
+    }
+
+    private func number(_ index: Int?, count: Int, side: String) -> some View {
+        let label = index.map { "\(side.capitalized) line \($0 + 1)" + (canComment ? " · Add comment" : "") } ?? ""
+        return Button {
+            if let index { anchor = DiffAnchor(side: side, line: index + 1, count: count) }
+        } label: {
+            Text(verbatim: index.map { String($0 + 1) } ?? " ")
+                .frame(width: CGFloat(fontSize) * 3.4, alignment: .trailing)
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).foregroundColor(.secondary)
+            .disabled(!canComment || index == nil).accessibilityHidden(index == nil)
+            .accessibilityLabel(label).help(label)
+    }
+
+    private static let tokens = try? NSRegularExpression(pattern:
+        #"(//.*|#.*)|("(?:\\.|[^"\\])*"|'[^']*')|\b(func|fn|var|let|const|if|else|return|class|struct|public|private|import|use|enum|case|switch|for|in|while|def|async|await|function|export|from|type|interface|new|throw|guard|try|self|true|false|null|nil|\d+)\b"#)
+
+    private func highlight(_ line: String) -> Text {
+        guard syntax, line.utf8.count <= 1024, let tokens = Self.tokens else { return Text(verbatim: line) }
+        var result = AttributedString(line)
+        for token in tokens.matches(in: line, range: NSRange(line.startIndex..., in: line)) {
+            guard let range = Range(token.range, in: result) else { continue }
+            result[range].foregroundColor = token.range(at: 1).location != NSNotFound ? .secondary :
+                (token.range(at: 2).location != NSNotFound ? Color(nsColor: .systemTeal) : .purple)
+        }
+        return Text(result)
+    }
+}

@@ -22078,6 +22078,7 @@ Deno.test("Providers checks AGY only on request and distinguishes installation f
   globalThis.fetch = (async (input, init) => {
     requests.push(String(input));
     check(String(input).endsWith(path) && (init?.method ?? "GET") === "GET", "unexpected provider request");
+    if (reply instanceof Error) throw reply;
     return new Response(JSON.stringify(reply));
   }) as typeof fetch;
   try {
@@ -22102,6 +22103,19 @@ Deno.test("Providers checks AGY only on request and distinguishes installation f
         "Gemini quota unavailable"],
       [{ state: "installed", version: "1.5.32", runtime: "unqualified", sign_in: "unchecked" },
         "no verified sign-in check"],
+      [{ state: "installed", version: "1.5.32", runtime: "unqualified", sign_in: "cli_available",
+        gemini_quota_status: "available", gemini_quota_checked_at: "2026-12-17T16:00:00Z",
+        gemini_quota: [{ window: "5h", remaining_fraction: 0.5 }] }, "Gemini 5-hour quota remaining 50%"],
+      [{ state: "installed", version: "1.5.32", runtime: "unqualified", sign_in: "cli_available",
+        gemini_quota_status: "failed", gemini_quota_checked_at: "2026-12-17T16:00:04Z",
+        error: "private diagnostic" }, "Gemini quota check failed"],
+      [{ state: "installed", version: "1.5.32", runtime: "unqualified", sign_in: "authentication_required",
+        gemini_quota_status: "unchecked" }, "Gemini quota was not checked"],
+      [{ state: "installed", version: "1.5.32", runtime: "unqualified", sign_in: "undetermined",
+        gemini_quota_status: "unsupported" }, "Gemini quota checks are unavailable"],
+      [{ state: "installed", version: "1.5.33", runtime: "unqualified", sign_in: "cli_available",
+        gemini_quota_status: "unknown-state", gemini_quota: [{ window: "5h", remaining_fraction: 0.5 }] },
+        "Gemini quota unavailable"],
       [{ state: "installed", version: "1.5.30", runtime: "interactive_candidate", sign_in: "cli_available" },
         "Single agent writing is awaiting release review"],
       [{ state: "installed", version: "1.5.25", runtime: "interactive_role_tools_observed", sign_in: "cli_available" },
@@ -22119,26 +22133,44 @@ Deno.test("Providers checks AGY only on request and distinguishes installation f
       click("Check AGY status");
       await settle();
       const card = document.querySelector('[aria-label="Google Antigravity"]');
-      check(card?.textContent?.includes(expected), `missing AGY status: ${expected}`);
-      if ("gemini_quota" in data) {
-        check(card?.textContent?.includes("1.5.25, 1.5.30 or 1.5.31") && !card.textContent.includes("awaiting release review"),
+      if (!card) throw new Error("Missing AGY status panel");
+      check(card.textContent.includes(expected), `missing AGY status: ${expected}`);
+      if (data.state === "installed" && data.runtime === "interactive_role_tools_observed") {
+        check(card.textContent.includes("gemini-4-neon-high") && !card.textContent.includes("awaiting release review"),
           "the reviewed AGY writer still appears unavailable");
       }
+      if ("gemini_quota_status" in data) {
+        check(card.textContent.includes("cannot activate TRIP roles or a Single agent writer") &&
+          !card.textContent.includes("private diagnostic") && !card.textContent.includes("gemini-4-neon-high"),
+          "AGY diagnostics changed runtime eligibility or revealed private details");
+        check(card.textContent.includes("quota remaining") === (data.gemini_quota_status === "available"),
+          "AGY retained or trusted unverified quota");
+        if (data.gemini_quota_status === "failed") {
+          check(card.querySelector("time")?.getAttribute("datetime") === data.gemini_quota_checked_at &&
+            card.textContent.includes("Check AGY status to retry"), "missing failed quota time or retry");
+        }
+      }
       if ("gemini_quota" in data && data.gemini_quota.length === 2) {
-        check(card?.textContent?.includes("Gemini 5-hour quota remaining 98%. AGY did not report a reset time.") &&
+        check(card.textContent.includes("Gemini 5-hour quota remaining 98%. AGY did not report a reset time.") &&
           card.querySelector("time")?.getAttribute("datetime") === "2026-12-12T22:16:16Z",
           "AGY quota lost the weekly reset or invented a five-hour reset");
       }
       if (data.state === "installed" && data.runtime !== "ready") {
-        check(card?.textContent?.includes(data.version) && card.textContent.includes(
-          data.runtime === "unqualified" ? "no verified sign-in check"
+        check(card.textContent.includes(data.version) && card.textContent.includes(
+          data.runtime === "unqualified" ? "no verified AGY runtime for this version"
             : data.runtime === "interactive_candidate" ? "Single agent writing is awaiting release review"
             : data.runtime === "interactive_role_tools_observed" ? "Folder trust applies to the displayed workspace"
             : "when LLMRelay protected Keychain files"),
           "missing version or AGY runtime qualification");
       }
     }
-    check(requests.length === cases.length, "AGY inspection sent extra requests");
+    reply = new Error("private diagnostic");
+    click("Check AGY status");
+    await settle();
+    const error = document.querySelector('[aria-label="Google Antigravity"] [role="alert"]');
+    check(error?.textContent.includes("Check AGY status to retry") && !error.textContent.includes("private diagnostic"),
+      "AGY inspection exposed an internal error or omitted retry guidance");
+    check(requests.length === cases.length + 1, "AGY inspection sent extra requests");
   } finally {
     unmount();
     globalThis.fetch = nativeFetch;

@@ -183,6 +183,11 @@ struct DesktopRequest: Codable, Equatable {
     let body: J?
 
     var kind: String { body?["kind"].text ?? "" }
+    // Allow the bounded version, account and usage checks to finish in sequence.
+    var commandTimeout: TimeInterval {
+        if path == "/api/providers/agy/installation" || kind == "provider_validation_preview" { return 40 }
+        return 15
+    }
     var operationID: String {
         guard let body else { return "" }
         switch (path, kind) {
@@ -210,7 +215,7 @@ struct DesktopRequest: Codable, Equatable {
             }
             return parts.count == 7 && route.hasPrefix("/api/providers/agy/sessions/") && parts.last == "startup"
         }
-        if ["/api/permission-coverage", "/api/knowledge/read", "/api/knowledge/preview"].contains(path) { return true }
+        if ["/api/permission-coverage", "/api/knowledge/read", "/api/knowledge/preview", "/api/snapshot-diff"].contains(path) { return true }
         guard path == "/api/operation" else { return false }
         if isConversation {
             return body["operation"]["action"].oneOf("workspace_identity", "list", "profiles", "admissions",
@@ -295,7 +300,7 @@ private extension J {
 struct NativeClient: Sendable {
     static let responseLimit = 16 * 1024 * 1024
     let identity: DesktopIdentity
-    let exchange: @Sendable (Data) async throws -> Data
+    let exchange: @Sendable (Data, TimeInterval) async throws -> Data
 
     func read(_ path: String, body: J? = nil) async throws -> J {
         let request = DesktopRequest(path: path, body: body)
@@ -307,7 +312,7 @@ struct NativeClient: Sendable {
         if !request.isRead { try request.validateMutation() }
         let input = try request.encoded(for: identity)
         try Task.checkCancellation()
-        let output = try await exchange(input)
+        let output = try await exchange(input, request.commandTimeout)
         try Task.checkCancellation()
         return try decode(output, for: request)
     }
@@ -349,6 +354,30 @@ struct NativeClient: Sendable {
 }
 
 private extension DesktopRequest {
+    func matchesDiff(_ value: J) -> Bool {
+        guard let body, value.has("task_id", "attempt_id", "snapshot_id", "candidate_hash", "baseline"),
+              value.matches(body, "task_id", "attempt_id", "snapshot_id", "candidate_hash"),
+              value.fields["index"] == body["index"] else { return false }
+        func valid(_ file: J) -> Bool {
+            file["index"].nonnegative && file["path"].present && file["status"].oneOf("added", "deleted", "modified") &&
+                file["before_bytes"].nonnegative && file["after_bytes"].nonnegative &&
+                ["before_mode", "after_mode"].allSatisfy { file.fields[$0] == .null || file[$0].nonnegative }
+        }
+        if body["index"].isNull {
+            let files = value["files"]
+            return files.isArray && files.items.allSatisfy(valid)
+                && Set(files.items.compactMap { $0["index"].number }).count == files.items.count
+        }
+        let file = value["file"], content = value["content"]
+        guard valid(file), file["index"] == body["index"] else { return false }
+        if content["kind"].oneOf("binary", "too_large") {
+            return content["before"].isNull && content["after"].isNull
+        }
+        return content["kind"] == "text" && ["before", "after"].allSatisfy {
+            content[$0].isString && content[$0].text.utf8.count <= 512 * 1024
+        }
+    }
+
     func readMatches(_ value: J, identity: DesktopIdentity) -> Bool {
         let route = String(path.prefix { $0 != "?" })
         if route.hasPrefix("/api/tasks/") {
@@ -374,6 +403,7 @@ private extension DesktopRequest {
                     $0["decision"].validDecision && $0["can_resume_now"].isBool && $0["could_resume_after_confirmed_shutdown"].isBool
                         && $0["classification"].oneOf("resumable", "fresh_only", "blocked", "uncertain", "awaiting_approval", "complete")
                 }
+        case "/api/snapshot-diff": return matchesDiff(value)
         case "/api/diagnostics": return value["events"].isArray
         case "/api/diagnostics/runtime-bindings": return value["bindings"].isArray
         case "/api/operation": break
@@ -1643,6 +1673,7 @@ struct DesktopConfirmation: Identifiable {
 
 @MainActor
 final class DesktopModel: ObservableObject {
+    @Published var reviewNotes: [[String]: [ReviewNote]] = [:]
     @Published private(set) var state: J = .null {
         didSet { workspaceIndex = WorkspaceIndex(state) }
     }
@@ -1754,6 +1785,7 @@ final class DesktopModel: ObservableObject {
     }
 
     private func invalidateConnection() {
+        reviewNotes.removeAll()
         creatingTicket = false
         workspaceSearchRequested = false
         generation = UUID()
@@ -1921,6 +1953,17 @@ final class DesktopModel: ObservableObject {
             if case DesktopError.changed = error { readFailed(.changed) }
             throw error
         }
+    }
+
+    // A separate window follows a saved result while the main window changes selection.
+    func readChanges(_ target: ChangeTarget, index: Int64? = nil) async throws -> J {
+        guard let client, target.isCurrent(self) else { throw DesktopError.stale }
+        let origin = generation
+        var request = target.request
+        if let index { request["index"] = .int(index) }
+        let result = try await client.read("/api/snapshot-diff", body: request)
+        guard generation == origin, target.isCurrent(self) else { throw DesktopError.stale }
+        return result
     }
 
     func activate(_ activation: DesktopActivation) {

@@ -289,6 +289,8 @@ pub struct ProviderInstallationDto {
     /// Allowlisted non-secret account name; `None` when it cannot be validated.
     pub account_identity: Option<String>,
     pub authentication: Option<String>,
+    /// Some older Claude contracts predate the CLI sign-in check.
+    pub requires_cli_sign_in: Option<bool>,
     pub model_calls_disabled_reason: Option<String>,
     /// Exact installed version only. A matching version still needs project proof.
     pub writer_unavailable_reason: Option<String>,

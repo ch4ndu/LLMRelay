@@ -1551,6 +1551,33 @@ func canFreezeCheckpoint(session: J, task: J, state: J) -> Bool {
     return true
 }
 
+enum CheckpointHandoff {
+    static func draft(task: J, session: J, snapshot: J, checks: [J]) -> String {
+        let attempt = task["active_attempt"]
+        let hash = snapshot["manifest_hash"]
+        guard !attempt.id.isEmpty, attempt["id"] == session["attempt_id"],
+              attempt["id"] == snapshot["attempt_id"], !hash.text.isEmpty else { return "" }
+        let role = desktopWords(session["role"].text).capitalized
+        let goal = String(task["title"].text.prefix(512))
+        let outcome = session["latest_invocation_report"]["outcome"].text
+        var lines = ["Task · \(goal)", "Continue as \(role) · \(desktopWords(attempt["phase"].text))",
+                     "Verified checkpoint · \(hash.text)"]
+        if !outcome.isEmpty { lines.append("Latest reported outcome · \(desktopWords(outcome))") }
+        let required = checks.filter {
+            $0["attempt_id"] == attempt["id"] && $0["required"].flag &&
+                $0["selected_revision"].number != nil && $0["selected_revision"] == attempt["selected_checks_revision"]
+        }
+        if !required.isEmpty {
+            let outstanding = required.filter {
+                $0["candidate_hash"] != hash || !passedCheck($0["latest_run"], hash)
+            }
+            lines.append("Required checks without a current pass on this snapshot · \(outstanding.count) of \(required.count)")
+        }
+        lines.append("Next step · Review the saved checkpoint and continue the assigned phase within its approved scope.")
+        return lines.joined(separator: "\n")
+    }
+}
+
 @MainActor
 private struct CheckpointSwitch: View {
     let scope: SessionScope
@@ -1637,8 +1664,10 @@ private struct CheckpointSwitch: View {
                         if let selected {
                             Button("Verify checkpoint") { verify(selected) }.disabled(checking)
                             if verifiedSnapshot == selected.id {
-                                Text("Checkpoint verified. Describe pending work for the replacement.")
-                                TextEditor(text: $handoff).frame(height: 74).accessibilityLabel("Checkpoint handoff")
+                                Text("Review the handoff before switching agents. Add any missing steps.")
+                                Text("The draft uses the ticket title and recorded status. It omits transcript text, file contents and tool output.")
+                                    .font(.caption).foregroundColor(.secondary)
+                                TextEditor(text: $handoff).frame(height: 140).accessibilityLabel("Checkpoint handoff")
                                 Button("Request checkpoint switch…") { requestSwitch(selected) }
                                     .disabled(handoff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || checking)
                             }
@@ -1650,7 +1679,7 @@ private struct CheckpointSwitch: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .onChange(of: snapshotID) { _ in verifiedSnapshot = "" }
+            .onChange(of: snapshotID) { _ in verifiedSnapshot = ""; handoff = "" }
             .onChange(of: requested["revision"]) { _ in
                 handoff = ""
                 checkedRevision = ""
@@ -1729,7 +1758,13 @@ private struct CheckpointSwitch: View {
                 let input: J = ["kind": "snapshot_verify", "snapshot_id": row["id"]]
                 let reply = try await scope.model.read("/api/operation", body: input)
                 guard scope.current, snapshotID == row.id else { throw DesktopError.stale }
-                if reply["result"]["verified"].flag { verifiedSnapshot = row.id }
+                if reply["result"]["verified"].flag {
+                    if handoff.isEmpty {
+                        handoff = CheckpointHandoff.draft(task: task, session: session, snapshot: row,
+                                                          checks: scope.state["trip_task_verification"].items)
+                    }
+                    verifiedSnapshot = row.id
+                }
                 else { notice = "Checkpoint verification failed. Choose another checkpoint." }
             } catch { notice = (error as? DesktopError ?? .stale).localizedDescription }
         }

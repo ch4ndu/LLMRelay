@@ -14,6 +14,10 @@ use std::path::{Path, PathBuf};
 pub(crate) mod structured_writer;
 pub(crate) const STRUCTURED_WRITER_VERSION: &str = "codex-cli 0.177.4";
 
+pub(crate) fn structured_writer_release() -> &'static str {
+    STRUCTURED_WRITER_VERSION.trim_start_matches("codex-cli ")
+}
+
 pub const IMPLEMENTER_NATIVE_POLICY_STATUS: &str = "unknown_unattested";
 pub const IMPLEMENTER_NATIVE_POLICY_REASON: &str = "Codex Implementer requires exact current functional qualification with an owned workspace write and retained native continuity; real native approvals remain subject to authenticated user decisions and app revocation affects only app-owned rules";
 pub const DENIED_READ_FLOOR_VERSION: &str = "codex-denied-read-floor-v3";

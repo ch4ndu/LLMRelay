@@ -1,6 +1,7 @@
 import { isWorkflowProvider } from "./types";
 import type {
   AgyInstallation,
+  GeminiQuota,
   GeminiQuotaWindow,
   DesktopActivation,
   DesktopTarget,
@@ -524,6 +525,8 @@ function protocolRefusal(value: unknown): ProtocolError | undefined {
   return new ProtocolError(detail.guidance, detail.reason);
 }
 export const READ_TIMEOUT_MS = 8_000;
+// Allow sequential, bounded CLI version, sign-in and usage commands to finish.
+const PROVIDER_INSPECTION_TIMEOUT_MS = 40_000;
 export const MUTATION_TIMEOUT_MS = 15_000;
 export const transportTimeouts = {
   read: READ_TIMEOUT_MS,
@@ -1059,31 +1062,50 @@ export async function inspectAgyStartup(session: string, epoch: string, signal: 
   return stage;
 }
 
+function quotaTime(value: unknown): value is string {
+  return typeof value === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(value) &&
+    Number.isFinite(Date.parse(value));
+}
+
+function geminiQuota(result: unknown, signedIn: boolean): GeminiQuota {
+  const state = field(result, "gemini_quota_status");
+  if (state === "unsupported" || state === "unchecked") return { state };
+  if (!signedIn) return { state: "unchecked" };
+  const timestamp = field(result, "gemini_quota_checked_at");
+  const checkedAt = state !== undefined && quotaTime(timestamp) ? timestamp : undefined;
+  if (state === "failed" && checkedAt) return { state, checkedAt };
+  // Older services sent just the windows. Never fall back to them on an explicit failure.
+  if (state !== undefined && (state !== "available" || !checkedAt)) return { state: "unknown" };
+  const quota = field(result, "gemini_quota");
+  if (!Array.isArray(quota) || !quota.length || quota.length > 2) return { state: "unknown" };
+  const windows: GeminiQuotaWindow[] = [];
+  for (const item of quota) {
+    const window = field(item, "window");
+    const remaining = field(item, "remaining_fraction");
+    const reset = field(item, "reset_time");
+    if ((window !== "weekly" && window !== "5h") || windows.some((w) => w.window === window) ||
+      typeof remaining !== "number" || !Number.isFinite(remaining) || remaining < 0 || remaining > 1 ||
+      (reset !== undefined && !quotaTime(reset))) return { state: "unknown" };
+    windows.push({ window, remaining_fraction: remaining, reset_time: reset });
+  }
+  return { state: "available", checkedAt, windows };
+}
+
 export async function inspectAgyInstallation(signal: AbortSignal): Promise<AgyInstallation> {
   const result = await json<unknown>("/api/providers/agy/installation",
-    { signal, cache: "no-store" }, 20_000);
+    { signal, cache: "no-store" }, PROVIDER_INSPECTION_TIMEOUT_MS).catch(() => {
+      throw new Error("LLMRelay could not check AGY. Choose Check AGY status to retry.");
+    });
   const state = field(result, "state");
   if (state === "unavailable" || state === "inspection_failed") return { state };
   const version = field(result, "version");
   const runtime = field(result, "runtime");
   const sign_in = field(result, "sign_in");
   if (state === "installed" && typeof version === "string" && /^[0-9][A-Za-z0-9.+-]{0,95}$/.test(version) &&
-    ((runtime === "unqualified" && sign_in === "unchecked") ||
-      ((runtime === "managed_sign_in_blocked_in_qualification" || runtime === "interactive_role_tools_observed" || runtime === "interactive_candidate") &&
-        (sign_in === "cli_available" || sign_in === "authentication_required" || sign_in === "undetermined")))) {
-    const quota = field(result, "gemini_quota");
-    const valid = Array.isArray(quota) && quota.length <= 2 &&
-      new Set(quota.map((item) => field(item, "window"))).size === quota.length &&
-      quota.every((item): item is GeminiQuotaWindow => {
-        const window = field(item, "window");
-        const remaining = field(item, "remaining_fraction");
-        const reset = field(item, "reset_time");
-        return (window === "weekly" || window === "5h") &&
-          typeof remaining === "number" && remaining >= 0 && remaining <= 1 &&
-          (reset === undefined || (typeof reset === "string" && Number.isFinite(Date.parse(reset))));
-      });
-    return { state, version, runtime, sign_in,
-      gemini_quota: valid && sign_in === "cli_available" ? quota : undefined };
+    (runtime === "unqualified" || runtime === "managed_sign_in_blocked_in_qualification" ||
+      runtime === "interactive_role_tools_observed" || runtime === "interactive_candidate") &&
+    (sign_in === "unchecked" || sign_in === "cli_available" || sign_in === "authentication_required" || sign_in === "undetermined")) {
+    return { state, version, runtime, sign_in, quota: geminiQuota(result, sign_in === "cli_available") };
   }
   throw new Error("The service returned an unfamiliar AGY inspection result. Refresh after updating LLMRelay.");
 }
@@ -1405,12 +1427,13 @@ async function featureOperationWithEpoch<T>(
       "missing_required_feature",
     );
   }
+  const timeout = body.kind === "provider_validation_preview" ? PROVIDER_INSPECTION_TIMEOUT_MS : undefined;
   const response = await preserveMutationIdentity(
     jsonWithEpoch<{ result: unknown }>("/api/operation", {
       method: "POST",
       body: JSON.stringify(body),
       signal,
-    }, undefined, [feature], undefined, epoch, kind),
+    }, timeout, [feature], undefined, epoch, kind),
     kind === "mutation" ? id : undefined,
   );
   const result = field(response.value, "result");

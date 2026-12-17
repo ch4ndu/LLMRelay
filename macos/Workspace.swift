@@ -7,6 +7,9 @@ struct ServiceStatus: Decodable, Equatable {
     enum Observation: String, Decodable {
         case running, draining, offline = "offline_or_unavailable"
     }
+    enum StartupState: String, Decodable {
+        case starting, exited, notLoaded = "not_loaded", unavailable
+    }
 
     let instance_key: String
     let data_dir: String
@@ -18,10 +21,21 @@ struct ServiceStatus: Decodable, Equatable {
     let desired_running: Bool
     let pending_installation: Bool
     let observed: Observation
+    let startup_state: StartupState?
+    let installed_executable_sha256: String?
+    var bundledSHA256: String?
 
     var online: Bool { observed != .offline }
+    var needsUpdate: Bool {
+        guard installed, let bundledSHA256, let installed_executable_sha256 else { return false }
+        return bundledSHA256 != installed_executable_sha256
+    }
+    var installTitle: String { needsUpdate && !pending_installation ? "Update service" : "Install dormant service" }
     var canInstall: Bool { !online && !desired_running && (pending_installation || login_pending == nil) }
-    var canStart: Bool { !online && installed && !pending_installation }
+    var canStart: Bool {
+        !online && installed && !pending_installation && !needsUpdate && startup_state != .starting
+    }
+    var canStop: Bool { observed == .running || desired_running }
     var canStartFresh: Bool { canInstall && !pending_installation && !login_enabled }
     var nextLoginOperation: LoginOperation { login_pending ?? (login_enabled ? .disable : .enable) }
     var loginActionTitle: String {
@@ -32,8 +46,41 @@ struct ServiceStatus: Decodable, Equatable {
         switch observed {
         case .running: return "Running"
         case .draining: return "Draining"
-        case .offline: return installed && !desired_running ? "Stopped or unavailable" : "Offline or unavailable"
+        case .offline:
+            if pending_installation { return "Installation interrupted" }
+            if !installed { return "Service not installed" }
+            if needsUpdate { return "Service update needed" }
+            if !desired_running { return "Service stopped" }
+            switch startup_state {
+            case .starting: return "Service not ready"
+            case .exited: return "Service exited"
+            case .notLoaded: return "Service did not launch"
+            case .unavailable, nil: return "Service unavailable"
+            }
         }
+    }
+
+    var recovery: String {
+        if pending_installation { return "Choose Install dormant service to finish the interrupted installation." }
+        if login_pending != nil { return "Use the LLMRelay menu bar to finish the interrupted login change." }
+        if needsUpdate {
+            if desired_running {
+                return "The installed service differs from this app. Choose Stop service and drain work to clear the start request. Then choose Update service."
+            }
+            return "Choose Update service to install the copy bundled with this app. Your data stays in this folder. Then choose Start service."
+        }
+        if desired_running {
+            switch startup_state {
+            case .starting:
+                return "The service process is running but hasn’t responded yet. Refresh status. If this continues, check service-error.log in the diagnostics folder."
+            case .exited, .notLoaded:
+                return "Check service-error.log in the diagnostics folder, then choose Start service to try again."
+            case .unavailable, nil:
+                return "LLMRelay couldn’t confirm whether the service started. Refresh status and check the diagnostics folder before retrying."
+            }
+        }
+        if installed { return "Start the service for this instance to browse tasks and running sessions." }
+        return "Install the service for this instance, then choose Start service when ready. Installation leaves it stopped."
     }
 }
 
@@ -194,6 +241,12 @@ final class WorkspaceModel: ObservableObject {
     @Published var busy = false
     @Published var notice = ""
     @Published var installFailure: InstallationFailure?
+    @Published var starting = false
+    @Published var startFailure: (generation: String?, message: String)?
+    var serviceLabel: String {
+        if starting { return "Starting service…" }
+        return status?.label ?? (problem == nil ? "Connecting" : "Unavailable")
+    }
     @Published var searchRequested = false
     @Published private(set) var snapshot: WorkspaceSnapshot?
     @Published private(set) var problem: WorkspaceProblem?
@@ -285,7 +338,7 @@ private func displayWords(_ code: String) -> String {
     return words.prefix(1).uppercased() + String(words.dropFirst())
 }
 
-enum WorkspaceAction { case refresh, dashboard, install, start, startFresh }
+enum WorkspaceAction { case refresh, dashboard, install, start, stop, diagnostics, startFresh }
 
 @MainActor
 struct WorkspaceHeader: View {
@@ -296,7 +349,7 @@ struct WorkspaceHeader: View {
         HStack(spacing: 14) {
             HStack(spacing: 6) {
                 Circle().fill(serviceColor).frame(width: 8, height: 8).accessibilityHidden(true)
-                Text(verbatim: model.status?.label ?? (model.problem == nil ? "Connecting" : "Unavailable"))
+                Text(verbatim: model.serviceLabel)
                     .font(.headline)
             }
             Divider().frame(height: 18)
@@ -371,21 +424,36 @@ struct WorkspaceView: View {
     }
 
     @ViewBuilder private var connection: some View {
-        if let problem = model.problem {
-            placeholder("exclamationmark.triangle", problem.title, problem.localizedDescription)
+        if model.starting {
+            ProgressView("Starting service and checking the connection…")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if let problem = model.problem {
+            VStack(spacing: 16) {
+                placeholder("exclamationmark.triangle", problem.title, problem.localizedDescription)
+                startupDetails
+            }
         } else if let status = model.status, !status.online {
             VStack(spacing: 16) {
-                Image(systemName: model.installFailure == nil ? "power" : "exclamationmark.triangle")
+                Image(systemName: model.installFailure == nil && !status.desired_running && model.startFailure == nil
+                      ? "power" : "exclamationmark.triangle")
                     .font(.largeTitle).foregroundColor(.secondary)
-                Text(verbatim: model.installFailure?.title ?? status.label).font(.title2.bold())
-                Text(verbatim: model.installFailure?.detail ?? recovery(status))
+                let failedBeforeLaunch = model.startFailure != nil && !status.desired_running
+                Text(verbatim: model.installFailure?.title ?? (failedBeforeLaunch ? "Couldn’t start the service" : status.label))
+                    .font(.title2.bold())
+                Text(verbatim: model.installFailure?.detail ?? (failedBeforeLaunch
+                    ? "Review the startup error and refresh status before retrying." : status.recovery))
                     .multilineTextAlignment(.center).frame(maxWidth: 480).textSelection(.enabled)
-                if status.canInstall && (!status.installed || status.pending_installation) {
-                    Button("Install dormant service") { send(.install) }
+                startupDetails
+                if status.canInstall && (!status.installed || status.pending_installation || status.needsUpdate || model.installFailure != nil) {
+                    Button(status.installTitle) { send(.install) }
                         .buttonStyle(.borderedProminent).disabled(model.busy)
-                } else if status.canStart {
+                }
+                if status.canStart {
                     Button("Start service") { send(.start) }
                         .buttonStyle(.borderedProminent).disabled(model.busy)
+                }
+                if status.canStop {
+                    Button("Stop service and drain work") { send(.stop) }.disabled(model.busy)
                 }
                 if model.installFailure != nil && status.canStartFresh {
                     Button("Start fresh…") { send(.startFresh) }
@@ -398,12 +466,17 @@ struct WorkspaceView: View {
         }
     }
 
-    private func recovery(_ status: ServiceStatus) -> String {
-        if status.pending_installation { return "Repeat Install in the LLMRelay menu to finish the interrupted installation." }
-        if status.login_pending != nil { return "Use the LLMRelay menu bar to finish the interrupted login change." }
-        if status.desired_running { return "The service was requested but can’t be reached. Refresh or use Show diagnostics folder in the menu bar." }
-        if status.installed { return "Start the service for this instance to browse tasks and running sessions." }
-        return "Install the service for this instance, then choose Start service when ready. Installation leaves it stopped."
+    @ViewBuilder private var startupDetails: some View {
+        if let failure = model.startFailure {
+            DisclosureGroup("Startup error") {
+                ScrollView {
+                    Text(verbatim: failure.message).font(.callout).textSelection(.enabled)
+                }.frame(maxHeight: 112)
+            }.frame(maxWidth: 480)
+        }
+        if model.startFailure != nil || model.status?.desired_running == true {
+            Button("Show diagnostics folder") { send(.diagnostics) }.disabled(model.busy)
+        }
     }
 
     private func placeholder(_ symbol: String, _ title: String, _ message: String) -> some View {

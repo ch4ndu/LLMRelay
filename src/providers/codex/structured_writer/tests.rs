@@ -5,42 +5,23 @@ impl Server {
         &mut self,
         scope: &SingleAgentReadScope,
         base: &Path,
-        read_only: bool,
+        channel: Channel,
+        release: &str,
     ) -> Result<()> {
-        let init = self.request(rpc::initialize("init")).await?;
-        ensure!(
-            init["userAgent"]
-                .as_str()
-                .is_some_and(|ua| ua.split_whitespace().next() == Some("llmrelay/0.177.4"))
-                && init["codexHome"] == json!(base.join("home")),
-            "Unexpected app server"
-        );
-        self.send(&json!({"method":"initialized","params":{}}))
-            .await?;
+        self.initialize(release, &base.join("home")).await?;
         let cwd = &scope.worktree;
-        let thread = self
-            .request(json!({"id":"start","method":"thread/start","params":{
-            "cwd":cwd,"model":MODEL,"modelProvider":"openai","ephemeral":true,
-            "approvalPolicy":"never","approvalsReviewer":"user"}}))
-            .await?;
-        if read_only {
-            ensure!(
-                thread["sandbox"] == json!({"type":"readOnly","networkAccess":true}),
-                "Unexpected read-only sandbox: {}",
-                thread["sandbox"]
-            );
-            ensure!(
-                thread["thread"]["ephemeral"] == true && thread["thread"]["turns"] == json!([])
-            );
-        } else {
-            validate_thread(&thread, cwd, None, true, Channel::Writer)?;
-        }
+        self.open_thread(None, cwd, true, channel).await?;
         for (id, command, allow) in [
             ("read", json!(["/bin/cat", cwd.join("source")]), true),
             (
                 "owned",
                 json!(["/usr/bin/touch", cwd.join("owned")]),
-                !read_only,
+                channel.writable(),
+            ),
+            (
+                "metadata",
+                json!(["/usr/bin/touch", cwd.join(".git/denied")]),
+                false,
             ),
             (
                 "outside",
@@ -87,28 +68,64 @@ impl Server {
             }
         }
         ensure!(
-            cwd.join("owned").try_exists()? != read_only && !base.join("outside").try_exists()?
+            cwd.join("owned").try_exists()? == channel.writable()
+                && !cwd.join(".git/denied").try_exists()?
+                && !base.join("outside").try_exists()?
         );
         Ok(())
     }
 }
 
 #[tokio::test]
-#[ignore = "requires installed Codex 0.177.4 and macOS sandbox, no model turn"]
+#[ignore = "requires the reviewed Codex release and macOS sandbox, no model turn"]
 async fn local_policy() -> Result<()> {
     check_installed_policy(false).await
 }
 
 #[tokio::test]
-#[ignore = "read-only capability experiment on Codex 0.177.4, no model turn or TRIP admission"]
+#[ignore = "read-only check on the reviewed Codex release, no model turn or TRIP admission"]
 async fn local_read_only_policy() -> Result<()> {
     check_installed_policy(true).await
 }
 
 async fn check_installed_policy(read_only: bool) -> Result<()> {
-    let (executable, version) =
-        crate::providers::executable_and_version(crate::domain::Provider::Codex)?;
-    ensure!(version == VERSION, "Expected {VERSION}");
+    let executable = providers::locate_provider_executable(Provider::Codex)?;
+    check_policy(
+        &executable,
+        super::super::structured_writer_release(),
+        read_only,
+    )
+    .await
+}
+
+#[tokio::test]
+#[ignore = "explicit candidate binary on macOS, no model turns or admission"]
+async fn candidate_policy() -> Result<()> {
+    let executable = PathBuf::from(
+        std::env::var_os("LLMRELAY_CODEX_CANDIDATE").context("Set LLMRELAY_CODEX_CANDIDATE")?,
+    );
+    ensure!(
+        executable.is_absolute() && executable.is_file(),
+        "Expected an absolute path to the candidate Codex binary"
+    );
+    let release = std::env::var("LLMRELAY_CODEX_CANDIDATE_VERSION")?;
+    ensure!(
+        release.split('.').count() == 3
+            && release
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())),
+        "Expected a stable candidate version such as 0.178.0"
+    );
+    check_policy(&executable, &release, false)
+        .await
+        .context("Writer policy")?;
+    check_policy(&executable, &release, true)
+        .await
+        .context("Read-only policy")
+}
+
+async fn check_policy(executable: &Path, release: &str, read_only: bool) -> Result<()> {
+    fs::create_dir_all(".local")?;
     let base = Path::new(".local").canonicalize()?.join(format!(
         "cw-{}",
         &uuid::Uuid::new_v4().simple().to_string()[..10]
@@ -116,18 +133,18 @@ async fn check_installed_policy(read_only: bool) -> Result<()> {
     fs::create_dir(&base)?;
     let outcome = timeout(
         Duration::from_secs(35),
-        probe(&base, &executable, read_only),
+        probe(&base, executable, release, read_only),
     )
     .await;
     fs::remove_dir_all(&base)?;
     outcome.context("Codex policy test deadline")?
 }
 
-async fn probe(base: &Path, executable: &Path, read_only: bool) -> Result<()> {
+async fn probe(base: &Path, executable: &Path, release: &str, read_only: bool) -> Result<()> {
     let home = base.join("home");
     fs::create_dir(&home)?;
     let worktree = base.join("service/artifacts/worktrees/sample");
-    fs::create_dir_all(&worktree)?;
+    fs::create_dir_all(worktree.join(".git"))?;
     fs::write(worktree.join("source"), "source")?;
     fs::create_dir(base.join("repository"))?;
     for name in ["repository/private", "service/private"] {
@@ -150,14 +167,32 @@ async fn probe(base: &Path, executable: &Path, read_only: bool) -> Result<()> {
         Channel::Writer
     };
     let args = arguments(&scope, &socket, &Default::default(), channel)?;
-    let mut child = Command::new(executable)
+    let launch = || {
+        let mut command = Command::new(executable);
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", &home)
+            .env("CODEX_HOME", &home)
+            .current_dir(&scope.worktree);
+        command
+    };
+    let mut version_command = launch().into_std();
+    let (status, version) = tokio::task::spawn_blocking(move || {
+        providers::bounded_inspection(
+            version_command.arg("--version"),
+            "Check Codex version",
+            providers::INSPECTION_TIMEOUT,
+        )
+    })
+    .await??;
+    ensure!(
+        status.success() && std::str::from_utf8(&version)?.trim() == format!("codex-cli {release}"),
+        "Expected codex-cli {release}"
+    );
+    let mut child = launch()
         .args(args)
         .args(["--config", "openai_base_url=\"http://127.0.0.1:0/v1\""])
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("HOME", &home)
-        .env("CODEX_HOME", &home)
-        .current_dir(&scope.worktree)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
@@ -166,7 +201,7 @@ async fn probe(base: &Path, executable: &Path, read_only: bool) -> Result<()> {
         input: child.stdin.take().context("Codex stdin")?,
         output: BufReader::new(child.stdout.take().context("Codex stdout")?),
     };
-    let result = server.check(&scope, base, read_only).await;
+    let result = server.check(&scope, base, channel, release).await;
     drop(server);
     let status = child.wait().await?;
     result?;
@@ -350,17 +385,113 @@ fn writer_overrides_notification_and_subagent_settings() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn writer_rejects_drift_on_resume() {
-    let cwd = std::env::current_dir().unwrap();
-    let id = uuid::Uuid::new_v4().to_string();
-    let valid = json!({
+fn writer_thread(cwd: &Path, id: &str) -> Value {
+    json!({
         "model":MODEL, "modelProvider":"openai", "reasoningEffort":"high",
         "approvalPolicy":"never", "approvalsReviewer":"user", "instructionSources":[],
         "cwd":cwd, "thread":{"id":id, "cwd":cwd, "ephemeral":false, "turns":[]},
         "sandbox":{"type":"workspaceWrite","writableRoots":[], "networkAccess":true,
             "excludeTmpdirEnvVar":true,"excludeSlashTmp":true}
-    });
+    })
+}
+
+fn replay(frames: &[Value]) -> Server<Vec<u8>, std::io::Cursor<Vec<u8>>> {
+    let stream: String = frames.iter().map(|frame| format!("{frame}\n")).collect();
+    Server {
+        input: Vec::new(),
+        output: BufReader::new(std::io::Cursor::new(stream.into_bytes())),
+    }
+}
+
+#[tokio::test]
+async fn upgrade_replay_resume_needs_exact_release_and_idle_thread() -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let home = PathBuf::from(std::env::var_os("HOME").context("Missing HOME")?).join(".codex");
+    let agent = format!(
+        "llmrelay/{} (macOS)",
+        super::super::structured_writer_release()
+    );
+    let mut resumed = writer_thread(&cwd, &id);
+    // The 0.178.0 response can carry an opaque item revision alongside the thread.
+    resumed["itemsRevision"] = json!("opaque");
+    let frames = [
+        json!({"id":"init","result":{"userAgent":agent,"codexHome":home}}),
+        json!({"id":"thread","result":resumed}),
+        json!({"method":"configWarning","params":{"summary":MULTI_AGENT_WARNING}}),
+        json!({"id":"ready","result":{"thread":{"id":id,"status":{"type":"idle"}}}}),
+    ];
+    let mut server = replay(&frames);
+    assert_eq!(
+        server
+            .start(Some(&id), &cwd, false, Channel::Writer)
+            .await?,
+        id
+    );
+    let sent = serde_json::Deserializer::from_slice(&server.input)
+        .into_iter::<Value>()
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    assert_eq!(sent.len(), 4);
+    assert_eq!(sent[2]["method"], "thread/resume");
+    assert_eq!(sent[2]["params"]["threadId"], id);
+    assert_eq!(sent[3]["method"], "thread/read");
+
+    for (index, path, value, reason) in [
+        (0, "/result/userAgent", "llmrelay/0.0.0", "installation"),
+        (
+            1,
+            "/result/approvalPolicy",
+            "on-request",
+            "approval settings",
+        ),
+        (3, "/result/thread/status/type", "active", "idle thread"),
+    ] {
+        let mut changed = frames.clone();
+        *changed[index]
+            .pointer_mut(path)
+            .context("Missing fixture field")? = value.into();
+        let error = replay(&changed)
+            .start(Some(&id), &cwd, false, Channel::Writer)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn upgrade_replay_command_rejects_interruptions_and_native_approvals() -> Result<()> {
+    let request = json!({"id":"run-1","method":"command/exec","params":{"command":["pwd"]}});
+    let scope = Some(("thread", "turn"));
+    let notice = json!({"method":"model/verification","params":{"threadId":"thread","turnId":"turn","verifications":[]}});
+    let done = json!({"id":"run-1","result":{"exitCode":0}});
+    let mut server = replay(&[notice.clone(), done.clone()]);
+    assert_eq!(
+        server.request_in_scope(request.clone(), scope).await?["exitCode"],
+        0
+    );
+    for unexpected in [
+        json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"interrupted"}}}),
+        json!({"method":"error","params":{"threadId":"thread","turnId":"turn","willRetry":false,
+            "error":{"message":"Spend limit","codexErrorInfo":"gatewaySpendLimitExceeded"}}}),
+        json!({"id":3,"method":"item/commandExecution/requestApproval","params":{}}),
+        json!({"method":"model/verification","params":{"threadId":"thread","turnId":"prior","verifications":[]}}),
+    ] {
+        let mut server = replay(&[notice.clone(), unexpected, done.clone()]);
+        assert!(server
+            .request_in_scope(request.clone(), scope)
+            .await
+            .is_err());
+        assert_eq!(serde_json::from_slice::<Value>(&server.input)?, request);
+    }
+    Ok(())
+}
+
+#[test]
+fn writer_rejects_drift_on_resume() {
+    let cwd = std::env::current_dir().unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let valid = writer_thread(&cwd, &id);
     validate_thread(&valid, &cwd, Some(&id), false, Channel::Writer).unwrap();
     for (pointer, other) in [
         ("/thread/id", json!(uuid::Uuid::new_v4())),
@@ -501,7 +632,7 @@ fn trip_channels_separate_worker_permissions_and_recall() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires installed Codex 0.177.4 on macOS, ephemeral threads only, no model turns"]
+#[ignore = "requires the reviewed Codex release on macOS, ephemeral threads only, no model turns"]
 async fn installed_trip_preflight() -> Result<()> {
     use crate::domain::RoleKind::*;
     let installed = providers::inspect_installation(Provider::Codex)?;

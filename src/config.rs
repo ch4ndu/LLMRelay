@@ -5,7 +5,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_PORT: u16 = 4317;
@@ -187,13 +187,14 @@ fn canonical_identity(path: &Path) -> Result<PathBuf> {
     Ok(resolved)
 }
 
-fn create_private_socket_directory(path: &Path) -> Result<()> {
+pub(crate) fn create_private_socket_directory(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => validate_socket_directory(path, &metadata),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir(path)
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(path)
                 .with_context(|| format!("create private socket directory {}", path.display()))?;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
             let metadata = fs::symlink_metadata(path)?;
             validate_socket_directory(path, &metadata)
         }

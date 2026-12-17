@@ -5,8 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-#[cfg(test)]
 use std::process::Command;
+
+pub(crate) mod comparison;
 
 const FILE_LIMIT: u64 = 10 * 1024 * 1024;
 const SNAPSHOT_LIMIT: u64 = 100 * 1024 * 1024;
@@ -415,11 +416,19 @@ struct CommitEntry {
     symlink_target: Option<String>,
 }
 
-fn commit_entries<'a>(
-    repository: &crate::workspace::RepositoryInfo,
+struct TreeBlob<'a> {
+    path: &'a str,
+    mode: u32,
+    oid: String,
+    size: u64,
+}
+
+fn tree_blobs<'a>(
+    mut command: Command,
     commit: &str,
     entries: impl IntoIterator<Item = &'a SnapshotEntry>,
-) -> Result<BTreeMap<&'a str, CommitEntry>> {
+    with_sizes: bool,
+) -> Result<Vec<TreeBlob<'a>>> {
     let paths = entries
         .into_iter()
         .map(|entry| {
@@ -428,11 +437,20 @@ fn commit_entries<'a>(
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
     if paths.is_empty() {
-        return Ok(BTreeMap::new());
+        return Ok(Vec::new());
     }
-    let output = crate::workspace::workspace_git_command(&repository.root)?
-        .args(["-c", "core.quotePath=false", "ls-tree", "-r", "-z", commit])
-        .output()?;
+    command.args(["-c", "core.quotePath=false", "ls-tree", "-r", "-z"]);
+    if with_sizes {
+        command.arg("-l");
+    }
+    command.arg(commit);
+    if with_sizes && paths.len() == 1 {
+        command
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .arg("--")
+            .args(paths.values());
+    }
+    let output = command.output()?;
     if !output.status.success() {
         bail!("git ls-tree failed for {commit}")
     }
@@ -450,25 +468,53 @@ fn commit_entries<'a>(
             continue;
         };
         let mut fields = std::str::from_utf8(&line[..separator])?.split_whitespace();
-        let (Some(mode), Some("blob"), Some(oid), None) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
+        let (Some(mode), Some("blob"), Some(oid), size, None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
             bail!("unsupported git tree entry for {path}")
         };
         if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             bail!("invalid git object identity for {path}")
         }
-        matched.push((path, u32::from_str_radix(mode, 8)?, oid));
+        if with_sizes != size.is_some() {
+            bail!("unexpected git tree entry size for {path}")
+        }
+        matched.push(TreeBlob {
+            path,
+            mode: u32::from_str_radix(mode, 8)?,
+            oid: oid.to_owned(),
+            // Only the comparison uses ls-tree --long for the blob size.
+            size: size.unwrap_or("0").parse()?,
+        });
     }
+    Ok(matched)
+}
+
+fn commit_entries<'a>(
+    repository: &crate::workspace::RepositoryInfo,
+    commit: &str,
+    entries: impl IntoIterator<Item = &'a SnapshotEntry>,
+) -> Result<BTreeMap<&'a str, CommitEntry>> {
+    let matched = tree_blobs(
+        crate::workspace::workspace_git_command(&repository.root)?,
+        commit,
+        entries,
+        false,
+    )?;
     if matched.is_empty() {
         return Ok(BTreeMap::new());
     }
     let objects = matched
         .iter()
-        .map(|&(path, _, oid)| (oid, path))
+        .map(|item| (item.oid.as_str(), item.path))
         .collect::<Vec<_>>();
     let blobs = crate::workspace::snapshot_blobs(
         &repository.root,
+        crate::workspace::workspace_git_command(&repository.root)?,
         &objects,
         FILE_LIMIT as usize,
         SNAPSHOT_LIMIT as usize,
@@ -476,7 +522,7 @@ fn commit_entries<'a>(
     matched
         .into_iter()
         .zip(blobs)
-        .map(|((path, mode, _), blob)| {
+        .map(|(TreeBlob { path, mode, .. }, blob)| {
             let blob = blob.with_context(|| format!("missing git blob for {path}"))?;
             let symlink = mode == 0o120000;
             let (kind, hash, symlink_target) = if symlink {
@@ -656,7 +702,7 @@ fn prepare_owned_ancestors(root: &Path, relative: &Path) -> Result<()> {
 mod gitlink_tests {
     use super::*;
 
-    fn git(root: &Path, arguments: &[&str]) -> String {
+    pub(super) fn git(root: &Path, arguments: &[&str]) -> String {
         let output = Command::new("git")
             .arg("-C")
             .arg(root)

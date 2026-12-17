@@ -230,6 +230,13 @@ fn post_json(
             Ok(execute_command(app, &command))
         }
         "/api/operation" => operation(app, features, body),
+        "/api/snapshot-diff" => {
+            let request = typed(body)?;
+            crate::snapshot::comparison::read(&app.store, &app.paths.artifacts, request)
+                .map(|value| Json(value).into_response())
+                .map_err(|_| error(StatusCode::CONFLICT,
+                    "These saved changes could not be verified. Refresh the ticket and reopen the comparison."))
+        }
         "/api/permission-coverage" => {
             require_feature(features, protocol::TASK_INTERACTIONS_FEATURE)?;
             Ok(read_result(

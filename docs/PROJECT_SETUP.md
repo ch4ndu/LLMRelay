@@ -158,18 +158,21 @@ unavailable; authorize and verify coding access in the selected project task.
 
 Local inspection shows TRIP version compatibility separately from Single
 agent writing. A supported TRIP version still needs project verification
-for each selected role. For Claude Code 2.1.346 and 2.1.347, LLMRelay checks the CLI's
+for each selected role. For Claude Code 2.1.346, 2.1.347 and 2.1.351, LLMRelay checks the CLI's
 sign-in status as the user running the service. It keeps only the sign-in
 outcome from this check. If the check fails, run `claude auth status` in
-Terminal and sign in through Claude Code if needed.
+Terminal and sign in through Claude Code if needed. Version 2.1.351 supports
+this account check only.
 
-For Google Antigravity, choose **Check AGY status**. On macOS with AGY 1.5.20, 1.5.25, 1.5.30 or 1.5.31,
+For Google Antigravity, choose **Check AGY status**. On macOS with AGY 1.5.20, 1.5.25, 1.5.30, 1.5.31 or 1.5.32,
 LLMRelay checks the service account's saved CLI sign-in with a session-list
 request for an empty folder. The check does not use API keys from the environment. If AGY requests authentication, open `agy` in a terminal
 as the service account, complete sign-in there, then run the check again. An
 inconclusive check leaves the sign-in state unknown. Other versions and
 platforms show the installation result only. You can save Antigravity in project
-role settings and Single agent writer profiles. Ordinary TRIP worktree dispatch
+role settings and Single agent writer profiles. On 1.5.32, sign-in and Gemini
+usage can be checked while both workflows await runtime qualification.
+Ordinary TRIP worktree dispatch
 requires the selected role’s published project verification. For an independent Single agent writer, select `gemini-4-neon-high` with
 high effort on AGY 1.5.25, 1.5.30 or 1.5.31, choose an isolated worktree and complete
 profile admission. Main checkout is unavailable for AGY. AGY 1.5.25, 1.5.30 and 1.5.31 allow
@@ -189,10 +192,11 @@ invocation. It shows when the tool list is waiting, when the keyboard can
 be returned, and when the native hook received the task release. If AGY
 reports that a turn ended with an error while the session is still open,
 choose **View output** to read the CLI's message. Automatic guidance waits
-after a turn error. Check the actual effects before resuming. On 1.5.30 and 1.5.31,
+after a turn error. Check the actual effects before resuming. On 1.5.30, 1.5.31 and 1.5.32,
 **Providers → Check AGY status** also requests `agy usage --json` after
 successful sign-in and shows available Gemini quota windows and local reset
-times. Quota is a snapshot. A turn error alone does not identify its cause.
+times. Quota is a snapshot. If the usage check fails, retry or check usage in
+AGY. Only an explicit zero means a window is exhausted.
 
 AGY normally saves trusted folder paths in `trustedWorkspaces` in
 `~/.gemini/antigravity-cli/settings.json`. Managed roles have read-only

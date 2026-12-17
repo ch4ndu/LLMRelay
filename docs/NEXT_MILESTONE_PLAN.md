@@ -1,5 +1,23 @@
 # LLMRelay roadmap and next task
 
+## Pending native workspace work
+
+Exercise the [separate change review window](MILESTONES.md#native-change-review-in-a-separate-window)
+in the installed app. Check [provider updates](OPERATIONS.md#check-a-cli-update)
+before changing CLIs.
+
+## Provider qualification
+
+Local account checks now cover Claude Code 2.1.351 and AGY 1.5.32. AGY also
+supports Gemini usage checks. Keep each new version out of the runtime packs
+until its TRIP roles and Single agent writer have separate live evidence.
+
+The isolated Codex 0.178.0 candidate passed the local policy checks against
+0.177.4. Nine schemas changed. Review found a new spend-limit error, an
+optional resume revision and two metadata description changes. The next step
+is a version-specific candidate build that preserves 0.177.4 support, followed
+by live qualification. See [candidate checks](BUILDING.md#check-a-codex-candidate-locally).
+
 ## Active qualification update — October 15, 2026
 
 Provider-independent functional-v2 qualification is implemented through backend

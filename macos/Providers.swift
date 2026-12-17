@@ -4,6 +4,7 @@ import SwiftUI
 @MainActor
 struct ProvidersView: View {
     @ObservedObject var model: DesktopModel
+    @StateObject private var agyStatus = ProviderLookup()
 
     var body: some View {
         ScrollViewReader { scroll in
@@ -20,7 +21,7 @@ struct ProvidersView: View {
                     VStack(alignment: .leading, spacing: 18) {
                         projectSetup.id("writer")
                         Divider()
-                        ProviderInspection(model: model).id("local")
+                        ProviderInspection(model: model, agyStatus: agyStatus).id("local")
                         Divider()
                         ProviderCapacity(model: model).id("history")
                         ValidationHistory(model: model)
@@ -31,6 +32,9 @@ struct ProvidersView: View {
                 }
             }
         }
+        .onDisappear { agyStatus.reset() }
+        .onChange(of: model.identity) { _ in agyStatus.invalidate() }
+        .onChange(of: model.state["revision"].text) { _ in agyStatus.invalidate() }
     }
 
     @ViewBuilder private var projectSetup: some View {
@@ -43,7 +47,7 @@ struct ProvidersView: View {
             if model.project.isNull {
                 Text("Choose a project above to configure a writer, or add a repository in Projects.")
             } else if let scope = WriterScope(model) {
-                WriterSetup(model: model, scope: scope).id(scope.project.id)
+                WriterSetup(model: model, scope: scope, agyStatus: agyStatus).id(scope.project.id)
             } else {
                 Text("The service did not return a usable setup for this project. Refresh state before editing.")
             }
@@ -191,15 +195,17 @@ private struct WriterScope {
 private struct WriterSetup: View {
     @ObservedObject var model: DesktopModel
     let scope: WriterScope
+    let agyStatus: ProviderLookup
     @State private var configID: String
     @State private var profileRevisionID = ""
     @State private var search = ""
     @State private var configuration: ConfigurationDraft?
     @State private var profileDraft: ProfileDraft?
 
-    init(model: DesktopModel, scope: WriterScope) {
+    init(model: DesktopModel, scope: WriterScope, agyStatus: ProviderLookup) {
         self.model = model
         self.scope = scope
+        self.agyStatus = agyStatus
         _configID = State(initialValue: scope.latest.id)
     }
 
@@ -348,7 +354,7 @@ private struct WriterSetup: View {
             LocalPreview(model: model, selections: [ModelChoice(writer)], title: "Inspect this installation")
                 .id(writer.id)
             if writer["provider"] == "agy" {
-                AgyInspection(model: model).id(writer.id)
+                AgyInspection(model: model, lookup: agyStatus)
             }
             if config.isNull {
                 Text("Save or select a configuration to prepare admission.")
@@ -602,11 +608,11 @@ private struct ModelChoice: Hashable {
 private func writerRequirements(_ provider: String) -> String {
     switch provider {
     case "agy":
-        return "Use gemini-4-neon-high at high effort in an isolated worktree. Check AGY status separately for sign-in and quota."
+        return "On a reviewed AGY version, use gemini-4-neon-high at high effort in an isolated worktree. Check AGY status for sign-in and quota."
     case "claude":
-        return "Use claude-opus-5-5 at high effort in an isolated worktree for current Claude Code. Check supported versions in Local inspection."
+        return "For the latest reviewed Claude Code writer, use claude-opus-5-5 at high effort in an isolated worktree. See Local inspection for supported versions."
     case "codex":
-        return "Use gpt-6.3-astra at high effort in an isolated worktree for current Codex. Check supported versions in Local inspection."
+        return "For the latest reviewed Codex writer, use gpt-6.3-astra at high effort in an isolated worktree. See Local inspection for supported versions."
     default:
         return "The service has no known writer contract for this provider."
     }
@@ -1085,11 +1091,13 @@ private struct InspectionRow: Identifiable {
 @MainActor
 private struct ProviderInspection: View {
     @ObservedObject var model: DesktopModel
+    let agyStatus: ProviderLookup
     @State private var rows: [InspectionRow]
     @State private var nextID = 2
 
-    init(model: DesktopModel) {
+    init(model: DesktopModel, agyStatus: ProviderLookup) {
         self.model = model
+        self.agyStatus = agyStatus
         let proofs = model.state["provider_validation"]["proofs"].items
         _rows = State(initialValue: ["codex", "claude"].enumerated().map { index, name in
             let proof = proofs.first { $0["provider"].text == name }
@@ -1111,6 +1119,7 @@ private struct ProviderInspection: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Local inspection").font(.title2.bold())
             facts("Sign in through each provider’s CLI as the user running LLMRelay. These checks read installation and local catalog details. They start no model sessions and cannot confirm model access.")
+            facts("Choose Compare CLI versions to preview the effect of a proposed update on your projects.")
             LocalPreview(model: model, selections: Self.installations, title: "Compare CLI versions", versionsOnly: true)
             facts("After an upgrade, check affected roles in Projects → TRIP setup → Runtime verification. For Single agent, select the writer and configuration in Providers and choose Reverify writer. Quota, folder trust and project verification are separate checks.")
             GroupBox("Codex and Claude model inspection") {
@@ -1143,7 +1152,7 @@ private struct ProviderInspection: View {
             GroupBox("Google Antigravity (AGY)") {
                 VStack(alignment: .leading, spacing: 8) {
                     facts(writerRequirements("agy"))
-                    AgyInspection(model: model)
+                    AgyInspection(model: model, lookup: agyStatus)
                 }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -1176,6 +1185,9 @@ private struct LocalPreview: View {
             if !lookup.result.isNull {
                 let installations = lookup.result["installations"].items
                 let checks = versionsOnly ? [] : lookup.result["checks"].items
+                if versionsOnly {
+                    ProviderUpgrade(installations: installations, state: model.state)
+                }
                 ForEach(installations.indices, id: \.self) { index in
                     InstallationFacts(installation: installations[index])
                 }
@@ -1197,6 +1209,7 @@ private struct LocalPreview: View {
             }
         }
         .onDisappear { lookup.reset() }
+        .onChange(of: model.identity) { _ in lookup.invalidate() }
         .onChange(of: model.state["revision"].text) { _ in lookup.invalidate() }
     }
 
@@ -1334,10 +1347,10 @@ private func profileIssue(_ installation: J, check: J, mode: String) throws -> S
         let guidance = installation["guidance"].text.trimmed
         return guidance.isEmpty ? "Check CLI sign-in and run Local inspection again." : guidance
     }
-    if installation["provider"] == "claude",
-       ["2.1.346 (Claude Code)", "2.1.347 (Claude Code)"].contains(installation["executable_version"].text),
-       installation["authentication"] != "cli_available" {
-        return "Update the service and run Local inspection again to check Claude Code sign-in."
+    if installation["provider"] == "claude", installation["authentication"] != "cli_available" {
+        guard installation["requires_cli_sign_in"] == false, installation["authentication"] == "not_inspected" else {
+            return "The service couldn’t confirm Claude Code sign-in for this version. Check claude auth status in Terminal and use the service bundled with this app."
+        }
     }
     return nil
 }
@@ -1348,15 +1361,30 @@ func writerProbeIssue(_ installation: J, check: J) throws -> String? {
 }
 
 func agyProbeIssue(_ installation: J, status: J) -> String? {
-    guard status["state"] == "installed", status["version"] == installation["executable_version"],
-          status["runtime"] == "interactive_role_tools_observed" else {
-        return "Check AGY status again. The service could not confirm the selected AGY version."
+    guard installation["provider"] == "agy", status["state"] == "installed",
+          validAgyInspection(status), status["version"] == installation["executable_version"] else {
+        return "The service couldn’t match the installed AGY version to this profile. Inspect the installation in Providers."
+    }
+    guard status["runtime"] == "interactive_role_tools_observed" else {
+        return "AGY \(status["version"].text) is unavailable for this probe. Use Providers → Local inspection → Compare CLI versions to find a reviewed version."
     }
     switch status["sign_in"].text {
     case "cli_available": return nil
     case "authentication_required": return "Open agy in Terminal as the user running LLMRelay and sign in."
-    default: return "The service could not confirm AGY sign-in. Check AGY status and try again."
+    default: return "The service could not confirm AGY sign-in. Open agy in Terminal as the user running LLMRelay to check the account."
     }
+}
+
+func validAgyInspection(_ item: J) -> Bool {
+    if item["state"] == "unavailable" || item["state"] == "inspection_failed" { return true }
+    let runtime = item["runtime"].text
+    guard item["state"] == "installed",
+          item["version"].text.range(of: #"^[0-9][A-Za-z0-9.+-]{0,95}\z"#, options: .regularExpression) != nil,
+          ["unqualified", "managed_sign_in_blocked_in_qualification", "interactive_role_tools_observed", "interactive_candidate"]
+            .contains(runtime) else { return false }
+    // A CLI can support account checks before it can run a managed role.
+    if item["sign_in"] == "unchecked" { return runtime == "unqualified" }
+    return ["cli_available", "authentication_required", "undetermined"].contains(item["sign_in"].text)
 }
 
 private struct InstallationFacts: View {
@@ -1370,7 +1398,7 @@ private struct InstallationFacts: View {
             if let reason = try versionIssue(installation, mode: mode) {
                 status = reason
             } else {
-                status = "Eligible for project verification" + workspace
+                status = "Reviewed CLI version" + workspace
             }
         } catch {
             status = "Compatibility unknown. Check for a service update."
@@ -1384,7 +1412,9 @@ private struct InstallationFacts: View {
     private var signIn: String {
         if installation["executable_version"].text.isEmpty { return "Sign-in unchecked. Check the CLI installation first." }
         if installation["provider"] == "agy" { return "Use Check AGY status below to inspect sign-in and quota." }
-        if installation["authentication"] == "not_inspected" { return "CLI sign-in was not inspected." }
+        if installation["authentication"] == "not_inspected" {
+            return "CLI sign-in was not inspected. Check the account in your CLI."
+        }
         guard installation["ready"].flag else { return "CLI sign-in unconfirmed. Check the local setup details below." }
         switch installation["authentication"].text {
         case "cli_available": return "CLI sign-in confirmed for this service."
@@ -1417,22 +1447,13 @@ private struct InstallationFacts: View {
 @MainActor
 private struct AgyInspection: View {
     @ObservedObject var model: DesktopModel
-    @StateObject private var lookup = ProviderLookup()
+    @ObservedObject var lookup: ProviderLookup
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            facts("Check AGY’s CLI version and saved sign-in where supported. AGY 1.5.30 and 1.5.31 also check Gemini quota. Folder trust and role verification are separate.")
+            facts("Check the installed version, CLI sign-in and Gemini quota without starting a model session.")
             Button(lookup.loading ? "Checking AGY…" : "Check AGY status") {
-                lookup.load(model, "/api/providers/agy/installation") { item in
-                    if item["state"] == "unavailable" || item["state"] == "inspection_failed" { return true }
-                    guard item["state"] == "installed",
-                          item["version"].text.range(of: "^[0-9][A-Za-z0-9.+-]{0,95}$", options: .regularExpression) != nil
-                    else { return false }
-                    if item["runtime"] == "unqualified" { return item["sign_in"] == "unchecked" }
-                    return ["managed_sign_in_blocked_in_qualification", "interactive_role_tools_observed", "interactive_candidate"]
-                        .contains(item["runtime"].text) &&
-                        ["cli_available", "authentication_required", "undetermined"].contains(item["sign_in"].text)
-                }
+                lookup.load(model, "/api/providers/agy/installation", validate: validAgyInspection)
             }.disabled(lookup.loading)
             if !lookup.failure.isEmpty { Text(verbatim: lookup.failure) }
             switch lookup.result["state"].text {
@@ -1442,44 +1463,66 @@ private struct AgyInspection: View {
             default: EmptyView()
             }
         }
-        .onDisappear { lookup.reset() }
-        .onChange(of: model.state["revision"].text) { _ in lookup.invalidate() }
     }
 
     @ViewBuilder private func installed(_ item: J) -> some View {
         Text(verbatim: "AGY " + item["version"].text).bold()
-        switch item["sign_in"].text {
-        case "cli_available":
-            Text("AGY accepted the CLI account check.")
-            if ["1.5.30", "1.5.31"].contains(item["version"].text) { quota(item["gemini_quota"].items) }
-        case "authentication_required":
-            Text("Open agy in Terminal as the user running LLMRelay. Complete sign-in there, then check again.")
-        case "unchecked":
-            Text("This version and platform have no verified sign-in check.")
-        default:
-            Text("Sign-in is unknown. Check AGY in Terminal and try again.")
-        }
         switch item["runtime"].text {
-        case "interactive_role_tools_observed", "interactive_candidate":
-            if item["runtime"] == "interactive_candidate" {
-                facts("This version can run TRIP project verification. Single agent writing is unavailable until qualification and review are complete.")
-            }
-            facts("Each TRIP role requires published verification. During interactive verification, open /mcp in the managed terminal. Close the panel and return keyboard control when the LLMRelay tools appear.")
+        case "interactive_role_tools_observed":
+            Text("Reviewed for project verification")
+            facts("Verify and publish each TRIP role. For Single agent, verify and activate the writer for this project.")
+        case "interactive_candidate":
+            Text("TRIP verification available · Single agent unavailable")
+            facts("The writer still needs qualification and review.")
         case "managed_sign_in_blocked_in_qualification":
+            Text("Managed sessions unavailable").foregroundColor(.orange)
             facts("The managed read-only check could not use the saved CLI sign-in with Keychain files protected.")
         default:
-            facts("This release has no qualified AGY runtime for this version on this platform.")
+            Text("TRIP and Single agent unavailable").foregroundColor(.orange)
+            facts("This service has no reviewed runtime for this AGY version on this platform. Under Local inspection, choose Compare CLI versions to find a reviewed version, or use a compatible LLMRelay release. Signing in or trusting a folder won’t enable this version.")
+        }
+        switch item["sign_in"].text {
+        case "cli_available":
+            Text("CLI sign-in confirmed")
+            if let checked = item.fields["gemini_quota_checked_at"], checked.timestampDate != nil {
+                facts("Quota checked " + checked.localTime)
+            }
+        case "authentication_required":
+            Text("CLI sign-in required. Open agy in Terminal as the user running LLMRelay to sign in.")
+        case "unchecked":
+            Text("CLI sign-in unchecked. This version and platform have no verified sign-in check.")
+        default:
+            Text("CLI sign-in unknown. Check your account in agy in Terminal.")
+        }
+        ForEach(GeminiQuota.details(item), id: \.self) { line in facts(line) }
+        if item["runtime"] == "interactive_role_tools_observed" || item["runtime"] == "interactive_candidate" {
+            facts("During interactive verification, open /mcp in the managed terminal. Close the panel and return keyboard control when the LLMRelay tools appear.")
         }
     }
+}
 
-    @ViewBuilder private func quota(_ windows: [J]) -> some View {
+enum GeminiQuota {
+    static func details(_ item: J) -> [String] {
+        if item["gemini_quota_status"] == "unsupported" {
+            return ["This version does not support quota checks in LLMRelay. Check usage in the AGY CLI."]
+        }
+        if item["gemini_quota_status"] == "unchecked" {
+            return ["Gemini quota was not checked. Check usage in the AGY CLI."]
+        }
+        guard item["sign_in"] == "cli_available" else { return [] }
+        switch item["gemini_quota_status"].text {
+        case "failed": return ["Gemini quota check failed. Check usage in the AGY CLI or choose Check AGY status to retry."]
+        case "available": break
+        case "" where item.fields["gemini_quota_status"] == nil: break // Older service.
+        default: return ["Gemini quota unknown. Check usage in the AGY CLI."]
+        }
+        let windows = item["gemini_quota"].items
         let lines = windows.compactMap(Self.quotaLine)
         if lines.isEmpty || lines.count != windows.count || lines.count > 2 ||
             Set(windows.map { $0["window"].text }).count != lines.count {
-            facts("Gemini quota unknown. Check usage in the AGY CLI.")
-        } else {
-            ForEach(lines, id: \.self) { line in facts(line) }
+            return ["Gemini quota unknown. Check usage in the AGY CLI."]
         }
+        return lines
     }
 
     private static func quotaLine(_ item: J) -> String? {
@@ -1492,7 +1535,8 @@ private struct AgyInspection: View {
         let window = item["window"].text
         guard ["weekly", "5h"].contains(window), (0...1).contains(fraction) else { return nil }
         let percent = fraction > 0 && fraction < 0.01 ? "less than 1%" : "\(Int(fraction * 100))%"
-        var line = "Gemini \(window == "5h" ? "5-hour" : "weekly") quota remaining · \(percent)"
+        let name = window == "5h" ? "5-hour" : "weekly"
+        var line = fraction == 0 ? "Gemini \(name) quota exhausted" : "Gemini \(name) quota remaining · \(percent)"
         if let reset = item.fields["reset_time"] {
             guard reset.timestampDate != nil else { return nil }
             line += " · resets " + reset.localTime

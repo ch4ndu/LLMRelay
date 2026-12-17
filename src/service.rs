@@ -103,6 +103,27 @@ pub struct ServiceStatus {
     pub pending_installation: bool,
     pub observed: String,
     pub incarnation: Option<String>,
+    pub installed_executable_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup_state: Option<StartupState>,
+    #[serde(skip)]
+    revision: Option<u64>,
+    #[serde(skip)]
+    pid: Option<u32>,
+}
+
+enum LaunchJob {
+    Inactive,
+    Active(Option<u32>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupState {
+    Starting,
+    Exited,
+    NotLoaded,
+    Unavailable,
 }
 
 // The lifecycle inode lives outside the removable installation. It is never
@@ -580,7 +601,7 @@ impl Layout {
     }
 
     // A registered launchd job can remain loaded with no live process.
-    fn loaded_job(&self, manifest: &Manifest) -> Result<Option<bool>> {
+    fn loaded_job(&self, manifest: &Manifest) -> Result<Option<LaunchJob>> {
         let (success, output) = launchctl(&["print", &self.target()])?;
         if !success {
             if output.contains("Could not find service") {
@@ -623,8 +644,13 @@ impl Layout {
         {
             bail!("The loaded service label has an unrecognized executable or arguments; refusing to control it")
         }
+        let pid = field("pid = ");
         Ok(Some(
-            field("pid = ").is_some() || field("state = ") == Some("running"),
+            if pid.is_some() || field("state = ") == Some("running") {
+                LaunchJob::Active(pid.and_then(|value| value.parse().ok()))
+            } else {
+                LaunchJob::Inactive
+            },
         ))
     }
 
@@ -780,18 +806,26 @@ fn create_instance_in(home: &Path, id: uuid::Uuid) -> Result<InstancePaths> {
     Ok(paths)
 }
 
+fn installer_bytes() -> Result<Vec<u8>> {
+    let executable = fs::canonicalize(std::env::current_exe()?)?;
+    let metadata = fs::metadata(&executable)?;
+    if !metadata.is_file() || metadata.len() > EXECUTABLE_LIMIT {
+        bail!("Installer executable is not a bounded regular file")
+    }
+    Ok(fs::read(executable)?)
+}
+
+pub(crate) fn bundled_executable_sha256() -> Result<String> {
+    Ok(hash(&installer_bytes()?))
+}
+
 pub(crate) fn install(paths: &InstancePaths) -> Result<()> {
     require_macos()?;
     let layout = Layout::new(paths)?;
     let _lifecycle = layout.lock()?;
     paths.create()?;
     create_owned_directories(&layout.home, &layout.directory)?;
-    let executable = fs::canonicalize(std::env::current_exe()?)?;
-    let metadata = fs::metadata(&executable)?;
-    if !metadata.is_file() || metadata.len() > EXECUTABLE_LIMIT {
-        bail!("Installer executable is not a bounded regular file")
-    }
-    let bytes = fs::read(executable)?;
+    let bytes = installer_bytes()?;
     let staged_pending = publish_path(&layout.pending)?;
     if let Some(staged) = read_optional(&staged_pending, RECORD_LIMIT)? {
         let pending: PendingInstall = serde_json::from_slice(&staged)
@@ -837,7 +871,7 @@ pub(crate) fn install(paths: &InstancePaths) -> Result<()> {
     layout.reconcile_pending(&bytes)
 }
 
-pub(crate) fn start(paths: &InstancePaths) -> Result<()> {
+fn request_start(paths: &InstancePaths) -> Result<(String, u64)> {
     require_macos()?;
     let layout = Layout::new(paths)?;
     let _lifecycle = layout.lock()?;
@@ -851,6 +885,8 @@ pub(crate) fn start(paths: &InstancePaths) -> Result<()> {
     // Also refuse a foreground owner: Start never replaces an active instance.
     let _instance = InstanceLock::acquire(paths)?;
     let loaded = layout.loaded(&manifest)?;
+    // Preflight before publishing intent, including when starting an older installation.
+    crate::config::create_private_socket_directory(&paths.socket_dir)?;
     layout.set_desired_running(&mut manifest, true)?;
     if !loaded {
         checked_launchctl(&[
@@ -860,7 +896,77 @@ pub(crate) fn start(paths: &InstancePaths) -> Result<()> {
         ])?;
     }
     // service-run must acquire these same locks after kickstart returns.
-    checked_launchctl(&["kickstart", &layout.target()])
+    checked_launchctl(&["kickstart", &layout.target()])?;
+    Ok((manifest.generation, manifest.revision))
+}
+
+fn confirm_start(paths: &InstancePaths, current: ServiceStatus) -> Result<ServiceStatus> {
+    let layout = Layout::new(paths)?;
+    let _lifecycle = layout.lock()?;
+    let manifest = layout
+        .read_manifest()?
+        .context("Service was removed during startup")?;
+    if current.generation.as_ref() != Some(&manifest.generation)
+        || current.revision != Some(manifest.revision)
+        || !manifest.desired_running
+        || layout.pending.try_exists()?
+    {
+        bail!("Service settings changed during startup. Refresh the service status.")
+    }
+    // A foreground server could have taken the instance lock before launchd.
+    if !matches!(layout.loaded_job(&manifest)?, Some(LaunchJob::Active(Some(pid))) if Some(pid) == current.pid)
+    {
+        bail!("The responding host could not be confirmed as the installed service. Refresh the service status.")
+    }
+    Ok(current)
+}
+
+pub(crate) async fn start(paths: &InstancePaths) -> Result<ServiceStatus> {
+    let owned = paths.clone();
+    let (generation, revision) =
+        tokio::task::spawn_blocking(move || request_start(&owned)).await??;
+    // The child needs both locks held by request_start. Observe it only after they drop.
+    let wait = async {
+        let requested = Instant::now();
+        loop {
+            let current = status(paths).await?;
+            if current.generation.as_deref() != Some(&generation)
+                || current.revision != Some(revision)
+                || !current.desired_running
+                || current.pending_installation
+            {
+                bail!("Service settings changed during startup. Refresh the service status.")
+            }
+            match current.observed.as_str() {
+                "running" if current.incarnation.is_some() => {
+                    let owned = paths.clone();
+                    return tokio::task::spawn_blocking(move || confirm_start(&owned, current))
+                        .await?;
+                }
+                "draining" => {
+                    bail!("The service is draining. Wait for it to stop before restarting.")
+                }
+                _ => {}
+            }
+            // launchd may briefly report a queued job without a PID after kickstart.
+            if requested.elapsed() >= Duration::from_secs(2) {
+                match current.startup_state {
+                    Some(StartupState::Exited) => bail!(
+                        "The service exited before it was ready. Check {} for the startup error.",
+                        current.diagnostics.join("service-error.log").display()
+                    ),
+                    Some(StartupState::NotLoaded) => bail!(
+                        "macOS did not register the service. Check service status before retrying."
+                    ),
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), wait)
+        .await
+        .context("The service did not confirm startup within 20 seconds. Refresh status before retrying. Check service-error.log in the diagnostics folder.")?
 }
 
 pub(crate) fn login(paths: &InstancePaths, enabled: bool) -> Result<()> {
@@ -972,7 +1078,7 @@ pub(crate) async fn quit(paths: &InstancePaths) -> Result<()> {
                 bail!("The service was restarted or replaced during quit. Check its status.")
             }
             if let Some(manifest) = current {
-                if layout.loaded_job(&manifest)? == Some(true) {
+                if matches!(layout.loaded_job(&manifest)?, Some(LaunchJob::Active(_))) {
                     return Ok(false);
                 }
             }
@@ -1073,7 +1179,7 @@ pub(crate) async fn uninstall(paths: &InstancePaths) -> Result<()> {
 
 pub(crate) async fn status(paths: &InstancePaths) -> Result<ServiceStatus> {
     let owned = paths.clone();
-    let mut status = tokio::task::spawn_blocking(move || -> Result<ServiceStatus> {
+    let (mut status, layout, manifest) = tokio::task::spawn_blocking(move || -> Result<_> {
         let layout = Layout::new(&owned)?;
         let manifest = layout.read_manifest()?;
         let pending = layout.pending.try_exists()?;
@@ -1082,7 +1188,7 @@ pub(crate) async fn status(paths: &InstancePaths) -> Result<ServiceStatus> {
             layout.validate_files(manifest, false)?;
             login = layout.login_state(manifest)?;
         }
-        Ok(ServiceStatus {
+        let status = ServiceStatus {
             instance_key: owned.root_key(),
             data_dir: owned.root.clone(),
             diagnostics: owned.logs,
@@ -1090,27 +1196,57 @@ pub(crate) async fn status(paths: &InstancePaths) -> Result<ServiceStatus> {
             login_enabled: login.0,
             login_pending: login.1,
             desired_running: manifest.as_ref().is_some_and(|m| m.desired_running),
-            generation: manifest.map(|m| m.generation),
+            generation: manifest.as_ref().map(|m| m.generation.clone()),
             pending_installation: pending,
             observed: "offline_or_unavailable".into(),
             incarnation: None,
-        })
+            installed_executable_sha256: manifest.as_ref().map(|m| m.files[0].hash.clone()),
+            startup_state: None,
+            revision: manifest.as_ref().map(|m| m.revision),
+            pid: None,
+        };
+        Ok((status, layout, manifest))
     })
     .await??;
     if let Ok(response) = control::request(&paths.control_socket, &ControlRequest::Status).await {
-        if response.ok && response.result["instance"]["data_dir"].as_str() == paths.root.to_str() {
-            status.observed = if response.result["coordinator"]["draining"] == true {
-                "draining"
-            } else {
-                "running"
-            }
-            .into();
-            status.incarnation = response.result["instance"]["boot_id"]
-                .as_str()
-                .map(str::to_owned);
+        if response.ok {
+            let (boot, draining) = validated_observation(&paths.root, &response.result)?;
+            status.observed = if draining { "draining" } else { "running" }.into();
+            status.incarnation = Some(boot);
+            status.pid = response.result["instance"]["pid"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&pid| pid > 0);
+            return Ok(status);
         }
     }
+    if let Some(manifest) = manifest.filter(|m| m.desired_running && !status.pending_installation) {
+        status.startup_state = Some(
+            tokio::task::spawn_blocking(move || match layout.loaded_job(&manifest) {
+                Ok(Some(LaunchJob::Active(_))) => StartupState::Starting,
+                Ok(Some(LaunchJob::Inactive)) => StartupState::Exited,
+                Ok(None) => StartupState::NotLoaded,
+                Err(_) => StartupState::Unavailable,
+            })
+            .await?,
+        );
+    }
     Ok(status)
+}
+
+fn validated_observation(root: &Path, result: &serde_json::Value) -> Result<(String, bool)> {
+    let instance = &result["instance"];
+    if instance["data_dir"].as_str() != Some(root.to_str().context("Invalid instance path")?) {
+        bail!("The service answered for a different data folder. Refresh before retrying.")
+    }
+    let boot = instance["boot_id"]
+        .as_str()
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+        .context("The service did not return a valid startup identity.")?;
+    let draining = result["coordinator"]["draining"]
+        .as_bool()
+        .context("The service did not report whether it is stopping.")?;
+    Ok((boot.to_owned(), draining))
 }
 
 pub(crate) fn acquire_startup(
@@ -1370,7 +1506,14 @@ fn launchctl(args: &[&str]) -> Result<(bool, String)> {
             bail!("Cannot bound launchctl output")
         }
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // launchd can defer a rapid restart for its 10-second throttle interval.
+    // Killing kickstart early leaves the job scheduled despite a reported failure.
+    let limit = if args.first() == Some(&"kickstart") {
+        15
+    } else {
+        5
+    };
+    let deadline = Instant::now() + Duration::from_secs(limit);
     let mut output = Vec::new();
     let result = (|| -> Result<(bool, String)> {
         let mut finished = None;
@@ -1399,7 +1542,7 @@ fn launchctl(args: &[&str]) -> Result<(bool, String)> {
                 continue;
             }
             if Instant::now() >= deadline {
-                bail!("launchctl did not finish; inspect status before retrying")
+                bail!("launchctl did not finish. Refresh status before retrying.")
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1414,6 +1557,26 @@ fn launchctl(args: &[&str]) -> Result<(bool, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_observation_requires_matching_instance_boot_and_drain_state() -> Result<()> {
+        let root = Path::new("/instance");
+        let boot = uuid::Uuid::new_v4().to_string();
+        let mut result = serde_json::json!({
+            "instance":{"data_dir":root, "boot_id":boot},
+            "coordinator":{"draining":false}
+        });
+        assert_eq!(validated_observation(root, &result)?, (boot.clone(), false));
+        assert!(validated_observation(Path::new("/other"), &result).is_err());
+        result["coordinator"]["draining"] = true.into();
+        assert_eq!(validated_observation(root, &result)?, (boot, true));
+        result["coordinator"]["draining"] = serde_json::Value::Null;
+        assert!(validated_observation(root, &result).is_err());
+        result["coordinator"]["draining"] = false.into();
+        result["instance"]["boot_id"] = "invalid".into();
+        assert!(validated_observation(root, &result).is_err());
+        Ok(())
+    }
 
     #[test]
     fn core_foundation_encoding_is_bound_to_the_service_user() {

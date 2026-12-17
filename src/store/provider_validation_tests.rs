@@ -257,6 +257,42 @@ fn check_state(store: &Store, invocation: &str) -> String {
 }
 
 #[test]
+fn claude_account_inspection_does_not_qualify_a_new_runtime() {
+    let bundles = BundleSet::embedded();
+    for (version, authentication, ready, requires_sign_in) in [
+        ("2.1.325 (Claude Code)", "not_inspected", true, false),
+        ("2.1.351 (Claude Code)", "cli_available", true, true),
+        ("2.1.352 (Claude Code)", "not_inspected", false, false),
+    ] {
+        let mut local = inspection(&bundles, Provider::Claude, None);
+        local.installation.as_mut().unwrap().executable_version = version.into();
+        local.account.as_mut().unwrap().authentication = authentication.into();
+        let preview = provider_validation_preview_in(
+            &bundles,
+            &[select(Provider::Claude, "example")],
+            &[local],
+        )
+        .unwrap();
+        let item = &preview.installations[0];
+        assert_eq!(item.ready, ready);
+        assert_eq!(item.requires_cli_sign_in, Some(requires_sign_in));
+        if !ready {
+            assert!(item
+                .guidance
+                .as_deref()
+                .unwrap()
+                .contains("claude auth status"));
+        }
+        assert_eq!(
+            item.writer_unavailable_reason.is_some(),
+            version != "2.1.325 (Claude Code)"
+        );
+        assert!(item.trip_unavailable_reason.is_some());
+        assert_eq!(preview.model_calls_required, 0);
+    }
+}
+
+#[test]
 fn writer_inspection_checks_the_installed_version_without_contacting_a_model() {
     let bundles = BundleSet::embedded();
     for (provider, version, expected) in [

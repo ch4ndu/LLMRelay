@@ -9,6 +9,7 @@ private struct InstanceIdentity: Decodable {
     let instance_key: String
     let data_dir: String
     let diagnostics: String
+    let bundled_executable_sha256: String?
 }
 private struct AttentionEntry: Decodable {
     let attention_id: String
@@ -77,14 +78,14 @@ private final class CommandRunner: Sendable {
         }
     }
 
-    func desktop(root: String, key: String, input: Data) async throws -> Data {
+    func desktop(root: String, key: String, input: Data, timeout: TimeInterval) async throws -> Data {
         let cancellation = Progress(totalUnitCount: 1)
         return try await withTaskCancellationHandler(operation: {
             try await withCheckedThrowingContinuation { continuation in
                 desktopQueue.addOperation {
                     do {
                         let data = try self.invoke(root: root, expectedInstanceKey: key, arguments: ["desktop"],
-                                                   input: input, cancellation: cancellation)
+                                                   input: input, cancellation: cancellation, desktopTimeout: timeout)
                         continuation.resume(returning: data)
                     } catch let error as DesktopError {
                         continuation.resume(throwing: error)
@@ -99,7 +100,7 @@ private final class CommandRunner: Sendable {
     }
 
     private func invoke(root: String, expectedInstanceKey: String?, arguments: [String],
-                        input: Data? = nil, cancellation: Progress? = nil) throws -> Data {
+                        input: Data? = nil, cancellation: Progress? = nil, desktopTimeout: TimeInterval = 15) throws -> Data {
         if cancellation?.isCancelled == true { throw CancellationError() }
         let desktop = arguments == ["desktop"]
         let guardArguments = expectedInstanceKey.map { ["--expected-instance-key", $0] } ?? []
@@ -150,7 +151,14 @@ private final class CommandRunner: Sendable {
                 throw MenuError.message("Could not safely read the bundled command response.")
             }
         }
-        let deadline = ProcessInfo.processInfo.systemUptime + (arguments == ["quit"] ? 45 : 15)
+        let timeout: TimeInterval
+        switch arguments {
+        case ["start"]: timeout = 55
+        case ["quit"]: timeout = 45
+        case ["desktop"]: timeout = desktopTimeout
+        default: timeout = 15
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
         let workspace = arguments == ["workspace"]
         let outputLimit = desktop ? NativeClient.responseLimit + 1 : (workspace ? WorkspaceSnapshot.maxBytes + 1 : 128 * 1024)
         var written = 0
@@ -193,7 +201,7 @@ private final class CommandRunner: Sendable {
             if !process.isRunning { break }
             if ProcessInfo.processInfo.systemUptime >= deadline {
                 if desktop { throw DesktopError.unavailable }
-                throw MenuError.message("The service command timed out. Its outcome may be uncertain; inspect Status before retrying.")
+                throw MenuError.message("The service command timed out. Refresh status to check the outcome before retrying.")
             }
             usleep(10_000)
         } while true
@@ -395,6 +403,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     private func send(_ action: WorkspaceAction) {
         guard !quitting else { return }
         if action == .refresh { refresh(); return }
+        if action == .diagnostics { showDiagnostics(); return }
         guard !workspace.busy, let status else { return }
         if busy {
             // A background read owns the runner. Recheck the displayed state
@@ -408,6 +417,8 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         case .dashboard: openDashboard()
         case .install: install()
         case .start: start()
+        case .stop: stop()
+        case .diagnostics: showDiagnostics()
         case .startFresh: confirmFreshInstance()
         }
     }
@@ -464,6 +475,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                     self.suspendWorkspace()
                     self.workspace.status = nil
                     self.workspace.installFailure = nil
+                    self.workspace.startFailure = nil
                     self.ledger = Ledger()
                     self.ledgerReady = false
                     self.ledgerReconciled = false
@@ -511,7 +523,15 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         let lifecycle = ["install", "start", "stop", "login"].contains(arguments.first ?? "")
         if lifecycle {
             guard !desktop.busy, desktop.confirmation == nil else { return }
-            if arguments.first != "login" { desktop.suspend() }
+            if arguments.first != "login" {
+                desktop.suspend()
+                workspace.startFailure = nil
+                notice = ""
+            }
+            if arguments == ["start"] {
+                workspace.installFailure = nil
+                workspace.starting = true
+            }
         }
         timer?.invalidate()
         busy = true
@@ -522,6 +542,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             guard let self else { return }
             self.busy = false
             if !background { self.workspace.busy = false }
+            if arguments == ["start"] { self.workspace.starting = false }
             do {
                 let data = try result.get()
                 let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -537,6 +558,8 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                 if arguments == ["install"] {
                     self.workspace.installFailure = error as? InstallationFailure ?? InstallationFailure(error.localizedDescription)
                     self.notice = ""
+                } else if arguments == ["start"] {
+                    self.workspace.startFailure = (self.status?.generation, error.localizedDescription)
                 } else {
                     self.notice = error.localizedDescription
                 }
@@ -616,8 +639,12 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     private func fetchStatus() {
         perform(["status"]) { [weak self] data in
             guard let self else { return }
-            let status = try JSONDecoder().decode(ServiceStatus.self, from: data)
+            var status = try JSONDecoder().decode(ServiceStatus.self, from: data)
             guard status.data_dir == self.identity?.data_dir else { throw WorkspaceProblem.changed }
+            status.bundledSHA256 = self.identity?.bundled_executable_sha256
+            if let failure = self.workspace.startFailure, status.online || status.generation != failure.generation {
+                self.workspace.startFailure = nil
+            }
             if status == self.status, !status.online, self.workspace.problem == nil {
                 self.waitingActivation = nil
                 return
@@ -633,7 +660,6 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             if self.workspace.installFailure != nil, status.online || (self.status != nil && self.status != status) {
                 self.workspace.installFailure = nil
             }
-            if status.observed == .running && self.notice == Self.startNotice { self.notice = "" }
             if self.status != status { self.workspace.status = status }
             if status.pending_installation {
                 self.notice = "Installation was interrupted. Repeat Install to reconcile it."
@@ -674,8 +700,8 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                 self.waitingActivation = nil
                 return
             }
-            let client = NativeClient(identity: DesktopIdentity(instanceKey: identity.instance_key, incarnation: boot)) { input in
-                try await runner.desktop(root: identity.data_dir, key: identity.instance_key, input: input)
+            let client = NativeClient(identity: DesktopIdentity(instanceKey: identity.instance_key, incarnation: boot)) { input, timeout in
+                try await runner.desktop(root: identity.data_dir, key: identity.instance_key, input: input, timeout: timeout)
             }
             self.desktop.connect(client, revision: snapshot.revision, force: self.forceWorkspace || snapshot.state == "unavailable")
             if let activation = self.waitingActivation {
@@ -740,13 +766,17 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         row("Show workspace", #selector(showWorkspace))
         menu.addItem(.separator())
         row(identity?.data_dir ?? selectedRoot, nil, enabled: false)
-        row(status.map { "Service: \($0.label) · \($0.installed ? "installed" : "not installed")" } ?? "Status unavailable", nil, enabled: false)
+        row("Service: \(workspace.serviceLabel)", nil, enabled: false)
+        if status?.needsUpdate == true, status?.online == true {
+            row("Stop the service when work is idle, then choose Update service.", nil, enabled: false)
+        }
         row(attentionLabel, nil, enabled: false)
         if let failure = workspace.installFailure { row(failure.title, nil, enabled: false) }
+        if workspace.startFailure != nil { row("Open the workspace to review the startup error.", nil, enabled: false) }
         if !notice.isEmpty { row(notice, nil, enabled: false) }
         menu.addItem(.separator())
         row("Open dashboard", #selector(openDashboard), enabled: status?.online == true, needsRunner: true)
-        row("Install dormant service", #selector(install), enabled: status?.canInstall == true, needsRunner: true)
+        row(status?.installTitle ?? "Install dormant service", #selector(install), enabled: status?.canInstall == true, needsRunner: true)
         row("Start service", #selector(start), enabled: status?.canStart == true, needsRunner: true)
         row("Stop service and drain work", #selector(stop), enabled: canStop, needsRunner: true)
         row(status?.loginActionTitle ?? "Enable start at login", #selector(toggleLogin), enabled: canChangeLogin, needsRunner: true)
@@ -758,20 +788,34 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         item.button?.title = status?.observed == .draining ? "LLMRelay · draining" : "LLMRelay"
     }
 
-    private var canStop: Bool { status?.observed == .running || status?.desired_running == true }
+    private var canStop: Bool { status?.canStop == true }
     private var canChangeLogin: Bool { status?.installed == true && status?.pending_installation == false }
     @objc private func install() {
-        guard status?.canInstall == true else { return }
+        guard let status, status.canInstall else { return }
+        if status.login_enabled {
+            let alert = NSAlert()
+            alert.messageText = "Replace the service and turn off start at login?"
+            alert.informativeText = "Your data will stay in this folder. To restore automatic startup, choose Enable start at login in the LLMRelay menu after installation."
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: status.installTitle)
+            timer?.invalidate()
+            guard alert.runModal() == .alertSecondButtonReturn, self.status == status else { poll(); return }
+        }
         perform(["install"]) { [weak self] _ in self?.notice = "Installed without starting. Choose Start service when ready." }
     }
-    private static let startNotice = "Start requested. Checking the running instance…"
     @objc private func start() {
-        guard status?.canStart == true else { return }
-        perform(["start"]) { [weak self] _ in self?.notice = Self.startNotice }
+        guard let status, status.canStart else { return }
+        perform(["start"]) { data in
+            let result = try JSONDecoder().decode(ServiceStatus.self, from: data)
+            guard result.data_dir == status.data_dir, result.generation == status.generation,
+                  result.observed == .running, result.incarnation?.isEmpty == false else {
+                throw MenuError.message("LLMRelay couldn’t confirm that this service started. Refresh status before retrying.")
+            }
+        }
     }
     @objc private func stop() {
         guard canStop else { return }
-        perform(["stop"]) { [weak self] _ in self?.notice = "Stop requested. Active work may still be draining." }
+        perform(["stop"])
     }
     @objc private func toggleLogin() {
         guard let status, canChangeLogin else { return }

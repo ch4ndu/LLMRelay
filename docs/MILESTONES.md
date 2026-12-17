@@ -1,5 +1,44 @@
 # LLMRelay milestones
 
+## macOS service startup
+
+The [startup check](BUILDING.md#requirements-and-verification) runs during
+macOS release verification. It covers a clean install, an immediate restart
+after temporary socket removal, service replacement, a failed launch, retry
+and uninstall. It checks the running workspace and database identity. See
+[service recovery](OPERATIONS.md#background-service-and-menu-bar) for upgrade
+and troubleshooting steps. A real logout and login remains a manual check.
+
+## Native change review in a separate window
+
+**Implemented for local testing.** The new comparison window extends the native
+workspace in `e85055a`. [Review a saved result](OPERATIONS.md#review-a-saved-result)
+before accepting it or requesting rework.
+
+- [x] Open **View changes** from Inbox and the review screen for both Single
+  agent and TRIP. Use a separate, resizable macOS window with full-screen
+  support. Keep the main window usable and the comparison tied to its ticket.
+- [x] List changed files and let users jump between files and changes. Show
+  numbered additions, deletions and context with syntax highlighting in
+  unified and side-by-side layouts.
+- [x] Let users adjust context lines, whitespace handling, wrapping and font
+  size. Remember display preferences without saving file contents.
+- [x] Read the complete saved manifest through a read-only desktop request.
+  Validate the task, attempt, snapshot and candidate hash. Compare isolated
+  work against `original_base` and Main checkout work against the task's
+  frozen `baseline_snapshot_id`, including after rework. Load file contents
+  on demand. Keep them out of shared state and recovery records.
+- [x] Distinguish no changes, empty files, mode changes, symlinks, binary
+  files and oversized files. Explain missing, stale or invalid evidence.
+  Never substitute live checkout contents.
+- [ ] Exercise both entry points, layouts and controls in the installed app. Include a change beyond
+  the first 100 inventory entries, pre-existing Main checkout edits, a later
+  checkout change, and a replaced candidate. Opening, switching and closing
+  the diff must leave approvals and repository files untouched.
+
+Line comments now feed a single rework request. The [T3 Code comparison](T3_CODE_COMPARISON.md)
+records the design references and other ideas considered.
+
 ## Active qualification update — October 15, 2026
 
 Provider-independent functional-v2 qualification is implemented through backend

@@ -1346,6 +1346,17 @@ struct InboxReviewBar: View {
 }
 
 @MainActor
+@ViewBuilder
+private func reviewDraft(_ context: DecisionContext, _ feedback: String) -> some View {
+    if !context.lineNotes.isEmpty, let target = ChangeTarget(context) {
+        ReviewNotes(model: context.model, key: target.key)
+    }
+    if context.feedbackWithNotes(feedback).utf8.count > 16384 {
+        Text("Shorten your feedback and comments to 16,384 bytes.").foregroundColor(.orange)
+    }
+}
+
+@MainActor
 private struct TripDecisions: View {
     let context: DecisionContext
     @State private var composing = false
@@ -1380,7 +1391,7 @@ private struct TripDecisions: View {
                     Text(canAccept ? "Acceptance won’t merge changes." : "Check missing evidence in Decisions.")
                         .foregroundColor(.secondary)
                     Spacer()
-                    Button("Request rework…") { composing = true }
+                    Button(context.lineNotes.isEmpty ? "Request rework…" : "Review comments and request rework…") { composing = true }
                         .disabled(!reviewReady || context.providerHeld)
                     acceptButton.buttonStyle(.borderedProminent)
                 }
@@ -1567,13 +1578,16 @@ private struct TripDecisions: View {
 
     @ViewBuilder private var reworkEditor: some View {
         entry("Rework feedback", $feedback)
+        reviewDraft(context, feedback)
         Toggle("Keep plan approval if the task scope and role settings are unchanged", isOn: $carry)
             .disabled(!attempt["plan_hash"].filled)
     }
 
+    private var draft: String { context.feedbackWithNotes(feedback) }
+
     private var reworkButton: some View {
         Button("Request rework") { humanReview(rework: true) }
-            .disabled(!reviewReady || feedback.trimmed.isEmpty || context.providerHeld)
+            .disabled(!reviewReady || draft.isEmpty || draft.utf8.count > 16384 || context.providerHeld)
     }
 
     private var acceptButton: some View {
@@ -1592,7 +1606,7 @@ private struct TripDecisions: View {
                 reworkButton
                 acceptButton
             }
-            if !feedback.trimmed.isEmpty {
+            if !draft.isEmpty {
                 Text("Only Request rework saves this feedback. Use Add comment to keep a separate note.").font(.callout)
             }
         }
@@ -1601,10 +1615,10 @@ private struct TripDecisions: View {
     private func humanReview(rework: Bool) {
         let title = rework ? "Request rework" : "Accept result"
         let effect = rework ? "Start linked rework. " + (carry ? "Keep plan approval if still valid." : "Require new planning.") +
-            "\n\n" + feedback : "Complete this task. No merge or publication. Rework feedback is not saved."
+            "\n\n" + draft : "Complete this task. No merge or publication. Rework feedback is not saved."
         context.submit(title, ["kind": "human_review", "task_id": task["id"], "attempt_id": attempt["id"],
             "expected_version": context.version, "decision": rework ? "request_changes" : "accept",
-            "feedback": .string(rework ? feedback : ""), "carry_plan_approval": .bool(rework && carry)],
+            "feedback": .string(rework ? draft : ""), "carry_plan_approval": .bool(rework && carry)],
             effect + "\nSnapshot \(attempt["accepted_snapshot_id"].text)")
     }
 
@@ -1740,7 +1754,8 @@ private struct SingleRun: View {
     var body: some View {
         if context.page == .inbox {
             if composing {
-                entry("Changes to request", $feedback, limit: 16384)
+                entry("Changes to request", $feedback)
+                reviewDraft(context, feedback)
                 HStack {
                     Button("Cancel") { composing = false }
                     if context.offersRun("request_rework") && !context.providerHeld { reworkButton }
@@ -1750,7 +1765,7 @@ private struct SingleRun: View {
                     Text("Acceptance won’t merge changes.").foregroundColor(.secondary)
                     Spacer()
                     if context.offersRun("request_rework") && !context.providerHeld {
-                        Button("Request changes…") { composing = true }
+                        Button(context.lineNotes.isEmpty ? "Request changes…" : "Review comments and request changes…") { composing = true }
                     }
                     if context.offersRun("accept_result") {
                         acceptButton.buttonStyle(.borderedProminent)
@@ -1829,14 +1844,16 @@ private struct SingleRun: View {
             }
     }
 
+    private var draft: String { context.feedbackWithNotes(feedback) }
+
     private var reworkButton: some View {
         Button("Request changes") {
             context.submit("Request changes", ["kind": "request_rework", "task_id": task["id"], "attempt_id": run["attempt_id"],
                 "expected_version": context.version, "result_binding_id": result["id"], "candidate_hash": result["candidate_hash"],
-                "feedback": .string(feedback.trimmed)],
-                "Start a linked run with a fresh conversation and new check permissions.\nResult \(result.id)\n\n" + feedback.trimmed,
+                "feedback": .string(draft)],
+                "Start a linked run with a fresh conversation and new check permissions.\nResult \(result.id)\n\n" + draft,
                 route: .workflow)
-        }.disabled(feedback.trimmed.isEmpty || feedback.utf8.count > 16384)
+        }.disabled(draft.isEmpty || draft.utf8.count > 16384)
     }
 
     private var acceptButton: some View {
@@ -1854,7 +1871,8 @@ private struct SingleRun: View {
 
     @ViewBuilder private var resultActions: some View {
         if context.offersRun("request_rework") && !context.providerHeld {
-            entry("Changes to request", $feedback, limit: 16384)
+            entry("Changes to request", $feedback)
+            reviewDraft(context, feedback)
             reworkButton
         }
         if context.offersRun("accept_result") {
@@ -1914,7 +1932,8 @@ private struct CandidateFiles: View {
                     Text("This inventory is incomplete or belongs to a different candidate.").foregroundColor(.orange)
                 }
                 evidence("Paths changed by this task", manifest["task_changed_paths"])
-                Text("The inventory includes unchanged files. It does not show a diff.")
+                ViewChanges(context: context)
+                Text("The inventory includes unchanged files.")
                 if manifest["entries_truncated"].flag || (manifest["total_entries"].number ?? 0) > Int64(entries.count) {
                     Text("The service returned only \(entries.count) of \(manifest["total_entries"].digits) entries.").foregroundColor(.orange)
                 }

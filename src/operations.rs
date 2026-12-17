@@ -7685,7 +7685,8 @@ fn codex_observation_account(
     }
     if installed_version != supported {
         return Err(format!(
-            "This LLMRelay release checks only {supported}, but {installed_version} is installed. Install {supported}, or use an LLMRelay release that supports {installed_version}, then preview again."
+            "LLMRelay cannot check the local account for {installed_version}. Run codex login status in Terminal to check your account. This release can check {supported} and {}.",
+            providers::codex::STRUCTURED_WRITER_VERSION
         ));
     }
     providers::codex::inspect_observation_account(scope, installed_version)

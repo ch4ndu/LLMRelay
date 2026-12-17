@@ -16,7 +16,10 @@ pub(crate) const WRITER_VERSION_347: &str = "2.1.347 (Claude Code)";
 pub(crate) const CURRENT_TRIP_VERSION: &str = WRITER_VERSION_347;
 
 pub(crate) fn supports_cli_sign_in(version: &str) -> bool {
-    matches!(version, WRITER_VERSION_346 | WRITER_VERSION_347)
+    matches!(
+        version,
+        WRITER_VERSION_346 | WRITER_VERSION_347 | "2.1.351 (Claude Code)"
+    )
 }
 
 pub(crate) fn uses_guarded_writer_policy(version: &str) -> bool {
@@ -1455,6 +1458,25 @@ fn qualified_manager_guidance(binding: &crate::provider_compatibility::Authority
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_sign_in_for_351_does_not_enable_trip_or_writer_launches() {
+        let version = "2.1.351 (Claude Code)";
+        assert!(supports_cli_sign_in(version));
+        assert!(!supports_cli_sign_in("2.1.352 (Claude Code)"));
+        assert!(!uses_isolated_writer_policy(version));
+        let bundles = crate::provider_compatibility::BundleSet::embedded();
+        assert!(bundles
+            .resolve(Provider::Claude, version, RoleKind::Manager)
+            .is_err());
+        assert!(bundles
+            .resolve_policy(
+                Provider::Claude,
+                version,
+                crate::provider_compatibility::PolicyMode::SingleAgentWriter,
+            )
+            .is_err());
+    }
 
     #[test]
     fn cli_sign_in_requires_matching_exit_status_and_only_reads_the_boolean() {

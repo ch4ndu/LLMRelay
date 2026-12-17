@@ -367,10 +367,9 @@ const providerInstallationIsCurrent = (value: unknown) =>
     return versions === undefined || (Array.isArray(versions) &&
       versions.every((version) => typeof version === "string" && version.trim().length > 0));
   }) &&
-  (field(value, "trip_requires_worktree") == null ||
-    typeof field(value, "trip_requires_worktree") === "boolean") &&
-  (field(value, "writer_requires_worktree") == null ||
-    typeof field(value, "writer_requires_worktree") === "boolean") &&
+  ["requires_cli_sign_in", "trip_requires_worktree", "writer_requires_worktree"].every((key) =>
+    field(value, key) == null || typeof field(value, key) === "boolean"
+  ) &&
   (field(value, "trip_unavailable_reason") === undefined ||
     hasNullableString(value, "trip_unavailable_reason")) &&
   (field(value, "writer_unavailable_reason") === undefined ||

@@ -4,6 +4,39 @@
 
 Examples below use `llmrelay` on PATH. If you have not added it to PATH, substitute the full path to your packaged `bin/llmrelay`. Building a development executable is covered in [Building LLMRelay](BUILDING.md).
 
+## Review a saved result
+
+In **Inbox**, select a result and choose **View changes**. The same button
+appears under **Saved files** in **Decisions**. The separate window compares
+saved files against the task's original baseline, even if the checkout has
+changed since submission. Choose a file, switch between unified and split
+views, search, or adjust the display settings.
+
+For a result eligible for rework, select line numbers to draft comments.
+Review them under **Comments** and submit them with the rework request in
+the main window. Drafts stay in memory. Opening the window or adding a
+comment does not send feedback or change the files.
+
+The inline viewer supports UTF-8 text up to 512 KiB per side, 20,000 lines
+and 16 KiB per line. Larger files and binary data retain their file summary.
+If the result changes, reopen **View changes** from the current result.
+
+## Check a CLI update
+
+Choose **Providers → Local inspection → Compare CLI versions**. Select Codex,
+Claude Code or AGY, enter the proposed version and click **Check update
+compatibility**. The preview compares local service metadata for TRIP and
+Single agent and lists projects to review. It never installs a CLI or
+requests a model turn. After an update, check sign-in and verify the
+affected profiles before starting work.
+
+For an already installed version, use the same comparison to find affected
+projects. **Check AGY status** checks sign-in and Gemini quota separately.
+If account checks succeed but the installed version has no reviewed runtime,
+you can save the profile and use a reviewed version for project verification.
+Repeating login or folder trust cannot add support for a new CLI version.
+See [local inspection](PROJECT_SETUP.md#providers-local-inspection) for coverage.
+
 ## Start here when something needs attention
 
 | What you see | What to do first |
@@ -92,7 +125,24 @@ checks keep unchanged workspace controls in place.
 
 Choose **Install dormant service**, then **Start service** when ready. Installation
 copies the executable into an owned per-user installation and does not launch
-agents. **Enable start at login** affects future login only; it does not start
+agents. **Start service** checks the private connection folder, requests a
+launch and waits up to 20 seconds for a reply from the installed process.
+LLMRelay recreates a missing temporary connection folder at startup, including
+when starting at login. It will refuse an unsafe folder or an unrelated file
+at a socket path.
+
+If you see **Service update needed**, finish active work first. Choose
+**Stop service and drain work** if the service is running or an earlier start
+request is still active. Choose **Update service**, then **Start service**.
+Your instance and task history stay in place. If you previously used start at
+login, enable it again after replacing the service.
+
+If the service exits before it is ready, expand **Startup error** and use
+**Show diagnostics folder**. Check the latest entries in `service-error.log`.
+If a process is still starting, refresh status before retrying. A timeout
+does not stop the process or reset the data folder.
+
+**Enable start at login** affects future login only. It does not start
 current work. **Stop service and drain work** records stopped intent before drain,
 so a deliberate Stop stays stopped at the next login until you explicitly Start
 again. Disabling login startup does not stop a currently running instance.

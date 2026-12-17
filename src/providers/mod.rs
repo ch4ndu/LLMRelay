@@ -198,7 +198,11 @@ pub(crate) fn require_trip_selection(
     match provider {
         Provider::Codex if version == codex::STRUCTURED_WRITER_VERSION => {
             if model != codex::structured_writer::MODEL || effort != "high" {
-                bail!("Codex CLI 0.177.4 TRIP roles require gpt-6.3-astra at high effort in an isolated worktree")
+                bail!(
+                    "Codex CLI {} TRIP roles require {} at high effort in an isolated worktree",
+                    codex::structured_writer_release(),
+                    codex::structured_writer::MODEL
+                )
             }
         }
         Provider::Claude if version == claude::CURRENT_TRIP_VERSION => {
@@ -230,8 +234,15 @@ pub(crate) fn require_writer_selection(
 ) -> Result<()> {
     match provider {
         Provider::Codex if version == codex::STRUCTURED_WRITER_VERSION => {
-            if !cfg!(target_os = "macos") || model != "gpt-6.3-astra" || effort != "high" {
-                bail!("Codex 0.177.4 requires macOS, gpt-6.3-astra and high effort in an isolated worktree.")
+            if !cfg!(target_os = "macos")
+                || model != codex::structured_writer::MODEL
+                || effort != "high"
+            {
+                bail!(
+                    "Codex {} requires macOS, {} and high effort in an isolated worktree.",
+                    codex::structured_writer_release(),
+                    codex::structured_writer::MODEL
+                )
             }
         }
         Provider::Claude if claude::uses_isolated_writer_policy(version) => {
@@ -1002,7 +1013,10 @@ pub(crate) fn bind_checkout_launch(
     if config.provider == Provider::Codex
         && config.executable_version == codex::STRUCTURED_WRITER_VERSION
     {
-        bail!("Codex CLI 0.177.4 requires a task with an isolated worktree.")
+        bail!(
+            "Codex CLI {} requires a task with an isolated worktree.",
+            codex::structured_writer_release()
+        )
     }
     if config.cwd.canonicalize()?.to_str() != scope["root"].as_str() {
         bail!("Native preparation does not target the authorized Main checkout")
@@ -2048,7 +2062,11 @@ fn locate_provider_executable(provider: Provider) -> Result<PathBuf> {
         INSPECTION_TIMEOUT,
     )?;
     if !located.success() {
-        bail!("{name} executable was not found on PATH")
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{name} executable was not found on PATH"),
+        )
+        .into());
     }
     Ok(PathBuf::from(String::from_utf8(path_output)?.trim()))
 }

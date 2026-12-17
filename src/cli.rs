@@ -992,9 +992,19 @@ async fn run_service(args: ServiceArgs) -> Result<()> {
     {
         bail!("Desktop requests require --data-dir and --expected-instance-key")
     }
-    let paths = tokio::task::spawn_blocking(move || InstancePaths::resolve(args.data_dir))
-        .await
-        .context("resolve service data directory")??;
+    let report_bundle = matches!(
+        args.action,
+        ServiceAction::Resolve | ServiceAction::CreateInstance { .. }
+    );
+    let (paths, bundled_hash) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let paths = InstancePaths::resolve(args.data_dir)?;
+        let hash = report_bundle
+            .then(crate::service::bundled_executable_sha256)
+            .transpose()?;
+        Ok((paths, hash))
+    })
+    .await
+    .context("resolve service data directory")??;
     if args
         .expected_instance_key
         .as_deref()
@@ -1006,14 +1016,14 @@ async fn run_service(args: ServiceArgs) -> Result<()> {
         ServiceAction::CreateInstance { id } => {
             let new =
                 tokio::task::spawn_blocking(move || crate::service::create_instance(id)).await??;
-            serde_json::json!({"instance_key":new.root_key(),"data_dir":new.root,"diagnostics":new.logs})
+            serde_json::json!({"instance_key":new.root_key(),"data_dir":new.root,"diagnostics":new.logs,"bundled_executable_sha256":bundled_hash})
         }
         ServiceAction::Quit => {
             crate::service::quit(&paths).await?;
             serde_json::json!({"instance_key": paths.root_key(), "stopped":true})
         }
         ServiceAction::Resolve => {
-            serde_json::json!({"instance_key":paths.root_key(),"data_dir":paths.root,"diagnostics":paths.logs})
+            serde_json::json!({"instance_key":paths.root_key(),"data_dir":paths.root,"diagnostics":paths.logs,"bundled_executable_sha256":bundled_hash})
         }
         ServiceAction::Status => {
             let status = crate::service::status(&paths).await?;
@@ -1029,11 +1039,11 @@ async fn run_service(args: ServiceArgs) -> Result<()> {
             crate::service::uninstall(&paths).await?;
             serde_json::json!({"instance_key":paths.root_key(),"uninstalled":true})
         }
-        action @ (ServiceAction::Install | ServiceAction::Start | ServiceAction::Login { .. }) => {
+        ServiceAction::Start => serde_json::to_value(crate::service::start(&paths).await?)?,
+        action @ (ServiceAction::Install | ServiceAction::Login { .. }) => {
             let owned = paths.clone();
             tokio::task::spawn_blocking(move || match action {
                 ServiceAction::Install => crate::service::install(&owned),
-                ServiceAction::Start => crate::service::start(&owned),
                 ServiceAction::Login { mode } => crate::service::login(&owned, mode == "enable"),
                 _ => bail!("Invalid service lifecycle operation"),
             })

@@ -248,6 +248,7 @@ private struct InboxTicket: View {
                         Button("Review inventory in Decisions") { open(.decisions) }.padding(8)
                     }
                 }.evidenceCard()
+                ViewChanges(context: context)
                 if !delta { Text("The inventory includes unchanged files.").font(.caption).foregroundColor(.secondary) }
             } else {
                 Text(saved.isNull ? "No candidate snapshot yet." : "The snapshot is incomplete or out of date.")

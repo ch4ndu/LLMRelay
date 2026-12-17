@@ -43,6 +43,9 @@ struct DesktopShell: View {
                         .frame(maxWidth: .infinity, alignment: .leading).padding(10)
                     Divider()
                 }
+                if let status = workspace.status, status.needsUpdate && status.observed == .running {
+                    notice("This app and the installed service differ. When work is idle, choose Stop service and drain work in the LLMRelay menu, then Update service.")
+                }
                 if model.readOnly && model.hasDraft {
                     HStack {
                         Text(model.draftDetached
@@ -127,7 +130,7 @@ struct DesktopShell: View {
             }
             Divider()
             HStack(spacing: 8) {
-                if model.busy || (model.refreshing && model.state.isNull) {
+                if workspace.starting || model.busy || (model.refreshing && model.state.isNull) {
                     ProgressView().controlSize(.small)
                 } else {
                     Circle().fill(statusColor).frame(width: 8, height: 8)
@@ -150,7 +153,7 @@ struct DesktopShell: View {
     private var serviceLabel: String {
         if model.busy { return "Working…" }
         if workspace.status?.observed == .running { return "Service running" }
-        return workspace.status?.label ?? (workspace.problem == nil ? "Connecting" : "Unavailable")
+        return workspace.serviceLabel
     }
 
     private var statusColor: Color {

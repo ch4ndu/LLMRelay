@@ -356,6 +356,15 @@ fn provider_validation_preview_in(
             let installation = inspection.installation.as_ref().ok();
             let account = inspection.account.as_ref().ok();
             let trip_supported_versions = bundles.trip_supported_versions(inspection.provider);
+            let writer_supported_versions = bundles.writer_supported_versions(inspection.provider);
+            let unchecked_claude = installation.filter(|cli| {
+                cli.provider == Provider::Claude
+                    && account.is_some_and(|value| {
+                        value.authentication == crate::providers::AUTHENTICATION_NOT_INSPECTED
+                    })
+                    && !trip_supported_versions.contains(&cli.executable_version)
+                    && !writer_supported_versions.contains(&cli.executable_version)
+            });
             let trip_requires_worktree = installation
                 .filter(|cli| trip_supported_versions.contains(&cli.executable_version))
                 .map(|cli| match cli.provider {
@@ -369,7 +378,11 @@ fn provider_validation_preview_in(
                 });
             ProviderInstallationDto {
                 provider: inspection.provider,
-                ready: installation.is_some() && account.is_some(),
+                ready: installation.is_some() && account.is_some() && unchecked_claude.is_none(),
+                requires_cli_sign_in: installation.map(|cli| {
+                    cli.provider != Provider::Claude
+                        || crate::providers::claude::supports_cli_sign_in(&cli.executable_version)
+                }),
                 executable_path: installation.map(|value| {
                     value
                         .executable
@@ -395,7 +408,7 @@ fn provider_validation_preview_in(
                 },
                 model_calls_disabled_reason: Some(PROVIDER_CHECK_PROJECT_REQUIRED.into()),
                 trip_supported_versions,
-                writer_supported_versions: bundles.writer_supported_versions(inspection.provider),
+                writer_supported_versions,
                 trip_requires_worktree,
                 writer_requires_worktree: installation.map(|cli| match cli.provider {
                     Provider::Codex => {
@@ -413,7 +426,10 @@ fn provider_validation_preview_in(
                         && cli.executable_version
                             == crate::providers::codex::STRUCTURED_WRITER_VERSION
                     {
-                        return Some("Codex CLI 0.177.4 TRIP roles require macOS.".into());
+                        return Some(format!(
+                            "Codex CLI {} TRIP roles require macOS.",
+                            crate::providers::codex::structured_writer_release()
+                        ));
                     }
                     if !cfg!(target_os = "macos")
                         && cli.provider == Provider::Claude
@@ -449,7 +465,11 @@ fn provider_validation_preview_in(
                     .as_ref()
                     .err()
                     .or_else(|| inspection.account.as_ref().err())
-                    .cloned(),
+                    .cloned()
+                    .or_else(|| unchecked_claude.map(|cli| format!(
+                        "LLMRelay cannot check sign-in for {}. Run claude auth status in Terminal to check your account. Review the supported versions before verifying a project.",
+                        cli.executable_version
+                    ))),
             }
         })
         .collect::<Vec<_>>();
