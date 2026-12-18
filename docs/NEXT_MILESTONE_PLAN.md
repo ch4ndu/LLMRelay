@@ -1,22 +1,17 @@
 # LLMRelay roadmap and next task
 
-## Native usability follow-up
+## Native usability verification
 
-The December 17 audit prioritizes protecting edits and guiding a project from
-registration through its first reviewed change. Keep the following checks
-visible as separate work after the first two phases.
+Keep these checks in the release walkthrough for the December 17 audit.
 
-- Make provider sign-in, CLI update advice, writer eligibility and projected
-  paid requests understandable together. Explain why a saved rule applies.
-- Surface the exact session waiting for trust or permission and show how to
-  return to the task. Explain the scope of persistent permission before saving.
-- Keep history filters scoped to the selected project. Show local schedule
-  times across daylight saving changes and fill known model choices.
-- Explain recovery holds, restart impact, unavailable resets and invalid imports.
-  Show how to check an uncertain result before retrying a command.
-- Exercise setup, first ticket, review and recovery in the release app with
-  a new project, a global preferences file and a separate standalone install.
-  Check help text and recovery actions alongside each success path.
+- Register a disposable project with standalone TRIP files. Leave setup,
+  reopen it and cancel an unused preparation. Confirm the project stays intact.
+- Draft a Single agent ticket before setup. Visit Writer profiles, return,
+  reopen the draft and check that only an explicit action queues it.
+- Trace a waiting permission, an unavailable terminal, review of a saved
+  change and recovery after an uncertain response. Keep approvals separate.
+- Check History scope and local dates across a clock change. Confirm that a
+  schedule preview preserves the service’s elapsed cadence.
 
 ## Pending native workspace work
 

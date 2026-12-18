@@ -2548,12 +2548,16 @@ fn inspect_project_command(
     ))
 }
 
-fn inspect_project(
-    store: &Store,
-    project_id: &str,
-    receipt: Option<&CommandReceipt<'_>>,
-    publish: bool,
-) -> Result<serde_json::Value> {
+struct ProjectInspection {
+    path: String,
+    root: PathBuf,
+    expected_identity: String,
+    observation: InstallationObservation,
+    detected: serde_json::Value,
+    observed_manifest: Option<String>,
+}
+
+fn inspect_project_repository(store: &Store, project_id: &str) -> Result<ProjectInspection> {
     let (path, expected_identity): (String, String) = {
         let connection = store.lock()?;
         connection
@@ -2597,6 +2601,30 @@ fn inspect_project(
     } else {
         None
     };
+    Ok(ProjectInspection {
+        path,
+        root: repository.root,
+        expected_identity,
+        observation,
+        detected,
+        observed_manifest,
+    })
+}
+
+fn inspect_project(
+    store: &Store,
+    project_id: &str,
+    receipt: Option<&CommandReceipt<'_>>,
+    publish: bool,
+) -> Result<serde_json::Value> {
+    let ProjectInspection {
+        path,
+        expected_identity,
+        observation,
+        detected,
+        observed_manifest,
+        ..
+    } = inspect_project_repository(store, project_id)?;
     let now = Utc::now().to_rfc3339();
     let mut connection = store.lock()?;
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2756,6 +2784,20 @@ pub fn execute_human_with_runtime(
                 project_id,
                 *expected_project_version,
                 host_manager,
+            )?,
+            TripHumanAction::CancelSetupPreparation {
+                project_id,
+                expected_project_version,
+                setup_operation_id,
+                discovery_attempt_id,
+            } => cancel_setup_preparation(
+                store,
+                paths,
+                &receipt,
+                project_id,
+                *expected_project_version,
+                setup_operation_id,
+                discovery_attempt_id,
             )?,
             TripHumanAction::SaveSetupDraft {
                 setup_operation_id,
@@ -3123,6 +3165,24 @@ fn begin_setup(
              VALUES(?1,?2,?3,?4,?5,'manager',?6,1,'setup_discovery','bounded_inventory_and_contained_read','issued',?7)",
             params![uuid::Uuid::new_v4().to_string(), setup_id, attempt_id, fixture_project_id, fixture.identity, json_hash(host_manager)?, now],
         )?;
+        let recorded = tx.execute(
+            "INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
+             SELECT ?1,?2,'service','trip.setup.prior_binding','trip_setup',?3,
+                    json_object('readiness',readiness,'setup_operation_id',setup_operation_id,
+                                'active_config_revision_id',active_config_revision_id,'project_version',?4),?5
+             FROM trip_project_state WHERE project_id=?6",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                operation_id,
+                setup_id,
+                expected_version,
+                now,
+                project_id
+            ],
+        )?;
+        if recorded != 1 {
+            bail!("Project setup changed. Refresh the project before starting again.")
+        }
         tx.execute(
             "UPDATE trip_project_state SET readiness='setup_in_progress',reason='Setup is paused. Open Project setup to start the selected manager.',setup_operation_id=?1,detected_installation='unknown',updated_at=?2 WHERE project_id=?3",
             params![setup_id, now, project_id],
@@ -3172,6 +3232,573 @@ fn begin_setup(
     restore_setup_workspace_state(&tx, &setup_id, "discovery")?;
     persist_trip_receipt(&tx, receipt, &result)?;
     tx.commit()?;
+    Ok(result)
+}
+
+#[derive(PartialEq)]
+struct SetupPreparation {
+    version: i64,
+    activation: Option<SetupActivation>,
+    task: String,
+    task_version: i64,
+    workspace_id: String,
+    workspace: PathBuf,
+    fixture_identity: String,
+    base: String,
+    policy: String,
+    permit: String,
+    profile_hash: String,
+    repository: String,
+    identity: String,
+    original_setup: String,
+    original_version: i64,
+}
+
+#[derive(PartialEq)]
+struct SetupActivation {
+    setup: String,
+    revision: String,
+    proposal: String,
+    proposal_hash: Option<String>,
+    config: String,
+    config_hash: String,
+    adapters: String,
+    settings: String,
+    manifest: Option<String>,
+    pins_current: bool,
+    project_base: String,
+}
+
+// A launch context reserves a permit before it creates a generation or session.
+// A rejected browser request is safe only with explicit proof of nondelivery.
+fn discovery_unused(connection: &Connection, attempt: &str) -> Result<bool> {
+    let used: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM role_generations WHERE attempt_id=?1)
+          OR EXISTS(SELECT 1 FROM sessions s JOIN trip_setup_permits sp ON sp.id=s.setup_permit_id
+                    WHERE sp.attempt_id=?1)
+          OR EXISTS(SELECT 1 FROM launch_permits lp
+                    LEFT JOIN trip_setup_permits sp ON sp.id=lp.setup_permit_id
+                    WHERE (lp.attempt_id=?1 OR sp.attempt_id=?1)
+                      AND (lp.state!='released_nondelivery' OR lp.consumed_at IS NOT NULL
+                        OR NOT EXISTS(SELECT 1 FROM audit_events e
+                           WHERE e.entity_kind='launch_permit' AND e.entity_id=lp.id
+                             AND e.event_code='launch.permit.released_nondelivery'
+                             AND json_extract(e.detail_json,'$.attempt_id')=?1)))
+          OR EXISTS(SELECT 1 FROM claims WHERE attempt_id=?1)
+          OR EXISTS(SELECT 1 FROM check_runs WHERE attempt_id=?1)
+          OR EXISTS(SELECT 1 FROM permission_requests WHERE attempt_id=?1)
+          OR EXISTS(SELECT 1 FROM guidance_messages WHERE attempt_id=?1)
+          OR EXISTS(SELECT 1 FROM review_requests WHERE attempt_id=?1)
+          OR EXISTS(SELECT 1 FROM restart_candidates WHERE attempt_id=?1)
+          OR EXISTS(SELECT 1 FROM switch_intents WHERE attempt_id=?1)
+          OR EXISTS(SELECT 1 FROM freeze_intents WHERE attempt_id=?1)
+          OR EXISTS(SELECT 1 FROM controls WHERE attempt_id=?1
+                    AND NOT (kind='setup_manager_change' AND state='superseded'))
+          OR EXISTS(SELECT 1 FROM recovery_records WHERE attempt_id=?1
+                    OR (id='database-restore-hold' AND state='attention_required'))
+          OR EXISTS(SELECT 1 FROM operation_receipts WHERE operation_kind='trip_setup_dispatch'
+                    AND (json_extract(result_json,'$.entity_id')=?1 OR json_extract(result_json,'$.attempt_id')=?1))
+          OR EXISTS(SELECT 1 FROM audit_events e
+                    LEFT JOIN operation_receipts r ON r.operation_id=e.operation_id
+                      AND r.actor_key='human_control' AND r.operation_kind='trip_setup_dispatch'
+                    WHERE e.event_code='browser.launch.reserved' AND e.entity_id=?1
+                      AND (json_extract(r.result_json,'$.state') IS NOT 'rejected'
+                        OR (json_extract(e.detail_json,'$.authority.preflight_rejected') IS NOT 1
+                          AND json_extract(r.result_json,'$.proven_nondelivery') IS NOT 1)))",
+        [attempt],
+        |row| row.get(0),
+    )?;
+    Ok(!used && crate::store::provider_failure_hold_in_attempt(connection, attempt)?.is_none())
+}
+
+fn setup_preparation(
+    connection: &Connection,
+    project: &str,
+    setup: &str,
+    attempt: &str,
+) -> Result<Option<SetupPreparation>> {
+    let row = connection.query_row(
+        "SELECT p.version,s.active_config_revision_id,t.id,w.path,w.repository_identity,
+                w.base_revision,w.policy_json,sp.id,p.repository_path,p.repository_identity,
+                so.target_inventory_json,a.scope_hash,profile.profile_json,sp.profile_hash,
+                so.supersedes_setup_operation_id,t.version,w.id
+         FROM trip_setup_operations so
+         JOIN trip_project_state s ON s.project_id=so.project_id AND s.setup_operation_id=so.id
+         JOIN projects p ON p.id=s.project_id AND p.internal_purpose IS NULL
+         JOIN projects f ON f.id=so.fixture_project_id AND f.internal_purpose='trip_setup_fixture'
+         JOIN tasks t ON t.id=so.validation_task_id AND t.project_id=f.id
+         JOIN attempts a ON a.id=so.discovery_attempt_id AND a.task_id=t.id AND a.setup_operation_id=so.id
+         JOIN workspaces w ON w.attempt_id=a.id AND w.repository_identity=f.repository_identity
+         JOIN trip_setup_permits sp ON sp.setup_operation_id=so.id AND sp.attempt_id=a.id
+           AND sp.fixture_project_id=f.id AND sp.fixture_repository_identity=f.repository_identity
+         JOIN trip_setup_profile_selections profile ON profile.setup_operation_id=so.id
+           AND profile.role=sp.role AND profile.selection_state='selected' AND profile.profile_hash=sp.profile_hash
+         JOIN role_settings rs ON rs.task_id=t.id AND rs.role=sp.role AND rs.revision=sp.settings_revision
+           AND rs.effective_generation_id IS NULL AND rs.config_json=profile.profile_json
+         WHERE p.id=?1 AND so.id=?2 AND a.id=?3 AND s.readiness='setup_in_progress'
+           AND (s.active_config_revision_id IS NOT NULL OR (
+             s.activated_at IS NULL AND s.manifest_hash IS NULL
+             AND json_extract(p.settings_json,'$.trip_config_revision_id') IS NULL
+             AND NOT EXISTS(SELECT 1 FROM trip_config_revisions WHERE project_id=p.id AND state='activated')
+             AND NOT EXISTS(SELECT 1 FROM trip_setup_operations WHERE project_id=p.id AND state='activated')))
+           AND so.state='discovery' AND so.error IS NULL AND so.proposal_json='{}'
+           AND so.proposal_hash IS NULL AND so.selected_profiles_hash IS NULL
+           AND so.probe_attempt_id IS NULL AND so.probe_authorized_at IS NULL
+           AND so.install_authorized_at IS NULL AND so.approved_preimages_hash IS NULL
+           AND so.final_source_set_hash IS NULL AND so.approved_source_set_hash IS NULL AND so.finalized_at IS NULL
+           AND t.lifecycle='validation' AND t.attention='paused' AND t.archived_at IS NULL
+           AND a.phase='planning' AND a.status='held' AND a.base_revision=f.base_revision
+           AND a.workflow_version=?4 AND a.workflow_hash=?5 AND a.upstream_source_hash=?6 AND a.overlay_hash=?7
+           AND w.state='ready' AND w.base_revision=f.base_revision AND w.worktree_head=f.base_revision
+           AND sp.state='issued' AND sp.consumed_at IS NULL AND sp.role='manager' AND sp.nonce IS NULL
+           AND sp.purpose='setup_discovery' AND sp.approved_action='bounded_inventory_and_contained_read'
+           AND sp.profile_hash=a.configuration_hash
+           AND rs.revision=(SELECT MAX(revision) FROM role_settings WHERE task_id=t.id AND role='manager')
+           AND NOT EXISTS(SELECT 1 FROM trip_setup_permits other
+               WHERE (other.setup_operation_id=so.id OR other.attempt_id=a.id) AND other.id!=sp.id)
+           AND NOT EXISTS(SELECT 1 FROM attempts other WHERE other.setup_operation_id=so.id AND other.id!=a.id)
+           AND NOT EXISTS(SELECT 1 FROM controls WHERE attempt_id=a.id)
+           AND NOT EXISTS(SELECT 1 FROM trip_setup_reads WHERE setup_operation_id=so.id)
+           AND NOT EXISTS(SELECT 1 FROM trip_preflight_receipts WHERE setup_operation_id=so.id)
+           AND NOT EXISTS(SELECT 1 FROM trip_setup_proof_reuse WHERE setup_operation_id=so.id)
+           AND NOT EXISTS(SELECT 1 FROM trip_apply_journal WHERE setup_operation_id=so.id)
+           AND NOT EXISTS(SELECT 1 FROM trip_frozen_install_files WHERE setup_operation_id=so.id)
+           AND EXISTS(SELECT 1 FROM audit_events e JOIN operation_receipts r ON r.operation_id=e.operation_id
+               AND r.actor_key='human_control' AND r.operation_kind='trip_command' AND r.result_json=e.detail_json
+               WHERE e.entity_kind='trip_setup' AND e.entity_id=so.id AND e.event_code='trip.command.applied'
+                 AND json_extract(e.detail_json,'$.state') IN ('discovery_ready','manager_replacement_ready')
+                 AND json_extract(e.detail_json,'$.detail.discovery_attempt_id')=a.id
+                 AND json_extract(e.detail_json,'$.detail.validation_task_id')=t.id
+                 AND json_extract(e.detail_json,'$.detail.fixture_project_id')=f.id
+                 AND json_extract(e.detail_json,'$.detail.project_id')=p.id)",
+        params![
+            project,
+            setup,
+            attempt,
+            WORKFLOW_ID,
+            crate::workflow_resources::workflow_hash(),
+            source_hash(),
+            overlay_hash()
+        ],
+        |row| {
+            let version = row.get(0)?;
+            let preparation = SetupPreparation {
+                version,
+                activation: None,
+                task: row.get(2)?,
+                task_version: row.get(15)?,
+                workspace_id: row.get(16)?,
+                workspace: PathBuf::from(row.get::<_, String>(3)?),
+                fixture_identity: row.get(4)?,
+                base: row.get(5)?,
+                policy: row.get(6)?,
+                permit: row.get(7)?,
+                profile_hash: row.get(13)?,
+                repository: row.get(8)?,
+                identity: row.get(9)?,
+                original_setup: setup.to_owned(),
+                original_version: version,
+            };
+            Ok((
+                preparation,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(10)?,
+                row.get::<_, String>(11)?,
+                row.get::<_, String>(12)?,
+                row.get::<_, Option<String>>(14)?,
+            ))
+        },
+    ).optional()?;
+    let Some((preparation, revision, inventory, scope, profile, previous)) = row else {
+        return Ok(None);
+    };
+    let Ok(target) = serde_json::from_str::<serde_json::Value>(&inventory) else {
+        return Ok(None);
+    };
+    if target["repository_root"] != preparation.repository
+        || target["repository_identity"] != preparation.identity
+        || sha256(inventory.as_bytes()) != scope
+        || sha256(profile.as_bytes()) != preparation.profile_hash
+        || !validate_materialized_policy(&preparation.policy)
+            .is_ok_and(|policy| policy["kind"] == "setup_fixture")
+        || !discovery_unused(connection, attempt)?
+    {
+        return Ok(None);
+    }
+
+    let Some(mut preparation) = original_setup_preparation(connection, preparation, previous)?
+    else {
+        return Ok(None);
+    };
+    if let Some(revision) = revision {
+        preparation.activation =
+            setup_activation(connection, project, &revision, &preparation.original_setup)?;
+        if preparation.activation.is_none() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(preparation))
+}
+
+// Manager replacement keeps the same fixture and validation task. Only
+// follow a retired discovery link with the corresponding version change.
+fn original_setup_preparation(
+    connection: &Connection,
+    mut preparation: SetupPreparation,
+    mut previous: Option<String>,
+) -> Result<Option<SetupPreparation>> {
+    let mut seen = BTreeSet::new();
+    while let Some(parent) = previous {
+        if !seen.insert(parent.clone()) {
+            return Ok(None);
+        }
+        let link = connection.query_row(
+            "SELECT prior.discovery_attempt_id,prior.supersedes_setup_operation_id,c.expected_version
+             FROM trip_setup_operations prior
+             JOIN trip_setup_operations next ON next.supersedes_setup_operation_id=prior.id
+               AND next.project_id=prior.project_id AND next.fixture_project_id=prior.fixture_project_id
+               AND next.validation_task_id=prior.validation_task_id AND next.target_inventory_json=prior.target_inventory_json
+             JOIN attempts a ON a.id=prior.discovery_attempt_id AND a.setup_operation_id=prior.id
+               AND a.task_id=prior.validation_task_id
+             JOIN controls c ON c.attempt_id=a.id AND c.kind='setup_manager_change' AND c.state='superseded'
+             JOIN trip_setup_permits sp ON sp.setup_operation_id=prior.id AND sp.attempt_id=a.id
+               AND sp.purpose='setup_discovery' AND sp.state='revoked' AND sp.consumed_at=c.created_at
+             WHERE prior.id=?1 AND prior.state='superseded' AND next.id=?2
+               AND prior.probe_attempt_id IS NULL AND prior.proposal_hash IS NULL
+               AND c.updated_at=prior.updated_at AND prior.updated_at=next.created_at
+               AND json_extract(c.payload_json,'$.setup_operation_id')=prior.id
+               AND NOT EXISTS(SELECT 1 FROM trip_setup_operations sibling
+                 WHERE sibling.supersedes_setup_operation_id=prior.id AND sibling.id!=next.id)
+               AND NOT EXISTS(SELECT 1 FROM trip_setup_permits other
+                 WHERE (other.setup_operation_id=prior.id OR other.attempt_id=a.id) AND other.id!=sp.id)
+               AND c.expected_version+CASE WHEN json_extract(c.payload_json,'$.signal_delivery.state')='not_running'
+                 THEN 2 ELSE 1 END=?3
+               AND NOT EXISTS(SELECT 1 FROM trip_preflight_receipts WHERE setup_operation_id=prior.id)",
+            params![
+                parent,
+                preparation.original_setup,
+                preparation.original_version
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get(2)?,
+                ))
+            },
+        ).optional()?;
+        let Some((prior_attempt, ancestor, version)) = link else {
+            return Ok(None);
+        };
+        if !discovery_unused(connection, &prior_attempt)? {
+            return Ok(None);
+        }
+        preparation.original_setup = parent;
+        preparation.original_version = version;
+        previous = ancestor;
+    }
+    let attempts: usize = connection.query_row(
+        "SELECT COUNT(*) FROM attempts WHERE task_id=?1",
+        [&preparation.task],
+        |row| row.get(0),
+    )?;
+    Ok((attempts == seen.len() + 1).then_some(preparation))
+}
+
+struct RestoredSetup {
+    setup: Option<String>,
+    readiness: ProjectReadiness,
+    reason: String,
+}
+
+fn setup_before_preparation(
+    connection: &Connection,
+    preparation: &SetupPreparation,
+    inspection: &ProjectInspection,
+    activation_current: bool,
+) -> Result<RestoredSetup> {
+    let recorded: Option<String> = connection.query_row(
+        "SELECT CASE WHEN COUNT(*)=1 AND EXISTS(
+           SELECT 1 FROM audit_events progress WHERE progress.operation_id=e.operation_id
+             AND progress.event_code='trip.command.progress' AND progress.entity_kind='trip_setup'
+             AND progress.entity_id=e.entity_id) THEN e.detail_json END
+         FROM audit_events e WHERE e.entity_kind='trip_setup' AND e.entity_id=?1
+           AND e.event_code='trip.setup.prior_binding' AND e.actor_kind='service'",
+        [&preparation.original_setup],
+        |row| row.get(0),
+    )?;
+    let prior = recorded
+        .and_then(|detail| serde_json::from_str::<serde_json::Value>(&detail).ok())
+        .filter(|prior| prior["project_version"] == preparation.original_version);
+    let review = |setup| RestoredSetup {
+        setup,
+        readiness: ProjectReadiness::NeedsUpgradeReview,
+        reason: "Open Project setup and start again to check the roles.".into(),
+    };
+    let Some(activation) = &preparation.activation else {
+        if !prior.is_some_and(|prior| {
+            prior.get("setup_operation_id") == Some(&serde_json::Value::Null)
+                && prior.get("active_config_revision_id") == Some(&serde_json::Value::Null)
+                && matches!(
+                    prior["readiness"].as_str(),
+                    Some("not_initialized" | "invalid" | "needs_upgrade_review")
+                )
+        }) {
+            return Ok(review(None));
+        }
+        let (readiness, reason) = readiness_from_observation(&inspection.observation);
+        return Ok(RestoredSetup {
+            setup: None,
+            readiness,
+            reason,
+        });
+    };
+    let prior_ready = prior.is_some_and(|prior| {
+        prior["readiness"] == "ready"
+            && prior["setup_operation_id"] == activation.setup
+            && prior["active_config_revision_id"] == activation.revision
+    });
+    let setup = Some(activation.setup.clone());
+    if !prior_ready || !activation_current {
+        return Ok(review(setup));
+    }
+    Ok(RestoredSetup {
+        setup,
+        readiness: ProjectReadiness::Ready,
+        reason: "The previous setup is ready.".into(),
+    })
+}
+
+// Adoption receipts identify the project and revision. The activation
+// transaction gives that revision and its exact setup the same timestamp.
+fn setup_activation(
+    connection: &Connection,
+    project: &str,
+    revision: &str,
+    original_setup: &str,
+) -> Result<Option<SetupActivation>> {
+    Ok(connection.query_row(
+        "SELECT so.id,so.proposal_json,so.proposal_hash,r.config_json,r.configuration_hash,
+                r.adapters_json,p.settings_json,s.manifest_hash,
+                s.workflow_id=?3 AND s.package_version=?4 AND s.upstream_source_hash=?5 AND s.overlay_hash=?6
+                  AND r.source_hash=?5 AND r.overlay_hash=?6,p.base_revision
+         FROM trip_project_state s JOIN projects p ON p.id=s.project_id
+         JOIN trip_config_revisions r ON r.id=s.active_config_revision_id AND r.project_id=p.id
+           AND r.state='activated' AND r.activated_at=s.activated_at
+         JOIN trip_setup_operations so ON so.project_id=p.id AND so.state='activated'
+           AND so.updated_at=r.activated_at
+         WHERE p.id=?1 AND r.id=?2 AND json_extract(p.settings_json,'$.trip_config_revision_id')=r.id
+           AND r.activated_at<=(SELECT created_at FROM trip_setup_operations WHERE id=?7 AND project_id=p.id)
+           AND json_extract(so.target_inventory_json,'$.repository_identity')=p.repository_identity
+           AND json_extract(so.target_inventory_json,'$.repository_root')=p.repository_path
+           AND NOT EXISTS(SELECT 1 FROM trip_config_revisions other
+             WHERE other.project_id=p.id AND other.state='activated' AND other.id!=r.id)
+           AND NOT EXISTS(SELECT 1 FROM trip_setup_operations other
+             WHERE other.project_id=p.id AND other.state='activated' AND other.updated_at=r.activated_at
+               AND other.id!=so.id)
+           AND (SELECT COUNT(*) FROM audit_events e JOIN operation_receipts receipt
+             ON receipt.operation_id=e.operation_id AND receipt.actor_key='human_control'
+               AND receipt.operation_kind='trip_command' AND receipt.result_json=e.detail_json
+             WHERE e.event_code='trip.command.applied'
+               AND e.actor_kind='human' AND json_extract(e.detail_json,'$.entity_id')=e.entity_id
+               AND json_extract(e.detail_json,'$.operation_id')=e.operation_id
+               AND json_extract(e.detail_json,'$.detail.config_revision_id')=r.id
+               AND ((e.entity_kind='trip_setup' AND e.entity_id=so.id
+                     AND json_extract(e.detail_json,'$.state')='activated'
+                     AND json_extract(e.detail_json,'$.detail.project_id')=p.id)
+                 OR (e.entity_kind='project' AND e.entity_id=p.id
+                     AND json_extract(e.detail_json,'$.state')='trip_adopted')))=1",
+        params![
+            project,
+            revision,
+            WORKFLOW_ID,
+            PACKAGE_VERSION,
+            source_hash(),
+            overlay_hash(),
+            original_setup
+        ],
+        |row| {
+            Ok(SetupActivation {
+                setup: row.get(0)?,
+                revision: revision.to_owned(),
+                proposal: row.get(1)?,
+                proposal_hash: row.get(2)?,
+                config: row.get(3)?,
+                config_hash: row.get(4)?,
+                adapters: row.get(5)?,
+                settings: row.get(6)?,
+                manifest: row.get(7)?,
+                pins_current: row.get::<_, Option<bool>>(8)? == Some(true),
+                project_base: row.get(9)?,
+            })
+        },
+    ).optional()?)
+}
+
+fn activation_is_current(
+    connection: &Connection,
+    activation: &SetupActivation,
+    inspection: &ProjectInspection,
+) -> Result<bool> {
+    let Some(manifest) = activation.manifest.as_deref() else {
+        return Ok(false);
+    };
+    let proposal: SetupProposal = serde_json::from_str(&activation.proposal)?;
+    let config: serde_json::Value = serde_json::from_str(&activation.config)?;
+    let settings: serde_json::Value = serde_json::from_str(&activation.settings)?;
+    let manifest_current = if proposal.application_owned() {
+        manifest == crate::workflow_resources::workflow_hash()
+    } else {
+        inspection.observation.kind == "compatible"
+            && inspection.observed_manifest.as_deref() == Some(manifest)
+    };
+    if !manifest_current
+        || !activation.pins_current
+        || activation.proposal_hash != Some(json_hash(&serde_json::to_value(&proposal)?)?)
+        || json_hash(&config)? != activation.config_hash
+        || config != project_configuration(&proposal)?
+        || serde_json::from_str::<serde_json::Value>(&activation.adapters)? != proposal.adapters
+        || !proposal.host_manager.as_ref().is_some_and(|manager| {
+            project_role_settings(&proposal, manager).is_ok_and(|roles| roles == settings["roles"])
+        })
+    {
+        return Ok(false);
+    }
+    Ok(project_baseline_problem(
+        connection,
+        Path::new(&inspection.path),
+        &activation.project_base,
+        manifest,
+        proposal.guidance,
+        Some(&activation.setup),
+        true,
+    )?
+    .is_none())
+}
+
+fn cancel_setup_preparation(
+    store: &Store,
+    paths: &InstancePaths,
+    receipt: &CommandReceipt<'_>,
+    project: &str,
+    version: i64,
+    setup: &str,
+    attempt: &str,
+) -> Result<OperationResult> {
+    const CHANGED: &str =
+        "Preparation can no longer be cancelled. Refresh Project setup and check the manager.";
+    let preparation = {
+        let connection = store.lock()?;
+        if let Some(result) = lookup_trip_receipt(&connection, receipt)? {
+            return Ok(result);
+        }
+        setup_preparation(&connection, project, setup, attempt)?
+            .filter(|target| target.version == version)
+            .ok_or_else(|| anyhow!(CHANGED))?
+    };
+    let inspection = inspect_project_repository(store, project)
+        .context("Check the project folder and refresh Project setup.")?;
+    if inspection.path != preparation.repository
+        || inspection.root != Path::new(&preparation.repository)
+        || inspection.expected_identity != preparation.identity
+        || preparation.workspace != paths.artifacts.join("worktrees").join(attempt)
+    {
+        bail!(CHANGED)
+    }
+    let workspace = crate::workspace::inspect(&preparation.workspace)
+        .context("The setup folder is unavailable. Refresh Project setup.")?;
+    if workspace.identity != preparation.fixture_identity
+        || workspace.head != preparation.base
+        || workspace.root != preparation.workspace
+    {
+        bail!(CHANGED)
+    }
+    verified_policy_paths(&workspace.root, &serde_json::from_str(&preparation.policy)?)
+        .context("The setup folder changed. Refresh Project setup.")?;
+    // Dispatch acquires this same store lock and immediate transaction both
+    // when issuing a launch permit and when reserving the actual session.
+    let mut connection = store.lock()?;
+    let activation_current = match &preparation.activation {
+        Some(activation) => activation_is_current(&connection, activation, &inspection)?,
+        None => false,
+    };
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(result) = lookup_trip_receipt(&tx, receipt)? {
+        return Ok(result);
+    }
+    if setup_preparation(&tx, project, setup, attempt)?.as_ref() != Some(&preparation) {
+        bail!(CHANGED)
+    }
+    let restored = setup_before_preparation(&tx, &preparation, &inspection, activation_current)?;
+    let next_version = version.checked_add(1).ok_or_else(|| anyhow!(CHANGED))?;
+    let now = Utc::now().to_rfc3339();
+    retire_setup_manager_authority(&tx, setup, attempt, &now)?;
+    let retired: bool = tx.query_row(
+        "SELECT state='revoked' FROM trip_setup_permits WHERE id=?1",
+        [&preparation.permit],
+        |row| row.get(0),
+    )?;
+    let ended_attempt = tx.execute(
+        "UPDATE attempts SET status='cancelled',updated_at=?1 WHERE id=?2 AND task_id=?3
+           AND setup_operation_id=?4 AND status='held'",
+        params![now, attempt, preparation.task, setup],
+    )?;
+    let ended_task = tx.execute(
+        "UPDATE tasks SET lifecycle='cancelled',attention='none',version=version+1,updated_at=?1
+         WHERE id=?2 AND version=?3 AND lifecycle='validation' AND attention='paused'",
+        params![now, preparation.task, preparation.task_version],
+    )?;
+    let aborted = tx.execute(
+        "UPDATE trip_setup_operations SET state='aborted',updated_at=?1
+         WHERE id=?2 AND project_id=?3 AND discovery_attempt_id=?4 AND state='discovery'",
+        params![now, setup, project, attempt],
+    )?;
+    if !retired || ended_attempt != 1 || ended_task != 1 || aborted != 1 {
+        bail!(CHANGED)
+    }
+    let updated_state = tx.execute(
+        "UPDATE trip_project_state SET readiness=?1,reason=?2,setup_operation_id=?3,
+                detected_installation=?4,detected_json=?5,updated_at=?6
+         WHERE project_id=?7 AND setup_operation_id=?8 AND active_config_revision_id IS ?9",
+        params![
+            restored.readiness.as_str(),
+            restored.reason,
+            restored.setup,
+            inspection.observation.kind,
+            inspection.detected.to_string(),
+            now,
+            project,
+            setup,
+            preparation
+                .activation
+                .as_ref()
+                .map(|active| &active.revision)
+        ],
+    )?;
+    let updated_project = tx.execute(
+        "UPDATE projects SET version=?1,updated_at=?2 WHERE id=?3 AND version=?4",
+        params![next_version, now, project, version],
+    )?;
+    if updated_state != 1 || updated_project != 1 {
+        bail!(CHANGED)
+    }
+    if matches!(restored.readiness, ProjectReadiness::Ready) {
+        require_project_ready(&tx, project)?;
+    }
+    let result = operation_result(
+        receipt.operation_id,
+        "trip_setup",
+        setup,
+        Some(next_version),
+        "aborted",
+        serde_json::json!({
+            "project_id":project,"setup_operation_id":setup,"discovery_attempt_id":attempt,
+            "restored_setup_operation_id":restored.setup,"readiness":restored.readiness.as_str(),
+            "reason":restored.reason
+        }),
+    );
+    persist_trip_receipt(&tx, receipt, &result)?;
+    tx.commit().map_err(|error| outcome_unknown(error.into()))?;
     Ok(result)
 }
 
@@ -6582,11 +7209,17 @@ fn mark_setup_workspace_recovery(
          WHERE attempt_id=?2 AND state!='ready'",
         params![now, attempt_id],
     )?;
-    tx.execute(
-        "UPDATE trip_setup_operations
-         SET state='workspace_recovery_required',error=?1,updated_at=?2 WHERE id=?3",
-        params![error, now, setup_id],
-    )?;
+    // A late materialization failure must not reopen a cancelled or replaced setup.
+    if tx.execute(
+        "UPDATE trip_setup_operations SET state='workspace_recovery_required',error=?1,updated_at=?2
+         WHERE id=?3 AND state IN ('discovery','probing','workspace_recovery_required')
+           AND COALESCE(probe_attempt_id,discovery_attempt_id)=?4
+           AND EXISTS(SELECT 1 FROM trip_project_state WHERE setup_operation_id=?3)",
+        params![error, now, setup_id, attempt_id],
+    )? != 1
+    {
+        bail!("Setup changed. Refresh Project setup to check its status.")
+    }
     tx.execute(
         "UPDATE trip_project_state
          SET readiness='recovery_required',reason=?1,updated_at=?2
@@ -13193,6 +13826,8 @@ pub fn state_rows(
 
 fn setup_state_rows(connection: &Connection) -> Result<Vec<serde_json::Value>> {
     let setups = {
+        // Without a pointer, older clients try to select from setup history.
+        // A cancelled first preparation and its replacements have no current row.
         let mut statement = connection.prepare(
             "SELECT so.id,so.project_id,so.fixture_project_id,so.validation_task_id,
                     so.discovery_attempt_id,so.probe_attempt_id,so.state,so.target_inventory_json,
@@ -13201,6 +13836,11 @@ fn setup_state_rows(connection: &Connection) -> Result<Vec<serde_json::Value>> {
                     so.final_source_set_hash,so.approved_source_set_hash,so.finalized_at,so.supersedes_setup_operation_id,
                     so.error,so.created_at,so.updated_at,p.repository_path
              FROM trip_setup_operations so JOIN projects p ON p.id=so.project_id
+             WHERE NOT (so.state IN ('aborted','superseded')
+               AND EXISTS(SELECT 1 FROM trip_setup_operations ended JOIN tasks t ON t.id=ended.validation_task_id
+                 WHERE ended.validation_task_id=so.validation_task_id AND ended.project_id=so.project_id
+                   AND ended.state='aborted' AND t.lifecycle='cancelled')
+               AND EXISTS(SELECT 1 FROM trip_project_state s WHERE s.project_id=p.id AND s.setup_operation_id IS NULL))
              ORDER BY so.updated_at DESC",
         )?;
         let rows = statement
@@ -13396,12 +14036,30 @@ fn setup_state_rows(connection: &Connection) -> Result<Vec<serde_json::Value>> {
         };
         let discovery_status = setup_attempt_state(connection, discovery_attempt_id.as_deref())?;
         let probe_status = setup_attempt_state(connection, probe_attempt_id.as_deref())?;
-        let manager_control = setup_manager_control_row(
+        let can_cancel_preparation = match (state.as_str(), discovery_attempt_id.as_deref()) {
+            ("discovery", Some(attempt)) => {
+                match setup_preparation(connection, &project_id, &setup_id, attempt) {
+                    Ok(target) => target.is_some(),
+                    Err(_) => {
+                        tracing::warn!(setup_operation_id = %setup_id,
+                            "Could not verify setup cancellation eligibility");
+                        false
+                    }
+                }
+            }
+            _ => false,
+        };
+        let mut manager_control = setup_manager_control_row(
             connection,
             &setup_id,
             discovery_attempt_id.as_deref(),
             supersedes_setup_operation_id.as_deref(),
         )?;
+        if state == "aborted" || state == "superseded" {
+            manager_control["next_action"] = serde_json::json!({
+                "action":"none","reason":"This preparation has ended."
+            });
+        }
         let runtime_admissions = runtime_admission_rows(connection, &project_id)?;
         let recoveries = setup_recovery_rows(connection, &setup_id)?;
         let destination_preview:Option<serde_json::Value>=proposal_hash.as_deref().and_then(|hash|{
@@ -13429,7 +14087,7 @@ fn setup_state_rows(connection: &Connection) -> Result<Vec<serde_json::Value>> {
             "fixture_project_id":fixture_project_id,"validation_task_id":validation_task_id,
             "discovery_attempt_id":discovery_attempt_id,"probe_attempt_id":probe_attempt_id,
             "discovery_status":discovery_status,"probe_status":probe_status,
-            "manager_control":manager_control,
+            "manager_control":manager_control,"can_cancel_preparation":can_cancel_preparation,
             "state":state,"target_inventory":serde_json::from_str::<serde_json::Value>(&inventory_json).unwrap_or_default(),
             "proposal":if proposal.as_object().is_some_and(|value|value.is_empty()){serde_json::Value::Null}else{proposal},
             "proposal_hash":proposal_hash,"selected_profiles_hash":selected_profiles_hash,
@@ -15962,7 +16620,31 @@ pub fn start_baseline_problem(
     let Some((root, base, manifest_hash, guidance, setup_operation_id)) = row else {
         return Ok(None);
     };
-    let registered = PathBuf::from(root);
+    let guidance = guidance
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?
+        .unwrap_or_default();
+    project_baseline_problem(
+        connection,
+        Path::new(&root),
+        &base,
+        &manifest_hash,
+        guidance,
+        setup_operation_id.as_deref(),
+        check_head,
+    )
+}
+
+fn project_baseline_problem(
+    connection: &Connection,
+    registered: &Path,
+    base: &str,
+    manifest_hash: &str,
+    guidance: Vec<String>,
+    setup_operation_id: Option<&str>,
+    check_head: bool,
+) -> Result<Option<String>> {
     let Ok(root) = registered.canonicalize() else {
         return Ok(Some(format!(
             "LLMRelay cannot open the project folder {}. Restore the folder, or if the repository moved, enter its new path in Project settings and choose Validate and relink.",
@@ -15981,7 +16663,7 @@ pub fn start_baseline_problem(
             return Ok(Some(format!(
                 "The project folder is now at commit {}, but LLMRelay starts new tasks from commit {}. Choose Validate and relink in Project settings to start new tasks from the current commit. Relinking is available when no task in this project is running.",
                 short(&head),
-                short(&base)
+                short(base)
             )));
         }
     }
@@ -15997,7 +16679,7 @@ pub fn start_baseline_problem(
     if !base_readable {
         return Ok(Some(format!(
             "LLMRelay cannot read commit {}, which new tasks in this project start from, in the project folder {}. Check that the folder is still the project's Git repository, then choose Validate and relink in Project settings so new tasks start from its current commit.",
-            short(&base),
+            short(base),
             root.display()
         )));
     }
@@ -16057,15 +16739,10 @@ pub fn start_baseline_problem(
         }
         expected.push((
             ".agents/trip-explorer/manifest.json".into(),
-            manifest_hash.clone(),
+            manifest_hash.to_owned(),
             false,
         ));
     }
-    let guidance: Vec<String> = guidance
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()?
-        .unwrap_or_default();
     for relative in guidance {
         validate_relative(&relative)?;
         if let Some(hash) = hash_file(&root.join(&relative))? {
@@ -16078,10 +16755,10 @@ pub fn start_baseline_problem(
         .iter()
         .map(|(path, _, _)| path.as_str())
         .collect::<Vec<_>>();
-    let Ok(committed) = committed_hashes(&root, &base, &paths) else {
+    let Ok(committed) = committed_hashes(&root, base, &paths) else {
         return Ok(Some(format!(
             "LLMRelay could not read the workflow files in commit {} of the project folder, so it cannot confirm that new tasks can start. Check that the folder's Git repository is readable, then try again.",
-            short(&base)
+            short(base)
         )));
     };
     let mut conflicts = Vec::new();
@@ -16120,7 +16797,7 @@ pub fn start_baseline_problem(
     let more = conflicts.len().saturating_sub(5);
     Ok(Some(format!(
         "Files that new tasks need were changed after commit {} and are not committed: {listed}{}. New tasks start from that commit, so LLMRelay will not start them or overwrite these files. Commit or restore the changes, then choose Validate and relink in Project settings so new tasks start from the current commit.",
-        short(&base),
+        short(base),
         if more > 0 { format!(", and {more} more") } else { String::new() }
     )))
 }

@@ -4,6 +4,35 @@ import Foundation
 private let conversationModel = "gpt-6.1-sol"
 private let conversationEffort = "medium"
 
+enum ConversationSupport {
+    // The preview exposes writer and TRIP lists only. Mirror the two qualified
+    // macOS contracts in provider_compatibility::conversation_release for display.
+    static let versions = ["codex-cli 0.167.0", "codex-cli 0.170.0"]
+    static let selection: J = ["provider": "codex", "model": .string(conversationModel),
+                               "effort": .string(conversationEffort)]
+
+    static func status(provider: String, version: String) -> String {
+        guard provider == "codex" else { return "Unavailable · Read-only conversations require Codex." }
+        guard !version.isEmpty else { return "Version unknown. Check the Codex installation and try again." }
+        guard versions.contains(version) else {
+            return "Conversation support unavailable. Review Codex versions in Providers or check for a compatible LLMRelay release."
+        }
+        return "Reviewed for \(conversationModel) at \(conversationEffort) effort. Verify the project profile in Conversations."
+    }
+}
+
+private func conversationAccess(_ action: String) -> String {
+    let effect: String
+    switch action {
+    case "start": effect = "Start a new Codex session."
+    case "probe": effect = "Start a new Codex session to test this profile."
+    case "resume": effect = "Resume the saved Codex session."
+    case "submit", "steer": effect = "Send this input to the current Codex session."
+    default: return ""
+    }
+    return effect + " Codex can read project files for this session. Multiple paid requests can use your account quota. This grants no permission to edit files."
+}
+
 private func validText(_ text: String, limit: Int = 12 * 1024) -> Bool {
     !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         !text.utf8.contains(0) && text.utf8.count <= limit
@@ -47,7 +76,7 @@ private extension DesktopModel {
          target, .bool(busy), .string(pending?.id.uuidString ?? "")]
     }
 
-    var conversationHeld: Bool { busy || pending != nil || !storageAvailable || confirmation != nil }
+    var conversationHeld: Bool { readOnly || busy || pending != nil || !storageAvailable || confirmation != nil }
 
     func conversationRead(_ operation: J, project: String) async throws -> J {
         guard page == .conversations, projectID == project else { throw CancellationError() }
@@ -117,6 +146,7 @@ private struct ConversationProject: View {
     @State private var saved: SavedMutation?
     @State private var receipt: J = .null
     @State private var recorded: ConversationLink?
+    @State private var writingNote: J = .null
 
     private var key: J { ["context": model.conversationKey, "reload": .int(Int64(reload))] }
     private var current: Bool { catalog.key == key && !model.busy }
@@ -130,7 +160,16 @@ private struct ConversationProject: View {
         return ""
     }
     private var configurations: [J] {
-        model.state["workflow_execution"].items.first { $0["project_id"].text == project }?["configurations"].items ?? []
+        let rows = model.state["workflow_execution"].items.filter { $0["project_id"].text == project }
+        return rows.count == 1 ? rows[0]["configurations"].items : []
+    }
+    private var currentAdmissions: [J] {
+        guard let config = configurations.first, config["id"].isIdentifier else { return [] }
+        return catalog.active.filter { admission in
+            catalog.profiles.contains {
+                $0["id"] == admission["profile_revision_id"] && $0["execution_config_revision_id"] == config["id"]
+            }
+        }
     }
     private var conversations: [J] {
         (catalog.rows["list"] ?? []).filter {
@@ -146,9 +185,12 @@ private struct ConversationProject: View {
                 Button("Refresh history") { reload += 1; model.refresh() }
                 Spacer()
                 Button("Project setup") { model.navigate(.projects) }
-                Button("Providers") { model.navigate(.providers) }
+                Button("Providers") { model.openProviders(.overview) }.desktopAction(.navigation)
             }
             if !failure.isEmpty { Text(verbatim: failure).foregroundColor(.red) }
+            if destination == .start || destination == .setup {
+                ConversationInspection(model: model)
+            }
             if !model.target.isNull {
                 HStack {
                     Text("Opened from Needs attention. Controls require the same recovery item.")
@@ -163,6 +205,7 @@ private struct ConversationProject: View {
             }
         }
         .padding(12)
+        .protectEdits(model, name: "conversation", when: !instructions.isEmpty || !drafts.isEmpty)
         .task(id: key) { await load(key) }
         .onChange(of: model.pending?.id) { _ in rememberRequest() }
         .onAppear { rememberRequest() }
@@ -206,22 +249,28 @@ private struct ConversationProject: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("New conversation").font(.title2.bold())
-                    Text("Ask about project files in a read-only conversation. The service checks the profile again before starting.")
-                    Picker("Verified profile", selection: $admissionID) {
+                    Text("Ask about project files in a read-only session. The service checks access again before starting.")
+                    Picker("Activated profile", selection: $admissionID) {
                         Text("Choose a profile").tag("")
-                        ForEach(catalog.active, id: \.id) { item in
+                        ForEach(currentAdmissions, id: \.id) { item in
                             let profile = item["profile_revision_id"].text
                             Text(verbatim: "\(conversationModel) · medium · \(profile.prefix(8)) · \(item.id.prefix(8))").tag(item.id)
                         }
                     }.disabled(!current)
-                    if let admission = catalog.active.first(where: { $0.id == admissionID }),
+                    if let admission = currentAdmissions.first(where: { $0.id == admissionID }),
                        let profile = catalog.profiles.first(where: { $0.id == admission["profile_revision_id"].text }) {
                         profileInfo(profile)
                         ConversationComposer(model: model, project: project, binding: admission, action: "start",
                                              input: draft(""), ready: current, send: sendFromSelection)
                             .id(admission.id)
                     } else if current {
-                        Text("Select a verified profile or open Profile setup to save, test and activate one.")
+                        if currentAdmissions.isEmpty {
+                            Text("No active profile for the latest configuration in the loaded records. Check Profile setup or load more records.")
+                            Button("Set up a profile") { open(.setup) }.desktopAction(.primary)
+                        } else {
+                            Text("Select an activated profile to write your first message.")
+                        }
+                        if let draft = drafts[""] { Text(verbatim: draft).textSelection(.enabled) }
                     }
                     profilePaging
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(.trailing, 8)
@@ -230,7 +279,7 @@ private struct ConversationProject: View {
             ScrollView { setup.padding(.trailing, 8) }
         case .history(let link):
             ConversationThread(model: model, project: project, link: link, key: key, receipt: receipt,
-                               input: draft(link.id), send: sendFromSelection)
+                               input: draft(link.id), writingNote: $writingNote, send: sendFromSelection)
                 .id(link)
         }
     }
@@ -252,7 +301,12 @@ private struct ConversationProject: View {
 
     private func open(_ page: ConversationPage) {
         guard model.page == .conversations, model.projectID == project, !model.busy else { return }
+        guard writingNote.isNull else {
+            model.showError("Save or cancel your note before switching conversations.")
+            return
+        }
         if !model.target.isNull { model.navigate(.conversations) }
+        guard model.target.isNull else { return }
         recorded = nil
         self.page = page
     }
@@ -290,7 +344,8 @@ private struct ConversationProject: View {
                         case "list":
                             guard row.validSummary(project: project) else { throw DesktopError.invalid }
                         case "profiles":
-                            guard row.hasIDs("model", "effort", "execution_config_revision_id", "profile_hash", "instructions_hash"),
+                            guard row["project_id"].text == project,
+                                  row.hasIDs("model", "effort", "execution_config_revision_id", "profile_hash", "instructions_hash"),
                                   case .string = row["instructions"] else { throw DesktopError.invalid }
                         default:
                             guard row.hasIDs("profile_revision_id", "recorded_state") else { throw DesktopError.invalid }
@@ -323,7 +378,7 @@ private struct ConversationProject: View {
             guard origin == key, !Task.isCancelled else { return }
             result.key = origin
             catalog = result
-            if !result.active.contains(where: { $0.id == admissionID }) { admissionID = "" }
+            if !currentAdmissions.contains(where: { $0.id == admissionID }) { admissionID = "" }
         } catch is CancellationError {
         } catch {
             guard origin == key, !Task.isCancelled else { return }
@@ -442,7 +497,7 @@ private struct ConversationProject: View {
         let action = operation["action"] == "with_knowledge" ? operation["operation"] : operation
         guard action["conversation_id"].isNull || action["conversation_id"].text == selectedID,
               action["action"] != "start" || (destination == .start && action["admission_id"].text == admissionID &&
-                  current && catalog.active.contains(where: { $0.id == admissionID }))
+                  current && currentAdmissions.contains(where: { $0.id == admissionID }))
         else { model.showError(DesktopError.stale.localizedDescription); return }
         let body: J = ["kind": "conversation", "operation": operation]
         let encoder = JSONEncoder()
@@ -458,7 +513,9 @@ private struct ConversationProject: View {
             return
         }
         let projectInfo = model.project["display_name"].text + "\n" + model.project["repository_path"].text
-        model.submit("/api/operation", body: body, confirm: title, detail: projectInfo + "\n\n" + detail) { response in
+        let access = conversationAccess(action["action"].text)
+        let review = [access, projectInfo, detail].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        model.submit("/api/operation", body: body, confirm: title, detail: review) { response in
             guard model.projectID == project else { return }
             saved = nil
             clearDraft(action)
@@ -478,16 +535,18 @@ private struct ConversationProject: View {
     private var setup: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Conversation profiles").font(.title2.bold())
-            Text("Experimental read-only access with Codex CLI 0.167.0, gpt-6.1-sol and medium effort. Sign in with the CLI. Each project requires its own test and activation.")
-            Text("Tool restrictions were tested separately. A model tool denial was not observed.").font(.callout)
+            Text("Read-only Codex · \(conversationModel) · \(conversationEffort) effort. Sign in through the Codex CLI. Writer access is separate.")
+            Text("Saving and preparing are free. Review the paid test result before activation.").font(.callout)
+            DesktopHelp("Experimental conversations", "Tool restrictions were tested separately. A model tool denial was not observed. The service checks this project, CLI and profile before starting.")
             if configurations.isEmpty {
                 Text("Save an execution configuration for this project first.")
-                Button("Open Providers") { model.navigate(.providers) }
+                if !instructions.isEmpty { Text(verbatim: instructions).textSelection(.enabled) }
+                Button("Open Writer profiles") { model.openProviders(.writers) }.desktopAction(.navigation)
             } else {
                 Picker("Execution configuration", selection: $configID) {
                     Text("Choose saved settings").tag("")
                     ForEach(configurations, id: \.id) { item in
-                        Text(verbatim: "Revision \(item["revision"].number ?? 0) · \(item.id)").tag(item.id)
+                        Text(verbatim: "Revision \(item["revision"].number ?? 0) · \(item["approved_at"].localTime)").tag(item.id)
                     }
                 }
                 if let config = configurations.first(where: { $0.id == configID }) {
@@ -505,13 +564,25 @@ private struct ConversationProject: View {
                     }
                     Text("Profile instructions · \(instructions.utf8.count) / 12288 bytes")
                     TextEditor(text: $instructions).frame(height: 90).accessibilityLabel("Profile instructions")
+                    if config.id != configurations.first?.id {
+                        Text("You can save this profile. Choose the latest configuration to prepare it for new conversations.")
+                    } else if !validText(instructions) {
+                        Text("Enter instructions of up to 12,288 bytes. Keep credentials out of this field.").font(.callout)
+                    }
                     Button("Save conversation profile…") {
                         let input: J = ["operation_id": .string(UUID().uuidString), "project_id": .string(project),
                                         "execution_config_revision_id": .string(configID), "model": .string(conversationModel),
                                         "effort": .string(conversationEffort), "instructions": .string(instructions)]
+                        let warning = config.id == configurations.first?.id ? "" :
+                            "This older configuration can’t be prepared for new conversations.\n"
                         submit(["action": "create_profile", "input": input], "Save conversation profile",
-                               "Save \(conversationModel) at medium effort for configuration \(configID).\n\n" + instructions)
-                    }.disabled(!current || model.conversationHeld || !validText(instructions) || !config["id"].isIdentifier)
+                               warning + "Save \(conversationModel) at \(conversationEffort) effort for configuration \(configID).\n\n" + instructions)
+                    }.desktopAction(.primary)
+                        .disabled(!current || model.conversationHeld || !validText(instructions) ||
+                                  !config["id"].isIdentifier)
+                } else if !configID.isEmpty {
+                    Text("This configuration is unavailable. Review your instructions before selecting another revision.")
+                    Text(verbatim: instructions).textSelection(.enabled)
                 }
             }
             Divider()
@@ -519,10 +590,12 @@ private struct ConversationProject: View {
             if current && catalog.profiles.isEmpty { Text("No profiles saved for this project.") }
             ForEach(catalog.profiles, id: \.id) { profile in
                 profileInfo(profile)
-                if profile.qualified {
+                if profile["execution_config_revision_id"].text != configurations.first?.id {
+                    Text("This profile needs the latest configuration. Save a new profile to continue.")
+                } else if profile.qualified {
                     Button("Prepare this profile…") {
                         submit(["action": "prepare", "operation_id": .string(UUID().uuidString), "profile_revision_id": profile["id"]],
-                               "Prepare profile", "Check the local configuration for \(profile.id). This does not authorize a provider probe.\n\n" + profile["instructions"].text)
+                               "Prepare profile", "Check these settings locally. This uses no model quota and grants no permission to start.\n\nProfile \(profile.id)\n" + profile["instructions"].text)
                     }.disabled(!current || model.conversationHeld)
                 } else {
                     Text("This historical profile uses a different model or effort. Save a supported profile to continue.")
@@ -537,8 +610,9 @@ private struct ConversationProject: View {
     }
 
     private func profileInfo(_ profile: J) -> some View {
-        DisclosureGroup(profile["model"].text + " · " + profile["effort"].text + " · " + profile.id) {
+        DisclosureGroup(profile["model"].text + " · " + profile["effort"].text + " · Profile details") {
             VStack(alignment: .leading, spacing: 6) {
+                Text(verbatim: "Profile · " + profile.id)
                 Text(verbatim: "Configuration · " + profile["execution_config_revision_id"].text)
                 Text(verbatim: profile["instructions"].text)
                 Text(verbatim: "Profile hash · " + profile["profile_hash"].text).font(.caption)
@@ -549,23 +623,29 @@ private struct ConversationProject: View {
     private func admissionInfo(_ item: J, profile: J) -> some View {
         let probe = item["probe_invocation_id"]
         let evidence = item["evidence_hash"]
+        let latest = profile["execution_config_revision_id"].text == configurations.first?.id
         return VStack(alignment: .leading, spacing: 5) {
-            Text(verbatim: "Recorded admission · \(item["recorded_state"].readable) · \(item.id)").textSelection(.enabled)
+            Text(verbatim: "Recorded verification · \(item["recorded_state"].readable)")
+            DisclosureGroup("Verification details") {
+                Text(verbatim: "Admission \(item.id)").textSelection(.enabled)
+                if evidence.isDigest {
+                    Text(verbatim: "Evidence hash · " + evidence.text).font(.caption).textSelection(.enabled)
+                }
+            }
             if probe.isIdentifier {
                 Button("Inspect probe conversation") {
                     open(.history(ConversationLink(id: probe.text, admission: item.id, probe: true)))
                 }.disabled(!current)
             }
-            if evidence.isDigest {
-                Text(verbatim: "Evidence hash · " + evidence.text).font(.caption).textSelection(.enabled)
-            }
-            if profile.qualified && item["recorded_state"] == "prepared" {
-                Button("Run provider probe…") {
+            if latest && profile.qualified && item["recorded_state"] == "prepared" {
+                Text(verbatim: conversationAccess("probe")).fixedSize(horizontal: false, vertical: true)
+                Button("Review and test profile…") {
                     submit(["action": "probe", "operation_id": .string(UUID().uuidString), "admission_id": item["id"]],
-                           "Run provider probe", "Start Codex and use one model call to describe this repository.\nProfile \(profile.id)\nAdmission \(item.id)")
+                           "Test conversation profile", "Ask Codex to describe this repository.\n\(profile["model"].text) · \(profile["effort"].text) effort\nProfile \(profile.id)\nAdmission \(item.id)")
                 }.disabled(!current || model.conversationHeld)
             }
-            if profile.qualified && item["recorded_state"] == "proven" && evidence.isDigest && probe.isIdentifier {
+            if latest && profile.qualified && item["recorded_state"] == "proven" && evidence.isDigest && probe.isIdentifier {
+                Text("Activation uses the saved test. It starts no new session.").font(.callout)
                 Button("Activate reviewed evidence…") {
                     submit(["action": "activate", "operation_id": .string(UUID().uuidString),
                             "admission_id": item["id"], "evidence_hash": evidence],
@@ -691,13 +771,13 @@ private struct ConversationThread: View {
     let key: J
     let receipt: J
     @Binding var input: String
+    @Binding var writingNote: J
     let send: (J, String, String) -> Void
     @State private var history = ConversationHistory()
     @State private var failure = ""
     @State private var search = ""
     @State private var selected: [String: String] = [:]
     @State private var linkOnly = false
-    @State private var writingNote: J = .null
 
     private var conversation: J { history.conversation }
     private var ready: Bool {
@@ -722,6 +802,10 @@ private struct ConversationThread: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if !writingNote.isNull {
+                ConversationNoteDraft(model: model, project: project, message: writingNote,
+                                      enabled: ready && history.messages.contains(writingNote)) { writingNote = .null }
+            }
             if !failure.isEmpty {
                 Text(verbatim: failure).foregroundColor(.red)
                 Text("Refresh history or select a conversation again. No replacement was opened.")
@@ -777,6 +861,9 @@ private struct ConversationThread: View {
             } else if history.detail["admission"]["recorded_state"] != "active" && !conversation["is_probe"].flag {
                 Text("This profile is no longer active. Review Profile setup.")
             }
+            if idle && conversation["reservation_state"] == "released" {
+                Text(verbatim: conversationAccess("resume")).fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 if running {
                     Button("Interrupt turn…") { control("interrupt_turn", "Interrupt turn", "Stop this reply and keep the session reserved for follow-up.") }
@@ -788,8 +875,8 @@ private struct ConversationThread: View {
                 }
                 if idle && conversation["reservation_state"] == "released" {
                     Button("Resume conversation…") {
-                        control("resume", "Resume conversation", "Start Codex on the retained thread after the service verifies history and admission. This adds no message or notes.")
-                    }
+                        control("resume", "Resume conversation", "The service checks history and profile access again. This adds no message or notes.")
+                    }.desktopAction(.primary)
                 }
                 if canReconcile && model.pending == nil {
                     Button("Reconcile process state…") {
@@ -933,10 +1020,6 @@ private struct ConversationThread: View {
                     Text(verbatim: "Message \(message.id)\nContent hash \(message["content_hash"].text)\n\(message["coverage"].readable)")
                         .font(.caption).textSelection(.enabled)
                 }
-            }
-            if !writingNote.isNull && writingNote.id == message.id {
-                ConversationNoteDraft(model: model, project: project, message: writingNote,
-                                      enabled: ready && message == writingNote) { writingNote = .null }
             }
             if !entry.manifestID.isEmpty {
                 ConversationManifest(model: model, project: project, message: message, id: entry.manifestID)
@@ -1106,8 +1189,12 @@ private struct ConversationComposer: View {
             }
             if !failure.isEmpty { Text(verbatim: failure).foregroundColor(.red) }
             if work != nil { ProgressView("Checking notes…").controlSize(.small) }
+            if ready {
+                Text(verbatim: conversationAccess(action)).font(.callout).fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Button(title + "…") { review() }
+                    .desktopAction(.primary)
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(!canSend || (!notes.isEmpty && (attachment == nil || !confirmed)))
                 if !ready && action != "start" { Text("Wait for a live turn or resume an eligible idle conversation.").font(.caption) }
@@ -1365,6 +1452,9 @@ private struct ConversationNoteDraft: View {
     @State private var statement = ""
     @State private var category = "note"
     @State private var tags = ""
+    @State private var discarding = false
+
+    private var dirty: Bool { !title.isEmpty || !statement.isEmpty || category != "note" || !tags.isEmpty }
 
     private var labels: [String] {
         tags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
@@ -1373,18 +1463,27 @@ private struct ConversationNoteDraft: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Save this message as a knowledge source").font(.headline)
+            if !enabled { Text("Wait for the exact source to refresh. Copy your edits if it is unavailable.") }
             TextField("Note title", text: $title)
             Text("Statement · \(statement.utf8.count) / 8192 bytes")
             TextEditor(text: $statement).frame(height: 80).accessibilityLabel("Knowledge statement")
             TextField("Category", text: $category)
             TextField("Tags separated by commas", text: $tags)
             HStack {
-                Button("Cancel", action: close)
+                Button("Cancel") {
+                    if dirty { discarding = true } else { close() }
+                }.keyboardShortcut(.cancelAction)
                 Button("Save note draft…") { save() }
+                    .desktopAction(.primary)
                     .disabled(!enabled || model.conversationHeld || !validText(title, limit: 256) ||
                         !validText(statement, limit: 8192) || !validText(category, limit: 64) ||
                         labels.count > 16 || !labels.allSatisfy { validText($0, limit: 64) })
             }
+        }
+        .protectEdits(model, name: "note", when: dirty)
+        .alert("Discard this note?", isPresented: $discarding) {
+            Button("Keep editing", role: .cancel) {}
+            Button("Discard changes", role: .destructive, action: close)
         }
     }
 

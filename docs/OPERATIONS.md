@@ -23,7 +23,7 @@ If the result changes, reopen **View changes** from the current result.
 
 ## Check a CLI update
 
-Choose **Providers → Local inspection → Compare CLI versions**. Select Codex,
+Choose **Providers → Overview → Compare CLI versions**. Select Codex,
 Claude Code or AGY, enter the proposed version and click **Check update
 compatibility**. The preview compares local service metadata for TRIP and
 Single agent and lists projects to review. It never installs a CLI or
@@ -36,7 +36,7 @@ If account checks succeed but the installed version has no reviewed runtime,
 you can save the profile and use a reviewed version for project verification.
 Repeating login or folder trust cannot add support for a new CLI version.
 If Codex reports an incomplete installation, install the complete matching
-macOS package and run **Local inspection** again. A standalone executable
+macOS package and check **Providers → Overview** again. A standalone executable
 can pass sign-in checks while missing the helpers needed to start a task.
 See [local inspection](PROJECT_SETUP.md#providers-local-inspection) for coverage.
 
@@ -74,17 +74,17 @@ the path before installing or starting the service.
 When the service connects, **Inbox** opens with tickets across projects.
 Select a project in the sidebar to narrow the Inbox or **Project board**.
 Choose **All projects** to clear the scope. **New ticket** uses the selected
-project or asks you to choose one. **Tickets** includes archived work.
-Use **Workspace settings** at the bottom of the sidebar to choose System,
+project or asks you to choose one. **Browse → Tickets** includes archived work.
+Use **Settings** at the bottom of the sidebar to choose System,
 Light or Dark appearance.
 
 Select a ticket to see the files and checks recorded for the result. A saved
 inventory can include unchanged files. Choose **Decisions** for the full
 evidence, plan approval and permission to change files. **Accept result**
 asks for confirmation and never merges the changes. **Show on board**
-selects the ticket in its project. Selecting a card returns to its Inbox detail.
+selects the ticket in its project. Selecting a card opens the ticket. Use Back to return.
 
-Select an agent on the timeline to open its session. Spans show the latest
+Select an agent on the timeline to open its session. Elapsed times cover the latest
 observed run from start to the last update or current snapshot. They can
 include idle time. The service keeps a bounded list of sessions. Use **History**
 for earlier activity. In **Sessions**, choose **All sessions** to clear the
@@ -108,7 +108,12 @@ request. The app never retries a change automatically. After a service restart,
 inspect the current state manually. **Remove saved request…** clears the local
 record only. It cannot undo work or establish that the service refused it.
 
-In **Conversations**, use **Check request status** after a lost response.
+After a lost response, choose **Check request status**. For a general
+request this refreshes the workspace. Check the affected project or ticket
+before deciding whether to resend. A missing result can mean the change
+already happened. Removing the notice cannot cancel the original request.
+
+In **Conversations**, **Check request status** looks for a receipt.
 If a setup receipt is missing, **Retry saved setup request** checks again
 before resending the same request. **Reconcile process state** checks for
 process exit while keeping the original request. If the service confirms
@@ -118,15 +123,15 @@ privately. This leaves the original delivery unresolved and lets you start
 a separate conversation.
 
 Use **⌘F** in **Inbox**, **Project board** or **Overview** to search and **⌘R**
-to refresh. Hiding, minimizing
-or closing the window keeps an unsaved ticket draft in memory. If the running
-service changes, copy the text before discarding the detached draft. Closing the
+to refresh. Wait for the local save indicator before leaving a draft.
+If a draft belongs to an older project or service, review and copy any text
+you need before discarding it. Closing the
 window with **⌘W** leaves the menu bar available. Choose **Show workspace**
 (**⌘1**) or click the Dock icon to reopen it. The app checks status every
 five seconds after a successful check and backs off after failures. Background
 checks keep unchanged workspace controls in place.
 
-Choose **Install service**, then **Start service** when ready. Installation
+Choose **Set up and start** on first use. Installation
 copies the executable into an owned per-user installation and does not launch
 agents. **Start service** checks the private connection folder, requests a
 launch and waits up to 20 seconds for a reply from the installed process.
@@ -160,10 +165,9 @@ If the stop cannot be confirmed, choose **Keep open** to check its status.
 If installation fails, check the error shown in the workspace. Installation
 accepts current and supported older databases without upgrading them. When a
 database is incompatible, use a compatible build to access its history or choose
-**Start fresh…** and confirm **Create new instance**. The app displays both paths
+**Start fresh…** and confirm **Create empty workspace**. The app displays both paths
 before creating a separate private folder. The old instance stays intact.
-The app and CLI remember the new default. Choose **Install service**,
-then **Start service** in the new instance. Use `--data-dir` to return to the
+The app and CLI remember the new default. Choose **Set up and start** in the new instance. Use `--data-dir` to return to the
 original folder. Finish pending installation or login changes before switching.
 
 If a login change is interrupted, status shows the current effective startup

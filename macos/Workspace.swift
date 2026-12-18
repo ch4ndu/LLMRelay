@@ -40,6 +40,9 @@ struct ServiceStatus: Decodable, Equatable {
     }
     var canStop: Bool { observed == .running || (observed == .offline && desired_running) }
     var canStartFresh: Bool { canInstall && !pending_installation && !login_enabled }
+    var canSetUpAndStart: Bool {
+        canInstall && !installed && !pending_installation && !login_enabled && login_pending == nil
+    }
     var nextLoginOperation: LoginOperation { login_pending ?? (login_enabled ? .disable : .enable) }
     var loginActionTitle: String {
         if let pending = login_pending { return "Finish \(pending.rawValue) start at login" }
@@ -47,13 +50,13 @@ struct ServiceStatus: Decodable, Equatable {
     }
     var label: String {
         switch observed {
-        case .running: return "Running"
+        case .running: return "Service running"
         case .draining: return "Stopping service…"
         case .offline:
             if pending_installation { return "Installation interrupted" }
             if !installed { return "Set up LLMRelay" }
             if needsUpdate { return "Service update needed" }
-            if !desired_running { return "Service stopped" }
+            if !desired_running { return "Service offline" }
             switch startup_state {
             case .starting: return "Service not ready"
             case .exited: return "Service exited"
@@ -83,25 +86,32 @@ struct ServiceStatus: Decodable, Equatable {
             }
         }
         if installed { return "Choose Start service to open your workspace. Closing the window leaves the service running. Quitting LLMRelay stops it." }
-        return "LLMRelay uses a local service on this Mac to manage tickets and agents. Install it first, then choose Start service. Starting at login is optional."
+        return "LLMRelay will install and start a local service on this Mac to manage tickets and agents. Starting at login is optional."
     }
 }
 
 struct InstallationFailure: LocalizedError {
     let title: String
     let detail: String
+    let recoveryDiagnostic: String?
     var errorDescription: String? { "\(title). \(detail)" }
 
     init(_ diagnostic: String) {
         let message = diagnostic.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Only expose the recognized service refusal, never surrounding stderr.
+        let hold = "Unresolved instance recovery has no exact process owner; resolve it before removing the installation"
+        recoveryDiagnostic = message.contains(hold) ? hold : nil
         let prefix = "llmrelay: unsupported database schema version "
         let parts = message.dropFirst(prefix.count).components(separatedBy: "; maintenance supports only schemas ")
-        if message.hasPrefix(prefix), parts.count == 2, let version = Int(parts[0]) {
+        if recoveryDiagnostic != nil {
+            title = "Recovery is blocking installation"
+            detail = "An unfinished recovery record has no confirmed owner. Open Recovery steps to check this folder offline or start fresh in another folder."
+        } else if message.hasPrefix(prefix), parts.count == 2, let version = Int(parts[0]) {
             title = "This database needs a different version of LLMRelay"
-            detail = "The selected folder uses database version \(version). This build supports versions \(parts[1]). Your data is unchanged. Use a compatible build to keep working with this data, or start fresh in a separate folder."
+            detail = "This folder uses database version \(version). Use a compatible build to keep working here, or choose Recovery steps to start fresh in a separate folder."
         } else {
             title = "Couldn’t install the service"
-            detail = message.isEmpty ? "No diagnostic was returned. Refresh status before trying again." : String(message.prefix(1200))
+            detail = "Check the diagnostics folder, refresh status and try again. Your project folders stay in place."
         }
     }
 }
@@ -155,7 +165,7 @@ struct WorkspaceSnapshot: Decodable {
         let phase, waiting, next: String?
     }
 
-    struct Attention: Decodable, Identifiable {
+    struct Attention: Decodable, Identifiable, Equatable {
         let id, title, reason, action: String
         let task_id: String?
     }
@@ -220,13 +230,12 @@ struct WorkspaceSnapshot: Decodable {
         let tasks = Set(ids.compactMap { $0 } + sessions.compactMap(\.task_id))
         let otherWork = ids.contains(nil) || sessions.contains { $0.task_id == nil }
         guard !tasks.isEmpty || otherWork else { return .idle }
-        var lines = tasks.sorted().prefix(5).compactMap { id -> String? in
+        var lines = tasks.sorted().compactMap { id -> String? in
             guard let task = taskByID[id] else { return nil }
             let title = task.title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-            return "• \(id) · \(title.prefix(80))"
+            let project = projectByID[task.project_id]?.name ?? task.project_id
+            return "• \(project) · \(title) (\(id))"
         }
-        let more = tasks.count - lines.count
-        if more > 0 { lines.append(more == 1 ? "• 1 more ticket" : "• \(more) more tickets") }
         if otherWork { lines.append("• Other background work") }
         return .active(lines.joined(separator: "\n"))
     }
@@ -264,6 +273,8 @@ final class WorkspaceModel: ObservableObject {
     @Published var status: ServiceStatus?
     @Published var busy = false
     @Published var notice = ""
+    @Published var notificationsDenied = false
+    @Published var settingUp = false
     @Published var installFailure: InstallationFailure?
     @Published var starting = false
     @Published var installing = false
@@ -271,9 +282,19 @@ final class WorkspaceModel: ObservableObject {
     @Published var shutdown: ShutdownStep?
     @Published var stopUnconfirmed = false
     @Published var startFailure: (generation: String?, message: String)?
+    var needsStopVerification: Bool {
+        stopUnconfirmed && status?.observed == .offline && status?.desired_running == false
+    }
+    var stopTitle: String { needsStopVerification ? "Verify stop…" : "Stop service…" }
+    var canStop: Bool { needsStopVerification || status?.canStop == true }
+    var installationHeld: Bool { installFailure?.recoveryDiagnostic != nil }
+    var canSetUpAndStart: Bool { !stopUnconfirmed && !installationHeld && status?.canSetUpAndStart == true }
+    var canInstall: Bool { !stopUnconfirmed && status?.canInstall == true }
+    var canStart: Bool { !stopUnconfirmed && !installationHeld && status?.canStart == true }
     var serviceLabel: String {
         if shutdown == .checking { return "Checking active work…" }
         if shutdown == .stopping { return "Stopping service…" }
+        if settingUp { return "Setting up and starting…" }
         if stopUnconfirmed && status?.online != true { return "Stop unconfirmed" }
         if installing { return "Installing service…" }
         if starting { return "Starting service…" }
@@ -304,7 +325,7 @@ final class WorkspaceModel: ObservableObject {
     }
     var heading: String {
         switch scope ?? .all {
-        case .all: return "All tasks"
+        case .all: return "All tickets"
         case .attention: return "Needs attention"
         case .running: return "Running"
         case .project: return project?.name ?? "Project"
@@ -316,7 +337,7 @@ final class WorkspaceModel: ObservableObject {
             clear()
         }
         if case .project(let id) = scope, value.projectByID[id] == nil { scope = .all }
-        if snapshot?.revision != value.revision, case .attention = selection { selection = nil }
+        if case .attention(let item) = selected, !value.attention.contains(item) { selection = nil }
         let previousTask = selected?.taskID
         problem = nil
         snapshot = value
@@ -371,7 +392,9 @@ private func displayWords(_ code: String) -> String {
     return words.prefix(1).uppercased() + String(words.dropFirst())
 }
 
-enum WorkspaceAction { case refresh, dashboard, install, start, stop, diagnostics, startFresh }
+enum WorkspaceAction {
+    case refresh, dashboard, install, start, stop, diagnostics, startFresh, setupAndStart, login, notificationSettings
+}
 
 @MainActor
 struct WorkspaceHeader: View {
@@ -390,9 +413,7 @@ struct WorkspaceHeader: View {
                 .font(.callout).foregroundColor(.secondary).textSelection(.enabled)
                 .lineLimit(1).truncationMode(.middle).help(model.path)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            if model.busy { ProgressView().controlSize(.small).accessibilityLabel("Refreshing") }
-            Button { send(.refresh) } label: { Image(systemName: "arrow.clockwise") }
-                .help("Refresh (⌘R)").accessibilityLabel("Refresh")
+            if model.snapshot != nil && model.busy { ProgressView().controlSize(.small).accessibilityLabel("Refreshing") }
             Button("Open dashboard") { send(.dashboard) }
                 .disabled(model.status?.online != true || model.busy)
                 .help("Open the dashboard in your browser for compatibility with older services.")
@@ -410,10 +431,113 @@ struct WorkspaceHeader: View {
 }
 
 @MainActor
+struct WorkspaceRecovery: View {
+    @ObservedObject var model: WorkspaceModel
+    @ObservedObject var desktop: DesktopModel
+    let send: (WorkspaceAction) -> Void
+
+    private var freshBlock: String? {
+        guard let status = model.status, status.data_dir == model.path else { return "Refresh to verify this workspace." }
+        if model.stopUnconfirmed { return "Confirm the stop above before switching workspaces." }
+        if status.online || status.desired_running { return "Stop the service first. Review active tickets before you stop it." }
+        if status.pending_installation { return "Finish installing the service first." }
+        if status.login_pending != nil || status.login_enabled { return "Finish any login change and disable start at login first." }
+        if desktop.hasDraft { return "Save or discard open edits first." }
+        if desktop.hasComments { return "Finish your unsent comments first." }
+        if desktop.pending != nil { return "Reconnect to check the saved request first." }
+        if !desktop.storageAvailable { return "Refresh to check saved requests first." }
+        return status.canStartFresh ? nil : "Refresh to check the service status."
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Recovery steps").font(.title.bold()).accessibilityAddTraits(.isHeader)
+                Text(verbatim: model.serviceLabel).font(.headline)
+                Text(verbatim: model.path).textSelection(.enabled)
+                if let diagnostic = model.installFailure?.recoveryDiagnostic {
+                    recoveryHold(diagnostic)
+                } else if desktop.workspaceIndex.restoreHeld {
+                    Text("Work is on hold after a restore. Resolve each affected record in Diagnostics. Only the offline database tools can release the hold. Paused tickets stay paused.")
+                } else if model.status?.online != true {
+                    DisclosureGroup("If work is on hold") {
+                        Text("Restarting does not clear a hold. Check the logs while offline. When connected, open Diagnostics to review affected tickets, checks and recovery steps. A database restore hold also needs the offline database tools.")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                if let problem = model.problem { Text(verbatim: problem.localizedDescription) }
+                if let failure = model.installFailure, !model.installationHeld { Text(verbatim: failure.detail) }
+                if let status = model.status {
+                    if status.online {
+                        Text("Review active tickets and saved requests before stopping. Restarting can resume eligible work and use provider quota. Check the restart choices in Diagnostics.")
+                    } else if !model.stopUnconfirmed && !model.installationHeld {
+                        Text(verbatim: status.recovery)
+                    }
+                    if model.stopUnconfirmed {
+                        Text("The last stop is unconfirmed. Checking status alone can’t confirm a stop. Stopping again may interrupt work.")
+                    }
+                    serviceActions(status)
+                }
+                HStack {
+                    Button("Check again") { send(.refresh) }
+                    Button("Show diagnostics folder") { send(.diagnostics) }.disabled(model.path.isEmpty)
+                }
+                Text("Check service-error.log for the cause. Remove secrets before sharing logs.")
+                    .font(.callout).foregroundColor(.secondary)
+                Group {
+                    Divider()
+                    Text("Start fresh").font(.headline).accessibilityAddTraits(.isHeader)
+                    Text("Create a separate empty workspace. The app and command line will use the new folder by default. The original data, projects and local drafts stay in their current folders. Review both paths before switching.")
+                    if let reason = freshBlock { Text(verbatim: reason).foregroundColor(.secondary) }
+                    Button("Start fresh…") { send(.startFresh) }.disabled(freshBlock != nil)
+                }
+            }
+            .disabled(model.busy || model.settingUp || desktop.busy)
+            .frame(maxWidth: 620, alignment: .leading).padding(24)
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder private func recoveryHold(_ diagnostic: String) -> some View {
+        Text("Recovery is blocking installation").font(.headline).accessibilityAddTraits(.isHeader)
+        Text("An unfinished recovery record has no confirmed owner. Keep the original folder and its locks intact. Restarting won’t clear this record.")
+        Text("Check service-error.log and run these read-only checks in Terminal with a compatible copy of LLMRelay. They don’t release a hold.")
+        if model.path.hasPrefix("/") {
+            let folder = "'" + model.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+            Text(verbatim: "llmrelay database --data-dir \(folder) inspect\nllmrelay database --data-dir \(folder) check")
+                .font(.callout.monospaced()).textSelection(.enabled)
+        }
+        Text("Resolve reported sessions, checks, claims and external references before installing again. If the owner is still unknown, get help with the recovery record or use Start fresh below.")
+        Text("Use database release-hold only for a restore hold, after confirming the service stopped and resolving all reported issues. Paused work stays paused.")
+        DisclosureGroup("Installation details") {
+            Text(verbatim: diagnostic).font(.callout).textSelection(.enabled)
+        }
+    }
+
+    @ViewBuilder private func serviceActions(_ status: ServiceStatus) -> some View {
+        HStack {
+            if model.installationHeld && model.canInstall {
+                Button("Retry installation after recovery") { send(.install) }
+            } else if model.canSetUpAndStart {
+                Button("Set up and start") { send(.setupAndStart) }.desktopAction(.primary)
+            } else if model.canInstall && (status.pending_installation || status.needsUpdate || model.installFailure != nil) {
+                Button(status.installTitle) { send(.install) }
+            } else if model.canStart {
+                Button("Start service") { send(.start) }.desktopAction(.primary)
+            }
+            if model.canStop { Button(model.stopTitle) { send(.stop) } }
+            if status.installed && !status.pending_installation && (status.login_enabled || status.login_pending != nil) {
+                Button(status.loginActionTitle) { send(.login) }
+            }
+        }
+    }
+}
+
+@MainActor
 struct WorkspaceView: View {
     @ObservedObject var model: WorkspaceModel
     @ObservedObject var desktop: DesktopModel
     let send: (WorkspaceAction) -> Void
+    var showRecovery: (() -> Void)? = nil
     @FocusState private var searchFocused: Bool
 
     var body: some View {
@@ -427,7 +551,11 @@ struct WorkspaceView: View {
                         .multilineTextAlignment(.center).foregroundColor(.secondary)
                         .frame(maxWidth: 380)
                     Button("Add project…") {
-                        desktop.openOverview(.projects, revision: snapshot.revision, project: "")
+                        guard snapshot.revision == desktop.state["revision"].text else {
+                            desktop.showError(DesktopError.stale.localizedDescription)
+                            return
+                        }
+                        desktop.addProject()
                     }
                     .buttonStyle(.borderedProminent).controlSize(.large)
                     .disabled(desktop.state.isNull)
@@ -457,7 +585,7 @@ struct WorkspaceView: View {
     }
 
     @ViewBuilder private var connection: some View {
-        if model.shutdown != nil || model.installing || model.starting || model.status?.observed == .draining {
+        if model.shutdown != nil || model.settingUp || model.installing || model.starting || model.status?.observed == .draining {
             ProgressView(model.serviceLabel)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let problem = model.problem {
@@ -475,7 +603,7 @@ struct WorkspaceView: View {
                 Text(verbatim: model.installFailure?.title ?? (failedBeforeLaunch ? "Couldn’t start the service" : model.serviceLabel))
                     .font(.title2.bold())
                 if model.stopUnconfirmed {
-                    Text("The service isn’t responding. Check again or review the logs before restarting it.")
+                    Text("The last stop is unconfirmed. Stopping again may interrupt work.")
                     Button("Check again") { send(.refresh) }.disabled(model.busy)
                 } else {
                     Text(verbatim: model.installFailure?.detail ?? (failedBeforeLaunch
@@ -483,21 +611,25 @@ struct WorkspaceView: View {
                         .multilineTextAlignment(.center).frame(maxWidth: 480).textSelection(.enabled)
                 }
                 startupDetails
-                if status.canInstall && (!status.installed || status.pending_installation || status.needsUpdate || model.installFailure != nil) {
+                if model.canSetUpAndStart {
+                    Button("Set up and start") { send(.setupAndStart) }
+                        .desktopAction(.primary).controlSize(.large).disabled(model.busy)
+                    Text("Close the window to keep working in the background. Quitting stops the service.")
+                        .font(.callout).foregroundColor(.secondary)
+                } else if model.canInstall && !model.installationHeld
+                            && (status.pending_installation || status.needsUpdate || model.installFailure != nil) {
                     Button(status.installTitle) { send(.install) }
                         .buttonStyle(.borderedProminent).disabled(model.busy)
-                }
-                if status.canStart {
+                } else if model.canStart {
                     Button("Start service") { send(.start) }
                         .buttonStyle(.borderedProminent).disabled(model.busy)
                 }
-                if status.canStop {
-                    Button("Stop service") { send(.stop) }.disabled(model.busy)
+                if model.canStop {
+                    Button(model.stopTitle) { send(.stop) }.disabled(model.busy)
                 }
-                if model.installFailure != nil && status.canStartFresh {
-                    Button("Start fresh…") { send(.startFresh) }
-                        .disabled(model.busy || desktop.hasDraft || desktop.pending != nil)
-                }
+                Button("Recovery steps") {
+                    if let showRecovery { showRecovery() } else { desktop.navigate(.diagnostics) }
+                }.desktopAction(model.installationHeld ? .primary : .navigation)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
@@ -531,7 +663,7 @@ struct WorkspaceView: View {
     private func sidebar(_ snapshot: WorkspaceSnapshot) -> some View {
         List(selection: $model.scope) {
             Section("Workspace") {
-                destination(.all, "All tasks", "checklist", snapshot.tasks.count)
+                destination(.all, "All tickets", "checklist", snapshot.tasks.count)
                 destination(.attention, "Needs attention", "exclamationmark.circle", snapshot.attention.count)
                 destination(.running, "Running", "waveform.path.ecg", snapshot.sessions.count)
             }
@@ -628,7 +760,7 @@ struct WorkspaceView: View {
         } else if model.scope == .running {
             placeholder("waveform.path.ecg", "No running sessions", "Active sessions will appear here.")
         } else {
-            placeholder("checklist", "No tasks", "Choose Projects to set up a project or Tickets to add a task.")
+            placeholder("checklist", "No tickets", "Choose Add project or New ticket in the sidebar.")
         }
     }
 

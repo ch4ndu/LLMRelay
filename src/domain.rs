@@ -4166,6 +4166,12 @@ pub enum TripHumanAction {
         expected_project_version: i64,
         host_manager: RoleOverride,
     },
+    CancelSetupPreparation {
+        project_id: String,
+        expected_project_version: i64,
+        setup_operation_id: String,
+        discovery_attempt_id: String,
+    },
     SaveSetupDraft {
         setup_operation_id: String,
         expected_project_version: i64,

@@ -163,34 +163,47 @@ private struct DiffNote: View {
     @State private var note = ""
     @State private var through = ""
     @State private var unavailable = false
+    @State private var confirmDiscard = false
 
     var body: some View {
         let last = through.isEmpty ? anchor.line : Int(through) ?? 0
         let valid = (anchor.line...anchor.count).contains(last)
         let body = note.trimmingCharacters(in: .whitespacesAndNewlines)
         VStack(alignment: .leading, spacing: 12) {
-            Text("Review comment").font(.headline)
-            Text(verbatim: path).font(.callout.monospaced()).lineLimit(3).truncationMode(.middle)
-                .textSelection(.enabled).help(path)
+            Text("Draft line comment").font(.headline)
+            ScrollView {
+                Text(verbatim: path).font(.callout.monospaced()).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(maxHeight: 64)
             HStack {
                 Text("\(anchor.side.capitalized) · Line \(anchor.line) through")
                 TextField(String(anchor.line), text: $through).frame(width: 70).accessibilityLabel("Last line")
             }
             if !valid { Text("Choose a line from \(anchor.line) to \(anchor.count).").foregroundColor(.orange) }
-            TextEditor(text: $note).frame(height: 90).accessibilityLabel("Review comment")
+            TextEditor(text: $note).frame(height: 90).accessibilityLabel("Draft line comment")
+            Text("Drafts go with your next request for changes. Feedback and all drafts share a 16,384-byte limit.")
+                .font(.callout).foregroundColor(.secondary)
+            if body.isEmpty { Text("Enter a comment to add a draft.").font(.callout) }
             if unavailable {
                 Text("Couldn’t add this comment. Copy your text and check that the file is still open for review.")
                     .foregroundColor(.orange)
             }
             HStack {
                 Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Add comment") {
+                Button("Cancel") {
+                    if note.isEmpty { dismiss() } else { confirmDiscard = true }
+                }.keyboardShortcut(.cancelAction)
+                Button("Add draft comment") {
                     if submit(anchor.side, anchor.line, last, body) { dismiss() }
                     else { unavailable = true }
-                }.keyboardShortcut(.defaultAction).disabled(!valid || body.isEmpty)
+                }.desktopAction(.primary).disabled(!valid || body.isEmpty)
             }
-        }.padding(20).frame(width: 400)
+        }.padding(20).frame(width: 420)
+            .interactiveDismissDisabled(!note.isEmpty)
+            .alert("Discard this comment?", isPresented: $confirmDiscard) {
+                Button("Keep editing", role: .cancel) {}
+                Button("Discard comment", role: .destructive) { dismiss() }
+            }
     }
 }
 
@@ -226,7 +239,7 @@ struct DiffViewer: View {
                 controls(proxy)
                 Divider()
                 if tooLarge {
-                    Text("File too large to display. Each version can contain up to 20,000 lines and 16 KiB per line.")
+                    Text("Preview and line comments are unavailable. Each version can contain up to 20,000 lines and 16 KiB per line.")
                         .foregroundColor(.secondary).padding()
                 } else if let file, let selection, file.split == split, file.ignoreWhitespace == ignoreWhitespace {
                     results(file, selection)
@@ -279,22 +292,26 @@ struct DiffViewer: View {
                 Text("Split").tag(true)
             }.pickerStyle(.segmented).labelsHidden().frame(width: 140)
             Button { searching = true } label: { Image(systemName: "magnifyingglass") }
-                .buttonStyle(.plain).keyboardShortcut("f").accessibilityLabel("Find in file")
+                .buttonStyle(.plain).keyboardShortcut("f").desktopIcon("Find in file", help: "Find in file (⌘F)")
             TextField("Find in file", text: $search).focused($searching)
                 .onSubmit { move(NSEvent.modifierFlags.contains(.shift) ? -1 : 1) }
             if !search.isEmpty {
                 Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
-                    .buttonStyle(.plain).accessibilityLabel("Clear search")
+                    .buttonStyle(.plain).desktopIcon("Clear search in file")
             }
-            Text("\(position.map { String($0 + 1) + " / " } ?? "")\(targets.count) \(unit)")
-                .foregroundColor(.secondary).font(.caption.monospacedDigit()).fixedSize()
+            if tooLarge || selection == nil {
+                Text(tooLarge ? "Unavailable" : "Comparing…").font(.caption).foregroundColor(.secondary)
+            } else {
+                Text("\(position.map { String($0 + 1) + " / " } ?? "")\(targets.count) \(unit)")
+                    .foregroundColor(.secondary).font(.caption.monospacedDigit()).fixedSize()
+            }
             Group {
                 Button { move(-1) } label: { Image(systemName: "chevron.up") }
                     .keyboardShortcut("g", modifiers: [.shift, .command])
-                    .accessibilityLabel(search.isEmpty ? "Previous change" : "Previous match")
+                    .desktopIcon(search.isEmpty ? "Previous change" : "Previous match", help: "Previous (⇧⌘G)")
                 Button { move(1) } label: { Image(systemName: "chevron.down") }
                     .keyboardShortcut("g")
-                    .accessibilityLabel(search.isEmpty ? "Next change" : "Next match")
+                    .desktopIcon(search.isEmpty ? "Next change" : "Next match", help: "Next (⌘G)")
             }.disabled(targets.isEmpty)
             options
         }.padding(.horizontal, 10).padding(.vertical, 8)
@@ -315,7 +332,7 @@ struct DiffViewer: View {
             }
         } label: {
             Image(systemName: "slider.horizontal.3")
-        }.menuStyle(.borderlessButton).fixedSize().accessibilityLabel("Diff settings")
+        }.menuStyle(.borderlessButton).fixedSize().desktopIcon("Comparison settings")
     }
 
     @ViewBuilder private func results(_ diff: FileDiff, _ filter: DiffSelection) -> some View {
@@ -324,7 +341,7 @@ struct DiffViewer: View {
             Text("−\(diff.deletions)").foregroundColor(removal)
             if ignoreWhitespace { Text("Ignoring whitespace").foregroundColor(.orange) }
             Spacer()
-            if canComment { Text("Click a line number to comment").foregroundColor(.secondary) }
+            if canComment { Text("Choose a line number to add a draft comment.").foregroundColor(.secondary) }
         }.font(.caption.monospacedDigit()).padding(.horizontal, 12).padding(.vertical, 6)
         if diff.grouped {
             Text("Large edits are shown as whole replacements. Counts include all lines in those sections.")
@@ -408,7 +425,7 @@ struct DiffViewer: View {
     }
 
     private func number(_ index: Int?, count: Int, side: String) -> some View {
-        let label = index.map { "\(side.capitalized) line \($0 + 1)" + (canComment ? " · Add comment" : "") } ?? ""
+        let label = index.map { "\(side.capitalized) line \($0 + 1) in \(path)" + (canComment ? " · Add draft comment" : "") } ?? ""
         return Button {
             if let index { anchor = DiffAnchor(side: side, line: index + 1, count: count) }
         } label: {

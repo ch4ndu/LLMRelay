@@ -4,13 +4,28 @@
 
 ## Choose a workflow
 
-In the Mac app, select a project and create or open a task in **Tickets**.
-Follow the run in **Sessions**, respond to questions and review the work in
-**Decisions**, then inspect the record in **History**. Approving a plan,
+On your Mac, select a project and choose **New ticket**. Use **Finish later**
+to keep incomplete edits on this Mac. **Save draft on server** saves a ticket
+without starting work. **Queue task** makes it eligible to start. If automatic
+start is on, the service can pick it up immediately and use your account quota.
+
+Open a ticket from **Board**. A run is one attempt to complete it. A session
+connects one agent to that run. Open a waiting request from **Inbox** to reach
+the matching session. Use **Browse → Decisions** to review work and **History**
+to inspect earlier activity. Approving a plan,
 authorizing implementation and accepting the result are separate decisions.
 **Conversations** can supply a source-linked draft. **Automation** manages
 knowledge, recipes and schedules. Use **Diagnostics** to inspect recovery
 options. For lost responses, see [request recovery](OPERATIONS.md#background-service-and-menu-bar).
+
+In **History → Usage and comparisons**, the dates include the entire first
+and last day in the time zone shown. Totals cover all tickets in the selected
+project. A ticket filter narrows the visible matches on each page of search
+or evidence. Check additional pages if needed.
+
+**Automation** shows the next two scheduled times in your local zone.
+Daily schedules repeat every 24 hours and weekly schedules every seven days.
+The local hour can change when daylight saving time begins or ends.
 
 The detailed dashboard instructions below also apply to the service behind the Mac app.
 Control names and page locations can differ.

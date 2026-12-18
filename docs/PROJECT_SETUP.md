@@ -2,7 +2,7 @@
 
 [Back to README](../README.md)
 
-In the Mac app, choose **Add project…** on the empty Overview or in **Projects**.
+In the Mac app, choose **Add project…** in the sidebar.
 Choose an existing Git repository with **Choose folder…** or paste its
 absolute path. The folder picker supplies the project name if it is blank.
 Review the name and path, then confirm **Add project**. Pickup starts paused.
@@ -12,8 +12,19 @@ Relinking requires the same physical repository and no active attempt.
 Revalidate the current path after committing changes to use that commit for
 new tasks.
 
-For Single agent, open **Providers** to configure and check the writer. For TRIP,
-continue setup in **Projects**. Sign in through each provider's normal CLI.
+For Single agent, open **Providers → Writer profiles** to configure and check
+the writer. For TRIP, open the gear beside the project. Follow the steps to
+choose the Manager, review the team and verify the roles. **Finish later**
+keeps local edits. Reopen setup for the same project to resume.
+Sign in through each provider’s normal CLI.
+
+Preparing a workspace leaves the Manager paused. Cancelling the launch
+confirmation leaves that preparation in place. **Cancel preparation…** ends
+an unused preparation after the service confirms that no launch has claimed
+it. A previous team becomes ready again only if the service can verify the
+saved configuration and current project. If the app asks for review, reopen
+project setup and check the roles. For a session already started, use the
+session controls to inspect or stop it.
 The dashboard offers the same service setup through **Add project** and
 **Validate and relink**.
 
@@ -149,7 +160,7 @@ A reviewed configuration correction can add verification checks while the projec
 
 ## Providers: local inspection
 
-On macOS, choose **Providers → Local inspection → Compare CLI versions**.
+On macOS, choose **Providers → Overview → Compare CLI versions**.
 This shows the CLI each service lookup found and the exact versions supported
 by the running release for TRIP and Single agent. No model ID or paid call
 is needed. A version can support only one workflow or require an isolated
@@ -314,7 +325,7 @@ worktree. Neither version supports Main checkout or six-role TRIP.
 Before asking you to confirm a paid writer probe, the native app checks the
 installed CLI version and the selected model and effort with the local service.
 This check uses no model calls. If the profile is incompatible, edit it and
-repeat Local inspection. If the service cannot report profile compatibility,
+check **Providers → Overview** again. If the service cannot report profile compatibility,
 update the service first. Sign-in is reported separately.
 The Mac app checks AGY sign-in again before a paid AGY probe. It also
 checks version compatibility before requesting Main checkout verification.
@@ -323,7 +334,7 @@ For Claude Code 2.1.347 or 2.1.351 on macOS, select `claude-opus-5-5` at `high`
 effort in an isolated worktree. The Mac app checks the selected Claude profile
 and CLI sign-in before asking you to launch or resume a paid TRIP check in
 Projects, Sessions or Tickets. If sign-in expires during a run, sign in with
-Claude Code, confirm **Local inspection** succeeds and check **Sessions**
+Claude Code, confirm the check in **Providers → Overview** succeeds and check **Sessions**
 for a provider hold. Release the hold only after the failed process exits.
 A changed CLI version needs fresh checks. For Single agent writing on
 [2.1.347](provider-qualification-20261011.md#claude-21347-single-agent-writer)
@@ -334,7 +345,7 @@ trust the entire repository. Check both folder names before you agree.
 For Codex CLI [0.177.4](provider-qualification-20261011.md#codex-01774-supervised-trip)
 or [0.178.0](provider-qualification-20261011.md#codex-01780-supervised-trip),
 sign in through the normal Codex CLI. Use **gpt-6.3-astra** at **high**
-effort in an isolated worktree on macOS. Run **Local inspection** first.
+effort in an isolated worktree on macOS. Check **Providers → Overview** first.
 
 - For **Single agent**, probe and activate the writer profile.
 - For **TRIP**, complete Manager discovery and verify each project role.

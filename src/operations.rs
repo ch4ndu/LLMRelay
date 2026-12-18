@@ -4931,6 +4931,16 @@ impl Application {
     fn execute_human_command_inner(&self, command: &HumanCommand) -> Result<OperationResult> {
         if matches!(
             command,
+            HumanCommand::Trip {
+                action: TripHumanAction::CancelSetupPreparation { .. },
+                ..
+            }
+        ) && (!self.dispatch_enabled() || self.is_draining())
+        {
+            bail!("Setup is on hold. Check service status and refresh Project setup.")
+        }
+        if matches!(
+            command,
             HumanCommand::AuthorizeRecipeScheduleExecution { .. }
         ) {
             return crate::workflow::execute(&self.store, command);

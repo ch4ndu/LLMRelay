@@ -44,6 +44,7 @@ private struct SessionSpan: Identifiable {
     var id: String { session.id }
     var role: String { session["role"].text }
     var name: String { role.isEmpty ? "Agent" : desktopWords(role).capitalized }
+    var status: String { desktopWords(session["status"].text).capitalized }
 
     init(_ session: J, snapshot: Date?) {
         self.session = session
@@ -65,7 +66,13 @@ private struct SessionSpan: Identifiable {
     var detail: String {
         let from = start?.formatted(date: .abbreviated, time: .standard) ?? "Unknown start"
         let to = end?.formatted(date: .abbreviated, time: .standard) ?? "Unknown end"
-        return "\(name) · \(desktopWords(session["status"].text)) · \(id)\n\(from) – \(to)"
+        return "\(name) · \(status) · \(id)\n\(from) – \(to)"
+    }
+
+    func action(repeated: Bool) -> String {
+        let elapsed = span == "—" ? "Elapsed time unavailable" : "\(span) elapsed"
+        let identity = repeated ? ", \(id.suffix(8)), \(start?.formatted() ?? "unknown start")" : ""
+        return "\(name), \(status), \(elapsed)\(identity). Open session."
     }
 }
 
@@ -98,7 +105,7 @@ struct RunTimeline: View {
                 }
             }
             if rows.isEmpty {
-                Text("No sessions are available for this attempt.").foregroundColor(.secondary)
+                Text("No sessions recorded for this run. Refresh after an agent starts.").foregroundColor(.secondary)
             } else {
                 VStack(spacing: 0) {
                     HStack(spacing: 8) {
@@ -108,13 +115,14 @@ struct RunTimeline: View {
                             Spacer(minLength: 0)
                             if first != last { Text(verbatim: tick(last, first)) }
                         } else { Spacer() }
-                        Text("Span").frame(width: 60, alignment: .trailing)
+                        Text("Elapsed").frame(width: 60, alignment: .trailing)
                     }
                     .font(.caption).foregroundColor(.secondary)
                     .padding(.horizontal, 10).padding(.vertical, 8)
                     .background(Color.secondary.opacity(0.06))
                     Divider()
                     ForEach(rows) { row in
+                        let repeated = (byRole[row.role]?.count ?? 0) > 1
                         Button { onSelect(row.id) } label: {
                             HStack(spacing: 8) {
                                 HStack(spacing: 5) {
@@ -122,11 +130,10 @@ struct RunTimeline: View {
                                         .frame(width: 16)
                                     VStack(alignment: .leading, spacing: 1) {
                                         Text(verbatim: row.name).fontWeight(.medium)
-                                        if (byRole[row.role]?.count ?? 0) > 1 {
-                                            Text(verbatim: "\(desktopWords(row.session["status"].text)) · \(row.id.prefix(6))")
+                                        Text(verbatim: row.status).font(.caption2).foregroundColor(.secondary)
+                                        if repeated {
+                                            Text(verbatim: String(row.id.suffix(8)))
                                                 .font(.caption2).foregroundColor(.secondary)
-                                        } else if row.session["status"] == "running" {
-                                            Text("Running").font(.caption2).foregroundColor(.secondary)
                                         }
                                     }
                                 }.frame(width: 118, alignment: .leading)
@@ -138,15 +145,23 @@ struct RunTimeline: View {
                             .background(row.id == selectedSessionID ? Color.accentColor.opacity(0.10) : .clear)
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain).help(row.detail).accessibilityLabel(Text(verbatim: row.detail))
+                        .buttonStyle(.plain).desktopIcon(row.action(repeated: repeated), help: "Open session\n" + row.detail)
                         .accessibilityAddTraits(row.id == selectedSessionID ? .isSelected : [])
                     }
                 }
                 .background(Color(nsColor: .controlBackgroundColor))
                 .clipShape(RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.2)))
-                Text("Local time · Latest run from observed start to last update or current snapshot.")
-                    .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Text("Local time · Choose a row to open a session.").font(.caption).foregroundColor(.secondary)
+                    DesktopHelp("Elapsed time", "Measured from the observed start to the last update, or to the latest refresh while running. A dash means a time is missing.")
+                }
+                DisclosureGroup("Session details") {
+                    ForEach(rows) { row in
+                        Text(verbatim: row.detail).font(.caption.monospaced()).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }.font(.callout)
             }
         }
     }
@@ -204,7 +219,7 @@ struct RecentSessionActivity: View {
             let turn = session["native_turn"]
             let report = session["latest_invocation_report"]
             add(session["process_identity"]["observed_started_at"], "\(name) started", role: role)
-            add(turn["accepted_at"], "\(name) accepted the turn", role: role)
+            add(turn["accepted_at"], "\(name) received the request", role: role)
             add(turn["failure"]["observed_at"], "\(name) reported a provider error", role: role)
             add(report["created_at"], "\(name) reported \(desktopWords(report["outcome"].text))", role: role)
         }
@@ -215,7 +230,7 @@ struct RecentSessionActivity: View {
             add(item["finished_at"], item["suite_name"].text + " · " + desktopWords(item["status"].text))
         }
         for item in task["snapshots"].items where item["attempt_id"].text == attempt {
-            add(item["created_at"], desktopWords(item["kind"].text).capitalized + " snapshot recorded")
+            add(item["created_at"], desktopWords(item["kind"].text).capitalized + " files saved")
         }
         return result.sorted { $0.time > $1.time }
     }
@@ -228,7 +243,7 @@ struct RecentSessionActivity: View {
                 Spacer()
                 Text("Local time").font(.caption).foregroundColor(.secondary)
             }
-            if recent.isEmpty { Text("No recent activity for this attempt.").foregroundColor(.secondary) }
+            if recent.isEmpty { Text("No recent activity for this run. Check History for earlier work.").foregroundColor(.secondary) }
             ForEach(recent.indices, id: \.self) { index in
                 let item = recent[index]
                 HStack(alignment: .firstTextBaseline, spacing: 9) {

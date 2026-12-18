@@ -1660,6 +1660,73 @@ fn codex_usage_revalidation_and_transaction_failure_never_advance_cache() {
 }
 
 #[test]
+fn history_dates_filter_session_creation_and_bind_the_usage_cursor() -> Result<()> {
+    use crate::domain::UsageComparisonQuery;
+    let session = ObservedSession::new("usage-dates");
+    let compare = |query| crate::workflow::usage_comparisons(&session.store, query, "boot");
+    // Chicago's fall transition spans 25 hours from midnight to midnight.
+    let query = UsageComparisonQuery {
+        start_date: Some("2026-11-01T05:00:00Z".into()),
+        end_date: Some("2026-11-02T06:00:00Z".into()),
+        ..Default::default()
+    };
+    let from = UsageComparisonQuery {
+        end_date: None,
+        ..query.clone()
+    };
+    let through = UsageComparisonQuery {
+        start_date: None,
+        ..query.clone()
+    };
+    for (created, after_start, before_end) in [
+        ("2026-11-01T04:59:59.999Z", false, true),
+        ("2026-11-01T00:00:00-05:00", true, true),
+        ("2026-11-02T05:59:59.999Z", true, true),
+        ("2026-11-02T06:00:00Z", true, false),
+    ] {
+        session
+            .store
+            .lock()?
+            .execute("UPDATE sessions SET created_at=?1", [created])?;
+        assert_eq!(!compare(from.clone())?.groups.is_empty(), after_start);
+        assert_eq!(!compare(through.clone())?.groups.is_empty(), before_end);
+        assert_eq!(
+            !compare(query.clone())?.groups.is_empty(),
+            after_start && before_end,
+            "{created}"
+        );
+    }
+    session.execute("UPDATE sessions SET created_at='2026-11-01T23:30:00-06:00'");
+    let legacy = UsageComparisonQuery {
+        start_date: Some("2026-11-02".into()),
+        end_date: Some("2026-11-02".into()),
+        ..Default::default()
+    };
+    assert_eq!(compare(legacy)?.groups.len(), 1);
+    let page = compare(query.clone())?;
+    let cursor = crate::workflow::history_cursor(
+        "boot",
+        session.revision(),
+        &serde_json::to_value(&query)?,
+        vec![page.groups[0].key.clone()],
+    )?;
+    let next = UsageComparisonQuery {
+        cursor: Some(cursor.clone()),
+        ..query
+    };
+    assert!(compare(next)?.groups.is_empty());
+    let stale = UsageComparisonQuery {
+        cursor: Some(cursor),
+        ..from
+    };
+    assert!(compare(stale)
+        .unwrap_err()
+        .to_string()
+        .contains("Results changed"));
+    Ok(())
+}
+
+#[test]
 fn stage_b_usage_conflicts_reach_visible_alternates_and_keep_zero_distinct() -> Result<()> {
     use crate::domain::{ObservedUsageStatus, UsageComparisonQuery as Query, UsageGroupBy};
     let session = ObservedSession::codex_capacity();

@@ -6,20 +6,28 @@ struct ProviderUpgrade: View {
     let installations: [J]
     let state: J
     @State private var provider = "codex"
+    @State private var proposals: [String: String] = [:]
 
     var body: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Before you update").font(.headline)
+                Text("Compare CLI versions").font(.headline).accessibilityAddTraits(.isHeader)
                 Picker("CLI", selection: $provider) {
                     ForEach(["codex", "claude", "agy"], id: \.self) { id in
                         Text(WorkspaceTicket.providerName(id)).tag(id)
                     }
                 }.pickerStyle(.segmented).labelsHidden()
                 if let installation = installations.first(where: { $0["provider"].text == provider }) {
-                    UpgradeCheck(installation: installation, state: state).id(provider)
+                    UpgradeCheck(installation: installation, state: state,
+                                 proposed: Binding(get: { proposals[provider] ?? "" }, set: { proposals[provider] = $0 }))
+                        .id(provider)
+                } else {
+                    Text("Choose Check again on this provider above to load reviewed versions.")
                 }
             }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
+        }.onAppear {
+            if !installations.contains(where: { $0["provider"].text == provider }),
+               let first = installations.first { provider = first["provider"].text }
         }
     }
 }
@@ -27,7 +35,7 @@ struct ProviderUpgrade: View {
 private struct UpgradeCheck: View {
     let installation: J
     let state: J
-    @State private var proposed = ""
+    @Binding var proposed: String
     @State private var submitted: String?
 
     var body: some View {
@@ -37,26 +45,39 @@ private struct UpgradeCheck: View {
         HStack {
             TextField("Proposed version", text: $proposed)
                 .onSubmit { submitted = proposed }
-            Button("Check update compatibility") { submitted = proposed }
+            Button("Compare") { submitted = proposed }
                 .disabled(proposed.isEmpty)
         }
-        Text("Compare with this service’s reviewed versions. This check never installs software or calls a model.")
+        Text("Free comparison only. Nothing is installed. Sign-in and project access are separate checks.")
             .font(.callout).foregroundColor(.secondary)
         if submitted == proposed {
             if let version = UpgradePreview.version(proposed, provider: provider) {
-                Text(verbatim: "Proposed · \(version)").font(.headline)
+                Text(verbatim: UpgradePreview.advice(version, installation: installation))
+                    .font(.headline).fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: "Proposed · " + version).textSelection(.enabled)
                 Text("TRIP · \(UpgradePreview.status(version, versions: installation["trip_supported_versions"]))")
                 Text("Single agent · \(UpgradePreview.status(version, versions: installation["writer_supported_versions"]))")
-                if version == installed {
-                    Text("This version is already installed. See the supported versions and sign-in details below.")
+                if provider == "codex" {
+                    Text(verbatim: "Conversations · " + ConversationSupport.status(provider: provider, version: version))
                 }
                 let projects = UpgradePreview.projects(state, provider: provider)
-                Text("Projects to review (\(projects.count))").font(.headline)
-                Text("Includes TRIP setup, open tickets and saved writers. After changing the CLI, verify and publish affected TRIP roles. Verify and activate each affected Single agent writer separately.")
-                    .font(.callout).foregroundColor(.secondary)
+                Text("Projects using this CLI (\(projects.count))").font(.headline)
+                if projects.isEmpty {
+                    Text("No matching TRIP roles, saved writers or open tickets in the current records.")
+                }
                 ForEach(projects) { project in
+                    let path = state["projects"].items.first { $0.id == project.id }?["repository_path"].text ?? ""
                     Text(verbatim: "\(project.name) · \(project.roles.joined(separator: ", "))")
                         .textSelection(.enabled)
+                    if !path.isEmpty { Text(verbatim: path).font(.caption).textSelection(.enabled) }
+                }
+                if version != installed {
+                    Text("After a change, check again. Verify and publish affected roles in TRIP setup. Verify and activate each affected writer in Writer profiles.")
+                        .font(.callout).foregroundColor(.secondary)
+                }
+                if provider == "codex" {
+                    Text("Conversation profiles are separate. Review them in Conversations before changing versions. A saved session may no longer resume.")
+                        .font(.callout).foregroundColor(.secondary)
                 }
             } else {
                 Text("Enter a version such as 1.2.3 or paste the selected CLI’s version output.")
@@ -95,8 +116,32 @@ enum UpgradePreview {
             return "Compatibility unknown. The service supplied no verified list of versions."
         }
         return list.contains(.string(version))
-            ? "Reviewed version. Project verification is required."
+            ? "Reviewed version. Project access is checked separately."
             : "No reviewed support. Use a listed version or a compatible LLMRelay release."
+    }
+
+    static func advice(_ version: String, installation: J) -> String {
+        let installed = installation["executable_version"].text
+        if installed == version { return "You already have this version." }
+        let trip = installation["trip_supported_versions"].items
+        let writer = installation["writer_supported_versions"].items
+        guard !trip.isEmpty, !writer.isEmpty, (trip + writer).allSatisfy({ !$0.text.isEmpty }) else {
+            return "Support is uncertain. Check the service’s reviewed versions before updating."
+        }
+        let proposed = J.string(version)
+        let current = J.string(installed)
+        let losesMode = (trip.contains(current) && !trip.contains(proposed)) ||
+            (writer.contains(current) && !writer.contains(proposed)) ||
+            (installation["provider"] == "codex" && ConversationSupport.versions.contains(installed)
+                && !ConversationSupport.versions.contains(version))
+        if losesMode { return "Keep your current version if you use a mode that would lose support." }
+        if !trip.contains(proposed) && !writer.contains(proposed) {
+            return "Avoid this version for TRIP and Single agent. Neither mode has reviewed support."
+        }
+        if trip.contains(proposed) != writer.contains(proposed) {
+            return "Only one coding mode is reviewed. Check your projects before updating."
+        }
+        return "Both coding modes are reviewed. Check affected projects before updating."
     }
 
     static func projects(_ state: J, provider: String) -> [Project] {

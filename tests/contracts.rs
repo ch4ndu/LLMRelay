@@ -6056,7 +6056,27 @@ fn setup_resume_application(fixture: &Fixture, paths: InstancePaths) -> Applicat
     application
 }
 
-fn authorized_setup_probe_fixture(name: &str) -> (Fixture, InstancePaths, String) {
+fn begin_setup_action(project: &str, version: i64) -> TripHumanAction {
+    TripHumanAction::BeginSetup {
+        project_id: project.into(),
+        expected_project_version: version,
+        host_manager: role_override(Provider::Codex),
+    }
+}
+
+fn cancel_setup_action(prepared: &OperationResult) -> TripHumanAction {
+    TripHumanAction::CancelSetupPreparation {
+        project_id: prepared.detail["project_id"].as_str().unwrap().into(),
+        expected_project_version: prepared.version.unwrap(),
+        setup_operation_id: prepared.entity_id.clone(),
+        discovery_attempt_id: prepared.detail["discovery_attempt_id"]
+            .as_str()
+            .unwrap()
+            .into(),
+    }
+}
+
+fn prepared_setup_fixture(name: &str) -> (Fixture, InstancePaths, OperationResult) {
     let fixture = Fixture::new(name);
     let repository = fixture.repository("repo");
     let project = workflow::execute(
@@ -6070,19 +6090,26 @@ fn authorized_setup_probe_fixture(name: &str) -> (Fixture, InstancePaths, String
     .unwrap()
     .entity_id;
     let paths = instance_paths(&fixture);
-    let manager = role_override(Provider::Codex);
-    let setup = execute_trip(
+    let prepared = execute_trip(
         &fixture,
         &paths,
         &format!("{name}-begin"),
-        &TripHumanAction::BeginSetup {
-            project_id: project,
-            expected_project_version: 1,
-            host_manager: manager.clone(),
-        },
+        &begin_setup_action(&project, 1),
     )
-    .unwrap()
-    .entity_id;
+    .unwrap();
+    (fixture, paths, prepared)
+}
+
+fn authorized_setup_probe_fixture(name: &str) -> (Fixture, InstancePaths, String) {
+    authorized_setup_with_proposal(name, setup_proposal(&role_override(Provider::Codex)))
+}
+
+fn authorized_setup_with_proposal(
+    name: &str,
+    proposal: serde_json::Value,
+) -> (Fixture, InstancePaths, String) {
+    let (fixture, paths, prepared) = prepared_setup_fixture(name);
+    let setup = prepared.entity_id;
     record_synthetic_setup_observation(&fixture, &setup, RoleKind::Manager);
     let saved = execute_trip(
         &fixture,
@@ -6091,7 +6118,7 @@ fn authorized_setup_probe_fixture(name: &str) -> (Fixture, InstancePaths, String
         &TripHumanAction::SaveSetupDraft {
             setup_operation_id: setup.clone(),
             expected_project_version: 1,
-            proposal: setup_proposal(&manager),
+            proposal,
         },
     )
     .unwrap();
@@ -68198,6 +68225,303 @@ fn trip_command_database_failures_roll_back_and_replay_exactly() {
         "SELECT COUNT(*) FROM operation_receipts WHERE operation_id='atomic-budget'",
         1_i64,
     );
+}
+
+#[test]
+fn cancel_setup_preparation_replays_after_restart_and_fences_the_old_launch() {
+    let (mut fixture, paths, prepared) = prepared_setup_fixture("pause");
+    let project = prepared.detail["project_id"].as_str().unwrap();
+    let attempt = prepared.detail["discovery_attempt_id"].as_str().unwrap();
+    let workspace = paths.artifacts.join("worktrees").join(attempt);
+    let permit: String = fixture.scalar("SELECT id FROM trip_setup_permits");
+    let cancel = cancel_setup_action(&prepared);
+    let binding: String = fixture.scalar(
+        "SELECT detail_json FROM audit_events WHERE operation_id='pause-begin'
+           AND event_code='trip.setup.prior_binding' AND actor_kind='service'",
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&binding).unwrap(),
+        serde_json::json!({
+            "readiness":"not_initialized","project_version":1,
+            "setup_operation_id":null,"active_config_revision_id":null
+        })
+    );
+    let state = workflow::state(&fixture.store).unwrap();
+    assert_eq!(state.trip_setups[0]["can_cancel_preparation"], true);
+    fixture.execute_batch(
+        "CREATE TRIGGER fail_cancel BEFORE INSERT ON operation_receipts WHEN NEW.operation_id='cancel'
+         BEGIN SELECT RAISE(ABORT,'cancel receipt failed'); END;",
+    );
+    let failed = execute_trip(&fixture, &paths, "cancel", &cancel).unwrap_err();
+    assert!(format!("{failed:#}").contains("cancel receipt failed"));
+    fixture.assert_scalar("SELECT state FROM trip_setup_permits", "issued".to_owned());
+    fixture.assert_scalar("SELECT status FROM attempts", "held".to_owned());
+    fixture.assert_scalar("SELECT lifecycle FROM tasks", "validation".to_owned());
+    fixture.assert_scalar(
+        "SELECT COUNT(*) FROM audit_events WHERE operation_id='cancel'",
+        0,
+    );
+    fixture.execute_batch("DROP TRIGGER fail_cancel");
+
+    let result = execute_trip(&fixture, &paths, "cancel", &cancel).unwrap();
+    assert_eq!(result.entity_id, prepared.entity_id);
+    assert_eq!(result.state, "aborted");
+    assert_eq!(result.version, Some(2));
+    assert_eq!(result.detail["readiness"], "not_initialized");
+    assert!(result.detail["restored_setup_operation_id"].is_null());
+    fixture.assert_scalar(
+        "SELECT state FROM trip_setup_operations",
+        "aborted".to_owned(),
+    );
+    fixture.assert_scalar("SELECT state FROM trip_setup_permits", "revoked".to_owned());
+    fixture.assert_scalar("SELECT status FROM attempts", "cancelled".to_owned());
+    fixture.assert_scalar("SELECT lifecycle FROM tasks", "cancelled".to_owned());
+    fixture.assert_scalar("SELECT state FROM workspaces", "ready".to_owned());
+    assert!(workspace
+        .join(".agents/trip-explorer/llmrelay-overlay.md")
+        .is_file());
+    fixture.store = Store::open(&fixture.database).unwrap();
+    let state = workflow::state(&fixture.store).unwrap();
+    assert!(state.projects[0].trip["setup_operation_id"].is_null());
+    assert_eq!(state.projects[0].trip["detected_installation"], "absent");
+    assert_eq!(state.projects[0].trip["detected"]["kind"], "absent");
+    assert!(state.trip_setups.is_empty());
+    assert!(fixture
+        .store
+        .trip_setup_role_launch_context(attempt, RoleKind::Manager, false)
+        .unwrap_err()
+        .to_string()
+        .contains("no issued typed permit"));
+    let fresh = execute_trip(&fixture, &paths, "fresh", &begin_setup_action(project, 2)).unwrap();
+    assert_ne!(fresh.entity_id, prepared.entity_id);
+    assert_ne!(fresh.detail["discovery_attempt_id"], attempt);
+    let issued: String = fixture.scalar("SELECT id FROM trip_setup_permits WHERE state='issued'");
+    assert_ne!(issued, permit);
+    for (operation, action, saved) in [
+        ("pause-begin", begin_setup_action(project, 1), &prepared),
+        ("cancel", cancel.clone(), &result),
+    ] {
+        let replay = execute_trip(&fixture, &paths, operation, &action).unwrap();
+        assert_eq!(
+            serde_json::to_value(replay).unwrap(),
+            serde_json::to_value(saved).unwrap()
+        );
+    }
+    let conflict =
+        execute_trip(&fixture, &paths, "cancel", &cancel_setup_action(&fresh)).unwrap_err();
+    assert!(conflict.to_string().contains("another request"));
+    let stale = execute_trip(&fixture, &paths, "late-cancel", &cancel).unwrap_err();
+    assert!(stale.to_string().contains("Refresh Project setup"));
+    fixture.assert_scalar(
+        "SELECT setup_operation_id FROM trip_project_state",
+        fresh.entity_id.clone(),
+    );
+    fixture.assert_scalar(
+        "SELECT COUNT(*) FROM trip_setup_permits WHERE state='issued'",
+        1,
+    );
+    fixture.assert_scalar("SELECT COUNT(*) FROM sessions", 0);
+
+    let local = state.projects[0]
+        .repository_path
+        .join(".agents/skills/trip-explorer-init");
+    std::fs::create_dir_all(&local).unwrap();
+    let result = execute_trip(
+        &fixture,
+        &paths,
+        "second-cancel",
+        &cancel_setup_action(&fresh),
+    )
+    .unwrap();
+    assert_eq!(result.detail["readiness"], "invalid");
+    let state = workflow::state(&fixture.store).unwrap();
+    assert_eq!(state.projects[0].trip["detected"]["kind"], "partial");
+    assert!(local.is_dir());
+}
+
+#[test]
+fn cancel_setup_preparation_refuses_identity_recovery_and_dispatch_uncertainty() {
+    let (mut fixture, paths, prepared) = prepared_setup_fixture("discovery-fences");
+    let attempt = prepared.detail["discovery_attempt_id"].as_str().unwrap();
+    let cancel = cancel_setup_action(&prepared);
+    let mut stale = cancel.clone();
+    if let TripHumanAction::CancelSetupPreparation {
+        expected_project_version,
+        ..
+    } = &mut stale
+    {
+        *expected_project_version += 1;
+    }
+    assert!(execute_trip(&fixture, &paths, "stale", &stale).is_err());
+    for (change, restore) in [
+        (
+            "UPDATE workspaces SET state='reserved'",
+            "UPDATE workspaces SET state='ready'",
+        ),
+        (
+            "UPDATE trip_setup_permits SET state='consumed'",
+            "UPDATE trip_setup_permits SET state='issued'",
+        ),
+        (
+            "INSERT INTO recovery_records(id,attempt_id,state,detail_json,created_at,updated_at)
+            SELECT 'held',id,'attention_required','{}','now','now' FROM attempts",
+            "UPDATE recovery_records SET attempt_id=NULL,state='resolved_quiescent'",
+        ),
+        (
+            "INSERT INTO operation_receipts(operation_id,actor_key,operation_kind,request_hash,result_json,created_at)
+            SELECT 'dispatch','human_control','trip_setup_dispatch','hash',json_object('state','reserved','entity_id',id),'now' FROM attempts",
+            "UPDATE operation_receipts SET result_json='{\"state\":\"rejected\",\"proven_nondelivery\":true}' WHERE operation_id='dispatch'",
+        ),
+    ] {
+        fixture.execute_batch(change);
+        assert_eq!(
+            workflow::state(&fixture.store).unwrap().trip_setups[0]["can_cancel_preparation"],
+            false,
+            "{change}"
+        );
+        let error = execute_trip(&fixture, &paths, "blocked", &cancel).unwrap_err();
+        assert!(
+            error.to_string().contains("Refresh Project setup"),
+            "{error:#}"
+        );
+        fixture.execute_batch(restore);
+    }
+    let repository = PathBuf::from(
+        prepared.detail["target_inventory"]["repository_root"]
+            .as_str()
+            .unwrap(),
+    );
+    let moved = repository.with_extension("moved");
+    std::fs::rename(&repository, &moved).unwrap();
+    let error = execute_trip(&fixture, &paths, "moved", &cancel).unwrap_err();
+    assert!(error.to_string().contains("project folder"));
+    std::fs::rename(moved, repository).unwrap();
+
+    // Launch wins the first reservation transaction, before there is a session.
+    let context = fixture
+        .store
+        .trip_setup_role_launch_context(attempt, RoleKind::Manager, false)
+        .unwrap();
+    fixture.assert_scalar("SELECT COUNT(*) FROM sessions", 0);
+    let error = execute_trip(&fixture, &paths, "reserved", &cancel).unwrap_err();
+    assert!(error.to_string().contains("Refresh Project setup"));
+    let launch = confined_launch(&fixture, attempt, &context, RoleKind::Manager, "discovery");
+    fixture.reserve_role(&context, &launch);
+    fixture.store = Store::open(&fixture.database).unwrap();
+    let error = execute_trip(&fixture, &paths, "launched", &cancel).unwrap_err();
+    assert!(error.to_string().contains("Refresh Project setup"));
+    fixture.assert_scalar(
+        "SELECT state FROM trip_setup_operations",
+        "discovery".to_owned(),
+    );
+    fixture.assert_scalar("SELECT state FROM launch_permits", "consumed".to_owned());
+    fixture.assert_scalar("SELECT COUNT(*) FROM sessions", 1);
+}
+
+#[test]
+fn cancel_setup_preparation_restores_only_the_proved_activation() {
+    for missing in [false, true] {
+        let mut proposal = setup_proposal(&role_override(Provider::Codex));
+        proposal["workflow_storage"] = "application".into();
+        proposal["guidance"] = serde_json::json!([]);
+        proposal["agents_file"]["approved_content"] = "".into();
+        proposal["local_exclude"]["approved"] = false.into();
+        proposal["verification"]["focused"] = serde_json::json!(["test -f fixture.txt"]);
+        let (fixture, paths, active) =
+            authorized_setup_with_proposal("cancel-repeat", proposal.clone());
+        for role in [
+            RoleKind::Explorer,
+            RoleKind::PlanReviewer,
+            RoleKind::Implementer,
+            RoleKind::CodeReviewer,
+            RoleKind::FinalReviewer,
+        ] {
+            record_synthetic_setup_observation(&fixture, &active, role);
+        }
+        let project: String = fixture.scalar("SELECT project_id FROM trip_project_state");
+        let activation = execute_trip(
+            &fixture,
+            &paths,
+            "activate",
+            &TripHumanAction::AdoptInstallation {
+                project_id: project.clone(),
+                expected_project_version: 1,
+                configuration: proposal,
+            },
+        )
+        .unwrap();
+        fixture.execute_batch("UPDATE projects SET queue_paused=1 WHERE internal_purpose IS NULL");
+        let before = workflow::state(&fixture.store).unwrap();
+        assert_eq!(before.trip_checks.len(), 1);
+        let begin =
+            execute_trip(&fixture, &paths, "repeat", &begin_setup_action(&project, 2)).unwrap();
+        let replacement = execute_trip(
+            &fixture,
+            &paths,
+            "replace",
+            &TripHumanAction::ChangeSetupManager {
+                setup_operation_id: begin.entity_id,
+                expected_project_version: 2,
+                host_manager: role_override(Provider::Claude),
+            },
+        )
+        .unwrap();
+        let cancel = cancel_setup_action(&replacement);
+        if missing {
+            fixture.execute_batch(
+                "UPDATE audit_events SET event_code='missing' WHERE operation_id='activate'
+                   AND event_code='trip.command.applied'",
+            );
+            let error = execute_trip(&fixture, &paths, "unproved", &cancel).unwrap_err();
+            assert!(error.to_string().contains("Refresh Project setup"));
+            fixture.assert_scalar(
+                "SELECT setup_operation_id FROM trip_project_state",
+                replacement.entity_id.clone(),
+            );
+            fixture.execute_batch(
+                "UPDATE audit_events SET event_code='trip.command.applied'
+                 WHERE operation_id='activate' AND event_code='missing'",
+            );
+        }
+        let cancelled = execute_trip(&fixture, &paths, "cancel-replacement", &cancel).unwrap();
+        assert_eq!(cancelled.detail["restored_setup_operation_id"], active);
+        assert_eq!(cancelled.detail["readiness"], "ready");
+        let state = workflow::state(&fixture.store).unwrap();
+        let restored = &state.projects[0];
+        assert_eq!(restored.trip["setup_operation_id"], active);
+        assert_eq!(
+            restored.trip["active_config_revision_id"],
+            activation.detail["config_revision_id"]
+        );
+        assert_eq!(
+            restored.trip["activated_at"],
+            before.projects[0].trip["activated_at"]
+        );
+        assert_eq!(restored.settings, before.projects[0].settings);
+        assert_eq!(restored.queue_paused, before.projects[0].queue_paused);
+        assert_eq!(state.trip_checks, before.trip_checks);
+        agenticjira::trip::require_project_ready(&fixture.connection(), &project).unwrap();
+
+        let action = begin_setup_action(&project, restored.version);
+        let next = execute_trip(&fixture, &paths, "next", &action).unwrap();
+        if missing {
+            fixture.execute_batch(
+                "UPDATE audit_events SET event_code='missing' WHERE operation_id='next'
+                   AND event_code='trip.setup.prior_binding'",
+            );
+        } else {
+            fixture.execute_batch("UPDATE trip_project_state SET overlay_hash='stale'");
+        }
+        let result =
+            execute_trip(&fixture, &paths, "cancel-next", &cancel_setup_action(&next)).unwrap();
+        assert_eq!(result.detail["readiness"], "needs_upgrade_review");
+        assert_eq!(result.detail["restored_setup_operation_id"], active);
+        assert!(agenticjira::trip::require_project_ready(&fixture.connection(), &project).is_err());
+        fixture.assert_scalar(
+            "SELECT COUNT(*) FROM trip_config_revisions WHERE state='activated'",
+            1,
+        );
+    }
 }
 
 #[test]

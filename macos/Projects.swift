@@ -31,7 +31,8 @@ private extension J {
         return current - 1 == version.number
     }
     func selection(_ role: String) -> J {
-        self["selected_profiles"].items.first { $0["role"].text == role && $0["selection_state"] == "selected" } ?? .null
+        let matches = self["selected_profiles"].items.filter { $0["role"].text == role && $0["selection_state"] == "selected" }
+        return matches.count == 1 ? matches[0] : .null
     }
     func receipt(_ role: String) -> J {
         let selected = selection(role), profile = selected["profile"]
@@ -64,12 +65,15 @@ private struct ProjectContext {
     let model: DesktopModel
     let state, project, setup, target: J
     let identity: DesktopIdentity?
+    let taskID, sessionID: String
     let ambiguous: Bool
 
     init(_ model: DesktopModel) {
         self.model = model
         state = model.state
         identity = model.identity
+        taskID = model.taskID
+        sessionID = model.sessionID
         target = model.target
         let selected = model.project
         project = selected
@@ -90,23 +94,17 @@ private struct ProjectContext {
         trip["setup_storage"] == "application" && !trip["bundled_version"].text.isEmpty
     }
     var setupID: J { setup["setup_operation_id"] }
-    var draftScope: [String] {
-        [identity?.instanceKey ?? "", state["incarnation"].text, project.id, project["repository_path"].text,
-         project["base_revision"].text, setupID.text, setup["state"].text, setup["proposal_hash"].text,
-         setup.selection("manager")["profile_hash"].text,
-         trip["setup_storage"].text, trip["bundled_version"].text,
-         trip["detected"]["observation_hash"].text, setup["agents_file"]["sha256"].text]
-    }
     var tasks: [J] { state["tasks"].items.filter { $0["project_id"].text == project.id } }
     var execution: J {
-        state["workflow_execution"].items.first { $0["project_id"].text == project.id } ?? .null
+        let rows = state["workflow_execution"].items.filter { $0["project_id"].text == project.id }
+        return rows.count == 1 ? rows[0] : .null
     }
     var selectedDraft: J {
         let ticket = model.task
         return ticket["lifecycle"] == "backlog" && ticket["project_id"] == project["id"] ? ticket : .null
     }
     var projectLabel: String {
-        "\(project["display_name"].text) · \(project.id)\n\(project["repository_path"].text)\nProject version \(project["version"].number ?? 0)"
+        "\(project["display_name"].text)\n\(project["repository_path"].text)"
     }
     var detectedKind: String {
         let kind = trip["detected"]["kind"].text
@@ -115,18 +113,35 @@ private struct ProjectContext {
     var inspected: Bool {
         !detectedKind.isEmpty && detectedKind != "unknown" && trip["detected"]["observation_hash"].isDigest
     }
+    var mutationIssue: String? {
+        if model.readOnly || identity == nil || state.isNull { return "Reconnect to the service and refresh." }
+        if model.busy || model.confirmation != nil { return "Finish the current request first." }
+        if model.pending != nil { return "Check request status before making another change." }
+        if !model.storageAvailable { return "Check local storage and refresh before making changes." }
+        return nil
+    }
+
     func verifySelection() -> Bool {
         guard model.page == .projects, model.identity == identity, model.target == target,
-              model.projectID == project.id, model.state == state else {
+              model.projectID == project.id, model.state == state, model.taskID == taskID,
+              model.sessionID == sessionID, !model.readOnly, !state.isNull,
+              state["incarnation"].text == identity?.incarnation else {
             model.showError(DesktopError.stale.localizedDescription)
             return false
         }
         return true
     }
 
+    func ready() -> Bool {
+        guard verifySelection() else { return false }
+        if let issue = mutationIssue { model.showError(issue); return false }
+        return model.flushForms()
+    }
+
     func send(_ request: J, _ title: String, _ detail: String, operation: Bool = false,
+              form: DesktopForm? = nil, validate: ((J) -> Bool)? = nil,
               success: ((J) -> Void)? = nil) {
-        guard verifySelection() else { return }
+        guard ready(), request["kind"] == "add_project" || !project.isNull else { return }
         var body = request
         let id = J.string(UUID().uuidString)
         if body["kind"] == "workflow" {
@@ -136,21 +151,30 @@ private struct ProjectContext {
         }
         let adding = body["kind"] == "add_project"
         let source = adding ? "" : "\n\n" + projectLabel
-        model.submit(operation ? "/api/operation" : "/api/command", body: body,
-                     confirm: title, detail: detail + source, onSuccess: success)
+        let path = operation ? "/api/operation" : "/api/command"
+        if let form {
+            model.submitForm(form, path: path, body: body, confirm: title, detail: detail + source,
+                             validate: validate, onSuccess: success)
+        } else {
+            model.submit(path, body: body, confirm: title, detail: detail + source,
+                         validate: validate, onSuccess: success)
+        }
     }
 
     func sendProbe(_ request: J, _ title: String, _ detail: String, profile: J, expectedVersion: String = "",
                    stillSelected: @escaping () -> Bool = { true },
-                   success: ((J) -> Void)? = nil) {
-        guard verifySelection() else { return }
+                   validate: ((J) -> Bool)? = nil) {
+        guard ready(), !ambiguous else { return }
         preflightTripProbe(profile, model: model, expectedVersion: expectedVersion) {
             guard stillSelected() else { return }
-            send(request, title, detail, operation: true, success: success)
+            send(request, title, detail, operation: true, validate: { reply in
+                reply["result"]["launch"]["provider"] == profile["provider"] && validate?(reply) != false
+            })
         }
     }
 
-    func configure(_ request: J, _ title: String, _ detail: String, success: ((J) -> Void)? = nil) {
+    func configure(_ request: J, _ title: String, _ detail: String, form: DesktopForm? = nil,
+                   success: ((J) -> Void)? = nil) {
         var body = request
         body["project_id"] = project["id"]
         body["expected_version"] = project["version"]
@@ -164,26 +188,23 @@ private struct ProjectContext {
             model.showError(DesktopError.invalid.localizedDescription)
             return
         }
-        send(body, title, detail) { reply in
+        send(body, title, detail, form: form, validate: { reply in
             let result = reply["result"]
-            guard result["entity_kind"] == "project", result["entity_id"] == project["id"],
-                  result["state"] == expected, result.advances(project["version"]) else {
-                model.showError("The project change was not confirmed. Review the refreshed settings before continuing.")
-                return
-            }
-            success?(reply)
-        }
+            return result["entity_kind"] == "project" && result["entity_id"] == project["id"] &&
+                result["state"] == expected && result.advances(project["version"])
+        }, success: success)
     }
 
-    func setupAction(_ request: J, _ title: String, _ detail: String, success: ((J) -> Void)? = nil) {
-        guard !ambiguous || request["action"] == "inspect_project" else {
+    func setupAction(_ request: J, _ title: String, _ detail: String, form: DesktopForm? = nil,
+                     validate: ((J) -> Bool)? = nil, success: ((J) -> Void)? = nil) {
+        guard !ambiguous, request["setup_operation_id"].isNull || request["setup_operation_id"] == setupID,
+              request["project_id"].isNull || request["project_id"] == project["id"] else {
             model.showError(DesktopError.stale.localizedDescription)
             return
         }
         var body = request
         body["kind"] = "trip"
-        let source = setupID.isNull ? "" : "\n\nSelected setup \(setupID.text)"
-        send(body, title, detail + source, success: success)
+        send(body, title, detail, form: form, validate: validate, success: success)
     }
 
     func sessionLink(_ session: J) -> some View {
@@ -194,9 +215,10 @@ private struct ProjectContext {
                 model.showError(DesktopError.stale.localizedDescription)
                 return
             }
+            model.navigate(.sessions)
+            guard model.page == .sessions else { return }
             model.taskID = ""
             model.sessionID = session.id
-            model.navigate(.sessions)
         }
         .disabled(session.id.isEmpty)
         .accessibilityLabel("Open \(session["role"].text.roleTitle) session \(session.id) in Sessions")
@@ -209,7 +231,7 @@ private struct ProjectFolder {
     var problem: String?
 
     static func check(_ input: String) -> Self {
-        guard input.hasPrefix("/") else {
+        guard input.hasPrefix("/"), !input.contains("\0") else {
             return Self(input: input, problem: "Choose a folder or paste its full path, starting with /.")
         }
         let url = URL(fileURLWithPath: input, isDirectory: true).resolvingSymlinksInPath()
@@ -221,8 +243,13 @@ private struct ProjectFolder {
         guard files.isReadableFile(atPath: url.path) else {
             return Self(input: input, problem: "LLMRelay can’t read this folder. Check access in Finder.")
         }
-        guard files.fileExists(atPath: url.appendingPathComponent(".git").path) else {
+        let marker = url.appendingPathComponent(".git")
+        guard files.fileExists(atPath: marker.path, isDirectory: &directory) else {
             return Self(input: input, problem: "Choose the top-level project folder that contains .git.")
+        }
+        let head = marker.appendingPathComponent("HEAD")
+        guard files.isReadableFile(atPath: directory.boolValue ? head.path : marker.path) else {
+            return Self(input: input, problem: "Git information is missing or unreadable. Check the folder and its permissions.")
         }
         return Self(input: input, path: url.path)
     }
@@ -231,143 +258,212 @@ private struct ProjectFolder {
 @MainActor
 struct ProjectsView: View {
     @ObservedObject var model: DesktopModel
-    @State private var adding = false
+    @State private var request: UUID?
+    @State private var registrationEdits = UUID()
+    @State private var showSheet = false
+    @State private var review: ProjectContext?
     @State private var name = ""
     @State private var path = ""
     @State private var folder: ProjectFolder?
     @State private var automaticName = ""
     @State private var search = ""
     @State private var addedID = ""
+    @State private var originalProject = ""
+    @State private var originalTarget: J = .null
 
     init(model: DesktopModel) {
         self.model = model
-        _adding = State(initialValue: !model.state.isNull && model.state["projects"].items.isEmpty)
     }
 
     var body: some View {
         let context = ProjectContext(model)
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack {
-                    if !adding && addedID.isEmpty {
-                        Button("Add project…") {
-                            guard model.canDiscardEdits() else { return }
-                            adding = true
-                        }.disabled(model.state.isNull)
+        VStack(alignment: .leading, spacing: 10) {
+            if model.state.isNull {
+                Text("Connect to the service to load projects.")
+                Button("Retry") { model.refresh() }
+            } else if let request {
+                if !addedID.isEmpty {
+                    Text("Project added. Loading \(name.trimmed)…").font(.headline)
+                    Text(verbatim: folder?.path ?? path).textSelection(.enabled)
+                    Button("Refresh projects") { model.refresh() }.disabled(model.refreshing)
+                    Button("Close") { model.finishAddingProject(request, created: true) }
+                } else if !showSheet {
+                    Text(model.busy ? "Adding \(name.trimmed)…" : "Review \(name.trimmed)").font(.headline)
+                    Text(verbatim: folder?.path ?? path).textSelection(.enabled)
+                    if model.pending != nil {
+                        Text("Check request status and the project list before trying again.")
+                    } else if !model.busy && model.confirmation == nil {
+                        Button("Continue adding project…") { showSheet = true }.desktopAction(.primary)
                     }
-                    Spacer()
-                    Button("Refresh projects") { model.refresh() }
+                    Button("Cancel") { cancel(request) }.disabled(model.busy)
                 }
-                if model.state.isNull {
-                    Text("Refresh the service to load projects.")
-                } else if !addedID.isEmpty {
-                    Text("Project added. Loading setup…")
-                } else if adding {
-                    registration(context)
-                } else if context.project.isNull {
-                    projectList(context)
-                } else {
-                    ProjectDetails(context: context)
-                        .id([model.state["incarnation"].text, context.project.id, model.target["kind"].text])
-                }
-            }
-            .textFieldStyle(.roundedBorder)
-            .frame(maxWidth: .infinity, alignment: .leading).padding(18)
-        }
-        .onChange(of: model.projectID) { _ in
-            addedID = ""
-            if adding { closeRegistration() }
-        }
-        .onChange(of: model.target) { _ in
-            if adding { closeRegistration() }
-        }
-        .onChange(of: model.state["projects"]) { projects in
-            if !addedID.isEmpty, projects.items.contains(where: { $0.id == addedID }) {
-                model.projectID = addedID
-                addedID = ""
+            } else if context.project.isNull {
+                ScrollView { projectList(context) }
+            } else {
+                ProjectDetails(context: context)
+                    .id([model.state["incarnation"].text, context.project.id, model.target["kind"].text, model.taskID])
             }
         }
+        .textFieldStyle(.roundedBorder)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding(16)
+        .onAppear { present(model.addProjectRequest) }
+        .onChange(of: model.addProjectRequest) { present($0) }
+        .onChange(of: model.state["projects"]) { _ in selectAddedProject() }
+        .onChange(of: model.refreshing) { if !$0 { selectAddedProject() } }
+        .onChange(of: addedID) { _ in selectAddedProject() }
+        .onChange(of: model.projectID) { _ in selectionChanged() }
+        .onChange(of: model.target) { _ in selectionChanged() }
+        .sheet(isPresented: $showSheet, onDismiss: reviewRegistration) {
+            if let request {
+                registration(ProjectContext(model), request: request)
+                    .frame(minWidth: 460, idealWidth: 540, maxWidth: 680)
+                    .padding(20).interactiveDismissDisabled()
+            }
+        }
+        .onChange(of: request != nil && addedID.isEmpty && (!path.isEmpty || !name.isEmpty)) {
+            model.trackEdits(registrationEdits, name: "new project", dirty: $0)
+        }
+        .onDisappear { clearRegistrationEdits() }
     }
 
-    private func closeRegistration() {
-        adding = false
+    private func clearRegistrationEdits() {
+        model.trackEdits(registrationEdits, name: "new project", dirty: false)
+    }
+
+    private func present(_ id: UUID?) {
+        guard request != id else { return }
+        request = id
+        originalProject = model.projectID
+        originalTarget = model.target
+        review = nil
         name = ""
         path = ""
         folder = nil
         automaticName = ""
+        addedID = ""
+        showSheet = id != nil
     }
 
-    private func registration(_ context: ProjectContext) -> some View {
-        let input = path.trimmed
+    private func selectionChanged() {
+        guard let request, model.projectID != originalProject || model.target != originalTarget else { return }
+        // A newer explicit selection owns navigation, even if registration just completed.
+        model.finishAddingProject(request, created: true)
+    }
+
+    private func cancel(_ request: UUID) {
+        guard model.addProjectRequest == request, model.canDiscardEdits() else { return }
+        clearRegistrationEdits()
+        showSheet = false
+        model.finishAddingProject(request, created: false)
+    }
+
+    private func selectAddedProject() {
+        guard let request, request == model.addProjectRequest, !addedID.isEmpty, !model.busy, !model.readOnly,
+              model.projectID == originalProject, model.target == originalTarget,
+              let row = model.state["projects"].items.first(where: { $0.id == addedID }) else { return }
+        guard row["repository_path"].text == folder?.path, row["display_name"].text == name.trimmed else {
+            model.showError("The new project’s name or folder changed. Close this view and check Project settings.")
+            return
+        }
+        clearRegistrationEdits()
+        model.finishAddingProject(request, created: true)
+        model.openOverview(.projects, revision: model.state["revision"].text, project: row.id)
+    }
+
+    private func registration(_ context: ProjectContext, request: UUID) -> some View {
+        let input = path
         let checked = folder?.input == input ? folder : nil
         let duplicate = (checked?.path).flatMap { canonical in
             context.state["projects"].items.first { $0["repository_path"].text == canonical }
         }
-        return GroupBox("Add a project") {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Choose a local Git project with at least one commit and no submodules.")
-                HStack {
-                    TextField("Project folder", text: $path)
-                    Button("Choose folder…") {
-                        let panel = NSOpenPanel()
-                        panel.canChooseFiles = false
-                        panel.canChooseDirectories = true
-                        panel.canCreateDirectories = false
-                        panel.prompt = "Choose project"
-                        guard let window = NSApp.keyWindow else { return }
-                        panel.beginSheetModal(for: window) { response in
-                            guard response == .OK, let folder = panel.url else { return }
-                            path = folder.path
-                        }
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("Add project").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+            Text("Choose a local Git project with at least one commit and no submodules.")
+            HStack {
+                TextField("Project folder", text: $path)
+                Button("Choose folder…") {
+                    let panel = NSOpenPanel()
+                    panel.canChooseFiles = false
+                    panel.canChooseDirectories = true
+                    panel.canCreateDirectories = false
+                    panel.prompt = "Choose project"
+                    guard let window = NSApp.keyWindow else { return }
+                    panel.beginSheetModal(for: window) { response in
+                        guard response == .OK, let folder = panel.url, request == model.addProjectRequest else { return }
+                        path = folder.path
                     }
                 }
-                .task(id: input) {
-                    guard !input.isEmpty else { folder = nil; return }
-                    let result = await Task.detached { ProjectFolder.check(input) }.value
-                    guard !Task.isCancelled, path.trimmed == input else { return }
-                    folder = result
-                    if let canonical = result.path, name.trimmed.isEmpty || name == automaticName {
-                        automaticName = (canonical as NSString).lastPathComponent
-                        name = automaticName
-                    }
+            }
+            .task(id: input) {
+                guard !input.isEmpty else { folder = nil; return }
+                let result = await Task.detached { ProjectFolder.check(input) }.value
+                guard !Task.isCancelled, path == input, request == model.addProjectRequest else { return }
+                folder = result
+                if let canonical = result.path, name.trimmed.isEmpty || name == automaticName {
+                    automaticName = (canonical as NSString).lastPathComponent
+                    name = automaticName
                 }
+            }
+            if let canonical = checked?.path {
+                Text(verbatim: canonical).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            } else if let problem = checked?.problem {
+                Text(verbatim: problem).foregroundColor(.orange)
+            } else if !input.isEmpty {
+                Text("Checking folder…")
+            }
+            if let duplicate {
+                Text("Already added as \(duplicate["display_name"].text). Choose another folder or open this project.")
+            } else {
+                TextField("Project name", text: $name)
+                Text("Automatic start stays off. Adding a project won’t start an agent or edit files.")
+                if checked?.path != nil && name.trimmed.isEmpty { Text("Enter a project name.") }
+            }
+            if let issue = context.mutationIssue { Text(issue).foregroundColor(.secondary) }
+            Divider()
+            HStack {
+                Button("Cancel") { cancel(request) }.keyboardShortcut(.cancelAction)
+                Spacer()
                 if let duplicate {
-                    Text("Already added as \(duplicate["display_name"].text).")
-                    Button("Open \(duplicate["display_name"].text)") {
-                        guard model.canDiscardEdits(), context.verifySelection() else { return }
-                        closeRegistration()
-                        model.projectID = duplicate.id
-                    }
+                    Button("Open project") {
+                        guard request == model.addProjectRequest, context.verifySelection(),
+                              duplicate["repository_path"].text == checked?.path else { return }
+                        showSheet = false
+                        clearRegistrationEdits()
+                        path = ""
+                        name = ""
+                        model.finishAddingProject(request, created: true)
+                        model.openOverview(.projects, revision: context.state["revision"].text, project: duplicate.id)
+                    }.desktopAction(.primary)
                 } else {
-                    if let problem = checked?.problem { Text(verbatim: problem).foregroundColor(.orange) }
-                    TextField("Project name", text: $name)
-                    Text("Automatic start is off. You can draft tickets before you set up an agent.")
-                    if checked?.path != nil && name.trimmed.isEmpty { Text("Enter a project name.") }
-                    Button("Add project") {
-                        if let path = checked?.path { register(context, path: path) }
-                    }.disabled(checked?.path == nil || name.trimmed.isEmpty)
+                    Button("Review project…") {
+                        guard request == model.addProjectRequest, checked?.path != nil, !name.trimmed.isEmpty,
+                              context.ready() else { return }
+                        review = context
+                        showSheet = false
+                    }.desktopAction(.primary).disabled(checked?.path == nil || name.trimmed.isEmpty || context.mutationIssue != nil)
                 }
-                Button("Cancel") {
-                    if model.canDiscardEdits() { closeRegistration() }
-                }
-            }.padding(6)
-        }
-        .protectEdits(model, name: "new project", when: !input.isEmpty || !name.isEmpty)
+            }
+        }.textFieldStyle(.roundedBorder)
     }
 
-    private func register(_ context: ProjectContext, path: String) {
+    // The shell owns the confirmation sheet. Present it only after the folder sheet closes.
+    private func reviewRegistration() {
+        guard let context = review else { return }
+        review = nil
+        guard let request, request == model.addProjectRequest, folder?.input == path,
+              let canonical = folder?.path, !name.trimmed.isEmpty, context.ready(),
+              !context.state["projects"].items.contains(where: { $0["repository_path"].text == canonical })
+        else { return }
         let label = name.trimmed
-        context.send(["kind": "add_project", "display_name": .string(label), "path": .string(path)],
-                     "Add project", "\(label)\n\(path)\n\nUse the current Git commit. This won’t start an agent or change project files.") { reply in
+        context.send(["kind": "add_project", "display_name": .string(label), "path": .string(canonical)],
+                     "Add project", "\(label)\n\(canonical)\n\nRegister the current commit. Automatic start stays off. No agent starts or project files change.",
+                     validate: { reply in
             let result = reply["result"]
-            guard result["entity_kind"] == "project", result["state"] == "created", result["version"] == 1,
-                  !context.state["projects"].items.contains(where: { $0["id"] == result["entity_id"] }),
-                  !result["entity_id"].text.isEmpty else {
-                model.showError("Check the refreshed list before adding this project again.")
-                return
-            }
-            addedID = result["entity_id"].text
-            closeRegistration()
+            return result["entity_kind"] == "project" && result["state"] == "created" && result["version"] == 1 &&
+                !result["entity_id"].text.isEmpty && !context.state["projects"].items.contains { $0["id"] == result["entity_id"] }
+        }) { reply in
+            guard model.addProjectRequest == request else { return }
+            addedID = reply["result"]["entity_id"].text
         }
     }
 
@@ -378,19 +474,19 @@ struct ProjectsView: View {
                 $0["repository_path"].text.localizedCaseInsensitiveContains(search)
         }
         if projects.isEmpty {
-            if !adding { Text("No repositories registered. Choose Add project to begin.") }
+            Text("No projects yet. Choose Add project in the sidebar to begin.")
         } else {
             TextField("Find a project by name or folder", text: $search)
             if rows.isEmpty { Text("No matching projects.") }
             ForEach(rows, id: \.id) { row in
                 Button {
                     guard context.verifySelection() else { return }
-                    model.projectID = row.id
+                    model.openOverview(.projects, revision: context.state["revision"].text, project: row.id)
                 } label: {
                     VStack(alignment: .leading) {
                         Text(verbatim: row["display_name"].text).font(.headline)
                         Text(verbatim: row["repository_path"].text)
-                        Text(row["queue_paused"].flag ? "Automatic start off" : "Automatic start on")
+                        Text("TRIP · \(row["trip"]["readiness"].text.words) · \(row["queue_paused"].flag ? "Automatic start off" : "Automatic start on")")
                             .foregroundColor(.secondary)
                     }
                 }.buttonStyle(.plain)
@@ -407,121 +503,117 @@ private struct ProjectDetails: View {
     private var project: J { context.project }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text(verbatim: project["display_name"].text).font(.title2.bold())
+                Text(verbatim: project["display_name"].text).font(.title2.bold()).accessibilityAddTraits(.isHeader)
                 Spacer()
                 Text(project["queue_paused"].flag ? "Automatic start off" : "Automatic start on")
-                Button(context.selectedDraft.isNull ? "Manage tickets" : "Return to ticket") { context.model.navigate(.tickets) }
+                Menu("More") {
+                    Picker("Project section", selection: context.model.guardedSelection($panel)) {
+                        ForEach(["Setup", "Repository & defaults", "Checks & legacy suites", "Worktrees"], id: \.self) { label in
+                            Text(label).tag(label)
+                        }
+                    }
+                    Button("Refresh project") { context.model.refresh() }
+                    Button("Diagnostics") { context.model.navigate(.diagnostics) }
+                }.fixedSize()
             }
             Text(verbatim: project["repository_path"].text).textSelection(.enabled)
-            Picker("Project section", selection: context.model.guardedSelection($panel)) {
-                ForEach(["Setup", "Repository & defaults", "Check suites", "Worktrees"], id: \.self) { label in
-                    Text(label).tag(label)
+            if let issue = context.mutationIssue { Text(issue).foregroundColor(.secondary) }
+            Divider()
+            if panel == "Setup" {
+                ProjectGuide(context: context)
+            } else {
+                HStack {
+                    Button("Back to Setup") { context.model.guardedSelection($panel).wrappedValue = "Setup" }
+                        .desktopAction(.navigation)
+                    Text(panel).font(.headline)
                 }
-            }.pickerStyle(.segmented)
-            switch panel {
-            case "Repository & defaults":
-                RepositorySettings(context: context).id(project["version"].number)
-            case "Check suites":
-                ProjectSuites(context: context)
-            case "Worktrees":
-                ProjectWorktrees(context: context)
-            default:
-                ProjectGuide(context: context).id(context.selectedDraft.id)
+                ScrollView {
+                    switch panel {
+                    case "Repository & defaults":
+                        RepositorySettings(context: context)
+                    case "Checks & legacy suites":
+                        ProjectSuites(context: context)
+                    default:
+                        ProjectWorktrees(context: context)
+                    }
+                }
             }
         }
     }
 }
 
 @MainActor
-private struct ProjectGuide: View {
+private struct ProjectDrafts: View {
     let context: ProjectContext
-    @State private var family: String
-
-    init(context: ProjectContext) {
-        self.context = context
-        let ticket = context.selectedDraft
-        let family = ticket.isNull ? context.execution["default_family"] : ticket["workflow"]["family"]
-        let team = context.target["kind"] == "project_setup" || family != "single_agent"
-        _family = State(initialValue: team ? "trip" : "single_agent")
-    }
+    let kind: DesktopFormKind
+    let resume: (DesktopForm, J) -> Void
 
     var body: some View {
-        let current = context.execution["default_family"].text
-        let single = family == "single_agent"
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("Project added", systemImage: "checkmark.circle.fill").foregroundColor(.green)
-                Spacer()
-                Button("New ticket") { context.model.newTicket() }
-            }
-            Text(context.project["queue_paused"].flag ?
-                 "Automatic start is off. You can save a draft now. Turn it on in Tickets when you’re ready for queued work to start." :
-                 "Automatic start is on. Eligible queued tickets can start and use quota. New drafts stay paused.")
-                .foregroundColor(.secondary)
-            Text("How do you want to work?").font(.title3.bold())
-            Picker("Workflow to set up", selection: $family) {
-                Text("Single agent").tag("single_agent")
-                Text("Team with separate reviews (TRIP)").tag("trip")
-            }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 520)
-            Text(single ? "One agent makes changes in a separate copy. You review the result." :
-                 "Six roles plan, make and review changes. You approve the plan and decide when editing can start.")
-            if !current.isEmpty {
-                HStack {
-                    Text("New tickets use \(current == "trip" ? "TRIP" : current.words.capitalized) by default.")
-                    if current != family {
-                        Button("Make \(single ? "Single agent" : "TRIP") the default…") {
-                            context.saveDefault(family)
-                        }.disabled(context.execution["default_version"].number == nil)
+        let model = context.model
+        let forms = model.forms(kind)
+        if !forms.isEmpty {
+            DisclosureGroup("Local drafts · \(forms.count)") {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(forms) { form in
+                        let fields = form.fields
+                        let title = fields["family"] == "trip" ? "TRIP" : fields["family"].text.words
+                        let label = fields["name"].text.isEmpty ? title : fields["name"].text
+                        HStack {
+                            Text(verbatim: label.isEmpty ? "Untitled check suite" : label).font(.headline)
+                            if !fields["manager"].isNull {
+                                Text(verbatim: "Manager · " + fields["manager"].profileLabel).foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Button("Resume") {
+                                guard context.verifySelection(),
+                                      let current = model.forms(kind).first(where: { $0.id == form.id && $0.scope == form.scope }),
+                                      let values = model.resumeForm(current) else { return }
+                                resume(current, values)
+                            }.disabled(model.formStatus(form) != .saved || !model.formsAvailable)
+                            Button("Discard…", role: .destructive) { _ = model.discardForm(form) }
+                                .desktopAction(.destructive).disabled(model.pending?.formID == form.id)
+                        }
+                        DesktopFormNotice(model: model, form: form)
+                        DisclosureGroup("Saved text") {
+                            Text(verbatim: draftText(fields)).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     }
-                }
-            }
-            Divider()
-            if single {
-                singleAgent
-            } else if context.ambiguous {
-                Text("The current setup could not be identified. Refresh and check Diagnostics before continuing.")
-                Button("Open Diagnostics") { context.model.navigate(.diagnostics) }
-            } else {
-                TripSetup(context: context).id(context.draftScope)
+                }.padding(6)
             }
         }
     }
 
-    private var singleAgent: some View {
-        let execution = context.execution
-        let config = execution["configurations"].items.first
-        let profiles = execution["profiles"].items.compactMap { profile -> String? in
-            let writer = profile["current_revision"]
-            guard writer["purpose"] == "workspace_writer", writer["authority"] == "workspace_write",
-                  writer["session_contract"] == "retained", !writer.id.isEmpty else { return nil }
-            return writer.id
-        }
-        let verified = execution["admissions"].items.contains {
-            $0["state"] == "activated" && $0["execution_config_revision_id"].text == config?.id &&
-                profiles.contains($0["profile_revision_id"].text)
-        }
-        return VStack(alignment: .leading, spacing: 8) {
-            Text("Single agent setup").font(.headline)
-            Label("Choose project instructions and checks", systemImage: config == nil ? "circle" : "checkmark.circle.fill")
-            Label("Save a writer profile", systemImage: profiles.isEmpty ? "circle" : "checkmark.circle.fill")
-            Label("Test and activate the writer", systemImage: verified ? "checkmark.circle.fill" : "circle")
-            Text("Use Providers for these steps. Sign in through the provider’s own CLI. A writer test uses account quota. The service checks eligibility again before work starts.")
-            Button("Set up Single agent in Providers") { context.model.navigate(.providers) }
-            Text("This workflow leaves your project’s TRIP setup alone.").foregroundColor(.secondary)
-        }
+    private func draftText(_ fields: J) -> String {
+        fields.fields.keys.sorted().map { key in
+            let value = fields[key]
+            switch value {
+            case .object where key == "manager": return "Manager · " + value.profileLabel
+            case .object:
+                return value.fields.keys.sorted().map { name in
+                    let text = key == "profiles" ? value[name].profileLabel : value[name].text
+                    return "\(key.words) · \(name)\n\(text)"
+                }.joined(separator: "\n")
+            case .array: return key.words + "\n" + value.lines
+            case .bool(let enabled): return enabled ? "Enabled" : "Disabled"
+            default: return "\(key.words) · \(value.text)"
+            }
+        }.joined(separator: "\n")
     }
 }
 
 @MainActor
 private struct RepositorySettings: View {
     let context: ProjectContext
+    @State private var original: J
     @State private var path: String
     @State private var reminders: Bool
 
     init(context: ProjectContext) {
         self.context = context
+        _original = State(initialValue: context.project)
         _path = State(initialValue: context.project["repository_path"].text)
         _reminders = State(initialValue: context.project["settings"]["role_report_reminders"].flag)
     }
@@ -536,34 +628,50 @@ private struct RepositorySettings: View {
             let attempt = $0["active_attempt"]
             return !attempt.isNull && !["done", "cancelled", "failed", "reworked"].contains(attempt["status"].text)
         }
+        let changed = original["version"] != project["version"]
         VStack(alignment: .leading, spacing: 10) {
+            if changed {
+                Text("Project settings changed. Review your edits before reloading.")
+                Button("Reload settings") {
+                    guard context.model.canDiscardEdits() else { return }
+                    original = project
+                    path = project["repository_path"].text
+                    reminders = project["settings"]["role_report_reminders"].flag
+                }
+            }
             DisclosureGroup("Registered commit and repository details") {
                 Text("Registered commit \(project["base_revision"].text)\nPhysical repository \(project["repository_identity"].text)")
                     .textSelection(.enabled)
             }
             TextField("Absolute repository folder", text: $path)
-            Text(active ? "Wait for active attempts to finish before relinking." :
-                "Relink the same physical repository after moving it or committing changes. New tasks start from its current commit.")
+            Text(active ? "Wait for active runs to finish before relinking." :
+                "Relink the same project after moving it or committing changes. New tickets start from its current commit.")
             Button("Validate and relink") {
                 context.configure(["kind": "relink_project", "path": .string(path.trimmed)],
-                                  "Validate and relink", "Use the current commit in \(path.trimmed) for new tasks.\nRegistered identity \(project["repository_identity"].text)")
-            }.disabled(active || !path.trimmed.hasPrefix("/"))
+                                  "Validate and relink", "Use the current commit in \(path.trimmed) for new tickets.") { _ in
+                    original["repository_path"] = .string(path)
+                }
+            }.disabled(changed || active || !path.trimmed.hasPrefix("/") || context.mutationIssue != nil)
             Divider()
             if !context.execution.isNull {
-                WorkflowDefault(context: context, execution: context.execution).id(context.execution["default_version"].number)
+                WorkflowDefault(context: context, execution: context.execution)
             } else {
                 Text("The default workflow is unavailable. Refresh project settings.")
             }
-            Button("Configure Single agent in Providers") { context.model.navigate(.providers) }
+            Button("Configure Single agent in Providers") { context.model.openProviders(.writers) }
             Toggle("Remind agents to submit reports", isOn: $reminders)
             Text("Reminders can spend provider quota. Each eligible generation has two reservations across all resumes. Final verification is excluded. Turning reminders off cannot recall sent prompts or reset the allowance.")
             Button("Save report reminders") {
                 var settings = project["settings"]
                 settings["role_report_reminders"] = .bool(reminders)
                 context.configure(["kind": "update_project_settings", "settings": settings], "Save report reminders",
-                                  reminders ? "Allow up to two reminder reservations per eligible agent generation." : "Stop future report reminders.")
-            }.disabled(!validSettings || reminders == project["settings"]["role_report_reminders"].flag)
+                                  reminders ? "Allow up to two reminder reservations per eligible agent generation. Each can use quota." : "Stop future report reminders.") { _ in
+                    original["settings"]["role_report_reminders"] = .bool(reminders)
+                }
+            }.disabled(changed || !validSettings || reminders == project["settings"]["role_report_reminders"].flag || context.mutationIssue != nil)
         }
+        .protectEdits(context.model, name: "repository settings", when:
+            path != original["repository_path"].text || reminders != original["settings"]["role_report_reminders"].flag)
     }
 }
 
@@ -572,45 +680,68 @@ private struct WorkflowDefault: View {
     let context: ProjectContext
     let execution: J
     @State private var family = ""
+    @State private var form: DesktopForm?
 
     var body: some View {
         let current = execution["default_family"].text
         let preset = execution["default_preset"].text
         let retired = current == "single_agent" && !["", "single_agent"].contains(preset)
         VStack(alignment: .leading, spacing: 8) {
-            Text("Default workflow for new tasks").font(.headline)
+            Text("Default workflow for new tickets").font(.headline)
             if retired {
                 Text("The saved \(preset.words) preset is retired. Choose a supported workflow to replace it.")
             } else {
                 Text("Current default · \(current == "trip" ? "TRIP" : current.words.capitalized)")
             }
-            Picker("New default", selection: $family) {
-                Text("Choose workflow").tag("")
+            Picker("New default", selection: Binding(get: { family }, set: { value in
+                guard !value.isEmpty, context.verifySelection(), context.model.formsAvailable,
+                      let record = form ?? context.model.makeForm(.setup) else { return }
+                form = record
+                family = value
+                context.model.saveForm(record, fields: ["family": .string(value)])
+            })) {
+                Text("Choose workflow").tag("").disabled(true)
                 Text("TRIP").tag("trip")
                 Text("Single agent · Build with one agent").tag("single_agent")
+            }.disabled(!context.model.formsAvailable || form.map { !context.editable($0) } == true)
+            if let form {
+                DesktopFormNotice(model: context.model, form: form)
+                Button("Discard draft…", role: .destructive) {
+                    if context.model.discardForm(form) { self.form = nil; family = "" }
+                }
             }
             Button("Save default workflow") {
-                context.saveDefault(family)
-            }.disabled(family.isEmpty || (!retired && current == family) || execution["default_version"].number == nil)
+                guard let form else { return }
+                context.saveDefault(family, form: form) {
+                    self.form = nil
+                    family = ""
+                }
+            }.disabled(family.isEmpty || (!retired && current == family) || execution["default_version"].number == nil ||
+                       context.mutationIssue != nil || form.map { !context.editable($0) } != false)
         }
     }
 }
 
 private extension ProjectContext {
-    func saveDefault(_ family: String) {
+    func editable(_ form: DesktopForm) -> Bool {
+        switch model.formStatus(form) {
+        case .unsaved, .saving, .saved, .failed: return !model.busy && model.confirmation == nil && !model.readOnly
+        case .stale, .uncertain: return false
+        }
+    }
+
+    func saveDefault(_ family: String, form: DesktopForm, success: @escaping () -> Void) {
+        guard ["trip", "single_agent"].contains(family), execution["default_version"].number != nil,
+              model.forms(.setup).first(where: { $0.id == form.id })?.fields == ["family": .string(family)] else { return }
         let command: J = ["kind": "set_project_workflow_default", "project_id": project["id"],
                           "expected_version": execution["default_version"], "family": .string(family)]
         send(["kind": "workflow", "command": command], "Save default workflow",
              "Use \(family == "trip" ? "TRIP" : "Single agent") for new tickets. Existing tickets, recipes and schedules keep their workflow.",
-             operation: true) { response in
+             operation: true, form: form, validate: { response in
             let receipt = response["result"]
-            guard receipt["entity_kind"] == "project_workflow_default",
-                  receipt["entity_id"] == command["project_id"], receipt["state"] == command["family"],
-                  receipt.advances(command["expected_version"]) else {
-                model.showError("The default workflow change was not confirmed. Refresh and check the new default.")
-                return
-            }
-        }
+            return receipt["entity_kind"] == "project_workflow_default" && receipt["entity_id"] == command["project_id"] &&
+                receipt["state"] == command["family"] && receipt.advances(command["expected_version"])
+        }) { _ in success() }
     }
 }
 
@@ -624,8 +755,8 @@ private struct ProjectWorktrees: View {
             filter.isEmpty || $0["title"].text.localizedCaseInsensitiveContains(filter) || $0.id.localizedCaseInsensitiveContains(filter)
         }
         VStack(alignment: .leading, spacing: 12) {
-            Text("Choose the checkout and authorize Main access for each task in Tickets. Only one managed writer can own the repository at a time.")
-            TextField("Filter tasks by title or ID", text: $filter)
+            Text("Choose a checkout and allow main folder access in Tickets. Only one writer can use the project at a time.")
+            TextField("Filter tickets by title or ID", text: $filter)
             if tasks.isEmpty {
                 Text(filter.isEmpty ? "No tickets yet. Create a ticket to choose where the agent works." : "No tickets match this filter.")
             }
@@ -639,10 +770,9 @@ private struct ProjectWorktrees: View {
                     Text("Attempt \(attempt.id) · \(attempt["status"].text.words)\nBase \(attempt["base_revision"].text)").textSelection(.enabled)
                     reservations(task, attempt)
                 }
-                Button("Open task in Tickets") {
+                Button("Open ticket") {
                     guard context.verifySelection() else { return }
-                    context.model.taskID = task.id
-                    context.model.navigate(.tickets)
+                    context.model.openOverview(.tickets, revision: context.state["revision"].text, project: context.project.id, task: task.id)
                 }.accessibilityLabel("Open \(task["title"].text) in Tickets")
             }
         }
@@ -667,7 +797,7 @@ private struct ProjectWorktrees: View {
                 HStack {
                     Button("Inspect and retry reservation") { resolve(task, record, cancel: false) }
                     Button("Verify and cancel reservation", role: .destructive) { resolve(task, record, cancel: true) }
-                }
+                }.disabled(context.mutationIssue != nil)
             } else {
                 Text("The reservation no longer matches an available action. Refresh to review its status.")
             }
@@ -687,7 +817,8 @@ private struct ProjectWorktrees: View {
         context.send(["kind": kind, "task_id": task["id"], "attempt_id": record["attempt_id"],
                       "workspace_id": record["detail"]["workspace_id"], "expected_version": task["version"]],
                      cancel ? "Verify and cancel reservation" : "Inspect and retry reservation",
-                     "\(task["title"].text) · \(task.id)\nAttempt \(record["attempt_id"].text)\nWorkspace \(record["detail"]["workspace_id"].text)\n\(record["detail"]["worktree_path"].text)\nBase \(record["detail"]["base_revision"].text)\n\(effect)") { response in
+                     "\(task["title"].text) · \(task.id)\nAttempt \(record["attempt_id"].text)\nWorkspace \(record["detail"]["workspace_id"].text)\n\(record["detail"]["worktree_path"].text)\nBase \(record["detail"]["base_revision"].text)\n\(effect)",
+                     success: { response in
             let result = response["result"]
             let expected: J = cancel ? "workspace_reservation_cancelled" : "workspace_reservation_recovered"
             guard result["entity_kind"] == "workspace", result["entity_id"] == record["detail"]["workspace_id"],
@@ -700,14 +831,16 @@ private struct ProjectWorktrees: View {
             if result["detail"]["surviving_path_requires_explicit_cleanup"].flag {
                 context.model.showError("The reservation was cancelled. The worktree remains on disk for separate cleanup.")
             }
-        }
+        })
     }
 }
 
 @MainActor
 private struct ProjectSuites: View {
     let context: ProjectContext
-    @State private var editing: String?
+    @State private var editing: DesktopForm?
+    @State private var original: J = .null
+    @State private var draft = SuiteDraft(.null)
     private var suites: [J] { context.state["check_suites"].items.filter { $0["project_id"].text == context.project.id } }
 
     var body: some View {
@@ -717,7 +850,7 @@ private struct ProjectSuites: View {
         }
         VStack(alignment: .leading, spacing: 10) {
             Text("Active TRIP checks").font(.headline)
-            Text("Use a reviewed TRIP proposal to change these commands. The task manager selects applicable checks. Each run needs separate permission.")
+            Text("Change these commands in Setup. The Manager selects the checks. Each run needs separate permission.")
             if checks.isEmpty { Text("No TRIP checks are active. Missing required evidence can block completion.") }
             ForEach(checks, id: \.id) { check in
                 Text("\(check["check_key"].text) · \(check["category"].text) · \(check["enabled"].checked ? "Inherited" : "Disabled")")
@@ -738,124 +871,180 @@ private struct ProjectSuites: View {
         return VStack(alignment: .leading, spacing: 8) {
             Text("Advanced · Project check suites").font(.headline)
             Text("These older suites are separate. Change TRIP checks in Setup or Single agent checks in Providers. Saving a suite doesn’t run it.")
-            Button("Open Single agent checks in Providers") { context.model.navigate(.providers) }
+            Button("Open Single agent checks in Providers") { context.model.openProviders(.writers) }
+                .desktopAction(.navigation)
+            if editing == nil {
+                ProjectDrafts(context: context, kind: .checkSuite) { form, fields in
+                    let matches = suites.filter { $0["name"] == fields["name"] }
+                    guard matches.count <= 1 else {
+                        context.model.showError("Several suites match this name. Refresh and check the project.")
+                        return
+                    }
+                    // The local schema has no suite ID. A name match alone cannot authorize replacement.
+                    original = .null
+                    draft = SuiteDraft(fields)
+                    editing = form
+                }
+            }
+            if !context.model.formsAvailable { Text("Check local draft storage and refresh before editing.") }
             if suites.isEmpty { Text("No project check suites.") }
             ForEach(suites, id: \.id) { row in
                 HStack {
                     Text("\(row["name"].text) · \(row["enabled"].checked ? "Enabled" : "Disabled") · \(row["timeout_seconds"].number ?? 0)s")
                     Spacer()
-                    Button("Edit") { editing = row.id }.accessibilityLabel("Edit \(row["name"].text)")
+                    Button("Edit") { edit(row) }.disabled(!context.model.formsAvailable)
+                        .accessibilityLabel("Edit \(row["name"].text)")
                     Button("Remove", role: .destructive) {
                         context.configure(["kind": "remove_check_suite", "name": row["name"]], "Remove check suite",
                                           "\(row["name"].text) · \(row.id)\n\(row["executable"].text)\n\(row["arguments"].lines)")
-                    }.accessibilityLabel("Remove \(row["name"].text)")
+                    }.accessibilityLabel("Remove \(row["name"].text)").disabled(context.mutationIssue != nil)
                 }.disabled(held || editing != nil)
                 Text(verbatim: row["executable"].text).textSelection(.enabled)
             }
-            Button("New check suite") { editing = "" }.disabled(held || editing != nil)
+            Button("New check suite") { edit(.null) }.disabled(held || editing != nil || !context.model.formsAvailable)
             if let editing {
-                let existing = suites.first { $0.id == editing } ?? .null
-                SuiteForm(context: context, row: existing, names: suites.map { $0["name"].text }, held: held) {
+                if original.isNull, let match = suites.first(where: { $0["name"].text == draft.name }) {
+                    Text("A suite already has this name. Choose a different name or review an update to that suite.")
+                    Button("Edit existing \(draft.name)") { original = match }.disabled(!context.editable(editing))
+                }
+                SuiteForm(context: context, form: editing, row: original, names: suites.map { $0["name"].text },
+                          held: held, draft: Binding(get: { draft }, set: { value in
+                    guard context.editable(editing) else { return }
+                    draft = value
+                    context.model.saveForm(editing, fields: value.fields)
+                })) {
                     self.editing = nil
-                }.id(editing)
+                }.id(editing.id)
             }
-            if held { Text("The service blocks suite changes while the project owns an active attempt.").foregroundColor(.secondary) }
+            if held { Text("Wait for active work to finish before changing suites.").foregroundColor(.secondary) }
         }
+    }
+
+    private func edit(_ row: J) {
+        guard context.verifySelection(), context.model.formsAvailable,
+              let form = context.model.makeForm(.checkSuite) else { return }
+        original = row
+        draft = SuiteDraft(row)
+        editing = form
+        context.model.saveForm(form, fields: draft.fields)
+    }
+}
+
+private struct SuiteDraft {
+    var name, executable, position, timeout: String
+    var arguments: [String]
+    var enabled: Bool
+
+    init(_ row: J) {
+        name = row["name"].text
+        executable = row["executable"].text
+        arguments = row["arguments"].items.map(\.text)
+        position = row["position"].isNull ? "0" : row["position"].number.map { String($0) } ?? row["position"].text
+        timeout = row["timeout"].isNull ? String(row["timeout_seconds"].number ?? 900) : row["timeout"].text
+        enabled = row["enabled"].checked
+    }
+
+    var fields: J {
+        ["name": .string(name), "executable": .string(executable), "arguments": .array(arguments.map(J.string)),
+         "position": .string(position), "timeout": .string(timeout), "enabled": .bool(enabled)]
     }
 }
 
 @MainActor
 private struct SuiteForm: View {
     let context: ProjectContext
-    @State private var row: J
-    @State private var version: J
+    let form: DesktopForm
+    let row: J
     let names: [String]
     let held: Bool
+    @Binding var draft: SuiteDraft
     let close: () -> Void
-    @State private var name: String
-    @State private var executable: String
-    @State private var arguments: [String]
-    @State private var position: String
-    @State private var timeout: String
-    @State private var enabled: Bool
-
-    init(context: ProjectContext, row: J, names: [String], held: Bool, close: @escaping () -> Void) {
-        self.context = context
-        _row = State(initialValue: row)
-        _version = State(initialValue: context.project["version"])
-        self.names = names
-        self.held = held
-        self.close = close
-        _name = State(initialValue: row["name"].text)
-        _executable = State(initialValue: row["executable"].text)
-        _arguments = State(initialValue: row["arguments"].items.map(\.text))
-        _position = State(initialValue: String(row["position"].number ?? 0))
-        _timeout = State(initialValue: String(row["timeout_seconds"].number ?? 900))
-        _enabled = State(initialValue: row["enabled"].checked)
-    }
 
     private var issue: String? {
-        if version != context.project["version"] { return "This project changed. Copy any edits, cancel and reopen the suite." }
+        if !context.editable(form) { return "Review the local draft before continuing." }
         if held { return "Wait for active work to finish before saving." }
-        if name.trimmed.isEmpty || (row.isNull && names.contains(name)) { return "Enter a unique suite name." }
-        if !executable.hasPrefix("/") { return "Enter the absolute path to an executable." }
-        if Int64(position) == nil || !(1...3600).contains(Int(timeout) ?? 0) { return "Use a whole number for position and a timeout of 1 to 3600 seconds." }
-        if arguments.count > 64 || arguments.contains(where: { $0.utf8.count > 4096 }) { return "Use up to 64 arguments of 4096 bytes each." }
+        if draft.name.trimmed.isEmpty || (row.isNull && (names.contains(draft.name) || names.contains(draft.name.trimmed))) {
+            return "Enter a unique suite name."
+        }
+        if !row.isNull && row["name"].text != draft.name { return "Reopen the matching suite." }
+        if !draft.executable.hasPrefix("/") { return "Enter the absolute path to an executable." }
+        if Int64(draft.position) == nil || !(1...3600).contains(Int(draft.timeout) ?? 0) {
+            return "Use a whole number for position and a timeout of 1 to 3600 seconds."
+        }
+        if draft.arguments.count > 64 || draft.arguments.contains(where: { $0.utf8.count > 4096 }) {
+            return "Use up to 64 arguments of 4096 bytes each."
+        }
         return nil
-    }
-
-    private var changed: Bool {
-        name != row["name"].text || executable != row["executable"].text ||
-            arguments != row["arguments"].items.map(\.text) || position != String(row["position"].number ?? 0) ||
-            timeout != String(row["timeout_seconds"].number ?? 900) || enabled != row["enabled"].checked
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            TextField("Suite name", text: $name).disabled(!row.isNull)
-            TextField("Absolute executable path", text: $executable)
-            ForEach(arguments.indices, id: \.self) { index in
-                HStack {
-                    TextField("Argument \(index + 1)", text: Binding(
-                        get: { arguments.indices.contains(index) ? arguments[index] : "" },
-                        set: { if arguments.indices.contains(index) { arguments[index] = $0 } }
-                    ))
-                    Button("Remove argument") { if arguments.indices.contains(index) { arguments.remove(at: index) } }
-                        .accessibilityLabel("Remove argument \(index + 1)")
-                }
-            }
-            Button("Add argument") { arguments.append("") }.disabled(arguments.count >= 64)
-            HStack {
-                Text("Position")
-                TextField("Position", text: $position)
-                Text("Timeout in seconds")
-                TextField("Timeout in seconds", text: $timeout)
-                Toggle("Enabled", isOn: $enabled)
-            }
+            Text(row.isNull ? "New check suite" : "Update existing suite · \(row["name"].text)").font(.headline)
+            Text("These fields are saved locally. Keep passwords and tokens out of commands.")
+            DesktopFormNotice(model: context.model, form: form)
+            fields.disabled(!context.editable(form))
             if let issue { Text(issue).foregroundColor(.secondary) }
             HStack {
-                Button("Cancel") { if context.model.canDiscardEdits() { close() } }
-                Button("Save check suite") {
-                    guard let order = Int64(position), let seconds = Int64(timeout), issue == nil else { return }
-                    let args = arguments.enumerated().map { "Argument \($0.offset + 1) · \($0.element)" }.joined(separator: "\n")
-                    context.configure(["kind": "upsert_check_suite", "name": .string(name), "position": .int(order),
-                                       "executable": .string(executable), "arguments": .array(arguments.map(J.string)),
-                                       "timeout_seconds": .int(seconds), "enabled": .bool(enabled)],
-                                      "Save check suite",
-                                      "\(name) · \(enabled ? "Enabled" : "Disabled") · Position \(order) · \(seconds)s\n\(executable)\n\(args)") { _ in close() }
-                }.disabled(issue != nil)
+                Button("Discard…", role: .destructive) { if context.model.discardForm(form) { close() } }
+                    .desktopAction(.destructive).disabled(context.model.pending?.formID == form.id)
+                Spacer()
+                Button("Finish later") { if context.model.flushForms() { close() } }
+                Button(row.isNull ? "Save check suite" : "Update check suite") { save() }
+                    .desktopAction(.primary).disabled(issue != nil || context.mutationIssue != nil)
             }
         }
-        .protectEdits(context.model, name: "check suite", when: changed)
+    }
+
+    private var fields: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            TextField("Suite name", text: $draft.name).disabled(!row.isNull)
+            TextField("Absolute executable path", text: $draft.executable)
+            ForEach(draft.arguments.indices, id: \.self) { index in
+                HStack {
+                    TextField("Argument \(index + 1)", text: Binding(
+                        get: { draft.arguments.indices.contains(index) ? draft.arguments[index] : "" },
+                        set: { if draft.arguments.indices.contains(index) { draft.arguments[index] = $0 } }
+                    ))
+                    Button("Remove argument") {
+                        if draft.arguments.indices.contains(index) { draft.arguments.remove(at: index) }
+                    }.accessibilityLabel("Remove argument \(index + 1)")
+                }
+            }
+            Button("Add argument") { draft.arguments.append("") }.disabled(draft.arguments.count >= 64)
+            HStack {
+                Text("Position")
+                TextField("Position", text: $draft.position)
+                Text("Timeout in seconds")
+                TextField("Timeout in seconds", text: $draft.timeout)
+                Toggle("Enabled", isOn: $draft.enabled)
+            }
+        }
+    }
+
+    private func save() {
+        guard let order = Int64(draft.position), let seconds = Int64(draft.timeout), issue == nil,
+              context.model.forms(.checkSuite).first(where: { $0.id == form.id })?.fields == draft.fields else { return }
+        let args = draft.arguments.enumerated().map { "Argument \($0.offset + 1) · \($0.element)" }.joined(separator: "\n")
+        let effect = row.isNull ? "Add this suite." : "Replace the existing suite with these settings."
+        context.configure(["kind": "upsert_check_suite", "name": .string(draft.name), "position": .int(order),
+                           "executable": .string(draft.executable), "arguments": .array(draft.arguments.map(J.string)),
+                           "timeout_seconds": .int(seconds), "enabled": .bool(draft.enabled)],
+                          row.isNull ? "Save check suite" : "Update check suite",
+                          "\(effect) No command will run.\n\(draft.name) · \(draft.enabled ? "Enabled" : "Disabled") · Position \(order) · \(seconds)s\n\(draft.executable)\n\(args)",
+                          form: form) { _ in close() }
     }
 }
 
 private struct AgentChoice: Equatable {
     var provider, model, effort, adapter: String
     var tier: String
+    private let originalProvider: String
+    private var clearTier: Bool?
+    private var useBuiltIn: Bool?
 
     init(_ profile: J = .null) {
-        provider = profile["provider"].text
+        originalProvider = profile["provider"].text
+        provider = originalProvider
         model = profile["model"].text
         effort = profile["effort"].text
         adapter = profile["adapter"].text
@@ -863,6 +1052,65 @@ private struct AgentChoice: Equatable {
     }
 
     var config: J { ["provider": .string(provider), "model": .string(model), "effort": .string(effort)] }
+
+    // Corrections belong to the inherited profile, never to a provider request.
+    var localFields: J {
+        var fields = config
+        if let clearTier, !clearTier || provider == originalProvider { fields["clearTier"] = .bool(clearTier) }
+        if let useBuiltIn, !useBuiltIn || provider == originalProvider { fields["useBuiltIn"] = .bool(useBuiltIn) }
+        return fields
+    }
+
+    mutating func clearServiceTier() {
+        tier = ""
+        clearTier = true
+    }
+
+    mutating func useBuiltInConnection() {
+        adapter = "llmrelay_" + provider
+        useBuiltIn = true
+    }
+
+    mutating func selectProvider(_ value: String, original: J) {
+        provider = value
+        if original["provider"].text == value && !original["adapter"].text.isEmpty &&
+            !(useBuiltIn == true && value == originalProvider) {
+            adapter = original["adapter"].text
+        } else {
+            adapter = value.isEmpty ? "" : "llmrelay_" + value
+        }
+    }
+
+    func restoring(_ fields: J, role: String, draft: SetupDraft) -> AgentChoice? {
+        var choice = self
+        choice.model = fields["model"].text
+        choice.effort = fields["effort"].text
+        if fields["provider"].text != provider {
+            guard fields["clearTier"] != true, fields["useBuiltIn"] != true else { return nil }
+            choice.provider = fields["provider"].text
+            choice.adapter = setupProviders.contains(choice.provider) ? "llmrelay_" + choice.provider : ""
+            choice.tier = ""
+        }
+        if case .bool(let clear) = fields["clearTier"] {
+            guard !clear || !choice.tier.isEmpty else { return nil }
+            choice.clearTier = clear
+            if clear { choice.tier = "" }
+        }
+        if case .bool(let use) = fields["useBuiltIn"] {
+            if use {
+                guard !adapter.isEmpty, draft.canUseBuiltIn(choice, role: role) else { return nil }
+                choice.useBuiltInConnection()
+            } else {
+                choice.useBuiltIn = false
+            }
+        }
+        return choice.localFields == fields ? choice : nil
+    }
+
+    static func == (lhs: AgentChoice, rhs: AgentChoice) -> Bool {
+        lhs.provider == rhs.provider && lhs.model == rhs.model && lhs.effort == rhs.effort &&
+            lhs.adapter == rhs.adapter && lhs.tier == rhs.tier
+    }
 
     func profile(_ role: String, preserving source: J) -> J {
         var value = source
@@ -892,7 +1140,9 @@ private struct SetupDraft: Equatable {
         source = origin
         observed = detected
         guidanceFile = setup["agents_file"]
-        manager = AgentChoice(setup.selection("manager")["profile"])
+        let selectedManager = setup.selection("manager")["profile"]
+        let fallbackManager = origin["host_manager"].isNull ? project["settings"]["roles"]["manager"] : origin["host_manager"]
+        manager = AgentChoice(selectedManager.isNull ? fallbackManager : selectedManager)
         name = origin["project_name"].isNull ? project["display_name"].text : origin["project_name"].text
         guidance = origin["guidance"].items.map(\.text).filter { $0 != "AGENTS.md" }.joined(separator: "\n")
         documentation = origin["documentation"]["no_change_text"].text
@@ -911,8 +1161,61 @@ private struct SetupDraft: Equatable {
             let original = origin["roles"][role]["profile"].text
             let id = original.isEmpty ? role : original
             profileIDs[role] = id
-            profiles[id] = AgentChoice(origin["profiles"][id])
+            let selected = setup.selection(role)["profile"]
+            let previous = selected.isNull ? project["settings"]["roles"][role] : selected
+            var choice = AgentChoice(origin.isNull ? previous : origin["profiles"][id])
+            if choice.adapter.isEmpty && setupProviders.contains(choice.provider) {
+                choice.adapter = "llmrelay_" + choice.provider
+            }
+            profiles[id] = choice
         }
+    }
+
+    var managerFields: J { ["family": "trip", "manager": manager.localFields] }
+
+    var fields: J {
+        var values = managerFields
+        values["name"] = .string(name)
+        values["guidance"] = .string(guidance)
+        values["documentation"] = .string(documentation)
+        values["coverage"] = .string(coverage)
+        values["cmux"] = .string(cmux)
+        values["commands"] = .object(commands.mapValues(J.string))
+        values["profiles"] = .object(profiles.mapValues(\.localFields))
+        values["profileIDs"] = .object(profileIDs.mapValues(J.string))
+        return values
+    }
+
+    // Local drafts contain choices only. Rebuild adapters, access and session rules from this revision.
+    mutating func restore(_ values: J, allowManagerChange: Bool) -> Bool {
+        let ids = values["profileIDs"].fields.mapValues(\.text)
+        guard values["family"] == "trip", Set(ids.keys) == Set(setupRoles.dropFirst()),
+              !ids.values.contains(""), Set(ids.values) == Set(values["profiles"].fields.keys),
+              Set(values["commands"].fields.keys) == Set(checkCategories),
+              let restoredManager = manager.restoring(values["manager"], role: "manager", draft: self),
+              allowManagerChange || restoredManager == manager else { return false }
+        var restoredProfiles = [String: AgentChoice]()
+        for (role, id) in ids {
+            let saved = values["profiles"][id]
+            guard let priorID = profileIDs[role], let original = profiles[priorID],
+                  let choice = original.restoring(saved, role: role, draft: self) else { return false }
+            // A split may inherit its own role's correction, but cannot replace another saved profile.
+            if id != priorID && (saved["clearTier"] == true || saved["useBuiltIn"] == true) {
+                guard profiles[id] == nil, source["profiles"][id].isNull else { return false }
+            }
+            if let prior = restoredProfiles[id], prior != choice { return false }
+            restoredProfiles[id] = choice
+        }
+        profiles = restoredProfiles
+        profileIDs = ids
+        manager = restoredManager
+        name = values["name"].text
+        guidance = values["guidance"].text
+        documentation = values["documentation"].text
+        coverage = values["coverage"].text
+        cmux = values["cmux"].text
+        commands = values["commands"].fields.mapValues(\.text)
+        return fields == values
     }
 
     mutating func apply(_ suggestion: J) {
@@ -936,6 +1239,7 @@ private struct SetupDraft: Equatable {
               adapter["executable"] == "codex", adapter["provider"] == "openai" else { return [:] }
         var choices = [String: AgentChoice]()
         for role in setupRoles.dropFirst() {
+            guard let target = profileIDs[role], profiles[target] == AgentChoice() else { continue }
             let id = config["roles"][role]["profile"].text
             let profile = config["profiles"][id]
             guard !id.trimmed.isEmpty, profile["provider"] == "openai", profile["adapter"] == "codex-cli",
@@ -953,17 +1257,19 @@ private struct SetupDraft: Equatable {
         let suggestions = codexSuggestions
         var shared: [String: String] = [:]
         for role in setupRoles.dropFirst() {
-            guard let choice = suggestions[role] else { continue }
+            guard let choice = suggestions[role], let target = profileIDs[role], profiles[target] == AgentChoice() else { continue }
             let sourceID = observed["configuration"]["roles"][role]["profile"].text
-            let id = shared[sourceID] ?? role
+            let id = shared[sourceID] ?? target
             shared[sourceID] = id
             profileIDs[role] = id
             profiles[id] = choice
         }
+        let linked = Set(profileIDs.values)
+        profiles = profiles.filter { linked.contains($0.key) }
     }
 
     mutating func fillEmptyRoles() {
-        var choice = manager
+        var choice = AgentChoice(manager.config)
         choice.adapter = "llmrelay_" + choice.provider
         for (role, id) in profileIDs where profiles[id] == AgentChoice() && supports(choice.adapter, role: role) {
             profiles[id] = choice
@@ -979,6 +1285,12 @@ private struct SetupDraft: Equatable {
             capabilities[role == "final_verifier" ? "fresh_session" : "resume"].flag
     }
 
+    func canUseBuiltIn(_ choice: AgentChoice, role: String) -> Bool {
+        let standard = "llmrelay_" + choice.provider
+        return (!supports(choice.adapter, role: role) || adapters[choice.adapter]["provider"].text != choice.provider) &&
+            supports(standard, role: role) && adapters[standard]["provider"].text == choice.provider
+    }
+
     var guidancePaths: [String] {
         var seen = Set<String>()
         let paths = guidance.components(separatedBy: "\n").map(\.trimmed).filter {
@@ -987,7 +1299,7 @@ private struct SetupDraft: Equatable {
         return guidanceFile["exists"].flag ? ["AGENTS.md"] + paths : paths
     }
 
-    var issue: String? {
+    var policyIssue: String? {
         if !manager.config.completeProfile { return "Choose an exact manager profile." }
         if name.trimmed.isEmpty || documentation.trimmed.isEmpty { return "Enter the project name and documentation policy." }
         if !["minimal", "moderate", "extensive"].contains(coverage) { return "Choose test coverage." }
@@ -1004,6 +1316,11 @@ private struct SetupDraft: Equatable {
             }
         }
         if !guidanceFile["error"].isNull || guidanceFile.fields["content"] == nil { return "Refresh to obtain a safe AGENTS.md preview." }
+        return nil
+    }
+
+    var teamIssue: String? {
+        if !manager.config.completeProfile { return "Choose a provider, model and effort for the Manager." }
         for role in setupRoles.dropFirst() {
             guard let id = profileIDs[role], let choice = profiles[id], choice.config.completeProfile else {
                 return "Complete the \(role.roleTitle) profile."
@@ -1018,6 +1335,8 @@ private struct SetupDraft: Equatable {
         }
         return nil
     }
+
+    var issue: String? { teamIssue ?? policyIssue }
 
     var proposal: J {
         var value = J.object(source.fields.filter { $0.key != "canonical_migration" })
@@ -1076,35 +1395,25 @@ private struct SetupProfileFields: View {
     @State private var catalog: J = .null
     @State private var loading = false
     @State private var checkedProfile: J = .null
+    @State private var checkedRevision: J = .null
     @State private var checking = false
     @State private var feedback = ""
+    @State private var recommendation: J = .null
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             Text("\(role.roleTitle) · \(role == "implementer" ? "Can edit the isolated copy" : "Read only")").font(.headline)
             HStack {
-                if let draft {
-                    Picker("Provider", selection: Binding(get: { choice.adapter }, set: { name in
-                        choice.adapter = name
-                        selectProvider(draft.adapters[name]["provider"].text)
-                    })) {
-                        Text("Choose provider").tag("")
-                        ForEach(draft.adapters.fields.keys.sorted(), id: \.self) { id in
-                            let supported = draft.supports(id, role: role)
-                            let provider = draft.adapters[id]["provider"].text
-                            let label = id == "llmrelay_" + provider ? provider.capitalized : "\(provider.capitalized) · \(id)"
-                            Text("\(label)\(supported ? "" : " · unsupported")")
-                                .tag(id).disabled(!supported)
-                        }
-                    }.accessibilityLabel("\(role.roleTitle) provider")
-                } else {
-                    Picker("Provider", selection: Binding(get: { choice.provider }, set: { selectProvider($0) })) {
-                        Text("Choose provider").tag("")
-                        Text("Codex").tag("codex")
-                        Text("Claude").tag("claude")
-                        Text("Antigravity").tag("agy")
+                Picker("Provider", selection: Binding(get: { choice.provider }, set: { selectProvider($0) })) {
+                    Text("Choose provider").tag("")
+                    if !choice.provider.isEmpty && !setupProviders.contains(choice.provider) {
+                        Text("\(choice.provider) · unsupported").tag(choice.provider)
                     }
-                }
+                    ForEach(setupProviders, id: \.self) { provider in
+                        let supported = draft?.supports("llmrelay_" + provider, role: role) ?? true
+                        Text(provider == "agy" ? "Antigravity" : provider.capitalized).tag(provider).disabled(!supported)
+                    }
+                }.accessibilityLabel("\(role.roleTitle) provider")
                 let efforts = ["low", "medium", "high", "xhigh", "max"] + (choice.provider == "codex" ? ["ultra"] : [])
                 Picker("Effort", selection: $choice.effort) {
                     Text("Choose effort").tag("")
@@ -1112,23 +1421,9 @@ private struct SetupProfileFields: View {
                     ForEach(efforts, id: \.self) { effort in Text(effort).tag(effort) }
                 }.frame(maxWidth: 215).accessibilityLabel("\(role.roleTitle) reasoning effort")
             }
-            if let recommended = recommendedAgentModel(choice.provider) {
+            TextField("Exact \(role.roleTitle) model ID", text: $choice.model)
+            if choice.provider == "codex" {
                 HStack {
-                    Button(checking ? "Checking…" : "Check installed CLI") { inspect() }
-                        .disabled(checking || !choice.config.completeProfile)
-                    Text("No model calls.").foregroundColor(.secondary)
-                    if choice.model != recommended || choice.effort != "high" {
-                        Button("Use \(recommended) at high effort") {
-                            choice.model = recommended
-                            choice.effort = "high"
-                        }
-                    }
-                }
-                if checkedProfile == choice.config { Text(verbatim: feedback) }
-            }
-            HStack {
-                TextField("Exact \(role.roleTitle) model ID", text: $choice.model)
-                if choice.provider == "codex" {
                     Button(loading ? "Reading…" : "Refresh local suggestions") { loadModels() }.disabled(loading)
                     if catalog["provider"].text == choice.provider && !catalog["models"].items.isEmpty {
                         Menu("Choose model") {
@@ -1138,50 +1433,89 @@ private struct SetupProfileFields: View {
                         }.frame(maxWidth: 150)
                     }
                 }
+                if catalog["provider"].text == choice.provider {
+                    if catalog["state"] == "unavailable" || catalog["models"].items.isEmpty {
+                        Text("Local suggestions unavailable. Enter the exact model ID.")
+                    } else if catalog["stale"].flag {
+                        Text("Local suggestions may be outdated. Confirm the exact model ID.")
+                    }
+                }
             }
-            if choice.provider == "codex" && catalog["provider"].text == choice.provider {
-                if catalog["state"] == "unavailable" || catalog["models"].items.isEmpty {
-                    Text("Local suggestions unavailable. Enter the exact model ID.")
-                } else if catalog["stale"].flag {
-                    Text("Local suggestions may be outdated. Confirm the exact model ID.")
+            HStack {
+                Button(checking ? "Checking…" : "Check local models") { inspect() }
+                    .disabled(checking || !setupProviders.contains(choice.provider))
+                Text("No model calls.").foregroundColor(.secondary)
+                DesktopHelp("Local model check", "Checks this provider’s installed CLI and supported settings. Sign-in and paid verification are separate.")
+            }
+            if checkedProfile == choice.config && checkedRevision == context.state["revision"] {
+                Text(verbatim: feedback)
+                if recommendation.completeProfile && recommendation != choice.config {
+                    Button("Use \(recommendation["model"].text) at \(recommendation["effort"].text) effort") {
+                        choice.model = recommendation["model"].text
+                        choice.effort = recommendation["effort"].text
+                    }
+                }
+            } else if !choice.config.completeProfile {
+                Text("Choose a provider, then check local models or enter a model and effort.")
+            }
+            if let draft, !choice.provider.isEmpty {
+                if !draft.supports(choice.adapter, role: role) || draft.adapters[choice.adapter]["provider"].text != choice.provider {
+                    Text("This setting can’t run \(role.roleTitle). Choose a supported provider.").foregroundColor(.orange)
+                    if draft.canUseBuiltIn(choice, role: role) {
+                        Button("Use the built-in \(choice.provider.capitalized) connection") { choice.useBuiltInConnection() }
+                    }
                 }
             }
             if !choice.tier.isEmpty {
-                Button("Clear unsupported service tier \(choice.tier)") { choice.tier = "" }
+                Button("Clear unsupported service tier \(choice.tier)") { choice.clearServiceTier() }
             }
         }
     }
 
     private func selectProvider(_ value: String) {
-        if choice.provider != value {
-            choice.provider = value
-            let recommendation = recommendedAgentModel(value)
-            choice.model = recommendation ?? ""
-            choice.effort = recommendation == nil ? "" : "high"
-            catalog = .null
-            checkedProfile = .null
+        guard value != choice.provider else { return }
+        var updated = choice
+        if let draft {
+            let id = draft.profileIDs[role] ?? ""
+            updated.selectProvider(value, original: draft.source["profiles"][id])
+        } else {
+            updated.provider = value
         }
+        choice = updated
+        catalog = .null
+        checkedProfile = .null
     }
 
     private func inspect() {
         let selection = choice.config
-        guard context.verifySelection(), selection.completeProfile, !checking else { return }
+        guard context.verifySelection(), !checking, setupProviders.contains(choice.provider) else { return }
+        let suggested = recommendedAgentModel(choice.provider).map { model -> J in
+            ["provider": selection["provider"], "model": .string(model), "effort": "high"]
+        } ?? .null
+        guard selection.completeProfile || suggested.completeProfile else {
+            context.model.showError("Enter the exact model and effort to check this provider.")
+            return
+        }
         checking = true
         checkedProfile = .null
+        recommendation = .null
         Task { @MainActor in
             defer { checking = false }
             do {
-                let result = try await RuntimeInspection.inspect([selection], model: context.model)
+                let result = try await RuntimeInspection.inspect([selection, suggested], model: context.model)
                 guard selection == choice.config, context.verifySelection() else { return }
                 let local = RuntimeInspection(preview: result, bindings: [], revision: context.state["revision"])
                 let version = local.installation(selection)["executable_version"].text
-                feedback = local.issue(selection) ?? "Compatible with \(version). Check sign-in in Providers before starting."
+                if suggested.completeProfile && local.issue(suggested) == nil { recommendation = suggested }
+                let tested = selection.completeProfile ? selection : suggested
+                feedback = local.issue(tested) ?? "Compatible with \(version). Check sign-in in Providers before starting."
             } catch is CancellationError {
                 return
             } catch {
                 feedback = "Couldn’t check this CLI. " + error.localizedDescription
             }
             checkedProfile = selection
+            checkedRevision = context.state["revision"]
         }
     }
 
@@ -1229,8 +1563,11 @@ private func proposalSummary(_ proposal: J) -> String {
     } else {
         rows.append("Earlier setup saved for this repository. Review it before switching to LLMRelay’s built-in workflow.")
     }
-    rows.append("AGENTS.md · SHA-256 \(desktopDigest(proposal["agents_file"]["approved_content"].text))")
     return rows.joined(separator: "\n\n")
+}
+
+private enum ProposalPage: String, CaseIterable {
+    case roles = "Roles", policy = "Instructions", checks = "Checks", review = "Review"
 }
 
 @MainActor
@@ -1238,30 +1575,34 @@ private struct SetupProposalForm: View {
     let context: ProjectContext
     @Binding var draft: SetupDraft
     let correction: Bool
-    let finish: () -> Void
+    let page: ProposalPage
     @State private var selectedRole = "explorer"
     @State private var checkingRoles = false
     @State private var checkedProfiles: [J] = []
+    @State private var checkedRevision: J = .null
     @State private var compatibility = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(correction ? "Reviewed configuration correction" : "Setup proposal").font(.title3.bold())
-            Text("Unsaved edits stay in this app session for this project and setup revision. Save before quitting. Saving a proposal does not authorize checks or write files.")
-            if !context.setup["proposal"].isNull && draft.source.isNull {
-                Text("This is a fresh proposal. Review the older settings above and re-enter any commands and roles you still want.")
+            switch page {
+            case .roles:
+                if !context.setup["proposal"].isNull && draft.source.isNull {
+                    Text("This older proposal used project files. Review the saved settings and keep the roles and commands you need.")
+                }
+                if correction { SetupProfileFields(context: context, role: "manager", choice: $draft.manager) }
+                roles
+                teamCheck
+                if let issue = draft.teamIssue { Text(issue).foregroundColor(.orange) }
+            case .policy:
+                suggestions
+                guidance
+                policy
+                if let issue = draft.policyIssue { Text(issue).foregroundColor(.orange) }
+            case .checks:
+                checks
+            case .review:
+                review
             }
-            if correction {
-                SetupProfileFields(context: context, role: "manager", choice: $draft.manager)
-            } else {
-                Text("Discovery manager · \(draft.manager.config.profileLabel)")
-            }
-            suggestions
-            policy
-            guidance
-            roles
-            teamCheck
-            review
         }
     }
 
@@ -1279,14 +1620,19 @@ private struct SetupProposalForm: View {
                     ForEach(["off", "auto", "on"], id: \.self) { item in Text(item.capitalized).tag(item) }
                 }
             }
-            Text("Use one exact command per line. Retain existing commands in place to keep their verification contracts. Append new commands for a task held at Checks.")
+        }
+    }
+
+    private var checks: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Enter one command per line. Keep existing commands in place to keep their settings. Append new commands for a ticket held at Checks. Leave out passwords and tokens.")
             ForEach(checkCategories, id: \.self) { key in
                 SetupText(label: "\(key.capitalized) commands", text: Binding(
                     get: { draft.commands[key] ?? "" }, set: { draft.commands[key] = $0 }
                 ))
             }
             if checkCategories.allSatisfy({ (draft.commands[$0] ?? "").trimmed.isEmpty }) {
-                Text("No checks proposed. Tasks that require verification may be blocked.").foregroundColor(.orange)
+                Text("No checks proposed. Tickets that require verification may be blocked.").foregroundColor(.orange)
             }
         }
     }
@@ -1313,7 +1659,8 @@ private struct SetupProposalForm: View {
     private var guidance: some View {
         VStack(alignment: .leading, spacing: 6) {
             if !draft.guidanceFile["error"].isNull {
-                Text(verbatim: draft.guidanceFile["error"].text).foregroundColor(.orange)
+                Text("Couldn’t read AGENTS.md. Check access and refresh.").foregroundColor(.orange)
+                DisclosureGroup("Details") { Text(verbatim: draft.guidanceFile["error"].text).textSelection(.enabled) }
             } else if draft.guidanceFile["exists"].flag {
                 DisclosureGroup("AGENTS.md is included automatically · read only") {
                     Text(verbatim: draft.guidanceFile["content"].text).textSelection(.enabled)
@@ -1329,21 +1676,23 @@ private struct SetupProposalForm: View {
         let shared = setupRoles.filter { draft.profileIDs[$0] == id }
         return VStack(alignment: .leading, spacing: 8) {
             Text("Choose the team").font(.title3.bold())
-            Text("Only the Implementer can edit the isolated copy. Everyone except the Final Verifier reopens the same conversation to report.")
+            Text("Only the Implementer can edit the isolated copy. The Final Verifier starts fresh. Other roles resume to report.")
             ForEach(setupRoles, id: \.self) { role in
                 let choice = role == "manager" ? draft.manager : draft.profiles[draft.profileIDs[role] ?? ""] ?? AgentChoice()
                 HStack {
                     Text(role.roleTitle)
                     Text(choice.config.completeProfile ? choice.config.profileLabel : "Choose a provider, model and effort")
                         .foregroundColor(choice.config.completeProfile ? .secondary : .orange)
+                    if !context.setup.receipt(role).isNull &&
+                        choice == AgentChoice(context.setup.selection(role)["profile"]) {
+                        Text("Checked").foregroundColor(.secondary)
+                    }
                     if role != "manager" {
                         Button("Edit") { selectedRole = role }.accessibilityLabel("Edit \(role.roleTitle)")
                     }
                 }
             }
-            if draft.profileIDs.values.allSatisfy({ draft.profiles[$0] == AgentChoice() }) {
-                importChoices
-            }
+            importChoices
             if draft.manager.config.completeProfile && draft.profileIDs.values.contains(where: { draft.profiles[$0] == AgentChoice() }) {
                 Button("Use the Manager’s provider and model for empty roles") { draft.fillEmptyRoles() }
             }
@@ -1371,7 +1720,7 @@ private struct SetupProposalForm: View {
         if !choices.isEmpty {
             DisclosureGroup("Review Codex settings found in this project") {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("LLMRelay recognizes the built-in OpenAI CLI as Codex. Shared profiles stay linked. Check these models against your installed CLI.")
+                    Text("LLMRelay recognizes this built-in OpenAI CLI as Codex. Only empty roles change. Imported roles that share a profile stay linked. Check these models against your installed CLI.")
                     ForEach(setupRoles, id: \.self) { role in
                         if let choice = choices[role] { Text("\(role.roleTitle) · \(choice.config.profileLabel)") }
                     }
@@ -1407,9 +1756,10 @@ private struct SetupProposalForm: View {
                         compatibility = "Couldn’t check the installed CLIs. " + error.localizedDescription
                     }
                     checkedProfiles = profiles
+                    checkedRevision = context.state["revision"]
                 }
             }.disabled(checkingRoles || !profiles.allSatisfy(\.completeProfile))
-            if checkedProfiles == profiles { Text(verbatim: compatibility) }
+            if checkedProfiles == profiles && checkedRevision == context.state["revision"] { Text(verbatim: compatibility) }
         }
     }
 
@@ -1417,47 +1767,56 @@ private struct SetupProposalForm: View {
         let value = draft.proposal
         let removed = Set(draft.source["verification_contracts"].fields.keys).subtracting(value["verification_contracts"].fields.keys)
         let summary = proposalSummary(value)
-        let title = correction ? "Save corrected proposal" : "Save setup proposal"
         return VStack(alignment: .leading, spacing: 8) {
             Text("Review proposal").font(.title3.bold())
+            Text("Saving records these settings in LLMRelay. It won’t run checks, activate the team or change project files.")
             Text(verbatim: summary).textSelection(.enabled)
             if !removed.isEmpty {
                 Text("Changing these commands removes their previous contracts. New command lines use exact shell execution.\n\(removed.sorted().joined(separator: ", "))").foregroundColor(.orange)
             }
             if let issue = draft.issue { Text(issue).foregroundColor(.secondary) }
-            HStack {
-                Button("Discard local proposal", action: finish)
-                Button(title) {
-                    guard draft.issue == nil, value == draft.proposal else { return }
-                    let action: J = correction ? "revise_setup_draft" : "save_setup_draft"
-                    context.setupAction(["action": action, "setup_operation_id": context.setupID,
-                                         "expected_project_version": context.project["version"], "proposal": value],
-                                        title, "Save this proposal for separate approval.\n\n" + summary) { reply in
-                        let result = reply["result"]
-                        guard result["version"] == context.project["version"],
-                              result["detail"]["proposal_hash"].isDigest,
-                              result["detail"]["approved_preimages_hash"].isDigest,
-                              !correction || result["entity_id"] != context.setupID else {
-                            context.model.showError("The proposal receipt did not match this revision. Review the saved proposal before continuing.")
-                            return
-                        }
-                        finish()
-                    }
-                }.disabled(draft.issue != nil)
-            }
         }
     }
 }
 
+private enum SetupStage: Int, CaseIterable {
+    case folder, workflow, manager, team, verification, finish
+
+    var title: String {
+        switch self {
+        case .folder: return "Folder"
+        case .workflow: return "Workflow"
+        case .manager: return "Manager"
+        case .team: return "Team"
+        case .verification: return "Verification"
+        case .finish: return "Finish"
+        }
+    }
+}
+
+private enum SetupEdit {
+    case workflow, manager, proposal
+}
+
 @MainActor
-private struct TripSetup: View {
+private struct ProjectGuide: View {
     let context: ProjectContext
-    private let original: SetupDraft
-    private let scope: [String]
-    private static var drafts: [String: (scope: [String], draft: SetupDraft, editing: Bool)] = [:]
+    @State private var stage: SetupStage
+    @State private var family: String
     @State private var draft: SetupDraft
-    @State private var editing: Bool
+    @State private var form: DesktopForm?
+    @State private var edit: SetupEdit?
+    @State private var page = ProposalPage.roles
+    @State private var selectedRole = ""
+    @State private var changingManager = false
     @State private var visible = false
+    @State private var waitingForRevision: J = .null
+    @State private var cancellation: J = .null
+    @State private var runtime = RuntimeSelection()
+
+    private var model: DesktopModel { context.model }
+    private var single: Bool { family == "single_agent" }
+    private var familyName: String { single ? "Single agent" : "TRIP" }
     private var setup: J { context.setup }
     private var state: String { setup["state"].text }
     private var manager: J { setup.selection("manager")["profile"] }
@@ -1472,7 +1831,7 @@ private struct TripSetup: View {
         ["probing", "preflight_complete", "finalized", "install_authorized", "activated"].contains(state)
     }
     private var canEdit: Bool {
-        if !context.managesWorkflow || needsWorkspace || !setup["recoveries"].items.isEmpty { return false }
+        if context.ambiguous || !context.managesWorkflow || needsWorkspace || !setup["recoveries"].items.isEmpty { return false }
         if state == "draft" { return true }
         if state == "discovery" { return control["hold"].isNull && !setup.receipt("manager").isNull }
         return correction && setup["sessions"].items.allSatisfy { ["exited", "launch_failed"].contains($0["status"].text) }
@@ -1483,105 +1842,454 @@ private struct TripSetup: View {
         let status = setup[state == "discovery" ? "discovery_status" : "probe_status"]
         return ["reserved", "recovery_required"].contains(status["workspace_state"].text)
     }
+    private var starting: Bool { ["", "aborted", "superseded"].contains(state) }
+    private var canChangeManager: Bool {
+        state == "discovery" && !needsWorkspace && setup["recoveries"].items.isEmpty &&
+            ["change", "launch"].contains(control["next_action"]["action"].text) && control["quiescent"].flag
+    }
+    private var canCancel: Bool {
+        !context.ambiguous && model.canCancelPreparation(setup) && context.mutationIssue == nil && !model.refreshing &&
+            !needsWorkspace && setup["recoveries"].items.isEmpty && !hasDiscoverySession
+    }
+    private var hasDiscoverySession: Bool {
+        setup["sessions"].items.contains { $0["attempt_id"] == setup["discovery_attempt_id"] } ||
+            context.state["active_sessions"].items.contains { $0["attempt_id"] == setup["discovery_attempt_id"] }
+    }
+    private var waiting: Bool { !waitingForRevision.isNull && waitingForRevision == context.state["revision"] }
 
     init(context: ProjectContext) {
         self.context = context
-        let initial = SetupDraft(project: context.project, setup: context.setup)
-        original = initial
-        let key = context.draftScope
-        scope = key
-        let cached = Self.drafts[context.project.id]
-        let restore = cached?.scope == key
-        _draft = State(initialValue: restore ? cached?.draft ?? initial : initial)
-        _editing = State(initialValue: restore && cached?.editing == true)
+        let fromTicket = context.selectedDraft["workflow"]["family"]
+        let preferred = fromTicket.isNull ? context.execution["default_family"] : fromTicket
+        let team = !context.target.isNull || (!context.setup.isNull && fromTicket.isNull) || preferred != "single_agent"
+        _family = State(initialValue: team ? "trip" : "single_agent")
+        let resume = !context.target.isNull || (!context.setup.isNull && team)
+        _stage = State(initialValue: resume ? Self.nextStage(context) : .workflow)
+        _draft = State(initialValue: SetupDraft(project: context.project, setup: context.setup))
+    }
+
+    private static func nextStage(_ context: ProjectContext) -> SetupStage {
+        let setup = context.setup
+        switch setup["state"].text {
+        case "discovery":
+            return setup["manager_control"]["hold"].isNull && !setup.receipt("manager").isNull ? .team : .manager
+        case "workspace_recovery_required": return setup["probe_attempt_id"].isNull ? .manager : .verification
+        case "draft", "probing", "preflight_complete", "activated", "applying", "recovery_required",
+             "finalized", "install_authorized": return .verification
+        default: return .manager
+        }
+    }
+
+    private var serviceStep: J {
+        [context.setupID, setup["state"], setup["proposal_hash"], setup["discovery_attempt_id"],
+         setup.receipt("manager")["id"], context.trip["active_config_revision_id"], context.trip["readiness"],
+         context.trip["detected"]["observation_hash"], context.project["version"], context.execution["default_version"]]
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            header
+        VStack(alignment: .leading, spacing: 10) {
+            progress
+            if let form {
+                HStack {
+                    DesktopFormNotice(model: model, form: form)
+                    Spacer()
+                    Button("Close draft") { closeDraft() }
+                    Button("Discard…", role: .destructive) {
+                        if model.discardForm(form) { resetEditor() }
+                    }.desktopAction(.destructive).disabled(model.pending?.formID == form.id)
+                }
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if waiting {
+                        Text("Change recorded. Refresh to see the latest setup.")
+                        Button("Refresh") { model.refresh() }
+                    } else if cancellationMismatch {
+                        Text("Preparation ended, but the saved result differs from this project. Refresh and check Diagnostics before continuing.")
+                        Button("Diagnostics") { model.navigate(.diagnostics) }
+                    } else {
+                        if form == nil {
+                            ProjectDrafts(context: context, kind: .setup, resume: resume)
+                        }
+                        cancellationNotice
+                        content
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 4)
+            }.id([stage.title, page.rawValue, edit == .proposal ? "edit" : "view"])
+            Divider()
+            footer
+        }
+        .onAppear { visible = true }
+        .onDisappear { visible = false }
+        .onChange(of: serviceStep) { _ in
+            guard form == nil || form.map({ model.formStatus($0) == .stale }) == true else { return }
+            resetEditor()
+            selectedRole = ""
+            if !single && stage != .folder && stage != .workflow { stage = Self.nextStage(context) }
+            if single && stage == .finish && !writerActive { stage = .verification }
+        }
+        .onChange(of: context.state["revision"]) { revision in
+            if waitingForRevision != revision { waitingForRevision = .null }
+        }
+        .onChange(of: context.setupID) { _ in runtime = RuntimeSelection() }
+    }
+
+    private var progress: some View {
+        HStack(alignment: .top, spacing: 6) {
+            ForEach(SetupStage.allCases, id: \.self) { step in
+                let skipped = single && (step == .manager || step == .team)
+                let current = step == stage
+                let completed = step.rawValue < stage.rawValue && !skipped && (step != .verification || verified)
+                let status = skipped ? "Not needed" : current ? "Current" : completed ? summary(step) : "Pending"
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(step.title).font(.callout.bold())
+                    Text(verbatim: status).font(.caption)
+                        .foregroundColor(current ? .primary : .secondary)
+                        .lineLimit(2).truncationMode(.middle)
+                    Capsule().fill(current || completed ? Color.accentColor : Color.secondary.opacity(0.25))
+                        .frame(height: current ? 4 : 2)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(step.title), \(current || skipped || !completed ? status : "Completed, " + status)")
+            }
+        }
+    }
+
+    private func summary(_ step: SetupStage) -> String {
+        switch step {
+        case .folder: return "Added"
+        case .workflow: return familyName
+        case .manager: return manager["provider"].text.isEmpty ? "Reviewed" : manager["provider"].text.capitalized
+        case .team: return setup["proposal"].isNull ? "Needs review" : "Proposal saved"
+        case .verification: return verified ? (single ? "Writer active" : "Team checked") : "Check again"
+        case .finish: return "Done"
+        }
+    }
+
+    @ViewBuilder private var content: some View {
+        if stage == .folder {
+            Text("Registered folder").font(.title3.bold())
+            Text(verbatim: context.projectLabel).textSelection(.enabled)
+            Text("To move this project, use More → Repository & defaults. To register a different folder, choose Add project in the sidebar.")
+        } else if stage == .workflow {
+            workflow
+        } else if stage == .finish {
+            finish
+        } else if single {
+            singleAgent
+        } else if context.ambiguous {
+            Text("This setup no longer matches the project. Refresh and review Diagnostics.")
+            Button("Open Diagnostics") { model.navigate(.diagnostics) }
+        } else {
+            teamContent
+        }
+    }
+
+    private var workflow: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("How do you want to work?").font(.title3.bold())
+            Group {
+                Text("Single agent").font(.headline)
+                Text("One writer can edit a separate copy. You review the result. Testing and running the writer use account quota.")
+                Text("TRIP · Team with separate reviews").font(.headline)
+                Text("Six roles plan, edit and review. The Manager reads project files. Only the Implementer edits the copy. You approve the plan and file changes separately. Setup and later runs can each use several paid requests.")
+            }
+            Text("Working in the main folder needs separate permission. Choosing a workflow starts nothing.")
+            Picker("Workflow", selection: Binding(get: { family }, set: { chooseFamily($0) })) {
+                Text("Single agent").tag("single_agent")
+                Text("TRIP").tag("trip")
+            }.pickerStyle(.segmented).frame(maxWidth: 460)
+            defaultChoice
+            if !model.formsAvailable { Text("Check local draft storage and refresh to save your choices.") }
+            if !single { coexistence }
+            if !setup.isNull && state != "activated" && !starting {
+                Text("A team setup is saved. Choosing Single agent leaves that setup in place.")
+            }
+            Text("You can start a draft with New ticket in the sidebar. Saving a draft won’t queue it.")
+        }
+    }
+
+    @ViewBuilder private var defaultChoice: some View {
+        let current = context.execution["default_family"].text
+        let preset = context.execution["default_preset"].text
+        let retired = current == "single_agent" && !["", "single_agent"].contains(preset)
+        if context.execution["default_version"].number == nil || current.isEmpty {
+            Text("The default workflow is unavailable. Refresh project settings.")
+        } else {
+            Text("New tickets default to \(current == "trip" ? "TRIP" : "Single agent").")
+            if retired { Text("The saved preset is retired. Save a supported default.") }
+            if current != family || retired {
+                Button("Make \(familyName) the default…") { saveDefault() }
+                    .disabled(context.mutationIssue != nil || !model.formsAvailable || (edit != nil && edit != .workflow))
+            }
+        }
+    }
+
+    @ViewBuilder private var coexistence: some View {
+        if context.managesWorkflow {
+            let version = context.trip["detected"]["manifest_version"].text
+            let bundled = context.trip["bundled_version"].text
+            Text("LLMRelay uses its own TRIP \(bundled). Project files, standalone workflows and CLI preferences stay unchanged.")
+            if !version.isEmpty {
+                Text("This folder also has TRIP \(version). Both versions stay in place.")
+            } else if context.inspected && !["absent", "compatible"].contains(context.detectedKind) {
+                Text("This folder has its own workflow. LLMRelay leaves it in place.")
+            }
+        } else {
+            Text("Update LLMRelay and restart the service to keep team setup separate from project files.")
+        }
+    }
+
+    private var writerProfiles: [String] {
+        context.execution["profiles"].items.compactMap { profile in
+            let writer = profile["current_revision"]
+            guard writer["purpose"] == "workspace_writer", writer["authority"] == "workspace_write",
+                  writer["session_contract"] == "retained", !writer.id.isEmpty else { return nil }
+            return writer.id
+        }
+    }
+
+    private var writerActive: Bool {
+        guard let config = context.execution["configurations"].items.first, !config.id.isEmpty else { return false }
+        return context.execution["admissions"].items.contains {
+            $0["state"] == "activated" && $0["execution_config_revision_id"].text == config.id &&
+                writerProfiles.contains($0["profile_revision_id"].text)
+        }
+    }
+
+    private var singleAgent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Verify a writer").font(.title3.bold())
+            Label("Project instructions and checks", systemImage: context.execution["configurations"].items.isEmpty ? "circle" : "checkmark.circle.fill")
+            Label("Writer profile", systemImage: writerProfiles.isEmpty ? "circle" : "checkmark.circle.fill")
+            Label("Writer tested and activated", systemImage: writerActive ? "checkmark.circle.fill" : "circle")
+            Text("Set up a writer in Providers. Sign in through the provider’s CLI. A test can use quota. The service checks eligibility again before work starts.")
+            Text("Use Back in Providers to return to this project. The team setup stays in place.")
+            if writerActive {
+                Button("Review writer profiles") { model.openProviders(.writers) }.desktopAction(.navigation)
+            }
+        }
+    }
+
+    private var finish: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("\(familyName) · \(context.project["display_name"].text)").font(.title3.bold())
+            if !verified {
+                Text("Verification has changed. Go back and check this project again.")
+            } else {
+                Text(single ? "A writer is active for this project." : "The team passed the local and published checks for this project.")
+            }
+            defaultChoice
+            Text(context.project["queue_paused"].flag ? "Automatic start is off. Drafts stay unqueued." :
+                "Automatic start is on. Eligible queued tickets can start and spend quota. Drafts stay unqueued.")
+            Text("Choose New ticket in the sidebar to start a draft for this project. Check its workflow before choosing Queue task.")
+        }
+    }
+
+    private var verified: Bool {
+        single ? writerActive : state == "activated" && context.trip["readiness"] == "ready" &&
+            runtime.verifiedRevision == context.state["revision"] && !runtime.verifiedRevision.isNull
+    }
+}
+
+extension ProjectGuide {
+    @ViewBuilder private var teamContent: some View {
+        if !recoveringFiles { coexistence }
+        if !setup["recoveries"].items.isEmpty {
             ForEach(setup["recoveries"].items.indices, id: \.self) { index in
                 let record = setup["recoveries"].items[index]
                 SetupRecovery(context: context, setup: setup, record: record)
                     .id([record["record_id"].text, record["session_id"].text, String(record["task_version"].number ?? -1)])
             }
-            if editing && canEdit {
-                SetupProposalForm(context: context, draft: $draft, correction: correction) {
-                    draft = original
-                    editing = false
-                    Self.drafts[context.project.id] = nil
+        }
+        if recoveringFiles {
+            InstallationReview(context: context)
+        } else if context.managesWorkflow {
+            if stage == .manager {
+                managerStep
+            } else if stage == .team {
+                teamStep
+            } else if legacyProposal && state != "activated" && !needsWorkspace {
+                Text("This older proposal would change project files. Go back to Team to save a new proposal in LLMRelay.")
+            } else {
+                verificationStep
+            }
+            if !model.formsAvailable { Text("Check local draft storage and refresh before editing.") }
+        }
+        details
+    }
+
+    @ViewBuilder private var managerStep: some View {
+        if needsWorkspace && setup["probe_attempt_id"].isNull {
+            Text("The Manager’s workspace needs recovery. Retry with \(manager.profileLabel). No agent will start.")
+        } else if starting {
+            Text("Choose the Manager").font(.title3.bold())
+            if !context.inspected {
+                Text("Check this folder for a standalone workflow. This records the local version without calling a model or changing project files.")
+            } else {
+                Text("Sign in through your provider’s CLI. Prepare a separate copy now. You decide when to let the Manager read project files and use quota.")
+                SetupProfileFields(context: context, role: "manager", choice: managerBinding)
+                    .disabled(!model.formsAvailable || !canWriteEditor)
+                Button("Check project files again…") { inspectProject() }.disabled(form != nil || context.mutationIssue != nil)
+            }
+        } else if state == "discovery" && !canEdit {
+            discovery
+        } else {
+            Text("Manager · \(manager.profileLabel)").font(.headline)
+            Text(setup["proposal"].isNull ? "The Manager has reported. Continue to choose the team." :
+                 "The saved team uses this Manager. Review the team before changing settings.")
+        }
+        Button("Check sign-in in Providers") { model.openProviders(.overview) }.desktopAction(.navigation)
+    }
+
+    @ViewBuilder private var teamStep: some View {
+        if edit == .proposal {
+            Text("Team · \(page.rawValue)").font(.title3.bold())
+            Text("Changes save locally. Review all settings before sending the proposal.")
+            SetupProposalForm(context: context, draft: draftBinding, correction: correction, page: page)
+                .disabled(!canWriteEditor || !canEdit)
+            if !canEdit { Text("Setup changed. Close the draft to review current progress.") }
+        } else {
+            Text("Review the team").font(.title3.bold())
+            if setup["proposal"].isNull {
+                Text("The Manager has reported. Choose the other five roles, review the instructions and check each command.")
+            } else {
+                Text(verbatim: proposalSummary(setup["proposal"])).textSelection(.enabled)
+                if canEdit && !legacyProposal {
+                    Button("Edit team and checks") { startProposal() }.disabled(!model.formsAvailable)
+                }
+            }
+            if !canEdit { Text("Wait for setup sessions to stop and resolve any open recovery steps before editing.") }
+        }
+    }
+
+    private var missing: [String] { setupRoles.filter { setup.receipt($0).isNull } }
+    private var permits: Int64? { setup["probe_status"]["issued_permits"].number }
+    private var activationReady: Bool {
+        missing.isEmpty && (permits == 0 || (state == "preflight_complete" && setup["probe_attempt_id"].isNull))
+    }
+    private var probeRole: String { selectedRole.isEmpty ? (missing.first ?? "manager") : selectedRole }
+    private var checkingAgain: Bool { (permits ?? 0) > Int64(missing.count) }
+    private var probeProfiles: String {
+        setupRoles.map { "\($0.roleTitle) · \(setup.selection($0)["profile"].profileLabel)" }.joined(separator: "\n")
+    }
+    private var canAuthorize: Bool {
+        setup["proposal_hash"].isDigest && setup["recoveries"].items.isEmpty && setupRoles.allSatisfy { role in
+            let selection = setup.selection(role)
+            let proposal = setup["proposal"]
+            let proposed = role == "manager" ? proposal["host_manager"] : proposal["profiles"][proposal["roles"][role]["profile"].text]
+            return selection["profile"].completeProfile && selection["profile"] == proposed &&
+                selection["profile_hash"].isDigest && selection["current_adapter_hash"].isDigest
+        }
+    }
+    private var probeEffect: String {
+        "Allow tests for these six roles in a separate workspace. Only the Implementer can edit that copy. Matching results may be reused. You start each session separately. Starts and resumes can use quota and make several paid requests. Activation is separate."
+    }
+
+    @ViewBuilder private var verificationStep: some View {
+        if needsWorkspace || state == "draft" {
+            Text(needsWorkspace ? "Recover the team’s workspace" : "Verify team settings").font(.title3.bold())
+            Text(verbatim: probeProfiles)
+            Text("\(missing.count) of 6 roles lack matching results. The service checks which results it can reuse.")
+            Text(probeEffect)
+            if !canAuthorize { Text("Profiles or checks need attention. Refresh and review the saved team.") }
+        } else if ["probing", "preflight_complete"].contains(state) {
+            if activationReady {
+                InstallationReview(context: context)
+            } else if !setup["probe_attempt_id"].text.isEmpty {
+                Text("Setup checks · \(6 - missing.count) of 6 passed").font(.title3.bold())
+                Text("Resume each role once for its report, except the Final Verifier. Starts and resumes can use quota.")
+                if checkingAgain { Text("Some roles need a new check. Only roles with a pending check can start.") }
+                Picker("Role to check", selection: Binding(get: { probeRole }, set: { selectedRole = $0 })) {
+                    ForEach(setupRoles, id: \.self) { role in
+                        Text("\(role.roleTitle) · \(setup.receipt(role).isNull ? "Needs a check" : "Result recorded")").tag(role)
+                    }
+                }
+                SetupInvocation(context: context, role: probeRole, discovery: false, recheck: checkingAgain).id(probeRole)
+            } else {
+                Text("Some results are missing. Go back to Team to review the proposal.")
+            }
+        } else if state == "activated" {
+            if context.trip["readiness"] != "ready" {
+                Text("Your saved team needs review. Check the project files again or review the team.")
+                Button("Check project files again…") { inspectProject() }.disabled(context.mutationIssue != nil)
+            }
+        } else {
+            Text("This setup needs review. Refresh and check Diagnostics before continuing.")
+        }
+        if canEdit && correction {
+            Button("Review and change team") { startProposal() }.disabled(!model.formsAvailable)
+        }
+        if context.trip["readiness"] == "ready" && !setup.isNull {
+            if state == "activated" {
+                ProjectRuntime(context: context, runtime: $runtime)
+            } else {
+                DisclosureGroup("Check the previously activated team") {
+                    ProjectRuntime(context: context, runtime: $runtime)
+                }
+            }
+        }
+    }
+
+    private var discovery: some View {
+        let action = control["next_action"]["action"].text
+        return VStack(alignment: .leading, spacing: 10) {
+            if model.pending != nil || model.busy || (model.refreshing && !hasDiscoverySession) {
+                Text("Checking the Manager’s status. Wait for the latest result.")
+            } else if canCancel && action == "launch" && control["hold"].isNull {
+                Text("Paused · The Manager hasn’t started").font(.title3.bold())
+                Text("Start and resume let the Manager read selected project files. Both can use account quota and make several paid requests.")
+            } else if !hasDiscoverySession {
+                Text("Preparation needs review. Refresh to check whether the Manager can start.")
+                if setup["can_cancel_preparation"].isNull {
+                    Text("This service hasn’t confirmed that cancellation is safe. Check Diagnostics before starting again.")
                 }
             } else {
-                if recoveringFiles {
-                    InstallationReview(context: context)
-                } else if !context.managesWorkflow {
-                    Text("Update LLMRelay and restart its service before setting up a team. This service can’t keep setup separate from project files.").foregroundColor(.orange)
-                } else if legacyProposal && !needsWorkspace && state != "activated" {
-                    Text("This older proposal would change project files. Edit it and save a new proposal in LLMRelay to continue.").foregroundColor(.orange)
+                Text("Manager session").font(.title3.bold())
+            }
+            SetupInvocation(context: context, role: "manager", discovery: true)
+            if action == "stop" || action == "retry_stop" {
+                let title = action == "retry_stop" ? "Retry stopping Manager" : "Stop Manager"
+                Button(title, role: .destructive) {
+                    context.setupAction(["action": "stop_setup_manager", "setup_operation_id": context.setupID,
+                                         "expected_project_version": context.project["version"]],
+                                        title, "Request a stop for \(manager.profileLabel). Wait for confirmed exit before replacing the Manager. This keeps setup open.")
+                }.desktopAction(.destructive).disabled(context.mutationIssue != nil)
+            }
+            if canChangeManager {
+                if changingManager {
+                    SetupProfileFields(context: context, role: "manager", choice: managerBinding)
+                        .disabled(!model.formsAvailable || !canWriteEditor)
+                    Text("Replace the current preparation. You’ll review any launch separately.")
+                    if !canReplace { Text("Choose a different provider, model or effort to replace the Manager.") }
+                    Button("Keep current Manager") { closeDraft() }
                 } else {
-                    stages
+                    Button("Change Manager or prepare a restart") { changingManager = true }
                 }
-                if canEdit {
-                    Button(correction ? "Review and change setup" : "Edit setup proposal") {
-                        draft.manager = AgentChoice(manager)
-                        editing = true
+            }
+            if canCancel && !changingManager {
+                Button("Cancel preparation…", role: .destructive) { cancelPreparation() }.desktopAction(.destructive)
+                Text("Cancel ends this preparation. Finish later keeps it available.").foregroundColor(.secondary)
+            }
+            DisclosureGroup("Manager details") {
+                VStack(alignment: .leading) {
+                    Text(verbatim: control["next_action"]["reason"].text)
+                    ForEach(["current", "requested", "effective"], id: \.self) { key in
+                        Text("\(key.capitalized) · \(control[key].isNull ? "Unavailable" : control[key].profileLabel)")
                     }
-                } else if context.managesWorkflow && correction && !needsWorkspace && setup["recoveries"].items.isEmpty {
-                    Text("Wait for setup sessions to stop before proposing a correction.")
-                }
-                if context.trip["readiness"] == "ready" && !setup.isNull && !recoveringFiles {
-                    Divider()
-                    ProjectRuntime(context: context)
-                }
-            }
-        }
-        .onAppear { visible = true }
-        .onDisappear {
-            visible = false
-            if editing || draft != original {
-                Self.drafts[context.project.id] = (scope, draft, editing)
-            } else if Self.drafts[context.project.id]?.scope == scope {
-                Self.drafts[context.project.id] = nil
+                }.textSelection(.enabled)
             }
         }
     }
 
-    private var header: some View {
-        let detected = context.trip["detected"]
-        let localVersion = detected["manifest_version"].text
-        let bundled = context.trip["bundled_version"].text
-        let proofs = setupRoles.filter { !setup.receipt($0).isNull }.count
-        let activated = state == "activated" && context.trip["readiness"] == "ready"
-        return VStack(alignment: .leading, spacing: 8) {
-            Text("Team setup").font(.title3.bold())
-            if context.managesWorkflow && !recoveringFiles {
-                Text("LLMRelay uses its own TRIP \(bundled). Setup leaves your project files and CLI skills unchanged.")
-                if !localVersion.isEmpty && localVersion != bundled {
-                    let difference = localVersion.compare(bundled, options: .numeric) == .orderedDescending ? "newer" : "older"
-                    Text("This project’s TRIP \(localVersion) is \(difference) than LLMRelay’s copy. Your version stays in place.").foregroundColor(.orange)
-                } else if context.inspected && !["absent", "compatible"].contains(context.detectedKind) {
-                    Text("We found a different local setup. You can leave those files in place.")
-                }
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !context.trip["detected"]["configuration_error"].isNull {
+                Text("Couldn’t read local TRIP settings safely. Choose team settings in LLMRelay.")
             }
-            Label("Check project files", systemImage: context.inspected ? "checkmark.circle.fill" : "circle")
-            Label("Review the Manager’s suggestions and save your team", systemImage: setup["proposal"].isNull || legacyProposal ? "circle" : "checkmark.circle.fill")
-            Label("Check each role · \(proofs) of 6 passed", systemImage: proofs == 6 ? "checkmark.circle.fill" : "circle")
-            Label("Activate the team", systemImage: activated ? "checkmark.circle.fill" : "circle")
-            Text(activated ? "Before starting tickets, check installed CLIs and verify the team below." :
-                 "After activation, verify the team for tickets. Starting and resuming checks can use provider quota.")
-            projectInspection
-        }
-    }
-
-    private var projectInspection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Button("Check project files") {
-                    context.setupAction(["action": "inspect_project", "project_id": context.project["id"]],
-                                        "Check project files", "Check this repository and record any local TRIP version. This uses no model calls and changes no project files.")
-                }.disabled(editing || recoveringFiles || !context.managesWorkflow)
-                Text("No model calls.").foregroundColor(.secondary)
-                Spacer()
-                Button("Diagnostics") { context.model.navigate(.diagnostics) }
+            if !setup["error"].text.isEmpty {
+                Text("Setup needs attention. Review recovery steps or open Diagnostics.")
             }
             DisclosureGroup("Setup details") {
                 VStack(alignment: .leading, spacing: 5) {
@@ -1589,178 +2297,386 @@ private struct TripSetup: View {
                     Text("Team · \(context.trip["readiness"].text.words)")
                     Text(verbatim: context.trip["reason"].text)
                     if !setup.isNull { Text("Setup \(context.setupID.text) · \(state.words)") }
-                }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-            }
-            if !context.trip["detected"]["configuration_error"].isNull {
-                Text("We couldn’t read local TRIP settings safely. Choose team settings in LLMRelay.")
-            }
-            if !setup["error"].text.isEmpty {
-                Text("Setup needs attention. Review the recovery options below or open Diagnostics.")
-                DisclosureGroup("Technical details") { Text(verbatim: setup["error"].text).textSelection(.enabled) }
-            }
-            if !setup["proposal"].isNull {
-                DisclosureGroup("Saved proposal and setup evidence") {
-                    VStack(alignment: .leading, spacing: 8) {
+                    if !setup["error"].text.isEmpty { Text(verbatim: setup["error"].text) }
+                    if !setup["proposal"].isNull {
                         Text(verbatim: proposalSummary(setup["proposal"]))
                         Text("Proposal \(setup["proposal_hash"].text)")
+                        Text("AGENTS.md · SHA-256 \(desktopDigest(setup["proposal"]["agents_file"]["approved_content"].text))")
                         Text(verbatim: setup["proposal"]["agents_file"]["approved_content"].text)
                         ForEach(setupRoles, id: \.self) { role in
                             let receipt = setup.receipt(role)
                             let selection = setup.selection(role)
-                            Text("\(role.roleTitle) · \(receipt.isNull ? "No matching setup receipt" : "Setup receipt recorded \(receipt["created_at"].localTime)")")
+                            Text("\(role.roleTitle) · \(receipt.isNull ? "No matching result" : "Checked \(receipt["created_at"].localTime)")")
                             Text("Profile \(selection["profile_hash"].text)\nAdapter \(selection["current_adapter_hash"].text)")
-                            if !receipt["reused_from_receipt_id"].isNull { Text("Reused proof \(receipt["reused_from_receipt_id"].text)") }
+                            if !receipt["reused_from_receipt_id"].isNull { Text("Reused result \(receipt["reused_from_receipt_id"].text)") }
                         }
-                    }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                }
+                    }
+                }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            }
+            Button("Diagnostics") { model.navigate(.diagnostics) }.desktopAction(.navigation)
+        }
+    }
+}
+
+extension ProjectGuide {
+    private var footer: some View {
+        HStack {
+            if stage != .folder {
+                Button("Back") { back() }.desktopAction(.secondary)
+            }
+            Button("Finish later") {
+                guard context.verifySelection(), model.flushForms() else { return }
+                if model.returnPage != nil { model.goBack() }
+                else { model.openOverview(.board, revision: context.state["revision"].text, project: context.project.id) }
+            }.desktopAction(.secondary)
+            DesktopHelp("Finish later", "Keep local drafts and the current service setup. Leaving this page does not stop sessions or cancel preparation.")
+            Spacer()
+            if cancellationMismatch {
+                Button("Refresh") { model.refresh() }.desktopAction(.primary)
+            } else if !waiting {
+                primaryAction.desktopAction(.primary)
             }
         }
     }
 
-    @ViewBuilder private var stages: some View {
-        switch needsWorkspace ? "workspace_recovery_required" : state {
-        case "", "aborted", "superseded":
-            if !context.inspected {
-                Text("Choose Check project files above to begin.")
-            } else {
-                if context.trip["readiness"] == "ready" {
-                    Text("This team has no current setup record. Review the project and prepare a new team.")
-                }
-                Text("Choose a Manager to read project information and suggest settings. Sign in through your provider’s CLI.")
-                SetupProfileFields(context: context, role: "manager", choice: $draft.manager)
-                Text("Preparing an isolated workspace checks compatibility without starting an agent. Start discovery separately to use your provider account.")
-                Button("Prepare discovery workspace") { begin(draft.manager.config, retry: false) }
-                    .disabled(!draft.manager.config.completeProfile)
+    @ViewBuilder private var primaryAction: some View {
+        if stage == .folder {
+            Button("Continue") { stage = .workflow }
+        } else if stage == .workflow {
+            Button("Continue") {
+                guard context.verifySelection(), model.flushForms() else { return }
+                if edit == .workflow { resetEditor() }
+                stage = single ? .verification : Self.nextStage(context)
             }
-        case "workspace_recovery_required":
-            if setup["probe_attempt_id"].isNull {
-                Text("Recover the discovery workspace with its original manager · \(manager.profileLabel)")
-                Button("Retry discovery workspace reservation") { begin(manager, retry: true) }
-                    .disabled(!manager.completeProfile || setup["discovery_attempt_id"].text.isEmpty)
-            } else {
-                authorizeProbes(retry: true)
-            }
-        case "discovery": discovery
-        case "draft":
-            authorizeProbes(retry: false)
-        case "probing", "preflight_complete":
-            let permits = setup["probe_status"]["issued_permits"].number
-            let outstanding = permits ?? 0
-            let missing = setupRoles.filter { setup.receipt($0).isNull }
-            if missing.isEmpty && (permits == 0 || (state == "preflight_complete" && setup["probe_attempt_id"].isNull)) {
-                InstallationReview(context: context)
-            } else if !setup["probe_attempt_id"].text.isEmpty {
-                Text("Run setup checks").font(.title3.bold())
-                Text("Resume each role once to collect its report, except the Final Verifier. Starting and resuming can use quota.")
-                if outstanding > Int64(missing.count) {
-                    Text("The service still requires checks for previously recorded profiles. Only roles with an outstanding permit can launch.")
-                }
-                ForEach(setupRoles, id: \.self) { role in
-                    SetupInvocation(context: context, role: role, discovery: false, recheck: outstanding > Int64(missing.count))
+        } else if stage == .finish {
+            if !context.selectedDraft.isNull {
+                Button("Return to ticket") {
+                    model.openOverview(.tickets, revision: context.state["revision"].text,
+                                       project: context.project.id, task: context.selectedDraft.id)
                 }
             } else {
-                Text("Required proof is missing. Review the saved proposal and prepare a correction.")
+                Button("Open project board") {
+                    model.openOverview(.board, revision: context.state["revision"].text, project: context.project.id)
+                }
             }
-        case "activated":
-            if context.trip["readiness"] != "ready" {
-                Text("Your saved team needs attention. Check project files again or review and change setup.")
+        } else if single {
+            if writerActive { Button("Continue") { stage = .finish } }
+            else { Button("Set up writer…") { model.openProviders(.writers) } }
+        } else if context.ambiguous || (!context.managesWorkflow && !recoveringFiles) {
+            Button("Refresh") { model.refresh() }
+        } else if !recoveringFiles {
+            switch stage {
+            case .manager: managerAction
+            case .team: teamAction
+            case .verification: verificationAction
+            default: EmptyView()
             }
-        default:
-            Text("This setup state is unavailable in this app. Refresh before continuing.")
         }
+    }
+
+    @ViewBuilder private var managerAction: some View {
+        if needsWorkspace && setup["probe_attempt_id"].isNull {
+            Button("Retry preparation…") { begin(manager, retry: true) }
+                .disabled(!manager.completeProfile || setup["discovery_attempt_id"].text.isEmpty || context.mutationIssue != nil)
+        } else if starting && !context.inspected {
+            Button("Check project files…") { inspectProject() }.disabled(context.mutationIssue != nil)
+        } else if starting {
+            Button("Prepare workspace…") { begin(draft.manager.config, retry: false) }
+                .disabled(!draft.manager.config.completeProfile || !canWriteEditor || !model.formsAvailable || context.mutationIssue != nil)
+        } else if state == "discovery" && !canEdit {
+            if changingManager && canChangeManager {
+                Button(restart ? "Prepare restart…" : "Replace Manager…") { replaceManager() }
+                    .disabled(!canReplace || !canWriteEditor || context.mutationIssue != nil)
+            } else {
+                SetupInvocation(context: context, role: "manager", discovery: true, controlsOnly: true)
+                    .disabled(context.mutationIssue != nil || model.refreshing)
+            }
+        } else if Self.nextStage(context) != .manager {
+            Button("Continue") { stage = .team }
+        } else {
+            Button("Refresh") { model.refresh() }
+        }
+    }
+
+    @ViewBuilder private var teamAction: some View {
+        if edit == .proposal {
+            if page == .review {
+                Button(correction ? "Save correction…" : "Save proposal…") { saveProposal() }
+                    .disabled(draft.issue != nil || context.mutationIssue != nil || !canEdit || !canWriteEditor)
+            } else {
+                Button("Continue") {
+                    guard model.flushForms() else { return }
+                    switch page {
+                    case .roles: page = .policy
+                    case .policy: page = .checks
+                    case .checks: page = .review
+                    case .review: break
+                    }
+                }.disabled(!canEdit || !canWriteEditor || (page == .roles && draft.teamIssue != nil) ||
+                           (page == .policy && draft.policyIssue != nil))
+            }
+        } else if setup["proposal"].isNull || (legacyProposal && state != "activated") {
+            Button("Choose team") { startProposal() }.disabled(!canEdit || !model.formsAvailable)
+        } else {
+            Button("Continue") { stage = .verification }
+        }
+    }
+
+    @ViewBuilder private var verificationAction: some View {
+        if needsWorkspace || state == "draft" {
+            Button(needsWorkspace ? "Retry team workspace…" : "Authorize team checks…") { authorizeProbes() }
+                .disabled(!canAuthorize || context.mutationIssue != nil || legacyProposal)
+        } else if !legacyProposal && ["probing", "preflight_complete"].contains(state) {
+            if activationReady {
+                InstallationReview(context: context, controlsOnly: true).disabled(context.mutationIssue != nil)
+            } else if !setup["probe_attempt_id"].text.isEmpty {
+                SetupInvocation(context: context, role: probeRole, discovery: false, recheck: checkingAgain, controlsOnly: true)
+                    .id(probeRole).disabled(context.mutationIssue != nil)
+            }
+        } else if verified {
+            Button("Continue") { stage = .finish }
+        } else if state == "activated" && context.trip["readiness"] == "ready" {
+            ProjectRuntime(context: context, runtime: $runtime, controlsOnly: true)
+        } else {
+            Button("Refresh") { model.refresh() }
+        }
+    }
+
+    private func back() {
+        guard context.verifySelection(), model.canDiscardEdits() else { return }
+        if edit == .proposal && page != .roles {
+            switch page {
+            case .review: page = .checks
+            case .checks: page = .policy
+            default: page = .roles
+            }
+            return
+        }
+        if edit == .proposal || changingManager {
+            resetEditor()
+            return
+        }
+        if edit != nil { resetEditor() }
+        switch stage {
+        case .folder: break
+        case .workflow: stage = .folder
+        case .manager: stage = .workflow
+        case .team: stage = .manager
+        case .verification: stage = single ? .workflow : .team
+        case .finish: stage = .verification
+        }
+    }
+}
+
+extension ProjectGuide {
+    private var canWriteEditor: Bool { form.map { context.editable($0) } ?? true }
+
+    private var managerBinding: Binding<AgentChoice> {
+        Binding(get: { draft.manager }, set: { value in
+            guard let record = editor(.manager) else { return }
+            draft.manager = value
+            model.saveForm(record, fields: draft.managerFields)
+        })
+    }
+
+    private var draftBinding: Binding<SetupDraft> {
+        Binding(get: { draft }, set: { value in
+            guard let form, edit == .proposal, canWriteEditor else { return }
+            draft = value
+            model.saveForm(form, fields: value.fields)
+        })
+    }
+
+    private func editor(_ kind: SetupEdit) -> DesktopForm? {
+        guard context.verifySelection(), model.formsAvailable, canWriteEditor else { return nil }
+        if let form { return edit == kind ? form : nil }
+        guard let record = model.makeForm(.setup) else { return nil }
+        edit = kind
+        form = record
+        return record
+    }
+
+    private func resetEditor() {
+        form = nil
+        edit = nil
+        changingManager = false
+        page = .roles
+        draft = SetupDraft(project: context.project, setup: setup)
+    }
+
+    private func closeDraft() {
+        guard model.flushForms() else { return }
+        resetEditor()
+    }
+
+    private func chooseFamily(_ value: String) {
+        guard value != family else { return }
+        family = value
+        if let record = editor(.workflow) { model.saveForm(record, fields: ["family": .string(value)]) }
+    }
+
+    private func saveDefault() {
+        guard context.ready(), let record = editor(.workflow) else { return }
+        model.saveForm(record, fields: ["family": .string(family)])
+        context.saveDefault(family, form: record) { recordedChange() }
+    }
+
+    private func startProposal() {
+        guard canEdit, let record = editor(.proposal) else { return }
+        draft = SetupDraft(project: context.project, setup: setup)
+        model.saveForm(record, fields: draft.fields)
+        stage = .team
+        page = .roles
+    }
+
+    private func resume(_ record: DesktopForm, _ values: J) {
+        guard form == nil, !context.ambiguous, context.verifySelection() else { return }
+        let choice = values["family"].text
+        var restored = SetupDraft(project: context.project, setup: setup)
+        if values.fields.count == 1 && ["trip", "single_agent"].contains(choice) {
+            edit = .workflow
+            stage = .workflow
+        } else if values.fields.count == 2 && choice == "trip" && ((starting && context.inspected) || canChangeManager) {
+            guard let manager = restored.manager.restoring(values["manager"], role: "manager", draft: restored) else {
+                model.showError("Review the saved Manager settings first.")
+                return
+            }
+            restored.manager = manager
+            guard restored.managerFields == values else { model.showError("Review the saved Manager settings first."); return }
+            edit = .manager
+            changingManager = !starting
+            stage = .manager
+        } else if canEdit && restored.restore(values, allowManagerChange: correction) {
+            edit = .proposal
+            stage = .team
+            page = .roles
+        } else {
+            model.showError("These settings can’t be applied to this setup. Review the saved text and current progress.")
+            return
+        }
+        form = record
+        draft = restored
+        family = choice
+    }
+}
+
+extension ProjectGuide {
+    private func recordedChange() {
+        waitingForRevision = context.state["revision"]
+        resetEditor()
+    }
+
+    private func inspectProject() {
+        guard form == nil, context.managesWorkflow, !recoveringFiles else { return }
+        context.setupAction(["action": "inspect_project", "project_id": context.project["id"]],
+                            "Check project files", "Check this folder and record any local TRIP version. No model calls or file changes.",
+                            success: { _ in recordedChange() })
     }
 
     private func begin(_ profile: J, retry: Bool) {
-        guard context.managesWorkflow, context.verifySelection() else { return }
-        let reserve = {
-            guard visible, retry || draft.manager.config == profile else { return }
-            context.setupAction(["action": "begin_setup", "project_id": context.project["id"],
-                                 "expected_project_version": context.project["version"], "host_manager": profile],
-                                retry ? "Retry discovery workspace reservation" : "Prepare discovery workspace",
-                                "Reserve an isolated workspace for \(profile.profileLabel). No model calls. You’ll decide when to start discovery.")
-        }
+        guard context.managesWorkflow, profile.completeProfile, context.ready() else { return }
+        let request: J = ["action": "begin_setup", "project_id": context.project["id"],
+                          "expected_project_version": context.project["version"], "host_manager": profile]
+        let detail = "Reserve a separate workspace for \(profile.profileLabel). No model calls. You’ll decide when the Manager starts."
         if retry {
-            reserve()
+            guard needsWorkspace, setup["probe_attempt_id"].isNull, profile == manager else { return }
+            context.setupAction(request, "Retry preparation", detail, success: { _ in recordedChange() })
         } else {
-            preflightTripProbe(profile, model: context.model, submit: reserve)
+            guard starting, context.inspected, let record = editor(.manager) else { return }
+            model.saveForm(record, fields: draft.managerFields)
+            preflightTripProbe(profile, model: model) {
+                guard visible, stage == .manager, form?.id == record.id, draft.manager.config == profile,
+                      model.forms(.setup).first(where: { $0.id == record.id })?.fields == draft.managerFields else { return }
+                context.setupAction(request, "Prepare workspace", detail, form: record, success: { _ in recordedChange() })
+            }
         }
     }
 
-    private var discovery: some View {
-        let action = control["next_action"]["action"].text
-        let current = manager == draft.manager.config
-        let restart = current && !control["hold"].isNull && control["quiescent"].flag && action == "change"
-        let title = restart ? "Restart discovery manager" : "Change discovery manager"
-        return VStack(alignment: .leading, spacing: 10) {
-            Text("Discovery manager").font(.title3.bold())
-            if action == "launch" && control["hold"].isNull && setup.receipt("manager").isNull &&
-                setup.selection("manager")["compatibility"].allowsFreshCheck && setup["recoveries"].items.isEmpty &&
-                !setup["sessions"].items.contains(where: { $0["attempt_id"] == setup["discovery_attempt_id"] }) {
-                Text("Setup is paused. The Manager hasn’t started. Choose Launch manager discovery below when you’re ready.")
-                Text("The Manager can read selected project files. Launch and a later resume can both use quota. Each session may make several model requests.")
-            } else if canEdit {
-                Text("The Manager has reported. Edit the setup proposal below to review suggestions and choose the team.")
+    private var restart: Bool {
+        manager == draft.manager.config && !control["hold"].isNull && control["next_action"]["action"] == "change"
+    }
+    private var canReplace: Bool {
+        canChangeManager && draft.manager.config.completeProfile && (manager != draft.manager.config || restart)
+    }
+
+    private func replaceManager() {
+        let profile = draft.manager.config
+        guard canReplace, context.ready() else { return }
+        preflightTripProbe(profile, model: model) {
+            guard visible, stage == .manager, changingManager, canReplace, draft.manager.config == profile else { return }
+            context.setupAction(["action": "change_setup_manager", "setup_operation_id": context.setupID,
+                                 "expected_project_version": context.project["version"], "host_manager": profile],
+                                restart ? "Prepare restart" : "Replace Manager",
+                                "Replace \(manager.profileLabel) with \(profile.profileLabel). Prepare a new workspace without starting a session. Any local draft stays available for review.",
+                                success: { _ in recordedChange() })
+        }
+    }
+
+    private func saveProposal() {
+        guard let form, edit == .proposal, canEdit, canWriteEditor, page == .review, draft.issue == nil,
+              model.forms(.setup).first(where: { $0.id == form.id })?.fields == draft.fields else { return }
+        let value = draft.proposal
+        let action: J = correction ? "revise_setup_draft" : "save_setup_draft"
+        let title = correction ? "Save corrected proposal" : "Save setup proposal"
+        let effect = correction ? "Create a replacement proposal. The current active settings stay in place until activation." :
+            "Save this proposal for separate approval."
+        context.setupAction(["action": action, "setup_operation_id": context.setupID,
+                             "expected_project_version": context.project["version"], "proposal": value],
+                            title, "\(effect) No checks run or project files change.\n\n" + proposalSummary(value),
+                            form: form, success: { _ in
+            recordedChange()
+            stage = .verification
+        })
+    }
+
+    private func authorizeProbes() {
+        guard !legacyProposal, canAuthorize, needsWorkspace || state == "draft" else { return }
+        context.setupAction(["action": "authorize_setup_probes", "setup_operation_id": context.setupID,
+                             "proposal_hash": setup["proposal_hash"]],
+                            needsWorkspace ? "Retry team workspace" : "Authorize team checks",
+                            "\(probeEffect)\n\n\(probeProfiles)", success: { _ in recordedChange() })
+    }
+
+    private func cancelPreparation() {
+        guard canCancel, context.ready() else { return }
+        let attempt = setup["discovery_attempt_id"]
+        let request: J = ["action": "cancel_setup_preparation", "project_id": context.project["id"],
+                          "expected_project_version": context.project["version"], "setup_operation_id": context.setupID,
+                          "discovery_attempt_id": attempt]
+        let effect = "End the unstarted preparation for \(manager.profileLabel). This can’t be undone. You can prepare again later. The checkout and any active configuration stay in place. Earlier settings may need review. No agent starts."
+        context.setupAction(request, "Cancel preparation", effect, validate: { reply in
+            let result = reply["result"], detail = result["detail"]
+            return result["entity_kind"] == "trip_setup" && result["entity_id"] == context.setupID &&
+                result["state"] == "aborted" && result.advances(context.project["version"]) &&
+                detail["project_id"] == context.project["id"] && detail["setup_operation_id"] == context.setupID &&
+                detail["discovery_attempt_id"] == attempt && !detail["readiness"].text.isEmpty
+        }) { reply in
+            cancellation = reply["result"]
+            recordedChange()
+        }
+    }
+
+    private var cancellationMismatch: Bool {
+        guard !waiting, !cancellation.isNull, let expected = cancellation["version"].number else { return false }
+        let detail = cancellation["detail"]
+        let version = context.project["version"].number ?? -1
+        return version < expected || (version == expected &&
+            (detail["restored_setup_operation_id"] != context.trip["setup_operation_id"] ||
+             detail["restored_setup_operation_id"] != context.setupID ||
+             detail["readiness"] != context.trip["readiness"] || context.ambiguous))
+    }
+
+    @ViewBuilder private var cancellationNotice: some View {
+        if !cancellation.isNull && cancellation["version"] == context.project["version"] {
+            let detail = cancellation["detail"]
+            if context.trip["readiness"] == "ready" && setup["state"] == "activated" {
+                Text("Preparation cancelled. Your previously active team is selected. Check verification before starting tickets.")
             } else {
-                Text(verbatim: control["next_action"]["reason"].text)
-            }
-            DisclosureGroup("Manager details") {
-                ForEach(["current", "requested", "effective"], id: \.self) { key in
-                    Text("\(key.capitalized) · \(control[key].isNull ? "Unavailable" : control[key].profileLabel)")
+                Text("Preparation cancelled. The checkout was kept. Review the current settings before starting a new setup.")
+                if !detail["reason"].text.isEmpty {
+                    DisclosureGroup("Details") { Text(verbatim: detail["reason"].text).textSelection(.enabled) }
                 }
             }
-            if action == "stop" || action == "retry_stop" {
-                Button(action == "retry_stop" ? "Retry Stop discovery manager" : "Stop discovery manager") {
-                    context.setupAction(["action": "stop_setup_manager", "setup_operation_id": context.setupID,
-                                         "expected_project_version": context.project["version"]],
-                                        action == "retry_stop" ? "Retry Stop discovery manager" : "Stop discovery manager",
-                                        "Retire discovery authority and request an interrupt only for \(manager.profileLabel).\nAttempt \(setup["discovery_attempt_id"].text)\nWait for confirmed exit before replacing it.")
-                }
-            }
-            SetupInvocation(context: context, role: "manager", discovery: true)
-            if ["change", "launch"].contains(action) && control["quiescent"].flag {
-                DisclosureGroup("Change the discovery profile or prepare a restart") {
-                    VStack(alignment: .leading) {
-                        SetupProfileFields(context: context, role: "manager", choice: $draft.manager)
-                        Button(title) {
-                            let profile = draft.manager.config
-                            guard context.verifySelection() else { return }
-                            preflightTripProbe(profile, model: context.model) {
-                                guard visible, !editing, draft.manager.config == profile else { return }
-                                context.setupAction(["action": "change_setup_manager", "setup_operation_id": context.setupID,
-                                                     "expected_project_version": context.project["version"], "host_manager": profile],
-                                                    title, "Replace \(manager.profileLabel) with \(profile.profileLabel). This prepares a new workspace. You’ll start the Manager separately.")
-                            }
-                        }.disabled(!draft.manager.config.completeProfile || (current && !restart))
-                    }
-                }
-            }
-            if !canEdit { Text("When the first session stops, resume it once to collect the Manager’s suggestions.") }
-        }
-    }
-
-    private func authorizeProbes(retry: Bool) -> some View {
-        let missing = setupRoles.filter { setup.receipt($0).isNull }
-        let title = retry ? "Retry setup workspace" : "Authorize team checks"
-        let profiles = setupRoles.map { "\($0.roleTitle) · \(setup.selection($0)["profile"].profileLabel)" }.joined(separator: "\n")
-        let ready = setupRoles.allSatisfy { role in
-            let selection = setup.selection(role)
-            let proposal = setup["proposal"]
-            let proposed = role == "manager" ? proposal["host_manager"] : proposal["profiles"][proposal["roles"][role]["profile"].text]
-            return selection["profile"].completeProfile && selection["profile"] == proposed &&
-                selection["profile_hash"].isDigest && selection["current_adapter_hash"].isDigest
-        }
-        let detail = "Allow checks for these six roles in an isolated workspace. Matching checks may be reused. You launch each separately. Launches and resumes can use quota. Each session can make several model requests. Activation needs separate approval."
-        return VStack(alignment: .leading, spacing: 8) {
-            Text("Review selected profiles").font(.headline)
-            Text(verbatim: profiles)
-            Text("\(missing.count) of 6 roles need checks. The service confirms which results it can reuse.")
-            Text(detail)
-            if !ready { Text("The selected profiles do not match this proposal. Refresh and check the saved settings.") }
-            Button(title) {
-                context.setupAction(["action": "authorize_setup_probes", "setup_operation_id": context.setupID,
-                                     "proposal_hash": setup["proposal_hash"]],
-                                    title, "\(detail)\n\n\(profiles)\nProposal \(setup["proposal_hash"].text)")
-            }.disabled(!ready || !setup["proposal_hash"].isDigest)
         }
     }
 }
@@ -1781,6 +2697,7 @@ private struct SetupInvocation: View {
     let role: String
     let discovery: Bool
     var recheck = false
+    var controlsOnly = false
     @State private var visible = false
     private var setup: J { context.setup }
     private var attempt: J { setup[discovery ? "discovery_attempt_id" : "probe_attempt_id"] }
@@ -1799,7 +2716,19 @@ private struct SetupInvocation: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Divider()
+            if !controlsOnly { summary }
+            if let reason = hold {
+                if !controlsOnly { Text(verbatim: reason) }
+            } else {
+                actions
+            }
+        }
+        .onAppear { visible = true }
+        .onDisappear { visible = false }
+    }
+
+    private var summary: some View {
+        VStack(alignment: .leading, spacing: 6) {
             Text("\(role.roleTitle) · \(selected["profile"].profileLabel)").font(.headline)
             if !session.isNull {
                 HStack {
@@ -1811,26 +2740,41 @@ private struct SetupInvocation: View {
                     DisclosureGroup("Launch details") { Text(verbatim: session["launch_error"].text).textSelection(.enabled) }
                 }
             }
-            if discovery && !setup["manager_control"]["hold"].isNull {
-                Text("Launch and resume are held until the manager is replaced.")
-            } else if !setup.receipt(role).isNull && (!recheck || setup.receipt(role)["generation_id"] == live["role_generation_id"]) {
-                Text("Matching setup receipt recorded.")
-            } else if !selected["compatibility"].allowsFreshCheck {
-                Text(verbatim: selected["compatibility"]["message"].text)
-            } else if let other = conflictingRole(role, attempt: attempt, sessions: setup["sessions"].items) {
-                Text("Wait for \(other) to stop in this attempt.")
-            } else if setup["recoveries"].items.contains(where: { $0["attempt_id"] == attempt }) {
-                Text("Resolve this attempt’s recovery records first.")
-            } else if discovery && setup["manager_control"]["next_action"]["action"].text != (session.isNull ? "launch" : "change") {
-                Text("Wait for manager control to permit the next discovery action.")
-            } else if !attempt.text.isEmpty && selected["profile"].completeProfile && selected["profile_hash"].isDigest {
-                actions
-            } else {
-                Text("This role has no complete setup profile. Refresh or review the saved team settings.")
+            DisclosureGroup("Session details") {
+                Text(verbatim: "Setup \(context.setupID.text)\nAttempt \(attempt.text)\nSession \(session.id)\nProfile \(selected["profile_hash"].text)")
+                    .textSelection(.enabled)
             }
         }
-        .onAppear { visible = true }
-        .onDisappear { visible = false }
+    }
+
+    private var hold: String? {
+        if discovery && !setup["manager_control"]["hold"].isNull {
+            return "Launch and resume are on hold until the Manager is replaced."
+        }
+        let receipt = setup.receipt(role)
+        if !receipt.isNull && (!recheck || receipt["generation_id"] == live["role_generation_id"]) {
+            return "Matching result recorded."
+        }
+        if !selected["compatibility"].allowsFreshCheck { return selected["compatibility"]["message"].text }
+        if let other = conflictingRole(role, attempt: attempt, sessions: setup["sessions"].items) {
+            return "Wait for \(other) to stop in this run."
+        }
+        if setup["recoveries"].items.contains(where: { $0["attempt_id"] == attempt }) {
+            return "Resolve the recovery steps for this run first."
+        }
+        if discovery && setup["manager_control"]["next_action"]["action"].text != (session.isNull ? "launch" : "change") {
+            return "Refresh after the Manager stops to see the next step."
+        }
+        if context.state["active_sessions"].items.contains(where: {
+            $0["attempt_id"] == attempt && $0["role"].text == role &&
+                !["exited", "launch_failed"].contains($0["status"].text)
+        }) || (!session.isNull && !["launch_failed", "exited"].contains(session["status"].text)) {
+            return "A session is pending or active. Open Sessions to check progress."
+        }
+        if attempt.text.isEmpty || !selected["profile"].completeProfile || !selected["profile_hash"].isDigest {
+            return "This role has no complete setup profile. Refresh or review the saved team settings."
+        }
+        return nil
     }
 
     @ViewBuilder private var actions: some View {
@@ -1841,56 +2785,60 @@ private struct SetupInvocation: View {
         let compatible = selected["compatibility"].allowsCheckResume
         if let fresh {
             let binding = fresh["binding"]
-            Text(verbatim: fresh["reason"].text)
-            Text(verbatim: fresh["accounting_note"].text)
-            if fresh["kind"] == "fresh_accounted_retry" && fresh["enabled"].flag && !live.isNull &&
+            if !controlsOnly {
+                Text(verbatim: fresh["reason"].text)
+                Text(verbatim: fresh["accounting_note"].text)
+            } else if fresh["kind"] == "fresh_accounted_retry" && fresh["enabled"].flag && !live.isNull &&
                 !binding["rejection_event_id"].text.isEmpty && !binding["transcript_epoch"].text.isEmpty &&
                 ["task_id", "role_generation_id", "transcript_epoch", "resume_count", "setup_permit_id", "config_revision"].allSatisfy({ binding[$0] == live[$0] }) {
-                launch("Start fresh accounted setup session", rejection: binding)
+                launch("Start fresh session…", rejection: binding)
             }
         } else if session.isNull {
-            launch(discovery ? "Launch manager discovery" : "Launch \(role.roleTitle) probe")
+            if controlsOnly { launch(discovery ? "Review and start…" : "Start \(role.roleTitle) check…") }
         } else if role != "final_verifier" && session["status"] == "exited" && session["has_native_session"].flag &&
                     session["resume_count"] == 0 && compatible {
             if live["transcript_epoch"].text.isEmpty || live["has_newer_generation"].checked ||
                 live["launch"]["executable_version"].text.trimmed.isEmpty {
-                Text("The exact stopped session is unavailable. Refresh or review Diagnostics.")
-            } else {
-                Button("Resume \(role.roleTitle) reporting turn") {
+                if !controlsOnly { Text("The exact stopped session is unavailable. Refresh or review Diagnostics.") }
+            } else if controlsOnly {
+                Button("Resume \(role.roleTitle)…") {
                     context.sendProbe(["kind": "role_resume", "session_id": session["id"], "prompt": "",
                                   "expected_epoch": live["transcript_epoch"]], "Resume \(role.roleTitle) reporting turn",
-                                 "Resume \(role.roleTitle) once for \(context.project["display_name"].text) to collect the report. This can use provider quota.\n\n" + source + "\nSession \(session.id) · \(live["transcript_epoch"].text)",
+                                 "Resume this session once to collect the report. This can use quota and make several paid requests.\n\(access)\n\(source)",
                                  profile: selected["profile"], expectedVersion: live["launch"]["executable_version"].text,
                                  stillSelected: { visible },
-                                 success: { response in
+                                 validate: { response in
                         let result = response["result"]
-                        guard result["status"] == "running_resumed_unverified", result["attempt_id"] == attempt,
-                              result["task_id"] == live["task_id"], result["role_generation_id"] == live["role_generation_id"],
-                              result["launch"]["role"] == session["role"], result["launch"]["provider"] == session["provider"] else {
-                            context.model.showError("The retained resume receipt did not match this setup session. Check Sessions before continuing.")
-                            return
-                        }
+                        return result["status"] == "running_resumed_unverified" && result["attempt_id"] == attempt &&
+                            result["task_id"] == live["task_id"] && result["role_generation_id"] == live["role_generation_id"] &&
+                            result["launch"]["role"] == session["role"] && result["launch"]["provider"] == session["provider"]
                     })
                 }
             }
         } else if ["launch_failed", "exited"].contains(session["status"].text) {
-            if !compatible { Text(verbatim: selected["compatibility"]["message"].text) }
-            launch(discovery ? "Retry manager discovery" : "Retry \(role.roleTitle) with a fresh session")
+            if !compatible && !controlsOnly { Text(verbatim: selected["compatibility"]["message"].text) }
+            if controlsOnly { launch(discovery ? "Retry Manager…" : "Retry \(role.roleTitle)…") }
         }
     }
 
     private var source: String {
-        "\(role.roleTitle) · \(selected["profile"].profileLabel)\nSetup \(context.setupID.text)\nAttempt \(attempt.text)\nProfile \(selected["profile_hash"].text)"
+        "\(role.roleTitle) · \(selected["profile"].profileLabel)"
+    }
+
+    private var access: String {
+        if discovery { return "The Manager can read selected project files and suggest settings." }
+        return role == "implementer" ? "The Implementer can edit the separate test workspace." :
+            "This role has read-only access to the separate test workspace."
     }
 
     private func launch(_ title: String, rejection: J = .null) -> some View {
         Button(title) {
             var body: J = ["kind": "trip_setup_dispatch", "attempt_id": attempt, "role": .string(role)]
             if !rejection.isNull { body["fresh_resume_rejection"] = rejection }
-            let effect = discovery ? "The Manager can read selected project files and suggest setup steps." :
-                "Run a \(role.setupAuthority) check in a separate test workspace. Your project files stay unchanged."
-            let cost = "Start \(selected["profile"]["provider"].text.capitalized) for \(context.project["display_name"].text)? This can use account quota."
-            context.sendProbe(body, title, "\(cost)\n\(effect)\n\(context.project["repository_path"].text)\n\n" + source,
+            let cost = "A new session can use account quota and make several paid requests."
+            let resume = role == "final_verifier" ? "This role starts fresh." : "A later resume can also use quota."
+            let confirm = discovery && session.isNull ? "Start Manager" : "Start \(role.roleTitle) session"
+            context.sendProbe(body, confirm, "\(cost) \(resume)\n\(access)\n\(source)",
                               profile: selected["profile"], stillSelected: { visible })
         }
     }
@@ -1925,29 +2873,37 @@ private struct SetupRecovery: View {
     var body: some View {
         GroupBox("Recover \(record["role"].text.roleTitle) · \(record["validation_cell"].text.words)") {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Attempt \(record["attempt_id"].text) · Session \(record["session_id"].text) · \(record["session_status"].text.words)")
+                Text("Session · \(record["session_status"].text.words)")
+                DisclosureGroup("Details") {
+                    Text("Attempt \(record["attempt_id"].text) · Session \(record["session_id"].text)").textSelection(.enabled)
+                }
                 if matches {
                     SetupText(label: "Describe what happened before checking for stopped processes", text: $evidence)
+                    Text("Cancelling ends this check and keeps setup open. It won’t cancel preparation.")
+                    if evidence.trimmed.isEmpty { Text("Enter what happened before continuing.") }
+                    if evidence.utf8.count > 65536 { Text("Shorten this note to 65,536 bytes or fewer.") }
                     HStack {
                         Button("Check recovery and continue") { resolve(cancel: false) }
                         Button("Verify and cancel", role: .destructive) { resolve(cancel: true) }
-                    }.disabled(evidence.trimmed.isEmpty || evidence.utf8.count > 65536)
+                    }.disabled(evidence.trimmed.isEmpty || evidence.utf8.count > 65536 || context.mutationIssue != nil)
                 } else {
                     Text("The exact recovery source is missing. Refresh and review Diagnostics.")
                 }
             }.padding(6)
         }
+        .protectEdits(context.model, name: "recovery note", when: !evidence.isEmpty)
     }
 
     private func resolve(cancel: Bool) {
-        guard matches else { return }
-        let effect = cancel ? "Verify process ownership and cancel the validation attempt and task." :
+        guard matches, !evidence.trimmed.isEmpty, evidence.utf8.count <= 65536 else { return }
+        let effect = cancel ? "Check that processes stopped and cancel this validation run. Setup stays open." :
             "Check that the recorded processes stopped. Resuming requires another decision."
         context.send(["kind": "resolve_recovery", "task_id": record["task_id"], "attempt_id": record["attempt_id"],
                       "recovery_id": record["record_id"], "session_id": record["session_id"], "expected_version": record["task_version"],
                       "decision": cancel ? "cancel" : "confirm_quiescent", "evidence": .string(evidence)],
                      cancel ? "Verify and cancel" : "Check recovery and continue",
-                     "\(effect)\nSetup \(setup["setup_operation_id"].text)\nTask \(record["task_id"].text) · Attempt \(record["attempt_id"].text)\nSession \(record["session_id"].text)\nRecord \(record["record_id"].text)\n\n\(evidence)") { reply in
+                     "\(effect)\nSetup \(setup["setup_operation_id"].text)\nTask \(record["task_id"].text) · Attempt \(record["attempt_id"].text)\nSession \(record["session_id"].text)\nRecord \(record["record_id"].text)\n\n\(evidence)",
+                     success: { reply in
             let result = reply["result"]
             let states = cancel ? ["recovery_cancelled"] : ["recovery_quiescence_confirmed", "recovery_identity_confirmed_more_pending"]
             guard result["entity_kind"] == "attempt", result["entity_id"] == record["attempt_id"],
@@ -1955,7 +2911,7 @@ private struct SetupRecovery: View {
                 context.model.showError("The recovery decision was not confirmed. Check this record before continuing.")
                 return
             }
-        }
+        })
     }
 }
 
@@ -2043,6 +2999,7 @@ private struct InstallationFile: View {
 @MainActor
 private struct InstallationReview: View {
     let context: ProjectContext
+    var controlsOnly = false
     private var setup: J { context.setup }
     private var hash: J { setup["proposal_hash"] }
     private var identity: String {
@@ -2071,19 +3028,20 @@ private struct InstallationReview: View {
 
     @ViewBuilder private var activation: some View {
         let stopped = setup["sessions"].items.allSatisfy { ["exited", "launch_failed"].contains($0["status"].text) }
-        Text("Activate the team").font(.title3.bold())
+        if !controlsOnly { Text("Activate the team").font(.title3.bold()) }
         if !stopped || !setup["recoveries"].items.isEmpty {
-            Text("Wait for all setup sessions to finish and resolve any recovery steps above.")
+            if !controlsOnly { Text("Wait for all setup sessions to finish and resolve any recovery steps above.") }
         } else if !context.managesWorkflow || !hash.isDigest || setupRoles.contains(where: { setup.receipt($0).isNull }) {
-            Text("Some setup details are missing. Refresh and check the saved proposal.")
-        } else {
+            if !controlsOnly { Text("Some setup details are missing. Refresh and check the saved proposal.") }
+        } else if !controlsOnly {
             Text("All six roles passed their checks. Activate the saved team in LLMRelay, then verify it for tickets.")
+        } else {
             Button("Activate team in LLMRelay") {
                 context.setupAction(["action": "adopt_installation", "project_id": context.project["id"],
                                      "expected_project_version": context.project["version"], "configuration": setup["proposal"]],
                                     "Activate team in LLMRelay",
                                     "Use the reviewed settings for \(context.project["display_name"].text). No project files will change.\n\n" +
-                                    proposalSummary(setup["proposal"]) + "\n\nProposal \(hash.text)")
+                                    proposalSummary(setup["proposal"]))
             }
         }
     }
@@ -2167,18 +3125,30 @@ struct RuntimeInspection {
     }
 }
 
+private struct RuntimeSelection {
+    var group = ""
+    var role = ""
+    var socket = ""
+    var probe = ""
+    var inspection: RuntimeInspection?
+    var verifiedRevision: J = .null
+    var inspecting = false
+    var error = ""
+}
+
 @MainActor
 private struct ProjectRuntime: View {
     let context: ProjectContext
-    @State private var selection = ""
-    @State private var role = ""
-    @State private var socket = ""
-    @State private var inspection: RuntimeInspection?
-    @State private var inspecting = false
-    @State private var inspectionError = ""
+    @Binding var runtime: RuntimeSelection
+    var controlsOnly = false
+    @State private var visible = false
+
+    private var selection: String { runtime.group }
+    private var role: String { runtime.role }
+    private var socket: String { runtime.socket }
 
     private var current: RuntimeInspection? {
-        inspection?.revision == context.state["revision"] ? inspection : nil
+        runtime.inspection?.revision == context.state["revision"] ? runtime.inspection : nil
     }
 
     private var active: J {
@@ -2201,12 +3171,37 @@ private struct ProjectRuntime: View {
         socket.isEmpty || (socket.hasPrefix("/") && socket.utf8.count <= 4096 && !socket.contains("\0"))
     }
 
+    private var bound: Bool {
+        !active.isNull && !configuration.id.isEmpty && configuration["id"] == context.trip["active_config_revision_id"] &&
+            configuration["id"] == context.project["settings"]["trip_config_revision_id"]
+    }
+
+    private var anchored: Bool {
+        context.setup["state"] == "activated" && runtime.verifiedRevision != context.state["revision"]
+    }
+
+    private var selectedAdmission: J? { admissions.first { $0.id == selection } }
+
     var body: some View {
+        Group {
+            if controlsOnly {
+                if bound { nextAction }
+            } else {
+                review
+            }
+        }
+        .onAppear {
+            visible = true
+            if !controlsOnly && selection.isEmpty { selectInitialGroup() }
+        }
+        .onDisappear { visible = false }
+    }
+
+    private var review: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Verify the team for tickets").font(.title3.bold())
             Text("Check installed CLIs first. If a role needs a test, prepare it, approve the sessions, run the checks and publish the results. Tests use empty workspaces. Working in your main folder needs separate approval.")
-            if !active.isNull && !configuration.id.isEmpty && configuration["id"] == context.trip["active_config_revision_id"] &&
-                configuration["id"] == context.project["settings"]["trip_config_revision_id"] {
+            if bound {
                 DisclosureGroup("Active setup details") {
                     Text("Active revision \(configuration["revision"].number ?? 0) · \(configuration.id)").textSelection(.enabled)
                 }
@@ -2218,23 +3213,29 @@ private struct ProjectRuntime: View {
                             .id([record["record_id"].text, record["session_id"].text, String(record["task_version"].number ?? -1)])
                     }
                 }
-                Button(inspecting ? "Checking…" : "Check CLI versions and runtime proofs") { inspect() }
-                    .disabled(inspecting)
+                if current != nil || !anchored || reviewingGroup { inspectButton }
                 Text("Local checks use no model calls. Check again after a CLI update. Sign-in, folder trust and quota may still need attention.")
                     .font(.caption).foregroundColor(.secondary)
-                if !inspectionError.isEmpty { Text(verbatim: inspectionError) }
-                ForEach(setupRoles, id: \.self) { key in runtimeRole(key) }
-                prepareControls
+                if !runtime.error.isEmpty { Text(verbatim: runtime.error) }
+                if current != nil {
+                    DisclosureGroup("Installed versions and results") {
+                        ForEach(setupRoles, id: \.self) { key in runtimeRole(key) }
+                    }
+                    prepareControls
+                }
                 if admissions.isEmpty {
                     Text("No project verification group has been prepared.")
                 } else {
-                    Picker("Verification group", selection: $selection) {
-                        Text("Choose a recorded group").tag("")
+                    Picker("Verification group", selection: Binding(get: { selection }, set: { value in
+                        runtime.group = value
+                        runtime.probe = ""
+                    })) {
+                        Text("Prepare another group").tag("")
                         ForEach(admissions, id: \.id) { group in
-                            Text("\(group["created_at"].localTime) · \(group["state"].text.words) · \(group.id)").tag(group.id)
+                            Text("\(group["created_at"].localTime) · \(group["state"].text.words)").tag(group.id)
                         }
                     }
-                    if let admission = admissions.first(where: { $0.id == selection }) {
+                    if let admission = selectedAdmission {
                         group(admission)
                     } else if !selection.isEmpty {
                         Text("The selected group is unavailable. Refresh or select a group explicitly.")
@@ -2244,55 +3245,92 @@ private struct ProjectRuntime: View {
                 Text("The active setup and project defaults cannot be matched. Refresh and check Diagnostics.")
             }
         }
-        .onAppear {
-            guard selection.isEmpty else { return }
-            let correction = active["continuation_actions"].items.first {
-                $0["kind"] == "prepare_corrected_runtime" && $0["operation"] == "prepare_runtime_admission" && $0["enabled"].flag &&
-                    $0["binding"]["project_id"].text == context.project.id && $0["binding"].fields["task_id"] == J.null
-            }
-            selection = correction?["binding"]["admission_id"].text ?? admissions.first?.id ?? ""
+    }
+
+    private func selectInitialGroup() {
+        let correction = active["continuation_actions"].items.first {
+            $0["kind"] == "prepare_corrected_runtime" && $0["operation"] == "prepare_runtime_admission" && $0["enabled"].flag &&
+                $0["binding"]["project_id"].text == context.project.id && $0["binding"].fields["task_id"] == J.null
+        }
+        runtime.group = correction?["binding"]["admission_id"].text ?? admissions.first?.id ?? ""
+    }
+
+    private var inspectButton: some View {
+        Button(runtime.inspecting ? "Checking…" : "Check installed tools and results") { inspect() }
+            .disabled(runtime.inspecting)
+    }
+
+    private var reviewingGroup: Bool {
+        guard let admission = selectedAdmission else { return false }
+        return ["pending_approval", "authorized", "running", "awaiting_publication"].contains(admission["state"].text)
+    }
+
+    @ViewBuilder private var nextAction: some View {
+        if reviewingGroup, let admission = selectedAdmission {
+            group(admission).disabled(context.mutationIssue != nil)
+        } else if current == nil {
+            inspectButton
+        } else {
+            prepareButton
         }
     }
 
     private func inspect() {
-        guard context.verifySelection(), !inspecting else { return }
-        inspection = nil
-        inspectionError = ""
-        inspecting = true
+        guard context.verifySelection(), !runtime.inspecting else { return }
+        runtime.inspection = nil
+        runtime.verifiedRevision = .null
+        runtime.error = ""
+        runtime.inspecting = true
         Task {
-            defer { inspecting = false }
+            defer { runtime.inspecting = false }
             do {
                 let preview = try await RuntimeInspection.inspect(setupRoles.map { defaults[$0] }, model: context.model)
                 let reply = try await context.model.read("/api/diagnostics/runtime-bindings")
                 guard case let .array(bindings) = reply["bindings"] else { throw DesktopError.invalid }
-                guard context.verifySelection() else { return }
-                inspection = RuntimeInspection(preview: preview, bindings: bindings, revision: context.state["revision"])
+                guard visible, context.verifySelection() else { return }
+                runtime.inspection = RuntimeInspection(preview: preview, bindings: bindings, revision: context.state["revision"])
+                if setupRoles.allSatisfy({ prepareIssue($0) == nil && !verifiedCapability($0).isNull }) &&
+                    active["recoveries"].items.isEmpty && active["setup_operation_id"] == context.setupID {
+                    runtime.verifiedRevision = context.state["revision"]
+                }
             } catch is CancellationError {
                 return
             } catch {
-                inspectionError = "Could not check CLI versions and proofs. " + error.localizedDescription
+                runtime.error = "Could not check CLI versions and proofs. " + error.localizedDescription
             }
         }
+    }
+
+    private func publications(_ key: String) -> [J] {
+        admissions.flatMap { $0["probes"].items }.filter {
+            $0["role"].text == key && $0["state"] == "published" && matchesActive($0)
+        }
+    }
+
+    private func verifiedCapability(_ key: String) -> J {
+        let selected = active.selection(key)
+        let installed = current?.installation(defaults[key])["executable_version"].text ?? ""
+        let capability = ProfileEvidence(project: context.project, setup: active, selection: selected)
+            .currentCapability(current?.bindings ?? [], capabilities: context.state["capabilities"].items)
+        guard !installed.isEmpty, !capability.id.isEmpty, capability["version"].text == installed,
+              selected["profile_hash"].isDigest, publications(key).contains(where: { probe in
+                  probe["executable_version"].text == installed && probe["capability_id"].text == capability.id &&
+                      probe["capability_key"] == capability["config_hash"]
+              }) else { return .null }
+        return capability
     }
 
     private func runtimeRole(_ key: String) -> some View {
         let profile = defaults[key]
         let selected = active.selection(key)
-        let publications = admissions.flatMap { $0["probes"].items }.filter {
-            $0["role"].text == key && $0["state"] == "published" && matchesActive($0)
-        }
+        let publications = publications(key)
         let version = publications.first?["executable_version"].text ?? ""
         let setupVersion = selected["compatibility"]["observed_version"].text
         let installed = current?.installation(profile)["executable_version"].text ?? ""
         let installedLabel = current == nil ? "Unchecked" : (installed.isEmpty ? "Unknown" : installed)
         let recordedLabel = publications.isEmpty ? "No proof" : (version.isEmpty ? "Unknown" : version)
-        let capability = ProfileEvidence(project: context.project, setup: active, selection: selected)
-            .currentCapability(current?.bindings ?? [], capabilities: context.state["capabilities"].items)
-        let proven = !installed.isEmpty && capability["version"].text == installed && selected["profile_hash"].isDigest &&
-            publications.contains { probe in
-                probe["executable_version"].text == installed && probe["capability_id"].text == capability.id &&
-                    probe["capability_key"] == capability["config_hash"]
-            }
+        let capability = verifiedCapability(key)
+        let proven = !capability.isNull
         return VStack(alignment: .leading, spacing: 4) {
             Text("\(key.roleTitle) · \(profile.profileLabel)").font(.headline)
             Text("Installed · \(installedLabel)    Last published CLI · \(recordedLabel)")
@@ -2328,36 +3366,43 @@ private struct ProjectRuntime: View {
     }
 
     private var prepareControls: some View {
-        let requested = role.isEmpty ? setupRoles : [role]
-        let blocked = requested.contains { prepareIssue($0) != nil }
-        return VStack(alignment: .leading, spacing: 8) {
-            Picker("Profiles to verify", selection: $role) {
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("Profiles to verify", selection: $runtime.role) {
                 Text("All six defaults").tag("")
                 ForEach(setupRoles, id: \.self) { key in Text(key.roleTitle).tag(key) }
             }
-            if current == nil { Text("Check CLI versions and proofs before preparing verification.") }
+            if let issue = (role.isEmpty ? setupRoles : [role]).compactMap({ prepareIssue($0) }).first {
+                Text(verbatim: issue).foregroundColor(.orange)
+            }
             if setupRoles.contains(where: { defaults[$0]["provider"] == "claude" }) {
-                TextField("Confirmed absolute cmux socket path for legacy Claude checks only", text: $socket)
+                TextField("Confirmed absolute cmux socket path for legacy Claude checks only", text: $runtime.socket)
                 if !socketValid { Text("Use an absolute socket path or leave it blank for functional verification.") }
             }
-            Button("Prepare exact runtime verification") { prepare(role) }.disabled(blocked || !socketValid)
+            if !anchored || reviewingGroup { prepareButton }
         }
+    }
+
+    private var prepareButton: some View {
+        let requested = role.isEmpty ? setupRoles : [role]
+        return Button("Prepare verification…") { prepare(role) }
+            .disabled(context.mutationIssue != nil || !socketValid || requested.contains { prepareIssue($0) != nil })
     }
 
     private func prepare(_ role: String) {
         let roles = role.isEmpty ? setupRoles : [role]
-        guard socketValid, roles.allSatisfy({ prepareIssue($0) == nil }) else { return }
+        guard bound, socketValid, roles.allSatisfy({ prepareIssue($0) == nil }) else { return }
         var body: J = ["action": "prepare_runtime_admission", "project_id": context.project["id"],
                        "expected_version": context.project["version"]]
         if !role.isEmpty { body["role"] = .string(role) }
         let profiles = roles.map { "\($0.roleTitle) · \(defaults[$0].profileLabel)" }.joined(separator: "\n")
         let useSocket = !socket.isEmpty && roles.contains { defaults[$0]["provider"] == "claude" }
         if useSocket { body["cmux_socket_path"] = .string(socket) }
-        let detail = "Prepare verification for active revision \(configuration.id) without launching sessions.\nActive setup \(active["setup_operation_id"].text)\n\(profiles)" +
+        let detail = "Prepare checks for these active settings. No sessions start. The service may reuse matching results.\n\(profiles)" +
             (useSocket ? "\nLegacy cmux socket \(socket)" : "")
-        context.setupAction(body, "Prepare runtime verification", detail) { result in
-            selection = result["result"]["entity_id"].text
-        }
+        context.setupAction(body, "Prepare runtime verification", detail, success: { result in
+            runtime.group = result["result"]["entity_id"].text
+            runtime.probe = ""
+        })
     }
 
     private func matchesActive(_ probe: J) -> Bool {
@@ -2383,15 +3428,16 @@ private struct ProjectRuntime: View {
     }
 
     private func authorize(_ admission: J, requested: Int, detail: String) {
-        guard context.verifySelection(), !inspecting else { return }
-        inspecting = true
+        guard context.ready(), visible, bound, selection == admission.id, !runtime.inspecting else { return }
+        runtime.inspecting = true
         Task {
-            defer { inspecting = false }
+            defer { runtime.inspecting = false }
             do {
                 let issue = try await RuntimeInspection.authorizationIssue(admission, model: context.model)
-                guard selection == admission.id, context.verifySelection() else { return }
+                guard visible, selection == admission.id, context.verifySelection() else { return }
                 if let issue {
-                    inspection = nil
+                    runtime.inspection = nil
+                    runtime.verifiedRevision = .null
                     context.model.showError(issue)
                     return
                 }
@@ -2412,40 +3458,71 @@ private struct ProjectRuntime: View {
         let count = admission["fresh_call_count"].number
         let valid = !probes.isEmpty && Set(roles).count == roles.count && probes.allSatisfy(matchesActive) &&
             admission["scope_hash"].isDigest && (count ?? -1) >= 0
-        let summary = probes.map { "\($0["role"].text.roleTitle) · \($0["profile"].profileLabel) · \($0["executable_version"].text) · \($0["state"].text.words)" }.joined(separator: "\n")
         let requested = probes.filter { ["pending_approval", "authorized"].contains($0["state"].text) }.count
-        let source = "Group \(admission.id)\nScope \(admission["scope_hash"].text)\nActive setup \(active["setup_operation_id"].text)\nConfiguration \(configuration.id)"
-        let repairs = corrections(admission)
+        let pending = admission["state"] == "pending_approval"
+        let approvable = valid && pending && count == Int64(requested) && requested > 0 &&
+            probes.allSatisfy { ["pending_approval", "authorized", "current"].contains($0["state"].text) &&
+                !superseded($0, in: admission) && groupIssue($0) == nil }
+        let key = chosenRole(in: admission)
+        let summary = probes.map {
+            "\($0["role"].text.roleTitle) · \($0["profile"].profileLabel) · \($0["executable_version"].text) · \($0["state"].text.words)"
+        }.joined(separator: "\n")
+        let cost = "Start each test separately. Starts and resumes can use quota and make several paid requests. Only the Implementer may edit the empty test workspace. Your project stays unchanged."
         return VStack(alignment: .leading, spacing: 9) {
-            DisclosureGroup("Verification details") {
-                Text(verbatim: source).font(.caption.monospaced()).textSelection(.enabled)
-            }
-            Text("Selected group · \(admission["state"].text.words) · \(count ?? 0) new sessions at preparation")
-            if !valid { Text("This group does not match the active configuration. Prepare new verification for the current profiles.") }
-            if !admission["failure_reason"].text.isEmpty { Text(verbatim: admission["failure_reason"].text) }
-            if valid && admission["state"] == "pending_approval" && count == Int64(requested) && requested > 0 &&
-                probes.allSatisfy({ ["pending_approval", "authorized", "current"].contains($0["state"].text) }) {
-                if probes.contains(where: { superseded($0, in: admission) || groupIssue($0) != nil }) {
-                    Text("This group cannot be approved. Check each role below and prepare only the roles that need verification.")
-                } else {
-                    let cost = "You’ll launch each test separately. Starting and resuming can use quota. Each session may make several model requests."
-                    Text(cost)
-                    Button("Approve \(requested) new verification sessions") {
-                        authorize(admission, requested: requested,
-                                  detail: "Allow only these tests. \(cost)\n\(summary)\n\n\(source)")
-                    }.disabled(inspecting)
+            if !controlsOnly {
+                groupSummary(admission, valid: valid)
+                if pending {
+                    Text(verbatim: summary)
+                    if approvable {
+                        Text(cost)
+                    } else {
+                        Text("This group can’t be approved. Check each role and prepare verification for the affected profiles.")
+                    }
+                }
+                if !probes.isEmpty && Set(roles).count == roles.count {
+                    Picker("Review a role", selection: Binding(get: { key }, set: { runtime.probe = $0 })) {
+                        ForEach(probes.indices, id: \.self) { index in
+                            let probe = probes[index]
+                            Text("\(probe["role"].text.roleTitle) · \(probe["state"].text.words)").tag(probe["role"].text)
+                        }
+                    }
                 }
             }
-            ForEach(probes.indices, id: \.self) { index in
-                let probe = probes[index]
-                probeRow(probe, admission: admission, valid: valid, source: source)
+            if approvable && (controlsOnly || !anchored) {
+                Button("Approve \(requested) verification sessions…") {
+                    authorize(admission, requested: requested, detail: "Allow only these tests. \(cost)\n\(summary)")
+                }.disabled(runtime.inspecting || context.mutationIssue != nil)
+            }
+            if let probe = probes.first(where: { $0["role"].text == key }) {
+                probeRow(probe, admission: admission, valid: valid)
+            }
+        }
+    }
+
+    private func chosenRole(in admission: J) -> String {
+        let probes = admission["probes"].items
+        if probes.contains(where: { $0["role"].text == runtime.probe }) { return runtime.probe }
+        let next = probes.first { !["current", "published"].contains($0["state"].text) }
+        return next?["role"].text ?? probes.first?["role"].text ?? ""
+    }
+
+    private func groupSummary(_ admission: J, valid: Bool) -> some View {
+        let repairs = corrections(admission)
+        let source = "Group \(admission.id)\nScope \(admission["scope_hash"].text)\nActive setup \(active["setup_operation_id"].text)\nConfiguration \(configuration.id)"
+        let count = admission["fresh_call_count"].number.map { String($0) } ?? "Unknown"
+        return VStack(alignment: .leading, spacing: 6) {
+            Text("Selected group · \(admission["state"].text.words) · New sessions at preparation · \(count)")
+            if !valid { Text("This group no longer matches. Prepare verification for the current profiles.") }
+            if !admission["failure_reason"].text.isEmpty { Text("Verification stopped. Review the affected role below.") }
+            DisclosureGroup("Verification details") {
+                Text(verbatim: source + "\n" + admission["failure_reason"].text).font(.caption.monospaced()).textSelection(.enabled)
             }
             ForEach(repairs.indices, id: \.self) { index in
                 let action = repairs[index]
                 let key = action["binding"]["role"].text
                 Text(verbatim: action["reason"].text)
-                Button("Prepare corrected runtime verification · \(key.isEmpty ? "All roles" : key.roleTitle)") { prepare(key) }
-                    .disabled(!action["enabled"].flag || !socketValid ||
+                Button("Prepare corrected verification · \(key.isEmpty ? "All roles" : key.roleTitle)") { prepare(key) }
+                    .disabled(!action["enabled"].flag || !socketValid || context.mutationIssue != nil ||
                               (key.isEmpty ? setupRoles : [key]).contains { prepareIssue($0) != nil })
             }
         }
@@ -2466,7 +3543,7 @@ private struct ProjectRuntime: View {
         return current?.issue(probe["profile"], expectedVersion: version)
     }
 
-    private func probeRow(_ probe: J, admission: J, valid: Bool, source: String) -> some View {
+    private func probeRow(_ probe: J, admission: J, valid: Bool) -> some View {
         let key = probe["role"].text, status = probe["state"].text
         let session = active["sessions"].items.first {
             !$0.id.isEmpty && $0["id"] == probe["session_id"] && $0["role"] == probe["role"] &&
@@ -2476,44 +3553,56 @@ private struct ProjectRuntime: View {
         let conflict = conflictingRole(key, attempt: probe["attempt_id"], sessions: active["sessions"].items)
         let version = probe["executable_version"].text
         let profile = "\(key.roleTitle) · \(probe["profile"].profileLabel) · CLI \(version.isEmpty ? "unknown" : version)"
-        let detail = "\(profile)\n\(source)\nProfile \(probe["profile_hash"].text)\nAttempt \(probe["attempt_id"].text)\n\(probe["workspace_path"].text)"
+        let access = key == "implementer" ? "This role can edit the separate test workspace." : "This role has read-only access to the separate test workspace."
+        let detail = "\(profile)\n\(access)\n\(probe["workspace_path"].text)"
+        let stillSelected = { visible && selection == admission.id && chosenRole(in: admission) == key }
         return VStack(alignment: .leading, spacing: 5) {
-            Divider()
-            Text(verbatim: profile).font(.headline)
-            Text("\(status == "current" ? "Verified at preparation" : status.words) · \(probe["qualification_contract"] == "functional-v2" ? "Functional qualification" : "Legacy or unknown qualification") · \(key.setupMode)")
-            if !probe["workspace_path"].text.isEmpty { Text(verbatim: probe["workspace_path"].text).textSelection(.enabled) }
-            if let session {
-                Text("\(probe["session_status"].text.words) · \(probe["readiness"].text.words) · \(probe["hook_trust"].text.words)")
-                context.sessionLink(session)
+            if !controlsOnly {
+                Text(verbatim: profile).font(.headline)
+                Text("\(status == "current" ? "Verified at preparation" : status.words) · \(key.setupMode)")
+                Text(access)
+                if !probe["workspace_path"].text.isEmpty { Text(verbatim: probe["workspace_path"].text).textSelection(.enabled) }
+                if let session {
+                    Text("\(probe["session_status"].text.words) · \(probe["readiness"].text.words) · \(probe["hook_trust"].text.words)")
+                    context.sessionLink(session)
+                }
+                if !probe["failure_reason"].text.isEmpty { Text("Check the failure details and prepare a corrected test.") }
+                DisclosureGroup("Role details") {
+                    Text(verbatim: "Profile \(probe["profile_hash"].text)\nAttempt \(probe["attempt_id"].text)\nSession \(probe["session_id"].text)\n\(probe["qualification_contract"].text)\n\(probe["failure_reason"].text)")
+                        .textSelection(.enabled)
+                }
             }
-            if !probe["failure_reason"].text.isEmpty { Text(verbatim: probe["failure_reason"].text) }
             if recovery {
-                Text("Resolve this session’s recovery record before continuing.")
+                if !controlsOnly { Text("Resolve this session’s recovery record before continuing.") }
             } else if superseded(probe, in: admission) {
-                Text("A newer verification covers this role. Select that group to continue.")
+                if !controlsOnly { Text("A newer verification covers this role. Select that group to continue.") }
             } else if let conflict {
-                Text("Wait for \(conflict) to exit before continuing.")
+                if !controlsOnly { Text("Wait for \(conflict) to exit before continuing.") }
             } else if let issue = groupIssue(probe) {
-                Text(verbatim: issue)
-            } else if valid && !admission["authorized_at"].text.isEmpty && !probe["attempt_id"].text.isEmpty {
+                if !controlsOnly { Text(verbatim: issue) }
+            } else if valid && (controlsOnly || !anchored) && !admission["authorized_at"].text.isEmpty &&
+                        !probe["attempt_id"].text.isEmpty && admission["state"] != "pending_approval" {
                 if status == "evidence_recorded" && probe["session_status"] == "exited" && session != nil {
-                    Button("Publish \(key.roleTitle) runtime proof") {
+                    Button("Publish \(key.roleTitle) result…") {
                         context.setupAction(["action": "publish_runtime_proof", "admission_id": admission["id"], "role": probe["role"]],
-                                            "Publish runtime proof", "Publish this recorded evidence for the exact selected profile.\n\(detail)\nSession \(probe["session_id"].text)")
+                                            "Publish result", "Record this result for the selected profile. No session starts.\n\(detail)")
                     }
                 } else if status == "authorized" && probe["session_id"].isNull && ["authorized", "running"].contains(admission["state"].text) {
-                    Button("Launch \(key.roleTitle) runtime check") {
+                    Button("Start \(key.roleTitle) test…") {
                         context.sendProbe(["kind": "runtime_probe_launch", "admission_id": admission["id"], "role": probe["role"]],
-                                     "Launch runtime check", "Start one approved test for \(context.project["display_name"].text). This can use provider quota.\n\(detail)",
-                                     profile: probe["profile"], expectedVersion: version, stillSelected: { selection == admission.id })
+                                     "Start test", "Start one approved test. It can use quota and make several paid requests.\n\(detail)",
+                                     profile: probe["profile"], expectedVersion: version, stillSelected: stillSelected,
+                                     validate: { $0["result"]["attempt_id"] == probe["attempt_id"] })
                     }
                 } else if ["running", "awaiting_resume"].contains(status) && key != "final_verifier" &&
                             probe["session_status"] == "exited" && probe["has_native_session"].flag &&
                             session?["resume_count"] == 0 && ["running", "awaiting_publication"].contains(admission["state"].text) {
-                    Button("Resume \(key.roleTitle) runtime check") {
+                    Button("Resume \(key.roleTitle) test…") {
                         context.sendProbe(["kind": "runtime_probe_resume", "admission_id": admission["id"], "role": probe["role"]],
-                                     "Resume runtime check", "Resume this session to collect the report. This can use provider quota.\n\(detail)\nSession \(probe["session_id"].text)",
-                                     profile: probe["profile"], expectedVersion: version, stillSelected: { selection == admission.id })
+                                     "Resume test", "Resume this session once to collect the report. This can use quota and make several paid requests.\n\(detail)",
+                                     profile: probe["profile"], expectedVersion: version, stillSelected: stillSelected,
+                                     validate: { $0["result"]["attempt_id"] == probe["attempt_id"] &&
+                                         $0["result"]["session_id"] == probe["session_id"] })
                     }
                 }
             }

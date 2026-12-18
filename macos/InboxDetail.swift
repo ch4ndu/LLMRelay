@@ -28,7 +28,7 @@ private struct InboxTicket: View {
 
     private var task: J { ticket.task }
     private var attention: [J] {
-        context.state["attention"].items.filter { $0["target"]["task_id"] == task["id"] }
+        context.attention.filter { !context.sessionRequests.contains($0) }
     }
     private var revision: String { context.state["revision"].text }
 
@@ -69,9 +69,6 @@ private struct InboxTicket: View {
             ProjectBadge(project: ticket.project)
             Text(verbatim: ticket.project["display_name"].text).fontWeight(.medium)
                 .lineLimit(1).truncationMode(.middle)
-            Image(systemName: "chevron.right").font(.caption2)
-            Text(verbatim: ticket.id).font(.caption.monospaced()).textSelection(.enabled)
-                .foregroundColor(.secondary).help(ticket.id)
             Spacer(minLength: 4)
             Button { open(.board) } label: {
                 Label("Show on board", systemImage: "rectangle.split.3x1")
@@ -81,8 +78,8 @@ private struct InboxTicket: View {
                 Button("Review in Decisions") { open(.decisions) }
                 Button("Sessions") { open(.sessions) }
                 Button("History") { open(.history) }
-            } label: { Image(systemName: "ellipsis.circle") }
-                .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("Ticket actions")
+            } label: { Text("More") }
+                .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("More ticket actions")
         }
     }
 
@@ -102,17 +99,15 @@ private struct InboxTicket: View {
                 Label(ticket.provider, systemImage: "terminal")
                 if !ticket.timestamp.isEmpty { Label(ticket.timestamp, systemImage: "clock") }
             }.font(.callout).foregroundColor(.secondary)
-            if !task["description"].text.isEmpty {
-                Text(verbatim: task["description"].text).textSelection(.enabled)
-            }
-            if !task["acceptance_criteria"].items.isEmpty {
-                DisclosureGroup("Acceptance criteria") {
+            DisclosureGroup("Ticket details and acceptance criteria") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(verbatim: ticket.id).font(.caption.monospaced())
+                    if !task["description"].text.isEmpty { Text(verbatim: task["description"].text) }
                     ForEach(Array(task["acceptance_criteria"].items.enumerated()), id: \.offset) { _, item in
-                        Text(verbatim: "• " + item.text).frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
+                        Text(verbatim: "• " + item.text)
                     }
-                }.font(.callout)
-            }
+                }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+            }.font(.callout)
         }
     }
 
@@ -138,9 +133,10 @@ private struct InboxTicket: View {
     }
 
     @ViewBuilder private func overview(wide: Bool) -> some View {
-        if attention.isEmpty {
+        WaitingRequests(context: context)
+        if attention.isEmpty && context.sessionRequests.isEmpty && context.waitingSessions.isEmpty {
             if !context.terminal && !task["progress"]["waiting_reason"].text.isEmpty {
-                if context.reviewingResult {
+                if context.reviewingResult || ["checks", "awaiting_checks"].contains(context.phase) {
                     DisclosureGroup("Review details") {
                         Text(verbatim: task["progress"]["waiting_reason"].text).textSelection(.enabled)
                     }
@@ -153,9 +149,11 @@ private struct InboxTicket: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
                         let review = context.reviewingResult && item["action"]["kind"] == "review_result"
-                        Text(verbatim: review ? "Ready for your review" : item["title"].text).fontWeight(.medium)
-                        if review {
-                            Text("Accepting won’t merge changes.").foregroundColor(.secondary)
+                        let checks = ["checks", "awaiting_checks"].contains(context.phase) && item["action"]["kind"] == "review_result"
+                        let title = review ? "Ready for your review" : (checks ? "Selected checks" : item["title"].text)
+                        Text(verbatim: title).fontWeight(.medium)
+                        if review || checks {
+                            if review && !context.showsResultDecision { Text("Accepting won’t merge changes.").foregroundColor(.secondary) }
                             if !item["reason"].text.isEmpty {
                                 DisclosureGroup("Details") { Text(verbatim: item["reason"].text) }
                             }
@@ -164,33 +162,41 @@ private struct InboxTicket: View {
                         }
                     }.textSelection(.enabled)
                     Spacer()
-                    Button(item["action"]["label"].text) {
-                        context.model.openOverviewAttention(desktopDigest(item.id), revision: revision)
-                    }
+                    Button(attentionLabel(item)) { context.openAttention(item) }.desktopAction(.navigation)
                 }.font(.callout)
             }
         }
         if !context.attempt.id.isEmpty {
+            if context.boundResult {
+                Text("Agent’s result").font(.headline)
+                Text(verbatim: context.run["result"]["summary"].text).lineLimit(3).textSelection(.enabled)
+                DisclosureGroup("Full report and evidence") {
+                    AgentResultSummary(result: context.run["result"])
+                }
+            }
             if wide {
                 HStack(alignment: .top, spacing: 20) {
                     savedFiles
                     verification
                 }
             } else {
-                savedFiles
                 verification
-            }
-            if context.boundResult {
-                DisclosureGroup("Agent’s report") {
-                    AgentResultSummary(result: context.run["result"])
-                }
+                savedFiles
             }
             timeline
         }
     }
 
+    private func attentionLabel(_ item: J) -> String {
+        switch item["action"]["kind"].text {
+        case "review_result": return ["checks", "awaiting_checks"].contains(context.phase) ? "Review checks" : "Review result"
+        case "review_plan": return context.phase == "awaiting_implementation_authorization" ? "Review file access" : "Review plan"
+        default: return item["action"]["label"].text
+        }
+    }
+
     private var timeline: some View {
-        RunTimeline(state: context.state, task: task, selectedSessionID: "", onSelect: openSession)
+        RunTimeline(state: context.state, task: task, selectedSessionID: "", onSelect: context.openSession)
     }
 
     private var agents: some View {
@@ -205,7 +211,7 @@ private struct InboxTicket: View {
                         .foregroundColor(.secondary)
                 }
                 Spacer()
-                Button("Open session") { openSession(session.id) }
+                Button("Open session") { context.openSession(session.id) }.desktopAction(.navigation)
             }
         }
     }
@@ -214,32 +220,23 @@ private struct InboxTicket: View {
         context.model.openOverview(page, revision: revision, project: context.project.id, task: ticket.id)
     }
 
-    private func openSession(_ id: String) {
-        guard context.current, context.sessions.contains(where: { $0.id == id && $0["setup_operation_id"].isNull }) else {
-            context.model.showError(DesktopError.stale.localizedDescription)
-            return
-        }
-        open(.sessions)
-        if context.model.page == .sessions && context.model.taskID == ticket.id { context.model.sessionID = id }
-    }
-
     private var savedFiles: some View {
         let saved = context.snapshot
         let manifest = saved["manifest"]
         let entries = manifest["entries"].items
-        let delta = !manifest["baseline_snapshot_id"].text.isEmpty
+        let delta = !manifest["baseline_snapshot_id"].text.isEmpty && manifest["task_changed_paths"].isPathList
         let paths = delta ? manifest["task_changed_paths"].items.map(\.text) : entries.map { $0["path"].text }
         let total = delta ? paths.count : Int(manifest["total_entries"].number ?? Int64(paths.count))
         return VStack(alignment: .leading, spacing: 9) {
             HStack {
-                Text(delta ? "Changes" : "All saved files").font(.headline)
+                Text(delta ? "Saved edits" : "All saved files").font(.headline)
                 Spacer()
                 if context.exactSnapshot { Text("\(total)").font(.caption).foregroundColor(.secondary) }
             }
             if context.exactSnapshot {
                 VStack(spacing: 0) {
                     if paths.isEmpty {
-                        Text(delta ? "No changes recorded." : "No files listed.").padding(10)
+                        Text(delta ? "No paths listed. Check View changes for the comparison." : "No files listed.").padding(10)
                     }
                     ForEach(Array(paths.prefix(4).enumerated()), id: \.offset) { index, path in
                         if index > 0 { Divider() }
@@ -257,13 +254,13 @@ private struct InboxTicket: View {
                     }
                     if total > 4 {
                         Divider()
-                        Button("Review inventory in Decisions") { open(.decisions) }.padding(8)
+                        Button("Review file list in Decisions") { open(.decisions) }.desktopAction(.navigation).padding(8)
                     }
                 }.evidenceCard()
-                ViewChanges(context: context)
+                if !context.showsResultDecision { ViewChanges(context: context) }
                 if !delta { Text("This list includes unchanged files. Choose View changes to see edits.").font(.caption).foregroundColor(.secondary) }
             } else {
-                Text(saved.isNull ? "No candidate snapshot yet." : "The snapshot is incomplete or out of date.")
+                Text(saved.isNull ? "No result files yet. Refresh after the agent finishes." : "Saved files are incomplete or out of date. Refresh to check again.")
                     .foregroundColor(.secondary)
             }
             Label(context.main ? "Main checkout" : "Isolated worktree", systemImage: "arrow.triangle.branch")
@@ -272,14 +269,11 @@ private struct InboxTicket: View {
     }
 
     private var verification: some View {
-        let candidate = context.attempt["candidate_hash"].text
         let rows = verificationRows
         return VStack(alignment: .leading, spacing: 9) {
             HStack {
                 Text("Verification").font(.headline)
-                Spacer()
-                Text(verbatim: String(candidate.prefix(8))).font(.caption.monospaced()).foregroundColor(.secondary)
-                    .help(candidate)
+                DesktopHelp("Verification", "Only checks and reviews linked to this result count. Open a row to inspect the evidence in Decisions.")
             }
             if rows.isEmpty {
                 Text("No verification recorded yet.").foregroundColor(.secondary)
@@ -317,7 +311,7 @@ private struct InboxTicket: View {
             let run = context.run
             var rows = run["selected_check_ids"].items.map { id in
                 let check = run["checks"].items.first { $0["check_id"] == id } ?? .null
-                let passed = context.boundResult && check["latest_run_passed"].flag
+                let passed = context.singlePass(check)
                 let outcome: String
                 switch check["latest_run_status"].text {
                 case _ where check.isNull: outcome = "Unavailable"
@@ -340,7 +334,7 @@ private struct InboxTicket: View {
         let checks = context.state["trip_checks"].items.filter { $0["project_id"] == context.project["id"] }
         var rows = context.matching("trip_task_verification").map { selection in
             let check = checks.first { $0["id"] == selection["check_id"] } ?? .null
-            let run = selection["latest_run"]
+            let run = context.selectedRun(selection)
             let current = selection["selected_revision"].number != nil && selection["selected_revision"] == attempt["selected_checks_revision"] &&
                 selection["candidate_hash"] == candidate
             let passed = context.currentPass(selection)
@@ -366,6 +360,13 @@ private struct InboxTicket: View {
             }
         }
         return rows
+    }
+}
+
+private extension J {
+    var isPathList: Bool {
+        guard case .array(let paths) = self else { return false }
+        return paths.allSatisfy { !$0.text.isEmpty }
     }
 }
 

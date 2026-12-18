@@ -6423,6 +6423,109 @@ updated: 2026-01-01T00:00:00Z
     }
 
     #[tokio::test]
+    async fn trip_cancel_setup_preparation_accepts_legacy_begin_and_replays_both_commands() {
+        use serde_json::json;
+
+        let (root, app, project) = tokio::task::spawn_blocking(|| {
+            let (root, app, _, _) = server_test_application();
+            let repository = server_test_repository(&root, 1);
+            for (key, value) in [
+                ("user.name", "Fixture"),
+                ("user.email", "fixture@example.invalid"),
+            ] {
+                assert!(std::process::Command::new("git")
+                    .current_dir(&repository.root)
+                    .args(["config", key, value])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success());
+            }
+            let project = crate::workflow::execute(
+                &app.store,
+                &HumanCommand::AddProject {
+                    operation_id: "register".into(),
+                    path: repository.root,
+                    display_name: "Setup".into(),
+                },
+            )
+            .unwrap();
+            (root, app, project.entity_id)
+        })
+        .await
+        .unwrap();
+        let (state, headers, _shutdown) = browser_state(app);
+        let browser = |body| {
+            api_command(
+                State(state.clone()),
+                headers.clone(),
+                Json(serde_json::from_value(body).unwrap()),
+            )
+        };
+        let desktop = |body| {
+            let app = state.app.clone();
+            tokio::task::spawn_blocking(move || {
+                desktop::dispatch(
+                    &app,
+                    &[],
+                    control::DesktopRequest {
+                        incarnation: app.service_boot_id().into(),
+                        method: "POST".into(),
+                        path: "/api/command".into(),
+                        body,
+                    },
+                )
+            })
+        };
+        let begin = json!({
+            "kind":"trip","operation_id":"begin","action":"begin_setup",
+            "project_id":project,"expected_project_version":1,
+            "host_manager":{"provider":"codex","model":"fixture-model","effort":"high"}
+        });
+        let prepared = knowledge_response_json(browser(begin.clone()).await).await;
+        assert_eq!(prepared["result"]["state"], "discovery_ready", "{prepared}");
+        let setup = &prepared["result"]["entity_id"];
+        let cancel = json!({
+            "kind":"trip","operation_id":"cancel","action":"cancel_setup_preparation",
+            "project_id":project,"expected_project_version":1,"setup_operation_id":setup,
+            "discovery_attempt_id":prepared["result"]["detail"]["discovery_attempt_id"]
+        });
+        let cancelled = knowledge_response_json(desktop(cancel.clone()).await.unwrap()).await;
+        assert_eq!(
+            cancelled["result"]["entity_kind"], "trip_setup",
+            "{cancelled}"
+        );
+        assert_eq!(&cancelled["result"]["entity_id"], setup);
+        assert_eq!(cancelled["result"]["state"], "aborted");
+        assert_eq!(cancelled["result"]["version"], 2);
+        state
+            .app
+            .supervisor
+            .fail_process_inventory_for_tests(Some("inventory unavailable"));
+        assert_eq!(
+            knowledge_response_json(browser(begin).await).await,
+            prepared
+        );
+        assert_eq!(
+            knowledge_response_json(desktop(cancel.clone()).await.unwrap()).await,
+            cancelled
+        );
+        let mut changed = cancel;
+        changed["discovery_attempt_id"] = "other".into();
+        let response = desktop(changed).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let refusal = knowledge_response_json(response).await;
+        assert_eq!(refusal["operation_id"], "cancel");
+        assert_eq!(refusal["outcome_unknown"], false);
+        assert!(refusal["error"]
+            .as_str()
+            .unwrap()
+            .contains("another request"));
+        assert!(refusal.get("terminal_refusal").is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn trip_production_mapper_distinguishes_rollback_current_and_persisted_progress() {
         let (root, app, _, _) = server_test_application();
         app.store.lock().unwrap().execute_batch(

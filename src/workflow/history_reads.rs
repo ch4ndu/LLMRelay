@@ -1,7 +1,7 @@
 use super::{fold_observed_usage, history_kind_name, HISTORY_SOURCES_SQL};
 use crate::store::Store;
-use anyhow::{anyhow, bail, Result};
-use chrono::Utc;
+use anyhow::{anyhow, bail, ensure, Result};
+use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use rusqlite::{params, Connection};
 use std::collections::HashSet;
 
@@ -331,20 +331,84 @@ pub(crate) fn usage_workflow_family(binding: Option<String>, identity: &str) -> 
     .into()
 }
 
-pub(crate) fn usage_date(value: Option<&str>) -> Result<Option<chrono::NaiveDate>> {
-    value
-        .map(|value| {
-            if value.len() != 10 {
-                bail!("Choose a valid UTC date in YYYY-MM-DD form.")
+enum UsageDate {
+    Day(NaiveDate),
+    Instant(DateTime<Utc>),
+}
+
+fn usage_date(value: &str) -> Result<UsageDate> {
+    if matches!(value.as_bytes().get(10), Some(b'T' | b't')) {
+        let instant = DateTime::parse_from_rfc3339(value)
+            .map_err(|_| anyhow!("Choose a valid date and time with a time zone."))?;
+        return Ok(UsageDate::Instant(instant.with_timezone(&Utc)));
+    }
+    let invalid_date = || anyhow!("Choose a valid UTC date in YYYY-MM-DD form.");
+    if value.len() != 10 {
+        return Err(invalid_date());
+    }
+    let date = NaiveDate::parse_from_str(value, "%Y-%m-%d").map_err(|_| invalid_date())?;
+    if date.format("%Y-%m-%d").to_string() != value {
+        return Err(invalid_date());
+    }
+    Ok(UsageDate::Day(date))
+}
+
+pub(crate) struct HistoryDateRange {
+    start: Option<DateTime<Utc>>,
+    end_exclusive: Option<DateTime<Utc>>,
+}
+
+impl HistoryDateRange {
+    pub(crate) fn parse(start: Option<&str>, end: Option<&str>) -> Result<Self> {
+        use UsageDate::{Day, Instant};
+        let start = start.map(usage_date).transpose()?;
+        let end = end.map(usage_date).transpose()?;
+        if let (Some(start), Some(end)) = (&start, &end) {
+            match (start, end) {
+                (Day(start), Day(end)) => {
+                    ensure!(
+                        start <= end,
+                        "The end date must be on or after the start date."
+                    )
+                }
+                (Instant(start), Instant(end)) => {
+                    ensure!(start < end, "The end time must be after the start time.")
+                }
+                (Day(_), Instant(_)) | (Instant(_), Day(_)) => {
+                    bail!("Use the same date format for both limits.")
+                }
             }
-            let date = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
-                .map_err(|_| anyhow!("Choose a valid UTC date in YYYY-MM-DD form."))?;
-            if date.format("%Y-%m-%d").to_string() != value {
-                bail!("Choose a valid UTC date in YYYY-MM-DD form.")
+        }
+        // Only legacy UTC days include the end date. Native callers supply the next local midnight.
+        let midnight = |day: NaiveDate| day.and_time(NaiveTime::MIN).and_utc();
+        let start = start.map(|value| match value {
+            Day(day) => midnight(day),
+            Instant(time) => time,
+        });
+        let end_exclusive = match end {
+            Some(Day(day)) => {
+                let next = day
+                    .succ_opt()
+                    .ok_or_else(|| anyhow!("The end date is outside the supported range."))?;
+                Some(midnight(next))
             }
-            Ok(date)
+            Some(Instant(time)) => Some(time),
+            None => None,
+        };
+        Ok(Self {
+            start,
+            end_exclusive,
         })
-        .transpose()
+    }
+
+    pub(crate) fn contains(&self, created_at: &str) -> Result<bool> {
+        if self.start.is_none() && self.end_exclusive.is_none() {
+            return Ok(true);
+        }
+        let created = DateTime::parse_from_rfc3339(created_at)?.with_timezone(&Utc);
+        Ok(self.start.is_none_or(|start| created >= start)
+            && self.end_exclusive.is_none_or(|end| created < end))
+    }
 }
 
 struct UsageBucket {
@@ -371,17 +435,7 @@ pub fn usage_comparisons(
     {
         bail!("Choose valid project, workflow and role filters.")
     }
-    let start = usage_date(query.start_date.as_deref())?;
-    let end = usage_date(query.end_date.as_deref())?;
-    if start.zip(end).is_some_and(|(start, end)| start > end) {
-        bail!("The end date must be on or after the start date.")
-    }
-    let end_exclusive = end
-        .map(|date| {
-            date.succ_opt()
-                .ok_or_else(|| anyhow!("The end date is outside the supported range."))
-        })
-        .transpose()?;
+    let dates = HistoryDateRange::parse(query.start_date.as_deref(), query.end_date.as_deref())?;
     let cursor = query.cursor.take();
     let filters = serde_json::to_value(&query)?;
     let connection = store.lock()?;
@@ -432,15 +486,10 @@ pub fn usage_comparisons(
         {
             continue;
         }
-        if start.is_some() || end_exclusive.is_some() {
-            let date = chrono::DateTime::parse_from_rfc3339(&session.created_at)
-                .map_err(|_| anyhow!("Usage comparisons are unavailable: a saved session has an invalid start date."))?
-                .with_timezone(&Utc).date_naive();
-            if start.is_some_and(|start| date < start)
-                || end_exclusive.is_some_and(|end| date >= end)
-            {
-                continue;
-            }
+        if !dates.contains(&session.created_at).map_err(|_| {
+            anyhow!("Usage comparisons are unavailable: a saved session has an invalid start date.")
+        })? {
+            continue;
         }
         let (key, label) = match query.group_by {
             UsageGroupBy::Project => (&session.project_id, &session.project_name),

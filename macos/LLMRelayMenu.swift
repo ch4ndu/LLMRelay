@@ -251,7 +251,7 @@ private final class CommandRunner: Sendable {
             }
             if workspace || arguments == ["attention"] { throw WorkspaceProblem.failed }
             if arguments == ["install"] { throw InstallationFailure(detail) }
-            throw MenuError.message("The service could not finish that request. \(detail.prefix(1200))")
+            throw MenuError.message("The service could not finish that request. Refresh and check the diagnostics folder.")
         }
         guard written == (input?.count ?? 0) else { throw DesktopError.unavailable }
         return stdout
@@ -275,6 +275,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     private var status: ServiceStatus? { workspace.status }
     private var busy = false
     private var queuedAction: (WorkspaceAction, ServiceStatus)?
+    private var startAfterInstall: String?
     private var shuttingDown: Bool { workspace.shutdown != nil }
     private var timer: Timer?
     private var failures = 0
@@ -400,6 +401,14 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard sender === window else { return true }
+        guard !desktop.busy, !shuttingDown else {
+            notice = "Wait for the current action to finish before closing."
+            return false
+        }
+        return desktop.flushForms()
+    }
     func windowWillClose(_ notification: Notification) { suspendWorkspace() }
     func windowDidMiniaturize(_ notification: Notification) { suspendWorkspace() }
     func windowDidDeminiaturize(_ notification: Notification) { refresh() }
@@ -423,7 +432,8 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         guard !shuttingDown else { return }
         if action == .refresh { refresh(); return }
         if action == .diagnostics { showDiagnostics(); return }
-        guard !workspace.busy, let status else { return }
+        if action == .notificationSettings { notificationSettings(); return }
+        guard !workspace.busy, !workspace.settingUp, let status else { return }
         if busy {
             // A background read owns the runner. Recheck the displayed state
             // before dispatching the click, and never queue a second mutation.
@@ -439,21 +449,29 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         case .stop: stop()
         case .diagnostics: showDiagnostics()
         case .startFresh: confirmFreshInstance()
+        case .setupAndStart: setupAndStart()
+        case .login: toggleLogin()
+        case .notificationSettings: notificationSettings()
         }
     }
 
     private func confirmFreshInstance() {
-        guard let window, window.attachedSheet == nil, status?.canStartFresh == true,
-              workspace.installFailure != nil, !desktop.hasDraft, !desktop.busy,
-              desktop.pending == nil, desktop.confirmation == nil else { return }
+        guard let window, window.attachedSheet == nil, let status, status.canStartFresh,
+              !workspace.stopUnconfirmed, !desktop.hasDraft, !desktop.busy, !hasComments,
+              status.data_dir == selectedRoot, status.instance_key == identity?.instance_key,
+              desktop.pending == nil, desktop.confirmation == nil, desktop.storageAvailable,
+              desktop.verifyNoPending(status.instance_key) else {
+            notice = "Check for unsaved edits, comments and saved requests before switching workspaces."
+            return
+        }
         let id = UUID().uuidString.lowercased()
         let folder = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/LLMRelay/Instances/\(id)").path
         let alert = NSAlert()
-        alert.messageText = "Start fresh in a new instance?"
-        alert.informativeText = "Your current folder will be kept.\n\(selectedRoot)\n\nThe app and CLI will use this empty folder by default.\n\(folder)\n\nYou can install the service there next. No service will start automatically."
-        alert.addButton(withTitle: "Create new instance")
+        alert.messageText = "Switch to an empty workspace?"
+        alert.informativeText = "Keep all original data here\n\(selectedRoot)\n\nUse this new folder by default in the app and command line\n\(folder)\n\nThe app won’t move projects, install software or start the service."
         alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Create empty workspace")
         timer?.invalidate()
         busy = true
         workspace.busy = true
@@ -462,7 +480,8 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             guard let self else { return }
             self.busy = false
             self.workspace.busy = false
-            if response == .alertFirstButtonReturn {
+            if response == .alertSecondButtonReturn, self.status == status, !self.workspace.stopUnconfirmed, !self.desktop.hasDraft,
+               !self.hasComments, self.desktop.pending == nil, self.desktop.verifyNoPending(status.instance_key) {
                 self.resolveInstance(freshID: id)
             } else {
                 self.rebuildMenu()
@@ -495,8 +514,8 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                     self.workspace.status = nil
                     self.workspace.installFailure = nil
                     self.workspace.startFailure = nil
-                    self.workspace.stopUnconfirmed = false
                     self.workspace.justInstalled = false
+                    self.workspace.notificationsDenied = false
                     self.ledger = Ledger()
                     self.ledgerReady = false
                     self.ledgerReconciled = false
@@ -508,10 +527,11 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                 self.selectedRoot = identity.data_dir
                 self.workspace.path = identity.data_dir
                 self.workspace.clear()
-                self.notice = freshID == nil ? "" : "New instance selected. Your previous folder was kept."
+                self.notice = freshID == nil ? "" : "Empty workspace selected. The original folder was kept. Choose Set up and start."
                 UserDefaults.standard.set(identity.data_dir, forKey: "root.\(identity.instance_key)")
                 self.loadLedger()
                 self.reconcileNotifications()
+                self.checkNotificationAccess()
                 self.poll()
             } catch {
                 self.notice = error.localizedDescription
@@ -527,7 +547,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     private func requestID(_ episode: String) -> String { "llmrelay.\(digest((identity?.instance_key ?? "") + ":" + episode))" }
 
     private func handleReadFailure(_ problem: WorkspaceProblem) {
-        if desktop.hasDraft {
+        if desktop.hasOpenWork {
             switch problem {
             case .failed: desktop.readFailed(); return
             case .invalid: desktop.readFailed(.invalid); return
@@ -543,12 +563,12 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         let background = arguments == ["status"] || arguments == ["attention"]
         let lifecycle = ["install", "start", "login"].contains(arguments.first ?? "")
         if lifecycle {
-            guard !desktop.busy, desktop.confirmation == nil else { return }
+            guard !desktop.busy, desktop.confirmation == nil, desktop.flushForms() else { return }
             if arguments.first != "login" {
+                guard !workspace.stopUnconfirmed else { return }
                 desktop.suspend()
                 workspace.startFailure = nil
                 workspace.justInstalled = false
-                workspace.stopUnconfirmed = false
                 notice = ""
             }
             if arguments == ["install"] { workspace.installing = true }
@@ -576,10 +596,13 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                     throw WorkspaceProblem.changed
                 }
                 try completion?(data)
-                if lifecycle, self.workspace.installFailure != nil { self.workspace.installFailure = nil }
+                if lifecycle, self.workspace.installFailure != nil,
+                   arguments == ["install"] || !self.workspace.installationHeld { self.workspace.installFailure = nil }
                 self.failures = 0
             } catch {
                 self.failures = min(self.failures + 1, 4)
+                self.startAfterInstall = nil
+                self.workspace.settingUp = false
                 if arguments == ["install"] {
                     self.workspace.installFailure = error as? InstallationFailure ?? InstallationFailure(error.localizedDescription)
                     self.notice = ""
@@ -598,6 +621,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                 }
             }
             if lifecycle {
+                if arguments == ["start"] { self.workspace.settingUp = false }
                 if self.workspace.installFailure == nil { self.workspace.status = nil }
                 self.pollQueued = true
             }
@@ -668,13 +692,16 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             guard status.data_dir == self.identity?.data_dir else { throw WorkspaceProblem.changed }
             status.bundledSHA256 = self.identity?.bundled_executable_sha256
             if status.online {
-                if self.workspace.stopUnconfirmed { self.workspace.stopUnconfirmed = false }
                 if self.workspace.justInstalled { self.workspace.justInstalled = false }
             }
             if let failure = self.workspace.startFailure, status.online || status.generation != failure.generation {
                 self.workspace.startFailure = nil
             }
-            if status == self.status, !status.online, self.workspace.problem == nil {
+            if status == self.status, !status.online, self.workspace.problem == nil, !self.workspace.settingUp {
+                if self.forceWorkspace || !self.desktop.storageAvailable {
+                    self.desktop.loadOfflineRequest(for: status.instance_key)
+                    self.forceWorkspace = false
+                }
                 self.waitingActivation = nil
                 return
             }
@@ -682,16 +709,34 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             if !self.desktop.draftDetached, !status.online || status.incarnation != self.desktop.identity?.incarnation {
                 self.desktop.suspend(changed: status.online && status.incarnation?.isEmpty == false)
             }
-            if !status.online { self.waitingActivation = nil }
+            if !status.online {
+                self.waitingActivation = nil
+                self.desktop.loadOfflineRequest(for: status.instance_key)
+            }
             if !status.online || (self.workspace.snapshot != nil && status.incarnation != self.workspace.snapshot?.incarnation) {
                 self.workspace.clear()
             }
             if recovered || (self.status != nil && self.status != status) { self.notice = "" }
-            if self.workspace.installFailure != nil, status.online || (self.status != nil && self.status != status) {
+            if self.workspace.installFailure != nil,
+               status.online || (!self.workspace.installationHeld && self.status != nil && self.status != status) {
                 self.workspace.installFailure = nil
             }
             if self.status != status { self.workspace.status = status }
-            if status.pending_installation {
+            if let key = self.startAfterInstall {
+                self.startAfterInstall = nil
+                guard key == status.instance_key, status.canStart, !status.desired_running, !self.workspace.stopUnconfirmed,
+                      status.login_pending == nil, !status.login_enabled, !self.shuttingDown,
+                      let bundled = status.bundledSHA256, !bundled.isEmpty,
+                      status.installed_executable_sha256 == bundled else {
+                    self.workspace.settingUp = false
+                    self.notice = "Setup finished, but the service status changed. Check the workspace before starting."
+                    self.pollQueued = true
+                    return
+                }
+                self.start()
+                return
+            }
+            if status.pending_installation && !self.workspace.installationHeld && !self.workspace.stopUnconfirmed {
                 self.notice = "Installation was interrupted. Choose Install service to finish."
             } else if let pending = status.login_pending {
                 self.notice = "Login startup is currently \(status.login_enabled ? "enabled" : "disabled"). Finish the interrupted \(pending.rawValue) operation."
@@ -794,7 +839,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         row("Show workspace", #selector(showWorkspace))
         menu.addItem(.separator())
         row(identity?.data_dir ?? selectedRoot, nil, enabled: false)
-        row("Service: \(workspace.serviceLabel)", nil, enabled: false)
+        row(workspace.serviceLabel, nil, enabled: false)
         if status?.needsUpdate == true, status?.online == true {
             row("Stop the service when work is idle, then choose Update service.", nil, enabled: false)
         }
@@ -804,11 +849,16 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         if !notice.isEmpty { row(notice, nil, enabled: false) }
         menu.addItem(.separator())
         row("Open dashboard", #selector(openDashboard), enabled: status?.online == true, needsRunner: true)
-        row(status?.installTitle ?? "Install service", #selector(install), enabled: status?.canInstall == true, needsRunner: true)
-        row("Start service", #selector(start), enabled: status?.canStart == true, needsRunner: true)
-        row("Stop service", #selector(stop), enabled: canStop, needsRunner: true)
+        if workspace.canSetUpAndStart {
+            row("Set up and start", #selector(setupAndStart), needsRunner: true)
+        }
+        row(workspace.installationHeld ? "Retry installation after recovery" : (status?.installTitle ?? "Install service"),
+            #selector(install), enabled: workspace.canInstall, needsRunner: true)
+        row("Start service", #selector(start), enabled: workspace.canStart, needsRunner: true)
+        row(workspace.stopTitle, #selector(stop), enabled: workspace.canStop, needsRunner: true)
         row(status?.loginActionTitle ?? "Enable start at login", #selector(toggleLogin), enabled: canChangeLogin, needsRunner: true)
         row(notificationsEnabled ? "Disable notifications" : "Enable notifications…", #selector(toggleNotifications), enabled: identity != nil)
+        if workspace.notificationsDenied { row("Notification settings…", #selector(notificationSettings)) }
         row("Show diagnostics folder", #selector(showDiagnostics), enabled: identity != nil)
         row("Refresh status", #selector(refresh), enabled: runner != nil)
         row("Quit LLMRelay and stop service", #selector(quit))
@@ -816,10 +866,19 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         item.button?.title = status?.observed == .draining || workspace.shutdown == .stopping ? "LLMRelay · stopping" : "LLMRelay"
     }
 
-    private var canStop: Bool { status?.canStop == true }
     private var canChangeLogin: Bool { status?.installed == true && status?.pending_installation == false }
+    @objc private func setupAndStart() {
+        guard !busy, !workspace.settingUp, !shuttingDown, !desktop.busy, desktop.confirmation == nil,
+              workspace.canSetUpAndStart, let status, status.instance_key == identity?.instance_key,
+              desktop.flushForms() else { return }
+        workspace.settingUp = true
+        perform(["install"]) { [weak self] _ in
+            self?.workspace.justInstalled = true
+            self?.startAfterInstall = status.instance_key
+        }
+    }
     @objc private func install() {
-        guard let status, status.canInstall else { return }
+        guard let status, workspace.canInstall else { return }
         if status.login_enabled {
             let alert = NSAlert()
             alert.messageText = "Replace the service and turn off start at login?"
@@ -832,7 +891,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         perform(["install"]) { [weak self] _ in self?.workspace.justInstalled = true }
     }
     @objc private func start() {
-        guard let status, status.canStart else { return }
+        guard let status, workspace.canStart else { return }
         perform(["start"]) { data in
             let result = try JSONDecoder().decode(ServiceStatus.self, from: data)
             guard result.data_dir == status.data_dir, result.generation == status.generation,
@@ -842,8 +901,8 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         }
     }
     @objc private func stop() {
-        guard canStop, !busy, !shuttingDown, !desktop.busy, desktop.confirmation == nil,
-              let runner, let identity else { return }
+        guard workspace.canStop, !busy, !shuttingDown, !desktop.busy, desktop.confirmation == nil, desktop.flushForms(),
+              let runner, let identity, status?.instance_key == identity.instance_key, status?.data_dir == identity.data_dir else { return }
         requestShutdown(runner, identity, terminating: nil)
     }
     @objc private func toggleLogin() {
@@ -858,6 +917,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         generation += 1
         forceWorkspace = workspaceVisible
         if identity != nil { notice = "" }
+        checkNotificationAccess()
         poll()
     }
     @objc private func showDiagnostics() {
@@ -870,11 +930,12 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !shuttingDown, window?.attachedSheet == nil else { return .terminateCancel }
-        guard !desktop.busy, !workspace.busy else {
+        guard !desktop.busy, !workspace.busy, !workspace.settingUp else {
             presentWorkspace()
             notice = "Wait for the current action to finish, then quit again."
             return .terminateCancel
         }
+        guard desktop.flushForms() else { presentWorkspace(); return .terminateCancel }
         guard let runner, let identity else {
             let alert = NSAlert()
             alert.messageText = "LLMRelay couldn’t identify the selected service"
@@ -888,7 +949,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         return .terminateLater
     }
 
-    private var hasComments: Bool { desktop.reviewNotes.values.contains { !$0.isEmpty } }
+    private var hasComments: Bool { desktop.hasComments }
 
     private func requestShutdown(_ runner: CommandRunner, _ identity: InstanceIdentity, terminating sender: NSApplication?) {
         timer?.invalidate()
@@ -909,25 +970,50 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
 
     private func confirmShutdown(_ impact: StopImpact, quitting: Bool) -> Bool {
         var details: [String] = []
+        var affected = ""
+        let verifying = !quitting && workspace.needsStopVerification
+        if verifying {
+            details.append("This checks that the service has exited. If it restarted, this will stop it and may interrupt agents and checks.")
+        }
         switch impact {
         case .active(let names):
-            details.append("Stopping the service can interrupt agents and checks for these items.\n\n" + names)
+            details.append("Stopping can interrupt agents and checks for the items below.")
+            affected = names
         case .unknown:
             details.append("LLMRelay couldn’t check for active work. Stopping the service can interrupt agents and checks.")
         case .idle: break
         }
         let discard = quitting && desktop.hasDraft
-        if discard { details.append("You’ll lose any unsaved edits and pending imports.") }
+        if discard { details.append("Unsaved edits and pending imports will be lost. Locally saved drafts stay on this Mac.") }
+        if !quitting && desktop.hasDraft {
+            details.append("Open edits become read-only when the service stops. Save or copy them first.")
+        }
+        if desktop.pending != nil {
+            details.append("A saved request has an unknown outcome. Stopping cannot undo it. Check the workspace before repeating it.")
+        }
         if hasComments { details.append("You’ll lose unsent line comments.") }
         guard !details.isEmpty else { return true }
         if quitting { details.append("Closing the window instead leaves the service running.") }
         let alert = NSAlert()
-        alert.messageText = quitting ? "Stop the service and quit?" : "Stop the service?"
+        alert.messageText = verifying ? "Verify that the service stopped?" : (quitting ? "Stop the service and quit?" : "Stop the service?")
         alert.informativeText = details.joined(separator: "\n\n")
-        alert.addButton(withTitle: discard || hasComments ? "Keep editing" : "Keep running")
-        let stop = quitting ? "Stop work and quit" : "Stop service"
+        if !affected.isEmpty {
+            let list = NSScrollView(frame: NSRect(x: 0, y: 0, width: 420, height: 144))
+            list.hasVerticalScroller = true
+            let tickets = NSTextView(frame: list.contentView.bounds)
+            tickets.string = affected
+            tickets.isEditable = false
+            tickets.isVerticallyResizable = true
+            tickets.autoresizingMask = [.width]
+            tickets.textContainer?.widthTracksTextView = true
+            tickets.setAccessibilityLabel("Affected tickets and background work")
+            list.documentView = tickets
+            alert.accessoryView = list
+        }
+        alert.addButton(withTitle: discard || hasComments ? "Keep editing" : (verifying ? "Cancel" : "Keep running"))
+        let stop = verifying ? "Verify stop" : (quitting ? "Stop work and quit" : "Stop service")
         let discardAndStop = quitting ? "Discard, stop service and quit" : "Discard and stop service"
-        alert.addButton(withTitle: discard || hasComments ? discardAndStop : stop)
+        alert.addButton(withTitle: discard || hasComments ? discardAndStop : stop).hasDestructiveAction = true
         return alert.runModal() == .alertSecondButtonReturn
     }
 
@@ -949,9 +1035,15 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             let receipt = try JSONDecoder().decode(Receipt.self, from: data)
             guard receipt.instance_key == identity.instance_key, receipt.stopped else { throw WorkspaceProblem.changed }
         }) { [self] result in
+            guard self.identity?.instance_key == identity.instance_key, self.identity?.data_dir == identity.data_dir else {
+                resumeAfterShutdown()
+                sender?.reply(toApplicationShouldTerminate: false)
+                return
+            }
             switch result {
             case .success:
                 if let sender { sender.reply(toApplicationShouldTerminate: true); return }
+                desktop.reviewNotes.removeAll()
                 suspendWorkspace()
                 workspace.status = nil
                 workspace.startFailure = nil
@@ -978,6 +1070,26 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         }
     }
 
+    private func checkNotificationAccess() {
+        guard let key = preferenceKey else { return }
+        center.getNotificationSettings { [weak self] settings in
+            let denied = settings.authorizationStatus == .denied
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.preferenceKey == key else { return }
+                self.workspace.notificationsDenied = denied
+                self.rebuildMenu()
+            }
+        }
+    }
+
+    @objc private func notificationSettings() {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.notifications"),
+              NSWorkspace.shared.open(url) else {
+            notice = "Open Notifications in System Settings or System Preferences and allow alerts for LLMRelay."
+            return
+        }
+    }
+
     @objc private func toggleNotifications() {
         guard let key = preferenceKey else { return }
         if notificationsEnabled {
@@ -990,7 +1102,8 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                 UserDefaults.standard.set(allowed, forKey: key)
                 self.ledger.needsBaseline = true
                 self.persistLedger()
-                self.notice = allowed ? "Notifications enabled. Current attention establishes a quiet baseline." : "Notifications were not enabled. You can review notification settings in System Settings."
+                self.workspace.notificationsDenied = !allowed && !failed
+                self.notice = allowed ? "Notifications enabled for new items." : ""
                 if failed { self.notice = "macOS could not finish the notification request." }
                 self.rebuildMenu()
             }
@@ -1085,7 +1198,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             persistLedger()
             return // A later complete snapshot must establish the new baseline.
         }
-        if ledger.needsBaseline || !notificationsEnabled {
+        if ledger.needsBaseline || !notificationsEnabled || workspace.notificationsDenied {
             for entry in entries { baseline(entry) }
             ledger.needsBaseline = false; persistLedger(); return
         }

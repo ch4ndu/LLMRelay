@@ -10,7 +10,7 @@ private extension J {
     var epoch: String { self["transcript_epoch"].text }
     var roleKey: String { self["role"].text }
     var stopped: Bool { self["status"] == "exited" && self["process_group_quiescent"].recordedTrue }
-    var acceptsTerminalInput: Bool { self["terminal_input_supported"] != false }
+    var acceptsTerminalInput: Bool { self["terminal_input_supported"].flag }
 
     func isNext(after value: J) -> Bool {
         guard let before = value.number, before >= 0, before < Int64.max else { return false }
@@ -69,6 +69,49 @@ private struct AgentSession: Identifiable {
             && !task["archived"].flag && task["version"].revisionValid
             && !["done", "cancelled"].contains(task["lifecycle"].text)
     }
+    var providerName: String {
+        session["provider"] == "agy" ? "Antigravity (AGY)" : WorkspaceTicket.providerName(session["provider"].text)
+    }
+    var currentOwner: Bool {
+        guard project.containsText("id", "repository_path") else { return false }
+        if !isSetup { return currentTask }
+        return setup.containsText("setup_operation_id", "validation_task_id")
+            && setup["setup_operation_id"] == project["trip"]["setup_operation_id"]
+            && setup["validation_task_id"] == session["task_id"]
+            && setup["sessions"].items.contains {
+                $0.id == id && $0["attempt_id"] == session["attempt_id"] && $0["role"] == session["role"]
+                    && $0["provider"] == session["provider"] && $0["status"] == session["status"]
+            }
+    }
+    var live: Bool {
+        currentOwner && session["status"] == "running" && session["generation_status"] == "running"
+            && session["has_newer_generation"].recordedFalse
+            && session.containsText("id", "task_id", "attempt_id", "role_generation_id", "provider", "role", "transcript_epoch")
+            && session["launch"]["provider"] == session["provider"] && session["launch"]["cwd"].text.hasPrefix("/")
+            && (session["launch"]["role"].isNull || session["launch"]["role"] == session["role"])
+            && (session["launch"]["actor"].isNull || session["launch"]["actor"] == session["role"])
+    }
+
+    var promptMatches: Bool {
+        let binding = session["native_prompt"]["dismissal"]
+        return binding.isNull || (binding.identifiesRun(session)
+            && binding["accepted_hook_event_id"] == session["native_turn"]["accepted_hook_event_id"])
+    }
+
+    func terminalFolder(_ identity: DesktopIdentity?) -> String? {
+        let process = session["process_identity"]
+        guard live, promptMatches,
+              [id, session.epoch, session["role_generation_id"].text].allSatisfy({ UUID(uuidString: $0) != nil }),
+              (process["pid"].number ?? 0) > 0, (process["process_group_id"].number ?? 0) > 0,
+              process.containsText("native_start_marker", "observed_started_at") else { return nil }
+        guard session["provider"] == "agy" else { return session["launch"]["cwd"].text }
+        // AGY starts in the service's per-session folder. Its launch cwd is the separate checkout.
+        guard let key = identity?.instanceKey, let root = UserDefaults.standard.string(forKey: "root.\(key)"),
+              root.hasPrefix("/"), desktopDigest(root) == key else { return nil }
+        return URL(fileURLWithPath: root, isDirectory: true)
+            .appendingPathComponent("run/agy", isDirectory: true).appendingPathComponent(id, isDirectory: true).path
+    }
+
     var name: String {
         let owner = isSetup ? "Project setup" : task["title"].text
         let agent = session["role"].label.capitalized + " · " + WorkspaceTicket.providerName(session["provider"].text) + " " + session["launch"]["model"].text
@@ -100,7 +143,8 @@ private struct SessionScope {
     }
 
     var current: Bool {
-        model.page == .sessions && model.identity == identity && identity != nil && !state.isNull
+        model.page == .sessions && !model.readOnly && model.identity == identity && identity != nil && !state.isNull
+            && state["incarnation"].text == identity?.incarnation
             && state["revision"] == model.state["revision"] && model.target == target
             && model.projectID == projectID && model.taskID == taskID && model.sessionID == sessionID
     }
@@ -115,13 +159,18 @@ private struct SessionScope {
             return
         }
         guard id != sessionID else { return }
-        if !id.isEmpty, let row = state["active_sessions"].items.first(where: { $0.id == id }) {
+        if !id.isEmpty {
+            guard let row = state["active_sessions"].items.first(where: { $0.id == id }) else {
+                model.showError("This session is no longer available. Refresh and choose it again.")
+                return
+            }
             let selection = agent(row)
-            if !selection.isSetup && !selection.task.isNull && !selection.project.isNull {
-                open(.sessions, project: selection.project.id, task: selection.task.id, session: id)
+            if !selection.project.isNull && (selection.isSetup || !selection.task.isNull) {
+                open(.sessions, project: selection.project.id, task: selection.ownerTaskID, session: id)
                 return
             }
         }
+        guard model.canDiscardEdits() else { return }
         model.sessionID = id
     }
 
@@ -141,7 +190,17 @@ private struct SessionScope {
               project.isEmpty || state["projects"].items.contains(where: { $0.id == project }),
               task.isEmpty || state["tasks"].items.contains(where: { $0.id == task && $0["project_id"].text == project })
         else { model.showError(DesktopError.stale.localizedDescription); return false }
+        let active = state["active_sessions"].items.first { $0.id == session } ?? .null
+        if page == .sessions && (session.isEmpty || (active["status"] == "running" && active["task_id"].text == task)) {
+            if project == projectID && task == taskID && session == sessionID && target.isNull && !model.canDiscardEdits() {
+                return false
+            }
+            model.openOverview(page, revision: state["revision"].text, project: project, task: task, session: session)
+            return model.projectID == project && model.taskID == task && model.sessionID == session && model.target.isNull
+        }
+        if page == model.page && target.isNull && !model.canDiscardEdits() { return false }
         model.navigate(page)
+        guard model.page == page, model.target.isNull else { return false }
         model.projectID = project
         model.taskID = task
         model.sessionID = session
@@ -235,19 +294,21 @@ private struct SessionBrowser: View {
     var body: some View {
         let selected = agents.first { $0.id == scope.sessionID }
         let focused = scope.target["kind"] == "permission_request"
-        let waiting = requests.filter { $0["actionable"].flag }.count + checks.filter {
+        let waiting = requests.filter {
+            $0["actionable"].flag && ($0["deadline_at"].timestampDate ?? .distantPast) > Date()
+        }.count + checks.filter {
             $0["authorization"]["action_state"] == "actionable" && $0["authorization"]["state"] == "pending"
         }.count
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 if focused {
-                    Button("Back to approval inbox") {
-                        inbox = true
-                        scope.model.navigate(.sessions)
-                    }
                     Text("Permission request").font(.headline)
+                    Button("Approval inbox") {
+                        scope.model.navigate(.sessions)
+                        if scope.model.target.isNull { inbox = true }
+                    }.desktopAction(.navigation)
                 } else {
-                    Picker("Sessions and approvals", selection: $inbox) {
+                    Picker("Sessions and approvals", selection: scope.model.guardedSelection($inbox)) {
                         Text("Agent sessions").tag(false)
                         Text("Approval inbox (\(waiting))").tag(true)
                     }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 370)
@@ -255,20 +316,19 @@ private struct SessionBrowser: View {
                 Spacer()
                 if !scope.projectID.isEmpty || !scope.taskID.isEmpty || !scope.sessionID.isEmpty {
                     Button("All sessions") {
-                        scope.open(.sessions, project: "")
-                        if focused { inbox = true }
-                    }.help("Show all projects, agents and approvals")
+                        if scope.open(.sessions, project: ""), focused { inbox = true }
+                    }.desktopAction(.navigation).help("Show all projects, agents and approvals")
                 }
-                Button { scope.model.refresh() } label: {
-                    Label("Refresh session state", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
-                }.help("Refresh session state")
+                Button(scope.model.refreshing ? "Checking…" : "Check again") { scope.model.refresh() }
+                    .desktopAction(.secondary).disabled(scope.model.refreshing)
+                    .help("Refresh session and permission status without sending a response")
                 Button("Search history") {
                     if let selected, !selected.project.isNull, !selected.task.isNull, !selected.isSetup {
                         scope.open(.history, project: selected.project.id, task: selected.task.id, session: selected.id)
                     } else {
                         scope.model.navigate(.history)
                     }
-                }
+                }.desktopAction(.navigation)
             }
             if !focused {
                 selection(selected)
@@ -276,24 +336,26 @@ private struct SessionBrowser: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    if !scope.target.isNull, let item = scope.state["attention"].items.first(where: { $0["target"] == scope.target }) {
-                        Text(verbatim: item["title"].text).font(.headline)
-                        Text(verbatim: item["reason"].text)
+                    if scope.model.readOnly || scope.state.isNull {
+                        Label("Session status unavailable", systemImage: "exclamationmark.triangle").font(.headline)
+                        Text("Reconnect the service and choose Check again. Keep any edits here until it reconnects.")
+                    } else if !scope.target.isNull, let item = scope.state["attention"].items.first(where: { $0["target"] == scope.target }) {
+                        Text(verbatim: item["title"].text).font(.headline).accessibilityAddTraits(.isHeader)
+                        Text(verbatim: item["reason"].text).fixedSize(horizontal: false, vertical: true)
                     }
                     if focused || inbox {
                         PermissionInbox(scope: scope, requests: requests, checks: checks, focused: focused) {
                             inbox = false
                         }
                     } else if let selected {
-                        SessionDetail(scope: scope, agent: selected, requests: requests, inbox: $inbox)
+                        SessionDetail(scope: scope, agent: selected, requests: requests)
                             .id([selected.id, selected.session.epoch, selected.session["role_generation_id"].text])
                     } else if !scope.sessionID.isEmpty {
-                        Text("This session has no controls in the selected scope. Refresh or choose an agent.")
+                        Text("This session is unavailable for this selection. Choose Check again or select another agent.")
                         if !scope.state["active_sessions"].items.contains(where: { $0.id == scope.sessionID }),
                            scope.target.isNull {
                             RecordedOutput(scope: scope, sessionID: scope.sessionID, latest: "", running: false, selected: $otherRun)
                                 .id(scope.sessionID)
-                            Button("Open conversation controls") { scope.model.navigate(.conversations) }
                         }
                     } else {
                         sessionList
@@ -331,7 +393,7 @@ private struct SessionBrowser: View {
         let filtered = agents.filter { search.isEmpty || ($0.name + " " + $0.id + " " + $0.project["display_name"].text)
             .localizedCaseInsensitiveContains(search) }
         return VStack(alignment: .leading, spacing: 12) {
-            TextField("Filter by agent, task, project or session", text: $search)
+            TextField("Filter by agent, ticket, project or session", text: $search)
                 .textFieldStyle(.roundedBorder)
             if search.isEmpty, !scope.model.task["active_attempt"].id.isEmpty {
                 RunTimeline(state: scope.state, task: scope.model.task, selectedSessionID: "", onSelect: scope.selectAgent)
@@ -351,7 +413,11 @@ private struct SessionBrowser: View {
                     Text(active ? "Current sessions" : "Earlier sessions").font(.headline)
                     Text("\(rows.count)").foregroundColor(.secondary)
                 }
-                if rows.isEmpty { Text("No matching sessions.").foregroundColor(.secondary) }
+                if rows.isEmpty {
+                    Text(search.isEmpty
+                        ? (active ? "No sessions are active here. Open a ticket to review its next step." : "No earlier sessions in this selection.")
+                        : "No matches. Clear the filter or choose All sessions.").foregroundColor(.secondary)
+                }
                 ForEach(rows) { item in
                     Button {
                         scope.selectAgent(item.id)
@@ -482,14 +548,11 @@ private struct SessionDetail: View {
     let scope: SessionScope
     let agent: AgentSession
     let requests: [J]
-    @Binding var inbox: Bool
-    @State private var startup = ""
-    @State private var inspecting = false
     @State private var run = ""
 
     private var session: J { agent.session }
     private var running: Bool { session["status"] == "running" }
-    private var waiting: Bool { requests.contains { $0["actionable"].flag } }
+    private var pending: [J] { requests.filter { $0["actionable"].flag && $0["session_id"] == session["id"] } }
     private var latestAttempt: Bool {
         !agent.isSetup && !agent.task.isNull && agent.task["active_attempt"]["id"] == session["attempt_id"]
     }
@@ -509,61 +572,53 @@ private struct SessionDetail: View {
                     }
                     Button(agent.currentTask ? "Pause or recover…" : "Task controls…") {
                         scope.open(.decisions, project: agent.project.id, task: agent.task.id, session: session.id)
-                    }.help("Review pause, cancellation and recovery options in Decisions")
+                    }.desktopAction(.navigation).help("Review pause, cancellation and recovery options in Decisions")
                 }
             }
             if !earlier {
-                if waiting {
-                    Button("Review waiting permissions") { inbox = true }.buttonStyle(.borderedProminent)
+                ForEach(pending, id: \.id) { request in
+                    PermissionCard(scope: scope, request: request, openedSession: nil)
+                        .id([request.id, request["revision"].valueLabel])
                 }
                 let prompt = session["native_prompt"]
-                if running && !session.epoch.isEmpty && !prompt.isNull && !(waiting && prompt["kind"] == "permission_prompt") {
+                if running && !prompt.isNull && (pending.isEmpty || prompt["kind"] != "permission_prompt") {
                     promptNotice(prompt)
                 }
                 SessionFailures(scope: scope, agent: agent)
+                restartNotice
                 ForEach(recoveryRecords, id: \.id) { record in recoveryRow(record) }
+                if running || session["provider"] == "agy" {
+                    SessionAccess(scope: scope, agent: agent, reviewingPermission: !pending.isEmpty)
+                } else if session["status"] == "exited" {
+                    Text("This session ended. Check the saved output before deciding whether to resume. Resuming can use account quota.")
+                } else if session["status"] == "recovery_required" {
+                    Text("This session needs recovery. Check Diagnostics before starting more work.")
+                }
+                if latestAttempt {
+                    RunTimeline(state: scope.state, task: agent.task, selectedSessionID: session.id, onSelect: scope.selectAgent)
+                    RecentSessionActivity(state: scope.state, task: agent.task)
+                }
+                inspector
+                status
             }
-            HStack(alignment: .top, spacing: 16) {
-                if !earlier {
-                    VStack(alignment: .leading, spacing: 16) {
-                        if latestAttempt {
-                            RunTimeline(state: scope.state, task: agent.task, selectedSessionID: session.id,
-                                        onSelect: scope.selectAgent)
-                            RecentSessionActivity(state: scope.state, task: agent.task)
-                            Divider()
-                        }
-                        status
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                }
-                VStack(alignment: .leading, spacing: 12) {
-                    if earlier {
-                        Text("Earlier run · read only. Return to the latest run to inspect its controls.")
-                    } else {
-                        inspector
-                        Divider()
-                    }
-                    Text("Session output").font(.headline)
-                    RecordedOutput(scope: scope, sessionID: session.id, latest: session.epoch, running: running, selected: $run)
-                    if !earlier && latestAttempt && agent.currentTask && agent.task["workflow"]["family"] != "single_agent" {
-                        Divider()
-                        if scope.taskID == agent.task.id && scope.projectID == agent.project.id {
-                            SessionGuidance(model: scope.model)
-                        } else {
-                            Button("Open task for manager guidance") {
-                                scope.open(.sessions, project: agent.project.id, task: agent.task.id, session: session.id)
-                            }
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(14).frame(width: earlier ? nil : 306)
-                .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+            GroupBox {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(earlier ? "Earlier start · Read only" : "Saved output").font(.headline)
+                    Text(earlier ? "Select Latest to return to the session controls."
+                         : "Recordings may contain private text. You can’t answer prompts here.").foregroundColor(.secondary)
+                    RecordedOutput(scope: scope, sessionID: session.id, latest: session.epoch, running: running,
+                                   selected: scope.model.guardedSelection($run))
+                }.frame(maxWidth: .infinity, alignment: .leading)
             }
             if !earlier {
-                if running && session.containsText("transcript_epoch") {
-                    TerminalAccess(scope: scope, agent: agent)
-                } else if running {
-                    Text("The live run is missing its identity. Refresh before opening cmux.")
+                if latestAttempt && agent.currentTask && agent.task["workflow"]["family"] != "single_agent" {
+                    if scope.taskID == agent.task.id && scope.projectID == agent.project.id {
+                        SessionGuidance(model: scope.model)
+                    } else {
+                        Button("Open ticket for manager guidance") {
+                            scope.open(.sessions, project: agent.project.id, task: agent.task.id, session: session.id)
+                        }
+                    }
                 }
                 ownerControls
                 SessionContinuation(scope: scope, agent: agent)
@@ -610,35 +665,15 @@ private struct SessionDetail: View {
         if session["launch"].containsText("executable_version") {
             Text(verbatim: "CLI used for this session · " + session["launch"]["executable_version"].text)
         }
-        if running && session.acceptsTerminalInput && session["readiness"] == "unknown" {
-            Text("The process started. Readiness is unconfirmed. Inspect startup in cmux and review any folder or hook trust request there.")
-        }
         if turn.containsText("accepted_hook_event_id", "accepted_at") {
             Text(verbatim: "Latest confirmed turn accepted at \(turn["accepted_at"].localTime)")
-        } else if session["provider"] == "agy" && !session.epoch.isEmpty {
-            // AGY records delivery in PreInvocation, not UserPromptSubmit.
-            if report.isNull {
-                Text("Choose Check AGY session status to see whether LLMRelay released the task.")
-            }
-        } else {
+        } else if session["provider"] != "agy" {
             Text("No turn acceptance is confirmed for this run. Output alone does not confirm delivery.")
-        }
-        ForEach(session["unaccepted_inputs"].items, id: \.id) { input in
-            Text(verbatim: "\(input["kind"].label.capitalized) · acceptance unconfirmed since \(input["since"].localTime). Check output before sending more input.")
         }
         if !report.isNull {
             Text(verbatim: "Report · \(report["outcome"].label) · \(report["created_at"].localTime). Verification and acceptance are separate.")
         } else if session["status"] == "exited" {
             Text("This run stopped without a recorded report. Inspect its output and the current recovery options.")
-        }
-        if session["provider"] == "agy" && !session.epoch.isEmpty {
-            HStack {
-                Button(inspecting ? "Checking AGY…" : "Check AGY session status") { inspectStartup() }
-                    .disabled(inspecting)
-                Button("Open Providers") { scope.model.navigate(.providers) }
-            }
-            .onChange(of: scope.state["revision"]) { _ in startup = "" }
-            if !startup.isEmpty { Text(verbatim: startup) }
         }
         DisclosureGroup("Session details and observed usage") {
             VStack(alignment: .leading, spacing: 6) {
@@ -660,37 +695,16 @@ private struct SessionDetail: View {
         }.font(.callout)
     }
 
-    private func inspectStartup() {
-        guard scope.current else { return }
-        inspecting = true
-        startup = ""
-        let path = "/api/providers/agy/sessions/\(desktopSegment(session.id))/\(desktopSegment(session.epoch))/startup"
-        Task {
-            defer { inspecting = false }
-            do {
-                let result = try await scope.model.read(path)
-                guard scope.current, result.containsText("stage") else { throw DesktopError.stale }
-                switch result["stage"].text {
-                case "starting": startup = "AGY is starting."
-                case "waiting_for_role_tools":
-                    startup = "In the attached terminal, check that the folder ends in run/agy/\(session.id). AGY may ask again on resume because it cannot save global trust settings here. Dismiss the welcome card if shown, then enter /mcp to inspect the role tools."
-                case "return_keyboard": startup = "Role tools connected. Close the panel with Esc and release keyboard control to allow delivery."
-                case "reconnect_role_tools": startup = "The role tools disconnected. Inspect /mcp in AGY."
-                case "waiting_for_native_turn": startup = "Waiting for AGY to confirm the conversation."
-                case "task_released": startup = "The task reached the native hook. Turn acceptance is still unconfirmed."
-                case "task_accepted": startup = "AGY started a model invocation with the released task."
-                case "native_turn_error": startup = "AGY reported a turn error. Check output and review provider limits before continuing."
-                case "conversation_mismatch": startup = "The conversation, workspace or model did not match. Inspect the terminal."
-                case "exited_before_task_release": startup = "AGY exited before receiving the task. Check the recovery options in LLMRelay. Resuming directly in the CLI cannot reconnect this run."
-                case "exited_after_task_release": startup = "AGY exited after task release."
-                case "session_unattached": startup = "No live attachment is confirmed. Inspect recorded output."
-                case "stopping": startup = "Waiting for AGY to exit."
-                case "recovery_required": startup = "Open task controls for recovery."
-                case "launch_failed": startup = "AGY could not start. Inspect the launch details."
-                default: startup = "AGY status is unknown. Refresh and check the session again."
-                }
-            } catch {
-                startup = (error as? DesktopError ?? .stale).localizedDescription
+    @ViewBuilder private var restartNotice: some View {
+        if let restart = scope.state["restart_candidates"].items.first(where: {
+            $0["session_id"] == session["id"] && $0["attempt_id"] == session["attempt_id"]
+                && $0["task_id"] == session["task_id"]
+        }) {
+            Text(verbatim: "After restart · " + restart["state"].label).font(.headline)
+            Text(verbatim: restart["reason"].text)
+            if !running {
+                Text("Review this session in Diagnostics. Resuming can use account quota. An old terminal can’t reconnect it.")
+                Button("Review restart in Diagnostics") { scope.model.navigate(.diagnostics) }.desktopAction(.navigation)
             }
         }
     }
@@ -698,12 +712,25 @@ private struct SessionDetail: View {
     @ViewBuilder private func promptNotice(_ prompt: J) -> some View {
         let binding = prompt["dismissal"]
         let dismissed = prompt["dismissed"].flag
-        Text(verbatim: dismissed ? "Notice dismissed. The native prompt status is unknown." :
-                "Terminal notice · \(prompt["kind"].label) · \(prompt["observed_at"].localTime)").bold()
-        if session.acceptsTerminalInput {
-            Text("Inspect the prompt in cmux. Take keyboard control to answer there, then release it. Inbox and workflow approvals stay separate.")
+        if !agent.promptMatches {
+            Text("This notice belongs to a different start of the session. Don’t answer it. Choose Check again.")
+        } else if dismissed {
+            Text("Notice dismissed. The provider may still be waiting for an answer.")
+        } else {
+            Text(verbatim: "Waiting for you in " + agent.providerName).font(.headline)
+            switch prompt["kind"].text {
+            case "permission_prompt":
+                Text("The provider reported a permission prompt. Check the command, folder and duration there before deciding.")
+            case "elicitation_url_dialog":
+                Text("A tool is asking you to visit a link. Verify the destination in the provider’s prompt.")
+            case "elicitation_dialog":
+                Text("A tool needs an answer. Review its question in the provider’s prompt.")
+            default:
+                Text("The provider asked for input. Check the current prompt before answering.")
+            }
+            Text(verbatim: "Reported " + prompt["observed_at"].localTime).font(.caption)
         }
-        if !dismissed && binding.identifiesRun(session) && binding.containsText("displayed_boundary_hook_event_id")
+        if !dismissed && agent.live && binding.identifiesRun(session) && binding.containsText("displayed_boundary_hook_event_id")
             && binding["accepted_hook_event_id"] == session["native_turn"]["accepted_hook_event_id"] {
             Button("Dismiss notice…") {
                 var command = binding
@@ -712,7 +739,7 @@ private struct SessionDetail: View {
                               entity: "session", id: session.id) { result in
                     result["state"] == "native_prompt_dismissed" ? "Notice dismissed. Check the terminal for the actual prompt status." : nil
                 }
-            }
+            }.desktopAction(.secondary).help("Hide the notice without answering the prompt")
         }
     }
 
@@ -725,7 +752,7 @@ private struct SessionDetail: View {
             }.disabled(project.isEmpty || agent.setup.isNull)
         } else if !agent.task.isNull {
             if agent.task["workflow"]["family"] == "single_agent" {
-                Button("Review writer in Providers") { scope.open(.providers, project: project) }
+                Button("Review writer in Providers") { scope.model.openProviders(.writers) }.desktopAction(.navigation)
             } else {
                 Button("Review role in Tickets") {
                     scope.open(.tickets, project: project, task: agent.task.id)
@@ -740,7 +767,7 @@ private struct SessionDetail: View {
                 Text("Final verification always starts fresh.")
             }
         } else {
-            Button("Open conversation controls") { scope.model.navigate(.conversations) }
+            Text("The ticket for this session is unavailable. Choose Check again or return to All sessions.")
         }
     }
 
@@ -765,12 +792,177 @@ private struct SessionDetail: View {
     private func recoveryRow(_ record: J) -> some View {
         let target = recoveryTarget(for: record)
         return HStack {
-            Text(verbatim: "Recovery required · \(record["detail"]["kind"].label) · \(record.id)")
+            Text(verbatim: "Recovery required · \(record["detail"]["kind"].label)")
             if let target {
                 Button("Review recovery record") { scope.model.navigate(.decisions, target: target) }
             } else {
                 Button("Open Diagnostics") { scope.model.navigate(.diagnostics) }
             }
+        }
+    }
+}
+
+private enum AGYStartup: String {
+    case starting
+    case tools = "waiting_for_role_tools"
+    case handBack = "return_keyboard"
+    case reconnect = "reconnect_role_tools"
+    case conversation = "waiting_for_native_turn"
+    case released = "task_released"
+    case accepted = "task_accepted"
+    case turnError = "native_turn_error"
+    case mismatch = "conversation_mismatch"
+    case earlyExit = "exited_before_task_release"
+    case exited = "exited_after_task_release"
+    case unattached = "session_unattached"
+    case stopping
+    case recovery = "recovery_required"
+    case failed = "launch_failed"
+    case unavailable
+
+    var canAttach: Bool {
+        switch self {
+        case .tools, .handBack, .reconnect, .conversation, .released, .accepted, .turnError: return true
+        default: return false
+        }
+    }
+
+    var guidance: String {
+        switch self {
+        case .starting: return "Antigravity is starting. Wait for the session to connect, then check again."
+        case .tools: return "Waiting for you in Antigravity · Role tools aren’t listed yet."
+        case .reconnect: return "The role tools disconnected. Reconnect them in this session."
+        case .handBack: return "The role tools are connected. Antigravity is waiting for keyboard control."
+        case .conversation: return "Waiting for Antigravity to confirm the conversation. Check AGY session status again shortly."
+        case .released: return "Antigravity received the task. It hasn’t confirmed a model request yet."
+        case .accepted: return "Antigravity started a model request for this task."
+        case .turnError: return "Antigravity reported an error. Review the saved output and any changes before continuing."
+        case .mismatch: return "The conversation, folder or model didn’t match. Don’t answer that prompt. Review recovery for this session."
+        case .earlyExit: return "Antigravity stopped before the service released the task."
+        case .exited: return "Antigravity stopped after the service released the task. Check the saved output for results."
+        case .unattached: return "The service can’t confirm a live connection. Review saved output and check again."
+        case .stopping: return "Antigravity is stopping. Wait for it to finish before reviewing recovery."
+        case .recovery: return "This session needs recovery. Review Diagnostics before continuing."
+        case .failed: return "Antigravity couldn’t start. Check launch details and the installed version in Providers."
+        case .unavailable: return "Session status is unavailable. Choose Check again, then check AGY session status."
+        }
+    }
+}
+
+@MainActor
+private struct SessionAccess: View {
+    let scope: SessionScope
+    let agent: AgentSession
+    let reviewingPermission: Bool
+    @State private var stage = AGYStartup.unavailable
+    @State private var checked: [String] = []
+    @State private var check = 0
+
+    private var session: J { agent.session }
+    private var agy: Bool { session["provider"] == "agy" }
+    private var running: Bool { session["status"] == "running" }
+    private var key: [String] { [scope.state["revision"].text, session["status"].text, String(check)] }
+    private var waiting: Bool {
+        let prompt = session["native_prompt"]
+        if agy { return checked == key && (stage == .tools || stage == .reconnect || stage == .handBack) }
+        return (!prompt.isNull && !prompt["dismissed"].flag) || session["readiness"] == "unknown"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(session["unaccepted_inputs"].items, id: \.id) { input in
+                Text(verbatim: "\(input["kind"].label.capitalized) · No confirmation since \(input["since"].localTime). Check the saved output before sending more.")
+            }
+            if running {
+                if let folder = agent.terminalFolder(scope.identity), scope.current, scope.sessionID == agent.id {
+                    if agy { startup }
+                    if !agy || (checked == key && stage.canAttach) {
+                        instructions(folder)
+                        TerminalAccess(scope: scope, agent: agent, folder: folder,
+                                       needsInput: waiting && !reviewingPermission && session.acceptsTerminalInput)
+                    }
+                } else {
+                    Label("Terminal unavailable", systemImage: "exclamationmark.triangle").font(.headline)
+                    Text("The service can’t verify this session or its folder. Don’t answer a prompt in another window. Choose Check again.")
+                }
+            } else if agy {
+                startup
+                Text("Use LLMRelay for recovery. Starting AGY yourself can’t reconnect this session. Resuming can use account quota.")
+            }
+            if (waiting || (agy && stage == .turnError)) && session["native_turn"]["failure"].isNull {
+                DisclosureGroup("Sign-in or usage limits") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("If asked to sign in, use your provider’s usual CLI on this Mac. Keep credentials out of the agent session.")
+                        Button("Review sign-in in Providers") { scope.model.openProviders(.overview) }.desktopAction(.navigation)
+                        Text("If you reached a limit, check the provider’s reset time. A new request can use quota.")
+                        Button("Review usage in Providers") { scope.model.openProviders(.usage) }.desktopAction(.navigation)
+                        Text("Go back to Sessions and choose Check again.")
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }.fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder private var startup: some View {
+        if session.epoch.isEmpty || scope.sessionID != agent.id || (running && !agent.live) {
+            Text("AGY session details are incomplete. Choose Check again before continuing.")
+        } else {
+            let checking = checked != key
+            if !checking { Text(verbatim: stage.guidance).font(.headline) }
+            HStack {
+                Button(checking ? "Checking AGY…" : "Check AGY session status") { check += 1 }
+                    .desktopAction(.secondary).disabled(checking)
+                DesktopHelp("AGY session status", "This reads the local service’s report for this start of Antigravity. It sends no input and makes no model request.")
+                if !checking && stage == .failed {
+                    Button("Open Providers") { scope.model.openProviders(.overview) }.desktopAction(.navigation)
+                }
+            }
+            .task(id: key) { await inspectStartup() }
+        }
+    }
+
+    private func inspectStartup() async {
+        let path = "/api/providers/agy/sessions/\(desktopSegment(agent.id))/\(desktopSegment(session.epoch))/startup"
+        do {
+            let reply = try await scope.model.read(path)
+            guard !Task.isCancelled, scope.current else { return }
+            let reported = AGYStartup(rawValue: reply["stage"].text) ?? .unavailable
+            stage = !running && reported.canAttach ? .unavailable : reported
+        } catch {
+            guard !Task.isCancelled else { return }
+            stage = .unavailable
+        }
+        checked = key
+    }
+
+    @ViewBuilder private func instructions(_ folder: String) -> some View {
+        Text(verbatim: "\(agent.providerName) · \(session["role"].label) · \(agent.project["display_name"].text)")
+            .font(.headline)
+        Text(verbatim: "Terminal folder · " + folder).textSelection(.enabled)
+        if agy {
+            Text(verbatim: "Project checkout · " + session["launch"]["cwd"].text).textSelection(.enabled)
+        }
+        let terminal = SurfaceStatus(session["cmux_surface"])
+        if session.acceptsTerminalInput && !reviewingPermission && waiting
+            && (terminal == .absent || terminal == .closed || terminal == .viewing || terminal == .controlling) {
+            Text(terminal.live
+                 ? "Choose Show in cmux. Verify the session and folder. Type only after cmux confirms keyboard control."
+                 : "Choose Open in cmux. If the terminal appears, verify the session and folder. Type only after cmux confirms keyboard control.")
+            if agy && (stage == .tools || stage == .reconnect) {
+                Text("If AGY asks for trust, check the exact terminal folder above. Stop if it differs. AGY may ask again on resume.")
+                Text("Choose Take keyboard control if needed. Dismiss the welcome card with Esc if shown. At the AGY prompt, enter /mcp. Wait for LLMRelay to list this role’s tools. Press Esc to close the panel.")
+            } else if agy && stage == .handBack {
+                Text("If the /mcp panel is still visible, close it with Esc.")
+            } else if !agy && session["readiness"] == "unknown" {
+                Text("Startup is unconfirmed. If asked, compare the folder above and review each hook before deciding whether to trust it. Stop if the folder differs. Choose Take keyboard control to answer.")
+            } else {
+                Text("Choose Take keyboard control to answer the provider’s prompt.")
+            }
+            Text(agy
+                 ? "Keep the terminal open. Return here, release keyboard control and choose Check AGY session status. Continuing can use account quota."
+                 : "Return here after answering. Release keyboard control and choose Check again. Continuing can use account quota.")
+        } else if reviewingPermission {
+            Text("Review the request above in LLMRelay. Opening the terminal doesn’t grant permission.")
         }
     }
 }
@@ -794,6 +986,7 @@ private enum SurfaceStatus {
         else if connection == "ended" || connection == "failed" { self = .closed }
         else if state == "opening" || connection == "pending" || applied < control { self = .pending }
         else {
+            guard surface.containsText("workspace_id", "surface_id") else { self = .invalid; return }
             switch surface["actual_input_state"].text {
             case "view_only", "lost": self = .viewing
             case "control": self = .controlling
@@ -807,16 +1000,16 @@ private enum SurfaceStatus {
 
     var explanation: String {
         switch self {
-        case .absent: return "Open the live terminal in cmux for viewing. Keyboard control is a separate request."
-        case .pending: return "The terminal connection or keyboard change is pending. Refresh to check the applied revision."
-        case .unknown: return "The service could not confirm that the terminal opened. Discard the reservation before opening another view."
+        case .absent: return "No terminal connection is confirmed. Ask cmux to show this session in view-only mode."
+        case .pending: return "The connection or keyboard change is pending. Wait and choose Check again before typing."
+        case .unknown: return "The service can’t confirm that the terminal opened. Check cmux before discarding the reservation."
         case .held: return "The connection is live but its display is unconfirmed. Input is on hold. Wait for the connection to settle."
-        case .closed: return "The previous terminal closed. You can open a new view."
+        case .closed: return "The last connection ended or failed. Check cmux access before requesting a new view."
         case .retiring: return "Wait for the previous terminal connection to close."
-        case .viewing: return "View only. Take keyboard control to answer a terminal prompt."
-        case .controlling: return "cmux reports keyboard control. Release it here or press Ctrl-] in that terminal when finished."
-        case .blocked: return "Another terminal owns input. Release it there, refresh, then request control here. This window cannot force a takeover."
-        case .invalid: return "The terminal state could not be verified. Refresh before requesting access."
+        case .viewing: return "View only. Check the session and folder in cmux before taking keyboard control."
+        case .controlling: return "cmux last reported keyboard control. Release it here or press Ctrl-] in the controlling terminal when finished."
+        case .blocked: return "Another terminal owns input. Release it there, then choose Check again here."
+        case .invalid: return "The terminal state could not be verified. Choose Check again before requesting access."
         }
     }
 }
@@ -825,6 +1018,8 @@ private enum SurfaceStatus {
 private struct TerminalAccess: View {
     let scope: SessionScope
     let agent: AgentSession
+    let folder: String
+    let needsInput: Bool
     private var session: J { agent.session }
     private var surface: J { session["cmux_surface"] }
     private var status: SurfaceStatus { SurfaceStatus(surface) }
@@ -833,61 +1028,75 @@ private struct TerminalAccess: View {
         GroupBox {
             VStack(alignment: .leading, spacing: 8) {
                 if !session.acceptsTerminalInput {
-                    Text("This session is view only. Review permission requests in LLMRelay.")
+                    Text("This session is view only. Review permission requests in the Approval inbox.")
                 }
-                if session.acceptsTerminalInput || (status != .absent && status != .viewing && status != .blocked) {
+                if session.acceptsTerminalInput || status != .viewing {
                     Text(verbatim: status.explanation)
                 }
-                if !session["input_control"].isNull {
-                    Text("Keyboard control is active. Release it to let automation continue.").bold()
+                if !session["input_control"].isNull && status != .controlling {
+                    Text("The service reports a keyboard owner. Release control there and choose Check again.").bold()
                 }
                 HStack {
                     if status == .unknown {
                         Button("Discard unknown reservation…") { request("cmux_discard_unknown", "Discard unknown reservation") }
-                    } else {
-                        Button(status == .closed ? "View fresh output in cmux…" : "View output in cmux…") {
-                            request("cmux_view", "View output in cmux")
-                        }.disabled(!status.live && status != .absent && status != .closed)
-                        if session.acceptsTerminalInput && status.live && status != .controlling {
+                            .desktopAction(.destructive)
+                    } else if status.live || status == .absent || status == .closed {
+                        Button(status.live ? "Show in cmux…" : "Open in cmux…") {
+                            request("cmux_view", "Show session in cmux")
+                        }.desktopAction(needsInput && !status.live ? .primary : .secondary)
+                        if session.acceptsTerminalInput && status == .viewing && session["input_control"].isNull {
                             Button("Take keyboard control…") { request("cmux_set_keyboard_control", "Take keyboard control", "acquire") }
+                                .desktopAction(needsInput ? .primary : .secondary)
                         }
                         if status.live && (status == .controlling || surface["desired_input_state"] == "control") {
                             Button("Release keyboard control…") { request("cmux_set_keyboard_control", "Release keyboard control", "release") }
+                                .desktopAction(.secondary)
                         }
                     }
+                    DesktopHelp("Terminal access", "cmux can show the selected session if it is available and paired with the service. Opening a view sends no keys. A service or cmux restart may require pairing again.")
                 }
-                if !surface.isNull {
-                    DisclosureGroup("Terminal details") {
-                        Text(verbatim: "Surface \(surface["surface_state"].label) · connection \(surface["attachment_state"].label) · binding \(surface["binding_revision"].valueLabel)\nRequested \(surface["desired_input_state"].label) · reported \(surface["actual_input_state"].label) · applied \(surface["applied_revision"].valueLabel) of \(surface["control_revision"].valueLabel)\n\(surface["last_error"].text)")
-                            .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
-                    }.font(.callout)
-                }
+                DisclosureGroup("Terminal details") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(verbatim: agent.details)
+                        if !surface.isNull {
+                            Text(verbatim: "cmux workspace \(surface["workspace_id"].valueLabel) · surface \(surface["surface_id"].valueLabel)")
+                            Text(verbatim: "Connection \(surface["attachment_state"].label) · binding \(surface["binding_revision"].valueLabel)")
+                            Text(verbatim: "Requested \(surface["desired_input_state"].label) · reported \(surface["actual_input_state"].label) · applied \(surface["applied_revision"].valueLabel) of \(surface["control_revision"].valueLabel)")
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                }.font(.callout)
             }.frame(maxWidth: .infinity, alignment: .leading)
-        } label: { Label("Live terminal", systemImage: "terminal") }
+        } label: { Label("Terminal access", systemImage: "terminal") }
     }
 
     private func request(_ kind: String, _ title: String, _ action: String = "") {
+        guard scope.current, scope.sessionID == agent.id, agent.terminalFolder(scope.identity) == folder else {
+            scope.model.showError(DesktopError.stale.localizedDescription)
+            return
+        }
         var input: J = ["kind": .string(kind), "session_id": session["id"]]
         let effect: String
         switch kind {
         case "cmux_view":
             guard status.live || status == .absent || status == .closed else { return }
             input["expected_epoch"] = session["transcript_epoch"]
-            effect = "Open or focus this terminal without changing keyboard control."
+            effect = "Ask cmux to show this session. Keyboard control stays unchanged. No prompt will be answered."
         case "cmux_discard_unknown":
             guard status == .unknown else { return }
             input["surface_route_id"] = surface["id"]
             effect = "Retire only this reservation. This does not close a terminal or stop the agent."
-        default:
-            guard status.live else { return }
+        case "cmux_set_keyboard_control":
+            guard status.live, action == "release" || (action == "acquire" && session.acceptsTerminalInput
+                && status == .viewing && session["input_control"].isNull) else { return }
             input["surface_route_id"] = surface["id"]
             input["expected_binding_revision"] = surface["binding_revision"]
             input["expected_control_revision"] = surface["control_revision"]
             input["action"] = .string(action)
-            effect = action == "release" ? "Return this attachment to view only." :
-                "Request exclusive input in cmux. Another owner's control cannot be revoked here."
+            effect = action == "release" ? "Return to view only. The agent may continue and use account quota." :
+                "Request keyboard control for this terminal. Verify the folder before answering any prompt. Continuing can use account quota."
+        default: return
         }
-        scope.submit("/api/operation", input, title, effect + "\n" + agent.details) { result in
+        scope.submit("/api/operation", input, title, effect + "\nTerminal folder · " + folder + "\n" + agent.details) { result in
             let route = result["surface"]
             if !route.isNull {
                 let binding = route["binding"]
@@ -908,11 +1117,14 @@ private struct TerminalAccess: View {
                 return "Keyboard change requested. Check the refreshed terminal state before typing."
             }
             switch result["state"].text {
-            case "recorded_output": return "The session stopped. Choose Read recorded output in Session output."
-            case "failed", "lost": return "The terminal could not open. Check cmux and the terminal details or read the recorded output."
+            case "recorded_output": return "No live connection was confirmed. Choose Read recorded output under Saved output."
+            case "failed", "lost": return "No terminal was confirmed. Check cmux access and service pairing, then choose Check again."
             case "unknown", "unknown_live": return "The terminal display is unconfirmed. Check the refreshed reservation before continuing."
-            case "pending": return "The terminal connection is pending. Refresh to check its status."
-            default: return "cmux handled the view request. Keyboard control is unchanged."
+            case "pending": return "The terminal connection is pending. Choose Check again to see its status."
+            case "control", "view_only", "blocked":
+                guard route.containsText("workspace_id", "surface_id"), SurfaceStatus(route).live else { return nil }
+                return "cmux reported a connection. Verify the session and folder there. Keyboard control is unchanged."
+            default: return nil
             }
         }
     }
@@ -944,14 +1156,15 @@ private struct RecordedOutput: View {
                     .background(Color(white: 0.12), in: RoundedRectangle(cornerRadius: 8))
             }
             .buttonStyle(.plain).disabled(selected.isEmpty && latest.isEmpty)
-            Button(discovery ? "Looking for runs…" : "Find earlier runs") { discovery = true }
+            Button(discovery ? "Looking for saved output…" : "Find earlier starts of this session") { discovery = true }
                 .disabled(discovery).controlSize(.small)
+            if runs.isEmpty { Text("Choose a saved start before reading output.").font(.callout) }
             if !runs.isEmpty {
-                Picker("Run", selection: Binding(get: { selected.isEmpty ? latest : selected }, set: { run in
+                Picker("Session start", selection: Binding(get: { selected.isEmpty ? latest : selected }, set: { run in
                     selected = run
                     showing = !run.isEmpty
                 })) {
-                    if latest.isEmpty { Text("Choose a run").tag("") }
+                    if latest.isEmpty { Text("Choose a start").tag("") }
                     ForEach(runs, id: \.self) { run in
                         let prefix = latest.isEmpty ? "Retained" : (run == latest ? "Latest" : "Earlier")
                         Text(verbatim: "\(prefix) · \(run)").tag(run)
@@ -965,11 +1178,6 @@ private struct RecordedOutput: View {
                     OutputReader(scope: scope, sessionID: sessionID, epoch: epoch, live: running && epoch == latest)
                         .id([sessionID, epoch])
                 }
-            }
-        }
-        .onAppear {
-            if scope.target["kind"] == "session" && scope.target["session_id"].text == sessionID && !latest.isEmpty {
-                showing = true
             }
         }
         .task(id: discovery) {
@@ -1006,7 +1214,7 @@ private struct RecordedOutput: View {
                     showing = false
                     selected = ""
                 }
-                note = "\(found.count) other retained runs." + (gaps ? " Capture gaps may omit earlier runs." : "")
+                note = "\(found.count) earlier starts saved." + (gaps ? " Some output is missing." : "")
             } catch {
                 if !Task.isCancelled { note = (error as? DesktopError ?? .stale).localizedDescription }
             }
@@ -1132,8 +1340,9 @@ private struct OutputReader: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(verbatim: "\(live ? "Current" : "Recorded") run · \(epoch)").textSelection(.enabled)
-            Text("Only the latest run has live controls. Reading output never sends input or restarts work.").font(.callout)
+            DisclosureGroup("Output details") {
+                Text(verbatim: "Session \(sessionID)\nStart \(epoch)").textSelection(.enabled)
+            }.font(.callout)
             HStack {
                 Button("Previous") {
                     if let before = prior.popLast() { move(to: before) }
@@ -1145,7 +1354,7 @@ private struct OutputReader: View {
                 Button("Reload page") { move(to: start) }
                 if !loaded && error.isEmpty { ProgressView().controlSize(.small) }
             }.controlSize(.small)
-            if live { Toggle("Follow live output", isOn: $following) }
+            if live { Toggle("Follow new recordings", isOn: $following) }
             if !error.isEmpty { Text(verbatim: error).foregroundColor(.orange) }
             if loaded {
                 Text("Page \(prior.count + 1) · through frame \(next.sequence)").font(.caption)
@@ -1230,16 +1439,16 @@ private struct SessionFailures: View {
         let stop = session["failed_session_stop"]
         let pause = session["failure_stop_pause"]
         if !failure.isNull {
-            Text(verbatim: "Provider error · \(failure["kind"].label)").bold()
-            Text("Inspect the output and any completed work before continuing. This notice triggers no retry or model change.")
+            remedy(failure["kind"])
+            Text("Check the saved output and any changes before continuing. Nothing was retried here.")
             DisclosureGroup("Provider details") {
-                Text(verbatim: "\(failure["provider_error"].text)\n\(failure["details"].text)\n\(failure["observed_at"].localTime) · \(failure["hook_event_id"].text)")
+                Text(verbatim: sessionDiagnostic("\(failure["provider_error"].text)\n\(failure["details"].text)\n\(failure["observed_at"].localTime) · \(failure["hook_event_id"].text)"))
                     .textSelection(.enabled)
             }
         }
         if !session["exit_code"].isNull || session.containsText("exit_status") || session.containsText("launch_error") || session.containsText("exit_reason") {
             DisclosureGroup("Launch and exit details") {
-                Text(verbatim: "Exit code \(session["exit_code"].valueLabel) · \(session["exit_status"].text)\n\(session["launch_error"].text)\n\(session["exit_reason"].text)")
+                Text(verbatim: sessionDiagnostic("Exit code \(session["exit_code"].valueLabel) · \(session["exit_status"].text)\n\(session["launch_error"].text)\n\(session["exit_reason"].text)"))
                     .textSelection(.enabled)
             }
         }
@@ -1270,17 +1479,22 @@ private struct SessionFailures: View {
         ForEach(session["provider_failure_holds"].items, id: \.id) { hold in
             GroupBox {
                 VStack(alignment: .leading, spacing: 6) {
+                    if !hold.identifiesRun(session) {
+                        Text("This hold doesn’t match the current session start. Choose Check again to review it.")
+                    } else if hold["kind"] != failure["kind"] {
+                        remedy(hold["kind"])
+                    }
                     Text(verbatim: "Provider hold · \(hold["cause"].text)").bold()
                     Text(verbatim: hold["remedy"].text)
                     if hold.containsText("expires_at") {
                         Text(verbatim: "LLMRelay cooldown until \(hold["expires_at"].localTime). The provider may use a different reset time.")
                     }
-                    Text("Existing changes and reports are retained. Releasing this hold sends no input and starts no session.")
+                    Text("Existing work stays saved. After release, previously approved work may continue and use account quota.")
                     if session.stopped && hold.identifiesRun(session) && hold.containsText("id")
                         && hold["task_version"].revisionValid && (agent.task.isNull || hold["task_version"] == agent.task["version"]) {
                         Button("Release provider hold…") { release(hold) }
                     } else {
-                        Text("Release requires a matching hold and a confirmed exit of the process group.")
+                        Text("Wait for the session to stop and choose Check again. The hold must still match this ticket.")
                     }
                     DisclosureGroup("Hold details") {
                         Text(verbatim: "\(hold.id) · \(hold["created_at"].localTime) · \(hold["attribution"].label)\n\(hold["source"].label) \(hold["failure_hook_event_id"].text)\(hold["history_observation_id"].text)")
@@ -1291,11 +1505,32 @@ private struct SessionFailures: View {
         }
     }
 
+    @ViewBuilder private func remedy(_ kind: J) -> some View {
+        switch kind.text {
+        case "authentication_failed", "cloud_credential_error", "verification_required":
+            Text(verbatim: "\(agent.providerName) could not verify your account.").font(.headline)
+            Text("Check sign-in in the provider’s usual CLI on this Mac. Don’t enter credentials in the session. Verify the account in Providers, then go back and choose Check again.")
+            Button("Review sign-in in Providers") { scope.model.openProviders(.overview) }.desktopAction(.navigation)
+        case "billing_error", "account_on_hold", "oauth_org_not_allowed":
+            Text(verbatim: "\(agent.providerName) restricted this account · \(kind.label)").font(.headline)
+            Text("Check billing or organization access with the provider. Signing in again may not remove the restriction.")
+            Button("Review account in Providers") { scope.model.openProviders(.overview) }.desktopAction(.navigation)
+        case "rate_limit", "usage_limit_exceeded":
+            Text(verbatim: "\(agent.providerName) reported a usage limit.").font(.headline)
+            Text("Check quota and reset times with the provider. Wait for capacity before resuming. A new request can use quota.")
+            Button("Review usage in Providers") { scope.model.openProviders(.usage) }.desktopAction(.navigation)
+        case "overloaded", "server_error":
+            Text(verbatim: "\(agent.providerName) is unavailable or busy. Wait and choose Check again before continuing.").font(.headline)
+        default:
+            Text(verbatim: "\(agent.providerName) reported an error · \(kind.label)").font(.headline)
+        }
+    }
+
     private func release(_ hold: J) {
         let command: J = ["kind": "release_provider_failure_hold", "task_id": hold["task_id"],
                           "attempt_id": hold["attempt_id"], "session_id": hold["session_id"],
                           "hold_id": hold["id"], "expected_task_version": hold["task_version"]]
-        scope.command(command, "Release provider hold", "Remove only this hold. Previously authorized automatic work may continue later.\n\(agent.details)\nHold \(hold.id)",
+        scope.command(command, "Release provider hold", "Remove only this hold. Previously approved work can continue and use account quota.\n\(agent.details)\nHold \(hold.id)",
                       entity: "provider_failure_hold", id: hold.id) { result in
             let version = result["version"]
             guard result["state"] == "released" ? version.isNext(after: hold["task_version"]) : version == hold["task_version"]
@@ -1330,13 +1565,6 @@ private struct SessionContinuation: View {
     }
 
     var body: some View {
-        let restart = scope.state["restart_candidates"].items.first {
-            $0["session_id"] == session["id"] && $0["attempt_id"] == session["attempt_id"] && $0["task_id"] == session["task_id"]
-        }
-        if let restart {
-            Text(verbatim: "Restart recovery · \(restart["state"].label) · \(restart["reason"].text)")
-            Button("Review restore options in Diagnostics") { scope.model.navigate(.diagnostics) }
-        }
         if held { Text("A provider hold or pending stop blocks continuation. Check the affected sessions.") }
         if agent.currentTask && task["workflow"]["family"] == "single_agent" {
             writerResume
@@ -1481,8 +1709,9 @@ private struct SessionContinuation: View {
                 && session.containsText("native_session_id", "transcript_epoch") && resume["resume_count"] == session["resume_count"]
                 && resume.epoch == session.epoch && resume["available"].flag && run["available_actions"].items.contains("resume_run")
                 && ["", "single_agent"].contains(workflow["preset"].text) && ["", "single_agent"].contains(run["preset"].text) {
-                Text("Message for the retained agent (optional)")
+                Text("Resuming this agent can use account quota. Add a message if needed.")
                 TextEditor(text: $message).frame(height: 74).accessibilityLabel("Resume message")
+                    .protectEdits(scope.model, name: "resume message", when: !message.isEmpty)
                 if message.utf8.count > 16384 { Text("Shorten the message to 16 KiB or less.") }
                 Button("Resume agent…") {
                     let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1491,7 +1720,7 @@ private struct SessionContinuation: View {
                                       "transcript_epoch": resume["transcript_epoch"],
                                       "message": trimmed.isEmpty ? .null : .string(trimmed)]
                     scope.submit("/api/operation", ["kind": "workflow", "command": command], "Resume agent",
-                                 "Continue this run's conversation once with the reviewed message. This grants no new permission.\n\(agent.details)",
+                                 "Continue this conversation with the reviewed message. This can use account quota and grants no new permission.\n\(agent.details)",
                                  onSuccess: { _ in message = "" }) { result in
                         let detail = result["detail"]
                         guard result["state"] == "resume_reserved", result["entity_kind"] == "session",
@@ -1583,6 +1812,7 @@ private struct CheckpointSwitch: View {
     let scope: SessionScope
     let agent: AgentSession
     @State private var handoff = ""
+    @State private var initialHandoff = ""
     @State private var snapshotID = ""
     @State private var checkedRevision = ""
     @State private var verifiedSnapshot = ""
@@ -1640,6 +1870,16 @@ private struct CheckpointSwitch: View {
     }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            controls
+            if handoff != initialHandoff && (kind == nil || checkedRevision != revision || verifiedSnapshot.isEmpty) {
+                Text("The checkpoint needs review. Copy your edits before choosing a different checkpoint.")
+                Text(verbatim: handoff).textSelection(.enabled)
+            }
+        }.protectEdits(scope.model, name: "checkpoint handoff", when: handoff != initialHandoff)
+    }
+
+    @ViewBuilder private var controls: some View {
         ForEach(intents, id: \.id) { intent in
             Text(verbatim: "Checkpoint switch · \(intent["state"].label) · settings revision \(intent["requested_settings_revision"].valueLabel) · \(intent["updated_at"].localTime)")
         }
@@ -1655,7 +1895,7 @@ private struct CheckpointSwitch: View {
                         if kind == "checkpoint" && canFreezeCheckpoint(session: session, task: task, state: scope.state) {
                             Button("Freeze checkpoint…") { freezeCheckpoint() }
                         }
-                        Picker("Checkpoint", selection: $snapshotID) {
+                        Picker("Checkpoint", selection: scope.model.guardedSelection($snapshotID)) {
                             Text("Choose a checkpoint").tag("")
                             ForEach(rows, id: \.id) { row in
                                 Text(verbatim: "\(row["created_at"].localTime) · \(row["manifest_hash"].text)").tag(row.id)
@@ -1679,12 +1919,15 @@ private struct CheckpointSwitch: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .onChange(of: snapshotID) { _ in verifiedSnapshot = ""; handoff = "" }
-            .onChange(of: requested["revision"]) { _ in
+            .onChange(of: snapshotID) { _ in
+                verifiedSnapshot = ""
                 handoff = ""
+                initialHandoff = ""
+            }
+            .onChange(of: requested["revision"]) { _ in
                 checkedRevision = ""
                 verifiedSnapshot = ""
-                snapshotID = ""
+                if handoff == initialHandoff { snapshotID = "" }
                 notice = ""
             }
         }
@@ -1734,6 +1977,7 @@ private struct CheckpointSwitch: View {
             notice = DesktopError.stale.localizedDescription
             return
         }
+        guard handoff == initialHandoff || scope.model.canDiscardEdits() else { return }
         let input: J = ["kind": "snapshot_freeze", "attempt_id": attempt["id"], "snapshot_kind": "checkpoint",
                         "expected_generation_id": session["role_generation_id"]]
         let detail = "Capture an immutable checkpoint for this attempt.\n\(agent.details)"
@@ -1759,9 +2003,10 @@ private struct CheckpointSwitch: View {
                 let reply = try await scope.model.read("/api/operation", body: input)
                 guard scope.current, snapshotID == row.id else { throw DesktopError.stale }
                 if reply["result"]["verified"].flag {
-                    if handoff.isEmpty {
+                    if handoff.isEmpty && initialHandoff.isEmpty {
                         handoff = CheckpointHandoff.draft(task: task, session: session, snapshot: row,
                                                           checks: scope.state["trip_task_verification"].items)
+                        initialHandoff = handoff
                     }
                     verifiedSnapshot = row.id
                 }
@@ -1787,12 +2032,13 @@ private struct CheckpointSwitch: View {
                         "snapshot_id": row["id"], "handoff": summary,
                         "expected_task_version": task["version"]]
         let config = requested["config"]
-        let detail = "Retire the current agent and request \(config["provider"].text) · \(config["model"].text) · \(config["effort"].text) with the reviewed handoff.\n\(agent.details)\nSettings revision \(requested["revision"].valueLabel) · checkpoint \(row["manifest_hash"].text)"
+        let detail = "Retire the current agent and request \(config["provider"].text) · \(config["model"].text) · \(config["effort"].text) with the reviewed handoff. A new session can use account quota.\n\(agent.details)\nSettings revision \(requested["revision"].valueLabel) · checkpoint \(row["manifest_hash"].text)"
         let operationID = UUID().uuidString
         preflightTripProbe(config, model: scope.model) {
             guard checkedRevision == revision, snapshotID == row.id, verifiedSnapshot == row.id,
                   summary["summary"].text == handoff else { notice = DesktopError.stale.localizedDescription; return }
-            scope.submit("/api/operation", input, "Request checkpoint switch", detail, operationID: operationID) { result in
+            scope.submit("/api/operation", input, "Request checkpoint switch", detail, operationID: operationID,
+                         onSuccess: { _ in initialHandoff = handoff }) { result in
                 guard result["operation_id"].text == operationID, result.containsText("intent_id"),
                       result["state"] == "stopping_old" else { return nil }
                 return "Switch requested. The previous agent is stopping. Check the replacement separately."
@@ -1829,6 +2075,42 @@ private func permissionBoundary(_ preview: J) -> String {
     }.joined(separator: "\n")
 }
 
+private func permissionCommand(_ request: J) -> String? {
+    let fields = ["command", "cmd", "argv"].compactMap { request["input"].fields[$0] }
+    guard let command = fields.first, fields.allSatisfy({ $0 == command }) else { return nil }
+    switch command {
+    case .string(let text):
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              request["command_display"].isNull || request["command_display"] == command else { return nil }
+        return text
+    case .array(let arguments):
+        guard request["provider"] == "codex", let first = arguments.first,
+              !first.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              arguments.allSatisfy({ $0 == .string($0.text) }) else { return nil }
+        if !request["command_display"].isNull {
+            guard arguments.count == 3, ["-c", "-lc"].contains(arguments[1].text),
+                  arguments[2] == request["command_display"] else { return nil }
+        }
+        // Keep argument boundaries, including empty arguments and shell flags.
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        guard let data = try? encoder.encode(arguments) else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    default: return nil
+    }
+}
+
+private func sensitivePermissionText(_ text: String) -> Bool {
+    let pattern = #"(?i)(?:\bbearer\s+\S+|(?:password|passwd|api[_-]?key|token|secret|authorization|cookie|credential)["']?\s*[:=·]\s*\S|--(?:password|token|api-key|secret)\s+\S|://[^/\s:]+:[^/\s]+@|-----BEGIN [^\n]*PRIVATE KEY-----|\b(?:sk-|gh[pousr]_)[a-z0-9_-]{20,})"#
+    return text.range(of: pattern, options: .regularExpression) != nil
+}
+
+private func sessionDiagnostic(_ text: String) -> String {
+    sensitivePermissionText(text) ? "Details hidden because they may contain credentials." : text
+}
+
+private let ruleRevocation = "To stop future matches, open Sessions → Approval inbox → Saved rules → Revoke rule. Earlier actions and provider permissions stay unchanged."
+
 @MainActor
 private struct PermissionInbox: View {
     let scope: SessionScope
@@ -1836,23 +2118,6 @@ private struct PermissionInbox: View {
     let checks: [J]
     let focused: Bool
     let openedSession: () -> Void
-
-    private var rules: [J] {
-        let sessions = scope.state["active_sessions"].items
-        let selected = sessions.first { $0.id == scope.sessionID }
-        let project = selected.map { scope.agent($0).project.id }
-        return scope.state["permission_rules"].items.filter { rule in
-            guard scope.projectID.isEmpty || rule["project_id"].text == scope.projectID else { return false }
-            if !scope.sessionID.isEmpty {
-                guard let selected, project == rule["project_id"].text, rule["actor"] == selected["role"],
-                      rule["provider"] == selected["provider"] else { return false }
-                return rule["lifetime"] == "project" || rule["session_id"].text == scope.sessionID
-            }
-            if scope.taskID.isEmpty || rule["lifetime"] == "project" { return true }
-            return sessions.contains { $0["id"] == rule["session_id"] && $0["task_id"].text == scope.taskID }
-                || requests.contains { $0["session_id"] == rule["session_id"] }
-        }
-    }
 
     var body: some View {
         let waiting = requests.filter { $0["actionable"].flag }
@@ -1863,7 +2128,7 @@ private struct PermissionInbox: View {
                 || !$0["authorization"]["matching_rule"].isNull
         }
         if waiting.isEmpty {
-            Text(focused ? "This request changed. Refresh and review the inbox." : "No agent approvals are waiting in this scope.")
+            Text(focused ? "This request changed. Choose Check again and review the Approval inbox." : "No agent approvals are waiting in this selection.")
         }
         ForEach(waiting, id: \.id) { request in
             PermissionCard(scope: scope, request: request, openedSession: openedSession)
@@ -1884,10 +2149,7 @@ private struct PermissionInbox: View {
                     }
                 }
             }
-            DisclosureGroup("Reusable permission rules (\(rules.count))") {
-                if rules.isEmpty { Text("No saved rules in this scope.") }
-                ForEach(rules, id: \.id) { rule in ruleRow(rule) }
-            }
+            SavedPermissionRules(scope: scope)
             history("Answered in the agent", answered)
             history("Recent decisions", decisions)
         }
@@ -1896,6 +2158,44 @@ private struct PermissionInbox: View {
     private func history(_ title: String, _ rows: [J]) -> some View {
         DisclosureGroup("\(title) (\(rows.count))") {
             ForEach(rows, id: \.id) { request in PermissionCard(scope: scope, request: request, openedSession: openedSession) }
+        }
+    }
+}
+
+@MainActor
+private struct SavedPermissionRules: View {
+    let scope: SessionScope
+    var request: J = .null
+
+    private var rules: [J] {
+        let sessions = scope.state["active_sessions"].items
+        let selected = sessions.first { $0.id == scope.sessionID }
+        let project = selected.map { scope.agent($0).project.id }
+        return scope.state["permission_rules"].items.filter { rule in
+            if !request.isNull {
+                return rule["project_id"] == request["project_id"] && rule["actor"] == request["actor"]
+                    && rule["provider"] == request["provider"]
+                    && (rule["lifetime"] == "project" || rule["session_id"] == request["session_id"])
+            }
+            guard scope.projectID.isEmpty || rule["project_id"].text == scope.projectID else { return false }
+            if !scope.sessionID.isEmpty {
+                guard let selected, project == rule["project_id"].text, rule["actor"] == selected["role"],
+                      rule["provider"] == selected["provider"] else { return false }
+                return rule["lifetime"] == "project" || rule["session_id"].text == scope.sessionID
+            }
+            if scope.taskID.isEmpty || rule["lifetime"] == "project" { return true }
+            return sessions.contains { $0["id"] == rule["session_id"] && $0["task_id"].text == scope.taskID }
+                || scope.state["permission_requests"].items.contains {
+                    $0["task_id"].text == scope.taskID && $0["session_id"] == rule["session_id"]
+                }
+        }
+    }
+
+    var body: some View {
+        DisclosureGroup("Saved rules (\(rules.count))") {
+            Text("Revoking a rule stops future matches. It can’t undo a command or change the provider’s own permissions.")
+            if rules.isEmpty { Text("No rules shown for this selection. Choose All sessions to check other sessions and projects.") }
+            ForEach(rules, id: \.id) { rule in ruleRow(rule) }
         }
     }
 
@@ -1909,7 +2209,9 @@ private struct PermissionInbox: View {
             Text(verbatim: description)
             Text(verbatim: boundary).textSelection(.enabled)
             Text(verbatim: "Used \(rule["use_count"].valueLabel) times · created \(rule["created_at"].localTime) · last used \(rule["last_used_at"].isNull ? "Never" : rule["last_used_at"].localTime)")
-            Text(verbatim: "Rule \(rule.id) · revision \(rule["revision"].valueLabel)").font(.caption).textSelection(.enabled)
+            DisclosureGroup("Rule details") {
+                Text(verbatim: "Rule \(rule.id) · revision \(rule["revision"].valueLabel)").textSelection(.enabled)
+            }.font(.caption)
             if rule["revoked_at"].isNull {
                 Button("Revoke rule…") {
                     let input: J = ["kind": "revoke_permission_rule", "rule_id": rule["id"],
@@ -1920,7 +2222,8 @@ private struct PermissionInbox: View {
                               result["detail"]["future_decisions_only"].flag else { return nil }
                         return "Rule revoked for future decisions. Earlier actions are unchanged."
                     }
-                }.disabled(!rule.containsText("id", "project_id", "display_family") || !rule["revision"].revisionValid)
+                }.desktopAction(.destructive)
+                .disabled(!rule.containsText("id", "project_id", "display_family") || !rule["revision"].revisionValid)
             } else {
                 Text(verbatim: "Revoked \(rule["revoked_at"].localTime)")
             }
@@ -1932,68 +2235,124 @@ private struct PermissionInbox: View {
 private struct PermissionCard: View {
     let scope: SessionScope
     let request: J
-    let openedSession: () -> Void
+    let openedSession: (() -> Void)?
     @State private var lifetime = ""
+    @State private var showingRule = false
+    @State private var sample = ""
 
     private var project: J { scope.state["projects"].items.first { $0["id"] == request["project_id"] } ?? .null }
     private var task: J { scope.state["tasks"].items.first { $0["id"] == request["task_id"] } ?? .null }
     private var session: J { scope.state["active_sessions"].items.first { $0["id"] == request["session_id"] } ?? .null }
+    private var agent: AgentSession { scope.agent(session) }
+    private var folder: String { session["launch"]["cwd"].text }
     private var subject: String {
-        let projectName = project.isNull ? request["project_id"].text : project["display_name"].text
-        let taskName = task.isNull ? request["task_id"].text : task["title"].text
-        return "\(projectName) · \(taskName) · \(request["provider"].text) · \(request["actor"].label)"
+        let projectName = project.isNull ? "Project unavailable" : project["display_name"].text
+        let taskName = task.isNull ? (agent.isSetup ? "Project setup" : "Ticket unavailable") : task["title"].text
+        let provider = WorkspaceTicket.providerName(request["provider"].text)
+        return "\(projectName) · \(taskName) · \(provider) · \(request["actor"].label)"
     }
     private var context: String {
-        "\(subject)\nProject \(request["project_id"].text) · task \(request["task_id"].text)\nTool · \(request["tool_name"].text)\nRequest \(request.id) · revision \(request["revision"].valueLabel)\nSession \(request["session_id"].text) · native \(request["native_session_id"].text)\nAttempt \(request["attempt_id"].text) · generation \(request["role_generation_id"].text)"
+        """
+        Project \(request["project_id"].text) · ticket \(request["task_id"].text)
+        Tool · \(request["tool_name"].text)
+        Request \(request.id) · revision \(request["revision"].valueLabel)
+        Session \(request["session_id"].text) · native \(request["native_session_id"].text)
+        Attempt \(request["attempt_id"].text) · generation \(request["role_generation_id"].text)
+        """
     }
     private var eligible: Bool {
-        request["actionable"].flag && request["state"] == "pending" && request["native_resolution"].isNull
+        scope.current && request["actionable"].flag && request["state"] == "pending" && request["native_resolution"].isNull
             && request["delivery_state"] == "not_reserved" && request["revision"].revisionValid
-            && request.containsText("id", "session_id", "task_id", "attempt_id", "role_generation_id", "native_session_id", "actor", "provider", "tool_name")
-            && !project.isNull && scope.agent(session).project.id == project.id
-            && request.belongsTo(session) && session["status"] == "running" && session["role"] == request["actor"]
-            && session["provider"] == request["provider"] && session["native_session_id"] == request["native_session_id"]
-            && !["replaced", "revoked"].contains(session["generation_status"].text)
+            && request.containsText("id", "project_id", "session_id", "task_id", "attempt_id", "role_generation_id", "native_session_id", "actor", "provider", "tool_name")
+            && agent.live && agent.project.id == project.id && request.belongsTo(session)
+            && ["cwd", "workdir"].allSatisfy({ key in
+                request["input"].fields[key] == nil || request["input"][key].text == folder
+            })
+            && session["role"] == request["actor"] && session["provider"] == request["provider"]
+            && session["native_session_id"] == request["native_session_id"]
+            && (scope.sessionID.isEmpty || scope.sessionID == session.id)
+            && scope.includes(project: project.id, task: request["task_id"].text)
     }
     private var scopes: [String] {
-        ["project", "session"].filter { key in
+        ["session", "project"].filter { key in
             let preview = request["family_preview"][key]
             guard preview["lifetime"].text == key, preview["arguments"] == "all",
                   preview["role"] == request["actor"], preview["provider"] == request["provider"],
                   preview.containsText("command_family", "coverage", "configuration_binding", "warning") else { return false }
-            return key == "project" ? preview.containsText("registered_root") :
-                preview["native_session"] == request["native_session_id"] && preview.containsText("worktree")
+            return key == "project" ? preview["registered_root"] == project["repository_path"] :
+                preview["native_session"] == request["native_session_id"] && preview["worktree"].text == folder
+        }
+    }
+
+    private var sensitive: Bool {
+        ["input", "requested_access", "reason", "command_display"].contains {
+            sensitivePermissionText(permissionFields(request[$0]))
         }
     }
 
     var body: some View {
         GroupBox {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(verbatim: subject).font(.headline)
-                Text(verbatim: "\(request["tool_name"].text) · \(request["state"].label) · revision \(request["revision"].valueLabel)")
-                Text(verbatim: "Requested \(request["created_at"].localTime) · deadline \(request["deadline_at"].localTime)").font(.callout)
-                if request.containsText("command_display") {
-                    Text(verbatim: request["command_display"].text).font(.body.monospaced()).textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 9) {
+                Text(verbatim: subject).font(.headline).accessibilityAddTraits(.isHeader)
+                if request["actionable"].flag {
+                    Text("Permission requested").font(.title3.bold())
+                    if request["deadline_at"].timestampDate != nil {
+                        Text(verbatim: "Deadline · " + request["deadline_at"].localTime).font(.callout)
+                    }
+                } else {
+                    Text(verbatim: request["state"].label.capitalized)
                 }
-                Group {
-                    Text("Provider input").bold()
-                    Text(verbatim: permissionFields(request["input"])).font(.body.monospaced()).textSelection(.enabled)
-                    Text(verbatim: "Requested access · " + permissionFields(request["requested_access"])).textSelection(.enabled)
-                    if request.containsText("reason") { Text(verbatim: request["reason"].text) }
-                }
-                if request.belongsTo(session), !project.isNull, scope.agent(session).project.id == project.id {
-                    Button("Open requesting session") {
-                        if scope.open(.sessions, project: project.id, task: task.id, session: session.id) { openedSession() }
+                if eligible {
+                    Text(verbatim: "Folder · " + folder).textSelection(.enabled)
+                    if folder != project["repository_path"].text {
+                        Text(verbatim: "Project · " + project["repository_path"].text).textSelection(.enabled)
                     }
                 }
+                commandPreview
+                if request["actionable"].flag { pendingDecision }
                 audit
-                if request["actionable"].flag {
-                    if eligible { decisions }
-                    else { Text("The live session or request binding could not be confirmed. Refresh the inbox before deciding.") }
-                }
             }
+            .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(6)
+        }
+        .protectEdits(scope.model, name: "sample command", when: !sample.isEmpty)
+    }
+
+    @ViewBuilder private var commandPreview: some View {
+        if sensitive {
+            Text("The request may include a credential. Its contents are hidden. Deny it and ask for a command without credentials.")
+        } else {
+            if let command = permissionCommand(request) {
+                Text(verbatim: "Command from " + request["tool_name"].text).bold()
+                Text(verbatim: command).font(.body.monospaced()).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+            } else {
+                Text("The full command couldn’t be verified. You can’t allow it here.")
+            }
+            Text(verbatim: "Requested access · " + permissionFields(request["requested_access"])).textSelection(.enabled)
+            if request.containsText("reason") { Text(verbatim: "Provider reason · " + request["reason"].text) }
+            DisclosureGroup("Provider input") {
+                Text(verbatim: permissionFields(request["input"])).font(.body.monospaced()).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    @ViewBuilder private var pendingDecision: some View {
+        if let deadline = request["deadline_at"].timestampDate {
+            TimelineView(.explicit([Date.distantPast, deadline])) { _ in
+                if Date() >= deadline {
+                    Text("This request expired. Choose Check again and look for a new request.")
+                } else if !eligible {
+                    Text("The live session or request no longer matches. Choose Check again before deciding.")
+                } else {
+                    decisions
+                }
+            }
+        } else {
+            Text("The deadline is unavailable. Choose Check again before deciding.")
         }
     }
 
@@ -2006,7 +2365,8 @@ private struct PermissionCard: View {
             Text(verbatim: "Decision · \(request["decision_kind"].label) · \(request["decision_actor"].label) · \(request["decided_at"].localTime)")
         }
         switch request["delivery_state"].text {
-        case "not_reserved": Text("No response reserved.")
+        case "not_reserved":
+            if !request["actionable"].flag { Text("The service hasn’t reserved a response.") }
         case "reserved": Text("Response reserved. Delivery is unconfirmed.")
         case "delivered": Text("The response reached the local connection. This does not prove execution.")
         case "unknown": Text("Delivery is unknown. Inspect the agent's output. The response will not be resent.")
@@ -2017,80 +2377,133 @@ private struct PermissionCard: View {
         }
         DisclosureGroup("Request and delivery details") {
             VStack(alignment: .leading, spacing: 4) {
-                Text(verbatim: context)
+                Text(verbatim: "\(context)\nRequested \(request["created_at"].localTime)")
                 if !native.isNull { Text(verbatim: "Tool call \(native["tool_use_id"].text) · hook \(native["hook_event_id"].text)") }
                 let reason = request["decision_reason"] == "matched active human-created command-family rule"
                     ? "Matched a user-created command-family rule" : request["decision_reason"].valueLabel
-                Text(verbatim: "Decision reason · \(reason)\nMatching rule · \(request["matching_rule_id"].valueLabel)")
-                Text(verbatim: "Reservation · \(request["reserved_behavior"].text) \(request["delivery_reserved_at"].localTime)\nDelivery · \(request["delivery_state"].label) \(request["delivered_at"].localTime)\(request["delivery_unknown_at"].localTime)\n\(request["delivery_reason"].text)")
+                Text(verbatim: "Decision reason · \(sessionDiagnostic(reason))\nMatching rule · \(request["matching_rule_id"].valueLabel)")
+                Text(verbatim: "Reservation · \(request["reserved_behavior"].text) \(request["delivery_reserved_at"].localTime)\nDelivery · \(request["delivery_state"].label) \(request["delivered_at"].localTime)\(request["delivery_unknown_at"].localTime)\n\(sessionDiagnostic(request["delivery_reason"].text))")
             }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
         }.font(.callout)
     }
 
     @ViewBuilder private var decisions: some View {
-        let missing = request["input"].isNull
-        if missing { Text("The agent supplied no complete input to approve.") }
+        let reviewable = permissionCommand(request) != nil && !sensitive
+        Text("Allow once lets this command run one time. Deny refuses this request. Continuing can use account quota.")
         if !request["native_correlation_available"].flag {
-            Text("The app cannot confirm an answer in the terminal. The request may remain visible until it expires.")
+            Text("LLMRelay can’t confirm an answer given in the terminal. If you already answered, check the result before deciding here.")
         }
         HStack {
-            Button("Approve once…") { decide("approve_once", "Approve once") }.disabled(missing)
-            Button("Always approve matching actions") { lifetime = scopes.first ?? "" }
-                .disabled(missing || scopes.isEmpty || !lifetime.isEmpty)
-            Button("Deny…") { decide("deny", "Deny") }
-        }
-        if request.containsText("family_unavailable_reason") { Text(verbatim: request["family_unavailable_reason"].text) }
-        if !lifetime.isEmpty && scopes.contains(lifetime) {
-            let preview = request["family_preview"][lifetime]
-            Picker("Rule lifetime", selection: $lifetime) {
-                ForEach(scopes, id: \.self) { key in
-                    Text(key == "project" ? "Project (recommended)" : "Session").tag(key)
-                }
+            Button("Allow once…") { decide("approve_once", "Allow once") }
+                .desktopAction(.primary).disabled(!reviewable)
+            Button("Deny…") { decide("deny", "Deny") }.desktopAction(.secondary)
+            DesktopHelp("Command permission", "Review the command and all targets. A working folder doesn’t limit every effect. The provider can still refuse a command. This decision doesn’t approve a plan or accept changes.")
+            if let openedSession {
+                Button("Open requesting session") {
+                    guard eligible, unexpired else { return }
+                    if scope.open(.sessions, project: project.id, task: agent.ownerTaskID, session: session.id) {
+                        openedSession()
+                    }
+                }.desktopAction(.navigation)
             }
-            Text(verbatim: permissionBoundary(preview)).textSelection(.enabled)
-            Text("All current and future arguments are covered, including changed flags and targets. Other executables, roles and providers are outside this rule.")
-            CoverageSample(scope: scope, request: request, lifetime: lifetime)
-                .id([request.id, request["revision"].valueLabel, lifetime])
-            HStack {
-                Button("Cancel rule preview") { lifetime = "" }
-                Button("Confirm always approval…") { decide("always_approve", "Always approve matching actions") }
+        }
+        if reviewable && !scopes.isEmpty {
+            Divider()
+            DisclosureGroup("Allow future commands…", isExpanded: $showingRule) {
+                rulePreview
+            }
+        } else if reviewable {
+            Text("No lasting permission is available for this command.").foregroundColor(.secondary)
+            if request.containsText("family_unavailable_reason") {
+                DisclosureGroup("Why a rule is unavailable") {
+                    Text(verbatim: sessionDiagnostic(request["family_unavailable_reason"].text)).textSelection(.enabled)
+                }
             }
         }
     }
 
-    private func decide(_ decision: String, _ title: String) {
-        guard eligible else { return }
-        let timestamp = request["deadline_at"].text
-        let formatter = ISO8601DateFormatter()
-        if timestamp.contains(".") { formatter.formatOptions.insert(.withFractionalSeconds) }
-        guard let deadline = formatter.date(from: timestamp), Date() < deadline else {
-            scope.model.showError("The request deadline has passed or could not be verified. Refresh the approval inbox.")
-            return
+    private var rulePreview: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("A rule allows this command now and future matches without asking again. The executable can change. All arguments, flags and targets can change, including files outside this folder.")
+            Picker("Allow for", selection: $lifetime) {
+                Text("Choose a scope").tag("")
+                ForEach(scopes, id: \.self) { key in
+                    Text(key == "project" ? "This project" : "This session").tag(key)
+                }
+            }
+            if scopes.contains(lifetime) {
+                let preview = request["family_preview"][lifetime]
+                Text(verbatim: ruleEffect).bold()
+                Text(verbatim: preview["command_family"].text).font(.body.monospaced()).textSelection(.enabled)
+                Text("Only the same provider, role and compatible settings qualify. This can use account quota.")
+                DisclosureGroup("Rule details") {
+                    Text(verbatim: permissionBoundary(preview)).textSelection(.enabled)
+                }
+                Text(verbatim: ruleRevocation)
+                SavedPermissionRules(scope: scope, request: request)
+                CoverageSample(scope: scope, request: request, lifetime: lifetime, sample: $sample)
+                HStack {
+                    Button("Cancel preview") {
+                        guard sample.isEmpty || scope.model.canDiscardEdits() else { return }
+                        sample = ""
+                        lifetime = ""
+                        showingRule = false
+                    }.desktopAction(.secondary)
+                    Spacer()
+                    Button(lifetime == "project" ? "Allow and save project rule…" : "Allow and save session rule…") {
+                        decide("always_approve", lifetime == "project" ? "Allow and save project rule" : "Allow and save session rule")
+                    }.desktopAction(.secondary)
+                }
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
+    }
+
+    private var ruleEffect: String {
+        lifetime == "project"
+            ? "Applies across current and future managed checkouts of \(project["display_name"].text) until revoked."
+            : "Applies only to this provider session in this checkout, including compatible resumes, until it ends or you revoke the rule."
+    }
+
+    private var unexpired: Bool {
+        guard let deadline = request["deadline_at"].timestampDate, Date() < deadline else {
+            scope.model.showError("This request expired or has no verified deadline. Choose Check again.")
+            return false
         }
+        return true
+    }
+
+    private func decide(_ decision: String, _ title: String) {
+        guard eligible, unexpired, decision == "deny" || (permissionCommand(request) != nil && !sensitive) else { return }
         var input: J = ["kind": "decide_permission", "request_id": request["id"], "expected_revision": request["revision"],
                         "decision": .string(decision), "reason": ""]
-        var description = context
+        // The shared confirmation is journaled. Keep raw commands and provider input in the on-screen preview.
+        let effect: String
         let expected: String
         switch decision {
         case "always_approve":
-            guard scopes.contains(lifetime), !request["input"].isNull else { return }
+            guard showingRule, scopes.contains(lifetime) else { return }
             input["lifetime"] = .string(lifetime)
-            description += "\nSave a \(lifetime) rule for this provider and role.\n" + permissionBoundary(request["family_preview"][lifetime])
+            effect = [
+                "Allow now and for future matches without asking again. The executable, flags and targets can change. This can use account quota.",
+                ruleEffect, ruleRevocation, permissionBoundary(request["family_preview"][lifetime])
+            ].joined(separator: "\n")
             expected = "approved_rule"
         case "approve_once":
-            guard !request["input"].isNull else { return }
-            description += "\nAllow only this reviewed action once."
+            effect = "Allow the reviewed command once in this session. This can use account quota. No rule will be saved."
             expected = "approved_once"
-        default:
-            description += "\nDeny this exact action."
+        case "deny":
+            effect = "Refuse this command. The agent may need another way to continue. Saved rules stay unchanged."
             expected = "denied"
+        default: return
         }
-        scope.command(input, title, description, entity: "permission_request", id: request.id,
-                      onSuccess: { _ in lifetime = "" }) { result in
+        let detail = "\(subject)\nFolder · \(folder)\nAnswer by \(request["deadline_at"].localTime)\n\n\(effect)\n\n\(context)"
+        scope.command(input, title, detail, entity: "permission_request", id: request.id,
+                      onSuccess: { _ in lifetime = ""; sample = ""; showingRule = false }) { result in
             guard result["state"].text == expected, result["version"].isNext(after: request["revision"]),
                   result["detail"]["human_only"].flag,
                   (decision == "always_approve") == result["detail"].containsText("matching_rule_id") else { return nil }
-            return "Decision recorded. Review delivery in the approval inbox. Execution is not confirmed by this receipt."
+            let saved = decision == "always_approve" ? " " + ruleRevocation : ""
+            return "Decision recorded. Check delivery in the Approval inbox. Execution is unconfirmed." + saved
         }
     }
 }
@@ -2100,7 +2513,7 @@ private struct CoverageSample: View {
     let scope: SessionScope
     let request: J
     let lifetime: String
-    @State private var sample = ""
+    @Binding var sample: String
     @State private var result: J = .null
     @State private var error = ""
     @State private var checking = false
@@ -2108,17 +2521,20 @@ private struct CoverageSample: View {
 
     var body: some View {
         HStack {
-            TextField("Sample command for read-only comparison", text: $sample)
-                .onChange(of: [sample, scope.state["revision"].text]) { _ in
+            TextField("Sample command without credentials", text: $sample)
+                .onChange(of: [sample, lifetime, scope.state["revision"].text]) { _ in
                     generation += 1
                     result = .null
                     error = ""
                     checking = false
                 }
-            Button(checking ? "Checking…" : "Preview sample coverage") { preview() }
-                .disabled(checking || sample.isEmpty || sample.utf8.count > 65536)
+            Button(checking ? "Checking…" : "Check sample") { preview() }
+                .desktopAction(.secondary)
+                .disabled(checking || sample.isEmpty || sample.utf8.count > 65536 || sensitivePermissionText(sample))
+            DesktopHelp("Sample command", "Compare an example with the proposed rule. This sends it to the local service without running it or saving a rule.")
         }
         if sample.utf8.count > 65536 { Text("Shorten the sample to 64 KiB or less.") }
+        if sensitivePermissionText(sample) { Text("Remove any credentials before checking this sample.") }
         if !error.isEmpty { Text(verbatim: error) }
         if !result.isNull {
             Text(verbatim: "\(result["status"].label.capitalized) · \(result["explanation"].text)\nRecorded request · \(result["recorded_state"].label)")
@@ -2131,6 +2547,8 @@ private struct CoverageSample: View {
     }
 
     private func preview() {
+        guard scope.current, !sensitivePermissionText(sample), let deadline = request["deadline_at"].timestampDate,
+              Date() < deadline else { error = "Check the request and sample again."; return }
         let input: J = ["request_id": request["id"], "expected_revision": request["revision"],
                         "command": .string(sample), "lifetime": .string(lifetime)]
         let origin = generation
@@ -2162,19 +2580,25 @@ private struct ServiceCheckPermission: View {
     @State private var previewing = false
     private var authorization: J { check["authorization"] }
     private var preview: J { authorization["family_preview"] }
+    private var project: J { scope.state["projects"].items.first { $0["id"] == task["project_id"] } ?? .null }
+    private var sensitive: Bool { sensitivePermissionText(permissionFields(check["command"])) }
+    private var revocation: String {
+        "In Sessions, clear any filters with All sessions. Open Approval inbox → Service checks. Choose Revoke service-check rule on a matching check."
+    }
     private var reusable: Bool {
         !authorization["family"].flag && preview["source"] == "service_check" && preview["project_id"] == task["project_id"]
             && preview["lifetime"] == "project" && check["command"]["kind"] == "structured_argv"
+            && preview["registered_root"] == project["repository_path"] && preview["repository_identity"] == project["repository_identity"]
             && preview.containsText("command_family", "arguments", "registered_root", "worktree", "coverage", "warning")
             && preview["current_arguments"] == check["command"]["arguments"]
     }
     private var subject: String {
-        let project = scope.state["projects"].items.first { $0["id"] == task["project_id"] }
-        return "\(project?["display_name"].text ?? task["project_id"].text) · \(task["title"].text)"
+        "\(project["display_name"].text) · \(task["title"].text)\nProject · \(project["repository_path"].text)"
     }
     private var bound: Bool {
         let attempt = task["active_attempt"]
-        return attempt["phase"] == "checks" && attempt["id"] == check["attempt_id"]
+        return scope.current && !project.isNull && authorization["source"] == "service_check"
+            && attempt["phase"] == "checks" && attempt["id"] == check["attempt_id"]
             && attempt["selected_checks_revision"] == check["selected_revision"] && check["selected_revision"].revisionValid
             && attempt["candidate_hash"] == check["candidate_hash"] && check["required"].recordedTrue
             && check.containsText("check_id", "candidate_hash", "scope_hash", "exact_command_hash")
@@ -2187,32 +2611,47 @@ private struct ServiceCheckPermission: View {
         GroupBox {
             VStack(alignment: .leading, spacing: 8) {
                 Text(verbatim: subject).font(.headline)
-                Text(verbatim: permissionFields(check["command"])).font(.body.monospaced()).textSelection(.enabled)
-                Text(verbatim: "Candidate \(check["candidate_hash"].text) · selection \(check["selected_revision"].valueLabel)")
-                    .font(.caption).textSelection(.enabled)
-                Text(verbatim: authorization["coverage_explanation"].text)
-                if authorization.containsText("family_unavailable_reason") {
-                    Text(verbatim: authorization["family_unavailable_reason"].text)
+                if sensitive {
+                    Text("This check may include a credential. Review it in Decisions before continuing.")
+                } else {
+                    if reusable { Text(verbatim: "Checkout · " + preview["worktree"].text).textSelection(.enabled) }
+                    Text(verbatim: permissionFields(check["command"])).font(.body.monospaced()).textSelection(.enabled)
+                }
+                DisclosureGroup("Check details") {
+                    Text(verbatim: "Candidate \(check["candidate_hash"].text) · selection \(check["selected_revision"].valueLabel)")
+                        .font(.caption).textSelection(.enabled)
+                    Text(verbatim: authorization["coverage_explanation"].text)
+                    if authorization.containsText("family_unavailable_reason") {
+                        Text(verbatim: sessionDiagnostic(authorization["family_unavailable_reason"].text))
+                    }
                 }
                 if bound && authorization["action_state"] == "actionable" && authorization["state"] == "pending" {
+                    Text("Allow one check lets the service run this command once on this version. Deny blocks this check. Neither grants agent access.")
                     HStack {
                         Button("Allow one check…") { decide("approved", "once", "Allow one check") }
-                            .disabled(authorization["authorized"].flag)
-                        if reusable {
-                            Button("Review matching checks") { previewing.toggle() }
-                        }
+                            .desktopAction(.primary).disabled(authorization["authorized"].flag || sensitive)
                         Button("Deny check…") { decide("denied", "once", "Deny check") }
+                            .desktopAction(.secondary)
                     }
-                    if previewing && reusable {
-                        Text(verbatim: permissionBoundary(preview)).textSelection(.enabled)
-                        Button("Always approve matching checks…") { decide("approved", "family", "Always approve matching checks") }
+                    if reusable && !sensitive {
+                        DisclosureGroup("Allow future checks in this project…", isExpanded: $previewing) {
+                            Text("This covers future selected checks using this executable until revoked. Arguments and targets can change.")
+                            Text(verbatim: permissionBoundary(preview)).textSelection(.enabled)
+                            Text(verbatim: revocation)
+                            Button("Allow and save project check rule…") { decide("approved", "family", "Allow and save project check rule") }
+                                .desktopAction(.secondary)
+                        }
                     }
+                } else if authorization["action_state"] == "actionable" && authorization["state"] == "pending" {
+                    Text("The check or ticket changed. Choose Check again before deciding.")
                 }
                 if rule["source"] == "service_check" && rule.containsText("display_family", "id") {
                     Text(verbatim: "Saved service rule · \(rule["display_family"].text)")
-                    Button("Revoke service-check rule…") { revoke(rule) }.disabled(!rule["revision"].revisionValid)
+                    Button("Revoke service-check rule…") { revoke(rule) }.desktopAction(.destructive)
+                        .disabled(!rule["revision"].revisionValid)
                 }
                 Button("Open checks in Decisions") { scope.open(.decisions, project: task["project_id"].text, task: task.id) }
+                    .desktopAction(.navigation)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -2220,12 +2659,14 @@ private struct ServiceCheckPermission: View {
 
     private func decide(_ decision: String, _ lifetime: String, _ title: String) {
         guard bound, authorization["action_state"] == "actionable", authorization["state"] == "pending",
+              decision == "denied" || (!sensitive && !authorization["authorized"].flag),
               lifetime == "once" || (reusable && previewing) else { return }
         let input: J = ["kind": "trip", "action": "authorize_check", "attempt_id": check["attempt_id"],
                         "check_id": check["check_id"], "selected_revision": check["selected_revision"],
                         "exact_command_hash": check["exact_command_hash"], "scope_hash": check["scope_hash"],
                         "decision": .string(decision), "lifetime": .string(lifetime)]
-        let boundary = lifetime == "family" ? permissionBoundary(preview) : "Only this selected check on this candidate."
+        let boundary = lifetime == "family" ? "Future checks can change arguments and targets.\n" + revocation + "\n" + permissionBoundary(preview)
+            : "Only this selected check on this candidate."
         let detail = "\(subject)\n\(boundary)\nCheck \(check["check_id"].text) · selection \(check["selected_revision"].valueLabel)\nCandidate \(check["candidate_hash"].text)\nFolder \(check["command"]["cwd"].text)"
         scope.command(input, title, detail, entity: "check_authorization", id: check["check_id"].text) { result in
             let receipt = result["detail"]

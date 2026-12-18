@@ -3,6 +3,7 @@ use crate::domain::{
     TaskLifecycle,
 };
 use crate::store::{read_state_revision, Store};
+use crate::workflow::HistoryDateRange;
 use anyhow::{Context, Result};
 use chrono::{DateTime, FixedOffset};
 use rusqlite::{params, Connection, TransactionBehavior};
@@ -510,7 +511,7 @@ impl<'a> ComparisonReads<'a> {
     }
 }
 
-fn normalize_query(query: &mut WorkflowComparisonQuery) -> Result<()> {
+fn normalize_query(query: &mut WorkflowComparisonQuery) -> Result<HistoryDateRange> {
     for value in [
         &mut query.project_id,
         &mut query.workflow,
@@ -545,12 +546,7 @@ fn normalize_query(query: &mut WorkflowComparisonQuery) -> Result<()> {
     {
         bail!("Choose a supported workflow, provider or preset.")
     }
-    let start = crate::workflow::usage_date(query.start_date.as_deref())?;
-    let end = crate::workflow::usage_date(query.end_date.as_deref())?;
-    if start.zip(end).is_some_and(|(start, end)| start > end) {
-        bail!("The end date must be on or after the start date.")
-    }
-    Ok(())
+    HistoryDateRange::parse(query.start_date.as_deref(), query.end_date.as_deref())
 }
 
 fn selection_filters(query: &WorkflowComparisonQuery) -> Result<serde_json::Value> {
@@ -945,19 +941,6 @@ fn run_matches(query: &WorkflowComparisonQuery, run: &ComparisonRun) -> bool {
                 .any(|e| execution_matches(query, &e.identity)))
 }
 
-fn in_dates(query: &WorkflowComparisonQuery, created: &str) -> Result<bool> {
-    if query.start_date.is_none() && query.end_date.is_none() {
-        return Ok(true);
-    }
-    let date = timestamp(created)
-        .context("comparison cohort has an invalid recorded creation date")?
-        .with_timezone(&chrono::Utc)
-        .date_naive();
-    let start = crate::workflow::usage_date(query.start_date.as_deref())?;
-    let end = crate::workflow::usage_date(query.end_date.as_deref())?;
-    Ok(start.is_none_or(|v| date >= v) && end.is_none_or(|v| date <= v))
-}
-
 fn attribution(values: impl IntoIterator<Item = Option<String>>) -> ComparisonAttribution {
     let mut known = BTreeSet::new();
     let mut missing = false;
@@ -1028,7 +1011,13 @@ fn unit_attribution(
 fn select_units<'a>(
     tasks: &'a [ComparisonTask],
     query: &WorkflowComparisonQuery,
+    dates: &HistoryDateRange,
 ) -> Result<Vec<ComparisonUnit<'a>>> {
+    let in_dates = |created: &str| {
+        dates
+            .contains(created)
+            .context("comparison cohort has an invalid recorded creation date")
+    };
     let mut units = Vec::new();
     for task in tasks {
         if query
@@ -1043,7 +1032,7 @@ fn select_units<'a>(
                 let run_filter = query.workflow.is_some()
                     || query.preset.is_some()
                     || has_execution_filter(query);
-                if !in_dates(query, &task.created_at)?
+                if !in_dates(&task.created_at)?
                     || (run_filter && !task.runs.iter().any(|run| run_matches(query, run)))
                 {
                     continue;
@@ -1061,7 +1050,7 @@ fn select_units<'a>(
             }
             ComparisonCohort::Run => {
                 for run in &task.runs {
-                    if !in_dates(query, &run.created_at)? || !run_matches(query, run) {
+                    if !in_dates(&run.created_at)? || !run_matches(query, run) {
                         continue;
                     }
                     let runs = vec![run];
@@ -1998,7 +1987,7 @@ pub fn workflow_comparisons(
     mut query: WorkflowComparisonQuery,
     incarnation: &str,
 ) -> Result<WorkflowComparisonPage> {
-    normalize_query(&mut query)?;
+    let dates = normalize_query(&mut query)?;
     let cursor = query.cursor.take();
     let filters = selection_filters(&query)?;
     let mut connection = store.lock()?;
@@ -2010,7 +1999,7 @@ pub fn workflow_comparisons(
     }
     let snapshot = bounded_cursor(incarnation, revision, &filters, Vec::new())?;
     let tasks = read_tasks(&transaction, &query)?;
-    let units = select_units(&tasks, &query)?;
+    let units = select_units(&tasks, &query, &dates)?;
     let mut buckets = BTreeMap::<String, Vec<&ComparisonUnit<'_>>>::new();
     for unit in &units {
         buckets.entry(unit.group.clone()).or_default().push(unit);
@@ -2131,7 +2120,7 @@ pub fn comparison_evidence(
     if query.cursor.is_some() {
         bail!("Evidence selection cannot contain a group cursor. Apply again.");
     }
-    normalize_query(&mut query)?;
+    let dates = normalize_query(&mut query)?;
     let filters = selection_filters(&query)?;
     let mut connection = store.lock()?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
@@ -2153,7 +2142,7 @@ pub fn comparison_evidence(
         bail!("Invalid evidence page. Apply again.");
     }
     let tasks = read_tasks(&transaction, &query)?;
-    let units = select_units(&tasks, &query)?;
+    let units = select_units(&tasks, &query, &dates)?;
     let mut selected = units
         .iter()
         .filter(|unit| unit.group == request.group)
@@ -2612,18 +2601,19 @@ mod comparison_query_tests {
             (ComparisonCohort::Task, "2026-01-01", "t", vec!["a1", "a2"]),
             (ComparisonCohort::Run, "2026-01-04", "a3", vec!["a3"]),
         ] {
-            let query = WorkflowComparisonQuery {
+            let mut query = WorkflowComparisonQuery {
                 cohort,
                 start_date: Some(date.into()),
                 end_date: Some(date.into()),
                 ..base.clone()
             };
+            let dates = normalize_query(&mut query)?;
             let filtered = read_tasks(&*store.lock()?, &query)?;
             assert!(filtered
                 .iter()
                 .all(|task| task.project == "p" && task.id != "never"));
-            let before = select_units(&old_selection, &query)?;
-            let after = select_units(&filtered, &query)?;
+            let before = select_units(&old_selection, &query, &dates)?;
+            let after = select_units(&filtered, &query, &dates)?;
             let expected = before.iter().find(|selected| selected.id == unit).unwrap();
             let actual = after.iter().find(|selected| selected.id == unit).unwrap();
             assert_eq!(
@@ -2656,6 +2646,116 @@ mod comparison_query_tests {
                 "instance",
             )?;
             assert!(evidence.rows.iter().any(|row| row.unit_id == unit));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn history_dates_select_whole_tasks_and_runs_with_matching_evidence() -> Result<()> {
+        let store = dataset()?;
+        // Chicago's spring transition puts the next midnight 23 hours later.
+        store.lock()?.execute_batch(
+            "UPDATE tasks SET created_at='2025-03-09T00:00:00-06:00' WHERE id='t';
+             UPDATE tasks SET created_at='2025-03-10T05:00:00Z' WHERE id='never';
+             UPDATE tasks SET created_at='2025-03-09T05:59:59Z' WHERE id='failure';
+             UPDATE attempts SET created_at='2025-03-09T06:00:00Z' WHERE id='a3';
+             UPDATE attempts SET created_at='2025-03-10T00:00:00-05:00' WHERE id='a1';",
+        )?;
+        for (cohort, unit, runs) in [
+            (ComparisonCohort::Task, "t", vec!["a1", "a2"]),
+            (ComparisonCohort::Run, "a3", vec!["a3"]),
+        ] {
+            let query = WorkflowComparisonQuery {
+                cohort,
+                group_by: ComparisonDimension::Project,
+                start_date: Some("2025-03-09T06:00:00Z".into()),
+                end_date: Some("2025-03-10T05:00:00Z".into()),
+                ..Default::default()
+            };
+            let page = workflow_comparisons(&store, query.clone(), "instance")?;
+            assert_eq!(page.total_selected_units, 1);
+            let request = ComparisonEvidenceQuery {
+                selection: serde_json::to_string(&page.selection)?,
+                snapshot: page.snapshot,
+                group: page.groups[0].key.clone(),
+                metric: ComparisonEvidenceMetric::Outcome,
+                cursor: None,
+            };
+            let evidence = comparison_evidence(&store, request.clone(), "instance")?;
+            assert!(evidence.rows.iter().all(|row| row.unit_id == unit));
+            assert_eq!(
+                evidence
+                    .rows
+                    .iter()
+                    .filter_map(|row| row.attempt_id.as_deref())
+                    .collect::<Vec<_>>(),
+                runs
+            );
+            let changed = WorkflowComparisonQuery {
+                end_date: None,
+                ..query
+            };
+            let stale = ComparisonEvidenceQuery {
+                selection: serde_json::to_string(&changed)?,
+                ..request
+            };
+            assert!(comparison_evidence(&store, stale, "instance")
+                .unwrap_err()
+                .to_string()
+                .contains("Results changed"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn history_dates_reject_invalid_ranges_across_usage_comparison_and_evidence() -> Result<()> {
+        let store = dataset()?;
+        let instant = "2026-03-08T06:00:00Z";
+        let mixed = "Use the same date format for both limits.";
+        let invalid_date = "Choose a valid UTC date in YYYY-MM-DD form.";
+        let time_order = "The end time must be after the start time.";
+        for (start, end, expected) in [
+            ("2026-02-30", "2026-03-08", invalid_date),
+            ("2026-3-08", "2026-03-08", invalid_date),
+            (
+                "2026-03-09",
+                "2026-03-08",
+                "The end date must be on or after the start date.",
+            ),
+            ("2026-03-08", instant, mixed),
+            (instant, "2026-03-09", mixed),
+            (instant, "2026-03-08T00:00:00-06:00", time_order),
+            (instant, "2026-03-08T05:59:59Z", time_order),
+            (
+                instant,
+                "2026-03-09T05:00:00",
+                "Choose a valid date and time with a time zone.",
+            ),
+        ] {
+            let query = WorkflowComparisonQuery {
+                start_date: Some(start.into()),
+                end_date: Some(end.into()),
+                ..Default::default()
+            };
+            let usage = crate::domain::UsageComparisonQuery {
+                start_date: query.start_date.clone(),
+                end_date: query.end_date.clone(),
+                ..Default::default()
+            };
+            let evidence = ComparisonEvidenceQuery {
+                selection: serde_json::to_string(&query)?,
+                snapshot: String::new(),
+                group: "group".into(),
+                metric: ComparisonEvidenceMetric::Outcome,
+                cursor: None,
+            };
+            for error in [
+                crate::workflow::usage_comparisons(&store, usage, "instance").unwrap_err(),
+                workflow_comparisons(&store, query, "instance").unwrap_err(),
+                comparison_evidence(&store, evidence, "instance").unwrap_err(),
+            ] {
+                assert_eq!(error.to_string(), expected, "{start} to {end}");
+            }
         }
         Ok(())
     }
@@ -3013,7 +3113,11 @@ mod comparison_query_tests {
                 params![format!("page-{index:03}"),serde_json::json!({"reason":"x".repeat(5000)}).to_string()],
             )?;
         }
-        let query = WorkflowComparisonQuery::default();
+        let query = WorkflowComparisonQuery {
+            start_date: Some("2025-12-31T18:00:00-06:00".into()),
+            end_date: Some("2026-01-02T00:00:00Z".into()),
+            ..Default::default()
+        };
         let applied = workflow_comparisons(&store, query.clone(), "instance")?;
         let mut first = request(applied.snapshot, &query)?;
         let page = comparison_evidence(&store, first.clone(), "instance")?;
@@ -3022,6 +3126,7 @@ mod comparison_query_tests {
         assert!(page.rows.iter().any(|row| row.truncated));
         assert!(serde_json::to_vec(&page)?.len() <= COMPARISON_RESPONSE_BYTES);
         first.cursor = page.next_cursor;
+        assert!(first.cursor.is_some());
         let next = comparison_evidence(&store, first.clone(), "instance")?;
         assert!(!next.rows.is_empty());
         assert!(page

@@ -23,13 +23,17 @@ A separate read-only conversation runtime has experimental split-evidence qualif
 
 You need macOS, Git, and an installed CLI signed in to the provider you selected. A CLI is a program you run in a terminal. Rust and Deno are needed only if you [build LLMRelay from source](docs/BUILDING.md).
 
-Extract the local package and open **LLMRelay.app**. Add a repository under **Manage projects**, configure your agent under **Providers**, then choose **New ticket**. The **Inbox** groups tickets by what needs your attention, what is running, what is ready and what has finished.
+Extract the local package and open **LLMRelay.app**. Check the data folder, then choose **Set up and start** on first use. Choose **Add project…** in the sidebar and select a Git repository. Use the gear beside the project to return to setup.
 
-Select a ticket to review saved files, verification and agent activity. **Show on board** highlights that ticket on its **Project board**. Select a timeline row to inspect the matching session, or choose **Sessions** for output, permissions and cmux access. **Decisions** keeps the full approval and recovery controls. Use **Overview** for service details and **Open dashboard** for browser access.
+Choose **New ticket** (⌘N) to describe the work. You can start writing before you choose an agent. **Finish later** keeps a local copy. To return, select the project and open **Browse → Tickets → Local drafts**. **Save draft on server** creates a ticket in the local service. Queue it when you are ready for work to start.
+
+Use **Inbox** to see what needs your attention. **Board** shows progress across tickets. Selecting a card opens that ticket.
+
+Select a ticket to review saved files, verification and agent activity. **Show on board** highlights that ticket on its **Project board**. Select a timeline row to inspect the matching session, or choose **Sessions** for output, permissions and cmux access. Choose **Browse → Decisions** for all approval controls. Use **Settings** for service details, recovery and browser access.
 
 LLMRelay includes its own TRIP workflow. You can add a Git project without installing a TRIP skill globally or in the repository. Team setup saves the selected roles in LLMRelay and uses your normal provider CLIs. See [Project setup](docs/PROJECT_SETUP.md) for verification and activation.
 
-Opening the app leaves the service in its current state. For a new background installation, check the displayed data directory, choose **Install service**, then **Start service**. Login startup and notifications are separate choices. See [background service and menu bar](docs/OPERATIONS.md#background-service-and-menu-bar) for instance selection, stopping the service and cmux pairing.
+Opening the app leaves the service in its current state. If the service is already installed but stopped, choose **Start service**. Login startup and notifications are separate choices. See [background service and menu bar](docs/OPERATIONS.md#background-service-and-menu-bar) for instance selection, stopping the service and cmux pairing.
 
 To run the dashboard in the foreground from a terminal instead, use the packaged CLI.
 

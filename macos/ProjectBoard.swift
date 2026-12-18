@@ -31,17 +31,29 @@ struct ProjectBoard: View {
         VStack(spacing: 0) {
             header
             Divider()
-            if projects.isEmpty {
+            if model.state.isNull || model.readOnly {
+                VStack(spacing: 12) {
+                    Text("Connect to the service to load the board.").font(.headline)
+                    Button("Refresh") { model.refresh() }.desktopAction(.primary)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if projects.isEmpty {
                 VStack(spacing: 12) {
                     Image(systemName: "folder.badge.plus").font(.largeTitle).foregroundColor(.secondary)
                     Text("Add a project to start your board.").font(.headline)
-                    Button("Open Projects") { model.navigate(.projects) }
+                    Button("Add project…") { model.addProject() }.desktopAction(.primary)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 controls(projects, count: tickets.count)
-                HStack(alignment: .top, spacing: 10) {
-                    ForEach(TicketLane.allCases, id: \.self) { lane in
-                        column(lane, tickets: tickets.filter { $0.lane == lane }, revision: revision)
+                GeometryReader { proxy in
+                    let count = CGFloat(TicketLane.allCases.count)
+                    let width = max(180, (proxy.size.width - (count - 1) * 10) / count)
+                    ScrollView(.horizontal) {
+                        HStack(alignment: .top, spacing: 10) {
+                            ForEach(TicketLane.allCases, id: \.self) { lane in
+                                column(lane, tickets: tickets.filter { $0.lane == lane }, revision: revision)
+                                    .frame(width: width, height: proxy.size.height)
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal, 14)
@@ -65,7 +77,7 @@ struct ProjectBoard: View {
                     Text("Local time")
                 }
                 .font(.callout).foregroundColor(.secondary)
-                .padding(.horizontal, 20).frame(height: 40)
+                .padding(.horizontal, 20).frame(minHeight: 40)
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
@@ -78,17 +90,20 @@ struct ProjectBoard: View {
     }
 
     private var header: some View {
-        HStack(spacing: 14) {
+        let project = boardProject
+        let revision = model.state["revision"].text
+        let drafts = model.forms(.ticket).count
+        return HStack(spacing: 14) {
             Text("Project board").font(.title2.bold())
             Spacer()
-            Button("Manage tickets") {
-                model.openOverview(.tickets, revision: model.state["revision"].text, project: boardProject.id)
-            }.help("Edit tickets, view the archive and control automatic starts.")
-            Button { model.newTicket() } label: {
-                Label("New ticket", systemImage: "plus")
+            if !project.isNull && project.id == model.projectID && drafts > 0 {
+                Text(drafts == 1 ? "1 local draft in Manage tickets" : "\(drafts) local drafts in Manage tickets")
+                    .foregroundColor(.secondary)
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(model.state["projects"].items.isEmpty)
+            Button("Manage tickets") {
+                model.openOverview(.tickets, revision: revision, project: project.id)
+            }.help("Resume local drafts, edit tickets, view the archive and control automatic starts.")
+                .disabled(model.readOnly || model.state["projects"].items.isEmpty)
         }
         .padding(.horizontal, 20).frame(height: 54)
         .background(Color(nsColor: .controlBackgroundColor))
@@ -124,7 +139,7 @@ struct ProjectBoard: View {
                 } else {
                     Button { search = "" } label: {
                         Image(systemName: "xmark.circle.fill")
-                    }.buttonStyle(.plain).accessibilityLabel("Clear search")
+                    }.buttonStyle(.plain).desktopIcon("Clear search")
                 }
             }
             .padding(.horizontal, 9).frame(minWidth: 155, maxWidth: 235, minHeight: 29)
@@ -143,7 +158,7 @@ struct ProjectBoard: View {
                     .font(.title3).foregroundColor(filtered ? .accentColor : .secondary)
             }
             .menuStyle(.borderlessButton).fixedSize()
-            .accessibilityLabel("Filter tickets")
+            .desktopIcon("Filter tickets")
         }
         .padding(.horizontal, 20).padding(.vertical, 18)
     }
@@ -169,24 +184,7 @@ struct ProjectBoard: View {
                                 .padding(.vertical, 12)
                         }
                         ForEach(tickets, id: \.id) { ticket in
-                            Button {
-                                model.openOverview(.inbox, revision: revision,
-                                                   project: ticket.task["project_id"].text, task: ticket.id)
-                            } label: {
-                                BoardCard(ticket: ticket, selected: selected == ticket.id)
-                            }
-                            .buttonStyle(.plain)
-                            .contextMenu {
-                                Button("Copy ticket ID") {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(ticket.id, forType: .string)
-                                }
-                            }
-                            .id(ticket.id)
-                        }
-                        if lane == .draft {
-                            Button { model.newTicket() } label: { Label("New ticket", systemImage: "plus") }
-                                .buttonStyle(.plain).foregroundColor(.secondary).padding(.vertical, 8)
+                            card(ticket, selected: selected == ticket.id, revision: revision).id(ticket.id)
                         }
                     }.padding(.horizontal, 3).padding(.top, 3).padding(.bottom, 16)
                 }
@@ -195,11 +193,49 @@ struct ProjectBoard: View {
             }
         }.frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
+
+    private func card(_ ticket: WorkspaceTicket, selected: Bool, revision: String) -> some View {
+        let projectID = ticket.task["project_id"].text
+        let queued = ticket.task["lifecycle"] == "ready"
+        let draft = ticket.task["lifecycle"] == "backlog"
+        let state = TicketQueueState(task: ticket.task, project: ticket.project, decisions: model.state["decisions"].items)
+        let attention = model.state["attention"].items.first {
+            let target = $0["target"]
+            return target["task_id"].text == ticket.id && target["project_id"].text == projectID &&
+                ["attempt", "recovery_record", "session", "permission_request", "role_settings"].contains(target["kind"].text)
+        }
+        return VStack(alignment: .leading, spacing: 5) {
+            Button {
+                model.openOverview(.tickets, revision: revision, project: projectID, task: ticket.id)
+            } label: {
+                BoardCard(ticket: ticket, selected: selected,
+                          progress: draft || queued ? state.label : ticket.status)
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Open ticket details")
+            .contextMenu {
+                Button("Copy ticket ID") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(ticket.id, forType: .string)
+                }
+            }
+            if let item = attention {
+                Button(item["action"]["label"].text) {
+                    model.openAttention(item["target"], id: item.id)
+                }.desktopAction(.navigation)
+            } else if (draft || queued) && state.progress.remedy == .project {
+                Button("Open project setup") {
+                    model.openOverview(.projects, revision: revision, project: projectID, task: ticket.id)
+                }.desktopAction(.navigation)
+            }
+        }
+    }
 }
 
 private struct BoardCard: View {
     let ticket: WorkspaceTicket
     let selected: Bool
+    let progress: String
     @State private var hovered = false
 
     @ViewBuilder private var roleActivity: some View {
@@ -228,11 +264,12 @@ private struct BoardCard: View {
             }
             .font(.callout).foregroundColor(.secondary)
             Text(verbatim: ticket.id).font(.caption.monospaced()).foregroundColor(.secondary)
+                .lineLimit(1).truncationMode(.middle)
             Text(verbatim: ticket.task["title"].text)
                 .font(.system(size: 15, weight: .semibold)).lineLimit(3).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 5) {
                 Image(systemName: ticket.statusSymbol)
-                Text(verbatim: ticket.status).lineLimit(3)
+                Text(verbatim: progress).fixedSize(horizontal: false, vertical: true)
             }
             .font(.callout.weight(.medium)).foregroundColor(tint)
             .padding(ticket.lane == .attention ? 5 : 0)
@@ -252,7 +289,7 @@ private struct BoardCard: View {
         .shadow(color: .black.opacity(hovered ? 0.09 : 0.04), radius: 2, y: 1)
         .contentShape(shape)
         .onHover { hovered = $0 }
-        .help(ticket.task["title"].text + "\n" + ticket.id)
+        .help(ticket.task["title"].text + "\n" + progress + "\n" + ticket.id)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

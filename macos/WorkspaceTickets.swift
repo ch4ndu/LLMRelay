@@ -47,8 +47,12 @@ struct WorkspaceIndex {
     let notices: [J]
     let projectCounts: [String: Int]
     let runningSessions: Int
+    let restoreHeld: Bool
 
     init(_ state: J) {
+        restoreHeld = state["decisions"].items.contains {
+            $0["subject"]["recovery_id"] == "database-restore-hold" && $0["disposition"] != "terminal"
+        }
         let projects = Dictionary(state["projects"].items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let sessions = state["active_sessions"].items
         let attempts = Dictionary(grouping: sessions, by: { $0["attempt_id"].text })
@@ -66,7 +70,7 @@ struct WorkspaceIndex {
         tickets = rows.map { task in
             let attemptID = task["active_attempt"].id
             let related = (attempts[attemptID] ?? []).filter {
-                $0["task_id"].text == task.id && $0["setup_operation_id"].isNull
+                !attemptID.isEmpty && $0["task_id"].text == task.id && $0["setup_operation_id"].isNull
             }
             return WorkspaceTicket(task: task, project: projects[task["project_id"].text] ?? .null,
                                    sessions: related, action: actions[task.id]?.first ?? .null)
@@ -205,13 +209,14 @@ struct WorkspaceTicket: Identifiable {
 
 struct ProjectBadge: View {
     let project: J
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         let colors: [Color] = [.blue, .purple, .teal, .indigo, .pink, .orange]
         let index = project.id.utf8.reduce(0) { ($0 + Int($1)) % colors.count }
         return Image(systemName: "folder.fill")
-            .font(.system(size: 9, weight: .semibold)).foregroundColor(.white)
-            .frame(width: 18, height: 18).background(colors[index], in: Circle())
+            .font(.system(size: 11, weight: .semibold)).foregroundColor(contrast == .increased ? .primary : colors[index])
+            .frame(width: 18, height: 18).background(colors[index].opacity(0.12), in: Circle())
             .accessibilityHidden(true)
     }
 }

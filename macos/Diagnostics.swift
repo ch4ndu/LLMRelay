@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Darwin
 import SwiftUI
 
 private extension J {
@@ -46,8 +47,10 @@ private extension J {
 }
 
 private extension DesktopModel {
+    var diagnosticIdentity: [String] { [identity?.instanceKey ?? "", identity?.incarnation ?? ""] }
+
     var diagnosticSelection: [String] {
-        [identity?.instanceKey ?? "", identity?.incarnation ?? "", projectID, taskID, sessionID]
+        diagnosticIdentity + [projectID, taskID, sessionID]
     }
 
     func changedSelection() { showError(DesktopError.stale.localizedDescription) }
@@ -112,13 +115,30 @@ struct DiagnosticsView: View {
         case restart = "Restart", legacy = "Import"
     }
 
-    @State private var section = Section.service
+    @State private var section: Section
+    @State private var restartLink: String
     @State private var refresh = 0
+
+    init(model: DesktopModel) {
+        self.model = model
+        let fromSession = model.returnPage == .sessions && !model.sessionID.isEmpty && model.target.isNull
+        let restart = fromSession && model.state["restart_candidates"].items.contains {
+            $0["session_id"].text == model.sessionID
+        }
+        _restartLink = State(initialValue: restart ? model.sessionID : "")
+        let recovery = fromSession || (model.target.isNull && model.workspaceIndex.restoreHeld)
+        _section = State(initialValue: restart ? .restart : recovery ? .recovery : .service)
+    }
 
     var body: some View {
         VStack(spacing: 12) {
+            if let saved = model.pending, !model.busy, !model.readOnly {
+                requestGuidance(saved)
+            }
             if model.state.isNull {
-                Text("Refresh the workspace to read diagnostics.")
+                Text("Live diagnostics are unavailable.").font(.headline)
+                Text("Open Recovery steps in Overview to check the service and your data folder. Restarting won’t clear a restore hold.")
+                Button("Refresh diagnostics") { model.refresh() }.disabled(model.refreshing)
             } else if model.target["kind"] == "recovery_record" {
                 ScrollView {
                     RecoveryPanel(model: model, target: model.target)
@@ -126,32 +146,37 @@ struct DiagnosticsView: View {
                 }
             } else {
                 HStack {
-                    Picker("Diagnostics section", selection: $section) {
+                    Picker("Diagnostics section", selection: model.guardedSelection($section)) {
                         ForEach(Section.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }.pickerStyle(.segmented).labelsHidden()
                     Button("Refresh diagnostics") {
                         refresh += 1
                         model.refresh()
-                    }.disabled(model.refreshing)
+                    }.desktopAction(.secondary).disabled(model.refreshing)
                 }
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        switch section {
-                        case .service:
-                            ServiceDiagnostics(model: model, refresh: refresh) { section = .recovery }
-                        case .agents:
-                            AgentDiagnostics(model: model, refresh: refresh)
-                        case .recovery:
-                            RecoveryPanel(model: model, target: .null)
-                        case .restart:
-                            RestartPanel(model: model, refresh: refresh)
-                        case .legacy:
-                            LegacyImport(model: model)
+                if section == .restart {
+                    RestartPanel(model: model, refresh: refresh, linkedSession: $restartLink) { section = .recovery }
+                        .id(model.diagnosticIdentity)
+                } else if section == .legacy {
+                    LegacyImport(model: model).id(model.diagnosticIdentity)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            switch section {
+                            case .service:
+                                ServiceDiagnostics(model: model, refresh: refresh) { section = .recovery }
+                            case .agents:
+                                AgentDiagnostics(model: model, refresh: refresh)
+                            case .recovery:
+                                RecoveryPanel(model: model, target: .null)
+                            case .restart, .legacy:
+                                EmptyView()
+                            }
                         }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .id(model.diagnosticSelection)
-                }.id(section)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .id(model.diagnosticSelection)
+                    }.id(section)
+                }
             }
         }
         .padding(16)
@@ -161,6 +186,26 @@ struct DiagnosticsView: View {
         .onChange(of: model.target) { target in
             if target["kind"] == "diagnostics" { section = .service }
         }
+    }
+
+    private func requestGuidance(_ saved: SavedMutation) -> some View {
+        let sameService = saved.identity == model.identity
+        let projectID = saved.request?.body?["project_id"].text ?? ""
+        let project = model.state["projects"].named(projectID)
+        return VStack(alignment: .leading, spacing: 4) {
+            if sameService && !project.isNull {
+                Text(verbatim: "\(saved.title) · \(project["display_name"].text)").font(.headline)
+            }
+            if sameService && saved.recovery == .resend {
+                Text("Check request status reads the workspace. It can’t prove delivery. Resend saved request can carry out the change if it never arrived.")
+            } else if saved.recovery == .inspect || !sameService {
+                Text("Check request status reads the workspace without repeating the action. Delivery is unknown. Open Details and check the affected work. Resend is unavailable here.")
+            }
+            Text(saved.reconciliationID == nil
+                ? "Removing this notice won’t stop work or undo changes. A new request could repeat the action."
+                : "Removing the recovery notice leaves the original request saved. It won’t stop work or undo changes.")
+        }
+        .font(.callout).frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -181,10 +226,14 @@ private struct ServiceDiagnostics: View {
 
     var body: some View {
         Text("Local service").font(.title2.bold())
-        RestoreHold(model: model)
-        if notices.isEmpty {
-            Text("No current setup, provider or recovery notices.").foregroundColor(.secondary)
+        if model.workspaceIndex.restoreHeld {
+            Text("This restored workspace needs checks before work can continue. Restarting won’t release the hold.")
+            Button("View recovery steps", action: recover).desktopAction(.navigation)
+        } else if notices.isEmpty {
+            Text("No current setup, provider or recovery notices. Use Restart to check which sessions could resume.").foregroundColor(.secondary)
         }
+        Text("Start fresh is unavailable while the service is running. Check saved requests, save your edits and turn off Start at Login before stopping. In Workspace recovery, review both folders before switching. Your original data and local drafts stay in place.")
+            .font(.callout).foregroundColor(.secondary)
         ForEach(notices, id: \.id) { item in
             let target = item["target"]
             GroupBox {
@@ -195,22 +244,27 @@ private struct ServiceDiagnostics: View {
                     DiagnosticDetails(item["details"].text)
                     switch target["kind"].text {
                     case "project_setup":
-                        Button("Open project setup") { model.navigate(.projects, target: target) }
+                        Button("Open project setup") { model.openAttention(target, id: item.id) }
                     case "session":
                         HStack {
-                            Button("Open session") { model.navigate(.sessions, target: target) }
-                            Button("Review task recovery") {
+                            Button("Open session") { model.openAttention(target, id: item.id) }
+                            Button("Review ticket recovery") {
                                 let session = model.state["active_sessions"].named(target["session_id"].text)
+                                let task = model.state["tasks"].named(target["task_id"].text)
                                 guard model.state["attention"].items.contains(item),
                                       session.agrees(with: target, on: "role_generation_id", "task_id", "attempt_id"),
-                                      model.state["tasks"].named(target["task_id"].text)["active_attempt"]["id"] == target["attempt_id"]
+                                      task.agrees(with: target, on: "project_id"),
+                                      task["active_attempt"]["id"] == target["attempt_id"]
                                 else { return model.changedSelection() }
-                                model.taskID = target["task_id"].text
+                                model.openOverview(.diagnostics, revision: model.state["revision"].text,
+                                                   project: target["project_id"].text, task: task.id)
+                                guard model.task == task, model.target.isNull else { return }
+                                model.sessionID = session.id
                                 recover()
                             }
                         }
-                    case "task": Button("Open ticket") { model.navigate(.tickets, target: target) }
-                    case "recovery_record": Button("Open recovery record") { model.navigate(.decisions, target: target) }
+                    case "task": Button("Open ticket") { model.openAttention(target, id: item.id) }
+                    case "recovery_record": Button("Open recovery record") { model.openAttention(target, id: item.id) }
                     default: EmptyView()
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
@@ -301,24 +355,81 @@ private struct RestoreHold: View {
     var body: some View {
         if let hold = model.state.restoreHold {
             let prerequisites = hold["prerequisites"].items
-            GroupBox("Work is on hold after a database restore") {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Resolve each affected record first. Only the offline database tools can release the instance hold. Releasing it leaves paused work paused.")
-                    ForEach(prerequisites.indices, id: \.self) { index in
-                        let item = prerequisites[index]
-                        let task = model.state["tasks"].named(item["evidence"]["task_id"].text)
-                        let revision = model.state["revision"].text
-                        Text(verbatim: [task["title"].text, item["state"].words,
-                                        item["message"].recorded ? item["message"].text : item["code"].words]
-                            .filter { !$0.isEmpty }.joined(separator: " · "))
-                        if !task.isNull && item["state"] != "satisfied" && model.target["kind"] != "recovery_record" {
-                            Button("Review task controls") {
-                                model.openOverview(.decisions, revision: revision, project: task["project_id"].text, task: task.id)
-                            }.accessibilityLabel("Review restore hold for \(task["title"].text)")
+            let paused = prerequisites.filter { $0["code"] == "restore.affected_task" }
+            let checks = prerequisites.filter { $0["code"] != "restore.affected_task" }
+            GroupBox("Work is on hold after a restore") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("This restored workspace needs checks before work can start. Restarting won’t clear the hold.")
+                    Text("1. Review interrupted sessions, checks and reservations. Resolve each open record.")
+                    ForEach(checks.indices, id: \.self) { index in
+                        prerequisite(checks[index])
+                    }
+                    Text("2. Open Workspace recovery and check the data folder. Review active work before stopping the service.")
+                    Text("3. With the service stopped, use the offline database tools to verify the restore and release the hold. Paused tickets stay paused.")
+                    DiagnosticDetails("Replace DATA_FOLDER with the verified workspace data folder.",
+                                      "llmrelay database --data-dir \"DATA_FOLDER\" release-hold")
+                    if !paused.isEmpty {
+                        DisclosureGroup("Tickets that will stay paused (\(paused.count))") {
+                            ForEach(paused.indices, id: \.self) { index in
+                                let task = model.state["tasks"].named(paused[index]["evidence"]["task_id"].text)
+                                Text(verbatim: task.isNull ? "Ticket unavailable" : task["title"].text)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
                         }
                     }
+                    Text("To keep this data and switch to a separate empty folder, choose Start fresh in Workspace recovery. Resolve saved requests and turn off Start at Login first.")
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
+        }
+    }
+
+    private func prerequisite(_ item: J) -> some View {
+        let evidence = item["evidence"]
+        let task = model.state["tasks"].named(evidence["task_id"].text)
+        let project = model.state["projects"].named(task["project_id"].text)
+        let revision = model.state["revision"].text
+        let notice = model.state["attention"].items.first { $0.id == "recovery_record:" + evidence.id }
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: [project["display_name"].text, task["title"].text, checkName(item)]
+                .filter { !$0.isEmpty }.joined(separator: " · ")).font(.callout.bold())
+            if evidence["path"].recorded {
+                Text(verbatim: evidence["path"].text).textSelection(.enabled)
+            }
+            if model.target["kind"] != "recovery_record" && item["state"] != "satisfied" {
+                if evidence["kind"] == "recovery", let notice {
+                    let target = notice["target"]
+                    if target["kind"] == "project_setup" ||
+                        (target["kind"] == "recovery_record" && target["recovery_id"] == evidence["id"]
+                            && target["task_id"] == task["id"] && target["attempt_id"] == task["active_attempt"]["id"]) {
+                        Button(target["kind"] == "project_setup" ? "Review project setup" : "Review recovery record") {
+                            model.openAttention(target, id: notice.id)
+                        }.desktopAction(.navigation)
+                    } else {
+                        Text("No current action is available. Check the record in Service before releasing the hold.")
+                    }
+                } else if !task.isNull && !project.isNull {
+                    Button("Review ticket in Decisions") {
+                        model.openOverview(.decisions, revision: revision, project: project.id, task: task.id)
+                    }.desktopAction(.navigation).accessibilityLabel("Review restore hold for \(task["title"].text)")
+                }
+            }
+            DiagnosticDetails(item["code"].text, item["state"].words, item["message"].text, evidence.id)
+        }
+    }
+
+    private func checkName(_ item: J) -> String {
+        switch item["code"].text {
+        case "restore.journal_identity": return "Verify the restore record offline."
+        case "restore.completed_phase": return "Check offline that the restore finished."
+        case "restore.displaced_inventory": return "Check offline for work from the previous workspace."
+        case "restore.boot_identity": return "Check offline whether this Mac needs a restart."
+        case "restore.external_reference": return "Verify this folder is available offline."
+        case "restore.claim_unresolved": return "Check the interrupted reservation."
+        case "restore.freeze_unresolved": return "Check the interrupted snapshot."
+        case "restore.recovery_unresolved": return "Resolve the open recovery record."
+        case "restore.check_unresolved": return "Verify that the check finished."
+        case "restore.session_unresolved": return "Check whether the session stopped."
+        default: return "Review this restore check before proceeding."
         }
     }
 }
@@ -413,7 +524,7 @@ private struct AgentDiagnostics: View {
         let current = rows.map { $0.currentCapability(loaded == stamp ? bindings : [], capabilities: capabilities) }
         let previous = capabilities.filter { item in !current.contains { !$0.isNull && $0.id == item.id } }
         Text("Agent verification").font(.title2.bold())
-        Text("Runtime checks inspect local installations. Use Projects to verify a profile or recover setup. A setup receipt alone cannot authorize task work.")
+        Text("These checks inspect local installations. Use Projects to verify a profile or recover setup. A setup check alone can’t authorize work on a ticket.")
         if loaded != stamp {
             ProgressView("Checking runtime evidence…")
         } else if !error.isEmpty {
@@ -469,7 +580,7 @@ private struct AgentDiagnostics: View {
                         DiagnosticDetails(check["reason"].text, check.id)
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
-                Button("Review checks in Providers") { model.navigate(.providers) }
+                Button("Review checks in Providers") { model.openProviders(.verification) }.desktopAction(.navigation)
             }
         }
     }
@@ -524,6 +635,7 @@ private struct AgentDiagnostics: View {
 private struct RestartRow: Identifiable {
     let candidate: J
     let task: J
+    let project: J
     let session: J
     let action: J
     var id: String { candidate["session_id"].text }
@@ -531,11 +643,18 @@ private struct RestartRow: Identifiable {
     var resumable: Bool { action["kind"] == "exact_resume" && action["operation"] == "restart_resume" }
     var selectionKey: J {
         ["binding": action["binding"], "transcript_epoch": session["transcript_epoch"],
+         "project": project["display_name"], "path": project["repository_path"],
+         "repository": project["repository_identity"], "title": task["title"],
+         "provider": session["provider"], "role": session["role"], "version": session["launch"]["executable_version"],
          "resume_count": session["resume_count"], "updated_at": candidate["updated_at"]]
     }
+    var projectName: String {
+        project["display_name"].recorded ? project["display_name"].text : "Project unavailable"
+    }
     var label: String {
-        let title = task["title"].recorded ? task["title"].text : candidate["task_id"].text
-        return [title, session["role"].words, session["provider"].text, session["launch"]["executable_version"].text].filter { !$0.isEmpty }.joined(separator: " · ")
+        let title = task["title"].recorded ? task["title"].text : "Ticket unavailable"
+        return [projectName, title, session["role"].words, session["provider"].text, session["launch"]["executable_version"].text]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     init(_ candidate: J, state: J) {
@@ -546,6 +665,7 @@ private struct RestartRow: Identifiable {
         self.session = session
         let attempt = task["active_attempt"]
         let project = state["projects"].named(task["project_id"].text)
+        self.project = project
         guard !task.isNull, !project.isNull, !task["archived"].flag, !["done", "cancelled"].contains(task["lifecycle"].text),
               !["resumed", "released_fresh_dispatch", "cancelled"].contains(candidate["state"].text),
               attempt["id"].recorded, attempt["id"] == candidate["attempt_id"],
@@ -579,29 +699,104 @@ private struct RestartRow: Identifiable {
     }
 }
 
+private struct RestartSelection {
+    static let limit = 200
+    let chosen: [RestartRow]
+    let visible: [RestartRow]
+    let hidden: Set<String>
+    let linkUnavailable: Bool
+    let stale: Bool
+    let count: Int
+
+    init(rows: [RestartRow], selection: [String: J], filter: String, linkedSession: String, linkValid: Bool) {
+        let matches = rows.filter { row in
+            guard linkedSession.isEmpty || (linkValid && row.id == linkedSession) else { return false }
+            return filter.isEmpty || row.label.localizedCaseInsensitiveContains(filter)
+                || row.project["repository_path"].text.localizedCaseInsensitiveContains(filter)
+                || row.id.localizedCaseInsensitiveContains(filter)
+        }
+        let selected = rows.filter { selection[$0.id] != nil }
+        count = selection.count
+        chosen = selected
+        visible = matches
+        linkUnavailable = !linkedSession.isEmpty && !linkValid
+        hidden = Set(selection.keys).subtracting(matches.map(\.id))
+        stale = selected.count != selection.count || Set(selected.map(\.id)) != Set(selection.keys)
+            || selected.contains { !$0.resumable || selection[$0.id] != $0.selectionKey }
+    }
+
+    var counts: String { "\(count) selected · \(count - hidden.count) visible · \(hidden.count) hidden" }
+
+    var projects: [String] {
+        let groups = Dictionary(grouping: chosen, by: { $0.project.id })
+        return groups.values.compactMap { rows -> String? in
+            guard let first = rows.first else { return nil }
+            let hiddenCount = rows.filter { hidden.contains($0.id) }.count
+            let path = first.project["repository_path"].text
+            let location = path.isEmpty ? first.project.id : path
+            return "\(first.projectName) · \(rows.count) selected · \(hiddenCount) hidden\n\(location)"
+        }.sorted()
+    }
+}
+
 @MainActor
 private struct RestartPanel: View {
     @ObservedObject var model: DesktopModel
     let refresh: Int
+    @Binding var linkedSession: String
+    let recover: () -> Void
     @State private var previewStamp: [String]?
     @State private var previewNumber = 0
     @State private var selection: [String: J] = [:]
     @State private var receipt: J = .null
+    @State private var receiptLabels: [String: String] = [:]
     @State private var filter = ""
     private var revision: String { model.state["revision"].text }
-    private var stamp: [String] { [revision, String(refresh)] }
-    private var rows: [RestartRow] { model.state["restart_candidates"].items.map { RestartRow($0, state: model.state) } }
+    private var stamp: [String] { model.diagnosticSelection + [revision, String(refresh)] }
+    private var scope: RestartSelection {
+        let rows = model.state["restart_candidates"].items.map { RestartRow($0, state: model.state) }
+        let linked = rows.filter { $0.id == linkedSession }
+        let valid = linkedSession == model.sessionID && linked.count == 1 && linked.allSatisfy { row in
+            !row.task.isNull && !row.project.isNull && row.session.id == linkedSession
+                && (model.taskID.isEmpty || row.task == model.task)
+                && (model.projectID.isEmpty || row.project == model.project)
+                && row.session.agrees(with: row.candidate, on: "task_id", "attempt_id")
+                && row.candidate["attempt_id"] == row.task["active_attempt"]["id"]
+        }
+        return RestartSelection(rows: rows, selection: selection, filter: filter, linkedSession: linkedSession, linkValid: valid)
+    }
 
     var body: some View {
-        Text("Restart and recovery").font(.title2.bold())
-        RestoreHold(model: model)
-        autoResume
+        let scope = self.scope
+        VStack(alignment: .leading, spacing: 10) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Restart").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                    if model.workspaceIndex.restoreHeld {
+                        Text("A restore hold blocks resume. Open Recovery to review the required checks.")
+                        Button("View recovery steps", action: recover).desktopAction(.navigation)
+                    }
+                    autoResume
+                    if !receipt.isNull { outcomes }
+                    restartPreview
+                    Divider()
+                    restartList(scope)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            Divider()
+            reviewSelection(scope)
+        }
+    }
+
+    @ViewBuilder private var restartPreview: some View {
         HStack {
             Button("Preview restart") {
                 previewStamp = stamp
                 previewNumber += 1
-            }
-            Text("Preview does not stop or resume any work.").foregroundColor(.secondary)
+            }.desktopAction(.secondary)
+            Text("Preview won’t stop or resume work. Check active sessions before stopping the service.")
+                .font(.callout).foregroundColor(.secondary)
+            DesktopHelp("Restart checks", "Wait for a confirmed stop before starting the service again. A restart won’t clear recovery or provider holds. Preview checks all projects, regardless of the filter.")
         }
         if let previewStamp {
             if previewStamp == stamp {
@@ -612,37 +807,77 @@ private struct RestartPanel: View {
                 Text("The workspace changed. Preview restart again to see current conditions.")
             }
         }
-        if !receipt.isNull { outcomes }
-        restartList
     }
 
-    @ViewBuilder private var restartList: some View {
-        let all = rows
-        let visible = all.filter { filter.isEmpty || $0.label.localizedCaseInsensitiveContains(filter) || $0.id.contains(filter) }
-        let active = visible.filter(\.current)
-        let earlier = visible.filter { !$0.current }
+    @ViewBuilder private func restartList(_ scope: RestartSelection) -> some View {
+        let active = scope.visible.filter(\.current)
+        let earlier = scope.visible.filter { !$0.current }
         let eligible = active.filter(\.resumable)
-        let chosen = all.filter { selection[$0.id] != nil }
-        let stale = chosen.count != selection.count || chosen.contains { !$0.resumable || selection[$0.id] != $0.selectionKey }
-        Text("Waiting after restart · All projects").font(.headline)
-        TextField("Filter by task, role or session", text: $filter)
-        Text("Each session keeps its original CLI identity. After an upgrade, check compatibility in Providers and review blocked sessions in Decisions.")
-        Text("Choose sessions to resume. One selection requests an immediate check. Multiple selections queue up to four for separate checks. The service lists any it omits.")
+        let additions = eligible.filter { selection[$0.id] == nil }
+        let overLimit = selection.count + additions.count > RestartSelection.limit
         HStack {
-            Button("Select eligible matches") {
-                selection = [:]
-                for row in eligible { selection[row.id] = row.selectionKey }
-            }.disabled(eligible.isEmpty || eligible.count > 200)
-            Button("Clear selection") { selection = [:] }.disabled(selection.isEmpty)
-            Button("Resume selected (\(selection.count))…") { resume(chosen) }
-                .disabled(stale || chosen.isEmpty || chosen.count > 200 || model.pending != nil)
+            Text(linkedSession.isEmpty ? "Sessions across all projects" : "Session opened from Sessions").font(.headline)
+            DesktopHelp("Restart", "A session keeps its original provider and command-line tool. After an upgrade, check compatibility in Providers. A new session requires a separate decision. Filtering keeps all selections.")
+            Spacer()
+            if !linkedSession.isEmpty || !filter.isEmpty {
+                Button("Show all sessions") {
+                    linkedSession = ""
+                    filter = ""
+                }.desktopAction(.navigation)
+            }
         }
-        if stale { Text("The selected sessions changed. Clear the selection and review the current list.") }
-        if eligible.count > 200 { Text("Filter this list or select up to 200 sessions.") }
-        if active.isEmpty { Text("No matching sessions have a restart action.") }
+        if !linkedSession.isEmpty {
+            if scope.linkUnavailable {
+                Text("The linked session changed or is unavailable. Reopen it from Sessions or choose Show all sessions to review the list.")
+            }
+            DiagnosticDetails("Session " + linkedSession)
+        }
+        TextField("Filter by project, folder, ticket, role or session", text: $filter)
+        HStack {
+            Text("\(scope.visible.count) matching · \(eligible.count) eligible to resume")
+            Spacer()
+            Button("Select eligible matches") {
+                for row in additions { selection[row.id] = row.selectionKey }
+            }.desktopAction(.secondary).disabled(additions.isEmpty || overLimit || scope.stale)
+        }
+        if overLimit { Text("Narrow the filter or clear some selections. You can request up to \(RestartSelection.limit) sessions.") }
+        if scope.visible.isEmpty && linkedSession.isEmpty && filter.isEmpty {
+            Text("No restart records yet. Preview restart to check active sessions without stopping work.")
+        } else if scope.visible.isEmpty && !filter.isEmpty {
+            Text("No matches. Change the filter or choose Show all sessions.")
+        }
         ForEach(active) { row in restartRow(row) }
-        DisclosureGroup("Other restart records (\(earlier.count))") {
+        if !linkedSession.isEmpty || active.isEmpty {
             ForEach(earlier) { row in restartRow(row) }
+        } else if !earlier.isEmpty {
+            DisclosureGroup("Other restart records (\(earlier.count))") {
+                ForEach(earlier) { row in restartRow(row) }
+            }
+        }
+    }
+
+    @ViewBuilder private func reviewSelection(_ scope: RestartSelection) -> some View {
+        Text(verbatim: scope.counts).font(.headline)
+        if scope.stale {
+            Text("A selected session changed or disappeared. Clear the selection and review the current list.")
+        } else if !scope.chosen.isEmpty {
+            ScrollView {
+                Text(verbatim: scope.projects.joined(separator: "\n"))
+                    .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+            }.frame(maxHeight: 80)
+        }
+        if !scope.hidden.isEmpty && !scope.stale {
+            Text("Hidden selections are included. Choose Show all sessions to review them.").font(.callout.bold())
+        }
+        Text("Select sessions to resume. One gets an immediate check. For multiple selections, the service queues up to four. Resuming can use provider quota.")
+            .font(.callout)
+        HStack {
+            Button("Clear selection") { selection = [:] }.desktopAction(.secondary).disabled(selection.isEmpty)
+            Spacer()
+            Button("Resume selected (\(scope.count))…") { resume(scope) }
+                .desktopAction(.primary)
+                .disabled(scope.stale || scope.linkUnavailable || scope.chosen.isEmpty
+                          || scope.count > RestartSelection.limit || model.pending != nil)
         }
     }
 
@@ -652,16 +887,23 @@ private struct RestartPanel: View {
            let version = settings["version"].number, version >= 0, version < Int64.max {
             let title = enabled ? "Turn off automatic resume" : "Turn on automatic resume"
             let effect = enabled
-                ? "Stop automatic resume after restart. This does not cancel an existing batch or stop a running agent."
-                : "Allow this instance to resume eligible sessions across all projects after a restart. The service rechecks each session and may start provider work without another prompt."
+                ? "Turn off automatic resume for all projects. Queued requests and running agents can still finish."
+                : "The service may resume eligible sessions now and after future restarts without asking again. This can use provider quota across all projects, regardless of your selection or filter."
             HStack {
-                Text(enabled ? "Automatic resume is on for this instance." : "Automatic resume is off for this instance.")
+                Text(enabled
+                    ? "Automatic resume is on for all projects. Eligible sessions may use provider quota even if nothing is selected here."
+                    : "Automatic resume is off for all projects.")
+                Spacer()
                 Button(title + "…") {
                     guard model.state["instance_settings"] == settings else { return model.changedSelection() }
+                    let projects = model.state["projects"].items.map {
+                        "\($0["display_name"].text) · \($0["repository_path"].text)"
+                    }.sorted().joined(separator: "\n")
+                    let scope = projects.isEmpty ? "Applies to future projects." : "Current projects\n" + projects
                     let command: J = ["kind": "set_auto_resume", "operation_id": .string(UUID().uuidString),
                                       "expected_version": .int(version), "enabled": .bool(!enabled)]
                     model.submit("/api/command", body: command, confirm: title,
-                                 detail: "\(effect)\n\nInstance settings version \(version)", validate: { reply in
+                                 detail: "\(effect)\n\n\(scope)\n\nSettings version \(version)", validate: { reply in
                         let result = reply["result"]
                         let expected: J = enabled ? "auto_resume_disabled" : "auto_resume_enabled"
                         return result["entity_kind"] == "instance_settings" && result["entity_id"] == "local"
@@ -669,7 +911,7 @@ private struct RestartPanel: View {
                     }, onSuccess: { _ in
                         model.showError(enabled ? "Automatic resume is now off." : "Automatic resume is now on.")
                     })
-                }.disabled(model.pending != nil)
+                }.desktopAction(.secondary).disabled(model.pending != nil)
             }
         } else {
             Text("Automatic resume settings are unavailable. Refresh diagnostics.")
@@ -681,30 +923,49 @@ private struct RestartPanel: View {
         let sessions = reply["sessions"].items
         return GroupBox("Restart preview") {
             VStack(alignment: .leading, spacing: 6) {
-                Text(verbatim: snapshot["notice"].text)
-                Text("Observed \(snapshot["captured_at"].localTime) · Process inventory \(snapshot["process_inventory"].words) · Boot identity \(snapshot["boot_identity"].words)")
+                Text("All projects · Checked \(snapshot["captured_at"].localTime). The service checks again before resuming.")
                 if snapshot["draining"].flag || snapshot["dispatch_enabled"] == false {
-                    Text("The service is not accepting new work.")
+                    Text("The service isn’t accepting new work. Wait for the stop to finish or check Workspace recovery.")
                 }
+                if snapshot["process_inventory"] != "satisfied" || snapshot["boot_identity"] != "satisfied" {
+                    Text("The service couldn’t verify all running processes. Check again before restarting.")
+                }
+                DiagnosticDetails(snapshot["notice"].text, "Processes " + snapshot["process_inventory"].words,
+                                  "System startup " + snapshot["boot_identity"].words)
                 if sessions.isEmpty { Text("No recorded sessions.") }
                 ForEach(sessions.indices, id: \.self) { index in
-                    let entry = sessions[index]
-                    let decision = entry["decision"]
-                    let subject = decision["subject"]
-                    let task = model.state["tasks"].named(subject["task_id"].text)
-                    let session = model.state["active_sessions"].named(subject["session_id"].text)
-                    Divider()
-                    Text(verbatim: [task["title"].text, session["role"].words, entry["classification"].words]
-                        .filter { !$0.isEmpty }.joined(separator: " · ")).font(.headline)
-                    Text(verbatim: subject["session_id"].text).font(.caption.monospaced()).textSelection(.enabled)
-                    Text(entry["can_resume_now"].flag ? "Eligible for another check now." :
-                            entry["could_resume_after_confirmed_shutdown"].flag
-                            ? "May resume after confirmed shutdown." : "Cannot resume now.")
-                    Text(verbatim: decision["primary_blocker"]["message"].text)
-                    DiagnosticDetails(subject["attempt_id"].text, decision["reason_code"].words)
+                    previewSession(sessions[index])
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    @ViewBuilder private func previewSession(_ entry: J) -> some View {
+        let decision = entry["decision"]
+        let subject = decision["subject"]
+        let task = model.state["tasks"].named(subject["task_id"].text)
+        let project = model.state["projects"].named(subject["project_id"].text)
+        let session = model.state["active_sessions"].named(subject["session_id"].text)
+        Divider()
+        Text(verbatim: [project["display_name"].text, task["title"].text, session["role"].words, entry["classification"].words]
+            .filter { !$0.isEmpty }.joined(separator: " · ")).font(.headline)
+        if entry["can_resume_now"].flag {
+            Text("Eligible for a new check. Review the restart list before requesting resume.")
+        } else if entry["could_resume_after_confirmed_shutdown"].flag {
+            Text("This session must stop first. Wait for a confirmed shutdown and check again after restart.")
+        } else if decision["reason_code"] == "restart.restore_hold_active" {
+            Text("Open Recovery to check the restored workspace first.")
+        } else {
+            switch entry["classification"].text {
+            case "complete": Text("No restart action is needed.")
+            case "uncertain": Text("The service can’t confirm the last session stopped. Check Recovery and History before continuing.")
+            case "fresh_only": Text("This session can’t resume. Review the ticket in Decisions before starting new work.")
+            case "awaiting_approval": Text("Review the ticket’s approvals and queue status in Decisions.")
+            default: Text("Resume is blocked. Review the ticket in Decisions and check provider compatibility in Providers.")
+            }
+        }
+        DiagnosticDetails(subject["session_id"].text, subject["attempt_id"].text,
+                          decision["reason_code"].text, decision["primary_blocker"]["message"].text)
     }
 
     private func restartRow(_ row: RestartRow) -> some View {
@@ -712,24 +973,60 @@ private struct RestartPanel: View {
             HStack {
                 if row.resumable {
                     Toggle(row.label, isOn: Binding(get: { selection[row.id] != nil }, set: { check in
+                        guard !check || selection.count < RestartSelection.limit else { return }
                         selection[row.id] = check ? row.selectionKey : nil
-                    })).toggleStyle(.checkbox).accessibilityLabel("Resume \(row.label), session \(row.id)")
+                    })).toggleStyle(.checkbox)
+                        .disabled(selection[row.id] == nil && selection.count >= RestartSelection.limit)
+                        .accessibilityLabel("Select \(row.label), session \(row.id)")
                 } else { Text(verbatim: row.label).font(.headline) }
                 Spacer()
                 if row.task["active_attempt"]["id"].recorded && row.task["active_attempt"]["id"] == row.candidate["attempt_id"] {
                     Button("Open Decisions") { openDecisions(row) }
+                        .desktopAction(.navigation)
                         .accessibilityLabel("Open Decisions for \(row.label)")
                 }
             }
-            Text(verbatim: row.id).font(.caption.monospaced()).textSelection(.enabled)
-            Text(verbatim: row.current ? row.action["reason"].text : "No current restart action for this session.")
-            if row.candidate["state"] == "skipped" {
+            Text(verbatim: row.project["repository_path"].text).font(.callout).textSelection(.enabled)
+            if row.resumable {
+                Text("Eligible for another check. Resume continues this session with its original provider.")
+            } else if row.candidate["state"] == "skipped" {
                 Text("Skipped sessions cannot resume. If this record still blocks work, review the stale candidate procedure in Operations.")
+            } else if !row.session["provider_failure_holds"].items.isEmpty {
+                Text("A provider hold blocks resume. Check this session before releasing it.")
+                Button("Review provider hold") { reviewHold(row) }.desktopAction(.navigation)
+                    .accessibilityLabel("Review provider hold for \(row.label)")
+            } else if row.candidate["state"] == "queued_capacity" || row.candidate["state"] == "admitting" {
+                Text("The service is checking or waiting to resume this session. Refresh diagnostics for its latest status.")
+            } else if row.candidate["state"] == "pending_reconciliation" {
+                Text("The service must confirm the previous session stopped. Check Recovery before continuing.")
+            } else if ["resumed", "released_fresh_dispatch", "cancelled"].contains(row.candidate["state"].text) {
+                Text("This record is closed. Check History for the outcome.")
+            } else if row.action["kind"] == "continue_fresh_dispatch" {
+                Text("This session can’t resume. Review a new start in Decisions.")
+            } else if row.action["kind"] == "recover_ownership" {
+                Text("Open Decisions to review the recovery record first.")
+            } else {
+                Text("No resume is available. Preview restart to check current conditions.")
             }
-            DiagnosticDetails(row.candidate["state"].words, row.candidate["reason"].text, row.candidate["updated_at"].localTime,
+            DiagnosticDetails("Session " + row.id, row.action["reason"].text, row.candidate["state"].words,
+                              row.candidate["reason"].text, row.candidate["updated_at"].localTime,
                               row.candidate["attempt_id"].text, row.session["role_generation_id"].text, row.session["transcript_epoch"].text)
             Divider()
         }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func reviewHold(_ row: RestartRow) {
+        guard model.state["restart_candidates"].items.contains(row.candidate),
+              model.state["active_sessions"].named(row.id) == row.session,
+              row.session.agrees(with: row.candidate, on: "task_id", "attempt_id"),
+              model.state["tasks"].named(row.task.id) == row.task,
+              row.task["active_attempt"]["id"] == row.candidate["attempt_id"],
+              row.project.id == row.task["project_id"].text, !row.project.id.isEmpty
+        else { return model.changedSelection() }
+        model.openOverview(.diagnostics, revision: revision, project: row.project.id, task: row.task.id)
+        guard model.task == row.task, model.target.isNull else { return }
+        model.sessionID = row.id
+        recover()
     }
 
     private func openDecisions(_ row: RestartRow) {
@@ -738,33 +1035,53 @@ private struct RestartPanel: View {
               RestartRow(row.candidate, state: model.state).action == row.action else { return model.changedSelection() }
         let recoveryID = row.action["binding"]["recovery_id"]
         if recoveryID.recorded {
-            guard let target = model.state["attention"].items.map({ $0["target"] }).first(where: {
-                $0["kind"] == "recovery_record" && $0["recovery_id"] == recoveryID
-                    && $0.agrees(with: row.candidate, on: "task_id", "attempt_id")
+            guard let notice = model.state["attention"].items.first(where: {
+                let target = $0["target"]
+                return target["kind"] == "recovery_record" && target["recovery_id"] == recoveryID
+                    && target["project_id"] == row.project["id"]
+                    && target.agrees(with: row.candidate, on: "task_id", "attempt_id")
             }) else { return model.changedSelection() }
-            model.navigate(.decisions, target: target)
+            model.openAttention(notice["target"], id: notice.id)
         } else {
             model.openOverview(.decisions, revision: revision, project: row.task["project_id"].text, task: row.task.id)
         }
     }
 
-    private func resume(_ chosen: [RestartRow]) {
+    private func resume(_ reviewed: RestartSelection) {
+        let chosen = reviewed.chosen
         let ids = chosen.map(\.id)
-        guard (1...200).contains(ids.count), Set(ids) == Set(selection.keys), Set(ids).count == ids.count,
+        let currentScope = scope
+        guard !reviewed.stale, !currentScope.stale, !reviewed.linkUnavailable, !currentScope.linkUnavailable,
+              currentScope.hidden == reviewed.hidden,
+              (1...RestartSelection.limit).contains(ids.count), Set(ids) == Set(selection.keys), Set(ids).count == ids.count,
               chosen.allSatisfy({ row in
                   let current = RestartRow(row.candidate, state: model.state)
                   return model.state["restart_candidates"].items.contains(row.candidate)
-                      && current.resumable && current.session == row.session && selection[row.id] == current.selectionKey
+                      && current.resumable && current.session == row.session && current.selectionKey == row.selectionKey
+                      && selection[row.id] == current.selectionKey
               }) else { return model.changedSelection() }
         let body: J = ["kind": "restart_resume", "operation_id": .string(UUID().uuidString),
                        "session_ids": .array(ids.map(J.string))]
-        let targets = chosen.map {
-            "\($0.label)\nTask \($0.task.id) · Attempt \($0.candidate["attempt_id"].text)\nSession \($0.id) · Epoch \($0.session["transcript_epoch"].text)"
+        let targets = chosen.map { row in
+            let visibility = reviewed.hidden.contains(row.id) ? "Hidden by filter" : "Visible"
+            return """
+            \(visibility) · \(row.label)
+            Project \(row.project.id) · Ticket \(row.task.id) · Run \(row.candidate["attempt_id"].text)
+            Session \(row.id) · Epoch \(row.session["transcript_epoch"].text)
+            """
         }
-        let effect = ids.count == 1 ? "Request exact resume now." : "Queue up to four selected sessions for exact resume."
+        let effect = ids.count == 1 ? "Check this session now." : "Queue up to four selected sessions. The service lists any it skips."
+        let detail = """
+        \(reviewed.counts)
+        \(effect) Eligible sessions can resume work and use provider quota.\(reviewed.hidden.isEmpty ? "" : " Hidden selections are included.")
+
+        Affected projects
+        \(reviewed.projects.joined(separator: "\n\n"))
+
+        \(targets.joined(separator: "\n\n"))
+        """
         model.submit("/api/operation", body: body, confirm: "Resume selected sessions",
-                     detail: effect + " Eligible agents can start provider work.\n\n" + targets.joined(separator: "\n\n"),
-                     validate: { reply in
+                     detail: detail, validate: { reply in
             let result = reply["result"]
             let queued = result["queued_ids"].items.map(\.text)
             let omitted = result["omitted_ids"].items.map(\.text)
@@ -788,9 +1105,11 @@ private struct RestartPanel: View {
                 }
             }
         }, onSuccess: { reply in
+            receiptLabels = Dictionary(uniqueKeysWithValues: chosen.map { ($0.id, $0.label) })
             receipt = reply["result"]
             selection = [:]
             previewStamp = nil
+            model.showError("Restart request recorded. Review Last restart request and check Sessions for progress.")
         })
     }
 
@@ -798,19 +1117,56 @@ private struct RestartPanel: View {
         let results = receipt["outcomes"].items
         return GroupBox("Last restart request") {
             VStack(alignment: .leading, spacing: 5) {
-                Text("Queued \(receipt["queued_ids"].items.count) · Omitted \(receipt["omitted_count"].metric). Queued sessions still need admission.")
+                Text("Queued \(receipt["queued_ids"].items.count) · Skipped \(receipt["omitted_count"].metric). The service checks each queued session again before it starts.")
                 ForEach(results.indices, id: \.self) { index in
                     let outcome = results[index]
-                    Text(verbatim: "\(outcome["session_id"].text) · \(outcome["state"].words)").font(.headline)
+                    let label = receiptLabels[outcome["session_id"].text] ?? "Session"
+                    Text(verbatim: "\(label) · \(outcome["state"].words)").font(.headline)
                     if outcome["delivery"] == "uncertain_or_delivered" {
-                        Text("Delivery is uncertain. Refresh and inspect the session before taking further action.")
+                        Text("The session may already have resumed. Check Sessions and History before requesting more work.")
+                    } else if outcome["reason_code"] == "restart.provider_failure_hold" {
+                        Text("Open Recovery to review the provider hold.")
+                    } else if outcome["reason_code"] == "restart.trip_not_ready" {
+                        Text("Review this project’s setup in Projects.")
+                    } else if receipt["omitted_ids"].items.contains(outcome["session_id"]) {
+                        Text("Preview restart and review the current conditions before trying again.")
                     }
-                    Text(verbatim: outcome["reason"].text)
                     if outcome["next_due_at"].recorded { Text("Next check \(outcome["next_due_at"].localTime)") }
+                    DiagnosticDetails(outcome["session_id"].text, outcome["reason"].text)
                 }
                 DiagnosticDetails(receipt["operation_id"].text)
             }.frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+}
+
+private enum ImportFileProblem: LocalizedError {
+    case missing, unreadable, notFile, tooLarge, empty
+
+    var errorDescription: String? {
+        switch self {
+        case .missing: return "File not found. Choose a Markdown file you can open."
+        case .unreadable: return "Can’t read this file. Check access in Finder or choose a readable copy."
+        case .notFile: return "Choose a single Markdown file instead of a folder or device."
+        case .tooLarge: return "This file exceeds 2 MiB. Choose a smaller legacy ticket."
+        case .empty: return "This file is empty. Choose a legacy ticket with its header and sections."
+        }
+    }
+
+    // The service resolves symbolic links before parsing. Bind the preview to that same file.
+    static func resolve(_ path: String) async throws -> String {
+        guard let resolved = realpath(path, nil) else {
+            throw errno == ENOENT || errno == ENOTDIR ? Self.missing : Self.unreadable
+        }
+        defer { free(resolved) }
+        guard let source = String(validatingUTF8: resolved),
+              let attributes = try? FileManager.default.attributesOfItem(atPath: source),
+              let size = attributes[.size] as? NSNumber else { throw Self.unreadable }
+        guard attributes[.type] as? FileAttributeType == .typeRegular else { throw Self.notFile }
+        guard FileManager.default.isReadableFile(atPath: source) else { throw Self.unreadable }
+        guard size.int64Value > 0 else { throw Self.empty }
+        guard size.int64Value <= 2 * 1024 * 1024 else { throw Self.tooLarge }
+        return source
     }
 }
 
@@ -828,63 +1184,137 @@ private struct LegacyImport: View {
     @State private var reading = false
     @State private var error = ""
     @State private var sequence = 0
+    @State private var importedID = ""
     private var project: J { model.project }
     private var version: J { project["version"] }
+    private var pathProblem: String? {
+        if path.isEmpty { return "Choose a file or enter its full path." }
+        if !path.hasPrefix("/") || path.utf8.contains(0) {
+            return "Enter a full file path starting with / or use Choose file."
+        }
+        if version.number == nil { return "Refresh diagnostics to check the destination project." }
+        return nil
+    }
 
     var body: some View {
-        Text("Import a legacy task").font(.title2.bold())
-        if project.isNull {
-            Text("Select a destination project above.")
-        } else {
-            Text(verbatim: "\(project["display_name"].text) · \(project["repository_path"].text)").textSelection(.enabled)
-            Text("Preview a supported task Markdown file up to 2 MiB. Import keeps the original fields, runs and bug history. It does not register a repository or start a workflow.")
+        VStack(alignment: .leading, spacing: 12) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Text("Import a legacy ticket").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                        DesktopHelp("Legacy Markdown", "Choose a UTF-8 file up to 2 MiB. Its name before the extension must match the ticket ID. Keep the original header between --- lines, one title, then Context, Acceptance Criteria, Progress, Validation with Runs and Bugs, Questions / Decisions and Activity in order.")
+                    }
+                    Text("Import keeps the original file, ticket fields, runs and bug history. It won’t start work.")
+                    if project.isNull {
+                        Text("Select a destination project above.")
+                        if model.state["projects"].items.isEmpty {
+                            Button("Add project") { model.addProject() }.desktopAction(.navigation)
+                        }
+                    } else {
+                        Text(verbatim: "Destination · \(project["display_name"].text)\n\(project["repository_path"].text)")
+                            .textSelection(.enabled)
+                    }
+                    sourceField
+                    if let preview {
+                        if matches(preview) {
+                            summary(preview)
+                        } else {
+                            Text("The destination changed. Preview the import again.")
+                        }
+                    }
+                    if !importedID.isEmpty { importedTicket }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            Divider()
             HStack {
-                TextField("Absolute path to the task Markdown file", text: Binding(get: { path }, set: { value in
-                    invalidate()
-                    path = value
-                }))
-                    .onSubmit { requestPreview() }
-                Button("Preview import") { requestPreview() }
-                    .disabled(!path.hasPrefix("/") || reading)
-            }.onDisappear { invalidate() }
-            if reading { ProgressView("Reading the selected source…") }
-            if !error.isEmpty { Text(verbatim: error) }
-            if let preview {
-                if matches(preview) {
-                    summary(preview)
+                Spacer()
+                if let preview, matches(preview) {
+                    Button("Preview again") { requestPreview() }.desktopAction(.secondary)
+                    Button("Import ticket…") { submit(preview) }
+                        .desktopAction(.primary).disabled(model.pending != nil)
                 } else {
-                    Text("The source or destination project changed. Preview the import again.")
+                    Button("Preview import") { requestPreview() }
+                        .desktopAction(.primary).disabled(pathProblem != nil || project.isNull || reading)
                 }
             }
         }
+        .onChange(of: model.projectID) { _ in invalidate() }
+        .onDisappear { invalidate() }
+    }
+
+    @ViewBuilder private var sourceField: some View {
+        HStack {
+            TextField("Full path to the Markdown file", text: Binding(get: { path }, set: { setPath($0) }))
+                .onSubmit { requestPreview() }
+            Button("Choose file…") { chooseFile() }.desktopAction(.secondary)
+        }
+        if reading {
+            ProgressView("Checking the selected file…")
+        } else if let pathProblem, !project.isNull {
+            Text(verbatim: pathProblem).font(.callout)
+        } else if !error.isEmpty {
+            Label(error, systemImage: "exclamationmark.triangle").fixedSize(horizontal: false, vertical: true)
+        } else if preview == nil {
+            Text("Preview reads one Markdown file up to 2 MiB. It won’t import anything.").foregroundColor(.secondary)
+        }
+    }
+
+    private func chooseFile() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose a legacy ticket Markdown file"
+        panel.prompt = "Choose file"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        let identity = model.identity
+        guard panel.runModal() == .OK, let url = panel.url, url.isFileURL,
+              identity == model.identity, model.page == .diagnostics else { return }
+        setPath(url.path)
+    }
+
+    private func setPath(_ value: String) {
+        invalidate()
+        path = value
     }
 
     private func invalidate() {
         sequence += 1
         preview = nil
+        importedID = ""
         error = ""
         reading = false
     }
 
     private func requestPreview() {
-        guard path.hasPrefix("/"), !project.isNull, version.number != nil, !reading else { return }
+        guard pathProblem == nil, !project.isNull, !reading, !model.readOnly, let identity = model.identity else { return }
         invalidate()
         reading = true
-        let submitted = path, destination = project, origin = sequence, identity = model.identity
+        let submitted = path, destination = project, origin = sequence
         Task {
             defer { if sequence == origin { reading = false } }
             guard sequence == origin, model.page == .diagnostics, model.identity == identity else { return }
             do {
+                let source = try await ImportFileProblem.resolve(submitted)
+                guard sequence == origin, model.page == .diagnostics, model.identity == identity,
+                      destination.id == project.id, destination["version"] == version else { throw DesktopError.stale }
                 let request: J = ["kind": "legacy_preview", "source": .string(submitted)]
                 let response = try await model.read("/api/operation", body: request)
                 let result = try await Self.verifiedPreview(response["result"])
+                guard result["source"].text == source else { throw DesktopError.stale }
                 let item = Preview(input: submitted, destination: destination, result: result)
                 guard sequence == origin, model.identity == identity, model.page == .diagnostics, matches(item)
                 else { throw DesktopError.stale }
                 preview = item
             } catch {
-                guard sequence == origin else { return }
-                self.error = "Check the file path and task format, then preview again. " + (error as? DesktopError ?? .stale).localizedDescription
+                guard sequence == origin, model.identity == identity, model.page == .diagnostics else { return }
+                switch error {
+                case let problem as ImportFileProblem: self.error = problem.localizedDescription
+                case DesktopError.refused:
+                    self.error = "The service couldn’t read this legacy ticket. Check file access and the Markdown header. Match the filename to the ticket ID and preview again."
+                case DesktopError.stale, is CancellationError:
+                    self.error = "The file or destination changed. Check both and preview again."
+                default: self.error = (error as? DesktopError ?? .unavailable).localizedDescription
+                }
             }
         }
     }
@@ -905,46 +1335,67 @@ private struct LegacyImport: View {
 
     private func matches(_ item: Preview) -> Bool {
         item.input == path && item.destination.id == project.id && item.destination["version"] == version
+            && item.destination["repository_identity"] == project["repository_identity"]
+            && item.destination["repository_path"] == project["repository_path"]
     }
 
     private func summary(_ item: Preview) -> some View {
-        let result = item.result, destination = item.destination
+        let result = item.result
         let fields = result["frontmatter"]
         return GroupBox("Import preview") {
             VStack(alignment: .leading, spacing: 8) {
                 Text(verbatim: fields["title"].text).font(.headline)
                 Text(verbatim: "Resolved source · " + result["source"].text).textSelection(.enabled)
-                Text("Task \(fields.id) · \(fields["priority"].words) priority · \(fields["status"].words) · \(result["validation_runs"].items.count) runs · \(result["validation_bugs"].items.count) bugs")
-                Text(fields["status"] == "verified" ? "Imports as completed." : "Imports to the backlog.")
+                Text("\(fields["priority"].words) priority · \(fields["status"].words) · \(result["validation_runs"].items.count) runs · \(result["validation_bugs"].items.count) bugs")
+                Text(fields["status"] == "verified" ? "Imports as completed." : "Imports to Drafts.")
                 if fields["attention"] == "waiting_for_input" || ["in_progress", "implemented"].contains(fields["status"].text) {
-                    Text("The imported task will need your input.")
+                    Text("The imported ticket will need your input.")
                 }
+                Text("If the file changes, choose Preview again. If the ticket ID already exists, check the original ticket before importing.")
+                    .font(.callout).foregroundColor(.secondary)
                 DisclosureGroup("Context and acceptance criteria") {
                     Text(verbatim: result["sections"]["Context"].text + "\n\n" + result["sections"]["Acceptance Criteria"].text)
                         .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                 }
-                DiagnosticDetails("Source SHA-256 " + result["source_hash"].text)
-                Button("Import unchanged source…") {
-                    guard matches(item), preview?.result == result
-                    else { return model.changedSelection() }
-                    let body: J = ["kind": "legacy_import", "operation_id": .string(UUID().uuidString),
-                                   "project_id": destination["id"], "expected_project_version": destination["version"],
-                                   "source": result["source"], "expected_source_hash": result["source_hash"]]
-                    let detail = """
-                    Import \(fields["title"].text) (\(fields.id)) into \(destination["display_name"].text).
-                    Project \(destination.id) · Version \(destination["version"].metric)
-                    Source \(result["source"].text)
-                    SHA-256 \(result["source_hash"].text)
-                    """
-                    model.submit("/api/operation", body: body, confirm: "Import unchanged source", detail: detail,
-                                 validate: { reply in
-                        reply["result"]["task_id"] == fields["id"] && reply["result"]["source"] == result["source"]
-                    }, onSuccess: { _ in
-                        invalidate()
-                        model.showError("Import confirmed for \(fields.id). Open Tickets to review it.")
-                    })
-                }.disabled(model.pending != nil)
+                DiagnosticDetails("Ticket " + fields.id, "Source SHA-256 " + result["source_hash"].text)
             }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func submit(_ item: Preview) {
+        let result = item.result, destination = item.destination
+        let fields = result["frontmatter"]
+        guard matches(item), preview?.result == result else { return model.changedSelection() }
+        let body: J = ["kind": "legacy_import", "operation_id": .string(UUID().uuidString),
+                       "project_id": destination["id"], "expected_project_version": destination["version"],
+                       "source": result["source"], "expected_source_hash": result["source_hash"]]
+        let detail = """
+        Import \(fields["title"].text) into \(destination["display_name"].text).
+        \(destination["repository_path"].text)
+        The service keeps the original file and imports its contents and history. No work will start.
+
+        Source \(result["source"].text)
+        Ticket \(fields.id) · Project \(destination.id) · Version \(destination["version"].metric)
+        SHA-256 \(result["source_hash"].text)
+        """
+        model.submit("/api/operation", body: body, confirm: "Import ticket", detail: detail, validate: { reply in
+            reply["result"]["task_id"] == fields["id"] && reply["result"]["source"] == result["source"]
+        }, onSuccess: { _ in
+            invalidate()
+            importedID = fields.id
+            model.showError("Import confirmed. Review the ticket in \(destination["display_name"].text).")
+        })
+    }
+
+    @ViewBuilder private var importedTicket: some View {
+        let ticket = model.state["tasks"].named(importedID)
+        let revision = model.state["revision"].text
+        if !ticket.isNull && ticket["project_id"] == project["id"] {
+            Button("Open imported ticket") {
+                model.openOverview(.tickets, revision: revision, project: ticket["project_id"].text, task: ticket.id)
+            }.desktopAction(.navigation)
+        } else {
+            Text("Import confirmed. Refresh diagnostics to find the ticket in this project.")
         }
     }
 }
@@ -973,26 +1424,33 @@ private struct RecoveryPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(target.isNull ? "Task recovery" : "Selected recovery record").font(.title2.bold())
+                Text(target.isNull ? "Recovery steps" : "Selected recovery record").font(.title2.bold())
+                    .accessibilityAddTraits(.isHeader)
+                DesktopHelp("Recovery", "A restore hold applies to the whole workspace. A provider hold affects a session or role. Restart checks whether a specific session can continue. Reviewing these steps won’t resume work.")
                 Spacer()
-                Button("Refresh recovery") { model.refresh() }
+                Button("Refresh recovery") { model.refresh() }.desktopAction(.secondary).disabled(model.refreshing)
             }
             if !target.isNull && !targetMatches {
-                Text("The recovery item changed or was resolved. Open a current item from the overview.")
+                Text("The recovery item changed or was resolved. Open a current item in Inbox.")
+                Button("Open Inbox") { model.navigate(.inbox) }.desktopAction(.navigation)
             } else {
-                RestoreHold(model: model)
+                if target.isNull {
+                    RestoreHold(model: model)
+                } else if model.workspaceIndex.restoreHeld {
+                    Text("A restore hold also applies. Checking this record won’t release it or resume paused work.")
+                }
                 if task.isNull {
-                    Text("Select a task above to review its records and holds.")
+                    Text("Select a ticket above to review its records and holds. For service issues, open Workspace recovery.")
                 } else {
-                    Text(verbatim: task["title"].text).font(.headline)
+                    Text(verbatim: "\(model.project["display_name"].text) · \(task["title"].text)").font(.headline)
                     HStack {
                         Button("Open Decisions") {
                             if target.isNull { model.navigate(.decisions) }
                             else { model.navigate(.decisions, target: target) }
                         }
                         Button("Open History") { model.navigate(.history) }
-                    }
-                    if records.isEmpty { Text("No open recovery records for this attempt.") }
+                    }.desktopAction(.navigation)
+                    if records.isEmpty { Text("No open recovery records for this run. Check Restart for sessions waiting to resume.") }
                     ForEach(records, id: \.id) { record in
                         RecoveryRecord(model: model, task: task, record: record, target: target)
                             .id([record.id, record["updated_at"].text, task["version"].metric, record["attempt_id"].text])
@@ -1026,7 +1484,7 @@ private struct RecoveryRecord: View {
         case "graceful_stop_deadline": return "Agent did not stop in time"
         case "coordinator_failure": return "Automatic step failed"
         case "rework_materialization": return "Rework preparation interrupted"
-        case "database_restore_claim", "database_restore_freeze": return "Database restore interrupted this task"
+        case "database_restore_claim", "database_restore_freeze": return "A restore interrupted this ticket"
         default: return detail["check_id"].recorded ? "Check recovery" : "Session recovery"
         }
     }
@@ -1063,13 +1521,11 @@ private struct RecoveryRecord: View {
     var body: some View {
         GroupBox(title) {
             VStack(alignment: .leading, spacing: 7) {
-                Text(verbatim: "Record \(record.id) · Attempt \(attempt.id) · Task version \(task["version"].metric)")
-                    .font(.caption.monospaced()).textSelection(.enabled)
                 if record["session_id"].recorded {
-                    Text(verbatim: "\(session["role"].words) · Session \(record["session_id"].text)")
+                    Text(verbatim: [session["provider"].text, session["role"].words, session["status"].words]
+                        .filter { !$0.isEmpty }.joined(separator: " · "))
                 }
-                if detail["check_id"].recorded { Text(verbatim: "Check " + detail["check_id"].text) }
-                DiagnosticDetails(detail["reason"].text, detail["observation"].text, detail["cause"].text,
+                DiagnosticDetails(reviewDetail, detail["reason"].text, detail["observation"].text, detail["cause"].text,
                                   detail["operation"].words, detail["failure_key"].text, record["updated_at"].localTime)
                 if !current {
                     unavailable
@@ -1087,13 +1543,13 @@ private struct RecoveryRecord: View {
     }
 
     private var unavailable: some View {
-        Text("This record has no matching recovery action. Refresh recovery and check the current task controls.")
+        Text("This record has no matching action. Refresh recovery and check the ticket in Decisions.")
     }
 
     private var reviewDetail: String {
         """
-        \(task["title"].text) · Task \(task.id) · Version \(task["version"].metric)
-        Attempt \(attempt.id)
+        \(model.project["display_name"].text) · \(task["title"].text)
+        Ticket \(task.id) · Version \(task["version"].metric) · Run \(attempt.id)
         Record \(record.id)
         """ + (record["session_id"].recorded ? "\nSession " + record["session_id"].text : "")
             + (detail["check_id"].recorded ? "\nCheck " + detail["check_id"].text : "")
@@ -1101,9 +1557,10 @@ private struct RecoveryRecord: View {
 
     private var annotation: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("Describe what you checked. Leave out credentials and private logs. The service verifies the recorded state independently.")
+            Text("Describe what you checked before continuing. Leave out passwords, keys and private logs. The service checks the record too.")
             TextEditor(text: $evidence).frame(height: 65).border(Color.secondary.opacity(0.4))
                 .accessibilityLabel("Recovery evidence for \(record.id)")
+                .protectEdits(model, name: "recovery note", when: !evidence.isEmpty)
             if evidence.utf8.count > 65536 { Text("Shorten your note to 64 KiB or less.") }
         }
     }
@@ -1136,7 +1593,7 @@ private struct RecoveryRecord: View {
             unavailable
         } else {
             Text(verbatim: action["reason"].text)
-            Text("To cancel the task, review its controls in Decisions.")
+            Text("To cancel the ticket, review its controls in Decisions.")
             if let block {
                 Text(verbatim: block)
                 DiagnosticDetails(record["retry_prerequisite"].text, record["retry_blocked_by"].items.map(\.text).joined(separator: "\n"))
@@ -1144,8 +1601,8 @@ private struct RecoveryRecord: View {
             annotation
             Button("Retry failed step…") {
                 resolve("retry_failed_step", title: "Retry failed step", action: action,
-                        effect: "Let the service evaluate this task again. Independent holds remain in effect.")
-            }.disabled(invalidEvidence || block != nil || model.pending != nil)
+                        effect: "Let the service evaluate this ticket again. Other holds stay in place. Eligible work may use provider quota.")
+            }.desktopAction(.primary).disabled(invalidEvidence || block != nil || model.pending != nil)
         }
     }
 
@@ -1176,24 +1633,26 @@ private struct RecoveryRecord: View {
             if retry {
                 Text("Retry preparation of the new workspace or cancel the rework and its parent.")
             } else if restore {
-                Text("Check the interrupted reservation. The instance hold still requires offline release.")
+                Text("Check the interrupted work. The restore hold still needs to be released offline.")
                 DiagnosticDetails(detail["claim_id"].text, detail["freeze_id"].text)
             } else {
                 Text(verbatim: action["reason"].text)
             }
             annotation
-            HStack {
-                let label = retry ? "Retry materialization" : "Check recovery and continue"
+            VStack(alignment: .leading, spacing: 8) {
+                let label = retry ? "Retry workspace preparation" : restore ? "Verify record" : "Check recovery and continue"
                 Button(label + "…") {
                     resolve(retry ? "retry_materialization" : "confirm_quiescent", title: label, action: action,
                             effect: retry ? "Reserve another attempt to prepare the rework files." :
-                                "Verify the recorded state. Eligible work can continue once all holds clear.")
-                }
+                                restore ? "Verify this record. The restore hold stays in place and paused tickets stay paused." :
+                                "Verify the record. Eligible work can continue and use provider quota once all holds clear.")
+                }.desktopAction(.primary)
                 if !restore {
-                    Button("Verify and cancel…", role: .destructive) {
-                        resolve("cancel", title: "Verify and cancel task", action: action,
-                                effect: "Cancel the task and any related rework after the service checks all affected processes.")
-                    }
+                    Divider()
+                    Button("Verify and cancel ticket…", role: .destructive) {
+                        resolve("cancel", title: "Verify and cancel ticket", action: action,
+                                effect: "Cancel the ticket and any related rework after the service checks all affected processes.")
+                    }.desktopAction(.destructive)
                 }
             }.disabled(invalidEvidence || model.pending != nil)
         }
@@ -1212,11 +1671,12 @@ private struct RecoveryRecord: View {
             let outcome: String
             switch reply["result"]["state"].text {
             case "failed_step_released": outcome = "Step released for evaluation. Other holds remain in effect."
-            case "recovery_cancelled": outcome = "The service cancelled the task."
+            case "recovery_cancelled": outcome = "The service cancelled the ticket."
             case "materialization_retry_reserved": outcome = "The service reserved a retry. Check the workspace for the outcome."
             case "recovery_identity_confirmed_more_pending": outcome = "Record verified. Other recovery items remain."
-            default: outcome = "Record verified. Check task controls for the next available action."
+            default: outcome = "Record verified. Check Decisions for the next available action."
             }
+            evidence = ""
             finish(outcome)
         })
     }
@@ -1241,9 +1701,12 @@ private struct RecoveryRecord: View {
         } else {
             Text(verbatim: action["reason"].text)
             Text(verbatim: detail["worktree_path"].text).textSelection(.enabled)
-            HStack {
-                Button("Inspect and retry reservation…") { reserve(action, cancel: false) }
-                Button("Verify and cancel reservation…", role: .destructive) { reserve(action, cancel: true) }
+            VStack(alignment: .leading, spacing: 8) {
+                Button("Inspect and retry reservation…") { reserve(action, cancel: false) }.desktopAction(.primary)
+                Divider()
+                Text("Cancelling ends the ticket. Existing files stay in place.")
+                Button("Cancel ticket and reservation…", role: .destructive) { reserve(action, cancel: true) }
+                    .desktopAction(.destructive)
             }.disabled(model.pending != nil)
         }
     }
@@ -1255,9 +1718,9 @@ private struct RecoveryRecord: View {
         let command: J = ["kind": cancel ? "cancel_workspace_reservation" : "retry_workspace_reservation",
                           "operation_id": .string(UUID().uuidString), "task_id": task["id"], "attempt_id": attempt["id"],
                           "expected_version": task["version"], "workspace_id": detail["workspace_id"]]
-        let effect = cancel ? "Cancel the task and its reservation. Any remaining files stay in place." :
+        let effect = cancel ? "Cancel the ticket and its reservation. Any remaining files stay in place." :
             "Inspect this workspace and retry preparation. Eligible work can continue after recovery."
-        model.submit("/api/command", body: command, confirm: cancel ? "Cancel reservation" : "Retry reservation",
+        model.submit("/api/command", body: command, confirm: cancel ? "Cancel ticket and reservation" : "Retry reservation",
                      detail: "\(effect)\n\n\(reviewDetail)\nWorkspace \(detail["workspace_id"].text)\n\(detail["worktree_path"].text)",
                      validate: { reply in
             let result = reply["result"], info = result["detail"]
@@ -1292,8 +1755,13 @@ private struct RecoveryRecord: View {
             Text("The agent did not stop in time. Force stop may lose unsaved work. The service still checks for exit.")
             Text("Process \(session["process_identity"]["pid"].metric) · \(session["role"].words)")
             HStack {
-                Button("Ask it to stop again…") { stop(retry) }.disabled(!validStop(retry))
-                Button("Force stop this process…", role: .destructive) { stop(force) }.disabled(!validStop(force))
+                if validStop(retry) {
+                    Button("Ask it to stop again…") { stop(retry) }.desktopAction(.primary)
+                }
+                Spacer()
+                if validStop(force) {
+                    Button("Force stop this process…", role: .destructive) { stop(force) }.desktopAction(.destructive)
+                }
             }.disabled(model.pending != nil)
         } else { unavailable }
     }
@@ -1337,7 +1805,7 @@ private struct ProviderFailures: View {
     @ObservedObject var model: DesktopModel
 
     private var sessions: [J] {
-        model.state["active_sessions"].items.filter { session in
+        let affected = model.state["active_sessions"].items.filter { session in
             let selected = !model.task.isNull && session["task_id"].text == model.taskID
             let setup = !model.project.isNull && session["setup_operation_id"].recorded
                 && session["setup_operation_id"] == model.project["trip"]["setup_operation_id"]
@@ -1345,6 +1813,7 @@ private struct ProviderFailures: View {
                 || !session["failed_session_stop"].isNull || !session["failure_stop_pause"].isNull
                 || (session["status"] == "running" && !session["native_turn"]["failure"].isNull))
         }
+        return affected.filter { $0.id == model.sessionID } + affected.filter { $0.id != model.sessionID }
     }
 
     var body: some View {
@@ -1352,16 +1821,18 @@ private struct ProviderFailures: View {
             GroupBox("Provider recovery") {
                 VStack(alignment: .leading, spacing: 7) {
                     Text(verbatim: "\(session["provider"].text) · \(session["role"].words) · \(session["launch"]["model"].text) · \(session["status"].words)").font(.headline)
-                    Text(verbatim: "Session \(session.id) · Attempt \(session["attempt_id"].text)").textSelection(.enabled)
+                    if session.id == model.sessionID { Text("Selected session").font(.callout.bold()) }
+                    DiagnosticDetails("Session \(session.id)", "Run \(session["attempt_id"].text)")
                     if session["setup_operation_id"].recorded {
                         Text("Project setup · \(model.project["display_name"].text)")
-                        Button("Open project setup") { model.navigate(.projects) }
+                        Button("Open project setup") { model.navigate(.projects) }.desktopAction(.navigation)
                     } else {
                         Button("Open session") {
                             guard sessions.contains(session) else { return model.changedSelection() }
-                            model.sessionID = session.id
                             model.navigate(.sessions)
-                        }
+                            guard model.page == .sessions else { return }
+                            model.sessionID = session.id
+                        }.desktopAction(.navigation)
                     }
                     failedStop(session)
                     ForEach(session["provider_failure_holds"].items, id: \.id) { hold in
@@ -1382,13 +1853,18 @@ private struct ProviderFailures: View {
         }
         if !pause.isNull {
             switch pause["state"].text {
-            case "finished": Text("The task is paused. Review Decisions before continuing.")
+            case "finished": Text("The ticket is paused. Review Decisions before continuing.")
             case "recovery_required": Text("The stop still needs a recovery check. Automatic progress stays paused.")
             default: Text("Waiting for the failed session to exit. Other agents may finish their current work.")
             }
         } else if !session["failed_session_stop"].isNull {
-            Button("Stop failed session and pause task…", role: .destructive) { stop(session) }
+            Text("Stopping this session pauses the ticket. Other agents may finish their current work.")
+            Button("Stop failed session and pause ticket…", role: .destructive) { stop(session) }
+                .desktopAction(.destructive)
                 .disabled(model.pending != nil || !canStop(session))
+            if !canStop(session) {
+                Text("The service can’t verify this session for stopping. Refresh recovery and check its current status.")
+            }
         }
     }
 
@@ -1418,12 +1894,13 @@ private struct ProviderFailures: View {
         command["kind"] = "stop_failed_session"
         command["operation_id"] = .string(UUID().uuidString)
         let detail = """
-        Stop only this failed session. Other agents may finish their current work. Task advancement stays paused until you continue. Any provider hold remains.
-        Task \(session["task_id"].text) · Version \(version) · Attempt \(session["attempt_id"].text)
+        Stop only this failed session. Other agents may finish their current work. The ticket stays paused until you continue. Any provider hold remains.
+        \(model.project["display_name"].text) · \(model.task["title"].text)
+        Ticket \(session["task_id"].text) · Version \(version) · Run \(session["attempt_id"].text)
         \(session["role"].words) · Session \(session.id) · Generation \(session["role_generation_id"].text)
         Epoch \(session["transcript_epoch"].text) · PID \(session["process_identity"]["pid"].metric)
         """
-        model.submit("/api/command", body: command, confirm: "Stop failed session and pause task", detail: detail,
+        model.submit("/api/command", body: command, confirm: "Stop failed session and pause ticket", detail: detail,
                      validate: { reply in
             let result = reply["result"]
             return result["entity_kind"] == "session" && result["entity_id"] == session["id"]
@@ -1432,7 +1909,7 @@ private struct ProviderFailures: View {
         }, onSuccess: { reply in
             model.showError(reply["result"]["state"] == "stop_recovery_required"
                 ? "Pause reserved. Stop delivery is unconfirmed. Refresh recovery to check the exit."
-                : "Stop requested. The task stays paused. Refresh recovery to check the exit.")
+                : "Stop requested. The ticket stays paused. Refresh recovery to check the exit.")
         })
     }
 
@@ -1443,14 +1920,13 @@ private struct ProviderFailures: View {
             Text(verbatim: hold["remedy"].text)
             if hold["expires_at"].recorded {
                 Text("LLMRelay cooldown until \(hold["expires_at"].localTime). The provider's reset time may differ.")
-            } else {
-                Text("This role needs your attention. Releasing the hold does not send input or restart the agent.")
             }
-            Text(verbatim: "Hold " + hold.id).font(.caption.monospaced()).textSelection(.enabled)
-            DiagnosticDetails(hold["created_at"].localTime, hold["attribution"].words, hold["source"].words,
+            Text("Releasing this hold won’t restart the agent. Previously approved work may continue later and use provider quota.")
+            DiagnosticDetails("Hold " + hold.id, hold["created_at"].localTime, hold["attribution"].words, hold["source"].words,
                               hold["failure_hook_event_id"].text, hold["history_observation_id"].text,
                               hold["role_generation_id"].text, hold["transcript_epoch"].text)
             Button("Release provider hold…") { release(hold, session: session) }
+                .desktopAction(.primary)
                 .disabled(model.pending != nil || !canRelease(hold, session: session))
                 .accessibilityLabel("Release provider hold \(hold.id)")
             if !canRelease(hold, session: session) {
@@ -1478,9 +1954,9 @@ private struct ProviderFailures: View {
                           "task_id": hold["task_id"], "attempt_id": hold["attempt_id"], "session_id": hold["session_id"],
                           "hold_id": hold["id"], "expected_task_version": hold["task_version"]]
         let detail = """
-        Remove this provider restriction. Already authorized work can continue later. This does not restart the agent, send it anything or discard existing changes.
-        \(session["provider"].text) · \(session["role"].words)
-        Task \(hold["task_id"].text) · Version \(hold["task_version"].metric) · Attempt \(hold["attempt_id"].text)
+        Remove this provider restriction. Approved work can continue later and use provider quota. This won’t restart the agent, send it anything or discard existing changes.
+        \(model.project["display_name"].text) · \(session["provider"].text) · \(session["role"].words)
+        Ticket \(hold["task_id"].text) · Version \(hold["task_version"].metric) · Run \(hold["attempt_id"].text)
         Session \(session.id) · Hold \(hold.id)
         """
         model.submit("/api/command", body: command, confirm: "Release provider hold", detail: detail, onSuccess: { reply in
@@ -1567,7 +2043,7 @@ private struct ReplanPanel: View {
                     Text(missingChecks ? "The reviewed candidate has no required check. Configure a check in Projects if necessary." :
                             "The latest review ended this attempt without approval.")
                     Text(verbatim: review["feedback"].text).textSelection(.enabled)
-                    Text("A new attempt starts from this candidate once the previous agents have stopped. It needs a new plan, checks and approvals.")
+                    Text("A new run starts from the reviewed changes once the previous agents stop. It needs a new plan, checks and approvals and may use provider quota.")
                     DiagnosticDetails("Review " + review.id, "Candidate " + review["candidate_hash"].text,
                                       "Snapshot " + snapshot.id, missingChecks ? "" : "Result " + report.id)
                     if !matches {
@@ -1577,8 +2053,13 @@ private struct ReplanPanel: View {
                     } else {
                         let reviewedReport = report
                         TextField("Reason for a new plan", text: $reason)
+                            .protectEdits(model, name: "planning note", when: !reason.isEmpty)
+                        if reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text("Enter a reason before requesting a new plan.").font(.callout)
+                        }
                         if reason.utf8.count > 4096 { Text("Shorten the reason to 4 KiB or less.") }
                         Button("Request a new plan…") { submit(review: review, snapshot: snapshot, report: reviewedReport) }
+                            .desktopAction(.primary)
                             .disabled(reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                       || reason.utf8.count > 4096 || model.pending != nil)
                     }
@@ -1604,9 +2085,9 @@ private struct ReplanPanel: View {
             command["snapshot_id"] = snapshot["id"]
         }
         let detail = """
-        Stage a linked planning attempt and stop the previous roles. The source candidate stays unaccepted. No approval carries over.
-        \(task["title"].text) · Task \(task.id) · Version \(version)
-        Attempt \(attempt.id) · Review \(review.id)
+        Request a new plan and stop the previous agents. The changes stay unaccepted. No approval carries over. Planning may use provider quota.
+        \(model.project["display_name"].text) · \(task["title"].text) · Ticket \(task.id) · Version \(version)
+        Run \(attempt.id) · Review \(review.id)
         Candidate \(review["candidate_hash"].text)
         Snapshot \(snapshot.id)\(missing ? "" : " · Result " + report.id)
 
@@ -1629,9 +2110,10 @@ private struct ReplanPanel: View {
                 && verdict["verdict"] == review["verdict"] && verdict["role_result_id"].recorded
                 && (missing || verdict["role_result_id"] == report["id"])
         }, onSuccess: { reply in
+            if reply["result"]["state"] != "knowledge_hold" { self.reason = "" }
             model.showError(reply["result"]["state"] == "knowledge_hold"
-                ? "The new attempt is on hold. Review the knowledge selection in Automation."
-                : "Planning attempt staged. Workspace preparation waits for the previous roles to stop.")
+                ? "The new run is on hold. Review the knowledge selection in Automation."
+                : "Planning requested. Check Sessions for the previous agents to stop.")
         })
     }
 }

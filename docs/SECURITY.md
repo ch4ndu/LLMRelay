@@ -4,6 +4,19 @@
 
 This guide describes the implemented native CLI permission boundaries. Setup and ordinary runtime proof remain separate; see [project setup](PROJECT_SETUP.md).
 
+## Local drafts on this Mac
+
+Unfinished ticket, setup and check-suite forms can contain private project
+text. The Mac app saves them in a private folder under
+`~/Library/Application Support/LLMRelayMenu/<instance key>/forms.json`.
+This file is separate from the service database and saved requests. Local
+drafts use file permissions for protection. Keep credentials out of these
+forms. Saving a form grants no permission and starts no agent.
+
+A confirmed save removes the matching local draft. If the service response
+is missing, check the request status before creating another ticket.
+Switching to an empty workspace leaves the original drafts in place.
+
 ## What you are allowing
 
 LLMRelay supervises coding tools that run on your own machine. To do that, it

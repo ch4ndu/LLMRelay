@@ -21,8 +21,8 @@ use std::collections::HashSet;
 mod history_reads;
 
 pub(crate) use history_reads::{
-    comparison_observed_usage, history_cursor, history_read_position, usage_date,
-    usage_workflow_family,
+    comparison_observed_usage, history_cursor, history_read_position, usage_workflow_family,
+    HistoryDateRange,
 };
 pub use history_reads::{historical_source, history_search, task_activity, usage_comparisons};
 

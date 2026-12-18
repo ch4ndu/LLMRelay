@@ -17,6 +17,7 @@ struct Inbox: View {
                     .contains { $0.localizedCaseInsensitiveContains(query) })
         }
         let selected = model.workspaceTickets.first { $0.id == model.taskID }
+        let showSelection = tickets.contains { $0.id == model.taskID }
         HSplitView {
             VStack(spacing: 0) {
                 header
@@ -45,7 +46,7 @@ struct Inbox: View {
                                 }
                             }
                             if tickets.isEmpty && notices.isEmpty {
-                                Text(query.isEmpty ? "No tickets here yet." : "No matches.")
+                                Text(query.isEmpty ? "No tickets or notices here." : "No matches. Clear search to see all items.")
                                     .foregroundColor(.secondary).padding(.vertical, 22)
                             }
                         }.padding(.horizontal, 10).padding(.bottom, 16)
@@ -56,10 +57,13 @@ struct Inbox: View {
             }
             .frame(minWidth: 230, idealWidth: 296, maxWidth: 322, maxHeight: .infinity)
             .background(Color(nsColor: .windowBackgroundColor))
-            Group {
+            ZStack {
                 if let selected {
                     InboxDetail(model: model, ticket: selected).id(selected.id)
-                } else {
+                        .opacity(showSelection ? 1 : 0)
+                        .disabled(!showSelection).accessibilityHidden(!showSelection)
+                }
+                if !showSelection {
                     placeholder(query: query, hasRows: !tickets.isEmpty || !notices.isEmpty)
                 }
             }
@@ -76,11 +80,6 @@ struct Inbox: View {
             HStack {
                 Text("Inbox").font(.title2.bold())
                 Spacer()
-                Button { model.newTicket() } label: {
-                    Image(systemName: "square.and.pencil").font(.title3)
-                }
-                .buttonStyle(.plain).help("New ticket").accessibilityLabel("New ticket")
-                .disabled(model.state["projects"].items.isEmpty)
             }.frame(height: 30)
             HStack(spacing: 7) {
                 Image(systemName: "magnifyingglass")
@@ -90,7 +89,7 @@ struct Inbox: View {
                     Text("⌘F").font(.caption)
                 } else {
                     Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.plain).accessibilityLabel("Clear search")
+                        .buttonStyle(.plain).desktopIcon("Clear search")
                 }
             }
             .foregroundColor(.secondary).padding(8)
@@ -116,7 +115,10 @@ struct Inbox: View {
 
     private func placeholder(query: String, hasRows: Bool) -> some View {
         VStack(spacing: 14) {
-            if !query.isEmpty {
+            if model.state.isNull || model.readOnly {
+                Text("Inbox is offline").font(.title2.bold())
+                Text("Check the service in Overview, then refresh to see current tickets.")
+            } else if !query.isEmpty {
                 Image(systemName: "magnifyingglass").font(.largeTitle)
                 Text(hasRows ? "Choose a search result" : "No matches").font(.title2.bold())
                 Button("Clear search") { search = "" }
@@ -124,12 +126,14 @@ struct Inbox: View {
                 Image(systemName: "folder.badge.plus").font(.system(size: 40)).foregroundColor(.accentColor)
                 Text("Add your first project").font(.title.bold())
                 Text("Choose a local Git repository to get started.").foregroundColor(.secondary)
-                Button("Add project…") { model.navigate(.projects) }.buttonStyle(.borderedProminent)
-                Button("Inspect installed providers") { model.navigate(.providers) }.buttonStyle(.link)
+                Button("Add project…") { model.addProject() }.desktopAction(.primary)
+                Button("Review providers") { model.openProviders(.overview) }.desktopAction(.navigation)
             } else {
                 Image(systemName: "tray").font(.largeTitle).foregroundColor(.secondary)
-                Text(hasRows ? "Select an item to review" : "Create your first ticket").font(.title2.bold())
-                Button("New ticket") { model.newTicket() }.buttonStyle(.borderedProminent)
+                Text(hasRows ? "Select an item to review" : "No tickets here yet").font(.title2.bold())
+                if !hasRows {
+                    Text("Choose New ticket in the sidebar to describe the work.").foregroundColor(.secondary)
+                }
             }
         }.padding(20)
     }
@@ -169,14 +173,62 @@ private struct InboxNotice: View {
     let item: J
     let revision: String
 
+    private var currentSetup: J? {
+        let target = item["target"]
+        guard target["kind"] == "project_setup", !target["setup_operation_id"].text.isEmpty,
+              model.state["projects"].items.contains(where: {
+                  $0["id"] == target["project_id"] && $0["trip"]["setup_operation_id"] == target["setup_operation_id"]
+              }) else { return nil }
+        let matches = model.state["trip_setups"].items.filter {
+            $0["project_id"] == target["project_id"] && $0["setup_operation_id"] == target["setup_operation_id"]
+        }
+        return matches.count == 1 ? matches.first : nil
+    }
+
+    private func setupSessions(_ setup: J?) -> [J] {
+        guard let setup else { return [] }
+        return model.state["active_sessions"].items.filter {
+            $0["setup_operation_id"] == setup["setup_operation_id"] && $0["status"] == "running"
+        }
+    }
+
     var body: some View {
+        let target = item["target"]
+        let setup = currentSetup
+        let sessions = setupSessions(setup)
+        let preparing = setup?["state"] == "discovery" && sessions.isEmpty
+        let paused = preparing && setup?["can_cancel_preparation"] == true && setup?["discovery_attempt_id"].text.isEmpty == false
+        let action = preparing ? (paused ? "Review and start…" : "Review setup") : item["action"]["label"].text
         VStack(alignment: .leading, spacing: 6) {
-            Text(verbatim: item["title"].text).font(.headline)
-            Text(verbatim: item["reason"].text).font(.callout).textSelection(.enabled)
-            if !item["target"].isNull {
-                Button(item["action"]["label"].text) {
-                    model.openOverviewAttention(desktopDigest(item.id), revision: revision)
+            if preparing {
+                let project = model.state["projects"].items.first { $0["id"] == target["project_id"] }
+                Text(verbatim: project?["display_name"].text ?? "").font(.headline)
+                Text(paused ? "Setup is paused. The manager hasn’t started." : "Review setup before continuing.")
+                if paused {
+                    Text("Starting lets the manager read this project and use account quota. You can also cancel preparation.")
+                        .font(.callout)
                 }
+            } else {
+                Text(verbatim: item["title"].text).font(.headline)
+                Text(verbatim: item["reason"].text).font(.callout).textSelection(.enabled)
+            }
+            ForEach(sessions, id: \.id) { session in
+                if !session["native_prompt"].isNull && !session["native_prompt"]["dismissed"].flag {
+                    Text(session["provider"] == "agy" ? "Waiting for you in Antigravity" : "Check the agent’s terminal.")
+                    Button("Open \(desktopWords(session["role"].text)) session · \(String(session.id.suffix(8)))") {
+                        model.openOverview(.sessions, revision: revision, project: target["project_id"].text,
+                                           session: session.id)
+                    }.desktopAction(.navigation)
+                }
+            }
+            if !target.isNull {
+                Button(action) {
+                    guard revision == model.state["revision"].text else {
+                        model.showError(DesktopError.stale.localizedDescription)
+                        return
+                    }
+                    model.openAttention(target, id: item.id)
+                }.desktopAction(.navigation)
             }
             ForEach(item["held_tasks"].items, id: \.heldTaskID) { held in
                 let task = model.state["tasks"].items.first { $0.id == held.heldTaskID }
@@ -186,8 +238,9 @@ private struct InboxNotice: View {
                     model.navigate(.tickets, target: target)
                 }
             }
-            if !item["details"].text.isEmpty {
-                DisclosureGroup("Technical details") {
+            if !item["details"].text.isEmpty || (preparing && !paused) {
+                DisclosureGroup("Details") {
+                    if preparing && !paused { Text(verbatim: item["reason"].text).textSelection(.enabled) }
                     Text(verbatim: item["details"].text).font(.caption.monospaced()).textSelection(.enabled)
                 }
             }
