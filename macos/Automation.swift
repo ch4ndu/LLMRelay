@@ -2058,7 +2058,7 @@ private struct Recipes: View {
     var body: some View {
         Text("Ticket recipes").font(.title2.bold())
         Text("Create a draft ticket from one recipe version. Review and queue it separately in Tickets.")
-        if scope.project["queue_paused"].flag { Text("Project pickup is paused. You can still create drafts.") }
+        if scope.project["queue_paused"].flag { Text("Automatic start is off. You can still create drafts.") }
         if let base = editing {
             RecipeEditor(scope: scope, base: base, discard: discard) { editing = nil }
         } else { list }
@@ -2561,7 +2561,7 @@ private struct DraftSchedules: View {
     var body: some View {
         Text("Draft schedules").font(.title2.bold())
         Text("Schedules create draft tickets only. Queue each ticket yourself. Keep the service running. It skips missed times.")
-        if scope.project["queue_paused"].flag { Text("Project pickup is paused. Enabled schedules can still create drafts.") }
+        if scope.project["queue_paused"].flag { Text("Automatic start is off. Enabled schedules can still create drafts.") }
         if let base = editing {
             ScheduleEditor(scope: scope, base: base, discard: discard) { editing = nil }
         } else { list }

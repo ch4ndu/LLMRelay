@@ -1013,6 +1013,13 @@ impl Supervisor {
         if anchor_path.exists() {
             bail!("Conversation launch anchor already exists; this generation cannot be replayed.")
         }
+        crate::providers::require_unchanged_artifact(
+            &self.store.compatibility_bundles,
+            Provider::Codex,
+            &prepared.identity.executable_version,
+            &prepared.identity.executable,
+            "conversation",
+        )?;
         self.store
             .mark_session_spawning(session, generation, &boot)?;
         // Use the same app-owned group wrapper as PTY launches, with pipes.
@@ -2099,6 +2106,7 @@ impl Supervisor {
                 .map_err(SpawnFailure::proven)?;
             let role = crate::providers::agy_launch::prepare(
                 launch,
+                &self.store.compatibility_bundles,
                 root,
                 session_id,
                 transcript_epoch,
@@ -2160,6 +2168,16 @@ impl Supervisor {
         let spawn_baseline = self
             .process_inventory()
             .map_err(SpawnFailure::inventory_unavailable)?;
+        if matches!(owner, SessionOwner::RoleGeneration(_)) {
+            crate::providers::require_session_profile(
+                &*self.store.lock().map_err(SpawnFailure::proven)?,
+                &self.store.compatibility_bundles,
+                session_id,
+                transcript_epoch,
+                launch.provider,
+            )
+            .map_err(SpawnFailure::proven)?;
+        }
         let mut startup_capture = StartupCapture::new(
             pair.master.as_ref(),
             transcript.clone(),
@@ -5432,6 +5450,8 @@ fn executable_fingerprint(path: &std::path::Path) -> Result<ExecutableFingerprin
         bytes: metadata.size(),
         modified_seconds: metadata.mtime(),
         modified_nanos: metadata.mtime_nsec(),
+        sha256: None,
+        helper_sha256: Default::default(),
     })
 }
 
@@ -6401,6 +6421,8 @@ exit 23
             bytes: 3,
             modified_seconds: 4,
             modified_nanos: 5,
+            sha256: None,
+            helper_sha256: Default::default(),
         }
     }
 

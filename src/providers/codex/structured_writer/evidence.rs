@@ -15,10 +15,17 @@ pub(crate) fn verify_runtime(
     report: &RoleResultReport,
     workspace: &Path,
 ) -> Result<()> {
-    ensure!(
-        crate::providers::codex::is_structured_version(version),
-        "Unknown Codex probe version"
-    );
+    if !crate::providers::codex::is_structured_version(version) {
+        let binding: String = db.query_row(
+            "SELECT json_extract(launch_config_json,'$.compatibility') FROM sessions WHERE id=?1",
+            [session],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            crate::providers::codex::mapped_trip_profile(&binding, version, &role.to_string()),
+            "Unknown Codex probe version"
+        );
+    }
     let retained = role != RoleKind::FinalReviewer;
     // Recovery anchors identify the wrapper. The bridge sends hooks and its own
     // identity survives a resume in the previous epoch's execution boundary.

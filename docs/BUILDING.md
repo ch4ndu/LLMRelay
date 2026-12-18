@@ -241,10 +241,11 @@ checks do not establish installed launchd behavior, login startup, notification
 delivery or cmux endpoint access; those require separate runtime acceptance.
 Local packaging does not grant release or publication authority.
 
-Provider compatibility manifests under `resources/provider-compatibility/` are
-compiled into the executable. Changing them requires a rebuild; there is no runtime
-manifest installation or remote refresh step. Fixture checks validate contract
-handling but do not qualify a native provider profile.
+LLMRelay compiles provider profiles and public verification keys from
+`resources/provider-compatibility/`. New launch behavior or a key change
+requires a rebuild. A [signed compatibility update](PROVIDER_COMPATIBILITY.md)
+can enable a reviewed CLI build for a feature the app already understands.
+Fixture checks alone cannot qualify a native provider profile.
 
 ## Matched local clients
 
@@ -264,8 +265,10 @@ Run `python3 scripts/claude_writer.py --version 2.1.351 --preflight` to check
 the exact installed Claude Code version, cmux connection, host build and
 test tools. This accepts any stable X.Y.Z version and makes no model call.
 It does not test sign-in or authorize a writer. Trust, paid and saved evidence
-checks support 2.1.346, 2.1.347 and 2.1.351. The diagnostic defaults to
+checks support 2.1.346, 2.1.347, 2.1.351 and 2.1.352. The diagnostic defaults to
 2.1.346. Specify the exact version for every step, including offline checks.
+If cmux puts a launcher first in PATH, pass `--candidate ~/.local/bin/claude`
+for preflight, trust and paid runs. Both turns must use the same executable.
 
 With authorization for one paid initial turn and one retained resume, run
 `python3 scripts/claude_writer.py --version 2.1.351 --run-paid`. It repeats

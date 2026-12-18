@@ -11,6 +11,10 @@ private extension J {
     var roleKey: String { self["role"].text }
     var stopped: Bool { self["status"] == "exited" && self["process_group_quiescent"].recordedTrue }
     var acceptsTerminalInput: Bool { self["terminal_input_supported"].flag }
+    var permissionDeliveryPending: Bool {
+        !self["actionable"].flag && self["native_resolution"].isNull &&
+            ["not_reserved", "reserved", "unknown", "deny_required"].contains(self["delivery_state"].text)
+    }
 
     func isNext(after value: J) -> Bool {
         guard let before = value.number, before >= 0, before < Int64.max else { return false }
@@ -274,9 +278,19 @@ private struct SessionBrowser: View {
                   scope.sessionID.isEmpty || request["session_id"].text == scope.sessionID else { return false }
             let target = scope.target
             return target["kind"] != "permission_request" || (request["id"] == target["request_id"]
-                && request["revision"] == target["request_revision"] && request["attempt_id"] == target["attempt_id"]
+                && (!request["actionable"].flag || request["revision"] == target["request_revision"])
+                && request["attempt_id"] == target["attempt_id"]
                 && request["session_id"] == target["session_id"] && request["task_id"] == target["task_id"]
-                && request["project_id"] == target["project_id"] && request["actionable"].flag)
+                && request["project_id"] == target["project_id"])
+        }
+    }
+
+    @ViewBuilder private func receipts(_ rows: [J], focused: Bool) -> some View {
+        let answered = rows.filter { !$0["actionable"].flag }
+        let latest = scope.sessionID.isEmpty ? nil : answered.first?.id
+        let visible = answered.filter { focused || $0.permissionDeliveryPending || $0.id == latest }
+        ForEach(visible, id: \.id) { request in
+            PermissionCard(scope: scope, request: request, openedSession: inbox || focused || scope.sessionID.isEmpty ? { inbox = false } : nil)
         }
     }
 
@@ -343,6 +357,7 @@ private struct SessionBrowser: View {
                         Text(verbatim: item["title"].text).font(.headline).accessibilityAddTraits(.isHeader)
                         Text(verbatim: item["reason"].text).fixedSize(horizontal: false, vertical: true)
                     }
+                    receipts(requests, focused: focused)
                     if focused || inbox {
                         PermissionInbox(scope: scope, requests: requests, checks: checks, focused: focused) {
                             inbox = false
@@ -553,6 +568,11 @@ private struct SessionDetail: View {
     private var session: J { agent.session }
     private var running: Bool { session["status"] == "running" }
     private var pending: [J] { requests.filter { $0["actionable"].flag && $0["session_id"] == session["id"] } }
+    private var awaitingDelivery: Bool {
+        session["native_prompt"]["kind"] == "permission_prompt" && requests.contains {
+            $0.permissionDeliveryPending && $0.belongsTo(session) && $0["native_session_id"] == session["native_session_id"]
+        }
+    }
     private var latestAttempt: Bool {
         !agent.isSetup && !agent.task.isNull && agent.task["active_attempt"]["id"] == session["attempt_id"]
     }
@@ -582,13 +602,17 @@ private struct SessionDetail: View {
                 }
                 let prompt = session["native_prompt"]
                 if running && !prompt.isNull && (pending.isEmpty || prompt["kind"] != "permission_prompt") {
-                    promptNotice(prompt)
+                    if awaitingDelivery {
+                        Text("A terminal question is also visible. An earlier answer is unconfirmed. Check saved output first and don’t repeat an earlier decision.")
+                    } else {
+                        promptNotice(prompt)
+                    }
                 }
                 SessionFailures(scope: scope, agent: agent)
                 restartNotice
                 ForEach(recoveryRecords, id: \.id) { record in recoveryRow(record) }
                 if running || session["provider"] == "agy" {
-                    SessionAccess(scope: scope, agent: agent, reviewingPermission: !pending.isEmpty)
+                    SessionAccess(scope: scope, agent: agent, reviewingPermission: !pending.isEmpty || awaitingDelivery)
                 } else if session["status"] == "exited" {
                     Text("This session ended. Check the saved output before deciding whether to resume. Resuming can use account quota.")
                 } else if session["status"] == "recovery_required" {
@@ -717,10 +741,11 @@ private struct SessionDetail: View {
         } else if dismissed {
             Text("Notice dismissed. The provider may still be waiting for an answer.")
         } else {
-            Text(verbatim: "Waiting for you in " + agent.providerName).font(.headline)
+            Text(verbatim: agent.providerName + " is waiting in its terminal.").font(.headline)
+            Text("This question is in the terminal, separate from the Approval inbox.")
             switch prompt["kind"].text {
             case "permission_prompt":
-                Text("The provider reported a permission prompt. Check the command, folder and duration there before deciding.")
+                Text("Check the command, folder and duration there before deciding.")
             case "elicitation_url_dialog":
                 Text("A tool is asking you to visit a link. Verify the destination in the provider’s prompt.")
             case "elicitation_dialog":
@@ -943,26 +968,28 @@ private struct SessionAccess: View {
             Text(verbatim: "Project checkout · " + session["launch"]["cwd"].text).textSelection(.enabled)
         }
         let terminal = SurfaceStatus(session["cmux_surface"])
-        if session.acceptsTerminalInput && !reviewingPermission && waiting
-            && (terminal == .absent || terminal == .closed || terminal == .viewing || terminal == .controlling) {
-            Text(terminal.live
-                 ? "Choose Show in cmux. Verify the session and folder. Type only after cmux confirms keyboard control."
-                 : "Choose Open in cmux. If the terminal appears, verify the session and folder. Type only after cmux confirms keyboard control.")
-            if agy && (stage == .tools || stage == .reconnect) {
-                Text("If AGY asks for trust, check the exact terminal folder above. Stop if it differs. AGY may ask again on resume.")
-                Text("Choose Take keyboard control if needed. Dismiss the welcome card with Esc if shown. At the AGY prompt, enter /mcp. Wait for LLMRelay to list this role’s tools. Press Esc to close the panel.")
-            } else if agy && stage == .handBack {
-                Text("If the /mcp panel is still visible, close it with Esc.")
-            } else if !agy && session["readiness"] == "unknown" {
-                Text("Startup is unconfirmed. If asked, compare the folder above and review each hook before deciding whether to trust it. Stop if the folder differs. Choose Take keyboard control to answer.")
-            } else {
-                Text("Choose Take keyboard control to answer the provider’s prompt.")
+        if reviewingPermission {
+            Text("Check the permission details above. Don’t repeat a decision in the terminal.")
+        } else if waiting && session.acceptsTerminalInput {
+            Text("Check the folder and what the agent wants to do before answering. Stop if the folder differs. Continuing can use account quota.")
+            if agy && stage == .handBack && terminal != .controlling {
+                Text("If you’ve already released the keyboard, choose Check AGY session status.")
+            } else if terminal == .controlling {
+                if agy && (stage == .tools || stage == .reconnect) {
+                    Text("In AGY, press Esc to close the welcome card if shown. Enter /mcp. Once the role tools appear, press Esc to close the panel.")
+                } else if agy && stage == .handBack {
+                    Text("Close the /mcp panel with Esc if it’s still open.")
+                } else {
+                    Text("Review the prompt in cmux. Type only if that terminal confirms keyboard control.")
+                }
+                Text(agy
+                     ? "Keep cmux open. Choose Release keyboard control here, then Check AGY session status."
+                     : "When finished, choose Release keyboard control here, then Check again.")
+            } else if terminal == .viewing && session["input_control"].isNull {
+                Text("Check the prompt in cmux. To answer, choose Take keyboard control.")
+            } else if terminal == .absent || terminal == .closed {
+                Text("Choose Open in cmux to review the prompt. If no window appears, check that cmux is open and paired with the service.")
             }
-            Text(agy
-                 ? "Keep the terminal open. Return here, release keyboard control and choose Check AGY session status. Continuing can use account quota."
-                 : "Return here after answering. Release keyboard control and choose Check again. Continuing can use account quota.")
-        } else if reviewingPermission {
-            Text("Review the request above in LLMRelay. Opening the terminal doesn’t grant permission.")
         }
     }
 }
@@ -1000,14 +1027,14 @@ private enum SurfaceStatus {
 
     var explanation: String {
         switch self {
-        case .absent: return "No terminal connection is confirmed. Ask cmux to show this session in view-only mode."
+        case .absent: return "Opening the terminal starts in view-only mode."
         case .pending: return "The connection or keyboard change is pending. Wait and choose Check again before typing."
         case .unknown: return "The service can’t confirm that the terminal opened. Check cmux before discarding the reservation."
         case .held: return "The connection is live but its display is unconfirmed. Input is on hold. Wait for the connection to settle."
         case .closed: return "The last connection ended or failed. Check cmux access before requesting a new view."
         case .retiring: return "Wait for the previous terminal connection to close."
-        case .viewing: return "View only. Check the session and folder in cmux before taking keyboard control."
-        case .controlling: return "cmux last reported keyboard control. Release it here or press Ctrl-] in the controlling terminal when finished."
+        case .viewing: return "View only. Choose Show in cmux to find the terminal."
+        case .controlling: return "cmux reported keyboard control. Choose Show in cmux to find the terminal."
         case .blocked: return "Another terminal owns input. Release it there, then choose Check again here."
         case .invalid: return "The terminal state could not be verified. Choose Check again before requesting access."
         }
@@ -1028,7 +1055,7 @@ private struct TerminalAccess: View {
         GroupBox {
             VStack(alignment: .leading, spacing: 8) {
                 if !session.acceptsTerminalInput {
-                    Text("This session is view only. Review permission requests in the Approval inbox.")
+                    Text("This session is view only. You can answer only the requests listed in the Approval inbox.")
                 }
                 if session.acceptsTerminalInput || status != .viewing {
                     Text(verbatim: status.explanation)
@@ -1053,7 +1080,7 @@ private struct TerminalAccess: View {
                                 .desktopAction(.secondary)
                         }
                     }
-                    DesktopHelp("Terminal access", "cmux can show the selected session if it is available and paired with the service. Opening a view sends no keys. A service or cmux restart may require pairing again.")
+                    DesktopHelp("Terminal access", "Opening cmux sends no keys. Only the controlling window can type. Review any trust request and startup hooks first. To return control, use Release keyboard control or press Ctrl-] in that window. A service or cmux restart may require pairing again.")
                 }
                 DisclosureGroup("Terminal details") {
                     VStack(alignment: .leading, spacing: 4) {
@@ -2127,8 +2154,10 @@ private struct PermissionInbox: View {
             ($0["authorization"]["state"] == "pending" && $0["authorization"]["action_state"] == "actionable")
                 || !$0["authorization"]["matching_rule"].isNull
         }
-        if waiting.isEmpty {
-            Text(focused ? "This request changed. Choose Check again and review the Approval inbox." : "No agent approvals are waiting in this selection.")
+        if requests.isEmpty && focused {
+            Text("This request changed. Choose Check again and review the Approval inbox.")
+        } else if waiting.isEmpty && !focused && !service.contains(where: { $0["authorization"]["action_state"] == "actionable" }) {
+            Text("No approvals to answer here. Questions in the agent’s terminal appear under Agent sessions.")
         }
         ForEach(waiting, id: \.id) { request in
             PermissionCard(scope: scope, request: request, openedSession: openedSession)
@@ -2151,7 +2180,7 @@ private struct PermissionInbox: View {
             }
             SavedPermissionRules(scope: scope)
             history("Answered in the agent", answered)
-            history("Recent decisions", decisions)
+            history("Recent decisions", decisions.filter { !$0.permissionDeliveryPending })
         }
     }
 
@@ -2239,6 +2268,7 @@ private struct PermissionCard: View {
     @State private var lifetime = ""
     @State private var showingRule = false
     @State private var sample = ""
+    @State private var showingOutput = false
 
     private var project: J { scope.state["projects"].items.first { $0["id"] == request["project_id"] } ?? .null }
     private var task: J { scope.state["tasks"].items.first { $0["id"] == request["task_id"] } ?? .null }
@@ -2290,6 +2320,26 @@ private struct PermissionCard: View {
         }
     }
 
+    private var decisionLabel: String {
+        if request["reserved_behavior"] == "deny", ["approved_once", "approved_rule"].contains(request["state"].text) {
+            return "Approval recorded, but the service had to deny the command"
+        }
+        if !request["native_resolution"].isNull { return "Answered in the agent" }
+        switch request["state"].text {
+        case "approved_once": return "Allowed once"
+        case "approved_rule": return "Allowed by rule"
+        case "denied": return "Denied"
+        case "expired": return "Request expired"
+        default: return request["state"].label.capitalized
+        }
+    }
+
+    private var matchesSession: Bool {
+        request.containsText("project_id", "session_id", "task_id", "attempt_id", "role_generation_id", "native_session_id") &&
+            request.belongsTo(session) && request["native_session_id"] == session["native_session_id"] &&
+            request["provider"] == session["provider"] && request["actor"] == session["role"] && agent.project.id == project.id
+    }
+
     var body: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 9) {
@@ -2299,18 +2349,20 @@ private struct PermissionCard: View {
                     if request["deadline_at"].timestampDate != nil {
                         Text(verbatim: "Deadline · " + request["deadline_at"].localTime).font(.callout)
                     }
-                } else {
-                    Text(verbatim: request["state"].label.capitalized)
-                }
-                if eligible {
-                    Text(verbatim: "Folder · " + folder).textSelection(.enabled)
-                    if folder != project["repository_path"].text {
-                        Text(verbatim: "Project · " + project["repository_path"].text).textSelection(.enabled)
+                    if eligible {
+                        Text(verbatim: "Folder · " + folder).textSelection(.enabled)
+                        if folder != project["repository_path"].text {
+                            Text(verbatim: "Project · " + project["repository_path"].text).textSelection(.enabled)
+                        }
                     }
+                    commandPreview
+                    pendingDecision
+                } else {
+                    Text(verbatim: decisionLabel).font(.headline)
+                    DisclosureGroup("Review original request") { commandPreview }
                 }
-                commandPreview
-                if request["actionable"].flag { pendingDecision }
                 audit
+                if !request["actionable"].flag { receiptLinks }
             }
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -2321,7 +2373,9 @@ private struct PermissionCard: View {
 
     @ViewBuilder private var commandPreview: some View {
         if sensitive {
-            Text("The request may include a credential. Its contents are hidden. Deny it and ask for a command without credentials.")
+            Text(request["actionable"].flag
+                 ? "The request may include a credential. Its contents are hidden. Deny it and ask for a command without credentials."
+                 : "The request may include a credential. Its contents are hidden.")
         } else {
             if let command = permissionCommand(request) {
                 Text(verbatim: "Command from " + request["tool_name"].text).bold()
@@ -2336,6 +2390,40 @@ private struct PermissionCard: View {
             DisclosureGroup("Provider input") {
                 Text(verbatim: permissionFields(request["input"])).font(.body.monospaced()).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    @ViewBuilder private var receiptLinks: some View {
+        if matchesSession {
+            if let openedSession {
+                Button("Open requesting session") {
+                    guard matchesSession else { return }
+                    if scope.open(.sessions, project: project.id, task: agent.ownerTaskID, session: session.id) {
+                        openedSession()
+                    }
+                }.desktopAction(.navigation)
+            }
+            if !session.epoch.isEmpty {
+                Button(showingOutput ? "Close saved output" : "Open saved output") {
+                    showingOutput.toggle()
+                }.desktopAction(.navigation)
+                if showingOutput {
+                    Text("Latest start of this session. Output may contain private text.").font(.callout)
+                    OutputReader(scope: scope, sessionID: session.id, epoch: session.epoch, live: session["status"] == "running")
+                        .id([session.id, session.epoch])
+                }
+            }
+        } else if request.permissionDeliveryPending {
+            Text("LLMRelay can’t confirm the original session. Check earlier recordings before continuing.")
+            Text(verbatim: "Session " + request["session_id"].text).textSelection(.enabled)
+            if let openedSession, session.isNull, !project.id.isEmpty, !task.id.isEmpty,
+               task["project_id"].text == project.id, !request["session_id"].text.isEmpty {
+                Button("Find saved output") {
+                    if scope.open(.sessions, project: project.id, task: task.id, session: request["session_id"].text) {
+                        openedSession()
+                    }
+                }.desktopAction(.navigation)
             }
         }
     }
@@ -2362,22 +2450,26 @@ private struct PermissionCard: View {
             Text(verbatim: "Answered in the agent · \(native["kind"].label) · \(native["observed_at"].localTime)")
         }
         if request.containsText("decision_kind") {
-            Text(verbatim: "Decision · \(request["decision_kind"].label) · \(request["decision_actor"].label) · \(request["decided_at"].localTime)")
+            let source = request["decision_actor"] == "authenticated_human" ? "You" : request["decision_actor"].label
+            Text(verbatim: "\(source) · \(request["decided_at"].localTime)")
         }
         switch request["delivery_state"].text {
         case "not_reserved":
-            if !request["actionable"].flag { Text("The service hasn’t reserved a response.") }
-        case "reserved": Text("Response reserved. Delivery is unconfirmed.")
-        case "delivered": Text("The response reached the local connection. This does not prove execution.")
-        case "unknown": Text("Delivery is unknown. Inspect the agent's output. The response will not be resent.")
+            if request.permissionDeliveryPending { Text("Response pending. Choose Check again before taking any further action.") }
+        case "reserved": Text("Delivery is unconfirmed. Don’t answer again. Check saved output.")
+        case "delivered": Text("The response reached the session connection. Check saved output to see what happened.")
+        case "unknown": Text("We couldn’t confirm delivery. Don’t answer again. Check saved output.")
         case "expired": Text("The response expired.")
-        case "deny_required": Text("The service requires a denial. Delivery is unconfirmed.")
+        case "deny_required": Text("The service must deny the request. Delivery is unconfirmed. Don’t answer again.")
         case "not_delivered": Text("The response was not delivered.")
         default: Text("Response status unavailable.")
         }
         DisclosureGroup("Request and delivery details") {
             VStack(alignment: .leading, spacing: 4) {
                 Text(verbatim: "\(context)\nRequested \(request["created_at"].localTime)")
+                if request.containsText("decision_kind") {
+                    Text(verbatim: "Decision · " + request["decision_kind"].label)
+                }
                 if !native.isNull { Text(verbatim: "Tool call \(native["tool_use_id"].text) · hook \(native["hook_event_id"].text)") }
                 let reason = request["decision_reason"] == "matched active human-created command-family rule"
                     ? "Matched a user-created command-family rule" : request["decision_reason"].valueLabel

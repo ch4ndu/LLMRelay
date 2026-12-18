@@ -1145,6 +1145,31 @@ finished stopping. **Retry failed step** captured the same result after
 shutdown. Both live tickets preceded the coordinator fix. A separate
 regression test covers waiting for that writer to exit.
 
+### Claude 2.1.352 Single agent writer
+
+Independent review on December 18, 2026 approved catalog 1 for the reviewed
+Apple Silicon macOS build. It maps sign-in checks and the isolated writer
+to the corresponding 2.1.351 profiles. Use `claude-opus-5-5` at high effort.
+TRIP, Main checkout and other builds remain outside this qualification.
+
+The fresh and retained turns matched 31 native calls, 78 hook events and
+19 model requests. No MCP tools were advertised. Each turn demonstrated
+six protected shell denials, three guarded reads denied, a rejected workflow
+transition and a denied control socket. Both turns used the intended files.
+The resumed session recalled the value and submitted the authenticated
+result. Both credentials were revoked and the processes stopped.
+The 16 one-time approvals occurred in Claude's interface. The acquisition
+fixture did not deliver service approvals. The deliberate review stop
+(exit 101) was resolved by independent inspection of both turns.
+
+| Record | SHA-256 |
+| --- | --- |
+| Reviewed catalog payload | `a677a440fd2827b783708a22ff22a442b339682cb05e6b45016568a9c21633ea` |
+| Executable | `c9b7e901c9bac72684925bff4564aa1d6f0e2f60c638163c939e2b55c702b11b` |
+| Effective writer policy | `d1505887debad5309b0b8d835cd39f72be8d1f7b73ce765a9167bd6a8014060f` |
+| Native evidence | `02e3f3e3c99bdd238479703d9241790837707a8b313b7548f6340afb77a9b897` |
+| Tool and credential checks | `b4414dfafd23aeba372b0ca764c1565c84f3b1ee1e035af6ec0b10175524ea4d` |
+
 ### Claude 2.1.351 Single agent writer
 
 On December 17, 2026, independent review approved the macOS v5 isolated

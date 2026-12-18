@@ -228,27 +228,35 @@ private struct WriterProfiles: View {
     @Binding var profileRevisionID: String
     @State private var configuration: ConfigurationDraft?
     @State private var profileDraft: ProfileDraft?
+    @State private var saved: J = .null
 
     var body: some View {
         let scope = WriterScope(model)
         // Keep the editor mounted if a refresh can no longer resolve its original settings.
         if let draft = configuration {
-            ConfigurationEditor(model: model, scope: scope, draft: draft) { id in
-                if let id { configID = id }
+            ConfigurationEditor(model: model, scope: scope, draft: draft) { result in
+                if let result {
+                    saved = result
+                    configID = result["entity_id"].text
+                }
                 configuration = nil
             }
         } else if let draft = profileDraft {
-            ProfileEditor(model: model, scope: scope, draft: draft) { id in
-                if let id { profileRevisionID = id }
+            ProfileEditor(model: model, scope: scope, draft: draft) { result in
+                if let result {
+                    saved = result
+                    profileRevisionID = result["detail"]["profile_revision_id"].text
+                }
                 profileDraft = nil
             }
         } else if let scope {
             ScrollView {
                 WriterSetup(model: model, scope: scope,
-                            configID: Binding(get: { configID ?? scope.latest.id }, set: { configID = $0 }),
-                            profileRevisionID: $profileRevisionID,
-                            configure: { configuration = ConfigurationDraft(scope) },
-                            edit: { profileDraft = ProfileDraft(profile: $0, project: scope.project) })
+                            configID: Binding(get: { configID ?? scope.latest.id }, set: { saved = .null; configID = $0 }),
+                            profileRevisionID: Binding(get: { profileRevisionID }, set: { saved = .null; profileRevisionID = $0 }),
+                            saved: saved,
+                            configure: { saved = .null; configuration = ConfigurationDraft(scope) },
+                            edit: { saved = .null; profileDraft = ProfileDraft(profile: $0, project: scope.project) })
                     .padding(16)
             }.onAppear { if configID == nil && !scope.latest.isNull { configID = scope.latest.id } }
         } else {
@@ -269,6 +277,7 @@ private struct WriterSetup: View {
     let scope: WriterScope
     @Binding var configID: String
     @Binding var profileRevisionID: String
+    let saved: J
     let configure: () -> Void
     let edit: (J) -> Void
     @State private var search = ""
@@ -281,14 +290,14 @@ private struct WriterSetup: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text(verbatim: "New tickets · " + defaultName)
+                Text(verbatim: "Project default · " + defaultName)
                 Text(scope.project["queue_paused"].flag ? "Automatic start off" : "Automatic start on")
                 Spacer()
                 if !model.ticketHasEdits && model.returnPage != .tickets {
                     Button("Ticket defaults") { model.navigate(.tickets) }.desktopAction(.navigation)
                 }
             }
-            facts("Choose a configuration and writer, then verify them together. Saving and local checks are free. Starting or resuming a session can use quota.")
+            facts("Verify a writer and configuration to start a Single agent ticket here. Other new tickets use the project default. Saving and local checks are free. Starting or resuming a session can use quota.")
             GroupBox("Execution configuration") {
                 VStack(alignment: .leading, spacing: 8) {
                     configurationSelection
@@ -311,6 +320,13 @@ private struct WriterSetup: View {
     }
 
     @ViewBuilder private var configurationSelection: some View {
+        if saved["entity_kind"] == "execution_configuration" {
+            if saved["entity_id"] == config["id"], saved["version"] == config["revision"],
+               saved["detail"]["content_hash"] == config["content_hash"] {
+                Label("Configuration \(countText(config["revision"])) saved." + (scope.profiles.isEmpty ? " Add a writer next." : ""),
+                      systemImage: "checkmark.circle.fill")
+            } else { checkSave }
+        }
         if config.isNull && !configID.isEmpty && model.refreshing {
             Text("Refreshing the selected configuration…")
         } else if scope.configs.isEmpty {
@@ -327,7 +343,9 @@ private struct WriterSetup: View {
                 Text("The selected revision is unavailable. Choose a revision from the latest ten.")
             } else {
                 let content = config["configuration"]
-                facts("\(content["testing_coverage"].text.readable) testing · \(content["guidance"].items.count) guidance files · \(config["checks"].items.count) checks")
+                let guides = content["guidance"].items.count
+                let checks = config["checks"].items.count
+                facts("\(content["testing_coverage"].text.readable) testing · \(guides) guidance \(guides == 1 ? "file" : "files") · \(checks) \(checks == 1 ? "check" : "checks")")
                 DisclosureGroup("Review configuration") {
                     VStack(alignment: .leading, spacing: 6) {
                         facts("Registered commit \(content["base_revision"].text)\nConfiguration \(config.id)\nContent hash \(config["content_hash"].text)")
@@ -356,6 +374,13 @@ private struct WriterSetup: View {
     }
 
     @ViewBuilder private var profileSelection: some View {
+        if saved["entity_kind"] == "agent_profile" {
+            if saved["entity_id"] == profile["id"], saved["version"] == profile["version"],
+               saved["detail"]["profile_revision_id"] == profile["current_revision"]["id"] {
+                Label("\(profile["display_name"].text) saved · Revision \(countText(profile["current_revision"]["revision"]))",
+                      systemImage: "checkmark.circle.fill")
+            } else { checkSave }
+        }
         if profile.isNull && !profileRevisionID.isEmpty && model.refreshing {
             Text("Refreshing the selected writer…")
         } else if scope.profiles.isEmpty {
@@ -384,6 +409,13 @@ private struct WriterSetup: View {
             .disabled(profile.isNull && !profileRevisionID.isEmpty && model.refreshing)
     }
 
+    private var checkSave: some View {
+        HStack {
+            Text("Waiting for the saved settings to appear. Check status before saving again.")
+            Button("Check status") { model.refresh() }.disabled(model.refreshing)
+        }
+    }
+
     @ViewBuilder private var selectedProfile: some View {
         let writer = profile["current_revision"]
         if writer["purpose"] != "workspace_writer" {
@@ -399,7 +431,7 @@ private struct WriterSetup: View {
                 Spacer()
                 Button("Edit writer") { edit(profile) }
             }
-            facts("A retained writer can edit files in its authorized workspace. Main checkout needs separate permission on the ticket.")
+            facts("This writer can edit its separate copy. Editing the original folder needs separate permission on the ticket.")
             DisclosureGroup("Profile details") {
                 facts("Profile \(profile.id) · version \(countText(profile["version"]))\nRevision \(writer.id)\nProfile hash \(writer["profile_hash"].text)\nPolicy \(writer["policy_id"].text) · \(writer["policy_hash"].text)\nAdapter \(writer["adapter_hash"].text)")
             }
@@ -417,6 +449,15 @@ private struct WriterSetup: View {
 private struct CheckLine: Identifiable, Equatable {
     let id = UUID()
     var text: String
+}
+
+private enum CheckField: Hashable {
+    case name, purpose, program, shell, folder, timeout, line(UUID)
+}
+
+private struct CheckFocus: Hashable {
+    let id: UUID
+    let field: CheckField
 }
 
 private struct CheckDraft: Identifiable, Equatable {
@@ -437,21 +478,31 @@ private struct CheckDraft: Identifiable, Equatable {
         inputs = check["relevant_inputs"].items.map { CheckLine(text: $0.text) }
     }
 
-    var issue: String? {
+    init(name: String, purpose: String, program: String, arguments: [String]) {
+        self.init()
+        self.name = name
+        description = purpose
+        self.program = program
+        self.arguments = arguments.map { CheckLine(text: $0) }
+    }
+
+    var issue: (field: CheckField, message: String)? {
+        if name.trimmed.isEmpty { return (.name, "Enter a check name, such as unit-tests.") }
         if name.trimmed.range(of: "^[a-z0-9_-]{1,64}$", options: .regularExpression) == nil {
-            return "Use 1–64 lowercase letters, digits, hyphens or underscores for the check name."
+            return (.name, "Use 1–64 lowercase letters, digits, hyphens or underscores for the check name.")
         }
-        if !(1...4096).contains(description.trimmed.utf8.count) { return "Describe the check in 1–4,096 bytes." }
+        if description.trimmed.isEmpty { return (.purpose, "Describe what this check verifies.") }
+        if description.trimmed.utf8.count > 4096 { return (.purpose, "Shorten the purpose to 4 KB.") }
         if command == "exact_shell" {
-            if shell.trimmed.isEmpty { return "Enter the exact shell command." }
+            if shell.trimmed.isEmpty { return (.shell, "Enter the exact shell command.") }
         } else if command != "exact_argv" || program.trimmed.isEmpty || arguments.count > 64 {
-            return "Enter a program and up to 64 arguments."
+            return (.program, "Enter a program and up to 64 arguments.")
         }
-        if folder.trimmed != "." && !folder.trimmed.repositoryPath { return "Use a repository folder or . for the root." }
-        if !(1...3600).contains(Int64(timeout.trimmed) ?? 0) { return "Set a time limit from 1 to 3,600 seconds." }
+        if folder.trimmed != "." && !folder.trimmed.repositoryPath { return (.folder, "Use a project folder or . for the root.") }
+        if !(1...3600).contains(Int64(timeout.trimmed) ?? 0) { return (.timeout, "Set a time limit from 1 to 3,600 seconds.") }
         for list in [acceptance, inputs] {
-            if list.count > 64 || list.contains(where: { $0.text.trimmed.isEmpty || $0.text.utf8.count > 2048 }) {
-                return "Use up to 64 nonempty entries of at most 2,048 bytes per list."
+            if let line = list.first(where: { $0.text.trimmed.isEmpty || $0.text.utf8.count > 2048 }) {
+                return (.line(line.id), line.text.trimmed.isEmpty ? "Fill in or remove the empty entry." : "Shorten this entry to 2 KB.")
             }
         }
         return nil
@@ -489,32 +540,59 @@ private func checkSummary(_ check: J) -> String {
 
 private struct CheckEditor: View {
     @Binding var check: CheckDraft
+    @Binding var advanced: Bool
+    let focus: FocusState<CheckFocus?>.Binding
+
+    private func target(_ field: CheckField) -> CheckFocus {
+        CheckFocus(id: check.id, field: field)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             TextField("Check name", text: $check.name)
+                .focused(focus, equals: target(.name)).id(target(.name))
             TextField("What this check verifies", text: $check.description)
-            Picker("Command form", selection: $check.command) {
-                Text("Program and arguments").tag("exact_argv")
-                Text("One shell command").tag("exact_shell")
-            }
+                .focused(focus, equals: target(.purpose)).id(target(.purpose))
+            Text("Command preview").font(.callout.bold())
             if check.command == "exact_shell" {
-                multiline("Exact shell command", $check.shell)
+                Text("Shell commands can run multiple programs. Only use commands you trust.").foregroundColor(.orange)
+                facts(check.shell.trimmed.isEmpty ? "Enter a shell command in Advanced." : check.shell)
+            } else if check.program.trimmed.isEmpty {
+                facts("Set the program in Advanced.")
             } else {
-                TextField("Exact program", text: $check.program)
-                entries("argument", $check.arguments)
+                let parts = [check.program] + check.arguments.map(\.text)
+                Text(verbatim: parts.map { "‹" + $0 + "›" }.joined(separator: " "))
+                    .font(.body.monospaced()).textSelection(.enabled)
             }
-            HStack {
-                Text("Folder")
-                TextField("Repository-relative folder", text: $check.folder)
-                Text("Time limit in seconds")
-                TextField("Seconds", text: $check.timeout).frame(width: 80)
+            facts("Folder · \(check.folder == "." ? "Project root" : check.folder) · \(check.timeout) seconds")
+            DisclosureGroup("Advanced check settings", isExpanded: $advanced) {
+                VStack(alignment: .leading, spacing: 7) {
+                    Picker("Command form", selection: $check.command) {
+                        Text("Program and arguments").tag("exact_argv")
+                        Text("One shell command").tag("exact_shell")
+                    }
+                    if check.command == "exact_shell" {
+                        multiline("Exact shell command", $check.shell)
+                            .focused(focus, equals: target(.shell)).id(target(.shell))
+                    } else {
+                        TextField("Exact program", text: $check.program)
+                            .focused(focus, equals: target(.program)).id(target(.program))
+                        entries("argument", $check.arguments)
+                    }
+                    HStack {
+                        Text("Folder")
+                        TextField("Project folder", text: $check.folder)
+                            .focused(focus, equals: target(.folder)).id(target(.folder))
+                        Text("Time limit in seconds")
+                        TextField("Seconds", text: $check.timeout).frame(width: 80)
+                            .focused(focus, equals: target(.timeout)).id(target(.timeout))
+                    }
+                    Text("Optional criteria and inputs").font(.callout.bold())
+                    entries("criterion", $check.acceptance)
+                    entries("input", $check.inputs)
+                }.padding(.vertical, 4)
             }
-            DisclosureGroup("Acceptance criteria (\(check.acceptance.count)) and inputs (\(check.inputs.count))") {
-                entries("criterion", $check.acceptance)
-                entries("input", $check.inputs)
-            }
-            if let issue = check.issue { Text(verbatim: issue).foregroundColor(.orange) }
+            if let issue = check.issue { Text(verbatim: issue.message).foregroundColor(.orange) }
         }
     }
 
@@ -523,6 +601,7 @@ private struct CheckEditor: View {
             let id = line.id
             HStack {
                 TextField(label.capitalized, text: $line.text)
+                    .focused(focus, equals: target(.line(id))).id(target(.line(id)))
                 Button("Remove \(label)") { list.wrappedValue.removeAll { $0.id == id } }
             }
         }
@@ -542,22 +621,40 @@ private struct ConfigurationDraft: Equatable {
         let content = scope.latest["configuration"]
         guidance = content["guidance"].items.map { $0["path"].text }.joined(separator: "\n")
         coverage = scope.latest.isNull ? "moderate" : content["testing_coverage"].text
-        policy = content["documentation_policy"].text
+        policy = scope.latest.isNull
+            ? "Update the relevant documentation when behavior changes. Otherwise, explain why no update is needed."
+            : content["documentation_policy"].text
         checks = scope.latest["checks"].items.map { CheckDraft($0) }
     }
 
     var paths: [String] { guidance.components(separatedBy: "\n").map(\.trimmed).filter { !$0.isEmpty } }
     var revision: J { base.isNull ? 0 : base["revision"] }
-    var issue: String? {
-        if !(1...4096).contains(policy.trimmed.utf8.count) { return "Enter a documentation policy of 1–4,096 bytes." }
+    var settingsIssue: String? {
         if paths.count > 32 || paths.contains(where: { !$0.repositoryPath }) || Set(paths).count != paths.count {
             return "Use up to 32 distinct repository-relative paths, each up to 512 bytes. Omit .git and parent directories."
         }
         if !["minimal", "moderate", "extensive"].contains(coverage) { return "Choose testing coverage." }
-        if checks.count > 32 || checks.contains(where: { $0.issue != nil }) { return "Review the checks above." }
-        if Set(checks.map { $0.name.trimmed }).count != checks.count { return "Give each check a different name." }
+        if policy.trimmed.isEmpty { return "Say when the writer should update documentation." }
+        if policy.trimmed.utf8.count > 4096 { return "Shorten the documentation policy to 4 KB." }
+        if checks.count > 32 { return "Keep up to 32 checks." }
         return nil
     }
+
+    var checkIssue: (focus: CheckFocus, message: String)? {
+        var names = Set<String>()
+        for (index, check) in checks.enumerated() {
+            let label = "Check \(index + 1) · "
+            if !names.insert(check.name.trimmed).inserted {
+                return (CheckFocus(id: check.id, field: .name), label + "Choose a different name. This one is already used.")
+            }
+            if let issue = check.issue {
+                return (CheckFocus(id: check.id, field: issue.field), label + issue.message)
+            }
+        }
+        return nil
+    }
+
+    var issue: String? { settingsIssue ?? checkIssue?.message }
 }
 
 @MainActor
@@ -566,7 +663,10 @@ private struct ConfigurationEditor: View {
     let scope: WriterScope?
     @State var draft: ConfigurationDraft
     @State private var original: ConfigurationDraft?
-    let finish: (String?) -> Void
+    @State private var expandedChecks = Set<UUID>()
+    @State private var addedCheck: UUID?
+    @FocusState private var focused: CheckFocus?
+    let finish: (J?) -> Void
 
     private var stale: Bool {
         guard let scope else { return true }
@@ -577,26 +677,50 @@ private struct ConfigurationEditor: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) { fields }.padding(16)
+        ScrollViewReader { proxy in
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) { fields }.padding(16)
+                }
+                Divider()
+                HStack {
+                    if let issue = draft.settingsIssue {
+                        facts(issue)
+                    } else if let issue = draft.checkIssue {
+                        Text(verbatim: issue.message).foregroundColor(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button("Fix check") { reveal(issue.focus, proxy: proxy) }
+                    } else if original != nil && draft != original {
+                        facts("Unsaved configuration")
+                    }
+                    Spacer()
+                    Button("Cancel") { if model.canDiscardEdits() { finish(nil) } }.keyboardShortcut(.cancelAction)
+                    Button("Save configuration…") { save() }
+                        .desktopAction(.primary)
+                        .disabled(stale || draft.issue != nil || model.pending != nil || !model.storageAvailable)
+                }.padding(12)
+            }
+            .onChange(of: addedCheck) { id in
+                if let id { reveal(CheckFocus(id: id, field: .name), proxy: proxy) }
+            }
         }
-        Divider()
-        HStack {
-            if let issue = draft.issue { facts(issue) }
-            else if original != nil && draft != original { facts("Unsaved configuration") }
-            Spacer()
-            Button("Cancel") { if model.canDiscardEdits() { finish(nil) } }.keyboardShortcut(.cancelAction)
-            Button("Save configuration…") { save() }
-                .desktopAction(.primary)
-                .disabled(stale || draft.issue != nil || model.pending != nil || !model.storageAvailable)
-        }.padding(12)
         .onAppear { if original == nil { original = draft } }
         .protectEdits(model, name: "configuration", when: original != nil && draft != original)
     }
 
+    private func reveal(_ target: CheckFocus, proxy: ScrollViewProxy) {
+        if target.field != .name && target.field != .purpose { expandedChecks.insert(target.id) }
+        Task { @MainActor in
+            await Task.yield()
+            guard draft.checks.contains(where: { $0.id == target.id }) else { return }
+            proxy.scrollTo(target, anchor: .center)
+            focused = target
+        }
+    }
+
     @ViewBuilder private var fields: some View {
         Text(draft.base.isNull ? "First configuration" : "Editing from revision \(countText(draft.revision))").font(.headline)
-        facts("Use committed files up to 256 KiB each. Existing tickets keep their settings. Conversation profiles need the latest configuration.")
+        facts("Choose the instructions a writer should read and any checks you want to offer. Existing tickets keep their settings.")
         if stale {
             Text("The original settings changed or are unavailable. Refresh or copy your edits before closing.").foregroundColor(.orange)
             facts(draft.project["repository_path"].text)
@@ -608,28 +732,65 @@ private struct ConfigurationEditor: View {
                 }.desktopAction(.destructive)
             }
         }
-        multiline("Guidance files · one repository-relative path per line", $draft.guidance)
+        if let scope, !stale {
+            GuideChooser(project: scope.project, paths: $draft.guidance, model: model)
+        }
+        multiline("Guidance files · optional · one path per line from the project root", $draft.guidance)
+        facts("Use committed files up to 256 KB each. Conversation profiles need the latest configuration.")
         Picker("Testing coverage", selection: $draft.coverage) {
             Text("Minimal").tag("minimal")
             Text("Moderate").tag("moderate")
             Text("Extensive").tag("extensive")
         }
-        multiline("Documentation policy", $draft.policy)
+        multiline("Documentation policy · required", $draft.policy)
+        facts("Tell the writer when to update guides or explain why they can stay as they are.")
+        if draft.policy.trimmed.utf8.count > 3584 {
+            Text("\(draft.policy.trimmed.utf8.count) of 4,096 bytes").foregroundColor(.orange)
+        }
         checkEditors
     }
 
     @ViewBuilder private var checkEditors: some View {
+        Text("Checks · optional").font(.headline)
+        facts("Choose checks on each ticket. Editing or saving here runs nothing. Only add commands you trust.")
         ForEach($draft.checks) { $check in
             let id = check.id
             GroupBox {
                 VStack(alignment: .leading) {
-                    CheckEditor(check: $check)
-                    Button("Remove check") { draft.checks.removeAll { $0.id == id } }
+                    CheckEditor(check: $check, advanced: Binding(get: { expandedChecks.contains(id) }, set: { value in
+                        if value { expandedChecks.insert(id) } else { expandedChecks.remove(id) }
+                    }), focus: $focused)
+                    Button("Remove check") {
+                        expandedChecks.remove(id)
+                        draft.checks.removeAll { $0.id == id }
+                    }
                         .accessibilityLabel("Remove check \(check.name)")
                 }.padding(4)
             }
         }
-        Button("Add check") { draft.checks.append(CheckDraft()) }.disabled(draft.checks.count >= 32)
+        HStack {
+            Button("Add check") { addCheck(CheckDraft()) }
+            Menu("Add from template") {
+                Button("Swift package tests · swift test") {
+                    addCheck(CheckDraft(name: "swift-tests", purpose: "Run Swift package tests.",
+                                        program: "swift", arguments: ["test"]))
+                }
+                Button("Rust tests · cargo test --offline") {
+                    addCheck(CheckDraft(name: "rust-tests", purpose: "Run Rust tests with cached dependencies.",
+                                        program: "cargo", arguments: ["test", "--offline"]))
+                }
+                Button("Node project tests · npm test") {
+                    addCheck(CheckDraft(name: "node-tests", purpose: "Run the project’s npm test script.",
+                                        program: "npm", arguments: ["test"]))
+                }
+            }.fixedSize()
+            DesktopHelp("Check templates", "Choose a template for your project and review the program, each argument and the folder. Running project tests can execute project code and download dependencies.")
+        }.disabled(draft.checks.count >= 32)
+    }
+
+    private func addCheck(_ check: CheckDraft) {
+        draft.checks.append(check)
+        addedCheck = check.id
     }
 
     private func save() {
@@ -648,7 +809,7 @@ private struct ConfigurationEditor: View {
         ] + checks.map(checkSummary)
         scope.submit(model, ["kind": "save_execution_configuration", "expected_revision": draft.revision,
                              "configuration": content], "Save configuration revision", details.joined(separator: "\n\n")) {
-            finish($0["entity_id"].text)
+            finish($0)
         }
     }
 }
@@ -714,10 +875,18 @@ private struct ProfileDraft: Equatable {
 @MainActor
 private struct ProfileEditor: View {
     @ObservedObject var model: DesktopModel
+    @EnvironmentObject private var inspections: ProviderInspections
     let scope: WriterScope?
     @State var draft: ProfileDraft
-    let finish: (String?) -> Void
+    let finish: (J?) -> Void
     @State private var needsReview = false
+
+    private var issue: String? {
+        if let issue = draft.issue { return issue }
+        guard let check = inspections.results[draft.choice.provider]?.check(draft.choice),
+              !check["writer_profile_issue"].text.isEmpty else { return nil }
+        return settingsIssue(check, mode: "writer")
+    }
 
     private var stale: Bool {
         guard let scope, draft.project.id == scope.project.id,
@@ -733,13 +902,13 @@ private struct ProfileEditor: View {
         }
         Divider()
         HStack {
-            if let issue = draft.issue { facts(issue) }
+            if let issue { facts(issue) }
             else if model.editedForm != nil { facts("Unsaved writer profile") }
             Spacer()
             Button("Cancel") { if model.canDiscardEdits() { finish(nil) } }.keyboardShortcut(.cancelAction)
             Button("Save writer profile…") { save() }
                 .desktopAction(.primary)
-                .disabled(draft.issue != nil || stale || needsReview || model.pending != nil || !model.storageAvailable)
+                .disabled(issue != nil || stale || needsReview || model.pending != nil || !model.storageAvailable)
         }.padding(12)
         .protectEdits(model, name: "writer profile", value: draft)
         .onAppear { checkPending() }
@@ -786,7 +955,7 @@ private struct ProfileEditor: View {
     }
 
     private func save() {
-        guard let scope, draft.issue == nil, !stale, !needsReview else { return }
+        guard let scope, issue == nil, !stale, !needsReview else { return }
         var input = draft.choice.payload
         input["display_name"] = .string(draft.name.trimmed)
         input["instructions_text"] = .string(draft.instructions)
@@ -797,7 +966,7 @@ private struct ProfileEditor: View {
         let detail = "\(change)\n\(draft.name.trimmed) · \(modelSummary(input))\n\nInstructions\n" +
             (draft.instructions.isEmpty ? "None" : draft.instructions) +
             "\n\nSaving does not run the writer. New revisions require separate verification and activation."
-        scope.submit(model, command, "Save writer profile", detail) { finish($0["detail"]["profile_revision_id"].text) }
+        scope.submit(model, command, "Save writer profile", detail) { finish($0) }
     }
 }
 
@@ -849,6 +1018,13 @@ private struct ModelFields: View {
     @Binding var choice: ModelChoice
     let writer: Bool
     @StateObject private var lookup = ProviderLookup()
+    @State private var selections: [String: ModelChoice] = [:]
+
+    private func selectProvider(_ provider: String) {
+        guard provider != choice.provider else { return }
+        selections[choice.provider] = choice
+        choice = selections[provider] ?? ModelChoice(provider: provider)
+    }
 
     private var known: [String] {
         let profiles = model.state["workflow_execution"].items.flatMap { $0["profiles"].items.map { $0["current_revision"] } }
@@ -862,13 +1038,13 @@ private struct ModelFields: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Picker("Provider", selection: $choice.provider) {
+                Picker("Provider", selection: Binding(get: { choice.provider }, set: { selectProvider($0) })) {
                     Text("Codex").tag("codex")
                     Text("Claude").tag("claude")
                     if writer { Text("Antigravity (AGY)").tag("agy") }
                 }.frame(maxWidth: 210)
-                TextField("Exact model ID", text: $choice.model)
-                    .accessibilityLabel("\(providerName(choice.provider)) exact model ID")
+                Text(verbatim: choice.model.isEmpty ? "Enter a model in Advanced" : choice.model)
+                    .textSelection(.enabled)
                 Picker("Effort", selection: $choice.effort) {
                     ForEach(efforts, id: \.self) { effort in Text(verbatim: effort.readable).tag(effort) }
                 }.frame(maxWidth: 150)
@@ -876,20 +1052,24 @@ private struct ModelFields: View {
             let recommended = ModelChoice(provider: choice.provider)
             if let item = inspections.results[choice.provider] {
                 if item.compatible(recommended, mode: "writer") || (!writer && item.compatible(recommended, mode: "trip")) {
-                    let tested = item.installation["writer_requires_worktree"].flag && item.compatible(recommended, mode: "writer")
-                    facts((tested ? "Tested writer option · " : "Local suggestion · ") + modelSummary(recommended.payload))
+                    let mode = item.compatible(recommended, mode: "writer") ? "Single agent" : "TRIP"
+                    facts("Supported \(mode) preset · " + modelSummary(recommended.payload))
                     if choice.payload != recommended.payload {
                         Button(choice.model.trimmed == recommended.model ? "Use High effort" : "Use \(recommended.model) at High effort") {
                             choice = recommended
                         }
                     }
-                } else {
-                    facts("No tested suggestion for this version. Review compatibility in Overview.")
+                } else if !item.version.isEmpty {
+                    facts("No supported preset confirmed. Review compatibility in Overview.")
                 }
             } else {
-                facts("Check locally for tested settings. Switching providers keeps your model and effort.")
+                facts("Suggested settings. Check locally to confirm support for this version.")
             }
-            suggestions
+            DisclosureGroup("Advanced model settings") {
+                TextField("Exact model ID", text: $choice.model)
+                    .accessibilityLabel("\(providerName(choice.provider)) exact model ID")
+                suggestions
+            }
             if !choice.model.trimmed.isEmpty && !choice.valid {
                 Text("Use plain model and effort IDs of up to 128 bytes. Use letters, digits or . _ - : / [ ] and no leading hyphen.")
             }
@@ -899,7 +1079,7 @@ private struct ModelFields: View {
     }
 
     private var efforts: [String] {
-        let values = ["low", "medium", "high", "xhigh", "max", "ultra"]
+        let values = ["low", "medium", "high", "xhigh", "max"] + (choice.provider == "codex" ? ["ultra"] : [])
         return values.contains(choice.effort) ? values : [choice.effort] + values
     }
 
@@ -994,10 +1174,44 @@ func preflightWriterActivation(_ model: DesktopModel, admission: J, task: J, wri
     }
 }
 
+func writerTestStatus(_ task: J, project: J, decisions: [J]) -> String {
+    let run = task["workflow"]["run"]
+    switch task["lifecycle"].text {
+    case "ready":
+        if task["attention"] == "run_next_requested" { return "Preparing this test only. Agent work will wait for Continue." }
+        let queue = TicketQueueState(task: task, project: project, decisions: decisions)
+        if queue.canPrepare {
+            return "Test queued. Automatic start is off. Open the test in Decisions and choose Prepare this test only. Continue is a separate step and can use credits."
+        }
+        if queue.decision["reason_code"] == "scheduler.queue_paused" {
+            return "Test queued. Automatic start is off. Refresh to check whether this test can be prepared."
+        }
+        let start = project["queue_paused"].flag ? "Automatic start is off." : "Automatic start is on."
+        return "Test queued. \(start) \(queue.progress.message)."
+    case "done":
+        return run["stage"] == "probe_evidence_recorded" && !run["attempt_id"].text.isEmpty
+            ? "Test passed. Review the result before activating this writer."
+            : "Test ended without a verified result. Review the test in Decisions."
+    case "cancelled": return "Test cancelled."
+    default:
+        if run["stage_reason"].text.hasPrefix("The probe did not prove the profile:") || task["active_attempt"]["status"] == "failed" {
+            return "Test failed. Open the test in Decisions to review what happened."
+        }
+        if ["blocked", "needs_action", "review_blocked"].contains(run["stage"].text) {
+            return "Test needs attention. Open the test in Decisions."
+        }
+        if run["stage"] == "waiting_to_start" && task["active_attempt"]["status"] == "held" {
+            return "Test prepared. Open the test in Decisions to review Continue. Starting can use provider credits."
+        }
+        return task["lifecycle"] == "in_progress" ? "Test in progress." : "Test · " + task["lifecycle"].text.readable
+    }
+}
+
 @MainActor
 private struct AdmissionPanel: View {
     @ObservedObject var model: DesktopModel
     @EnvironmentObject private var inspections: ProviderInspections
+    @Environment(\.openTestFromDraft) private var openTestFromDraft
     let scope: WriterScope
     let writer, config: J
     @State private var receipt: J = .null
@@ -1043,7 +1257,8 @@ private struct AdmissionPanel: View {
 
     private var probe: J {
         let id = admission["probe_task_id"].text
-        guard !id.isEmpty, let task = model.state["tasks"].items.first(where: { $0.id == id }),
+        let matches = model.state["tasks"].items.filter { $0.id == id }
+        guard !id.isEmpty, matches.count == 1, let task = matches.first,
               task["project_id"].text == scope.project.id else { return .null }
         let selection = task["workflow"], run = selection["run"]
         guard selection["family"] == "single_agent", selection["preset"] == "single_agent",
@@ -1078,8 +1293,11 @@ private struct AdmissionPanel: View {
             prepare
         } else {
             let task = probe
-            Text(verbatim: "Verification · " + admission["state"].text.readable)
-            if !task.isNull { probeStatus(task) }
+            if admission["state"] == "pending" {
+                if !task.isNull { probeStatus(task) }
+            } else {
+                Text(verbatim: "Verification · " + admission["state"].text.readable)
+            }
             if admission["state"] == "pending", scope.execution["admissions"].items.contains(where: {
                 $0["profile_revision_id"] == writer["id"] && $0["execution_config_revision_id"] == config["id"] && $0["state"] == "activated"
             }) {
@@ -1091,11 +1309,21 @@ private struct AdmissionPanel: View {
             case "pending":
                 pending(task)
             case "activated":
-                facts("Activated \(admission["activated_at"].localTime). Queue task checks the selected configuration and checkout. A different executable, account or policy can require fresh evidence.")
-                if model.returnPage == .tickets {
-                    Button("Return to ticket") { model.goBack() }.desktopAction(.primary)
-                } else {
-                    Button("Choose settings in Tickets") { model.navigate(.tickets) }.desktopAction(.navigation)
+                facts("Activated \(admission["activated_at"].localTime). Changes to the tool, account or project settings may require a new test.")
+                if !task.isNull { evidenceSummary(task) }
+                if let parked = model.parkedTicket, parked.scope.projectID == scope.project.id,
+                   model.forms(.ticket).contains(parked), !model.ticketHasEdits {
+                    facts("Use the draft action above to return to your ticket.")
+                } else if model.returnPage == .tickets {
+                    Button("Return to my ticket") { model.goBack() }.desktopAction(.primary)
+                } else if !model.ticketHasEdits {
+                    Button("New Single agent ticket") {
+                        model.newWriterTicket(project: scope.project.id, revision: scope.revision,
+                                              profile: writer.id, configuration: config.id)
+                    }
+                    .desktopAction(.primary)
+                    .disabled(model.newTicketBlock != nil || localMismatch)
+                    if let reason = model.newTicketBlock { facts(reason) }
                 }
                 prepare
             default:
@@ -1151,18 +1379,33 @@ private struct AdmissionPanel: View {
 
     @ViewBuilder private func probeStatus(_ task: J) -> some View {
         let run = task["workflow"]["run"]
-        HStack {
-            Text(verbatim: "Test · \(task["title"].text) · \(task["lifecycle"].text.readable)")
-            Spacer()
-            if !model.ticketHasEdits {
-                Button("Open test in Decisions") {
-                    model.openOverview(.decisions, revision: scope.revision, project: scope.project.id, task: task.id)
-                }.desktopAction(.navigation)
-            } else {
-                facts("Return to your ticket before opening this test in Decisions.")
-            }
+        GroupBox {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(verbatim: writerTestStatus(task, project: scope.project, decisions: model.state["decisions"].items))
+                    .fixedSize(horizontal: false, vertical: true)
+                facts(task["title"].text)
+                if model.ticketHasEdits {
+                    if let openTestFromDraft {
+                        Button("Save draft and open test") {
+                            openTestFromDraft(scope.revision, scope.project.id, task.id)
+                        }.desktopAction(.navigation)
+                    } else {
+                        facts("Return to your ticket to save the draft before opening this test.")
+                    }
+                } else {
+                    Button("Open test in Decisions") {
+                        model.openOverview(.decisions, revision: scope.revision, project: scope.project.id, task: task.id)
+                    }.desktopAction(.navigation)
+                }
+                if !run["stage_reason"].text.isEmpty {
+                    DisclosureGroup("Test details") { facts(run["stage_reason"].text) }
+                }
+                evidenceSummary(task)
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
         }
-        if admission["state"] != "activated", !run["stage_reason"].text.isEmpty { facts(run["stage_reason"].text) }
+    }
+
+    @ViewBuilder private func evidenceSummary(_ task: J) -> some View {
         if let evidence = writerEvidence(model.state, admission: admission, task: task, writer: writer) {
             facts("Recorded writer evidence · \(evidence["status"].text.readable) · \(evidence["version"].text) · \(evidence["checked_at"].localTime). Current account access is checked separately.")
             if let item = inspections.results[writer["provider"].text], !item.version.isEmpty,
@@ -1179,18 +1422,22 @@ private struct AdmissionPanel: View {
             !run["attempt_id"].text.isEmpty
         if !admission["probe_task_id"].isNull && task.isNull {
             Text("The test could not be matched to this project, writer and configuration. Refresh or inspect Diagnostics.")
-        } else if !task.isNull && task["lifecycle"] != "done" && task["lifecycle"] != "cancelled" {
-            facts("Finish or cancel this test before starting another. Use Decisions to review a blocked run.")
-        } else if recorded {
-            activation(task)
-        }
-        if !canProbe {
-            unavailable
         } else if admission["probe_task_id"].isNull || task["lifecycle"] == "done" || task["lifecycle"] == "cancelled" {
-            let warning = "Queue a new test session. Starting or resuming can use your account quota, including multiple paid requests. The writer can read and edit files in an isolated worktree for this test. This grants no access to your main checkout."
+            if recorded { activation(task) }
+            if canProbe {
+                queueTest(task, recorded: recorded)
+            } else if !recorded {
+                unavailable
+            }
+        }
+    }
+
+    @ViewBuilder private func queueTest(_ task: J, recorded: Bool) -> some View {
+        Group {
+            let warning = "The test can read and edit a separate copy. Your original folder stays protected. Starting or resuming the test can use account quota, including multiple paid requests."
             facts(warning)
             let pickup = scope.project["queue_paused"].flag
-                ? "Automatic start is off. Turning it on in Tickets can start other eligible tickets in this project."
+                ? "Automatic start is off. After queuing, open the test in Decisions to prepare just this test."
                 : "Automatic start is on. The test may start as soon as you queue it."
             facts(pickup)
             if !probeIssue.isEmpty {
@@ -1301,9 +1548,16 @@ private let providerIDs = ["codex", "claude", "agy"]
 @MainActor
 private final class ProviderInspections: ObservableObject {
     @Published private(set) var results: [String: ProviderObservation] = [:]
+    @Published private(set) var previous: [String: ProviderObservation] = [:]
     @Published private(set) var checking = Set<String>()
     @Published private(set) var failures: [String: String] = [:]
     @Published var rows: [InspectionRow] = []
+    @Published var compatibility: J = .null
+
+    var conversationVersions: [String]? {
+        guard !compatibility.isNull else { return nil }
+        return compatibility["conversation_versions"].items.map(\.text)
+    }
     private var request: Task<Void, Never>?
 
     func cancel() {
@@ -1312,11 +1566,18 @@ private final class ProviderInspections: ObservableObject {
         checking = []
     }
 
-    func reset() {
+    func invalidateChecks() {
         cancel()
+        previous.merge(results) { _, fresh in fresh }
         results = [:]
         failures = [:]
+    }
+
+    func reset() {
+        invalidateChecks()
+        previous = [:]
         rows = []
+        compatibility = .null
     }
 
     func check(_ choices: [ModelChoice], model: DesktopModel) {
@@ -1333,11 +1594,16 @@ private final class ProviderInspections: ObservableObject {
                 _ = try await refresh(choices, model: model)
             } catch {
                 guard !Task.isCancelled else { return }
-                for provider in checking {
-                    failures[provider] = "Couldn’t refresh the local check. Check again. " +
-                        (error as? DesktopError ?? .stale).localizedDescription
-                }
+                recordFailedRefresh(error)
             }
+        }
+    }
+
+    private func recordFailedRefresh(_ error: Error) {
+        for provider in checking {
+            if let last = results.removeValue(forKey: provider) { previous[provider] = last }
+            failures[provider] = "Couldn’t refresh the local check. Check again. " +
+                (error as? DesktopError ?? .stale).localizedDescription
         }
     }
 
@@ -1346,7 +1612,13 @@ private final class ProviderInspections: ObservableObject {
         guard checking.isEmpty, choice.valid else { throw DesktopError.stale }
         checking = [choice.provider]
         defer { checking = [] }
-        let fresh = try await refresh([choice], model: model)
+        let fresh: [String: ProviderObservation]
+        do {
+            fresh = try await refresh([choice], model: model)
+        } catch {
+            if !Task.isCancelled { recordFailedRefresh(error) }
+            throw error
+        }
         try Task.checkCancellation()
         guard let item = fresh[choice.provider], let check = item.check(choice) else { throw DesktopError.invalid }
         if let issue = try writerProbeIssue(item.installation, check: check) { return (item.version, issue) }
@@ -1388,6 +1660,7 @@ private final class ProviderInspections: ObservableObject {
         guard identity == model.identity, !model.readOnly else { throw DesktopError.stale }
         for (id, observation) in fresh {
             results[id] = observation
+            previous[id] = nil
             failures[id] = nil
         }
         if let agyFailure { failures["agy"] = agyFailure }
@@ -1403,15 +1676,23 @@ private struct ProviderInspection: View {
     private var selections: [ModelChoice] { inspections.rows.filter(\.included).map(\.choice) }
 
     var body: some View {
+        CompatibilityUpdates(model: model, status: $inspections.compatibility) {
+            inspections.invalidateChecks()
+            model.refresh()
+        }.id(model.identity?.incarnation)
+        let stale = providerIDs.filter { inspections.previous[$0] != nil }
         HStack {
             Text("Installed providers").font(.title2.bold()).accessibilityAddTraits(.isHeader)
             DesktopHelp("Local checks", "The service checks its own CLI environment. Sign in through your usual CLI as the user running LLMRelay. Model access, folder trust and project permissions are checked separately.")
             Spacer()
-            Button(inspections.checking.isEmpty ? "Check all locally" : "Checking…") {
+            Button(inspections.checking.isEmpty ? (stale.isEmpty ? "Check all locally" : "Recheck all locally") : "Checking…") {
                 inspections.check(providerIDs.map { ModelChoice(provider: $0) }, model: model)
             }.desktopAction(.primary).disabled(!inspections.checking.isEmpty)
         }
-        facts("Free · No model requests or project changes. Sign in through the provider CLI, then check again here.")
+        if !stale.isEmpty {
+            Text(verbatim: "Previous checks need refreshing · " + stale.map(providerName).joined(separator: ", "))
+        }
+        facts("Free · No model requests, installations or project changes. Sign-in stays in your usual provider CLI.")
         if model.project.isNull {
             Text("Choose a project above to check editing access. You can inspect installed providers now.")
         }
@@ -1419,9 +1700,8 @@ private struct ProviderInspection: View {
             ProviderRow(model: model, provider: provider)
         }
         let installations = providerIDs.compactMap { inspections.results[$0]?.installation }
-        if !installations.isEmpty {
-            ProviderUpgrade(installations: installations, state: model.state)
-        }
+        ProviderUpgrade(installations: installations, state: model.state,
+                        conversationVersions: inspections.conversationVersions)
         DisclosureGroup("Compare model settings") {
             modelComparison
         }
@@ -1490,9 +1770,10 @@ private struct LocalPreview: View {
                     if let check = item.check(choice) {
                         let listed = check["model_listed"]
                         let status = listed == true ? "Listed locally" : listed == false ? "Not listed locally" : "Local catalog unknown"
-                        Text(verbatim: modelSummary(check)).font(.headline)
-                        facts(status + " · Model access was not tested.")
                         InstallationFacts(item: item, choice: choice)
+                        if !item.version.isEmpty {
+                            facts(status + " · A local check can’t confirm access to this model.")
+                        }
                     } else {
                         facts("Settings changed. Check this selection before verification.")
                     }
@@ -1605,7 +1886,7 @@ func mainCheckoutIssue(_ installation: J, check: J, single: Bool) throws -> Stri
     let mode = single ? "writer" : "trip"
     if let issue = try versionIssue(installation, mode: mode) { return issue }
     if installation[mode + "_requires_worktree"].flag {
-        return "\(installation["executable_version"].text) requires a ticket with an isolated worktree."
+        return "\(installation["executable_version"].text) requires a separate copy. Choose Separate copy in Workflow."
     }
     return try profileIssue(installation, check: check, mode: mode)
 }
@@ -1618,7 +1899,7 @@ private func versionIssue(_ installation: J, mode: String) throws -> String? {
     let isolated = installation[mode + "_requires_worktree"]
     guard reason.isNull, isolated == true || isolated == false,
           installation[mode + "_supported_versions"].items.contains(.string(version)) else {
-        return "Check for a service update, then choose Check again to confirm support for \(version)."
+        return "Check for compatibility updates in Providers, then choose Check again to confirm support for \(version)."
     }
     return nil
 }
@@ -1670,7 +1951,7 @@ func agyProbeIssue(_ installation: J, status: J) -> String? {
         return "AGY \(status["version"].text) is unavailable for this check. Review supported versions in Providers → Overview."
     }
     switch status["sign_in"].text {
-    case "cli_available": return nil
+    case "cli_available", "unchecked": return nil
     case "authentication_required": return "Open agy in Terminal as the user running LLMRelay and sign in."
     default: return "The service could not confirm AGY sign-in. Open agy in Terminal as the user running LLMRelay to check the account."
     }
@@ -1683,14 +1964,20 @@ func validAgyInspection(_ item: J) -> Bool {
           item["version"].text.range(of: #"^[0-9][A-Za-z0-9.+-]{0,95}\z"#, options: .regularExpression) != nil,
           ["unqualified", "managed_sign_in_blocked_in_qualification", "interactive_role_tools_observed", "interactive_candidate"]
             .contains(runtime) else { return false }
-    // A CLI can support account checks before it can run a managed role.
-    if item["sign_in"] == "unchecked" { return runtime == "unqualified" }
-    return ["cli_available", "authentication_required", "undetermined"].contains(item["sign_in"].text)
+    // A signed release may independently qualify diagnostics and managed roles.
+    return ["unchecked", "cli_available", "authentication_required", "undetermined"].contains(item["sign_in"].text)
 }
 
 private extension ProviderObservation {
     var version: String { installation["executable_version"].text }
     var provider: String { installation["provider"].text }
+
+    var installationIssue: String {
+        if installation["executable_path"].text.isEmpty {
+            return "LLMRelay can’t find \(providerName(provider)). Check that the tool is installed for this Mac account, then check again. Sign-in hasn’t been checked."
+        }
+        return "LLMRelay found \(providerName(provider)) but couldn’t read its version. Check the installation, then check again."
+    }
 
     var signIn: String {
         if version.isEmpty { return "Sign-in unchecked. Check the CLI installation first." }
@@ -1698,7 +1985,7 @@ private extension ProviderObservation {
             switch agy["sign_in"].text {
             case "cli_available": return "Signed in for this service."
             case "authentication_required": return "Sign-in required for this service. Open agy in Terminal and sign in."
-            case "unchecked": return "Sign-in unchecked for this version and platform."
+            case "unchecked": return "Sign-in unchecked for this version. Check your account in agy in Terminal."
             default: return "Sign-in unknown. Check the account in agy in Terminal."
             }
         }
@@ -1731,7 +2018,7 @@ private extension ProviderObservation {
         guard !version.isEmpty else { return "Unavailable · Check the CLI installation." }
         let versions = installation[mode + "_supported_versions"].items
         if !versions.isEmpty && versions.allSatisfy({ !$0.text.isEmpty }) && !versions.contains(.string(version)) {
-            return "Incompatible version · Compare reviewed versions below."
+            return "Version not reviewed · Check for compatibility updates or use a listed version."
         }
         do {
             if let reason = try versionIssue(installation, mode: mode) { return "Unavailable · " + reason }
@@ -1755,7 +2042,7 @@ private extension ProviderObservation {
             default: return "Unavailable · This AGY version has no reviewed runtime for this mode."
             }
         }
-        let workspace = installation[mode + "_requires_worktree"].flag ? " · Isolated worktree required" : ""
+        let workspace = installation[mode + "_requires_worktree"].flag ? " · Separate copy required" : ""
         return "Compatible local settings" + workspace + " · Project verification separate"
     }
 }
@@ -1783,6 +2070,9 @@ private struct ProviderRow: View {
                 if let error = inspections.failures[provider] { Text(verbatim: error).foregroundColor(.orange) }
                 if let item = inspections.results[provider] {
                     InstallationFacts(item: item, choice: choice)
+                } else if let previous = inspections.previous[provider] {
+                    let version = previous.version.isEmpty ? "Version unavailable" : previous.version
+                    facts("Previous check · \(version) · \(previous.checked.formatted(date: .abbreviated, time: .standard)). Recheck to confirm support.")
                 } else {
                     facts("Version, sign-in and quota unchecked. Check again to see which modes this installation supports.")
                     if provider != "codex" { facts("Conversations require Codex.") }
@@ -1810,7 +2100,7 @@ private struct ProviderRow: View {
                 admission["state"] == "activated" && writers.contains { $0.id == admission["profile_revision_id"].text }
             }
             if !activated.isEmpty {
-                facts("\(activated.count) recorded writer activations. Check the exact profile and configuration before use.")
+                facts("\(activated.count) recorded writer \(activated.count == 1 ? "activation" : "activations"). Check the exact profile and configuration before use.")
             } else {
                 facts(writers.isEmpty ? "Add a writer in Writer profiles to use Single agent." :
                     "Writer unverified in recent records. Choose the writer and configuration in Writer profiles.")
@@ -1832,27 +2122,29 @@ private struct ProviderRow: View {
 }
 
 private struct InstallationFacts: View {
+    @EnvironmentObject private var inspections: ProviderInspections
     let item: ProviderObservation
     let choice: ModelChoice
 
     var body: some View {
         let installation = item.installation
-        let version = item.version.isEmpty ? "Version unavailable" : item.version
         VStack(alignment: .leading, spacing: 5) {
-            Text(verbatim: version + " · Last checked " + item.checked.formatted(date: .abbreviated, time: .standard))
-            Text(verbatim: item.signIn)
-            if let checked = item.agy.fields["gemini_quota_checked_at"], checked.timestampDate != nil {
-                facts("Quota checked " + checked.localTime)
-            }
-            ForEach(item.quota, id: \.self) { line in facts(line) }
             if item.version.isEmpty {
-                Text("Check the CLI installation and the service’s search path, then check again.")
-            }
-            facts("Local settings · \(choice.model.trimmed) · \(choice.effort.trimmed.readable) effort")
-            Group {
+                Text(verbatim: item.installationIssue).foregroundColor(.orange)
+                facts("Last checked " + item.checked.formatted(date: .abbreviated, time: .standard))
+            } else {
+                Text(verbatim: "Installed · " + item.version + " · Last checked " + item.checked.formatted(date: .abbreviated, time: .standard))
+                Text(verbatim: item.signIn)
+                facts("Local settings · \(choice.model.trimmed) · \(choice.effort.trimmed.readable) effort")
                 Text(verbatim: "Single agent · " + item.modeStatus("writer", choice: choice))
                 Text(verbatim: "TRIP · " + item.modeStatus("trip", choice: choice))
-                Text(verbatim: "Conversations · " + ConversationSupport.status(provider: item.provider, version: item.version))
+                Text(verbatim: "Conversations · " + ConversationSupport.status(
+                    provider: item.provider, version: item.version, versions: inspections.conversationVersions,
+                    reason: installation["conversation_unavailable_reason"].text))
+                if let checked = item.agy.fields["gemini_quota_checked_at"], checked.timestampDate != nil {
+                    facts("Quota checked " + checked.localTime)
+                }
+                ForEach(item.quota, id: \.self) { line in facts(line) }
             }
             if item.agy["runtime"] == "interactive_role_tools_observed" {
                 facts("During verification, open /mcp in the managed terminal. Close the panel and return keyboard control when the LLMRelay tools appear.")
@@ -1861,7 +2153,10 @@ private struct InstallationFacts: View {
                 VStack(alignment: .leading, spacing: 5) {
                     facts("Single agent · " + versions("writer"))
                     facts("TRIP · " + versions("trip"))
-                    if item.provider == "codex" { facts("Conversations · " + ConversationSupport.versions.joined(separator: ", ")) }
+                    if item.provider == "codex" {
+                        let versions = inspections.conversationVersions ?? []
+                        facts("Conversations · " + (versions.isEmpty ? "No supported versions reported." : versions.joined(separator: ", ")))
+                    }
                     if item.provider != "agy" && !installation["guidance"].text.isEmpty { facts(installation["guidance"].text) }
                     let path = installation["executable_path"].text
                     facts(path.isEmpty ? "Executable path unknown" : path)
@@ -1894,7 +2189,17 @@ struct ConversationInspection: View {
             let version = item.version.isEmpty ? "Codex version unavailable" : "Installed · " + item.version
             Text(verbatim: version + " · Last checked " + item.checked.formatted(date: .abbreviated, time: .standard))
             Text(verbatim: item.signIn)
-            Text(verbatim: ConversationSupport.status(provider: "codex", version: item.version))
+            Text(verbatim: ConversationSupport.status(provider: "codex", version: item.version,
+                                                      versions: inspections.conversationVersions,
+                                                      reason: item.installation["conversation_unavailable_reason"].text))
+                .task(id: item.checked) {
+                    do {
+                        let status = try await model.compatibility(CompatibilityUpdates.statusRequest)
+                        if !Task.isCancelled { inspections.compatibility = status }
+                    } catch {
+                        if !Task.isCancelled { inspections.compatibility = .null }
+                    }
+                }
         }
     }
 }

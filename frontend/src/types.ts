@@ -1451,6 +1451,16 @@ export interface ProviderValidationSelection {
   effort: string;
 }
 export type ProviderCheckPlan = "reuse_proof" | "model_call" | "unavailable";
+export interface CompatibilityUpdateStatus {
+  sequence: number | null;
+  updated_at: string | null;
+  expires_at: string | null;
+  last_checked_at: string | null;
+  automatic: boolean;
+  expired: boolean;
+  problem: string | null;
+  conversation_versions: string[];
+}
 /** What the service found locally for one provider; no model was contacted. */
 export interface ProviderInstallation {
   provider: ValidationProvider;
@@ -1463,6 +1473,7 @@ export interface ProviderInstallation {
   model_calls_disabled_reason: string | null;
   writer_unavailable_reason?: string | null;
   trip_unavailable_reason?: string | null;
+  conversation_unavailable_reason?: string | null;
   trip_supported_versions?: string[];
   writer_supported_versions?: string[];
   trip_requires_worktree?: boolean | null;

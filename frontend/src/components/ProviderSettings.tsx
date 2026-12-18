@@ -18,6 +18,7 @@ import type {
 import { ErrorNotice, TechnicalDetails } from "./ErrorNotice";
 import { ModelSelector } from "./ModelSelector";
 import { AgyInstallationCheck } from "./AgyInstallationCheck";
+import { CompatibilityUpdates } from "./CompatibilityUpdates";
 
 export interface ProviderSettingsProps {
   /** `AppState.provider_validation`; absent from older services. */
@@ -129,15 +130,18 @@ function InstallationFacts({ installation }: { installation: ProviderInstallatio
         {installation.account_identity
           ? `Account ${installation.account_identity}`
           : "Account identity unavailable"}
-        {installation.authentication && installation.authentication !== "cli_available"
-          ? ` · Sign-in: ${installation.authentication}`
-          : ""}
       </small>
+      {installation.authentication === "not_inspected" && (
+        <p className="hint">Check sign-in in your usual CLI. Check for compatibility updates above, then inspect again.</p>
+      )}
       {installation.trip_supported_versions && (
         <p className="hint">Supported TRIP versions · {installation.trip_supported_versions.join(", ") || "None reported"}</p>
       )}
       {installation.writer_supported_versions && (
         <p className="hint">Supported Single agent versions · {installation.writer_supported_versions.join(", ") || "None reported"}</p>
+      )}
+      {installation.provider === "codex" && installation.conversation_unavailable_reason && (
+        <p className="hint">Conversations unavailable. {installation.conversation_unavailable_reason}</p>
       )}
       {installation.trip_unavailable_reason
         ? <p className="hint">TRIP unavailable. {installation.trip_unavailable_reason}</p>
@@ -158,6 +162,7 @@ function InstallationFacts({ installation }: { installation: ProviderInstallatio
         <p className="hint">{installation.guidance}</p>
       )}
       <TechnicalDetails>
+        {installation.authentication && <p>Sign-in result · {installation.authentication}</p>}
         <p>{installation.executable_path ?? "No executable path found"}</p>
         {installation.model_calls_disabled_reason && (
           <p>{installation.model_calls_disabled_reason}</p>
@@ -253,6 +258,7 @@ export function ProviderSettings(
   const [previewBusy, setPreviewBusy] = useState(false);
   const [previewError, setPreviewError] = useState("");
   const previewRequest = useRef(0);
+  const [compatibilityRevision, setCompatibilityRevision] = useState(0);
   const [startBusy, setStartBusy] = useState(false);
   const [startError, setStartError] = useState("");
   const [startNotice, setStartNotice] = useState("");
@@ -394,6 +400,14 @@ export function ProviderSettings(
       <header>
         <h2 id="providers-title">Providers</h2>
       </header>
+      <CompatibilityUpdates onApplied={() => {
+        ++previewRequest.current;
+        setPreview(undefined);
+        setPreviewBusy(false);
+        setPreviewError("");
+        setCompatibilityRevision((current) => current + 1);
+        onChanged();
+      }} />
       <p className="hint">
         Inspect installed providers, versions and sign-in, and refresh local model
         catalogs. Inspection starts no agent session and does not confirm model
@@ -536,7 +550,7 @@ export function ProviderSettings(
           <TechnicalDetails><p>Inspection {currentPreview.preview_hash}</p></TechnicalDetails>
         </section>
       )}
-      <AgyInstallationCheck />
+      <AgyInstallationCheck key={compatibilityRevision} />
       {pendingStart && !resolvedStart && !startBusy && (
         <div className="warning" role="status">
           <p>

@@ -367,7 +367,7 @@ async fn installed_preflight() -> Result<()> {
             output: BufReader::new(child.stdout.take().context("stdout")?),
         };
         server
-            .start(release, None, &worktree, true, Channel::Writer)
+            .start(release.version(), None, &worktree, true, Channel::Writer)
             .await?;
         drop(server);
         ensure!(
@@ -489,7 +489,7 @@ async fn upgrade_replay_resume_needs_exact_release_and_idle_thread() -> Result<(
     let mut server = replay(&frames);
     assert_eq!(
         server
-            .start(release, Some(&id), &cwd, false, Channel::Writer)
+            .start(release.version(), Some(&id), &cwd, false, Channel::Writer)
             .await?,
         id
     );
@@ -506,12 +506,12 @@ async fn upgrade_replay_resume_needs_exact_release_and_idle_thread() -> Result<(
     newer[0]["result"]["userAgent"] = format!("llmrelay/{} (macOS)", sibling.number()).into();
     assert_eq!(
         replay(&newer)
-            .start(sibling, Some(&id), &cwd, false, Channel::Writer)
+            .start(sibling.version(), Some(&id), &cwd, false, Channel::Writer)
             .await?,
         id
     );
     assert!(replay(&newer)
-        .start(release, Some(&id), &cwd, false, Channel::Writer)
+        .start(release.version(), Some(&id), &cwd, false, Channel::Writer)
         .await
         .is_err());
 
@@ -530,7 +530,7 @@ async fn upgrade_replay_resume_needs_exact_release_and_idle_thread() -> Result<(
             .pointer_mut(path)
             .context("Missing fixture field")? = value.into();
         let error = replay(&changed)
-            .start(release, Some(&id), &cwd, false, Channel::Writer)
+            .start(release.version(), Some(&id), &cwd, false, Channel::Writer)
             .await
             .unwrap_err();
         assert!(error.to_string().contains(reason), "{error}");
@@ -758,6 +758,7 @@ async fn installed_trip_preflight() -> Result<()> {
             fs::create_dir_all(&cwd)?;
             let spec = trip::RoleLaunch {
                 release,
+                version: release.version(),
                 target: &[],
                 role,
                 service: &base,
@@ -810,7 +811,9 @@ async fn installed_trip_preflight() -> Result<()> {
                 input: child.stdin.take().context("Codex stdin")?,
                 output: BufReader::new(child.stdout.take().context("Codex stdout")?),
             };
-            server.start(release, None, &cwd, true, channel).await?;
+            server
+                .start(release.version(), None, &cwd, true, channel)
+                .await?;
             drop(server);
             ensure!(child.wait().await?.success(), "Unexpected preflight exit");
         }

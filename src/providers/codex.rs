@@ -15,7 +15,8 @@ pub(crate) mod structured_writer;
 // Compiled bridge support. The TRIP and writer packs independently authorize
 // each exact release. An isolated qualification build adds no account checks.
 pub(crate) const ORIGINAL_BRIDGE_VERSION: &str = "codex-cli 0.177.4";
-pub(crate) const STRUCTURED_VERSIONS: &[&str] = &[ORIGINAL_BRIDGE_VERSION, "codex-cli 0.178.0"];
+pub(crate) const CATALOG_BRIDGE_VERSION: &str = "codex-cli 0.178.0";
+pub(crate) const STRUCTURED_VERSIONS: &[&str] = &[ORIGINAL_BRIDGE_VERSION, CATALOG_BRIDGE_VERSION];
 // Add only the exact release under live evaluation, then clear it on promotion.
 #[cfg(any(test, feature = "codex-qualification"))]
 pub(crate) const QUALIFICATION_VERSION: Option<&str> = None;
@@ -49,6 +50,25 @@ pub(crate) fn is_structured_version(version: &str) -> bool {
     StructuredRelease::parse(version).is_some()
 }
 
+// Historical evidence must use its exact recorded adapter, independently
+// of whether a new session can be admitted today.
+pub(crate) fn mapped_trip_profile(binding: &str, version: &str, role: &str) -> bool {
+    use crate::provider_compatibility::AuthorityBinding;
+    let (Ok(binding), Ok(role)) = (
+        serde_json::from_str::<AuthorityBinding>(binding),
+        role.parse::<RoleKind>(),
+    ) else {
+        return false;
+    };
+    binding.provider == Provider::Codex
+        && binding.exact_version == version
+        && binding.profile_version.is_some()
+        && is_structured_version(binding.profile_version())
+        && binding.matches_compiled_profile(role)
+}
+
+pub(super) const PACKAGE_HELPERS: [&str; 2] = ["codex-code-mode-host", "codex-exec-server"];
+
 /// A standalone binary can report its version and sign-in but fail on turn/start.
 /// Resolve PATH symlinks before looking beside the CLI for package helpers.
 pub(crate) fn require_structured_package(executable: &Path, version: &str) -> Result<()> {
@@ -60,7 +80,7 @@ pub(crate) fn require_structured_package(executable: &Path, version: &str) -> Re
     let binary = executable
         .canonicalize()
         .context("Cannot locate the Codex CLI. Check its installation and try again.")?;
-    for name in ["codex-code-mode-host", "codex-exec-server"] {
+    for name in PACKAGE_HELPERS {
         let helper = binary.with_file_name(name);
         if !helper.is_file() || access(helper.as_path(), AccessFlags::X_OK).is_err() {
             bail!("Incomplete installation of {version}. The {name} helper is missing or cannot run. Install the complete matching macOS package and run Local inspection again.")
@@ -221,8 +241,13 @@ pub(crate) fn prepare_with_bundles(
         None => super::executable_and_version(Provider::Codex)?,
     };
     let contract_binding = bundles.resolve(Provider::Codex, &version, role)?;
-    super::require_trip_selection(Provider::Codex, &version, model, effort)?;
-    if let Some(release) = StructuredRelease::parse(&version) {
+    super::require_trip_selection(
+        Provider::Codex,
+        contract_binding.profile_version(),
+        model,
+        effort,
+    )?;
+    if let Some(release) = StructuredRelease::parse(contract_binding.profile_version()) {
         let root = assets
             .runner
             .ancestors()
@@ -231,6 +256,7 @@ pub(crate) fn prepare_with_bundles(
             .canonicalize()?;
         let spec = structured_writer::trip::RoleLaunch {
             release,
+            version: &version,
             target: read_denials,
             role,
             service: &root,
@@ -514,13 +540,15 @@ pub(crate) fn single_agent_native(
     } else {
         super::executable_and_version(Provider::Codex)?
     };
-    if let Some(release) = StructuredRelease::parse(&version) {
-        request.bundles.resolve_policy(
-            Provider::Codex,
-            &version,
-            crate::provider_compatibility::PolicyMode::SingleAgentWriter,
-        )?;
-        return structured_writer::prepare(request, scope, executable, release);
+    let binding = request.bundles.resolve_policy(
+        Provider::Codex,
+        &version,
+        crate::provider_compatibility::PolicyMode::SingleAgentWriter,
+    )?;
+    if let Some(release) = StructuredRelease::parse(binding.profile_version()) {
+        let mut native = structured_writer::prepare(request, scope, executable, release)?;
+        native.executable_version = version;
+        return Ok(native);
     }
     let (disabled_mcp_servers, config_identity, account_identity) = if synthetic {
         // Synthetic preparation never reads the person's Codex configuration.
@@ -922,7 +950,7 @@ pub fn require_current_native_policy(identity: &CapabilityIdentity, cwd: &Path) 
     if identity.provider != Provider::Codex {
         return Ok(());
     }
-    if is_structured_version(&identity.executable_version) {
+    if is_structured_version(identity.profile_version()) {
         return structured_writer::trip::require_current(identity, cwd);
     }
     require_native_policy_identity(identity)?;

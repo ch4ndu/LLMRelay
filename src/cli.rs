@@ -26,6 +26,9 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     Serve(ServeArgs),
+    /// Review an unsigned catalog or validate a signed release offline.
+    #[command(subcommand)]
+    Compatibility(CompatibilityAction),
     /// Explicit per-user background installation and desktop controls.
     Service(ServiceArgs),
     #[command(hide = true)]
@@ -74,6 +77,18 @@ enum Command {
     },
     #[command(hide = true)]
     UnixConnectProbe(UnixConnectProbeArgs),
+}
+
+#[derive(Debug, Subcommand)]
+enum CompatibilityAction {
+    /// Check structure and compiled profiles, without establishing trust.
+    Review { path: PathBuf },
+    /// Verify a signed catalog against the built-in trust roots.
+    Validate {
+        path: PathBuf,
+        #[arg(long)]
+        allow_expired: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -1160,6 +1175,13 @@ impl Cli {
 
 pub async fn run(cli: Cli) -> Result<()> {
     match cli.command {
+        Command::Compatibility(CompatibilityAction::Review { path }) => {
+            crate::catalog::inspect(&path, false, false)
+        }
+        Command::Compatibility(CompatibilityAction::Validate {
+            path,
+            allow_expired,
+        }) => crate::catalog::inspect(&path, true, allow_expired),
         Command::Service(args) => run_service(args).await,
         Command::ServiceRun(args) => {
             tracing_subscriber::fmt().init();

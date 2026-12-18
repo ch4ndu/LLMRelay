@@ -3210,6 +3210,8 @@ fn borrowed_checkout_baseline_requires_claim_and_preserves_start_identity() {
             bytes: 3,
             modified_seconds: 4,
             modified_nanos: 5,
+            sha256: None,
+            helper_sha256: Default::default(),
         },
         executable_version: "fixture".into(),
         account_identity: None,

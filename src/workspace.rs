@@ -14,27 +14,72 @@ pub struct RepositoryInfo {
 }
 
 pub fn inspect(path: &Path) -> Result<RepositoryInfo> {
+    let mut repository = inspect_metadata(path)?;
+    repository.dirty = !git(
+        &repository.root,
+        &["status", "--porcelain=v1", "--untracked-files=normal"],
+    )?
+    .is_empty();
+    Ok(repository)
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("This project needs a first commit.")]
+pub(crate) struct NoCommit;
+
+/// Registration needs the physical identity and commit, never working files.
+/// Leave dirty unset (false) here: status could execute a configured clean filter.
+pub(crate) fn inspect_for_registration(path: &Path) -> Result<RepositoryInfo> {
+    if !path.is_absolute() || !path.join(".git").try_exists()? {
+        bail!("Choose the top folder of a Git project")
+    }
+    let repository = inspect_metadata(path)?;
+    if repository.root != path.canonicalize()? {
+        bail!("Choose the top folder of a Git project")
+    }
+    Ok(repository)
+}
+
+fn inspect_metadata(path: &Path) -> Result<RepositoryInfo> {
     if !path.is_absolute() {
         bail!("repository path must be absolute")
     }
-    let root = PathBuf::from(git(path, &["rev-parse", "--show-toplevel"])?).canonicalize()?;
-    let common = PathBuf::from(git(&root, &["rev-parse", "--git-common-dir"])?);
+    let query = |cwd: &Path, args: &[&str]| -> Result<String> {
+        let output = read_only_git_command(cwd)?.args(args).output()?;
+        if !output.status.success() {
+            bail!("Could not read Git project information")
+        }
+        let mut value = String::from_utf8(output.stdout)?;
+        if value.ends_with('\n') {
+            value.pop();
+        }
+        Ok(value)
+    };
+    let root = PathBuf::from(query(path, &["rev-parse", "--show-toplevel"])?).canonicalize()?;
+    let common = PathBuf::from(query(&root, &["rev-parse", "--git-common-dir"])?);
     let common_directory = (if common.is_absolute() {
         common
     } else {
         root.join(common)
     })
     .canonicalize()?;
-    let head = git(
-        &root,
-        &["rev-parse", "--verify", "--end-of-options", "HEAD"],
-    )?;
-    let branch = git(&root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
-    let dirty = !git(
-        &root,
-        &["status", "--porcelain=v1", "--untracked-files=normal"],
-    )?
-    .is_empty();
+    let head = read_only_git_command(&root)?
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            "HEAD^{commit}",
+        ])
+        .output()?;
+    if head.status.code() == Some(1) {
+        return Err(NoCommit.into());
+    }
+    if !head.status.success() {
+        bail!("Could not read the current Git commit")
+    }
+    let head = String::from_utf8(head.stdout)?.trim().to_owned();
+    let branch = query(&root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
     let identity = format!("git:{}", common_directory.to_string_lossy());
     Ok(RepositoryInfo {
         root,
@@ -42,7 +87,7 @@ pub fn inspect(path: &Path) -> Result<RepositoryInfo> {
         identity,
         head,
         branch,
-        dirty,
+        dirty: false,
     })
 }
 
@@ -98,7 +143,7 @@ pub(crate) fn require_no_gitlinks(root: &Path, revisions: &[&str]) -> Result<()>
             .map(|revision| vec!["ls-tree", "-r", "-z", *revision, "--"]),
     );
     for arguments in inventories {
-        let output = workspace_git_command(root)?.args(arguments).output()?;
+        let output = read_only_git_command(root)?.args(arguments).output()?;
         if !output.status.success() {
             bail!("Could not inspect the repository for Git submodules; preparation and snapshot verification cannot continue.")
         }
@@ -347,6 +392,69 @@ pub fn committed_files(
         .context("an unbounded git cat-file read cannot exceed a bound")
 }
 
+/// Preview and configuration must bind the same regular files, even in a
+/// checkout with replace refs, a clean filter or pathspec characters.
+pub(crate) fn committed_guides(
+    common: &Path,
+    revision: &str,
+    paths: &[&str],
+    limit: usize,
+) -> Result<Vec<Vec<u8>>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !matches!(revision.len(), 40 | 64) || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("Invalid registered revision")
+    }
+    let git = || -> Result<Command> {
+        let mut command = read_only_git_command(common)?;
+        command
+            .env("GIT_DIR", common)
+            .env("GIT_LITERAL_PATHSPECS", "1");
+        Ok(command)
+    };
+    for path in paths {
+        validate_git_path(Path::new(path))?;
+    }
+    let output = git()?
+        .args(["ls-tree", "-lz", "--full-tree", revision, "--"])
+        .args(paths)
+        .output()?;
+    if !output.status.success() {
+        bail!("Could not inspect the registered commit")
+    }
+    let mut files = std::collections::BTreeMap::new();
+    for entry in std::str::from_utf8(&output.stdout)?.split_terminator('\0') {
+        let (metadata, path) = entry.split_once('\t').context("Malformed Git file")?;
+        let mut fields = metadata.split_ascii_whitespace();
+        if !matches!(fields.next(), Some("100644" | "100755")) || fields.next() != Some("blob") {
+            continue;
+        }
+        let oid = fields.next().context("Missing file identity")?;
+        let size: usize = fields.next().context("Missing file size")?.parse()?;
+        if size > limit {
+            bail!("guidance file {path} exceeds {limit} bytes")
+        }
+        files.insert(path, oid);
+    }
+    let objects = paths.iter().map(|&path| {
+        let oid = files.get(path).with_context(|| format!(
+            "guidance file {path} is not a committed regular file at the registered commit {revision}"
+        ))?;
+        Ok((*oid, path))
+    }).collect::<Result<Vec<_>>>()?;
+    snapshot_blobs(
+        common,
+        git()?,
+        &objects,
+        limit,
+        limit.saturating_mul(paths.len()),
+    )?
+    .into_iter()
+    .map(|blob| blob.context("Missing guide content"))
+    .collect()
+}
+
 /// Reads one extra byte to detect overflow, then kills and reaps the exact
 /// child before returning `None` instead of buffering a large historical blob.
 pub(crate) fn committed_files_within(
@@ -553,6 +661,18 @@ fn unsafe_git_operand(value: &[u8]) -> bool {
 pub(crate) fn workspace_git_command(cwd: &Path) -> Result<Command> {
     let inherited = std::env::vars_os();
     git_command_with_env(cwd, inherited.map(|(key, _)| key))
+}
+
+pub(crate) fn read_only_git_command(cwd: &Path) -> Result<Command> {
+    let mut command = workspace_git_command(cwd)?;
+    command
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(std::process::Stdio::null());
+    Ok(command)
 }
 
 fn git_command_with_env(

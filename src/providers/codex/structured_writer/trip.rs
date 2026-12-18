@@ -264,6 +264,7 @@ const POLICY_HASH: &str = "LLMRELAY_CODEX_TRIP_POLICY_HASH";
 
 pub(crate) struct RoleLaunch<'a> {
     pub release: StructuredRelease,
+    pub version: &'a str,
     pub role: RoleKind,
     pub target: &'a [PathBuf],
     pub service: &'a Path,
@@ -287,11 +288,16 @@ impl RoleLaunch<'_> {
             &[],
             self.target,
         )?;
-        let fingerprint = providers::executable_fingerprint(self.executable)?;
+        let fingerprint = providers::provider_fingerprint(Provider::Codex, self.executable)?;
         let argv = vec![
             CODEX_TRIP_BRIDGE.into(),
             "--".into(),
-            bridge_executable(self.release.version(), &fingerprint)?,
+            bound_executable(
+                self.version,
+                self.release.version(),
+                self.service,
+                &fingerprint,
+            )?,
             resume.unwrap_or_default().into(),
             self.role.to_string(),
             self.service
@@ -310,7 +316,7 @@ impl RoleLaunch<'_> {
             provider: Provider::Codex,
             role: self.role,
             executable: fingerprint.canonical_path,
-            executable_version: self.release.version().into(),
+            executable_version: self.version.into(),
             model: MODEL.into(),
             effort: "high".into(),
             cwd: self.cwd.into(),
@@ -399,7 +405,8 @@ pub(crate) fn require_current(identity: &CapabilityIdentity, cwd: &Path) -> Resu
         identity.security_policy["denied_read_floor"]["additional_denied_roots"].clone(),
     )?;
     let launch = RoleLaunch {
-        release: StructuredRelease::parse(&identity.executable_version)
+        version: &identity.executable_version,
+        release: StructuredRelease::parse(identity.profile_version())
             .context("Unknown Codex TRIP version")?,
         role: identity.role,
         target: &target,
@@ -420,6 +427,7 @@ pub(crate) fn require_current(identity: &CapabilityIdentity, cwd: &Path) -> Resu
 
 struct Invocation {
     release: StructuredRelease,
+    version: String,
     role: Role,
     executable: PathBuf,
     args: Vec<String>,
@@ -431,6 +439,7 @@ pub(crate) async fn run(arguments: Vec<String>) -> Result<()> {
     let invocation = tokio::task::spawn_blocking(move || invocation(&arguments)).await??;
     run_channel(
         invocation.release,
+        &invocation.version,
         invocation.role,
         &invocation.executable,
         &invocation.args,
@@ -445,18 +454,8 @@ fn invocation(arguments: &[String]) -> Result<Invocation> {
         bail!("Invalid Codex TRIP launch")
     };
     let role: RoleKind = role.parse().map_err(anyhow::Error::msg)?;
-    let (release, expected) = parse_bridge_executable(fingerprint)?;
-    crate::provider_compatibility::BundleSet::embedded().resolve(
-        Provider::Codex,
-        release.version(),
-        role,
-    )?;
-    let installed = providers::inspect_installation(Provider::Codex)?;
-    ensure!(
-        installed.executable_version == release.version()
-            && json!(expected) == json!(installed.executable),
-        "Codex changed before startup"
-    );
+    let (release, installed) =
+        resolve_bridge_executable(fingerprint, Some((role, Path::new(root))))?;
     let socket =
         PathBuf::from(std::env::var_os("AGENTICJIRA_ROLE_SOCKET").context("Missing role socket")?);
     let cwd = std::env::current_dir()?;
@@ -464,6 +463,7 @@ fn invocation(arguments: &[String]) -> Result<Invocation> {
     let target: Vec<PathBuf> = serde_json::from_str(targets)?;
     let launch = RoleLaunch {
         release,
+        version: &installed.executable_version,
         role,
         target: &target,
         service: Path::new(root),
@@ -507,6 +507,7 @@ fn invocation(arguments: &[String]) -> Result<Invocation> {
     };
     Ok(Invocation {
         release,
+        version: installed.executable_version,
         role,
         executable: installed.executable.canonical_path,
         args,

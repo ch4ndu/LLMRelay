@@ -205,14 +205,15 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Server<W, R> {
 
     async fn start(
         &mut self,
-        release: StructuredRelease,
+        version: &str,
         resume: Option<&str>,
         cwd: &Path,
         ephemeral: bool,
         channel: Channel,
     ) -> Result<String> {
         let home = PathBuf::from(std::env::var_os("HOME").context("No home")?).join(".codex");
-        self.initialize(release.number(), &home).await?;
+        self.initialize(version.trim_start_matches("codex-cli "), &home)
+            .await?;
         self.open_thread(resume, cwd, ephemeral, channel).await
     }
 
@@ -970,6 +971,91 @@ fn parse_bridge_executable(argument: &str) -> Result<(StructuredRelease, Executa
     Ok((release, executable))
 }
 
+// Embedded argv stays unchanged. A mapped launch also identifies its
+// instance so the isolated bridge can re-check the exact signed selection.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogLaunch {
+    root: PathBuf,
+    version: String,
+    profile: String,
+    executable: ExecutableFingerprint,
+}
+
+pub(crate) fn bound_executable(
+    version: &str,
+    profile: &str,
+    root: &Path,
+    executable: &ExecutableFingerprint,
+) -> Result<String> {
+    if version == profile {
+        return bridge_executable(version, executable);
+    }
+    Ok(serde_json::to_string(&CatalogLaunch {
+        root: root.into(),
+        version: version.into(),
+        profile: profile.into(),
+        executable: executable.clone(),
+    })?)
+}
+
+fn resolve_bridge_executable(
+    argument: &str,
+    trip: Option<(crate::domain::RoleKind, &Path)>,
+) -> Result<(StructuredRelease, providers::ProviderInstallation)> {
+    use crate::provider_compatibility::{BundleSet, PolicyMode};
+    let (release, version, expected, authorization) =
+        if let Ok(launch) = serde_json::from_str::<CatalogLaunch>(argument) {
+            if let Some((_, root)) = trip {
+                ensure!(launch.root == root, "Unexpected Codex service root");
+            }
+            let bundles =
+                BundleSet::embedded().with_catalog(crate::catalog::Catalog::open(&launch.root)?);
+            let (profile, scope) = if let Some((role, _)) = trip {
+                let binding = bundles.resolve(Provider::Codex, &launch.version, role)?;
+                (binding.profile_version().to_owned(), format!("trip:{role}"))
+            } else {
+                let binding = bundles.resolve_policy(
+                    Provider::Codex,
+                    &launch.version,
+                    PolicyMode::SingleAgentWriter,
+                )?;
+                ensure!(
+                    binding.native_calls_disabled_reason().is_none(),
+                    "Unqualified Codex writer"
+                );
+                (binding.profile_version().to_owned(), "writer".to_owned())
+            };
+            ensure!(
+                launch.profile == profile && launch.version != profile,
+                "Codex compatibility changed before launch"
+            );
+            let release =
+                StructuredRelease::parse(&profile).context("Unsupported Codex bridge profile")?;
+            (
+                release,
+                launch.version,
+                launch.executable,
+                Some((bundles, scope)),
+            )
+        } else {
+            let (release, expected) = parse_bridge_executable(argument)?;
+            if let Some((role, _)) = trip {
+                BundleSet::embedded().resolve(Provider::Codex, release.version(), role)?;
+            }
+            (release, release.version().to_owned(), expected, None)
+        };
+    let installed = providers::inspect_installation(Provider::Codex)?;
+    ensure!(
+        installed.executable_version == version && installed.executable == expected,
+        "Codex changed before startup"
+    );
+    if let Some((bundles, scope)) = authorization {
+        providers::check_artifact(&bundles, &installed, &scope)?;
+    }
+    Ok((release, installed))
+}
+
 pub(crate) async fn run(mut arguments: Vec<String>) -> Result<()> {
     ensure!(
         cfg!(target_os = "macos")
@@ -977,12 +1063,9 @@ pub(crate) async fn run(mut arguments: Vec<String>) -> Result<()> {
             && arguments[2..5] == ["app-server", "--stdio", "--strict-config"],
         "Invalid writer launch"
     );
-    let (release, executable) = parse_bridge_executable(&arguments[0])?;
-    let current = providers::executable_fingerprint(&executable.canonical_path)?;
-    ensure!(
-        json!(executable) == json!(current),
-        "Codex changed before startup"
-    );
+    let reserved = arguments[0].clone();
+    let (release, current) =
+        tokio::task::spawn_blocking(move || resolve_bridge_executable(&reserved, None)).await??;
     let prompt = arguments.pop().context("Missing prompt")?;
     let resume = (!arguments[1].is_empty()).then_some(arguments[1].as_str());
     let role = Role {
@@ -996,8 +1079,9 @@ pub(crate) async fn run(mut arguments: Vec<String>) -> Result<()> {
     };
     run_channel(
         release,
+        &current.executable_version,
         role,
-        &current.canonical_path,
+        &current.executable.canonical_path,
         &arguments[2..],
         resume,
         &prompt,
@@ -1035,6 +1119,7 @@ fn child_command(executable: &Path, cwd: &Path, arguments: &[String]) -> Command
 
 async fn run_channel(
     release: StructuredRelease,
+    version: &str,
     mut role: Role,
     executable: &Path,
     arguments: &[String],
@@ -1057,7 +1142,7 @@ async fn run_channel(
     };
     role.thread = timeout(
         Duration::from_secs(60),
-        server.start(release, resume, &role.cwd, false, role.channel),
+        server.start(version, resume, &role.cwd, false, role.channel),
     )
     .await??;
     role.event("SessionStart", "", json!({})).await?;
@@ -1139,6 +1224,7 @@ async fn live_turn(
     };
     run_channel(
         release,
+        &installation.executable_version,
         role,
         &installation.executable.canonical_path,
         &args,

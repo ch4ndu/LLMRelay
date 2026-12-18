@@ -158,17 +158,22 @@ private struct DiffAnchor: Identifiable {
 private struct DiffNote: View {
     let path: String
     let anchor: DiffAnchor
-    let submit: (String, Int, Int, String) -> Bool
+    let usedBytes: Int
+    let submit: (ReviewNote) -> Bool
     @Environment(\.dismiss) private var dismiss
     @State private var note = ""
+    @State private var from = ""
     @State private var through = ""
     @State private var unavailable = false
     @State private var confirmDiscard = false
 
     var body: some View {
-        let last = through.isEmpty ? anchor.line : Int(through) ?? 0
-        let valid = (anchor.line...anchor.count).contains(last)
+        let first = from.isEmpty ? anchor.line : Int(from) ?? 0
+        let last = through.isEmpty ? first : Int(through) ?? 0
+        let valid = first > 0 && last >= first && last <= anchor.count
         let body = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        let draft = ReviewNote(path: path, side: anchor.side, start: first, end: last, text: body)
+        let total = usedBytes + (usedBytes > 0 ? 2 : 0) + draft.formatted.utf8.count
         VStack(alignment: .leading, spacing: 12) {
             Text("Draft line comment").font(.headline)
             ScrollView {
@@ -176,14 +181,15 @@ private struct DiffNote: View {
                     .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
             }.frame(maxHeight: 64)
             HStack {
-                Text("\(anchor.side.capitalized) · Line \(anchor.line) through")
-                TextField(String(anchor.line), text: $through).frame(width: 70).accessibilityLabel("Last line")
+                Text("\(anchor.side.capitalized) · Line")
+                TextField(String(anchor.line), text: $from).frame(width: 70).accessibilityLabel("First line")
+                Text("through")
+                TextField(String(first), text: $through).frame(width: 70).accessibilityLabel("Last line")
             }
-            if !valid { Text("Choose a line from \(anchor.line) to \(anchor.count).").foregroundColor(.orange) }
+            if !valid { Text("Choose lines in order from 1 to \(anchor.count).").foregroundColor(.orange) }
             TextEditor(text: $note).frame(height: 90).accessibilityLabel("Draft line comment")
-            Text("Drafts go with your next request for changes. Feedback and all drafts share a 16,384-byte limit.")
-                .font(.callout).foregroundColor(.secondary)
-            if body.isEmpty { Text("Enter a comment to add a draft.").font(.callout) }
+            Text("This goes to the agent only when you send feedback.").font(.callout).foregroundColor(.secondary)
+            ReviewBudget(bytes: total)
             if unavailable {
                 Text("Couldn’t add this comment. Copy your text and check that the file is still open for review.")
                     .foregroundColor(.orange)
@@ -194,9 +200,9 @@ private struct DiffNote: View {
                     if note.isEmpty { dismiss() } else { confirmDiscard = true }
                 }.keyboardShortcut(.cancelAction)
                 Button("Add draft comment") {
-                    if submit(anchor.side, anchor.line, last, body) { dismiss() }
+                    if submit(draft) { dismiss() }
                     else { unavailable = true }
-                }.desktopAction(.primary).disabled(!valid || body.isEmpty)
+                }.desktopAction(.primary).disabled(!valid || body.isEmpty || total > ReviewNote.limit)
             }
         }.padding(20).frame(width: 420)
             .interactiveDismissDisabled(!note.isEmpty)
@@ -211,7 +217,8 @@ struct DiffViewer: View {
     let path: String
     let before: String
     let after: String
-    let onComment: (String, Int, Int, String) -> Bool
+    let usedBytes: Int
+    let onComment: (ReviewNote) -> Bool
     var initialSearch: String = ""
     var canComment: Bool = true
 
@@ -265,7 +272,7 @@ struct DiffViewer: View {
                 }
             }
         }
-        .sheet(item: $anchor) { DiffNote(path: path, anchor: $0, submit: onComment) }
+        .sheet(item: $anchor) { DiffNote(path: path, anchor: $0, usedBytes: usedBytes, submit: onComment) }
     }
 
     private struct Query: Equatable {
@@ -341,7 +348,19 @@ struct DiffViewer: View {
             Text("−\(diff.deletions)").foregroundColor(removal)
             if ignoreWhitespace { Text("Ignoring whitespace").foregroundColor(.orange) }
             Spacer()
-            if canComment { Text("Choose a line number to add a draft comment.").foregroundColor(.secondary) }
+            if canComment {
+                Text("Choose a line number or").foregroundColor(.secondary)
+                Button("Add comment") {
+                    let index = selected ?? filter.changes.first ?? 0
+                    guard diff.rows.indices.contains(index) else { return }
+                    let row = diff.rows[index]
+                    if let line = row.after {
+                        anchor = DiffAnchor(side: "after", line: line + 1, count: diff.after.count)
+                    } else if let line = row.before {
+                        anchor = DiffAnchor(side: "before", line: line + 1, count: diff.before.count)
+                    }
+                }.controlSize(.small)
+            }
         }.font(.caption.monospacedDigit()).padding(.horizontal, 12).padding(.vertical, 6)
         if diff.grouped {
             Text("Large edits are shown as whole replacements. Counts include all lines in those sections.")

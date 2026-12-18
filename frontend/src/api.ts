@@ -12,6 +12,7 @@ import type {
   CmuxKeyboardControlOutcome,
   CmuxViewOutcome,
   Command,
+  CompatibilityUpdateStatus,
   HistorySelection,
   HistoricalSource,
   HistoricalSourceKey,
@@ -1110,6 +1111,44 @@ export async function inspectAgyInstallation(signal: AbortSignal): Promise<AgyIn
   throw new Error("The service returned an unfamiliar AGY inspection result. Refresh after updating LLMRelay.");
 }
 
+export type CompatibilityRequest =
+  | { kind: "status" | "refresh" }
+  | { kind: "settings"; automatic: boolean }
+  | { kind: "import"; file: File };
+
+function validCompatibilityUpdateStatus(value: unknown): value is CompatibilityUpdateStatus {
+  const versions = field(value, "conversation_versions");
+  const sequence = field(value, "sequence");
+  return (sequence === null || nonnegativeInteger(sequence)) &&
+    ["updated_at", "last_checked_at", "expires_at"].every((key) => {
+      const date = field(value, key);
+      return date === null || typeof date === "string" && Number.isFinite(Date.parse(date));
+    }) &&
+    typeof field(value, "automatic") === "boolean" && typeof field(value, "expired") === "boolean" &&
+    (field(value, "problem") === null || typeof field(value, "problem") === "string") &&
+    Array.isArray(versions) && versions.every((version: unknown) => typeof version === "string" && version.length > 0);
+}
+
+export async function providerCompatibility(
+  request: CompatibilityRequest,
+  signal: AbortSignal,
+  epoch = captureMutationEpoch(),
+): Promise<CompatibilityUpdateStatus> {
+  const read = request.kind === "status";
+  const path = read ? "/api/compatibility" : `/api/compatibility/${request.kind}`;
+  const input = request.kind === "import" ? { envelope: await request.file.text() } :
+    request.kind === "settings" ? { automatic: request.automatic } : {};
+  const value = await json<unknown>(
+    path, read ? { signal } : { signal, method: "POST", body: JSON.stringify(input) },
+    request.kind === "refresh" ? 40_000 : undefined, [], undefined, epoch, read ? "read" : "mutation",
+  );
+  assertMutationEpoch(epoch);
+  if (!validCompatibilityUpdateStatus(value) || request.kind === "settings" && value.automatic !== request.automatic) {
+    throw new Error("Could not confirm the compatibility status.");
+  }
+  return value;
+}
+
 export const getModelCatalog = (provider: Provider) =>
   json<ModelCatalog>(
     `/api/model-catalog?provider=${encodeURIComponent(provider)}`,
@@ -1554,11 +1593,13 @@ export const listHistoryPaneViews = (selection: HistorySelection) =>
 /** Inspects providers locally and plans each check; no model is contacted. */
 export const previewProviderValidation = (
   selections: ProviderValidationSelection[],
+  epoch?: number,
+  signal?: AbortSignal,
 ) =>
   featureOperation("read", PROVIDER_VALIDATION_FEATURE, {
     kind: "provider_validation_preview",
     selections,
-  }, providerValidationPreviewIsCurrent);
+  }, providerValidationPreviewIsCurrent, epoch, signal);
 /**
  * Starts exactly the previewed plan. Reusing `id` replays the same batch; a
  * changed local input since the preview is refused, so preview again.

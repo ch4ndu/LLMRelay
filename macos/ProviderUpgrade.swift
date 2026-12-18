@@ -1,10 +1,155 @@
 import SwiftUI
+import UniformTypeIdentifiers
+
+@MainActor
+struct CompatibilityUpdates: View {
+    @ObservedObject var model: DesktopModel
+    @Binding var status: J
+    let changed: () -> Void
+    @State private var importing = false
+    @State private var running = false
+    @State private var notice = ""
+    @State private var error = ""
+
+    var body: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Compatibility updates").font(.headline)
+                    DesktopHelp("Compatibility updates", "Online checks download signed information from GitHub. To update offline, import compatibility.signed.json from LLMRelay’s compatibility releases. Offline copies can miss withdrawn support. Checks won’t install a CLI or grant project access.")
+                    Spacer()
+                    if running { ProgressView().controlSize(.small) }
+                    Button("Reload status") { run(Self.statusRequest) }
+                        .help("Read the current status from the local service.")
+                }
+                if !status.isNull {
+                    Text(verbatim: summary).font(.callout).foregroundColor(.secondary)
+                    if status["expired"].flag {
+                        Text("This information has expired. Check for updates or import a new file before using a new CLI version.")
+                            .foregroundColor(.orange)
+                    }
+                    if !status["problem"].text.isEmpty {
+                        Text(verbatim: status["problem"].text).foregroundColor(.orange)
+                    }
+                }
+                HStack {
+                    Button("Check for compatibility updates") {
+                        run(DesktopRequest(path: "/api/compatibility/refresh", body: .object([:])))
+                    }.help("Free. Checks GitHub for supported CLI versions without contacting a model.")
+                    Button("Import signed update…") { importing = true }
+                }
+                if !status.isNull {
+                    Toggle("Check automatically each day", isOn: Binding(get: { status["automatic"].flag }, set: { value in
+                        run(DesktopRequest(path: "/api/compatibility/settings", body: ["automatic": .bool(value)]))
+                    }))
+                }
+                if !error.isEmpty { Text(verbatim: error).foregroundColor(.orange) }
+                if !notice.isEmpty { Text(verbatim: notice).font(.callout) }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .disabled(running || model.readOnly || model.busy || model.pending != nil || model.confirmation != nil)
+            .padding(6)
+        }
+        .task(id: model.readOnly) {
+            guard !model.readOnly else { return }
+            await perform(Self.statusRequest)
+        }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in
+            do {
+                let url = try result.get()
+                let access = url.startAccessingSecurityScopedResource()
+                defer { if access { url.stopAccessingSecurityScopedResource() } }
+                let file = try Self.readFile(url)
+                run(DesktopRequest(path: "/api/compatibility/import", body: ["envelope": .string(file)]))
+            } catch let failure as CocoaError where failure.code == .userCancelled {
+                return
+            } catch {
+                notice = ""
+                self.error = "Choose a readable signed JSON file up to 512 KB."
+            }
+        }
+    }
+
+    static let statusRequest = DesktopRequest(path: "/api/compatibility", body: nil)
+
+    static func readFile(_ url: URL) throws -> String {
+        guard url.isFileURL, try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true
+        else { throw DesktopError.invalid }
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        guard let data = try file.read(upToCount: DesktopRequest.compatibilityLimit + 1),
+              data.count <= DesktopRequest.compatibilityLimit, let text = String(data: data, encoding: .utf8),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw DesktopError.invalid }
+        return text
+    }
+
+    private var summary: String {
+        let checked = status["last_checked_at"]
+        let updated = status["updated_at"]
+        let expires = status["expires_at"]
+        let source = updated.isNull ? "Signed compatibility update" : "Signed update saved " + updated.localTime
+        return [status["sequence"].isNull ? "Included with LLMRelay" : source,
+                checked.isNull ? "No online check yet" : "Last online check " + checked.localTime,
+                expires.isNull ? nil : (status["expired"].flag ? "Expired " : "Expires ") + expires.localTime]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private func run(_ request: DesktopRequest) {
+        let identity = model.identity
+        Task {
+            guard identity == model.identity, model.page == .providers, model.providerTab == .overview else { return }
+            await perform(request)
+        }
+    }
+
+    private func perform(_ request: DesktopRequest) async {
+        guard !running, !model.readOnly else { return }
+        let identity = model.identity
+        running = true
+        error = ""
+        notice = ""
+        defer { running = false }
+        do {
+            let next = try await model.compatibility(request)
+            guard identity == model.identity, !Task.isCancelled else { return }
+            let imported = request.path == "/api/compatibility/import"
+            let online = request.path == "/api/compatibility/refresh"
+            // Opening Overview establishes a baseline. It must not cancel a local check.
+            let firstRead = status.isNull
+            let updated = firstRead ? (imported || online) :
+                ["sequence", "expired", "conversation_versions"].contains { next[$0] != status[$0] }
+            status = next
+            if updated { changed() }
+            if (imported || online) && next["problem"].isNull && !next["expired"].flag {
+                let source = imported ? "Signed file imported." : "Checked GitHub for signed updates."
+                if firstRead {
+                    notice = source + " Check providers locally to see current support."
+                } else {
+                    notice = source + (updated ? " Support changed. Check providers locally to see the new results." : " Support is unchanged.")
+                }
+            }
+        } catch {
+            guard identity == model.identity, !Task.isCancelled else { return }
+            switch error {
+            case DesktopError.unsupported:
+                self.error = "Update LLMRelay and restart the service to use compatibility updates."
+            case DesktopError.refused where request.path == "/api/compatibility/import":
+                self.error = "Couldn’t accept this update. Choose the latest signed file from LLMRelay."
+            case DesktopError.refused where request.path == "/api/compatibility/refresh":
+                self.error = "Couldn’t download a verified update. Check your connection or import a signed file."
+            default:
+                self.error = "Couldn’t confirm the compatibility status. Check the service and reload status before trying again."
+            }
+        }
+    }
+}
 
 // Compare release metadata only. Eligibility for an actual launch still comes
 // from the service after it inspects the installed binary and project profile.
 struct ProviderUpgrade: View {
     let installations: [J]
     let state: J
+    let conversationVersions: [String]?
     @State private var provider = "codex"
     @State private var proposals: [String: String] = [:]
 
@@ -18,11 +163,11 @@ struct ProviderUpgrade: View {
                     }
                 }.pickerStyle(.segmented).labelsHidden()
                 if let installation = installations.first(where: { $0["provider"].text == provider }) {
-                    UpgradeCheck(installation: installation, state: state,
+                    UpgradeCheck(installation: installation, state: state, conversationVersions: conversationVersions,
                                  proposed: Binding(get: { proposals[provider] ?? "" }, set: { proposals[provider] = $0 }))
                         .id(provider)
                 } else {
-                    Text("Choose Check again on this provider above to load reviewed versions.")
+                    Text("Choose Check again for this provider to load reviewed versions. This is free.")
                 }
             }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
         }.onAppear {
@@ -35,6 +180,7 @@ struct ProviderUpgrade: View {
 private struct UpgradeCheck: View {
     let installation: J
     let state: J
+    let conversationVersions: [String]?
     @Binding var proposed: String
     @State private var submitted: String?
 
@@ -52,13 +198,15 @@ private struct UpgradeCheck: View {
             .font(.callout).foregroundColor(.secondary)
         if submitted == proposed {
             if let version = UpgradePreview.version(proposed, provider: provider) {
-                Text(verbatim: UpgradePreview.advice(version, installation: installation))
+                Text(verbatim: UpgradePreview.advice(version, installation: installation,
+                                                     conversationVersions: conversationVersions))
                     .font(.headline).fixedSize(horizontal: false, vertical: true)
                 Text(verbatim: "Proposed · " + version).textSelection(.enabled)
                 Text("TRIP · \(UpgradePreview.status(version, versions: installation["trip_supported_versions"]))")
                 Text("Single agent · \(UpgradePreview.status(version, versions: installation["writer_supported_versions"]))")
                 if provider == "codex" {
-                    Text(verbatim: "Conversations · " + ConversationSupport.status(provider: provider, version: version))
+                    Text(verbatim: "Conversations · " + ConversationSupport.status(provider: provider, version: version,
+                                                                                 versions: conversationVersions))
                 }
                 let projects = UpgradePreview.projects(state, provider: provider)
                 Text("Projects using this CLI (\(projects.count))").font(.headline)
@@ -117,10 +265,10 @@ enum UpgradePreview {
         }
         return list.contains(.string(version))
             ? "Reviewed version. Project access is checked separately."
-            : "No reviewed support. Use a listed version or a compatible LLMRelay release."
+            : "No reviewed support. Check for compatibility updates or use a listed version."
     }
 
-    static func advice(_ version: String, installation: J) -> String {
+    static func advice(_ version: String, installation: J, conversationVersions: [String]?) -> String {
         let installed = installation["executable_version"].text
         if installed == version { return "You already have this version." }
         let trip = installation["trip_supported_versions"].items
@@ -132,8 +280,8 @@ enum UpgradePreview {
         let current = J.string(installed)
         let losesMode = (trip.contains(current) && !trip.contains(proposed)) ||
             (writer.contains(current) && !writer.contains(proposed)) ||
-            (installation["provider"] == "codex" && ConversationSupport.versions.contains(installed)
-                && !ConversationSupport.versions.contains(version))
+            (installation["provider"] == "codex" && conversationVersions?.contains(installed) == true
+                && conversationVersions?.contains(version) == false)
         if losesMode { return "Keep your current version if you use a mode that would lose support." }
         if !trip.contains(proposed) && !writer.contains(proposed) {
             return "Avoid this version for TRIP and Single agent. Neither mode has reviewed support."

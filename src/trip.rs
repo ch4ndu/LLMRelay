@@ -11428,7 +11428,7 @@ pub(crate) fn validate_functional_runtime_evidence(
     }
     require_runtime_probe_session_policy(connection, session, launch.role, None)?;
     if launch.provider == Provider::Codex
-        && crate::providers::codex::is_structured_version(&launch.executable_version)
+        && crate::providers::codex::is_structured_version(launch.profile_version())
     {
         crate::providers::codex::structured_writer::evidence::verify_runtime(
             connection,
@@ -12104,7 +12104,7 @@ pub(crate) fn require_setup_session_confinement(
             .context("AGY setup launch lacks structured target read denials")?
         }
         Provider::Codex => {
-            if crate::providers::codex::is_structured_version(&identity.executable_version) {
+            if crate::providers::codex::is_structured_version(identity.profile_version()) {
                 crate::providers::codex::structured_writer::trip::require_current(
                     &identity, &workspace,
                 )?;
@@ -17959,7 +17959,7 @@ fn read_verified_regular(root: &Path, path: &Path, expected: &str) -> Result<Vec
     }
     Ok(bytes)
 }
-fn is_secret_like(value: &str) -> bool {
+pub(crate) fn is_secret_like(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     lower == ".env"
         || lower.contains("credential")
@@ -18460,6 +18460,8 @@ mod read_only_profile_boundary_tests {
                     bytes: 3,
                     modified_seconds: 4,
                     modified_nanos: 5,
+                    sha256: None,
+                    helper_sha256: Default::default(),
                 },
                 executable_version: "1.0".into(),
                 role: RoleKind::CodeReviewer,

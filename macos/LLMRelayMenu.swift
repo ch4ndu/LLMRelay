@@ -250,7 +250,10 @@ private final class CommandRunner: Sendable {
                 if detail.contains("does not support the native workspace") { throw WorkspaceProblem.incompatible }
             }
             if workspace || arguments == ["attention"] { throw WorkspaceProblem.failed }
-            if arguments == ["install"] { throw InstallationFailure(detail) }
+            if arguments == ["install"] || arguments == ["start"] {
+                let failure = InstallationFailure(detail)
+                if arguments == ["install"] || failure.incompatibleVersion != nil { throw failure }
+            }
             throw MenuError.message("The service could not finish that request. Refresh and check the diagnostics folder.")
         }
         guard written == (input?.count ?? 0) else { throw DesktopError.unavailable }
@@ -524,6 +527,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                     self.attentionLabel = "Attention unavailable"
                 }
                 self.identity = identity
+                self.desktop.managedDataDirectory = identity.data_dir
                 self.selectedRoot = identity.data_dir
                 self.workspace.path = identity.data_dir
                 self.workspace.clear()
@@ -603,7 +607,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                 self.failures = min(self.failures + 1, 4)
                 self.startAfterInstall = nil
                 self.workspace.settingUp = false
-                if arguments == ["install"] {
+                if arguments == ["install"] || error is InstallationFailure {
                     self.workspace.installFailure = error as? InstallationFailure ?? InstallationFailure(error.localizedDescription)
                     self.notice = ""
                 } else if arguments == ["start"] {
@@ -852,10 +856,16 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         if workspace.canSetUpAndStart {
             row("Set up and start", #selector(setupAndStart), needsRunner: true)
         }
-        row(workspace.installationHeld ? "Retry installation after recovery" : (status?.installTitle ?? "Install service"),
-            #selector(install), enabled: workspace.canInstall, needsRunner: true)
-        row("Start service", #selector(start), enabled: workspace.canStart, needsRunner: true)
-        row(workspace.stopTitle, #selector(stop), enabled: workspace.canStop, needsRunner: true)
+        if !workspace.incompatibleDatabase {
+            row(workspace.installationHeld ? "Retry installation after recovery" : (status?.installTitle ?? "Install service"),
+                #selector(install), enabled: workspace.canInstall, needsRunner: true)
+            if !workspace.canStop {
+                row("Start service", #selector(start), enabled: workspace.canStart, needsRunner: true)
+            }
+        }
+        if workspace.canStop {
+            row(workspace.stopTitle, #selector(stop), needsRunner: true)
+        }
         row(status?.loginActionTitle ?? "Enable start at login", #selector(toggleLogin), enabled: canChangeLogin, needsRunner: true)
         row(notificationsEnabled ? "Disable notifications" : "Enable notifications…", #selector(toggleNotifications), enabled: identity != nil)
         if workspace.notificationsDenied { row("Notification settings…", #selector(notificationSettings)) }
@@ -866,7 +876,10 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         item.button?.title = status?.observed == .draining || workspace.shutdown == .stopping ? "LLMRelay · stopping" : "LLMRelay"
     }
 
-    private var canChangeLogin: Bool { status?.installed == true && status?.pending_installation == false }
+    private var canChangeLogin: Bool {
+        guard let status, status.installed, !status.pending_installation else { return false }
+        return !workspace.installationHeld || status.login_enabled || status.login_pending != nil
+    }
     @objc private func setupAndStart() {
         guard !busy, !workspace.settingUp, !shuttingDown, !desktop.busy, desktop.confirmation == nil,
               workspace.canSetUpAndStart, let status, status.instance_key == identity?.instance_key,

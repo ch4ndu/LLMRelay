@@ -70,7 +70,7 @@ impl PreparedLaunch {
             return crate::store::json_hash(&prompt);
         }
         if self.config.provider == Provider::Codex
-            && codex::is_structured_version(&self.config.executable_version)
+            && codex::is_structured_version(self.config.profile_version())
         {
             if self.config.argv != self.arguments
                 || self.arguments.first().map(String::as_str) != Some(CODEX_TRIP_BRIDGE)
@@ -266,7 +266,7 @@ pub fn inspect_installation(provider: Provider) -> Result<ProviderInstallation> 
     let (path, executable_version) = executable_and_version(provider)?;
     Ok(ProviderInstallation {
         provider,
-        executable: executable_fingerprint(&path)?,
+        executable: provider_fingerprint(provider, &path)?,
         executable_version,
     })
 }
@@ -275,7 +275,7 @@ pub(crate) fn executable_fingerprint(path: &Path) -> Result<ExecutableFingerprin
     let canonical = path
         .canonicalize()
         .with_context(|| format!("resolve provider executable {}", path.display()))?;
-    let metadata = canonical.metadata()?;
+    let (metadata, digest) = image_digest(&canonical)?;
     Ok(ExecutableFingerprint {
         canonical_path: canonical,
         device: metadata.dev(),
@@ -283,7 +283,194 @@ pub(crate) fn executable_fingerprint(path: &Path) -> Result<ExecutableFingerprin
         bytes: metadata.size(),
         modified_seconds: metadata.mtime(),
         modified_nanos: metadata.mtime_nsec(),
+        sha256: Some(digest),
+        helper_sha256: Default::default(),
     })
+}
+
+// A single launch can prepare, reserve and re-check a large CLI many times.
+// Never reuse a digest across an inode or metadata change, including a write
+// that restored mtime. Cache content only, never eligibility or revocations.
+fn image_digest(path: &Path) -> Result<(std::fs::Metadata, String)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::{LazyLock, Mutex};
+    type ImageKey = (u64, u64, u64, i64, i64, i64, i64);
+    static DIGESTS: LazyLock<Mutex<std::collections::HashMap<ImageKey, String>>> =
+        LazyLock::new(Default::default);
+    let key = |m: &std::fs::Metadata| {
+        (
+            m.dev(),
+            m.ino(),
+            m.size(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("Read provider executable {}", path.display()))?;
+    let metadata = file.metadata()?;
+    anyhow::ensure!(metadata.is_file(), "Expected a regular executable file");
+    let identity = key(&metadata);
+    let cached = DIGESTS
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&identity).cloned());
+    let digest = match cached {
+        Some(digest) => digest,
+        None => {
+            let mut hasher = Sha256::new();
+            let size = std::io::copy(&mut file, &mut hasher)?;
+            anyhow::ensure!(
+                size == metadata.len() && key(&file.metadata()?) == identity,
+                "Provider changed while reading. Check the installation again."
+            );
+            let digest = hex::encode(hasher.finalize());
+            if let Ok(mut cache) = DIGESTS.lock() {
+                if cache.len() >= 64 {
+                    cache.clear();
+                }
+                cache.insert(identity, digest.clone());
+            }
+            digest
+        }
+    };
+    anyhow::ensure!(
+        key(&path.symlink_metadata()?) == identity,
+        "Provider changed while reading. Check the installation again."
+    );
+    Ok((metadata, digest))
+}
+
+pub(super) fn provider_fingerprint(
+    provider: Provider,
+    path: &Path,
+) -> Result<ExecutableFingerprint> {
+    let mut file = executable_fingerprint(path)?;
+    if provider == Provider::Codex {
+        for name in codex::PACKAGE_HELPERS {
+            let helper = file.canonical_path.with_file_name(name);
+            if helper.try_exists()? {
+                let (_, digest) = image_digest(&helper)?;
+                file.helper_sha256.insert(name.into(), digest);
+            }
+        }
+    }
+    Ok(file)
+}
+
+pub(crate) fn check_artifact(
+    bundles: &crate::provider_compatibility::BundleSet,
+    installation: &ProviderInstallation,
+    scope: &str,
+) -> Result<()> {
+    checked_profile(bundles, installation, scope).map(|_| ())
+}
+
+pub(crate) fn checked_profile(
+    bundles: &crate::provider_compatibility::BundleSet,
+    installation: &ProviderInstallation,
+    scope: &str,
+) -> Result<String> {
+    let Some(catalog) = bundles.catalog() else {
+        return Ok(installation.executable_version.clone());
+    };
+    let executable = &installation.executable;
+    let digest = executable
+        .sha256
+        .as_deref()
+        .context("Verify this provider again to check the installed files.")?;
+    catalog.check_artifact(
+        installation.provider,
+        &installation.executable_version,
+        scope,
+        digest,
+        &executable.helper_sha256,
+    )
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("The installed provider files changed. Verify this profile and start a new session.")]
+pub(crate) struct ProviderFilesChanged;
+
+pub(crate) fn require_unchanged_artifact(
+    bundles: &crate::provider_compatibility::BundleSet,
+    provider: Provider,
+    version: &str,
+    expected: &ExecutableFingerprint,
+    scope: &str,
+) -> Result<()> {
+    let executable = provider_fingerprint(provider, &expected.canonical_path)?;
+    anyhow::ensure!(&executable == expected, ProviderFilesChanged);
+    check_artifact(
+        bundles,
+        &ProviderInstallation {
+            provider,
+            executable,
+            executable_version: version.to_owned(),
+        },
+        scope,
+    )
+}
+
+/// Re-check the exact reserved mode and bytes before spawning or authorizing
+/// a command. A catalog can change while a permission dialog is open.
+pub(crate) fn require_session_profile(
+    db: &rusqlite::Connection,
+    bundles: &crate::provider_compatibility::BundleSet,
+    session: &str,
+    epoch: &str,
+    provider: Provider,
+) -> Result<String> {
+    use crate::provider_compatibility::PolicyMode;
+    let (role, version, executable, hash): (String, String, Option<String>, Option<String>) =
+        db.query_row(
+            "SELECT g.role,s.executable_version,json_extract(s.capability_identity_json,'$.executable'),
+                 CASE WHEN g.role='single_agent' THEN json_extract(s.capability_identity_json,'$.policy_binding_hash')
+                      ELSE json_extract(s.capability_identity_json,'$.compatibility.effective_hash') END
+             FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id
+             WHERE s.id=?1 AND s.transcript_epoch=?2 AND s.provider=?3 AND g.provider=s.provider",
+            rusqlite::params![session, epoch, provider.to_string()],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+        )?;
+    // In-memory contract fixtures have no native executable and the
+    // supervisor forbids launching them.
+    if bundles.is_synthetic() {
+        return Ok(version);
+    }
+    let (scope, profile, current_hash) = if role == crate::domain::ExecutionActor::SINGLE_AGENT_KEY
+    {
+        let binding = bundles.resolve_policy(provider, &version, PolicyMode::SingleAgentWriter)?;
+        (
+            "writer".into(),
+            binding.profile_version().to_owned(),
+            binding.effective_hash,
+        )
+    } else {
+        let binding = bundles.resolve(
+            provider,
+            &version,
+            role.parse().map_err(anyhow::Error::msg)?,
+        )?;
+        (
+            format!("trip:{role}"),
+            binding.profile_version().to_owned(),
+            binding.effective_hash,
+        )
+    };
+    anyhow::ensure!(
+        hash.as_ref() == Some(&current_hash),
+        "Provider support changed. Verify this profile and start a new session."
+    );
+    let expected = serde_json::from_str(
+        &executable.context("Verify the installed provider and start a new session.")?,
+    )?;
+    require_unchanged_artifact(bundles, provider, &version, &expected, &scope)?;
+    Ok(profile)
 }
 
 /// Non-secret local sign-in facts for an app-wide check. `account_identity`
@@ -1006,12 +1193,11 @@ pub(crate) fn bind_checkout_launch(
 ) -> Result<()> {
     let config = &mut launch.config;
     if config.provider == Provider::Claude
-        && claude::uses_isolated_trip_policy(&config.executable_version)
+        && claude::uses_isolated_trip_policy(config.profile_version())
     {
         bail!("This Claude Code version requires a task with an isolated worktree.")
     }
-    if config.provider == Provider::Codex
-        && codex::is_structured_version(&config.executable_version)
+    if config.provider == Provider::Codex && codex::is_structured_version(config.profile_version())
     {
         bail!(
             "Codex CLI {} requires a task with an isolated worktree.",
@@ -1424,7 +1610,7 @@ fn assemble_single_agent_launch(
     });
     let mut identity = SingleAgentNativeIdentity {
         provider: request.provider,
-        executable: executable_fingerprint(&native.executable)?,
+        executable: provider_fingerprint(request.provider, &native.executable)?,
         executable_version: native.executable_version,
         account_identity: native.account_identity,
         config_identity: native.config_identity,
@@ -1432,6 +1618,15 @@ fn assemble_single_agent_launch(
         hook_revision: native.hook_revision,
         policy_binding_hash: binding.effective_hash.clone(),
     };
+    check_artifact(
+        request.bundles,
+        &ProviderInstallation {
+            provider: request.provider,
+            executable_version: identity.executable_version.clone(),
+            executable: identity.executable.clone(),
+        },
+        "writer",
+    )?;
     if let Some(scope) = request.checkout_scope {
         // The inherited workspace profile permits ambient reads beyond these explicit denials.
         identity.security_policy["checkout_scope"] = scope.clone();
@@ -1452,7 +1647,7 @@ fn assemble_single_agent_launch(
         let (expected_launch, expected_native) =
             crate::provider_compatibility::expected_native_revisions(
                 request.provider,
-                &binding.exact_version,
+                binding.profile_version(),
                 binding.mode,
             )
             .map_err(|()| anyhow::anyhow!("No exact Claude native contract for this binding"))?;
@@ -1467,7 +1662,7 @@ fn assemble_single_agent_launch(
         }
     }
     let structured = request.provider == Provider::Codex
-        && codex::is_structured_version(&identity.executable_version);
+        && codex::is_structured_version(binding.profile_version());
     let mut arguments = native.arguments;
     if structured {
         if binding.exact_version != identity.executable_version
@@ -1483,8 +1678,10 @@ fn assemble_single_agent_launch(
             [
                 CODEX_WRITER_BRIDGE.to_owned(),
                 "--".to_owned(),
-                codex::structured_writer::bridge_executable(
+                codex::structured_writer::bound_executable(
                     &identity.executable_version,
+                    binding.profile_version(),
+                    request.service_root,
                     &identity.executable,
                 )?,
                 request.native_session_id.unwrap_or_default().to_owned(),
@@ -1614,7 +1811,7 @@ pub(crate) fn prepare_role_launch_with_policies(
                 None => executable_and_version(provider)?,
             };
             let binding = bundles.resolve(provider, &version, role)?;
-            require_trip_selection(provider, &version, model, effort)?;
+            require_trip_selection(provider, binding.profile_version(), model, effort)?;
             if !cfg!(target_os = "macos") {
                 bail!("The AGY role candidate requires macOS");
             }
@@ -1637,7 +1834,12 @@ pub(crate) fn prepare_role_launch_with_policies(
                 ),
                 ("LLMRELAY_AGY_PROMPT".into(), prompt.to_owned()),
             ];
-            let argv = agy::interactive_arguments(&version, model, effort, native_session_id)?;
+            let argv = agy::interactive_arguments(
+                binding.profile_version(),
+                model,
+                effort,
+                native_session_id,
+            )?;
             let mut config=LaunchConfig{provider,role,executable:exe.canonicalize()?,executable_version:version,
                 model:model.into(),effort:effort.into(),cwd:cwd.canonicalize()?,argv:argv.clone(),
                 environment_keys:vec!["TMPDIR".into()],
@@ -1646,7 +1848,7 @@ pub(crate) fn prepare_role_launch_with_policies(
                     "policy_revision":"agy-native-role-v2","role_tools":agy_role_tools::role_tool_names(&role.to_string())?,
                     "native_task_delivery":"conversation_bound_pre_invocation","native_storage":"one_reserved_database","workspace_write":role==RoleKind::Implementer}),
                 hook_revision:"llmrelay-agy-hook-v1".into(),capability_status:crate::domain::CapabilityStatus::Unverified, compatibility:Some(binding)};
-            if config.executable_version == agy::EMBEDDED_SERVER_VERSION {
+            if config.profile_version() == agy::EMBEDDED_SERVER_VERSION {
                 config.security_policy["language_server"] = "embedded".into();
             }
             Ok(PreparedLaunch {
@@ -1691,7 +1893,7 @@ pub fn capability_identity(config: &LaunchConfig) -> Result<CapabilityIdentity> 
     }
     Ok(CapabilityIdentity {
         provider: config.provider,
-        executable: executable_fingerprint(&config.executable)?,
+        executable: provider_fingerprint(config.provider, &config.executable)?,
         executable_version: config.executable_version.clone(),
         role: config.role,
         model: config.model.clone(),
@@ -1767,6 +1969,15 @@ pub fn require_current_capability_identity_with_bundles(
             }
             .into(),
         );
+    }
+    if !bundles.is_synthetic() {
+        require_unchanged_artifact(
+            bundles,
+            identity.provider,
+            &identity.executable_version,
+            &identity.executable,
+            &format!("trip:{}", identity.role),
+        )?;
     }
     match identity.provider {
         Provider::Codex => codex::require_current_native_policy(identity, cwd),
@@ -1946,7 +2157,7 @@ fn normalize_text(value: &str, config: &LaunchConfig) -> String {
         normalize_path_ending(&mut normalized, "/role.sock", "<role-socket>");
     }
     if config.provider == Provider::Claude
-        && claude::uses_isolated_trip_policy(&config.executable_version)
+        && claude::uses_isolated_trip_policy(config.profile_version())
     {
         // The quoted runner in inline JSON may contain whitespace (Application Support).
         // Only normalize the runner in the protected instance, never a lookalike suffix.
@@ -2044,7 +2255,7 @@ pub fn executable_and_version(provider: Provider) -> Result<(PathBuf, String)> {
     Ok((path, version))
 }
 
-fn locate_provider_executable(provider: Provider) -> Result<PathBuf> {
+pub(crate) fn locate_provider_executable(provider: Provider) -> Result<PathBuf> {
     let name = match provider {
         Provider::Codex => "codex",
         Provider::Claude => "claude",
@@ -2062,7 +2273,11 @@ fn locate_provider_executable(provider: Provider) -> Result<PathBuf> {
         )
         .into());
     }
-    Ok(PathBuf::from(String::from_utf8(path_output)?.trim()))
+    // Bind version, digest and the process launch to the same target even
+    // when the package manager switches its CLI symlink during a session.
+    PathBuf::from(String::from_utf8(path_output)?.trim())
+        .canonicalize()
+        .with_context(|| format!("Resolve the installed {name} executable"))
 }
 
 pub(crate) fn provider_executable_version(provider: Provider, path: &Path) -> Result<String> {
@@ -2182,6 +2397,53 @@ pub fn role_channel_instructions(role: RoleKind, executable: &Path, socket: &Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_length_provider_and_helper_replacements_invalidate_identity() -> Result<()> {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&root)?;
+        let exe = root.join("codex");
+        let helper = root.join("codex-exec-server");
+        std::fs::write(&exe, "abc")?;
+        std::fs::write(&helper, "abc")?;
+        let original = provider_fingerprint(Provider::Codex, &exe)?;
+        assert_eq!(
+            original.sha256.as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        assert_eq!(
+            original.helper_sha256["codex-exec-server"],
+            original.sha256.as_ref().unwrap().as_str()
+        );
+        let prior_mtime = helper.metadata()?.modified()?;
+        std::fs::write(&helper, "def")?;
+        std::fs::File::options()
+            .write(true)
+            .open(&helper)?
+            .set_modified(prior_mtime)?;
+        let new_helper = provider_fingerprint(Provider::Codex, &exe)?;
+        assert_ne!(new_helper.helper_sha256, original.helper_sha256);
+        assert!(require_unchanged_artifact(
+            &crate::provider_compatibility::BundleSet::embedded(),
+            Provider::Codex,
+            "codex-cli 0.178.0",
+            &original,
+            "writer"
+        )
+        .is_err());
+        assert_eq!(new_helper.sha256, original.sha256);
+        std::fs::write(&exe, "def")?;
+        assert_ne!(
+            provider_fingerprint(Provider::Codex, &exe)?.sha256,
+            original.sha256
+        );
+        let mut legacy = serde_json::to_value(original)?;
+        legacy.as_object_mut().unwrap().remove("sha256");
+        let old: ExecutableFingerprint = serde_json::from_value(legacy)?;
+        assert!(old.sha256.is_none());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn normalize_path_ending_preserves_multibyte_whitespace() {

@@ -5,8 +5,9 @@
 ## Choose a workflow
 
 On your Mac, select a project and choose **New ticket**. Use **Finish later**
-to keep incomplete edits on this Mac. **Save draft on server** saves a ticket
-without starting work. **Queue task** makes it eligible to start. If automatic
+to keep incomplete edits on this Mac. Open **Inbox → Private · On this Mac**
+and choose your project to resume a draft. **Save to project** saves a ticket
+without starting work. **Queue ticket** makes it eligible to start. If automatic
 start is on, the service can pick it up immediately and use your account quota.
 
 Open a ticket from **Board**. A run is one attempt to complete it. A session
@@ -171,8 +172,19 @@ as the agent's own report. **Accept result** completes the task only when the
 service offers it for that exact result and captured candidate; if the result
 changes approved instruction files, accepting also accepts those changes. An
 agent exit, its report text or passing checks never complete the task.
-Accepting does not merge anything: integration is recorded separately from a
-dependent task's **Changes** tab after you merge the changes yourself.
+In the Mac app, choose **View changes** to compare the saved result. A line
+comment stays in a draft until you send feedback. Saving a ticket note records
+it in the ticket history without asking the writer to do more work.
+
+For a separate copy, acceptance keeps the result in LLMRelay and leaves your
+original folder untouched. Open **View accepted changes** to review it again.
+**Save patch…** writes the full text change, including setup files added since
+the starting commit, to a new file outside your projects and LLMRelay data.
+Use your Git app to apply the patch to a clean copy of that commit. If the
+change includes binary files, links, unsupported permission changes or exceeds
+the size limits, LLMRelay explains the problem and saves nothing. For an
+original-folder run, the changes are already in that folder. Record integration
+on a dependent ticket only after merging the changes yourself.
 
 **Request changes** needs your feedback and starts a linked new run with a fresh
 conversation; the earlier result stays recorded and check authorizations do

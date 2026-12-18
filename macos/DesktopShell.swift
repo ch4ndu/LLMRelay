@@ -102,7 +102,7 @@ extension DesktopModel {
     }
 }
 
-private extension DesktopPage {
+extension DesktopPage {
     var symbol: String {
         switch self {
         case .inbox: return "tray"
@@ -186,6 +186,9 @@ struct DesktopShell: View {
                 }
                 if let pending = model.pending, !model.busy {
                     recovery(pending)
+                }
+                if (visiblePage == .providers || visiblePage == .decisions) && !model.ticketHasEdits {
+                    ParkedTicketAction(model: model)
                 }
                 pageContent
             }
@@ -391,7 +394,7 @@ struct DesktopShell: View {
         if offline {
             offlinePage = page
         } else if page != visiblePage {
-            if page == .sessions { showSessions() }
+            if page == .sessions && !model.ticketHasEdits { showSessions() }
             else { model.navigate(page) }
         }
     }
@@ -557,7 +560,7 @@ struct DesktopShell: View {
                 }.frame(maxHeight: 128)
             }
             if offline {
-                Text("Reconnect to inspect this request. Nothing will be resent automatically.")
+                Text("This action is saved in the original workspace. Reconnect to check it. Nothing is resent automatically.")
             } else if record.identity != model.identity {
                 Text("This request belongs to a previous service session. Inspect the current workspace before removing the record.")
             } else if record.reconciliationID != nil {
@@ -569,7 +572,8 @@ struct DesktopShell: View {
             }
             HStack {
                 if offline || !model.storageAvailable {
-                    Button("Refresh") { send(.refresh) }.disabled(workspace.busy)
+                    Button("Check connection") { send(.refresh) }.disabled(workspace.busy)
+                    CopyRecoveryDetails(model: workspace, pending: record)
                 } else {
                     Button("Check request status") { model.checkRequestStatus() }
                 }
@@ -579,9 +583,11 @@ struct DesktopShell: View {
                     }
                 }
                 Spacer()
-                Button(record.reconciliationID == nil ? "Remove saved request…" : "Remove saved reconciliation…") {
-                    model.reviewRemoval()
-                }.disabled(offline || !model.storageAvailable)
+                if !offline && model.storageAvailable {
+                    Button(record.reconciliationID == nil ? "Remove saved request…" : "Remove saved reconciliation…") {
+                        model.reviewRemoval()
+                    }
+                }
             }.controlSize(.small)
         }
         .font(.callout).padding(12).frame(maxWidth: .infinity, alignment: .leading)
@@ -601,11 +607,18 @@ struct DesktopShell: View {
         VStack(alignment: .leading, spacing: 16) {
             Text(verbatim: review.title).font(.title2.bold())
             ScrollView {
-                Text(verbatim: review.detail).textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(verbatim: review.detail).textSelection(.enabled)
+                    DisclosureGroup("Technical details") {
+                        if !review.technicalDetail.isEmpty {
+                            Text(verbatim: review.technicalDetail).font(.caption).textSelection(.enabled)
+                            CopyReviewText(title: "Copy technical details", text: review.technicalDetail)
+                        }
+                        Text(verbatim: "Service data folder · " + workspace.path)
+                            .font(.caption).foregroundColor(.secondary).textSelection(.enabled)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
             }.frame(maxHeight: 330)
-            Text(verbatim: "Service data folder · " + workspace.path)
-                .font(.caption).foregroundColor(.secondary).textSelection(.enabled)
             HStack {
                 Spacer()
                 Button("Cancel") { model.cancelConfirmation() }.keyboardShortcut(.cancelAction)

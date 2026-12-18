@@ -224,7 +224,7 @@ struct ProjectBoard: View {
                     model.openAttention(item["target"], id: item.id)
                 }.desktopAction(.navigation)
             } else if (draft || queued) && state.progress.remedy == .project {
-                Button("Open project setup") {
+                Button(state.projectAction) {
                     model.openOverview(.projects, revision: revision, project: projectID, task: ticket.id)
                 }.desktopAction(.navigation)
             }

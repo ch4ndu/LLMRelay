@@ -556,6 +556,10 @@ impl Application {
             bail!("Synthetic contexts cannot prepare native conversation execution")
         }
         let installation = providers::inspect_installation(crate::domain::Provider::Codex)?;
+        let bundles = &self.store.compatibility_bundles;
+        let template = bundles.profile_version(installation.provider, &installation.executable_version, "conversation")
+            .context("This version of Codex is no longer available for Conversations. Check for compatibility updates.")?;
+        providers::check_artifact(bundles, &installation, "conversation")?;
         let release = if provisional {
             #[cfg(test)]
             {
@@ -570,7 +574,7 @@ impl Application {
                 bail!("Provisional conversation qualification is unavailable in production")
             }
         } else {
-            crate::provider_compatibility::conversation_release(
+            bundles.conversation_release(
                 &installation.executable_version,
                 &profile.model,
                 &profile.effort,
@@ -603,10 +607,8 @@ impl Application {
         if repository.identity != repository_identity {
             bail!("The conversation repository has moved; register and prepare it again")
         }
-        let (disabled_mcp, preflight) = providers::codex::inspect_conversation_preflight(
-            &repository.root,
-            &installation.executable_version,
-        )?;
+        let (disabled_mcp, preflight) =
+            providers::codex::inspect_conversation_preflight(&repository.root, &template)?;
         let sockets = self
             .paths
             .socket_dir
@@ -635,7 +637,7 @@ impl Application {
         let policy_hash = json_hash(&serde_json::to_value(&config)?)?;
         let identity = adapter::ConversationNativeIdentity {
             executable: installation.executable,
-            schema_hash: adapter::schema_for_version(&installation.executable_version)
+            schema_hash: adapter::schema_for_version(&template)
                 .context("Unsupported Codex conversation protocol version")?
                 .into(),
             executable_version: installation.executable_version,

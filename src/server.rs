@@ -841,6 +841,12 @@ pub(crate) async fn serve_locked(
     let coordinator_app = app.clone();
     let drain_observation = Arc::new(tokio::sync::Notify::new());
     let coordinator_drain_observation = drain_observation.clone();
+    let automatic = app.store.compatibility_bundles.catalog().map(|catalog| {
+        tokio::spawn(crate::catalog::automatic(
+            catalog.clone(),
+            shutdown_rx.clone(),
+        ))
+    });
     let mut reconcile_shutdown = shutdown_rx.clone();
     let coordinator_lock = Arc::clone(&lock);
     let backup_cancelled = Arc::new(AtomicBool::new(false));
@@ -996,6 +1002,9 @@ pub(crate) async fn serve_locked(
 
     backup_cancelled.store(true, AtomicOrdering::SeqCst);
     let _ = shutdown_tx.send(true);
+    if let Some(task) = automatic {
+        let _ = task.await;
+    }
     let shutdown_error = match shutdown_owner.await {
         Ok(Ok(())) => None,
         Ok(Err(error)) => Some(format!("shutdown owner failed: {error:#}")),
@@ -1142,6 +1151,11 @@ fn web_router(web_state: WebState) -> Router {
         .route("/api/state/wait", get(api_state_wait))
         .route("/api/restart-preview", get(api_restart_preview))
         .route("/api/model-catalog", get(api_model_catalog))
+        .route("/api/compatibility", get(api_compatibility_status))
+        .route(
+            "/api/compatibility/{action}",
+            post(api_compatibility_action).layer(DefaultBodyLimit::max(1024 * 1024)),
+        )
         .route("/api/providers/agy/installation", get(api_agy_installation))
         .route(
             "/api/providers/agy/sessions/{session}/{epoch}/startup",
@@ -1594,14 +1608,44 @@ fn agy_startup_unavailable() -> Response {
         .into_response()
 }
 
+fn compatibility_response(app: &Application, action: &str, body: serde_json::Value) -> Response {
+    match crate::catalog::request(&app.store.compatibility_bundles, action, body) {
+        Ok(status) => Json(status).into_response(),
+        Err(error) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({"error":error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_compatibility_status(State(state): State<WebState>) -> Response {
+    compatibility_response(&state.app, "status", serde_json::Value::Null)
+}
+
+async fn api_compatibility_action(
+    State(state): State<WebState>,
+    AxumPath(action): AxumPath<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    if !matches!(action.as_str(), "import" | "refresh" | "settings") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let permits = state.app.blocking_operations.clone();
+    admitted_blocking_work(permits, move || {
+        compatibility_response(&state.app, &action, body)
+    })
+    .await
+    .unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())
+}
+
 async fn api_agy_installation(State(state): State<WebState>, headers: HeaderMap) -> Response {
     if let Err(response) = require_browser(&state, &headers) {
         return response;
     }
-    match admitted_blocking_work(
-        state.app.blocking_operations.clone(),
-        crate::providers::agy::inspect,
-    )
+    match admitted_blocking_work(state.app.blocking_operations.clone(), move || {
+        crate::providers::agy::inspect(&state.app.store.compatibility_bundles)
+    })
     .await
     {
         Ok(installation) => Json(installation).into_response(),
@@ -5724,6 +5768,10 @@ updated: 2026-01-01T00:00:00Z
                 ("GET", "/api/state/wait?revision=invalid"),
                 ("GET", "/api/restart-preview"),
                 ("GET", "/api/model-catalog?provider=invalid"),
+                ("GET", "/api/compatibility"),
+                ("POST", "/api/compatibility/refresh"),
+                ("POST", "/api/compatibility/import"),
+                ("POST", "/api/compatibility/settings"),
                 ("GET", "/api/providers/agy/installation"),
                 ("GET", "/api/providers/agy/sessions/fixture/epoch/startup"),
                 ("GET", "/api/tasks/fixture/role-preparations"),
@@ -5742,6 +5790,18 @@ updated: 2026-01-01T00:00:00Z
                 protocol::HTTP_HEADER,
                 serde_json::json!({"generation":1,"client_kind":"browser","required_features":["http_operational_v1"]}),
             );
+            let (text,status)=exchange("GET","/api/compatibility",&declaration,"").await;
+            assert!(text.starts_with("HTTP/1.1 200"),"{text}");
+            assert_eq!(status["automatic"],false);
+            assert!(status["sequence"].is_null());
+            let (text,_)=exchange("POST","/api/compatibility/import",&declaration,r#"{"envelope":"{}"}"#).await;
+            assert!(text.starts_with("HTTP/1.1 422"),"{text}");
+            let (text,_)=exchange("POST","/api/compatibility/refresh",&declaration,r#"{"url":"https://example.org"}"#).await;
+            assert!(text.starts_with("HTTP/1.1 422"),"{text}");
+            let (text,preferences)=exchange("POST","/api/compatibility/settings",&declaration,r#"{"automatic":true}"#).await;
+            assert!(text.starts_with("HTTP/1.1 200"),"{text}");
+            assert_eq!(preferences["automatic"],true);
+            assert!(preferences["sequence"].is_null());
             let path = "/api/diagnostics/runtime-bindings";
             let text = request("GET", path, "", "", "").await;
             assert!(text.starts_with("HTTP/1.1 401"), "{text}");

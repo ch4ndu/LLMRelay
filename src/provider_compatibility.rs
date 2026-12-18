@@ -88,6 +88,24 @@ fn conversation_release_inner(
     platform: &str,
     provisional: bool,
 ) -> anyhow::Result<String> {
+    let (pack, bytes) = compiled_conversation(version)?;
+    if let Some(scope) = &pack.tested_scope {
+        if scope.platform != platform || scope.model != model || scope.effort != effort {
+            anyhow::bail!(
+                "Codex 0.170.0 conversations require {} on {} with {} effort.",
+                scope.model,
+                scope.platform,
+                scope.effort
+            );
+        }
+    }
+    if !provisional && !pack.independently_qualified() {
+        anyhow::bail!("Native conversations are unqualified in this release. An independently reviewed native qualification is required before project probing or execution.")
+    }
+    Ok(digest(bytes.as_bytes()))
+}
+
+fn compiled_conversation(version: &str) -> anyhow::Result<(ConversationRelease, &'static str)> {
     use crate::providers::codex_app_server as conversation;
     let bytes = match version {
         conversation::EXACT_VERSION => CONVERSATION_BYTES,
@@ -106,24 +124,10 @@ fn conversation_release_inner(
     {
         anyhow::bail!("This executable has no supported native conversation contract.")
     }
-    if version == conversation::VERSION_0170 {
-        let scope = pack
-            .tested_scope
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Missing tested Codex conversation scope"))?;
-        if scope.platform != platform || scope.model != model || scope.effort != effort {
-            anyhow::bail!(
-                "Codex 0.170.0 conversations require {} on {} with {} effort.",
-                scope.model,
-                scope.platform,
-                scope.effort
-            );
-        }
+    if version == conversation::VERSION_0170 && pack.tested_scope.is_none() {
+        anyhow::bail!("Missing tested Codex conversation scope")
     }
-    if !provisional && !pack.independently_qualified() {
-        anyhow::bail!("Native conversations are unqualified in this release. An independently reviewed native qualification is required before project probing or execution.")
-    }
-    Ok(hex::encode(Sha256::digest(bytes.as_bytes())))
+    Ok((pack, bytes))
 }
 
 #[cfg(test)]
@@ -220,6 +224,8 @@ pub struct ProviderCompatibilityBinding {
     pub pack_id: String,
     pub predicate_id: String,
     pub exact_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_version: Option<String>,
     pub contract_id: String,
     pub contract_revision: String,
     pub effective_hash: String,
@@ -228,6 +234,14 @@ pub struct ProviderCompatibilityBinding {
     // Provenance is deliberately excluded from CapabilityIdentity serialization.
     pub pack_revision: String,
     pub bundle_hash: String,
+}
+
+impl ProviderCompatibilityBinding {
+    pub(crate) fn profile_version(&self) -> &str {
+        self.profile_version
+            .as_deref()
+            .unwrap_or(&self.exact_version)
+    }
 }
 
 pub fn matched_explanation(
@@ -265,11 +279,46 @@ pub struct AuthorityBinding {
     pub pack_id: String,
     pub predicate_id: String,
     pub exact_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_version: Option<String>,
     pub contract_id: String,
     pub contract_revision: String,
     pub effective_hash: String,
     pub session_class: SessionClass,
     pub required_evidence: Vec<String>,
+}
+
+impl AuthorityBinding {
+    pub(crate) fn profile_version(&self) -> &str {
+        self.profile_version
+            .as_deref()
+            .unwrap_or(&self.exact_version)
+    }
+
+    /// Check the stored contract for consistency only. Live admission also
+    /// requires the current instance's catalog and executable checks.
+    pub(crate) fn matches_compiled_profile(&self, role: RoleKind) -> bool {
+        if let Some(profile) = &self.profile_version {
+            if validate_profile(
+                self.provider,
+                &self.exact_version,
+                profile,
+                &format!("trip:{role}"),
+            )
+            .is_err()
+            {
+                return false;
+            }
+        }
+        BundleSet::embedded()
+            .resolve_role(
+                self.provider,
+                &self.exact_version,
+                self.profile_version(),
+                role,
+            )
+            .is_ok_and(|binding| Self::from(&binding) == *self)
+    }
 }
 
 impl From<&ProviderCompatibilityBinding> for AuthorityBinding {
@@ -281,6 +330,7 @@ impl From<&ProviderCompatibilityBinding> for AuthorityBinding {
             pack_id: value.pack_id.clone(),
             predicate_id: value.predicate_id.clone(),
             exact_version: value.exact_version.clone(),
+            profile_version: value.profile_version.clone(),
             contract_id: value.contract_id.clone(),
             contract_revision: value.contract_revision.clone(),
             effective_hash: value.effective_hash.clone(),
@@ -376,6 +426,14 @@ pub enum PolicyMode {
 }
 
 impl PolicyMode {
+    fn catalog_scope(self) -> &'static str {
+        // Sign-in diagnostics cannot authorize a paid provider observation.
+        match self {
+            Self::SingleAgentWriter => "writer",
+            _ => self.as_str(),
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ProviderObservation => "provider_observation",
@@ -435,6 +493,8 @@ pub struct PolicyBinding {
     pub pack_revision: String,
     pub predicate_id: String,
     pub exact_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_version: Option<String>,
     pub mode: PolicyMode,
     pub contract_id: String,
     pub contract_revision: String,
@@ -451,6 +511,12 @@ pub struct PolicyBinding {
 }
 
 impl PolicyBinding {
+    pub(crate) fn profile_version(&self) -> &str {
+        self.profile_version
+            .as_deref()
+            .unwrap_or(&self.exact_version)
+    }
+
     /// The plain-language reason native calls stay disabled for this exact
     /// contract, or `None` when a reviewed release accepted its evidence.
     pub fn native_calls_disabled_reason(&self) -> Option<&str> {
@@ -558,6 +624,111 @@ impl ExecutionPolicy {
     }
 }
 
+pub(crate) const TRIP_ROLES: [RoleKind; 6] = [
+    RoleKind::Manager,
+    RoleKind::Explorer,
+    RoleKind::PlanReviewer,
+    RoleKind::Implementer,
+    RoleKind::CodeReviewer,
+    RoleKind::FinalReviewer,
+];
+
+fn release_number(provider: Provider, version: &str) -> anyhow::Result<[u32; 3]> {
+    let version = match provider {
+        Provider::Codex => version.strip_prefix("codex-cli "),
+        Provider::Claude => version.strip_suffix(" (Claude Code)"),
+        Provider::Agy => Some(version),
+    }
+    .ok_or_else(|| anyhow::anyhow!("Unexpected provider version format"))?;
+    let mut parts = version.split('.');
+    let mut numbers = [0; 3];
+    for number in &mut numbers {
+        let part = parts
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Incomplete CLI version"))?;
+        *number = part.parse()?;
+        anyhow::ensure!(part == number.to_string(), "Use the exact CLI version");
+    }
+    anyhow::ensure!(parts.next().is_none(), "Unexpected CLI version suffix");
+    Ok(numbers)
+}
+
+/// A catalog can extend only adapters designed for reuse. A release number
+/// alone never admits a version, even for a patch on the same minor line.
+pub(crate) fn validate_profile(
+    provider: Provider,
+    version: &str,
+    profile: &str,
+    scope: &str,
+) -> anyhow::Result<()> {
+    use crate::providers::{agy, claude, codex, codex_app_server};
+    let supported = match (provider, scope) {
+        (Provider::Codex, "conversation") => codex_app_server::VERSION_0170,
+        (Provider::Codex, _) => codex::STRUCTURED_VERSIONS
+            .last()
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("Missing structured Codex profile"))?,
+        (Provider::Claude, _) => claude::WRITER_VERSION_351,
+        (Provider::Agy, _) => agy::EMBEDDED_SERVER_VERSION,
+    };
+    anyhow::ensure!(
+        profile == supported,
+        "Unsupported {provider} profile for {scope}"
+    );
+    anyhow::ensure!(
+        release_number(provider, version)? > release_number(provider, profile)?,
+        "A compatibility entry must extend the compiled profile"
+    );
+
+    let bundles = BundleSet::embedded();
+    let eligible = match scope {
+        "writer" => {
+            let mode = PolicyMode::SingleAgentWriter;
+            bundles
+                .resolve_policy(provider, profile, mode)?
+                .native_calls_disabled_reason()
+                .is_none()
+                && matches!(
+                    bundles.resolve_policy(provider, version, mode),
+                    Err(CompatibilityError::Unsupported { .. })
+                )
+        }
+        "conversation" => {
+            provider == Provider::Codex
+                && compiled_conversation(profile)?.0.independently_qualified()
+                && codex_app_server::schema_for_version(version).is_none()
+        }
+        "diagnostics" => match provider {
+            Provider::Claude => {
+                claude::supports_cli_sign_in(profile) && !claude::supports_cli_sign_in(version)
+            }
+            Provider::Codex => {
+                codex::STRUCTURED_VERSIONS.contains(&profile)
+                    && !codex::STRUCTURED_VERSIONS.contains(&version)
+            }
+            Provider::Agy => {
+                agy::supports_interactive(profile) && !agy::supports_interactive(version)
+            }
+        },
+        _ => {
+            let role = TRIP_ROLES
+                .into_iter()
+                .find(|role| scope == format!("trip:{role}"))
+                .ok_or_else(|| anyhow::anyhow!("Unknown compatibility scope"))?;
+            bundles.resolve(provider, profile, role)?;
+            matches!(
+                bundles.resolve(provider, version, role),
+                Err(CompatibilityError::Unsupported { .. })
+            )
+        }
+    };
+    anyhow::ensure!(
+        eligible,
+        "Cannot replace an existing contract or extend an unqualified profile"
+    );
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct BundleSet {
     codex: String,
@@ -565,6 +736,7 @@ pub struct BundleSet {
     codex_policy: String,
     claude_policy: String,
     synthetic: bool,
+    catalog: Option<crate::catalog::Catalog>,
 }
 
 impl Default for BundleSet {
@@ -581,7 +753,72 @@ impl BundleSet {
             codex_policy: CODEX_POLICY_BYTES.into(),
             claude_policy: CLAUDE_POLICY_BYTES.into(),
             synthetic: false,
+            catalog: None,
         }
+    }
+
+    pub(crate) fn with_catalog(mut self, catalog: crate::catalog::Catalog) -> Self {
+        self.catalog = Some(catalog);
+        self
+    }
+
+    pub(crate) fn catalog(&self) -> Option<&crate::catalog::Catalog> {
+        self.catalog.as_ref()
+    }
+
+    /// None means the catalog blocked this selection. An unchanged version
+    /// still has to match the compiled contract for the requested operation.
+    pub(crate) fn profile_version(
+        &self,
+        provider: Provider,
+        version: &str,
+        scope: &str,
+    ) -> Option<String> {
+        match self.catalog() {
+            Some(catalog) => catalog.profile_version(provider, version, scope),
+            None => Some(version.to_owned()),
+        }
+    }
+
+    pub(crate) fn conversation_release(
+        &self,
+        version: &str,
+        model: &str,
+        effort: &str,
+    ) -> anyhow::Result<String> {
+        let profile = self
+            .profile_version(Provider::Codex, version, "conversation")
+            .ok_or_else(|| withdrawn(version))?;
+        let hash = conversation_release(&profile, model, effort)?;
+        if profile == version {
+            return Ok(hash);
+        }
+        Ok(digest(&serde_json::to_vec(&(
+            "conversation-v1",
+            version,
+            profile,
+            hash,
+        ))?))
+    }
+
+    pub(crate) fn conversation_versions(&self) -> Vec<String> {
+        use crate::providers::codex_app_server::{EXACT_VERSION, VERSION_0170};
+        let mut versions = vec![EXACT_VERSION.to_owned(), VERSION_0170.to_owned()];
+        if let Some(catalog) = self.catalog() {
+            versions.extend(catalog.versions(Provider::Codex, "conversation"));
+        }
+        versions.retain(|v| {
+            self.profile_version(Provider::Codex, v, "conversation")
+                .is_some_and(|profile| {
+                    compiled_conversation(&profile).is_ok_and(|(pack, _)| {
+                        pack.independently_qualified()
+                            && pack
+                                .tested_scope
+                                .is_none_or(|scope| scope.platform == std::env::consts::OS)
+                    })
+                })
+        });
+        versions
     }
 
     /// Provisional, unqualified exact-version authority for the existing
@@ -596,6 +833,17 @@ impl BundleSet {
         provider: Provider,
         version: &str,
     ) -> anyhow::Result<Self> {
+        let profile = crate::providers::claude::WRITER_VERSION_351;
+        if provider == Provider::Claude
+            && validate_profile(provider, version, profile, "writer").is_ok()
+        {
+            // Keep acquisition unqualified even though the reused profile
+            // was approved for its own version.
+            let fixture = Self::provisional_native_fixture_for(provider, profile)?;
+            return Ok(fixture.with_catalog(crate::catalog::Catalog::for_tests(
+                provider, version, profile, "writer",
+            )));
+        }
         if exact_policy(provider, version, PolicyMode::SingleAgentWriter).is_err()
             || (provider != Provider::Codex
                 && !crate::providers::claude::uses_isolated_writer_policy(version))
@@ -665,6 +913,7 @@ impl BundleSet {
             codex_policy: CODEX_POLICY_BYTES.into(),
             claude_policy: CLAUDE_POLICY_BYTES.into(),
             synthetic: true,
+            catalog: None,
         }
     }
 
@@ -709,10 +958,25 @@ impl BundleSet {
         if self.synthetic || validate_pack(&pack, provider).is_err() {
             return Vec::new();
         }
-        pack.selectors
-            .into_iter()
-            .map(|selector| selector.exact_version)
-            .collect()
+        let mut versions: Vec<_> = pack
+            .selectors
+            .iter()
+            .map(|selector| selector.exact_version.clone())
+            .collect();
+        if let Some(catalog) = self.catalog() {
+            versions.extend(catalog.versions(provider, "trip:manager"));
+            versions.retain(|version| {
+                TRIP_ROLES.iter().all(|role| {
+                    self.profile_version(provider, version, &format!("trip:{role}"))
+                        .is_some_and(|profile| {
+                            pack.selectors
+                                .iter()
+                                .any(|selector| selector.exact_version == profile)
+                        })
+                })
+            });
+        }
+        versions
     }
 
     pub(crate) fn writer_supported_versions(&self, provider: Provider) -> Vec<String> {
@@ -722,11 +986,25 @@ impl BundleSet {
         if self.synthetic || validate_policy_pack(&pack, provider).is_err() {
             return Vec::new();
         }
-        pack.selectors
-            .into_iter()
+        let mut versions: Vec<_> = pack
+            .selectors
+            .iter()
             .filter(|selector| selector.qualified_for(PolicyMode::SingleAgentWriter))
-            .map(|selector| selector.exact_version)
-            .collect()
+            .map(|selector| selector.exact_version.clone())
+            .collect();
+        if let Some(catalog) = self.catalog() {
+            versions.extend(catalog.versions(provider, "writer"));
+            versions.retain(|version| {
+                self.profile_version(provider, version, "writer")
+                    .is_some_and(|profile| {
+                        pack.selectors.iter().any(|selector| {
+                            selector.exact_version == profile
+                                && selector.qualified_for(PolicyMode::SingleAgentWriter)
+                        })
+                    })
+            });
+        }
+        versions
     }
 
     pub fn resolve_policy(
@@ -735,13 +1013,44 @@ impl BundleSet {
         version: &str,
         mode: PolicyMode,
     ) -> Result<PolicyBinding, CompatibilityError> {
+        let profile = self
+            .profile_version(provider, version, mode.catalog_scope())
+            .ok_or_else(|| withdrawn(version))?;
+        self.policy_for_profile(provider, version, mode, profile)
+    }
+
+    // An offline reviewer can compare the candidate evidence hash. Only the
+    // instance resolver above may return a binding that can be used at runtime.
+    pub(crate) fn candidate_writer_hash(
+        provider: Provider,
+        version: &str,
+        profile: &str,
+    ) -> anyhow::Result<String> {
+        validate_profile(provider, version, profile, "writer")?;
+        Ok(Self::embedded()
+            .policy_for_profile(
+                provider,
+                version,
+                PolicyMode::SingleAgentWriter,
+                profile.to_owned(),
+            )?
+            .effective_hash)
+    }
+
+    fn policy_for_profile(
+        &self,
+        provider: Provider,
+        version: &str,
+        mode: PolicyMode,
+        profile: String,
+    ) -> Result<PolicyBinding, CompatibilityError> {
         let bytes = self.policy_bytes(provider);
         let pack: PolicyPack = serde_json::from_str(bytes).map_err(|_| invalid_manifest())?;
         validate_policy_pack(&pack, provider).map_err(|_| invalid_manifest())?;
         let Some((selector, contract)) = pack
             .selectors
             .iter()
-            .filter(|selector| selector.exact_version == version)
+            .filter(|selector| selector.exact_version == profile)
             .find_map(|selector| {
                 selector
                     .contracts
@@ -750,17 +1059,20 @@ impl BundleSet {
                     .map(|contract| (selector, contract))
             })
         else {
-            let reviewed = pack
-                .selectors
-                .iter()
-                .filter(|selector| selector.qualified_for(mode))
-                .map(|selector| selector.exact_version.as_str())
-                .collect::<Vec<_>>();
+            let reviewed = if mode == PolicyMode::SingleAgentWriter {
+                self.writer_supported_versions(provider)
+            } else {
+                pack.selectors
+                    .iter()
+                    .filter(|selector| selector.qualified_for(mode))
+                    .map(|selector| selector.exact_version.clone())
+                    .collect()
+            };
             let guidance = if reviewed.is_empty() {
-                "Check for an updated LLMRelay release.".to_owned()
+                "Check for compatibility updates in Providers.".to_owned()
             } else {
                 format!(
-                    "Reviewed versions for this mode include {}.",
+                    "Check for compatibility updates in Providers or use a reviewed version ({}).",
                     reviewed.join(", ")
                 )
             };
@@ -782,10 +1094,12 @@ impl BundleSet {
                     predicate_id: None,
                     missing_evidence: vec!["reviewed_exact_version_predicate".into()],
                     action: SafeAction::InstallSupportedProviderVersion,
-                    message: blocker.unwrap_or_else(|| format!(
-                        "Provider version {} has no reviewed contract for this mode in this LLMRelay release. {guidance}",
+                    message: blocker.unwrap_or_else(|| {
+                        format!(
+                        "Provider version {} has no reviewed contract for this feature. {guidance}",
                         safe_version(version).as_deref().unwrap_or("(unrecognized)")
-                    )),
+                    )
+                    }),
                 },
             });
         };
@@ -794,7 +1108,8 @@ impl BundleSet {
             schema: pack.schema,
             pack_id: &pack.pack_id,
             predicate_id: &selector.predicate_id,
-            exact_version: &selector.exact_version,
+            exact_version: version,
+            profile_version: (version != profile).then_some(&profile),
             mode,
             contract_id: &contract.contract_id,
             contract_revision: &contract.contract_revision,
@@ -816,7 +1131,8 @@ impl BundleSet {
             pack_id: pack.pack_id.clone(),
             pack_revision: pack.pack_revision.clone(),
             predicate_id: selector.predicate_id.clone(),
-            exact_version: selector.exact_version.clone(),
+            exact_version: version.to_owned(),
+            profile_version: (version != profile).then_some(profile),
             mode,
             contract_id: contract.contract_id.clone(),
             contract_revision: contract.contract_revision.clone(),
@@ -824,7 +1140,14 @@ impl BundleSet {
             session_contract: contract.session_contract,
             launch_revision: Some(contract.launch_revision.clone()),
             native_policy_revision: Some(contract.native_policy_revision.clone()),
-            qualification: contract.qualification.clone(),
+            qualification: match &contract.qualification {
+                PolicyQualification::Qualified { .. } if version != selector.exact_version => {
+                    PolicyQualification::Qualified {
+                        evidence_reference: format!("signed-catalog/{provider}/{version}/writer"),
+                    }
+                }
+                qualification => qualification.clone(),
+            },
         })
     }
 
@@ -839,11 +1162,15 @@ impl BundleSet {
         let pack: PolicyPack =
             serde_json::from_str(self.policy_bytes(provider)).map_err(|_| invalid_manifest())?;
         validate_policy_pack(&pack, provider).map_err(|_| invalid_manifest())?;
+        let available = |selector: &PolicySelector| {
+            self.profile_version(provider, &selector.exact_version, mode.catalog_scope())
+                .is_some()
+        };
         let selector = pack
             .selectors
             .iter()
             .rev()
-            .find(|selector| selector.qualified_for(mode))
+            .find(|selector| selector.qualified_for(mode) && available(selector))
             .or_else(|| {
                 pack.selectors.iter().rev().find(|selector| {
                     selector
@@ -860,6 +1187,19 @@ impl BundleSet {
         &self,
         provider: Provider,
         version: &str,
+        role: RoleKind,
+    ) -> Result<ProviderCompatibilityBinding, CompatibilityError> {
+        let profile = self
+            .profile_version(provider, version, &format!("trip:{role}"))
+            .ok_or_else(|| withdrawn(version))?;
+        self.resolve_role(provider, version, &profile, role)
+    }
+
+    fn resolve_role(
+        &self,
+        provider: Provider,
+        version: &str,
+        profile: &str,
         role: RoleKind,
     ) -> Result<ProviderCompatibilityBinding, CompatibilityError> {
         let bytes = self.bytes(provider);
@@ -882,7 +1222,7 @@ impl BundleSet {
         let mut matches = pack
             .selectors
             .iter()
-            .filter(|selector| selector.exact_version == version);
+            .filter(|selector| selector.exact_version == profile);
         let Some(selector) = matches.next() else {
             let blocker = match provider {
                 Provider::Codex => crate::providers::codex::interactive_blocker(version),
@@ -894,19 +1234,15 @@ impl BundleSet {
                 _ => None,
             };
             let message = blocker.unwrap_or_else(|| {
-                let guidance = if pack.selectors.is_empty() {
-                    "Update LLMRelay to a release supporting this provider.".into()
+                let reviewed = self.trip_supported_versions(provider);
+                let guidance = if reviewed.is_empty() {
+                    "Check for compatibility updates in Providers.".into()
                 } else {
-                    let versions = pack
-                        .selectors
-                        .iter()
-                        .map(|selector| selector.exact_version.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    format!("Use a reviewed version ({versions}) or update LLMRelay before retrying.")
+                    let versions = reviewed.join(", ");
+                    format!("Check for compatibility updates in Providers or use a reviewed version ({versions}).")
                 };
                 format!(
-                    "Provider version {} has no reviewed contract in this LLMRelay release. {guidance}",
+                    "Provider version {} has no reviewed contract for {role}. {guidance}",
                     safe_version(version).as_deref().unwrap_or("(unrecognized)")
                 )
             });
@@ -949,7 +1285,8 @@ impl BundleSet {
             schema: pack.schema,
             pack_id: &pack.pack_id,
             predicate_id: &selector.predicate_id,
-            exact_version: &selector.exact_version,
+            exact_version: version,
+            profile_version: (version != profile).then_some(profile),
             role,
             session_class,
             contract_id: &contract.contract_id,
@@ -974,7 +1311,8 @@ impl BundleSet {
             schema: pack.schema,
             pack_id: pack.pack_id,
             predicate_id: selector.predicate_id.clone(),
-            exact_version: selector.exact_version.clone(),
+            exact_version: version.to_owned(),
+            profile_version: (version != profile).then(|| profile.to_owned()),
             contract_id: contract.contract_id.clone(),
             contract_revision: contract.contract_revision.clone(),
             effective_hash,
@@ -993,6 +1331,8 @@ struct CanonicalAuthority<'a> {
     pack_id: &'a str,
     predicate_id: &'a str,
     exact_version: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile_version: Option<&'a str>,
     role: RoleKind,
     session_class: SessionClass,
     contract_id: &'a str,
@@ -1015,6 +1355,8 @@ struct CanonicalPolicyAuthority<'a> {
     pack_id: &'a str,
     predicate_id: &'a str,
     exact_version: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile_version: Option<&'a str>,
     mode: PolicyMode,
     contract_id: &'a str,
     contract_revision: &'a str,
@@ -1299,6 +1641,24 @@ fn safe_version(version: &str) -> Option<String> {
     .then(|| version.to_owned())
 }
 
+fn withdrawn(version: &str) -> CompatibilityError {
+    CompatibilityError::Unsupported {
+        explanation: CompatibilityExplanation {
+            status: CompatibilityStatus::ContractChanged,
+            observed_version: safe_version(version),
+            pack_id: None,
+            pack_revision: None,
+            contract_id: None,
+            contract_revision: None,
+            short_hash: None,
+            predicate_id: None,
+            missing_evidence: vec!["active_compatibility_profile".into()],
+            action: SafeAction::InstallSupportedProviderVersion,
+            message: "This CLI version is blocked for this feature. Check for compatibility updates or choose a supported version.".into(),
+        },
+    }
+}
+
 fn invalid_manifest() -> CompatibilityError {
     CompatibilityError::InvalidManifest {
         explanation: CompatibilityExplanation {
@@ -1466,6 +1826,174 @@ fn validate_compiled(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_writer_is_bound_to_the_target_version_only() {
+        let provider = Provider::Claude;
+        let version = "2.1.352 (Claude Code)";
+        let profile = crate::providers::claude::WRITER_VERSION_351;
+        let mode = PolicyMode::SingleAgentWriter;
+        let original = BundleSet::embedded();
+        let baseline = original.resolve_policy(provider, profile, mode).unwrap();
+        assert!(original.resolve_policy(provider, version, mode).is_err());
+        assert!(validate_profile(provider, version, profile, "writer").is_ok());
+        let bundles = original
+            .clone()
+            .with_catalog(crate::catalog::Catalog::for_tests(
+                provider, version, profile, "writer",
+            ));
+        let writer = bundles.resolve_policy(provider, version, mode).unwrap();
+        assert_eq!(writer.exact_version, version);
+        assert_eq!(writer.profile_version(), profile);
+        assert!(writer.native_calls_disabled_reason().is_none());
+        assert_ne!(writer.effective_hash, baseline.effective_hash);
+        assert_eq!(
+            writer.native_policy_revision,
+            baseline.native_policy_revision
+        );
+        assert!(bundles
+            .writer_supported_versions(provider)
+            .contains(&version.to_owned()));
+        let unchanged = bundles.resolve_policy(provider, profile, mode).unwrap();
+        assert_eq!(unchanged.effective_hash, baseline.effective_hash);
+        assert!(serde_json::to_value(unchanged)
+            .unwrap()
+            .get("profile_version")
+            .is_none());
+        assert!(bundles
+            .resolve(provider, version, RoleKind::Implementer)
+            .is_err());
+        assert!(bundles
+            .resolve_policy(provider, version, PolicyMode::ProviderObservation)
+            .is_err());
+        assert_eq!(
+            bundles
+                .profile_version(provider, version, "diagnostics")
+                .as_deref(),
+            Some(version)
+        );
+        assert!(original.resolve_policy(provider, version, mode).is_err());
+
+        let provisional = BundleSet::provisional_native_fixture_for(provider, version).unwrap();
+        let candidate = provisional.resolve_policy(provider, version, mode).unwrap();
+        assert!(candidate.native_calls_disabled_reason().is_some());
+        assert_eq!(candidate.effective_hash, writer.effective_hash);
+    }
+
+    #[test]
+    fn catalog_roles_do_not_confer_other_roles_or_complete_team_support() {
+        let provider = Provider::Claude;
+        let version = "2.1.352 (Claude Code)";
+        let profile = crate::providers::claude::WRITER_VERSION_351;
+        let manager = RoleKind::Manager;
+        assert!(validate_profile(provider, version, profile, "trip:manager").is_ok());
+        let bundles = BundleSet::embedded().with_catalog(crate::catalog::Catalog::for_tests(
+            provider,
+            version,
+            profile,
+            "trip:manager",
+        ));
+        let binding = bundles.resolve(provider, version, manager).unwrap();
+        assert_eq!(binding.profile_version(), profile);
+        assert_eq!(binding.exact_version, version);
+        assert_ne!(
+            binding.effective_hash,
+            bundles
+                .resolve(provider, profile, manager)
+                .unwrap()
+                .effective_hash
+        );
+        let mut authority = AuthorityBinding::from(&binding);
+        assert!(authority.matches_compiled_profile(manager));
+        assert!(!authority.matches_compiled_profile(RoleKind::Explorer));
+        authority.exact_version = "2.1.353 (Claude Code)".into();
+        assert!(!authority.matches_compiled_profile(manager));
+        assert!(!bundles
+            .trip_supported_versions(provider)
+            .contains(&version.to_owned()));
+        assert!(bundles
+            .resolve(provider, version, RoleKind::Explorer)
+            .is_err());
+        assert!(bundles
+            .resolve_policy(provider, version, PolicyMode::SingleAgentWriter)
+            .is_err());
+    }
+
+    #[test]
+    fn catalog_validation_rejects_legacy_profiles_and_ambiguous_target_versions() {
+        let provider = Provider::Claude;
+        let profile = crate::providers::claude::WRITER_VERSION_351;
+        for target in [
+            profile,
+            "2.1.328 (Claude Code)",
+            "2.1.352",
+            "2.1.0352 (Claude Code)",
+            "2.1.* (Claude Code)",
+            "2.1.352-rc.1 (Claude Code)",
+        ] {
+            assert!(
+                validate_profile(provider, target, profile, "writer").is_err(),
+                "{target}"
+            );
+        }
+        let target = "2.1.352 (Claude Code)";
+        for source in [
+            "2.1.328 (Claude Code)",
+            "2.1.289 (Claude Code)",
+            "2.1.346 (Claude Code)",
+            target,
+        ] {
+            assert!(validate_profile(provider, target, source, "writer").is_err());
+        }
+        for scope in [
+            "trip",
+            "trip:final_reviewer",
+            "trip:explorer ",
+            "conversation",
+            "provider_observation",
+        ] {
+            assert!(validate_profile(provider, target, profile, scope).is_err());
+        }
+        for scope in ["diagnostics", "trip:final_verifier", "writer"] {
+            assert!(validate_profile(Provider::Agy, "1.6.1", "1.6.0", scope).is_ok());
+            assert!(validate_profile(
+                Provider::Codex,
+                "codex-cli 0.178.1",
+                "codex-cli 0.178.0",
+                scope
+            )
+            .is_ok());
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn mapped_conversations_keep_the_compiled_scope_but_require_distinct_evidence() {
+        let provider = Provider::Codex;
+        let profile = "codex-cli 0.170.0";
+        let target = "codex-cli 0.178.0";
+        assert!(validate_profile(provider, target, profile, "conversation").is_ok());
+        let bundles = BundleSet::embedded().with_catalog(crate::catalog::Catalog::for_tests(
+            provider,
+            target,
+            profile,
+            "conversation",
+        ));
+        assert!(bundles.conversation_versions().contains(&target.to_owned()));
+        assert!(bundles
+            .conversation_release(target, "gpt-6.1-sol", "high")
+            .is_err());
+        let resolved = bundles
+            .conversation_release(target, "gpt-6.1-sol", "medium")
+            .unwrap();
+        assert_ne!(
+            resolved,
+            bundles
+                .conversation_release(profile, "gpt-6.1-sol", "medium")
+                .unwrap()
+        );
+        assert!(conversation_release(target, "gpt-6.1-sol", "medium").is_err());
+    }
 
     #[test]
     fn structured_codex_versions_coexist_without_sharing_authority() {
@@ -2053,6 +2581,8 @@ mod tests {
                 provider: Provider::Codex,
                 executable: crate::domain::ExecutableFingerprint {
                     canonical_path: "/fixture/codex".into(),
+                    sha256: None,
+                    helper_sha256: Default::default(),
                     device: 1,
                     inode: 2,
                     bytes: 3,
@@ -2226,7 +2756,9 @@ mod tests {
             );
             assert!(error.to_string().contains(version));
             assert!(error.to_string().contains(CODEX_EXACT_VERSION));
-            assert!(error.to_string().contains("update LLMRelay"));
+            assert!(error
+                .to_string()
+                .contains("Check for compatibility updates in Providers"));
         }
         assert!(matches!(
             embedded.resolve(Provider::Claude, "unqualified", RoleKind::Manager),
@@ -2502,6 +3034,7 @@ mod tests {
                     pack_id: &pack.pack_id,
                     predicate_id: &selector.predicate_id,
                     exact_version: &selector.exact_version,
+                    profile_version: None,
                     role: contract.role,
                     session_class: class,
                     contract_id: &contract.contract_id,

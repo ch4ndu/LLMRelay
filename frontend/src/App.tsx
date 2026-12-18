@@ -1309,6 +1309,7 @@ export function App() {
               </div>
             </header>
             <ProviderSettings
+              key={state.incarnation}
               validation={state.provider_validation}
               knownModels={knownProviderModels(state)}
               onChanged={() => void refresh()}

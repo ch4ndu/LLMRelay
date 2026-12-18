@@ -1,0 +1,133 @@
+# Provider compatibility releases
+
+The [public repository](https://github.com/ch4ndu/LLMRelay-Compatibility)
+distributes one signed data file per release. Each entry maps an exact CLI
+build and feature to a profile shipped in LLMRelay. Protocol, launcher and
+permission changes outside those profiles still need an app release. A new
+catalog cannot sign a user in, grant folder trust or carry project verification
+to a changed executable.
+
+## Signing keys
+
+On a trusted Mac, build the maintainer tool once in a private directory.
+For a new signing slot, run the following commands. Use `public-key` to check
+an existing slot. Never generate a replacement under the same name.
+
+```sh
+mkdir -p .local
+swiftc -O scripts/compatibility-signer.swift -o .local/compatibility-signer
+.local/compatibility-signer create publishing-1
+.local/compatibility-signer public-key publishing-1
+```
+
+The output is a public Ed25519 key in hexadecimal. Verify it independently
+before including it in `resources/provider-compatibility/trusted-keys.txt`,
+one key per line. The private key stays in the maintainer’s local macOS
+Keychain. Only grant Keychain access to the reviewed signer on a trusted Mac.
+Keep the publishing environment separate from provider jobs.
+
+For recovery, create an independent slot on a protected offline Mac and ship
+its public key in advance. Keep the recovery Mac and its encrypted backup
+separate from the publishing Mac. During a planned rotation, first release
+an app trusting both public keys. Move to the new signer after deployment.
+If a key is compromised, ship a trusted app update removing it and review
+cached catalogs and revocations. A release signed with a different key cannot
+remove a compromised key from older installations.
+
+## Prepare and review
+
+Run from this repository using a reviewed release build of LLMRelay. Pass
+`--host PATH` before the command to select a different release executable.
+For **every command** after the first release, add
+`--previous PATH` with the latest signed asset. The previous file must pass
+signature validation even if it expired. Only a fresh release may grant access.
+
+This example compares two trusted Claude builds on an Apple Silicon Mac.
+
+```sh
+python3 scripts/provider-compatibility.py prepare --provider claude \
+  --baseline ~/.local/share/claude/versions/2.1.351 --candidate ~/.local/bin/claude \
+  --scope writer --scope diagnostics --out .local/catalog.json
+python3 scripts/provider-compatibility.py review .local/catalog.json
+```
+
+Preparation runs the local version and help commands, reports changed flags
+and records file hashes. Inspect any change and run the applicable disposable
+[qualification checks](BUILDING.md#claude-writer-diagnostic) separately.
+For the Claude writer fixture, pass `--candidate ~/.local/bin/claude` and
+the exact `--version` to `scripts/claude_writer.py`. Match the reported hash
+to the catalog before authorizing a paid run. Terminal wrappers such as
+cmux shims can forward the right version while reporting different bytes.
+For Codex structured profiles, check the full package with
+`scripts/check-codex-upgrade.py`. Verify each claimed feature in its actual
+mode, including retained sessions where applicable. A successful sign-in
+check covers diagnostics alone. The scripts never request a model turn
+during catalog preparation, signing or upload.
+
+The file is a complete catalog. To renew or withdraw entries, edit a copy
+of the prior payload, increment its sequence by one and set new UTC issue
+and expiry dates. Preserve existing revocations. To withdraw a version,
+remove affected entries and append the provider and version to
+`revoked_versions`. For a specific defective build, use `revoked_digests`.
+Review all changes again. Schedule renewal before the expiry date.
+
+Have an independent reviewer inspect the catalog and local evidence.
+Save the decision in a private file such as `.local/review.json`.
+Include one evidence reference per new or changed entry. This example
+shows the fields for a single diagnostic entry.
+
+```json
+{
+  "approved": true,
+  "reviewer": "<reviewer identity>",
+  "payload_sha256": "<digest printed by review>",
+  "evidence": [{
+    "provider": "claude",
+    "version": "2.1.352 (Claude Code)",
+    "profile": "2.1.351 (Claude Code)",
+    "os": "macos",
+    "arch": "aarch64",
+    "scope": "diagnostics",
+    "path": "diagnostics.json",
+    "sha256": "<digest of the evidence file>"
+  }]
+}
+```
+
+Use paths relative to the decision file. For Claude writer qualification,
+reference the native `writer-evidence.json` from the paid pair. Both turns
+must match the executable digest, profile and writer policy from this build.
+For other features reference the reviewed check record with `passed` set
+to true, `provider`, `version`, `profile`, `os`, `arch`, `scope`, the executable
+`sha256` and any `helpers` hashes. Include the observed `policy_binding_hash`
+for other writers. Retain the original evidence privately. The script checks
+consistency and hashes. The reviewer remains responsible for authenticity
+and sufficiency.
+
+## Publish
+
+Set `APPROVED` to the exact payload SHA-256 from the independent decision.
+The signer uses the [DSSE envelope](https://github.com/ch4ndu/LLMRelay-Compatibility/blob/master/SIGNING.md).
+LLMRelay verifies the resulting file before the upload.
+
+```sh
+python3 scripts/provider-compatibility.py sign .local/catalog.json \
+  --slot publishing-1 --review .local/review.json --approve "$APPROVED" \
+  --out .local/compatibility.signed.json
+python3 scripts/provider-compatibility.py publish .local/compatibility.signed.json \
+  --review .local/review.json --approve "$APPROVED"
+```
+
+Publish uses your GitHub CLI account to create a draft, attach the verified
+asset, mark the release as latest, and check the anonymous download byte for
+byte. If interrupted, check the repository before trying again. An existing
+draft or a failed download may mean the upload already succeeded. Verify
+online refresh and offline import on the same release build.
+
+## Local checks
+
+Run `python3 -B scripts/test_provider_compatibility.py` for the offline release
+guards. For disposable interoperability tests, use `compatibility-signer test-sign
+CATALOG NEW_PUBLIC_KEY_FILE`. It writes the public key to a new file, emits
+the signed envelope on standard output and discards the ephemeral private key.
+Never include a test key in a release.

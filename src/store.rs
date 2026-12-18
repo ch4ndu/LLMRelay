@@ -367,12 +367,16 @@ fn provider_validation_preview_in(
                     && !trip_supported_versions.contains(&cli.executable_version)
                     && !writer_supported_versions.contains(&cli.executable_version)
             });
+            let profile = |scope:&str| installation.and_then(|cli|bundles.profile_version(cli.provider, &cli.executable_version,scope)).unwrap_or_default();
+            let trip=profile("trip:manager");
+            let writer=profile("writer");
+            let diagnostics=profile("diagnostics");
             let trip_requires_worktree = installation
                 .filter(|cli| trip_supported_versions.contains(&cli.executable_version))
                 .map(|cli| match cli.provider {
-                    Provider::Codex => codex::is_structured_version(&cli.executable_version),
+                    Provider::Codex => codex::is_structured_version(&trip),
                     Provider::Claude => {
-                        crate::providers::claude::uses_isolated_trip_policy(&cli.executable_version)
+                        crate::providers::claude::uses_isolated_trip_policy(&trip)
                     }
                     Provider::Agy => true,
                 });
@@ -381,7 +385,7 @@ fn provider_validation_preview_in(
                 ready: installation.is_some() && account.is_some() && unchecked_claude.is_none(),
                 requires_cli_sign_in: installation.map(|cli| {
                     cli.provider != Provider::Claude
-                        || crate::providers::claude::supports_cli_sign_in(&cli.executable_version)
+                        || crate::providers::claude::supports_cli_sign_in(&diagnostics)
                 }),
                 executable_path: installation.map(|value| {
                     value
@@ -397,7 +401,7 @@ fn provider_validation_preview_in(
                     (None, Some(cli))
                         if cli.provider == Provider::Codex
                             && cli.executable_version != codex::EXACT_CODEX_VERSION
-                            && !codex::STRUCTURED_VERSIONS.contains(&cli.executable_version.as_str()) =>
+                            && !codex::STRUCTURED_VERSIONS.contains(&diagnostics.as_str()) =>
                     {
                         Some(crate::providers::AUTHENTICATION_NOT_INSPECTED.into())
                     }
@@ -408,17 +412,14 @@ fn provider_validation_preview_in(
                 writer_supported_versions,
                 trip_requires_worktree,
                 writer_requires_worktree: installation.map(|cli| match cli.provider {
-                    Provider::Codex => codex::is_structured_version(&cli.executable_version),
-                    Provider::Claude => crate::providers::claude::uses_isolated_writer_policy(
-                        &cli.executable_version,
-                    ),
+                    Provider::Codex => codex::is_structured_version(&writer),
+                    Provider::Claude => crate::providers::claude::uses_isolated_writer_policy(&writer),
                     Provider::Agy => true,
                 }),
-                // Resolving one role validates the full six-role selector.
                 trip_unavailable_reason: installation.and_then(|cli| {
                     if !cfg!(target_os = "macos")
                         && cli.provider == Provider::Codex
-                        && codex::is_structured_version(&cli.executable_version)
+                        && codex::is_structured_version(&trip)
                     {
                         return Some(format!(
                             "Codex CLI {} TRIP roles require macOS.",
@@ -427,22 +428,26 @@ fn provider_validation_preview_in(
                     }
                     if !cfg!(target_os = "macos")
                         && cli.provider == Provider::Claude
-                        && crate::providers::claude::uses_isolated_trip_policy(&cli.executable_version)
+                        && crate::providers::claude::uses_isolated_trip_policy(&trip)
                     {
                         return Some("These Claude Code TRIP roles require macOS.".into());
                     }
                     if !cfg!(target_os = "macos") && cli.provider == Provider::Agy {
                         return Some("AGY TRIP roles require macOS.".into());
                     }
-                    bundles
-                        .resolve(
-                            inspection.provider,
-                            &cli.executable_version,
-                            RoleKind::Manager,
-                        )
-                        .err()
-                        .map(|error| error.explanation().message.clone())
+                    crate::provider_compatibility::TRIP_ROLES.into_iter().find_map(|role| {
+                        if let Err(error)=bundles.resolve(inspection.provider,&cli.executable_version,role) {
+                            return Some(error.explanation().message.clone());
+                        }
+                        crate::providers::check_artifact(bundles,cli,&format!("trip:{role}")).err().map(|e|e.to_string())
+                    })
                         .or_else(|| inspection.package_issue.clone())
+                }),
+                conversation_unavailable_reason: installation.filter(|cli|cli.provider==Provider::Codex).and_then(|cli|{
+                    if !bundles.conversation_versions().contains(&cli.executable_version) {
+                        return Some("This Codex version is unavailable for conversations. Check for compatibility updates.".into());
+                    }
+                    crate::providers::check_artifact(bundles,cli,"conversation").err().map(|error|error.to_string())
                 }),
                 writer_unavailable_reason: match &inspection.installation {
                     Err(reason) => Some(reason.clone()),
@@ -453,6 +458,7 @@ fn provider_validation_preview_in(
                     ) {
                         Err(error) => Some(error.explanation().message.clone()),
                         Ok(binding) => binding.native_calls_disabled_reason().map(str::to_owned)
+                            .or_else(||crate::providers::check_artifact(bundles,cli,"writer").err().map(|e|e.to_string()))
                             .or_else(|| inspection.package_issue.clone()),
                     },
                 },
@@ -481,9 +487,11 @@ fn provider_validation_preview_in(
             .as_deref()
             .filter(|_| installed.trip_unavailable_reason.is_none())
             .and_then(|version| {
+                let profile =
+                    bundles.profile_version(selection.provider, version, "trip:manager")?;
                 crate::providers::require_trip_selection(
                     selection.provider,
-                    version,
+                    &profile,
                     &selection.model,
                     &selection.effort,
                 )
@@ -495,9 +503,10 @@ fn provider_validation_preview_in(
             .as_deref()
             .filter(|_| installed.writer_unavailable_reason.is_none())
             .and_then(|version| {
+                let profile = bundles.profile_version(selection.provider, version, "writer")?;
                 crate::providers::require_writer_selection(
                     selection.provider,
-                    version,
+                    &profile,
                     &selection.model,
                     &selection.effort,
                 )
@@ -14427,7 +14436,7 @@ pub(crate) fn require_codex_trip_peer(
     };
     use crate::providers::{CODEX_TRIP_BRIDGE, CODEX_WRITER_BRIDGE};
 
-    let (version, launch_version, bridge, process, cell, cwd, root, setup): (
+    let (version, launch_version, bridge, process, cell, cwd, root, setup, binding): (
         String,
         Option<String>,
         Option<bool>,
@@ -14436,6 +14445,7 @@ pub(crate) fn require_codex_trip_peer(
         Option<String>,
         Option<String>,
         bool,
+        Option<String>,
     ) = connection.query_row(
         "SELECT executable_version, json_extract(launch_config_json,'$.executable_version'),
           CASE WHEN json_extract(launch_config_json,'$.argv[0]') IN (?2,?3)
@@ -14449,7 +14459,8 @@ pub(crate) fn require_codex_trip_peer(
           END, process_identity_json, validation_cell,
             json_extract(launch_config_json,'$.cwd'),
             json_extract(launch_config_json,'$.security_policy.instance_root'),
-            COALESCE(json_array_length(launch_config_json,'$.security_policy.denied_read_floor.additional_denied_roots'),0)>0
+            COALESCE(json_array_length(launch_config_json,'$.security_policy.denied_read_floor.additional_denied_roots'),0)>0,
+            json_extract(launch_config_json,'$.compatibility')
          FROM sessions WHERE id=?1",
         params![
             session,
@@ -14470,10 +14481,14 @@ pub(crate) fn require_codex_trip_peer(
                 row.get(5)?,
                 row.get(6)?,
                 row.get(7)?,
+                row.get(8)?,
             ))
         },
     )?;
-    let structured = is_structured_version(&version);
+    let structured = is_structured_version(&version)
+        || binding.as_deref().is_some_and(|binding| {
+            crate::providers::codex::mapped_trip_profile(binding, &version, role)
+        });
     if !structured
         && bridge.is_none()
         && !launch_version.as_deref().is_some_and(is_structured_version)
@@ -15830,14 +15845,12 @@ impl Store {
             params![target.session_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?)),
         )?;
-        if context.provider == Provider::Codex {
-            require_codex_writer_resume_identity(
-                &prior_version,
-                prior_key.as_deref(),
-                &launch.identity.executable_version,
-                &capability_key,
-            )?;
-        }
+        require_writer_resume_identity(
+            &prior_version,
+            prior_key.as_deref(),
+            &launch.identity.executable_version,
+            &capability_key,
+        )?;
         transaction.execute(
             "UPDATE role_credentials SET revoked_at=COALESCE(revoked_at,?1) WHERE role_generation_id=?2",
             params![now, target.role_generation_id],
@@ -16124,17 +16137,14 @@ impl Store {
 
 // An admission probe has no proven profile key yet. Its first turn still
 // binds the exact executable, account and policy through the session key.
-fn require_codex_writer_resume_identity(
+fn require_writer_resume_identity(
     prior_version: &str,
     prior_key: Option<&str>,
     version: &str,
     key: &str,
 ) -> Result<()> {
-    use crate::providers::codex::is_structured_version;
-    if (is_structured_version(prior_version) || is_structured_version(version))
-        && (version != prior_version || prior_key != Some(key))
-    {
-        bail!("The Codex installation, account or policy changed since this writer started. Restore the original setup or verify a new writer profile.")
+    if version != prior_version || prior_key != Some(key) {
+        bail!("The installation, account or permissions changed since this writer started. Restore the original setup or verify the profile and start a new session.")
     }
     Ok(())
 }
@@ -22492,6 +22502,21 @@ fn codex_trip_bridge_binds_hooks_and_role_requests_to_the_registered_root() -> R
             );
         }
     }
+    let candidate = "codex-cli 0.178.1";
+    let bundles = crate::provider_compatibility::BundleSet::embedded().with_catalog(
+        crate::catalog::Catalog::for_tests(Provider::Codex, candidate, NEXT, "trip:explorer"),
+    );
+    let resolved = bundles.resolve(Provider::Codex, candidate, RoleKind::Explorer)?;
+    let mut mapped = launch.clone();
+    mapped["executable_version"] = candidate.into();
+    mapped["compatibility"] = json!(crate::provider_compatibility::AuthorityBinding::from(
+        &resolved
+    ));
+    bind(candidate, &mapped)?;
+    check("explorer", &peer, Some(&hook))?;
+    mapped["compatibility"]["effective_hash"] = "wrong".into();
+    bind(candidate, &mapped)?;
+    assert!(check("explorer", &peer, Some(&hook)).is_err());
     for (version, incomplete) in [
         (NEXT, json!({"argv":["codex"]})),
         (EXACT_CODEX_VERSION, json!({"executable_version":NEXT})),
@@ -22524,7 +22549,7 @@ fn codex_trip_bridge_binds_hooks_and_role_requests_to_the_registered_root() -> R
 }
 
 #[test]
-fn codex_writer_resume_preserves_session_identity_before_admission() {
+fn writer_resume_preserves_session_identity_before_admission() {
     const PRIOR: &str = "codex-cli 0.177.4";
     const NEXT: &str = "codex-cli 0.178.0";
     for (stored, key, proposed, allowed) in [
@@ -22535,6 +22560,32 @@ fn codex_writer_resume_preserves_session_identity_before_admission() {
         (NEXT, Some("different"), NEXT, false),
         (PRIOR, None, PRIOR, false),
         (
+            "codex-cli 0.178.1",
+            Some("different"),
+            "codex-cli 0.178.1",
+            false,
+        ),
+        (
+            "2.1.351 (Claude Code)",
+            Some("original"),
+            "2.1.352 (Claude Code)",
+            false,
+        ),
+        (
+            "2.1.352 (Claude Code)",
+            Some("original"),
+            "2.1.352 (Claude Code)",
+            true,
+        ),
+        (
+            "2.1.352 (Claude Code)",
+            Some("original"),
+            "2.1.353 (Claude Code)",
+            false,
+        ),
+        ("1.6.1", None, "1.6.1", false),
+        ("1.6.1", Some("different"), "1.6.1", false),
+        (
             PRIOR,
             Some("original"),
             crate::providers::codex::EXACT_CODEX_VERSION,
@@ -22542,7 +22593,7 @@ fn codex_writer_resume_preserves_session_identity_before_admission() {
         ),
     ] {
         assert_eq!(
-            require_codex_writer_resume_identity(stored, key, proposed, "original").is_ok(),
+            require_writer_resume_identity(stored, key, proposed, "original").is_ok(),
             allowed,
             "retained {stored}, requested {proposed}, stored key {key:?}"
         );

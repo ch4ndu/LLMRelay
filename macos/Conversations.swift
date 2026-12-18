@@ -5,19 +5,36 @@ private let conversationModel = "gpt-6.1-sol"
 private let conversationEffort = "medium"
 
 enum ConversationSupport {
-    // The preview exposes writer and TRIP lists only. Mirror the two qualified
-    // macOS contracts in provider_compatibility::conversation_release for display.
-    static let versions = ["codex-cli 0.167.0", "codex-cli 0.170.0"]
     static let selection: J = ["provider": "codex", "model": .string(conversationModel),
                                "effort": .string(conversationEffort)]
 
-    static func status(provider: String, version: String) -> String {
+    static func status(provider: String, version: String, versions: [String]?, reason: String = "") -> String {
         guard provider == "codex" else { return "Unavailable · Read-only conversations require Codex." }
         guard !version.isEmpty else { return "Version unknown. Check the Codex installation and try again." }
+        if !reason.isEmpty { return "Unavailable · " + reason }
+        guard let versions else {
+            return "Conversation support unknown. Reload compatibility status in Providers or update LLMRelay."
+        }
         guard versions.contains(version) else {
-            return "Conversation support unavailable. Review Codex versions in Providers or check for a compatible LLMRelay release."
+            return "This version isn’t reviewed for conversations. Check for compatibility updates in Providers."
         }
         return "Reviewed for \(conversationModel) at \(conversationEffort) effort. Verify the project profile in Conversations."
+    }
+
+    @MainActor static func issue(_ model: DesktopModel) async throws -> String? {
+        let status: J
+        do {
+            status = try await model.compatibility(CompatibilityUpdates.statusRequest)
+        } catch DesktopError.unsupported {
+            // Older services decide eligibility during their own preflight.
+            return nil
+        }
+        let (installation, _) = try await inspectSelection(selection, model: model)
+        let version = installation["executable_version"].text
+        let reason = installation["conversation_unavailable_reason"].text
+        let versions = status["conversation_versions"].items.map(\.text)
+        if !version.isEmpty && reason.isEmpty && versions.contains(version) { return nil }
+        return Self.status(provider: "codex", version: version, versions: versions, reason: reason)
     }
 }
 
@@ -147,6 +164,7 @@ private struct ConversationProject: View {
     @State private var receipt: J = .null
     @State private var recorded: ConversationLink?
     @State private var writingNote: J = .null
+    @State private var checkingVersion = false
 
     private var key: J { ["context": model.conversationKey, "reload": .int(Int64(reload))] }
     private var current: Bool { catalog.key == key && !model.busy }
@@ -188,6 +206,7 @@ private struct ConversationProject: View {
                 Button("Providers") { model.openProviders(.overview) }.desktopAction(.navigation)
             }
             if !failure.isEmpty { Text(verbatim: failure).foregroundColor(.red) }
+            if checkingVersion { ProgressView("Checking Codex compatibility…").controlSize(.small) }
             if destination == .start || destination == .setup {
                 ConversationInspection(model: model)
             }
@@ -205,6 +224,7 @@ private struct ConversationProject: View {
             }
         }
         .padding(12)
+        .disabled(checkingVersion)
         .protectEdits(model, name: "conversation", when: !instructions.isEmpty || !drafts.isEmpty)
         .task(id: key) { await load(key) }
         .onChange(of: model.pending?.id) { _ in rememberRequest() }
@@ -493,6 +513,35 @@ private struct ConversationProject: View {
     }
 
     private func submit(_ operation: J, _ title: String, _ detail: String) {
+        guard !checkingVersion else { return }
+        let action = operation["action"] == "with_knowledge" ? operation["operation"] : operation
+        guard ["start", "probe", "resume"].contains(action["action"].text) else {
+            review(operation, title, detail)
+            return
+        }
+        let origin = key, screen = destination
+        let draftAtReview = drafts[""]
+        checkingVersion = true
+        Task {
+            defer { checkingVersion = false }
+            do {
+                let issue = try await ConversationSupport.issue(model)
+                guard model.page == .conversations, project == model.projectID else { return }
+                guard origin == key, screen == destination,
+                      action["action"] != "start" || draftAtReview == drafts[""] else {
+                    model.showError(DesktopError.stale.localizedDescription)
+                    return
+                }
+                if let issue { model.showError(issue); return }
+                review(operation, title, detail)
+            } catch {
+                guard model.page == .conversations, model.projectID == project else { return }
+                model.showError("Couldn’t check Codex compatibility. Check Providers and try again. No model request was sent.")
+            }
+        }
+    }
+
+    private func review(_ operation: J, _ title: String, _ detail: String) {
         guard model.page == .conversations, model.projectID == project, !model.conversationHeld else { return }
         let action = operation["action"] == "with_knowledge" ? operation["operation"] : operation
         guard action["conversation_id"].isNull || action["conversation_id"].text == selectedID,
@@ -870,7 +919,7 @@ private struct ConversationThread: View {
                 }
                 if idle && live {
                     Button("Disconnect idle session…") {
-                        control("disconnect_idle", "Disconnect idle session", "Stop the idle agent. After verified exit, queued work may start if pickup is enabled.")
+                        control("disconnect_idle", "Disconnect idle session", "Stop the idle agent. After verified exit, queued work may start if Automatic start is on.")
                     }
                 }
                 if idle && conversation["reservation_state"] == "released" {

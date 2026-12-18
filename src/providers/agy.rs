@@ -11,7 +11,7 @@ use std::{
 };
 
 pub(crate) const INTERACTIVE_VERSION: &str = "1.5.25";
-pub(super) const EMBEDDED_SERVER_VERSION: &str = "1.6.0";
+pub(crate) const EMBEDDED_SERVER_VERSION: &str = "1.6.0";
 
 pub(crate) fn supports_interactive(version: &str) -> bool {
     matches!(
@@ -101,14 +101,15 @@ pub(crate) enum SignIn {
     Undetermined,
 }
 
-pub(crate) fn inspect() -> Installation {
+pub(crate) fn inspect(bundles: &crate::provider_compatibility::BundleSet) -> Installation {
     // Resolve the same entry point for version, account and quota.
     let executable = match super::locate_provider_executable(crate::domain::Provider::Agy) {
         Ok(path) if path.is_absolute() => path,
         Err(error) if missing_executable(&error) => return Installation::Unavailable,
         _ => return Installation::InspectionFailed,
     };
-    inspect_with(
+    inspect_with_profiles(
+        bundles,
         Command::new(&executable),
         |version| check_sign_in(&executable, version),
         || inspect_usage(&executable),
@@ -216,7 +217,22 @@ fn gemini_windows(reply: &Value) -> Option<Vec<QuotaWindow>> {
     Some(windows)
 }
 
+#[cfg(test)]
 fn inspect_with(
+    command: Command,
+    account: impl FnOnce(&str) -> anyhow::Result<SignIn>,
+    usage: impl FnOnce() -> Option<Vec<QuotaWindow>>,
+) -> Installation {
+    inspect_with_profiles(
+        &crate::provider_compatibility::BundleSet::embedded(),
+        command,
+        account,
+        usage,
+    )
+}
+
+fn inspect_with_profiles(
+    bundles: &crate::provider_compatibility::BundleSet,
     mut command: Command,
     account: impl FnOnce(&str) -> anyhow::Result<SignIn>,
     usage: impl FnOnce() -> Option<Vec<QuotaWindow>>,
@@ -243,12 +259,36 @@ fn inspect_with(
     {
         return Installation::InspectionFailed;
     }
+    let provider = crate::domain::Provider::Agy;
+    let executable = super::provider_fingerprint(provider, Path::new(command.get_program())).ok();
+    let profile_for = |scope: &str| {
+        if bundles.catalog().is_none() {
+            return Some(version.to_owned());
+        }
+        super::checked_profile(
+            bundles,
+            &super::ProviderInstallation {
+                provider,
+                executable: executable.clone()?,
+                executable_version: version.to_owned(),
+            },
+            scope,
+        )
+        .ok()
+    };
     let runtime = match (cfg!(target_os = "macos"), version) {
         (true, "1.5.20") => Runtime::ManagedSignInBlockedInQualification,
-        (true, version) if supports_interactive(version) => Runtime::InteractiveRoleToolsObserved,
+        (true, _)
+            if ["writer", "trip:manager"]
+                .iter()
+                .any(|scope| profile_for(scope).is_some_and(|p| supports_interactive(&p))) =>
+        {
+            Runtime::InteractiveRoleToolsObserved
+        }
         _ => Runtime::Unqualified,
     };
-    let diagnostics = Diagnostics::for_version(version);
+    let diagnostics =
+        Diagnostics::for_version(profile_for("diagnostics").as_deref().unwrap_or_default());
     let sign_in = match diagnostics {
         Diagnostics::VersionOnly => SignIn::Unchecked,
         Diagnostics::Account | Diagnostics::AccountAndUsage => {
@@ -496,20 +536,32 @@ pub(crate) fn single_agent_native(
     request: &super::SingleAgentLaunchRequest<'_>,
     installation: &super::ProviderInstallation,
 ) -> anyhow::Result<super::SingleAgentNative> {
+    let template = request
+        .bundles
+        .profile_version(
+            crate::domain::Provider::Agy,
+            &installation.executable_version,
+            "writer",
+        )
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "This AGY version is no longer available. Check for compatibility updates."
+            )
+        })?;
     anyhow::ensure!(
-        cfg!(target_os = "macos") && supports_interactive(&installation.executable_version),
+        cfg!(target_os = "macos") && supports_interactive(&template),
         "AGY writer qualification requires the exact supported macOS CLI"
     );
     anyhow::ensure!(request.checkout_scope.is_none(), "AGY Single agent writers require an isolated worktree. Choose Isolated worktree for this task.");
     super::require_writer_selection(
         crate::domain::Provider::Agy,
-        &installation.executable_version,
+        &template,
         request.model,
         request.effort,
     )?;
     let scope = super::single_agent_read_scope(request)?;
     let arguments = interactive_arguments(
-        &installation.executable_version,
+        &template,
         request.model,
         request.effort,
         request.native_session_id,
@@ -519,7 +571,7 @@ pub(crate) fn single_agent_native(
         "execution_actor":"single_agent","workspace_write":true,"worktree":"<worktree>",
         "protected_roots":scope.denied_roots,"role_tools":["context","report"],
         "native_task_delivery":"conversation_bound_pre_invocation","native_storage":"one_reserved_database"});
-    if installation.executable_version == EMBEDDED_SERVER_VERSION {
+    if template == EMBEDDED_SERVER_VERSION {
         security_policy["language_server"] = "embedded".into();
     }
     let environment = vec![
@@ -694,6 +746,25 @@ mod tests {
             assert_eq!(args(Some(&id))?, expected);
             assert!(args(Some("invalid")).is_err());
         }
+        let provider = crate::domain::Provider::Agy;
+        let bundles = crate::provider_compatibility::BundleSet::embedded().with_catalog(
+            crate::catalog::Catalog::for_tests(
+                provider,
+                "1.6.1",
+                EMBEDDED_SERVER_VERSION,
+                "writer",
+            ),
+        );
+        let profile = bundles.resolve_policy(
+            provider,
+            "1.6.1",
+            crate::provider_compatibility::PolicyMode::SingleAgentWriter,
+        )?;
+        assert!(
+            interactive_arguments(profile.profile_version(), "model", "high", Some(&id))?
+                .iter()
+                .any(|arg| arg == "--no-server")
+        );
         for version in ["1.5.32-beta", "1.5.33", "1.6.0-beta", "1.6.1"] {
             assert!(interactive_arguments(version, "model", "high", Some(&id)).is_err());
         }

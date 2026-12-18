@@ -125,7 +125,17 @@ pub struct LaunchConfig {
     pub compatibility: Option<crate::provider_compatibility::ProviderCompatibilityBinding>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+impl LaunchConfig {
+    pub(crate) fn profile_version(&self) -> &str {
+        self.compatibility
+            .as_ref()
+            .map_or(&self.executable_version, |binding| {
+                binding.profile_version()
+            })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ExecutableFingerprint {
     pub canonical_path: PathBuf,
     pub device: u64,
@@ -133,6 +143,10 @@ pub struct ExecutableFingerprint {
     pub bytes: u64,
     pub modified_seconds: i64,
     pub modified_nanos: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub helper_sha256: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -152,6 +166,16 @@ pub struct CapabilityIdentity {
     pub capability_status: Option<CapabilityStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compatibility: Option<crate::provider_compatibility::AuthorityBinding>,
+}
+
+impl CapabilityIdentity {
+    pub(crate) fn profile_version(&self) -> &str {
+        self.compatibility
+            .as_ref()
+            .map_or(&self.executable_version, |binding| {
+                binding.profile_version()
+            })
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -294,6 +318,8 @@ pub struct ProviderInstallationDto {
     pub model_calls_disabled_reason: Option<String>,
     /// Exact installed version only. A matching version still needs project proof.
     pub writer_unavailable_reason: Option<String>,
+    #[serde(default)]
+    pub conversation_unavailable_reason: Option<String>,
     /// Installed CLI compatibility only. Project verification is separate.
     pub trip_unavailable_reason: Option<String>,
     /// Exact versions in this release, independent of which CLI was found.
@@ -1072,6 +1098,9 @@ pub struct SingleAgentRunDto {
     pub result: Option<SingleAgentResultDto>,
     /// Human operations currently accepted for this run.
     pub available_actions: Vec<String>,
+    /// Why a follow-up cannot be requested, when known. Actions remain authoritative.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rework_unavailable_reason: Option<String>,
     /// Result acceptance never records Git integration; that stays separate.
     pub integration_recorded: bool,
 }
@@ -4417,6 +4446,14 @@ pub enum HumanCommand {
         #[serde(flatten)]
         action: TripHumanAction,
     },
+    /// Register only the checkout and commit reviewed in the native app.
+    RegisterProject {
+        operation_id: String,
+        path: PathBuf,
+        display_name: String,
+        expected_identity: String,
+        expected_commit: String,
+    },
     AddProject {
         operation_id: String,
         path: PathBuf,
@@ -4757,6 +4794,7 @@ impl HumanCommand {
             | Self::ResumeRecipeSchedule { operation_id, .. }
             | Self::ArchiveRecipeSchedule { operation_id, .. }
             | Self::Trip { operation_id, .. }
+            | Self::RegisterProject { operation_id, .. }
             | Self::AddProject { operation_id, .. }
             | Self::RelinkProject { operation_id, .. }
             | Self::CreateTask { operation_id, .. }

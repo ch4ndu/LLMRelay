@@ -1,0 +1,191 @@
+import SwiftUI
+
+struct ProjectInspection {
+    let branch: String?
+    let commit: String
+    let identity: String
+    let problem: String?
+    private let dirty: J
+
+    var summary: String {
+        let revision = (branch ?? "Detached HEAD") + " · " + commit.prefix(10)
+        switch dirty {
+        case .bool(true): return revision + " · Local edits won’t be included."
+        case .bool(false): return revision + " · No local changes."
+        default: return revision + " · Local edits weren’t checked."
+        }
+    }
+
+    @MainActor static func inspect(path: String, model: DesktopModel) async throws -> Self {
+        let reply = try await model.read("/api/project-inspection", body: ["kind": "folder", "path": .string(path)])
+        let issue: String?
+        switch reply["problem"].text {
+        case "no_commit": issue = "This project needs a first Git commit. Commit your files, then choose the folder again."
+        case "submodules": issue = "This project uses Git submodules. LLMRelay can’t copy them safely yet. Choose a project without submodules."
+        case "unreadable": issue = "LLMRelay couldn’t read this Git project. Check folder access and choose the top-level project folder."
+        default: issue = nil
+        }
+        return Self(branch: reply["branch"].isNull ? nil : reply["branch"].text, commit: reply["commit"].text,
+                    identity: reply["identity"].text, problem: issue, dirty: reply["dirty"])
+    }
+}
+
+/// Browsing is read-only. Only the explicit Add button changes the draft.
+@MainActor
+struct GuideChooser: View {
+    let project: J
+    @Binding var paths: String
+    @ObservedObject var model: DesktopModel
+    @State private var showing = false
+
+    var body: some View {
+        Button("Browse committed guides…") { showing = true }
+            .sheet(isPresented: $showing) {
+                GuideBrowser(project: project, paths: $paths, model: model)
+                    .id([project.id, project["base_revision"].text])
+            }
+    }
+}
+
+@MainActor
+private struct GuideBrowser: View {
+    let project: J
+    @Binding var paths: String
+    @ObservedObject var model: DesktopModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var files: [String] = []
+    @State private var truncated = false
+    @State private var search = ""
+    @State private var selection: String?
+    @State private var preview: (path: String, content: String)?
+    @State private var listIssue: String?
+    @State private var previewIssue: String?
+    @State private var loaded = false
+    @State private var refresh = 0
+
+    private var included: [String] {
+        paths.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    private var current: Bool {
+        !model.readOnly && model.projectID == project.id &&
+            model.project["base_revision"] == project["base_revision"] &&
+            model.project["repository_identity"] == project["repository_identity"]
+    }
+
+    private func read(_ path: String? = nil) async throws -> J {
+        guard current else { throw DesktopError.stale }
+        let request: J = ["kind": "guides", "project_id": project["id"], "base_revision": project["base_revision"],
+                          "path": path.map(J.string) ?? .null]
+        return try await model.read("/api/project-inspection", body: request)
+    }
+
+    private func loadFiles() async {
+        loaded = false
+        listIssue = nil
+        do {
+            let result = try await read()
+            try Task.checkCancellation()
+            files = result["paths"].items.map(\.text)
+            truncated = result["truncated"].flag
+            loaded = true
+        } catch {
+            guard !Task.isCancelled else { return }
+            listIssue = "Couldn’t load guides. Check the project folder and service version, or enter the paths yourself."
+        }
+    }
+
+    private func loadPreview() async {
+        preview = nil
+        previewIssue = nil
+        guard let path = selection else { return }
+        do {
+            let result = try await read(path)
+            guard !Task.isCancelled, path == selection else { return }
+            preview = (path, result["content"].text)
+        } catch {
+            guard !Task.isCancelled, path == selection else { return }
+            previewIssue = "No preview available. Choose a committed text file without secrets, up to 256 KB."
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Choose project instructions").font(.title2.bold())
+            Text("Preview files from commit \(project["base_revision"].text.prefix(10)). Selected guides can be shared with agents. Leave out secrets.")
+                .fixedSize(horizontal: false, vertical: true)
+            if !current {
+                Text("This project changed. Close this window and check the project before adding guides.")
+            } else if let listIssue {
+                Text(verbatim: listIssue)
+                Button("Try again") { refresh += 1 }
+            } else if !loaded {
+                ProgressView("Finding guides…")
+            } else {
+                browser
+            }
+            Divider()
+            HStack {
+                Text("\(included.count) of 32 selected")
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(18).frame(width: 710, height: 430)
+        .task(id: refresh) { await loadFiles() }
+        .task(id: selection) { await loadPreview() }
+    }
+
+    private var browser: some View {
+        HStack(alignment: .top, spacing: 14) {
+            VStack(alignment: .leading) {
+                TextField("Find a guide", text: $search).textFieldStyle(.roundedBorder)
+                    .onChange(of: search) { _ in selection = nil }
+                let matches = files.filter { search.isEmpty || $0.localizedCaseInsensitiveContains(search) }
+                if matches.isEmpty {
+                    Text("No guides found. You can enter a path manually.").foregroundColor(.secondary)
+                }
+                List(matches, id: \.self, selection: $selection) { path in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: path).lineLimit(2).truncationMode(.middle)
+                        let name = (path as NSString).lastPathComponent.lowercased()
+                        let suggested = ["agents.md", "claude.md", "gemini.md", "contributing.md", "readme.md"].contains(name)
+                        let scope = path.contains("/") ? "Subfolder" : "Project root"
+                        Text(scope + (included.contains(path) ? " · Added" : suggested ? " · Suggested" : ""))
+                            .font(.caption).foregroundColor(.secondary)
+                    }.tag(path)
+                }
+                if truncated { Text("Showing a limited list. Enter other paths manually.").font(.caption) }
+            }.frame(width: 270)
+            Divider()
+            VStack(alignment: .leading, spacing: 8) {
+                if let path = selection {
+                    Text(verbatim: path).font(.headline).lineLimit(2).truncationMode(.middle)
+                    if let preview, preview.path == path {
+                        ScrollView {
+                            Text(verbatim: preview.content.isEmpty ? "Empty file" : preview.content)
+                                .font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }.id(path)
+                        if included.contains(path) {
+                            Button("Remove from instructions") {
+                                paths = included.filter { $0 != path }.joined(separator: "\n")
+                            }
+                        } else {
+                            Button("Add to instructions") {
+                                guard current, selection == path, included.count < 32 else { return }
+                                paths = (included + [path]).joined(separator: "\n")
+                            }.desktopAction(.primary).disabled(included.count >= 32 || preview.content.isEmpty)
+                        }
+                    } else if let previewIssue {
+                        Text(verbatim: previewIssue)
+                    } else {
+                        ProgressView("Loading preview…")
+                    }
+                } else {
+                    Text("Select a file to preview it. Nothing is added automatically.")
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}

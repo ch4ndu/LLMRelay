@@ -68,6 +68,14 @@ If a response is lost, open the saved request. In **Conversations**, choose
 the settings first. **Recover saved** sends the original request again with the
 same identity.
 
+## After updating a provider CLI
+
+Open **Providers** and select **Check for compatibility updates**. This downloads a signed file from [LLMRelay Compatibility](https://github.com/ch4ndu/LLMRelay-Compatibility/releases). The check costs no model credits. To work offline, select **Import signed update…** and choose `compatibility.signed.json`. You can turn on daily checks in the same panel.
+
+Inspect the provider again. A version can support one feature while another still needs review. Keep using the CLI for sign-in. When LLMRelay asks for new project verification, review the model cost before you continue. Start a new session if the provider files have changed. See [Provider compatibility](docs/PROVIDER_COMPATIBILITY.md) for the release process.
+
+The first signed update covers [Claude Code 2.1.352](docs/provider-qualification-20261011.md#claude-21352-single-agent-writer) on Apple Silicon Macs for sign-in checks and Single agent writing. Select Opus 5.5 at high effort in an isolated worktree. For TRIP, use a version listed for that workflow.
+
 ## Set up your first project
 
 A **project** is an existing local Git repository. Keep the LLMRelay executable and its data directory outside the repository you are setting up.

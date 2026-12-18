@@ -619,11 +619,9 @@ pub fn begin_actor_request(
                 .to_owned(),
         )
     } else if !context.writer && !role_protocol_action {
-        Some("Read-only Claude roles can request one-time approval for reports or paged context. An isolated Claude 2.1.347 or 2.1.351 Manager can also select checks during planning and submit conformance during checks.".to_owned())
+        Some("Read-only Claude roles can request one-time approval for reports or paged context. A verified isolated Claude Manager can also select checks during planning and submit conformance during checks.".to_owned())
     } else if let Some(error) = context_error {
-        Some(format!(
-            "{error}; no grant was authorized. Use the faithful native terminal prompt"
-        ))
+        Some(format!("Action denied. {error}"))
     } else if let Some(error) = review_error {
         Some(format!(
             "{error}; no grant was authorized. Use the faithful native terminal prompt"
@@ -1515,7 +1513,17 @@ pub fn consume_actor_response(
         }
     }
     if matches!(state.as_str(), "approved_once" | "approved_rule") && !invalid {
-        if let Err(error) = require_scheduled_allow_in(store, &transaction, request_id) {
+        let authorized =
+            require_scheduled_allow_in(store, &transaction, request_id).and_then(|_| {
+                crate::providers::require_session_profile(
+                    &transaction,
+                    &store.compatibility_bundles,
+                    &row.session,
+                    &credential_context.transcript_epoch,
+                    credential_context.provider,
+                )
+            });
+        if let Err(error) = authorized {
             expire_request(&transaction, request_id, &format!("{error:#}"), &now, None)?;
             invalid = true;
         }
@@ -2220,7 +2228,6 @@ fn request_context(
         registered_root,
         identity,
         generation_status,
-        executable_version,
     ): (
         Option<String>,
         String,
@@ -2230,11 +2237,10 @@ fn request_context(
         String,
         String,
         String,
-        String,
     ) = {
         let connection = store.lock()?;
         connection.query_row(
-            "SELECT s.native_session_id,s.status,s.capability_key,COALESCE((SELECT materialization_path FROM single_agent_review_deliveries WHERE session_id=s.id AND role_generation_id=rg.id AND transcript_epoch=s.transcript_epoch AND state='launched'),w.path),w.state,p.repository_path,p.repository_identity,rg.status,s.executable_version
+            "SELECT s.native_session_id,s.status,s.capability_key,COALESCE((SELECT materialization_path FROM single_agent_review_deliveries WHERE session_id=s.id AND role_generation_id=rg.id AND transcript_epoch=s.transcript_epoch AND state='launched'),w.path),w.state,p.repository_path,p.repository_identity,rg.status
              FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id
              JOIN attempts a ON a.id=rg.attempt_id JOIN tasks t ON t.id=a.task_id
              JOIN projects p ON p.id=t.project_id JOIN workspaces w ON w.attempt_id=a.id
@@ -2257,13 +2263,19 @@ fn request_context(
                     row.get(5)?,
                     row.get(6)?,
                     row.get(7)?,
-                    row.get(8)?,
                 ))
             },
         )?
     };
+    let profile = crate::providers::require_session_profile(
+        &*store.lock()?,
+        &store.compatibility_bundles,
+        &context.session_id,
+        &context.transcript_epoch,
+        context.provider,
+    )?;
     let structured_writer = context.provider == Provider::Codex
-        && crate::providers::codex::is_structured_version(&executable_version);
+        && crate::providers::codex::is_structured_version(&profile);
     let expected = match context.actor.as_str() {
         crate::domain::ExecutionActor::SINGLE_AGENT_KEY => CODEX_WRITER_TRANSPORT,
         "implementer" => TRIP_TRANSPORT,
@@ -2868,7 +2880,7 @@ fn role_protocol_action(
         }
     }
     if launch.role != RoleKind::Manager
-        || !crate::providers::claude::uses_isolated_trip_policy(&launch.executable_version)
+        || !crate::providers::claude::uses_isolated_trip_policy(launch.profile_version())
         || launch.security_policy.get("checkout_scope").is_some()
         || !input["command"].is_string()
         || ["dangerouslyDisableSandbox", "run_in_background"]

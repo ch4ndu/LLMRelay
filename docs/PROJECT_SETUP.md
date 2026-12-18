@@ -5,15 +5,19 @@
 In the Mac app, choose **Add project…** in the sidebar.
 Choose an existing Git repository with **Choose folder…** or paste its
 absolute path. The folder picker supplies the project name if it is blank.
-Review the name and path, then confirm **Add project**. Pickup starts paused.
+Review the name, path, branch and commit, then confirm **Add project**.
+Automatic start is off. Separate copies begin at the registered commit.
+Local edits stay in the original folder. If the branch moves to a new
+commit during confirmation, review the folder again.
 
 The service checks the physical repository identity and current revision.
 Relinking requires the same physical repository and no active attempt.
 Revalidate the current path after committing changes to use that commit for
 new tasks.
 
-For Single agent, open **Providers → Writer profiles** to configure and check
-the writer. For TRIP, open the gear beside the project. Follow the steps to
+Choose **Use for future tickets** to make the selected workflow the default.
+Leaving it off preserves the sidebar’s **New ticket** default. You can start a
+ticket with a specific verified writer from **Providers → Writer profiles**. For TRIP, open the gear beside the project. Follow the steps to
 choose the Manager, review the team and verify the roles. **Finish later**
 keeps local edits. Reopen setup for the same project to resume.
 Sign in through each provider’s normal CLI.
@@ -168,6 +172,17 @@ worktree. A missing CLI or an unsupported version is separate from sign-in.
 Use the provider's own CLI to sign in. Check quota separately and respond
 to folder trust requests in the provider session.
 
+If your CLI just updated, open **Providers** and choose **Check for compatibility
+updates**. This free check reads a signed file from GitHub. To work offline,
+download [compatibility.signed.json](https://github.com/ch4ndu/LLMRelay-Compatibility/releases/latest/download/compatibility.signed.json)
+and choose **Import signed update…**. Each service keeps its own copy.
+Offline copies can miss withdrawals. Automatic checks are optional.
+
+Check the installed version again. If your feature is available, verify the
+changed configuration in the project before starting a new session. If it
+is still unavailable, use a listed CLI build or wait for a reviewed update.
+You can keep using other providers. No update starts a paid check.
+
 Open **Providers**, select local catalog entries, and choose **Inspect providers**.
 This reads installation, version, authentication and local catalog facts. It
 starts no provider conversation and does not establish model availability,
@@ -298,7 +313,21 @@ tasks. In **Projects**, each project offers **Default workflow for new tasks**
 tasks, recipes and schedules keep their workflow. Projects without a saved
 choice default to TRIP.
 
-Under **Single agent profiles and configuration**:
+In the Mac app, open **Providers → Writer profiles**. Choose **Create
+configuration**, then **Browse committed guides…** to preview instructions
+from the project root and subfolders. Add the guides you want the writer to
+read. Edit the documentation policy and add any optional checks. Saving a
+check runs nothing.
+
+Choose **Add writer profile**, then **Check writer locally**. The free check
+reports installation and compatibility separately from sign-in. **Prepare
+verification** pairs a writer with a configuration. **Review and queue test…**
+explains the cost. If Automatic start is off, choose **Open test in Decisions**
+and **Prepare this test only**. Other tickets stay queued. **Continue** is
+a separate decision that can use quota. After a successful test, choose
+**Activate writer…**, then **New Single agent ticket**.
+
+In the dashboard, under **Single agent profiles and configuration**
 
 - **Execution configuration** lists guidance files, testing coverage, a
   documentation policy and optional checks. Guidance files are read from the

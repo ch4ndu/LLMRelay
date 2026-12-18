@@ -534,3 +534,12 @@ The additive `project_knowledge_v1` browser capability exposes authenticated, pr
 Knowledge content is untrusted reference data. It cannot grant tool permissions, change AGENTS guidance, approve workflow plans or authorize execution. Selection is explicit per task or conversation input; there is no automatic injection, cross-project retrieval or provider-memory integration. Reservation recomputes preview facts and freezes original bytes transactionally. Later lifecycle changes cannot rewrite those bytes or authorize replay of uncertain delivery.
 
 Knowledge preview requests are capped at 32 KiB, preview responses at 64 KiB and exact revision/source detail at 128 KiB. Selectors and fingerprints are bounded. Existing consumer limits still apply to serialized attachments and their envelopes. Restore invalidates environmental freshness for future selection while retaining historical records and existing execution holds. Sanitized exports omit knowledge freeform content.
+
+
+## Provider compatibility updates
+
+The service checks an Ed25519 signature over the catalog bytes and file type using public keys bundled with the app. Download and offline import share the same checks. Only existing compiled behavior can be selected for an exact provider, version, platform, architecture and feature. The service checks the executable against the reviewed build. Structured Codex jobs also check both helpers. Replacing files invalidates affected proof and session bindings. Legacy proof without file hashes requires a fresh check.
+
+Each service instance stores its verified update, highest sequence and withdrawals in its private state directory. A fresh instance starts with the bundled versions. Updates cannot undo withdrawals. If an update requires newer app behavior, the service skips those entries and still applies verified withdrawals. Existing offline installations cannot see later withdrawals until they refresh. Expired entries cannot authorize a new start or resume. A withdrawal blocks new actions and outstanding permission approvals without interrupting a file write already in progress.
+
+Automatic checks are optional. A check requests the same public GitHub asset for every installation. No project paths, provider credentials or account information are included in the request. GitHub receives ordinary network connection information. See [Signing and recovery](PROVIDER_COMPATIBILITY.md) for the maintainer process.

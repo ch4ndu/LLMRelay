@@ -1,13 +1,17 @@
 """Run one attended Claude writer pair or inspect saved evidence without a model call."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+
+from claude_writer_trust import FIXTURE_VERSIONS
 
 ROOT = Path(__file__).resolve().parents[1]
 CASE = "providers::native_qualification::writer_pair"
@@ -137,11 +141,26 @@ def build(*args):
     return binaries[0]
 
 
-def prepare(version):
+def cli_identity(candidate):
+    selected = candidate or shutil.which("claude")
+    if not selected:
+        raise ValueError("Could not find Claude Code in PATH. Use --candidate to select its executable.")
+    path = Path(selected).resolve(strict=True)
+    if "cmux-cli-shims" in path.parts or path.name != "claude":
+        raise ValueError("Select the installed Claude executable with --candidate ~/.local/bin/claude. "
+                         "Terminal launch wrappers cannot qualify a CLI.")
+    sha = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            sha.update(block)
+    return path, sha.hexdigest()
+
+
+def prepare(version, identity):
     if not (ROOT / "scripts/claude_writer_trust.py").is_file():
         raise ValueError("Missing interactive trust helper")
     installed = subprocess.check_output(
-        ["claude", "--version"], text=True, timeout=10,
+        [identity[0], "--version"], text=True, timeout=10,
         env=dict(os.environ, DISABLE_AUTOUPDATER="1", DISABLE_UPDATES="1"),
     ).strip()
     if installed != version:
@@ -162,12 +181,16 @@ def write_json(path, data):
     temp.replace(path)
 
 
-def run_qualification(executable, test, version, *, trust_only):
+def run_qualification(executable, test, version, identity, *, trust_only):
     local = ROOT / ".local"
     local.mkdir(exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="claude-writer-", dir=local))
     directory = root / "native"
     env = os.environ.copy()
+    env["PATH"] = str(identity[0].parent) + os.pathsep + env["PATH"]
+    selected = shutil.which("claude", path=env["PATH"])
+    if not selected or cli_identity(selected) != identity:
+        raise ValueError("The Claude installation changed before launch. Run preflight again.")
     inputs = dict(PROFILE, exact_version=version, executable=executable, dir=str(directory), cmux="1")
     for name, value in inputs.items():
         env["LLMRELAY_NATIVE_QUALIFICATION_" + name.upper()] = value
@@ -189,6 +212,10 @@ def run_qualification(executable, test, version, *, trust_only):
                            release_eligible=False, issues=[] if ready else ["Trust check stopped."])
         else:
             summary = inspect(data, version)
+            if any((data.get(turn) or {}).get("native_identity", {}).get("executable", {}).get("sha256")
+                   != identity[1] for turn in ("first", "resume") if data.get(turn)):
+                summary["issues"].append("Launched Claude differs from the selected executable.")
+                summary["status"] = "incomplete"
         if exit_code not in (0, 101):
             summary["issues"].append("Test process ended unexpectedly.")
             summary["status"] = "incomplete"
@@ -204,6 +231,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--version", default="2.1.346",
                         help="exact Claude Code version to run or inspect (default 2.1.346)")
+    parser.add_argument("--candidate", type=Path, help="installed Claude CLI to use instead of PATH")
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--check", type=Path, metavar="writer-evidence.json", help="offline, read only")
     modes.add_argument("--preflight", action="store_true", help="check CLI, cmux and builds only")
@@ -212,17 +240,22 @@ def main():
     args = parser.parse_args()
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.version):
         parser.error("Use a stable X.Y.Z version.")
-    if not args.preflight and args.version not in ("2.1.346", "2.1.347", "2.1.351"):
-        parser.error("Only --preflight is available for this CLI version. Writer evidence, trust and paid checks require 2.1.346, 2.1.347 or 2.1.351.")
+    if not args.preflight and args.version not in FIXTURE_VERSIONS:
+        parser.error("Only --preflight is available for this CLI version. "
+                     "The guarded writer fixture accepts " + ", ".join(FIXTURE_VERSIONS) + ".")
     version = f"{args.version} (Claude Code)"
     if args.check:
+        if args.candidate:
+            parser.error("--check inspects saved evidence only.")
         summary = inspect(json.loads(args.check.read_bytes()), version)
     else:
-        executable, test = prepare(version)
+        identity = cli_identity(args.candidate)
+        print(f"Selected {identity[0]} (SHA-256 {identity[1]})", flush=True)
+        executable, test = prepare(version, identity)
         if args.preflight:
             print(f"{version}, cmux, host and test tools found. No model call. Writer support still requires separate qualification.")
             return 0
-        summary = run_qualification(executable, test, version, trust_only=args.test_trust)
+        summary = run_qualification(executable, test, version, identity, trust_only=args.test_trust)
     print(json.dumps(summary, indent=2))
     if summary.get("test_exit"):
         return 1

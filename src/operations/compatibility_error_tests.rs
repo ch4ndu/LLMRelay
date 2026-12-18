@@ -15,6 +15,16 @@ fn changed_resume_request_does_not_poison_retained_session() {
 }
 
 #[test]
+fn replaced_cli_requires_a_fresh_session_even_with_profile_guidance() {
+    let error = anyhow::Error::new(crate::providers::ProviderFilesChanged)
+        .context("The profile cannot resume");
+    assert_eq!(
+        permanent_resume_rejection_category(&error),
+        Some("frozen_runtime_identity_changed")
+    );
+}
+
+#[test]
 fn typed_compatibility_precedes_frozen_identity_string_fallback() {
     let error = crate::provider_compatibility::BundleSet::embedded()
         .resolve(

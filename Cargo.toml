@@ -26,6 +26,7 @@ axum = { version = "=0.8.4", features = ["http1", "json", "tokio"] }
 base64 = "=0.22.1"
 chrono = { version = "=0.4.41", default-features = false, features = ["clock", "serde"] }
 clap = { version = "=4.5.40", features = ["derive"] }
+ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["fast"] }
 fs2 = "=0.4.3"
 hex = "=0.4.3"
 libc = "=0.2.172"

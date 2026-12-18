@@ -33,11 +33,17 @@ enum TicketLane: CaseIterable {
     }
 }
 
-extension J {
-    func needsTripSetup(in project: J) -> Bool {
-        self["lifecycle"] == "backlog" && self["workflow"]["family"] != "single_agent" &&
-            project["trip"]["readiness"] != "ready"
-    }
+let teamSetupHint = "Finish team setup to queue this ticket."
+
+func unfinishedTeamSetup(task: J, project: J, decision: J) -> Bool {
+    guard !project.id.isEmpty, task["project_id"].text == project.id, task["lifecycle"] == "backlog",
+          task["workflow"]["family"] != "single_agent" else { return false }
+    if project["trip"]["readiness"] != "ready" { return true }
+    let observed = decision["observed_revision"]
+    return decision["subject"]["task_id"].text == task.id && decision["subject"]["project_id"].text == project.id &&
+        observed["task_version"] == task["version"] &&
+        (observed["project_version"].isNull || observed["project_version"] == project["version"]) &&
+        decision["primary_blocker"]["code"] == "task.project_ready"
 }
 
 // Build the two views from one service revision. A ticket can have multiple
@@ -56,6 +62,9 @@ struct WorkspaceIndex {
         let projects = Dictionary(state["projects"].items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let sessions = state["active_sessions"].items
         let attempts = Dictionary(grouping: sessions, by: { $0["attempt_id"].text })
+        let draftDecisions = Dictionary(grouping: state["decisions"].items.filter {
+            $0["reason_code"] == "task.backlog_readiness"
+        }, by: { $0["subject"]["task_id"].text })
         let items = state["attention"].items
         let actions = Dictionary(grouping: items.filter { item in
             // Generic task notices can describe an automatic wait. A separate
@@ -73,7 +82,8 @@ struct WorkspaceIndex {
                 !attemptID.isEmpty && $0["task_id"].text == task.id && $0["setup_operation_id"].isNull
             }
             return WorkspaceTicket(task: task, project: projects[task["project_id"].text] ?? .null,
-                                   sessions: related, action: actions[task.id]?.first ?? .null)
+                                   sessions: related, action: actions[task.id]?.first ?? .null,
+                                   draftDecision: draftDecisions[task.id]?.first ?? .null)
         }
         projectCounts = rows.reduce(into: [:]) { $0[$1["project_id"].text, default: 0] += 1 }
         runningSessions = sessions.filter { $0["status"] == "running" }.count
@@ -136,18 +146,18 @@ struct WorkspaceTicket: Identifiable {
         }
     }
 
-    init(task: J, project: J, sessions: [J], action: J) {
+    init(task: J, project: J, sessions: [J], action: J, draftDecision: J = .null) {
         self.task = task
         self.project = project
         self.sessions = sessions
-        (lane, status) = Self.classify(task, project, action, sessions)
+        (lane, status) = Self.classify(task, project, action, sessions, draftDecision)
         let progress = task["progress"]
         let times = [progress["last_meaningful_at"], progress["waiting_since"],
                      task["active_attempt"]["human_acceptance_at"]] + sessions.map { $0["updated_at"] }
         lastActivity = times.compactMap(\.timestampDate).max()
     }
 
-    private static func classify(_ task: J, _ project: J, _ item: J, _ sessions: [J]) -> (TicketLane, String) {
+    private static func classify(_ task: J, _ project: J, _ item: J, _ sessions: [J], _ draftDecision: J) -> (TicketLane, String) {
         let lifecycle = task["lifecycle"].text
         let phase = task["active_attempt"]["phase"].text
         let attention = task["attention"].text
@@ -182,7 +192,8 @@ struct WorkspaceTicket: Identifiable {
         default: break
         }
         if lifecycle == "backlog" {
-            return (.draft, task.needsTripSetup(in: project) ? "Draft · Finish project setup" : "Draft")
+            let blocked = unfinishedTeamSetup(task: task, project: project, decision: draftDecision)
+            return (.draft, blocked ? "Draft · " + teamSetupHint : "Draft")
         }
         if lifecycle == "ready" {
             return (.queued, project["queue_paused"].flag ? "Queued · Automatic start off" : "Queued")

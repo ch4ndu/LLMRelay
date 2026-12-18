@@ -54,11 +54,13 @@ private struct InboxTicket: View {
                         }
                     }
                     .padding(inset).frame(maxWidth: .infinity, alignment: .leading)
-                }
+                }.id(context.acceptedResult)
                 Divider()
                 InboxReviewBar(context: context)
                     .padding(.horizontal, inset).padding(.vertical, 13)
                     .background(Color.secondary.opacity(0.04))
+            }.onChange(of: context.acceptedResult) { accepted in
+                if accepted { tab = .overview }
             }
         }
         .background(Color(nsColor: .textBackgroundColor))
@@ -126,15 +128,25 @@ private struct InboxTicket: View {
                 Spacer()
                 Button("Decisions") { open(.decisions) }.controlSize(.small)
                 Button("Tickets") { open(.tickets) }.controlSize(.small)
-                    .help("Edit this ticket, check the workflow or queue the task.")
+                    .help("Edit this ticket, check the workflow or queue the ticket.")
             }
             Divider()
         }
     }
 
     @ViewBuilder private func overview(wide: Bool) -> some View {
+        AcceptedChanges(context: context)
         WaitingRequests(context: context)
-        if attention.isEmpty && context.sessionRequests.isEmpty && context.waitingSessions.isEmpty {
+        if context.needsTeamSetup {
+            Text("Your draft is saved. Open Tickets to edit it or change the workflow.")
+            if !task["progress"]["waiting_reason"].text.isEmpty {
+                DisclosureGroup("Setup details") {
+                    Text(verbatim: task["progress"]["waiting_reason"].text).textSelection(.enabled)
+                }
+            }
+        } else if context.queuedWriterTest {
+            Text(verbatim: writerTestStatus(task, project: context.project, decisions: context.decisions))
+        } else if attention.isEmpty && context.sessionRequests.isEmpty && context.waitingSessions.isEmpty {
             if !context.terminal && !task["progress"]["waiting_reason"].text.isEmpty {
                 if context.reviewingResult || ["checks", "awaiting_checks"].contains(context.phase) {
                     DisclosureGroup("Review details") {
@@ -144,8 +156,9 @@ private struct InboxTicket: View {
                     Text(verbatim: task["progress"]["waiting_reason"].text).textSelection(.enabled)
                 }
             }
-        } else {
-            ForEach(attention, id: \.id) { item in
+        }
+        ForEach(attention, id: \.id) { item in
+            if !context.needsTeamSetup || item["target"]["kind"] != "task" {
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
                         let review = context.reviewingResult && item["action"]["kind"] == "review_result"
@@ -236,7 +249,7 @@ private struct InboxTicket: View {
             if context.exactSnapshot {
                 VStack(spacing: 0) {
                     if paths.isEmpty {
-                        Text(delta ? "No paths listed. Check View changes for the comparison." : "No files listed.").padding(10)
+                        Text(delta ? "No paths listed. Open the comparison to see the changes." : "No files listed.").padding(10)
                     }
                     ForEach(Array(paths.prefix(4).enumerated()), id: \.offset) { index, path in
                         if index > 0 { Divider() }
@@ -257,13 +270,17 @@ private struct InboxTicket: View {
                         Button("Review file list in Decisions") { open(.decisions) }.desktopAction(.navigation).padding(8)
                     }
                 }.evidenceCard()
-                if !context.showsResultDecision { ViewChanges(context: context) }
-                if !delta { Text("This list includes unchanged files. Choose View changes to see edits.").font(.caption).foregroundColor(.secondary) }
+                if !context.showsResultDecision && !context.acceptedResult { ViewChanges(context: context) }
+                if !delta {
+                    Text(context.acceptedResult ? "This list includes unchanged files. Choose View accepted changes to see edits." :
+                        "This list includes unchanged files. Choose View changes to see edits.")
+                        .font(.caption).foregroundColor(.secondary)
+                }
             } else {
                 Text(saved.isNull ? "No result files yet. Refresh after the agent finishes." : "Saved files are incomplete or out of date. Refresh to check again.")
                     .foregroundColor(.secondary)
             }
-            Label(context.main ? "Main checkout" : "Isolated worktree", systemImage: "arrow.triangle.branch")
+            Label(context.main ? "Original folder" : "Separate copy", systemImage: "arrow.triangle.branch")
                 .font(.caption).foregroundColor(context.main ? .orange : .secondary)
         }.frame(maxWidth: .infinity, alignment: .leading)
     }

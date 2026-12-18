@@ -186,7 +186,8 @@ struct DesktopRequest: Codable, Equatable {
     var kind: String { body?["kind"].text ?? "" }
     // Allow the bounded version, account and usage checks to finish in sequence.
     var commandTimeout: TimeInterval {
-        if path == "/api/providers/agy/installation" || kind == "provider_validation_preview" { return 40 }
+        if path == "/api/providers/agy/installation" || kind == "provider_validation_preview" ||
+            path == "/api/compatibility/refresh" { return 40 }
         return 15
     }
     var operationID: String {
@@ -203,8 +204,23 @@ struct DesktopRequest: Codable, Equatable {
     }
 
     var isConversation: Bool { path == "/api/operation" && kind == "conversation" }
+    static let compatibilityLimit = 512 * 1024
+
+    var isCompatibilityChange: Bool {
+        guard let body, case .object(let fields) = body else { return false }
+        switch path {
+        case "/api/compatibility/refresh": return fields.isEmpty
+        case "/api/compatibility/import":
+            return fields.count == 1 && body["envelope"].present &&
+                body["envelope"].text.utf8.count <= Self.compatibilityLimit
+        case "/api/compatibility/settings": return fields.count == 1 && body["automatic"].isBool
+        default: return false
+        }
+    }
+
     var isRead: Bool {
         guard let body else {
+            if path == "/api/compatibility" { return true }
             let route = String(path.prefix { $0 != "?" })
             if ["/api/state", "/api/desktop-target", "/api/restart-preview", "/api/model-catalog",
                 "/api/providers/agy/installation", "/api/diagnostics", "/api/diagnostics/runtime-bindings",
@@ -216,7 +232,7 @@ struct DesktopRequest: Codable, Equatable {
             }
             return parts.count == 7 && route.hasPrefix("/api/providers/agy/sessions/") && parts.last == "startup"
         }
-        if ["/api/permission-coverage", "/api/knowledge/read", "/api/knowledge/preview", "/api/snapshot-diff"].contains(path) { return true }
+        if ["/api/permission-coverage", "/api/knowledge/read", "/api/knowledge/preview", "/api/snapshot-diff", "/api/accepted-patch", "/api/project-inspection"].contains(path) { return true }
         guard path == "/api/operation" else { return false }
         if isConversation {
             return body["operation"]["action"].oneOf("workspace_identity", "list", "profiles", "admissions",
@@ -227,6 +243,7 @@ struct DesktopRequest: Codable, Equatable {
     }
 
     func validateMutation() throws {
+        if isCompatibilityChange { return }
         guard let body, !kind.isEmpty, !isRead, !body.containsCredentials,
               (!operationID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && operationID.utf8.count <= 128)
                 || (path == "/api/operation" && body["kind"].oneOf("provider_validation_cancel", "snapshot_freeze"))
@@ -271,7 +288,7 @@ struct DesktopRequest: Codable, Equatable {
     func encoded(for identity: DesktopIdentity) throws -> Data {
         guard !identity.instanceKey.isEmpty, !identity.incarnation.isEmpty, path.hasPrefix("/api/"),
               !path.contains("#"), !path.contains("\\"), !path.contains("/../"),
-              body == nil || body?.fields.isEmpty == false else { throw DesktopError.invalid }
+              body == nil || body?.fields.isEmpty == false || isCompatibilityChange else { throw DesktopError.invalid }
         let envelope: J = ["incarnation": .string(identity.incarnation), "path": .string(path),
                            "method": body == nil ? "GET" : "POST", "body": body ?? .null]
         let encoder = JSONEncoder()
@@ -284,6 +301,16 @@ struct DesktopRequest: Codable, Equatable {
 }
 
 private extension J {
+    var validCompatibilityStatus: Bool {
+        let versions = self["conversation_versions"]
+        return (fields["sequence"] == .null || self["sequence"].nonnegative)
+            && ["updated_at", "expires_at", "last_checked_at"].allSatisfy {
+                fields[$0] == .null || self[$0].timestampDate != nil
+            }
+            && self["automatic"].isBool && self["expired"].isBool && nullableStrings("problem")
+            && versions.isArray && versions.items.allSatisfy(\.present)
+    }
+
     var containsCredentials: Bool {
         switch self {
         case .array(let elements): return elements.contains { $0.containsCredentials }
@@ -328,6 +355,13 @@ struct NativeClient: Sendable {
             throw DesktopError.changed
         }
         guard status == 200 else {
+            if request.path == "/api/compatibility" {
+                throw status == 404 ? DesktopError.unsupported : DesktopError.invalid
+            }
+            if request.isCompatibilityChange && (status == 404 ||
+                status == 422 && body["error"].text.contains("Check for an app update")) {
+                throw DesktopError.unsupported
+            }
             if request.isRead {
                 if status == 404 || !body["protocol_error"].isNull { throw DesktopError.unsupported }
                 throw DesktopError.refused(terminal: false)
@@ -355,6 +389,24 @@ struct NativeClient: Sendable {
 }
 
 private extension DesktopRequest {
+    func matchesAcceptedPatch(_ value: J) -> Bool {
+        guard let body, body.fields.count == 4,
+              value.has("task_id", "attempt_id", "snapshot_id", "candidate_hash", "baseline"),
+              value.matches(body, "task_id", "attempt_id", "snapshot_id", "candidate_hash") else { return false }
+        if value["kind"] == "blocked" {
+            let files = value["files"]
+            guard files.isArray, value["patch_base64"].isNull, value["sha256"].isNull else { return false }
+            if files.items.isEmpty { return value["reason"].oneOf("no_changes", "too_large") }
+            return value["reason"] == "unsupported_files" && files.items.allSatisfy {
+                $0["path"].present && $0["reason"].oneOf("binary", "link", "permissions", "too_large", "unsafe_path")
+            }
+        }
+        guard value["kind"] == "patch", (value["file_count"].number ?? 0) > 0,
+              value["files"].isNull, value["reason"].isNull,
+              let data = Data(base64Encoded: value["patch_base64"].text), !data.isEmpty else { return false }
+        return value["sha256"].text == SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
     func matchesDiff(_ value: J) -> Bool {
         guard let body, value.has("task_id", "attempt_id", "snapshot_id", "candidate_hash", "baseline"),
               value.matches(body, "task_id", "attempt_id", "snapshot_id", "candidate_hash"),
@@ -398,6 +450,7 @@ private extension DesktopRequest {
             }
         }
         switch route {
+        case "/api/compatibility": return value.validCompatibilityStatus
         case "/api/restart-preview":
             return value["decision_schema"] == 1 && value["snapshot"]["notice"].isString && value["sessions"].isArray
                 && value["sessions"].items.allSatisfy {
@@ -405,6 +458,20 @@ private extension DesktopRequest {
                         && $0["classification"].oneOf("resumable", "fresh_only", "blocked", "uncertain", "awaiting_approval", "complete")
                 }
         case "/api/snapshot-diff": return matchesDiff(value)
+        case "/api/accepted-patch": return matchesAcceptedPatch(value)
+        case "/api/project-inspection":
+            guard let body, value.matches(body, "kind", "path") else { return false }
+            if body["kind"] == "folder" {
+                if !value["problem"].isNull { return value["problem"].oneOf("no_commit", "unreadable", "submodules") }
+                return value.has("identity", "commit") && value.nullableStrings("branch")
+                    && (value["dirty"].isNull || value["dirty"].isBool)
+            }
+            guard body["kind"] == "guides", value.matches(body, "project_id", "base_revision") else { return false }
+            if body["path"].isNull {
+                return value["paths"].isArray && value["paths"].items.count <= 2048 &&
+                    value["paths"].items.allSatisfy { $0.present } && value["truncated"].isBool
+            }
+            return value["content"].isString && value["content"].text.utf8.count <= 256 * 1024
         case "/api/diagnostics": return value["events"].isArray
         case "/api/diagnostics/runtime-bindings": return value["bindings"].isArray
         case "/api/operation": break
@@ -464,6 +531,12 @@ private extension DesktopRequest {
     func validateReceipt(_ response: J) throws {
         guard let body, !response["outcome_unknown"].flag, response.fields["error"] == nil else {
             throw DesktopError.uncertain
+        }
+        if isCompatibilityChange {
+            guard response.validCompatibilityStatus,
+                  path != "/api/compatibility/settings" || response["automatic"] == body["automatic"]
+            else { throw DesktopError.uncertain }
+            return
         }
         let result = path == "/api/knowledge/command" ? response : response["result"]
         guard !result["outcome_unknown"].flag, result["error"].isNull else { throw DesktopError.uncertain }
@@ -662,7 +735,7 @@ private extension DesktopRequest {
         case "cancel_stale_restart_candidate":
             return type == "restart_candidate" && entity == command["session_id"] && advanced && state == "restart_candidate_cancelled"
         case "trip": return setupMatches(command, result)
-        case "add_project": return type == "project" && state == "created" && version == 1
+        case "add_project", "register_project": return type == "project" && state == "created" && version == 1
         case "relink_project", "update_project_settings", "upsert_check_suite", "remove_check_suite", "set_queue_paused":
             guard type == "project", entity == command["project_id"], advanced else { return false }
             switch command["kind"].text {
@@ -1139,7 +1212,7 @@ extension DesktopRequest {
         switch path {
         case "/api/command":
             switch kind {
-            case "add_project", "relink_project", "update_project_settings", "upsert_check_suite", "remove_check_suite",
+            case "add_project", "register_project", "relink_project", "update_project_settings", "upsert_check_suite", "remove_check_suite",
                  "set_queue_paused", "create_task", "update_task", "archive", "restore", "delete_draft_task", "make_ready",
                  "add_dependency", "remove_dependency", "record_integration", "set_role_settings", "activate_task_profile",
                  "normalize_legacy_task",
@@ -1369,6 +1442,7 @@ struct SavedMutation: Codable, Equatable {
 
     init(identity: DesktopIdentity, revision: String, projectID: String, taskID: String,
          request: DesktopRequest, title: String, detail: String, snapshot: J = .null, paneGeneration: String? = nil) throws {
+        guard !request.isCompatibilityChange else { throw DesktopError.unsupported }
         try request.validateMutation()
         let payload = try request.encoded(for: identity)
         id = UUID()
@@ -2032,6 +2106,7 @@ struct DesktopConfirmation: Identifiable {
     let id = UUID()
     let title: String
     let detail: String
+    var technicalDetail: String = ""
     fileprivate let binding: DesktopBinding
     fileprivate let action: Action
 
@@ -2068,10 +2143,19 @@ final class DesktopModel: ObservableObject {
     private(set) var workspaceIndex = WorkspaceIndex(.null)
     @Published private(set) var workspaceProjectID = ""
     @Published var workspaceSearchRequested = false
+    var managedDataDirectory: String?
+    var writerTicketSelection: TicketSetupSelection?
+    @Published var parkedTicket: DesktopForm?
+    @Published var resumeParkedTicket = false
+    @Published var ticketDestination: DesktopPage? {
+        didSet { if ticketDestination == nil { clearTicketWarning() } }
+    }
     @Published var creatingTicket = false
     @Published private(set) var addProjectRequest: UUID?
     private var returnAfterAdding = false
-    @Published var providerTab = DesktopProviderTab.overview
+    @Published var providerTab = DesktopProviderTab.overview {
+        didSet { if oldValue != providerTab { clearReceipt() } }
+    }
     @Published private var returnRoutes: [DesktopReturn] = []
     var returnPage: DesktopPage? { returnRoutes.last?.binding.page }
 
@@ -2090,7 +2174,12 @@ final class DesktopModel: ObservableObject {
 
     @Published private(set) var busy = false
     @Published private(set) var refreshing = false
-    @Published private(set) var page = DesktopPage.overview
+    @Published private(set) var page = DesktopPage.overview {
+        didSet {
+            if oldValue != page { clearReceipt() }
+            if page == .providers { ticketDestination = nil }
+        }
+    }
     @Published private(set) var target: J = .null
     @Published private(set) var promotion: J = .null
     @Published private(set) var pending: SavedMutation?
@@ -2103,7 +2192,18 @@ final class DesktopModel: ObservableObject {
     private(set) var separatedRequestID: UUID?
     @Published private(set) var confirmation: DesktopConfirmation?
     @Published private(set) var problem: DesktopError?
-    @Published private(set) var message = ""
+    @Published private(set) var message = "" { didSet { isReceipt = false } }
+    private var isReceipt = false
+
+    private func receipt(_ text: String) {
+        message = text
+        isReceipt = true
+    }
+
+    private func clearReceipt() {
+        if isReceipt { message = "" }
+    }
+
     @Published private(set) var storageAvailable = false
     @Published private(set) var formsAvailable = false
     @Published private(set) var confirmedForm: DesktopForm.Confirmation?
@@ -2117,7 +2217,7 @@ final class DesktopModel: ObservableObject {
     @Published private(set) var checkedRequest: UUID?
     @Published private(set) var checkedRevision = ""
     @Published var ticketHasEdits = false {
-        didSet { if !ticketHasEdits { clearTicketWarning() } }
+        didSet { if !ticketHasEdits { ticketDestination = nil } }
     }
     @Published private var editedForms: [UUID: String] = [:]
     var editedForm: (id: UUID, name: String)? {
@@ -2126,6 +2226,7 @@ final class DesktopModel: ObservableObject {
     @Published var projectID = "" {
         didSet {
             guard projectID != oldValue else { return }
+            clearReceipt()
             clearTarget()
             if task["project_id"].text != projectID { taskID = "" }
             sessionID = ""
@@ -2134,13 +2235,14 @@ final class DesktopModel: ObservableObject {
     @Published var taskID = "" {
         didSet {
             guard taskID != oldValue else { return }
+            clearReceipt()
             clearTarget()
             sessionID = ""
             if task["project_id"].present && projectID != task["project_id"].text { projectID = task["project_id"].text }
         }
     }
     @Published var sessionID = "" {
-        didSet { if sessionID != oldValue { clearTarget() } }
+        didSet { if sessionID != oldValue { clearReceipt(); clearTarget() } }
     }
 
     var task: J { state.row("tasks", taskID) }
@@ -2227,6 +2329,15 @@ final class DesktopModel: ObservableObject {
                                  baseRevision: project["base_revision"].text, projectVersion: version,
                                  taskID: taskID, taskVersion: ticket["version"].number,
                                  setupID: setupID, setupRevision: revision)
+    }
+
+    var ticketDraftCounts: [String: Int] {
+        var counts = [String: Int]()
+        for form in localForms where form.scope.kind == .ticket && !form.fields.isNull &&
+            form.scope.identity.instanceKey == identity?.instanceKey {
+            counts[form.scope.projectID, default: 0] += 1
+        }
+        return counts
     }
 
     func forms(_ kind: DesktopFormKind) -> [DesktopForm] {
@@ -2470,6 +2581,10 @@ final class DesktopModel: ObservableObject {
 
     private func clearState(_ error: DesktopError?) {
         reviewNotes.removeAll()
+        writerTicketSelection = nil
+        parkedTicket = nil
+        resumeParkedTicket = false
+        ticketDestination = nil
         draftIdentity = nil
         draftDetached = false
         confirmedForm = nil
@@ -2659,13 +2774,28 @@ final class DesktopModel: ObservableObject {
             sessionID = ""
         }
         if staleTarget {
+            // Keep the receipt in view only for the same request in the same live session.
+            let request = snapshot.row("permission_requests", target["request_id"].text)
+            let answered = page == .sessions && target["kind"] == "permission_request" &&
+                !sessionID.isEmpty && sessionID == target["session_id"].text &&
+                projectID == target["project_id"].text && taskID == target["task_id"].text &&
+                request.matches(target, "project_id", "task_id", "session_id", "attempt_id") &&
+                request["actionable"] == false
+            // Completing the exact review removes its attention item. Keep the
+            // ticket open for the verified receipt, never for a different run.
+            let accepted = page == .decisions && target["kind"] == "attempt" &&
+                target["project_id"].text == projectID && target["task_id"].text == taskID &&
+                target["attempt_id"] == task["active_attempt"]["id"] && target["candidate_hash"].present &&
+                target["candidate_hash"] == task["active_attempt"]["candidate_hash"] && DecisionContext(self).acceptedResult
             clearTarget()
-            if !hasDraft {
-                page = .inbox
-                taskID = ""
-                sessionID = ""
+            if !answered && !accepted {
+                if !hasDraft {
+                    page = .inbox
+                    taskID = ""
+                    sessionID = ""
+                }
+                showError("The item you opened changed. Review the current list before continuing.")
             }
-            showError("The item you opened changed. Review the current list before continuing.")
         }
         if let confirmation, case .discardDraft = confirmation.action {
             self.confirmation = nil
@@ -2689,15 +2819,45 @@ final class DesktopModel: ObservableObject {
         }
     }
 
-    // A separate window follows a saved result while the main window changes selection.
-    func readChanges(_ target: ChangeTarget, index: Int64? = nil) async throws -> J {
-        guard let client, target.isCurrent(self) else { throw DesktopError.stale }
+    func acceptedPatch(_ target: ChangeTarget) async throws -> J {
+        try await readSavedChange(target, path: "/api/accepted-patch", body: target.request)
+    }
+
+    // These service-wide requests can be reconciled by reading the current status.
+    // They never launch agents or persist imported files in the project request journal.
+    func compatibility(_ request: DesktopRequest) async throws -> J {
+        guard request.isCompatibilityChange || (request.path == "/api/compatibility" && request.isRead),
+              let client, !state.isNull, !readOnly else { throw DesktopError.unavailable }
         let origin = generation
+        do {
+            let value = try await client.send(request)
+            guard generation == origin else { throw CancellationError() }
+            return value
+        } catch {
+            guard generation == origin, !Task.isCancelled else { throw CancellationError() }
+            if case DesktopError.changed = error { readFailed(.changed) }
+            throw error
+        }
+    }
+
+    func readChanges(_ target: ChangeTarget, index: Int64? = nil) async throws -> J {
         var request = target.request
         if let index { request["index"] = .int(index) }
-        let result = try await client.read("/api/snapshot-diff", body: request)
-        guard generation == origin, target.isCurrent(self) else { throw DesktopError.stale }
-        return result
+        return try await readSavedChange(target, path: "/api/snapshot-diff", body: request)
+    }
+
+    // A saved result remains valid across unrelated revisions and main-window selections.
+    private func readSavedChange(_ target: ChangeTarget, path: String, body: J) async throws -> J {
+        guard let client, target.isCurrent(self) else { throw DesktopError.stale }
+        let origin = generation
+        do {
+            let result = try await client.read(path, body: body)
+            guard generation == origin, target.isCurrent(self) else { throw DesktopError.stale }
+            return result
+        } catch DesktopError.changed {
+            if generation == origin, !Task.isCancelled { readFailed(.changed) }
+            throw DesktopError.changed
+        }
     }
 
     func activate(_ activation: DesktopActivation) {
@@ -2714,7 +2874,7 @@ final class DesktopModel: ObservableObject {
             goBack()
             return
         }
-        guard canLeave(page) else { return }
+        guard canLeave(page, offerToSave: true) else { return }
         if page != self.page || !target.isNull {
             guard canDiscardEdits() else { return }
         }
@@ -2918,20 +3078,24 @@ final class DesktopModel: ObservableObject {
 
     private var ticketWarning: String {
         page == .providers
-            ? "Return to your ticket and save or discard your edits first."
-            : "Save or discard your ticket edits before opening another item."
+            ? "Save any writer changes, then choose Back to Tickets and Finish later."
+            : "Choose Finish later to save this draft on your Mac, then open another item."
     }
 
     private func clearTicketWarning() {
         if message == ticketWarning { message = "" }
     }
 
-    private func canLeave(_ destination: DesktopPage) -> Bool {
+    private func canLeave(_ destination: DesktopPage, offerToSave: Bool = false) -> Bool {
         guard !busy, !readOnly, confirmation == nil, destination == .overview || destination == .diagnostics || !state.isNull,
               flushForms() else { return false }
         if ticketHasEdits && destination != page {
             if page == .tickets && destination == .providers && !project.isNull && target.isNull && pending == nil { return true }
             if page == .providers && destination == .tickets { return true }
+            if page == .tickets {
+                ticketDestination = offerToSave && destination != .providers ? destination : nil
+                if ticketDestination != nil { return false }
+            }
             showError(ticketWarning)
             return false
         }
@@ -2980,8 +3144,8 @@ final class DesktopModel: ObservableObject {
     }
 
     func submit(_ path: String, body: J, confirm: String, detail: String,
-                validate: ((J) -> Bool)? = nil, onSuccess: ((J) -> Void)? = nil) {
-        stage(path, body: body, confirm: confirm, detail: detail, validate: validate, onSuccess: onSuccess)
+                technicalDetail: String = "", validate: ((J) -> Bool)? = nil, onSuccess: ((J) -> Void)? = nil) {
+        stage(path, body: body, confirm: confirm, detail: detail, technicalDetail: technicalDetail, validate: validate, onSuccess: onSuccess)
     }
 
     func submitForm(_ form: DesktopForm, path: String, body: J, confirm: String, detail: String,
@@ -3016,7 +3180,8 @@ final class DesktopModel: ObservableObject {
         stage("/api/operation", body: body, confirm: confirm, detail: detail, paneGeneration: generation, onSuccess: onSuccess)
     }
 
-    private func stage(_ path: String, body: J, confirm: String, detail: String, paneGeneration: String? = nil,
+    private func stage(_ path: String, body: J, confirm: String, detail: String, technicalDetail: String = "",
+                       paneGeneration: String? = nil,
                        form: DesktopForm? = nil, validate: ((J) -> Bool)? = nil, onSuccess: ((J) -> Void)?) {
         guard let identity, !state.isNull, !readOnly, !busy, confirmation == nil else { return }
         guard storageAvailable else { showError(DesktopError.storage.localizedDescription); return }
@@ -3028,7 +3193,7 @@ final class DesktopModel: ObservableObject {
                                           taskID: taskID, request: request, title: confirm, detail: detail, snapshot: state,
                                           paneGeneration: paneGeneration)
             saved.formID = form?.id
-            confirmation = DesktopConfirmation(title: confirm, detail: detail, binding: binding,
+            confirmation = DesktopConfirmation(title: confirm, detail: detail, technicalDetail: technicalDetail, binding: binding,
                                                 action: .send(request, saved, form, validate, onSuccess))
         } catch {
             showError((error as? DesktopError ?? .invalid).localizedDescription)
@@ -3558,21 +3723,13 @@ final class DesktopModel: ObservableObject {
         }
         try await release(saved, resolution: .confirmed, creation: creation) {
             if response["result"]["outcome"] == "closed_without_start" {
-                message = "The request was closed without starting any provider checks."
+                receipt("The request was closed without starting any provider checks.")
             } else if result["state"].oneOf("workspace_recovery_stale", "workspace_recovery_required") {
                 message = "The reservation changed or still needs recovery. Review the latest record in Diagnostics."
-            } else if request.kind == "add_project" && result["state"] == "created" {
-                message = "Project added. Automatic start is off. Open Project settings to choose a workflow."
             } else if request.kind == "trip" && result["state"] == "aborted" {
-                message = "Preparation cancelled. The checkout was kept. Review the project’s current workflow."
-            } else if request.kind == "trip" && result["state"] == "trip_inspected" {
-                message = "Project checked. Review the setup steps."
-            } else if request.kind == "trip" && result["state"] == "discovery_ready" {
-                message = "Workspace prepared. Review the next step before starting an agent."
+                receipt("Preparation cancelled. Your project folder was kept.")
             } else if request.kind == "create_task" && result["state"] == "backlog" {
-                message = "Ticket saved in Drafts. It hasn’t been queued."
-            } else {
-                message = "The service recorded the request. Review the latest state for the result."
+                receipt("Ticket saved in Drafts. It hasn’t been queued.")
             }
             if review.binding == binding { success?(response) }
         }
@@ -3581,7 +3738,7 @@ final class DesktopModel: ObservableObject {
     private func matchesSnapshot(_ request: DesktopRequest, result: J) -> Bool {
         guard let body = request.body else { return false }
         switch request.kind {
-        case "add_project":
+        case "add_project", "register_project":
             return state.row("projects", result["entity_id"].text).isNull
         case "apply_transition":
             let proposal = state.row("controls", body["proposal_id"].text)

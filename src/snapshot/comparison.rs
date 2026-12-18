@@ -16,6 +16,7 @@ use std::path::Path;
 
 const TEXT_LIMIT: u64 = 512 * 1024;
 
+mod patch;
 #[cfg(test)]
 mod tests;
 
@@ -31,6 +32,7 @@ pub(crate) struct Request {
 
 // Single agent keeps its candidate on acceptance. TRIP freezes a separate
 // accepted snapshot and older TRIP attempts have no workflow_run_bindings row.
+// ?5 requires the additional acceptance and isolation checks for patch export.
 const CURRENT: &str = "
     SELECT s.manifest_json, p.repository_identity, a.base_revision,
            b.id, b.manifest_hash, b.manifest_json,
@@ -48,6 +50,12 @@ const CURRENT: &str = "
        AND b.attempt_id IN (SELECT id FROM attempts WHERE task_id=t.id)
     WHERE t.id=?1 AND a.id=?2 AND s.id=?3 AND s.manifest_hash=?4 AND s.complete=1
       AND s.manifest_hash=a.candidate_hash AND s.original_base=a.base_revision
+      AND (?5=0 OR (
+          t.lifecycle='done' AND a.status='done' AND a.human_acceptance_at IS NOT NULL
+          AND a.accepted_snapshot_id=s.id AND w.base_revision=a.base_revision
+          AND COALESCE(sel.workspace_mode,'isolated_worktree')='isolated_worktree'
+          AND (sel.family IS NULL OR sel.family=COALESCE(run.family,'trip'))
+          AND COALESCE(run.family,'trip') IN ('trip','single_agent')))
       AND a.id=(SELECT id FROM attempts WHERE task_id=t.id ORDER BY created_at DESC,rowid DESC LIMIT 1)
       AND COALESCE(sel.workspace_mode,'isolated_worktree')=COALESCE(json_extract(w.policy_json,'$.workspace_mode'),'isolated_worktree')
       AND ((sel.workspace_mode='main_checkout' AND b.id IS NOT NULL)
@@ -57,6 +65,7 @@ const CURRENT: &str = "
           s.kind='candidate' AND (a.accepted_snapshot_id IS NULL OR a.accepted_snapshot_id=s.id)
           AND s.id=(SELECT r.snapshot_id FROM workflow_result_bindings r
               WHERE r.attempt_id=a.id AND r.candidate_hash=s.manifest_hash AND r.state!='superseded'
+                AND (?5=0 OR r.state='accepted')
                 AND r.id=(SELECT id FROM workflow_result_bindings WHERE attempt_id=a.id
                           ORDER BY created_at DESC,rowid DESC LIMIT 1))
           WHEN a.accepted_snapshot_id IS NOT NULL THEN
@@ -79,12 +88,24 @@ fn manifest(id: &str, raw: &str, hash: &str, repository: &str) -> Result<Snapsho
     Ok(saved)
 }
 
-pub(crate) fn read(store: &Store, artifacts: &Path, request: Request) -> Result<Value> {
+#[derive(PartialEq)]
+pub(crate) enum View {
+    Comparison,
+    AcceptedPatch,
+}
+
+pub(crate) fn read(store: &Store, artifacts: &Path, request: Request, view: View) -> Result<Value> {
+    let export = view == View::AcceptedPatch;
+    ensure!(
+        !export || request.index.is_none(),
+        "Cannot export a partial result"
+    );
     let args = params![
         request.task_id,
         request.attempt_id,
         request.snapshot_id,
-        request.candidate_hash
+        request.candidate_hash,
+        export
     ];
     let (raw, repository, base, original, policy) =
         store.lock()?.query_row(CURRENT, args, |row| {
@@ -108,37 +129,63 @@ pub(crate) fn read(store: &Store, artifacts: &Path, request: Request) -> Result<
     )?;
     ensure!(candidate.original_base == base, "Incorrect attempt base");
     let mut response = serde_json::to_value(&request)?;
-    let baseline;
-    let changes = if let Some((id, hash, raw)) = original {
+    response["baseline"] = json!(original.as_ref().map_or(&base, |(id, _, _)| id));
+    let mut files = Vec::new();
+    let mut patch = patch::Patch::default();
+    let mut visit = |changes: &mut [Change<'_>]| -> Result<()> {
+        if !export {
+            if let Some(policy) = policy.as_deref() {
+                identify_setup_files(changes, policy);
+            }
+        }
+        for change in changes {
+            if export {
+                patch.push(change, artifacts, &request.snapshot_id)?;
+                continue;
+            }
+            let content = change.content(artifacts, &request.snapshot_id)?;
+            let file = change.file(&content)?;
+            if request.index.is_some() {
+                response["file"] = file;
+                response["content"] = serde_json::to_value(content)?;
+            } else {
+                files.push(file);
+            }
+        }
+        Ok(())
+    };
+    if let Some((id, hash, raw)) = original {
         ensure!(
             candidate.baseline_snapshot_id.as_deref() == Some(id.as_str()),
             "Incorrect baseline"
         );
-        baseline = manifest(&id, &raw, &hash, &repository)?;
-        response["baseline"] = json!(id);
-        main_changes(&baseline, &candidate, request.index)?
+        let baseline = manifest(&id, &raw, &hash, &repository)?;
+        visit(&mut main_changes(&baseline, &candidate, request.index)?)?;
     } else {
         ensure!(candidate.baseline_snapshot_id.is_none(), "Missing baseline");
-        response["baseline"] = json!(base);
-        let mut changes = isolated_changes(&candidate, request.index)?;
-        if let Some(policy) = policy.as_deref() {
-            identify_setup_files(&mut changes, policy);
-        }
-        changes
-    };
-    if request.index.is_some() {
-        let change = changes.first().context("No such change")?;
-        response["file"] = serde_json::to_value(change)?;
-        response["content"] = change.content(artifacts, &request.snapshot_id)?;
+        isolated_changes(&candidate, request.index, super::SNAPSHOT_LIMIT, visit)?;
+    }
+    if export {
+        response
+            .as_object_mut()
+            .context("Missing request")?
+            .remove("index");
+        patch.finish(&mut response);
+    } else if request.index.is_some() {
+        ensure!(response.get("file").is_some(), "No such change");
     } else {
-        response["files"] = serde_json::to_value(changes)?;
+        response["files"] = Value::Array(files);
     }
     // The store lock is released during filesystem and Git reads.
     ensure!(
-        store
-            .lock()?
-            .query_row(CURRENT, args, |row| row.get::<_, Option<String>>(6))?
-            == policy,
+        store.lock()?.query_row(CURRENT, args, |row| {
+            Ok(
+                row.get_ref(0)? == rusqlite::types::ValueRef::Text(raw.as_bytes())
+                    && row.get::<_, String>(1)? == repository
+                    && row.get::<_, String>(2)? == base
+                    && row.get::<_, Option<String>>(6)? == policy,
+            )
+        })?,
         "Candidate changed"
     );
     Ok(response)
@@ -198,6 +245,33 @@ enum Before<'a> {
     },
 }
 
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Content {
+    Text { before: String, after: String },
+    Binary,
+    TooLarge,
+}
+
+impl Content {
+    fn preview_kind(&self) -> &'static str {
+        // Match DiffViewer's byte-based LF splitting, including the terminator.
+        let exceeds_lines = |text: &str| {
+            text.split_inclusive('\n')
+                .enumerate()
+                .any(|(i, line)| i >= 20_000 || line.len() > 16_384)
+        };
+        match self {
+            Self::TooLarge => "too_large",
+            Self::Binary => "binary",
+            Self::Text { before, after } if exceeds_lines(before) || exceeds_lines(after) => {
+                "line_limit"
+            }
+            Self::Text { .. } => "text",
+        }
+    }
+}
+
 fn size(entry: &SnapshotEntry) -> u64 {
     entry
         .symlink_target
@@ -246,9 +320,15 @@ impl<'a> Change<'a> {
         }
     }
 
-    fn content(&self, artifacts: &Path, id: &str) -> Result<Value> {
+    fn file(&self, content: &Content) -> Result<Value> {
+        let mut file = serde_json::to_value(self)?;
+        file["preview_kind"] = json!(content.preview_kind());
+        Ok(file)
+    }
+
+    fn content(&self, artifacts: &Path, id: &str) -> Result<Content> {
         if self.before_bytes.max(self.after_bytes) > TEXT_LIMIT {
-            return Ok(json!({"kind":"too_large"}));
+            return Ok(Content::TooLarge);
         }
         let before = match &self.before {
             Before::Missing => Vec::new(),
@@ -259,11 +339,11 @@ impl<'a> Change<'a> {
             None => Vec::new(),
             Some(entry) => saved_bytes(artifacts, id, entry)?,
         };
-        match (std::str::from_utf8(&before), std::str::from_utf8(&after)) {
+        match (String::from_utf8(before), String::from_utf8(after)) {
             (Ok(before), Ok(after)) if !before.contains('\0') && !after.contains('\0') => {
-                Ok(json!({"kind":"text","before":before,"after":after}))
+                Ok(Content::Text { before, after })
             }
-            _ => Ok(json!({"kind":"binary"})),
+            _ => Ok(Content::Binary),
         }
     }
 }
@@ -302,7 +382,12 @@ fn main_changes<'a>(
         .collect())
 }
 
-fn isolated_changes(candidate: &SnapshotManifest, index: Option<usize>) -> Result<Vec<Change<'_>>> {
+fn isolated_changes(
+    candidate: &SnapshotManifest,
+    index: Option<usize>,
+    batch_bytes: u64,
+    mut visit: impl FnMut(&mut [Change<'_>]) -> Result<()>,
+) -> Result<()> {
     // Address the registered Git directory directly. No status, HEAD, index,
     // checkout filters or candidate worktree participate in the comparison.
     let common = Path::new(
@@ -325,85 +410,94 @@ fn isolated_changes(candidate: &SnapshotManifest, index: Option<usize>) -> Resul
     };
     // Disable Git replacements and implicit network fetches for this read.
     let frozen_git = || -> Result<std::process::Command> {
-        let mut command = workspace::workspace_git_command(common)?;
-        command
-            .env("GIT_DIR", common)
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .env("GIT_ALLOW_PROTOCOL", "");
+        let mut command = workspace::read_only_git_command(common)?;
+        command.env("GIT_DIR", common);
         Ok(command)
     };
     let tree = super::tree_blobs(frozen_git()?, commit, entries, true)?
         .into_iter()
         .map(|item| (item.path, item))
         .collect::<BTreeMap<_, _>>();
-    // Hash only blobs whose sizes and modes could match. Fetching a selected
-    // change reads at most that one blob, never all the other files again.
-    let mut objects = Vec::new();
-    for entry in entries {
-        if let Some(blob) = tree.get(entry.path.as_str()) {
-            if (blob.size == size(entry) && super::expected_git_mode(entry) == blob.mode)
-                || (index.is_some() && blob.size <= TEXT_LIMIT)
-            {
-                objects.push((blob.oid.as_str(), blob.path));
-            }
-        }
-    }
-    let mut bytes = if objects.is_empty() {
-        BTreeMap::new()
-    } else {
-        let blobs = workspace::snapshot_blobs(
-            common,
-            frozen_git()?,
-            &objects,
-            super::FILE_LIMIT as usize,
-            super::SNAPSHOT_LIMIT as usize,
-        )?;
-        objects
-            .iter()
-            .zip(blobs)
-            .map(|((_, path), blob)| Ok((*path, blob.context("Missing Git blob")?)))
-            .collect::<Result<BTreeMap<_, _>>>()?
-    };
-    let mut changes = Vec::new();
-    for (i, entry) in entries.iter().enumerate() {
-        let path = entry.path.as_str();
-        let before = if let Some(blob) = tree.get(path) {
-            let data = bytes.remove(path);
-            if let Some(data) = &data {
-                ensure!(data.len() as u64 == blob.size, "Incorrect Git blob length");
-                if super::expected_git_mode(entry) == blob.mode
-                    && match entry.kind.as_str() {
-                        "file" => Some(hex::encode(Sha256::digest(data))) == entry.hash,
-                        "symlink" => entry
-                            .symlink_target
-                            .as_ref()
-                            .is_some_and(|link| link.as_bytes() == data),
-                        _ => false,
-                    }
+    // Deleted and replaced originals need not fit the saved snapshot's size
+    // limit. Consume bounded batches in manifest order and release each batch
+    // before fetching the next. A selected preview still reads just one blob.
+    let mut start = 0;
+    while start < entries.len() {
+        let mut objects = Vec::new();
+        let mut end = start;
+        let mut total = 0;
+        for entry in &entries[start..] {
+            if let Some(blob) = tree.get(entry.path.as_str()) {
+                if (blob.size == size(entry) && super::expected_git_mode(entry) == blob.mode)
+                    || blob.size.max(size(entry)) <= TEXT_LIMIT
                 {
-                    continue;
+                    if !objects.is_empty() && total + blob.size > batch_bytes {
+                        break;
+                    }
+                    total += blob.size;
+                    objects.push((blob.oid.as_str(), blob.path));
                 }
             }
-            Before::Git {
-                mode: blob.mode,
-                size: blob.size,
-                bytes: data.unwrap_or_default(),
-            }
-        } else if entry.deleted {
-            continue;
+            end += 1;
+        }
+        let mut bytes = if objects.is_empty() {
+            BTreeMap::new()
         } else {
-            Before::Missing
+            let blobs = workspace::snapshot_blobs(
+                common,
+                frozen_git()?,
+                &objects,
+                super::FILE_LIMIT as usize,
+                super::SNAPSHOT_LIMIT as usize,
+            )?;
+            objects
+                .iter()
+                .zip(blobs)
+                .map(|((_, path), blob)| Ok((*path, blob.context("Missing Git blob")?)))
+                .collect::<Result<BTreeMap<_, _>>>()?
         };
-        changes.push(Change::new(
-            index.unwrap_or(i),
-            path,
-            before,
-            (!entry.deleted).then_some(entry),
-            false,
-        ));
+        let mut changes = Vec::new();
+        for (i, entry) in entries[start..end].iter().enumerate() {
+            let path = entry.path.as_str();
+            let before = if let Some(blob) = tree.get(path) {
+                let data = bytes.remove(path);
+                if let Some(data) = &data {
+                    ensure!(data.len() as u64 == blob.size, "Incorrect Git blob length");
+                    if super::expected_git_mode(entry) == blob.mode
+                        && match entry.kind.as_str() {
+                            "file" => Some(hex::encode(Sha256::digest(data))) == entry.hash,
+                            "symlink" => entry
+                                .symlink_target
+                                .as_ref()
+                                .is_some_and(|link| link.as_bytes() == data),
+                            _ => false,
+                        }
+                    {
+                        continue;
+                    }
+                }
+                Before::Git {
+                    mode: blob.mode,
+                    size: blob.size,
+                    bytes: data.unwrap_or_default(),
+                }
+            } else if entry.deleted {
+                continue;
+            } else {
+                Before::Missing
+            };
+            changes.push(Change::new(
+                index.unwrap_or(start + i),
+                path,
+                before,
+                (!entry.deleted).then_some(entry),
+                false,
+            ));
+        }
+        visit(&mut changes)?;
+        start = end;
     }
-    Ok(changes)
+    Ok(())
 }
 
 // Walk by directory descriptor so a replaced ancestor cannot redirect a read.

@@ -18,6 +18,8 @@ use axum::Json;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
+mod inspection;
+
 // Native admission already holds the blocking permit. Never re-enter an HTTP handler here.
 pub(crate) fn dispatch(
     app: &Application,
@@ -130,13 +132,14 @@ fn read(app: &Application, features: &[String], path: &str) -> Result<Response, 
         ["restart-preview"] => {
             read_result(app.restart_preview(), StatusCode::INTERNAL_SERVER_ERROR)
         }
+        ["compatibility"] => super::compatibility_response(app, "status", Value::Null),
         ["model-catalog"] => {
             let request: ModelCatalogQuery = query(&uri)?;
             request.validate()?;
             Json(crate::model_catalog::read(&request.provider)).into_response()
         }
         ["providers", "agy", "installation"] => {
-            Json(crate::providers::agy::inspect()).into_response()
+            Json(crate::providers::agy::inspect(&store.compatibility_bundles)).into_response()
         }
         ["providers", "agy", "sessions", session, epoch, "startup"] => {
             agy_startup(app, &segment(session)?, &segment(epoch)?)
@@ -224,15 +227,37 @@ fn post_json(
     body: Value,
 ) -> Result<Response, Response> {
     match path {
+        "/api/compatibility/refresh"
+        | "/api/compatibility/import"
+        | "/api/compatibility/settings" => Ok(super::compatibility_response(
+            app,
+            &path["/api/compatibility/".len()..],
+            body,
+        )),
         "/api/command" => {
             let command = typed(body)?;
             command_features(features, &command)?;
             Ok(execute_command(app, &command))
         }
         "/api/operation" => operation(app, features, body),
-        "/api/snapshot-diff" => {
-            let request = typed(body)?;
-            crate::snapshot::comparison::read(&app.store, &app.paths.artifacts, request)
+        "/api/project-inspection" => inspection::read(&app.store, typed(body)?)
+            .map(|value| Json(value).into_response())
+            .map_err(|_| error(StatusCode::CONFLICT,
+                "Couldn’t check this project or preview the guide. Refresh the project and choose a committed text file.")),
+        "/api/snapshot-diff" | "/api/accepted-patch" => {
+            use crate::snapshot::comparison::{read, View};
+            let view = if path == "/api/accepted-patch" {
+                if body.get("index").is_some() {
+                    return Err(error(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "Save all changes together.",
+                    ));
+                }
+                View::AcceptedPatch
+            } else {
+                View::Comparison
+            };
+            read(&app.store, &app.paths.artifacts, typed(body)?, view)
                 .map(|value| Json(value).into_response())
                 .map_err(|_| error(StatusCode::CONFLICT,
                     "These saved changes could not be verified. Refresh the ticket and reopen the comparison."))

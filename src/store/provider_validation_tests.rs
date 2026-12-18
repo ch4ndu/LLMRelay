@@ -56,6 +56,8 @@ pub(crate) fn inspection(
                 bytes: 3,
                 modified_seconds: 4,
                 modified_nanos: 5,
+                sha256: None,
+                helper_sha256: Default::default(),
             },
             executable_version: version.to_owned(),
         }),

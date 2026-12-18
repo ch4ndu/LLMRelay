@@ -2370,11 +2370,31 @@ pub fn execute_with_runtime(
         }
         HumanCommand::AddProject {
             path, display_name, ..
+        }
+        | HumanCommand::RegisterProject {
+            path, display_name, ..
         } => {
             if display_name.trim().is_empty() {
                 bail!("project display name is required")
             }
-            let repository = crate::workspace::inspect(path)?;
+            let repository = if let HumanCommand::RegisterProject {
+                expected_identity,
+                expected_commit,
+                ..
+            } = command
+            {
+                let inspected = crate::workspace::inspect_for_registration(path)?;
+                if inspected.root != *path
+                    || inspected.identity != *expected_identity
+                    || inspected.head != *expected_commit
+                {
+                    bail!("The project folder or commit changed. Review the folder again before adding it.")
+                }
+                crate::workspace::require_no_gitlinks(&inspected.root, &[&inspected.head])?;
+                inspected
+            } else {
+                crate::workspace::inspect(path)?
+            };
             let id = uuid::Uuid::new_v4().to_string();
             transaction.execute(
                 "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,queue_paused,created_at,updated_at,version,settings_json)
@@ -7122,6 +7142,8 @@ fn permanent_resume_rejection_is_current(
     }
 }
 
+const PROVIDER_RECHECK_GUIDANCE: &str = "Open Providers and check for compatibility updates. Verify the profile with a supported CLI version, then start a new session.";
+
 fn permanent_resume_rejection_route(
     category: &str,
 ) -> (
@@ -7140,7 +7162,7 @@ fn permanent_resume_rejection_route(
         ),
         "provider_compatibility_unsupported" | "provider_compatibility_contract_changed" => (
             ContinuationActionKind::ReplaceStaleAuthority, false,
-            "This agent version is not verified for this LLMRelay release. Install a supported agent version or update LLMRelay, then verify the profile again.",
+            PROVIDER_RECHECK_GUIDANCE,
             "human", "replace_stale_authority", Some("A new session can start only after the profile is verified."),
         ),
         "resume_spent" | "authority_consumed" => (
@@ -9064,8 +9086,9 @@ fn continuation_actions(
                     (
                         ContinuationActionKind::ReplaceStaleAuthority,
                         same_profile_authority && current_capability_supported,
-                        "This agent version is not verified for this LLMRelay release. Install a supported agent version or update LLMRelay, then verify the profile again.",
-                        "human", "replace_stale_authority",
+                        PROVIDER_RECHECK_GUIDANCE,
+                        "human",
+                        "replace_stale_authority",
                         Some("A new session can start only after the profile is verified."),
                     )
                 } else if category == "frozen_runtime_identity_changed"
@@ -10221,19 +10244,23 @@ impl AttentionSources<'_> {
                         AttentionCategory::Compatibility
                     },
                     title: format!(
-                        "{} {}",
+                        "{} · TRIP {}",
                         project.display_name,
                         match readiness {
-                            Some("not_initialized") | None => "is not set up yet",
+                            Some("not_initialized") | None => "team setup needed",
                             Some("setup_in_progress") => "setup is in progress",
                             Some("needs_upgrade_review") => "setup needs your review",
                             Some("recovery_required") => "setup needs recovery",
                             Some(_) => "setup has a problem",
                         }
                     ),
-                    reason: json_text(&project.trip, "reason")
-                        .unwrap_or("Project setup has not been inspected.")
-                        .to_owned(),
+                    reason: if matches!(readiness, Some("not_initialized") | None) {
+                        "Set up the team before queuing a TRIP ticket. Single agent tickets need only a verified writer.".to_owned()
+                    } else {
+                        json_text(&project.trip, "reason")
+                            .unwrap_or("Open project setup to review the team.")
+                            .to_owned()
+                    },
                     task_title: None,
                     role: None,
                     action: AttentionActionKind::OpenProjectSetup.into(),
@@ -11300,7 +11327,7 @@ pub(crate) fn plain_scheduler_reason(reason_code: &str) -> Option<String> {
             "The maximum number of tasks is already running. This task starts automatically when one finishes."
         }
         "scheduler.queue_paused" => {
-            "Task pickup is paused for this project. Choose Resume project queue to start queued tasks automatically, or Prepare task to create this task's workspace, then Continue to start it."
+            "Automatic start is off for this project. You can prepare just this ticket, then choose Continue to start it."
         }
         "scheduler.repository_claim_active" => {
             "Another task is using this repository. This task starts automatically when that task finishes."
@@ -11761,7 +11788,7 @@ pub(crate) fn insert_task_rows(
 
 const SINGLE_AGENT_SLOT: &str = "single_agent";
 const MAX_GUIDANCE_PATHS: usize = 32;
-const MAX_GUIDANCE_FILE_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_GUIDANCE_FILE_BYTES: usize = 256 * 1024;
 const MAX_EXECUTION_CHECKS: usize = 32;
 const MAX_PROFILE_INSTRUCTIONS_BYTES: usize = 32 * 1024;
 const MAX_REWORK_FEEDBACK_BYTES: usize = 16 * 1024;
@@ -11919,6 +11946,25 @@ fn validated_profile_capability(
     if native.policy_binding_hash != binding.effective_hash {
         bail!("The writer contract changed since the probe. Verify the profile again before activation.")
     }
+    if native.executable.sha256.is_none() {
+        bail!("This verification predates checks for changes to the installed CLI. Verify the writer profile again before activation.")
+    }
+    // Updaters can leave the verified binary intact and switch only the
+    // executable symlink. Refuse stale activation before replacing a good one.
+    // Synthetic fixtures use the test binary and cannot spawn a provider.
+    if !bundles.is_synthetic()
+        && crate::providers::locate_provider_executable(profile.provider)?
+            != native.executable.canonical_path
+    {
+        bail!("The installed CLI changed since verification. Verify the writer profile again before activation.")
+    }
+    crate::providers::require_unchanged_artifact(
+        bundles,
+        profile.provider,
+        &executable_version,
+        &native.executable,
+        "writer",
+    )?;
     Ok((capability_key, proof))
 }
 
@@ -12582,7 +12628,7 @@ pub(crate) fn ensure_preset_definition(
     Ok((id.to_owned(), hash))
 }
 
-fn contained_relative_path(path: &str, allow_current: bool) -> Result<String> {
+pub(crate) fn contained_relative_path(path: &str, allow_current: bool) -> Result<String> {
     let trimmed = path.trim();
     if allow_current && trimmed == "." {
         return Ok(".".into());
@@ -12716,18 +12762,18 @@ fn prepare_execution_configuration(
         &configuration.documentation_policy,
         4096,
     )?;
-    let (repository_path, base_revision): (String, String) = {
+    let (repository_path, identity, base_revision): (String, String, String) = {
         let connection = store.lock()?;
         connection
             .query_row(
-                "SELECT repository_path,base_revision FROM projects WHERE id=?1 AND internal_purpose IS NULL",
+                "SELECT repository_path,repository_identity,base_revision FROM projects WHERE id=?1 AND internal_purpose IS NULL",
                 params![project_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?
             .ok_or_else(|| anyhow!("unknown project {project_id}"))?
     };
-    let guidance = committed_guidance(&repository_path, &base_revision, &paths)?;
+    let guidance = committed_guidance(&repository_path, &identity, &base_revision, &paths)?;
     Ok(PreparedExecutionConfiguration {
         base_revision,
         guidance,
@@ -12736,36 +12782,38 @@ fn prepare_execution_configuration(
 
 /// The exact identity of each guidance file at the registered commit. Only
 /// committed regular files qualify; working-tree edits are never read.
-fn committed_guidance(
+pub(crate) fn committed_guidance(
     repository_path: &str,
+    expected_identity: &str,
     base_revision: &str,
     paths: &[String],
 ) -> Result<Vec<serde_json::Value>> {
     if paths.is_empty() {
         return Ok(Vec::new());
     }
-    let repository = crate::workspace::inspect(std::path::Path::new(repository_path))?;
+    let repository =
+        crate::workspace::inspect_for_registration(std::path::Path::new(repository_path))?;
+    if repository.identity != expected_identity {
+        bail!("The project folder changed. Relink the project and review the guidance again.")
+    }
     let references = paths.iter().map(String::as_str).collect::<Vec<_>>();
-    let files = crate::workspace::committed_files(&repository.root, base_revision, &references)?;
-    paths
+    let files = crate::workspace::committed_guides(
+        &repository.common_directory,
+        base_revision,
+        &references,
+        MAX_GUIDANCE_FILE_BYTES,
+    )?;
+    Ok(paths
         .iter()
         .zip(files)
         .map(|(path, content)| {
-            let regular = crate::workspace::tree_entry(&repository, base_revision, path)?
-                .is_some_and(|entry| entry.starts_with("100644 ") || entry.starts_with("100755 "));
-            let content = content.filter(|_| regular).ok_or_else(|| {
-                anyhow!("guidance file {path} is not a committed regular file at the registered commit {base_revision}")
-            })?;
-            if content.len() > MAX_GUIDANCE_FILE_BYTES {
-                bail!("guidance file {path} exceeds {MAX_GUIDANCE_FILE_BYTES} bytes")
-            }
-            Ok(serde_json::json!({
+            serde_json::json!({
                 "path": path,
                 "sha256": hex::encode(Sha256::digest(&content)),
                 "bytes": content.len(),
-            }))
+            })
         })
-        .collect()
+        .collect())
 }
 
 /// The profile fields that decide execution. A change to any of them makes a
@@ -14021,13 +14069,13 @@ pub(crate) fn single_agent_guidance_problem(
     connection: &Connection,
     task_id: &str,
 ) -> Result<Option<String>> {
-    let (repository_path, base_revision, config_json): (String, String, String) = connection.query_row(
-        "SELECT p.repository_path,p.base_revision,c.config_json
+    let (repository_path, identity, base_revision, config_json): (String, String, String, String) = connection.query_row(
+        "SELECT p.repository_path,p.repository_identity,p.base_revision,c.config_json
          FROM task_workflow_selections s JOIN tasks t ON t.id=s.task_id JOIN projects p ON p.id=t.project_id
          JOIN execution_config_revisions c ON c.id=s.execution_config_revision_id
          WHERE s.task_id=?1 AND s.family='single_agent'",
         params![task_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
     let config: serde_json::Value = serde_json::from_str(&config_json)?;
     let approved = config["guidance"].as_array().cloned().unwrap_or_default();
@@ -14035,7 +14083,7 @@ pub(crate) fn single_agent_guidance_problem(
         .iter()
         .filter_map(|item| item["path"].as_str().map(str::to_owned))
         .collect::<Vec<_>>();
-    let current = match committed_guidance(&repository_path, &base_revision, &paths) {
+    let current = match committed_guidance(&repository_path, &identity, &base_revision, &paths) {
         Ok(current) => current,
         Err(error) => {
             return Ok(Some(format!(
@@ -14449,6 +14497,7 @@ pub(crate) fn task_workflow_projection(
             {
                 available_actions.push("cancel".to_owned());
             }
+            let mut rework_unavailable_reason = None;
             if let Some((
                 SingleAgentResultDto {
                     id,
@@ -14473,8 +14522,14 @@ pub(crate) fn task_workflow_projection(
                 if acceptance_basis(connection, &decision).is_ok() {
                     available_actions.push("accept_result".to_owned());
                 }
-                if rework_basis(connection, &decision).is_ok() {
-                    available_actions.push("request_rework".to_owned());
+                match rework_basis(connection, &decision) {
+                    Ok(_) => available_actions.push("request_rework".to_owned()),
+                    Err(error)
+                        if error.is::<InactiveReworkAdmission>() && retirement_reason.is_none() =>
+                    {
+                        rework_unavailable_reason = Some("admission_inactive".to_owned());
+                    }
+                    Err(_) => {}
                 }
                 if phase == "awaiting_checks"
                     && matches!(status.as_str(), "running" | "needs_input")
@@ -14538,6 +14593,7 @@ pub(crate) fn task_workflow_projection(
                 resume,
                 result: result.map(|(dto, _)| dto),
                 available_actions,
+                rework_unavailable_reason,
                 integration_recorded,
             })
         }
@@ -16248,6 +16304,10 @@ fn acceptance_basis(
     Ok((result, quiescence, receipts, guidance_change_hash))
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("The run's writer is no longer verified. Verify a writer and create a follow-up ticket.")]
+struct InactiveReworkAdmission;
+
 /// What a rework request binds, shared with the projection's Request changes.
 fn rework_basis(
     connection: &Connection,
@@ -16266,7 +16326,7 @@ fn rework_basis(
         |row| row.get(0),
     )?;
     if !admission_current {
-        bail!("The run's agent profile admission is no longer active; admit the profile again and create a new task")
+        return Err(InactiveReworkAdmission.into());
     }
     Ok((result, quiescence))
 }

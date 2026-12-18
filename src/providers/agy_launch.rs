@@ -214,11 +214,11 @@ fn quoted(path: &Path) -> Result<String> {
 
 pub(crate) fn require_candidate(id: &crate::domain::CapabilityIdentity) -> Result<()> {
     let tools = agy_role_tools::role_tool_names(&id.role.to_string())?;
-    let args = agy::interactive_arguments(&id.executable_version, &id.model, &id.effort, None)?;
-    let embedded = id.executable_version == agy::EMBEDDED_SERVER_VERSION;
+    let args = agy::interactive_arguments(id.profile_version(), &id.model, &id.effort, None)?;
+    let embedded = id.profile_version() == agy::EMBEDDED_SERVER_VERSION;
     ensure!(
         cfg!(target_os = "macos")
-            && agy::supports_interactive(&id.executable_version)
+            && agy::supports_interactive(id.profile_version())
             && id.hook_revision == "llmrelay-agy-hook-v1"
             && id.environment_contract == ["TMPDIR"]
             && id.effective_argv == args
@@ -237,6 +237,7 @@ pub(crate) fn require_candidate(id: &crate::domain::CapabilityIdentity) -> Resul
 
 pub(crate) fn prepare(
     launch: &ProviderProcess<'_>,
+    bundles: &crate::provider_compatibility::BundleSet,
     root: &Path,
     session_id: &str,
     epoch: &str,
@@ -251,8 +252,22 @@ pub(crate) fn prepare(
     );
     uuid::Uuid::parse_str(session_id)?;
     uuid::Uuid::parse_str(epoch)?;
+    let key = match actor {
+        ExecutionActor::TripRole(role) => format!("trip:{role}"),
+        ExecutionActor::SingleAgent => "writer".into(),
+        ExecutionActor::SingleAgentReviewer => {
+            anyhow::bail!("AGY does not support a separate reviewer.")
+        }
+    };
+    let profile = bundles
+        .profile_version(
+            crate::domain::Provider::Agy,
+            launch.executable_version,
+            &key,
+        )
+        .context("AGY compatibility has changed. Check the provider and start a new session.")?;
     ensure!(
-        agy::supports_interactive(launch.executable_version)
+        agy::supports_interactive(&profile)
             && launch.executable.canonicalize()? == launch.executable
             && super::provider_executable_version(crate::domain::Provider::Agy, launch.executable)?
                 == launch.executable_version,
@@ -269,8 +284,7 @@ pub(crate) fn prepare(
     let model = env("LLMRELAY_AGY_MODEL")?;
     let effort = env("LLMRELAY_AGY_EFFORT")?;
     ensure!(
-        launch.arguments
-            == agy::interactive_arguments(launch.executable_version, model, effort, prior_native)?,
+        launch.arguments == agy::interactive_arguments(&profile, model, effort, prior_native)?,
         "AGY arguments differ from the reserved interactive policy"
     );
     super::require_provider_word("model", model)?;
@@ -477,7 +491,7 @@ pub(crate) fn prepare(
         "--log-file".into(),
         path_string(&scratch.join("terminal.log"))?.into(),
     ];
-    if launch.executable_version == agy::EMBEDDED_SERVER_VERSION {
+    if profile == agy::EMBEDDED_SERVER_VERSION {
         arguments.push("--no-server".into());
     }
     Ok(ManagedRole {

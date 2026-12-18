@@ -24699,7 +24699,9 @@ fn t05_unknown_claim_cannot_be_replaced_or_cleared_by_human_text() {
         )
         .unwrap_err()
         .to_string()
-        .contains("executable, hook, security policy"));
+        .contains(
+            "The installed provider files changed. Verify this profile and start a new session."
+        ));
     assert_identity_resume_counts(&identity, 2, 2, 3);
     assert!(identity.store.role_context(&second_resume_token).is_ok());
     assert!(identity.store.role_context(&drift_token).is_err());
@@ -37145,7 +37147,7 @@ fn t13_terminal_replay_deduplicates_epochs_and_emits_bounded_gap() {
 
 #[test]
 fn t18_permission_decision_is_idempotent_one_shot_and_restart_fenced() {
-    let fixture = Fixture::new("t18");
+    let fixture = Fixture::new("t18").with_synthetic_claude();
     let repository_path = fixture.repository("repository");
     let repository = workspace::inspect(&repository_path).unwrap();
     let workspace_path = fixture.root.join("worktree");
@@ -37614,9 +37616,22 @@ fn codex_trip_implementer_reviews_only_the_exact_structured_command() {
     use agenticjira::permissions::{begin_request, BridgeStart};
     let (fixture, context, native, cwd) =
         trusted_implementer_hooks_fixture("codex-trip-permission", Provider::Codex);
+    let mut config = launch(RoleKind::Implementer, "fixture", cwd.clone().into());
+    config.executable_version = "codex-cli 0.177.4".into();
+    config.executable = fixture.root.join("codex");
+    std::fs::copy("/usr/bin/true", &config.executable).unwrap();
+    config.compatibility = Some(
+        agenticjira::provider_compatibility::BundleSet::embedded()
+            .resolve(Provider::Codex, &config.executable_version, config.role)
+            .unwrap(),
+    );
     fixture.execute(
-        "UPDATE sessions SET executable_version='codex-cli 0.177.4' WHERE id=?1",
-        [&context.session_id],
+        "UPDATE sessions SET executable_version=?1,capability_identity_json=?2 WHERE id=?3",
+        params![
+            config.executable_version,
+            serde_json::to_string(&providers::capability_identity(&config).unwrap()).unwrap(),
+            context.session_id
+        ],
     );
     let begin = |transport: &str, nonce: &str| {
         let payload = serde_json::json!({
@@ -37661,6 +37676,33 @@ fn codex_trip_implementer_reviews_only_the_exact_structured_command() {
         ),
         "allow"
     );
+    let BridgeStart::Pending { request_id } = begin("codex_trip_stdio_v1", "swap") else {
+        panic!("Second command did not reach review")
+    };
+    decide_permission(
+        &fixture,
+        "approve-before-swap",
+        &request_id,
+        PermissionDecision::ApproveOnce,
+        None,
+        "",
+    );
+    std::fs::write(&config.executable, "replaced").unwrap();
+    assert_eq!(
+        consume_permission(
+            &fixture,
+            &request_id,
+            "boot",
+            "swap",
+            "credential",
+            &context
+        ),
+        "deny"
+    );
+    let BridgeStart::Immediate(refusal) = begin("codex_trip_stdio_v1", "after-swap") else {
+        panic!("A replaced provider still reached review")
+    };
+    assert_eq!(response_behavior(&refusal), "deny");
 }
 
 #[test]
@@ -37807,6 +37849,11 @@ fn check_claude_readonly_permissions(version: &str) {
     // Exercise the permission boundary with a frozen launch, without invoking the CLI.
     let mut manager = prepared.config.clone();
     manager.executable_version = version.into();
+    manager.compatibility = Some(
+        agenticjira::provider_compatibility::BundleSet::embedded()
+            .resolve(Provider::Claude, version, RoleKind::Manager)
+            .unwrap(),
+    );
     manager.model = "claude-opus-5-5".into();
     fixture.execute(
         "UPDATE sessions SET launch_config_json=?1,executable_version=?2,capability_key=?3 WHERE id='session'",
@@ -38371,6 +38418,7 @@ fn native_permission_resolution_requires_the_exact_in_flight_tool_call() {
     use serde_json::json;
     let (fixture, context, native, workspace) =
         trusted_implementer_hooks_fixture("native-permission-resolution", Provider::Codex);
+    let fixture = fixture.with_synthetic_claude();
     let hook = |event: &str, payload: serde_json::Value| {
         record_trusted_hook(&fixture, &context, &native, &workspace, event, payload)
     };
@@ -38780,6 +38828,7 @@ fn native_prompt_dismissal_is_durable_frontier_bound_and_presentation_only() {
     use serde_json::json;
     let (fixture, context, native, workspace) =
         trusted_implementer_hooks_fixture("native-prompt-dismissal", Provider::Claude);
+    let fixture = fixture.with_synthetic_claude();
     fixture.execute("INSERT INTO role_settings(id,task_id,role,revision,config_json,effective_generation_id,created_at)
         VALUES('setting','t','implementer',1,'{}','generation','2026-01-01T00:00:00Z')", []);
     let hook = |event: &str, payload: serde_json::Value| {
@@ -39708,6 +39757,7 @@ fn natively_resolved_request_releases_its_bridge_without_a_decision_or_delivery(
     use serde_json::json;
     let (fixture, context, native, workspace) =
         trusted_implementer_hooks_fixture("native-resolution-bridge", Provider::Codex);
+    let fixture = fixture.with_synthetic_claude();
     let hook = |event: &str, payload: serde_json::Value| {
         record_trusted_hook(&fixture, &context, &native, &workspace, event, payload)
     };
@@ -40066,7 +40116,7 @@ fn accepted_resume_turn_reconciliation_rolls_back_with_its_hook() {
 
 #[test]
 fn t18_permission_rules_match_only_current_verified_scope_and_reservation() {
-    let fixture = Fixture::new("t18-rule-scope");
+    let fixture = Fixture::new("t18-rule-scope").with_synthetic_claude();
     let repository_path = fixture.repository("repository");
     let repository = workspace::inspect(&repository_path).unwrap();
     let first_worktree = fixture.root.join("worktree-one");
@@ -45342,6 +45392,35 @@ fn single_agent_rework_links_a_fresh_child_and_keeps_the_parent_result() {
             }),
         )
     };
+    let change_admission = |state: &str| {
+        assert_eq!(fixture.connection().execute(
+            "UPDATE profile_admissions SET state=?1 WHERE id=(SELECT admission_id FROM workflow_run_profiles WHERE attempt_id=?2)",
+            params![state, context.attempt_id],
+        ).unwrap(), 1);
+    };
+    change_admission("invalidated");
+    let current = workflow::state(&fixture.store).unwrap();
+    let run = current
+        .tasks
+        .iter()
+        .find(|task| task.id == task_id)
+        .and_then(|task| task.workflow.as_ref())
+        .and_then(|workflow| workflow.run.as_ref())
+        .unwrap();
+    assert_eq!(
+        run.rework_unavailable_reason.as_deref(),
+        Some("admission_inactive")
+    );
+    assert!(!run
+        .available_actions
+        .iter()
+        .any(|action| action == "request_rework"));
+    assert!(run
+        .available_actions
+        .iter()
+        .any(|action| action == "accept_result"));
+    assert!(request("rework-inactive", "Also mention the date").is_err());
+    change_admission("activated");
     assert!(request("rework-blank", "  ").is_err());
     let staged = request("rework-1", "Also mention the date").unwrap();
     assert_eq!(staged.state, "rework_created");
@@ -48015,6 +48094,41 @@ fn single_agent_question_stops_its_own_turn_once() {
     assert!(baseline["result_id"].is_null() && baseline.get("report").is_none());
     let other = record_hold("start-hold", "The agent could not start: fixture");
     assert!(other.is_null(), "{other}");
+}
+
+#[test]
+fn project_registration_binds_the_reviewed_folder_and_commit() {
+    let (fixture, repository) = single_agent_fixture("reviewed-project");
+    let reviewed = agenticjira::workspace::inspect(&repository).unwrap();
+    let register = |operation: &str, identity: &str, commit: &str| {
+        workflow::execute(
+            &fixture.store,
+            &HumanCommand::RegisterProject {
+                operation_id: operation.into(),
+                path: reviewed.root.clone(),
+                display_name: "Reviewed".into(),
+                expected_identity: identity.into(),
+                expected_commit: commit.into(),
+            },
+        )
+    };
+    assert!(register("changed-folder", "git:elsewhere", &reviewed.head).is_err());
+    assert!(register("changed-commit", &reviewed.identity, "different").is_err());
+    fixture.assert_scalar(
+        "SELECT COUNT(*) FROM projects WHERE display_name='Reviewed'",
+        0_i64,
+    );
+    let added = register("reviewed", &reviewed.identity, &reviewed.head).unwrap();
+    assert_eq!(
+        register("reviewed", &reviewed.identity, &reviewed.head)
+            .unwrap()
+            .entity_id,
+        added.entity_id
+    );
+    fixture.assert_scalar(
+        "SELECT base_revision FROM projects WHERE display_name='Reviewed' AND queue_paused=1",
+        reviewed.head,
+    );
 }
 
 #[test]
@@ -67109,6 +67223,71 @@ fn single_agent_main_workspace_recovery_preserves_baseline_and_prepare_hold() {
         );
         assert!(!repository.join(".agents/trip-explorer").exists());
     }
+}
+
+#[test]
+fn preparing_a_writer_test_leaves_the_project_paused_and_other_tickets_untouched() {
+    let (fixture, repository) = single_agent_fixture("prepare-one-writer-test");
+    let setup = admitted_single_agent_project(&fixture, &repository);
+    fixture.execute(
+        "UPDATE projects SET queue_paused=1 WHERE id=?1",
+        params![setup.project_id],
+    );
+    let (other, version) = single_agent_task(&fixture, &setup);
+    let queued_version = make_ready(&fixture, &other, version).unwrap();
+    let original: String =
+        fixture.scalar("SELECT id FROM profile_admissions WHERE state='activated'");
+    let pending = workflow_command(&fixture, serde_json::json!({
+        "kind":"prepare_profile_admission","operation_id":"prepare-replacement","project_id":setup.project_id,
+        "profile_revision_id":setup.profile_revision_id,"execution_config_revision_id":setup.config_id,
+        "replace_admission_id":original
+    })).unwrap();
+    let queued = workflow_command(&fixture, serde_json::json!({
+        "kind":"probe_profile_admission","operation_id":"queue-replacement","project_id":setup.project_id,
+        "admission_id":pending.entity_id
+    })).unwrap();
+    let probe = queued.detail["probe_task_id"].as_str().unwrap();
+    let before: i64 = fixture.scalar("SELECT COUNT(*) FROM sessions");
+    let version: i64 = fixture.scalar(&format!("SELECT version FROM tasks WHERE id='{probe}'"));
+    let prepare = |id: &str| {
+        workflow::execute(
+            &fixture.store,
+            &HumanCommand::Control {
+                operation_id: id.into(),
+                task_id: probe.into(),
+                expected_version: version,
+                action: "run_next".into(),
+                payload: serde_json::json!({}),
+            },
+        )
+    };
+    let prepared = prepare("prepare-writer-test").unwrap();
+    let plan = claim(&fixture, fixture.root.join("artifacts"));
+    assert_eq!(plan.task_id, probe);
+    assert_eq!(plan.state, "ready_held");
+    assert_eq!(
+        prepare("prepare-writer-test").unwrap().version,
+        prepared.version
+    );
+    assert!(prepare("stale-preparation")
+        .unwrap_err()
+        .to_string()
+        .contains("stale"));
+    let state = workflow::state(&fixture.store).unwrap();
+    assert!(state.decisions.iter().any(|decision| {
+        decision.subject.task_id.as_deref() == Some(probe)
+            && decision
+                .control_policy
+                .allowed_controls
+                .iter()
+                .any(|action| action == "continue")
+    }));
+    fixture.assert_scalar("SELECT COUNT(*) FROM sessions", before);
+    fixture.assert_scalar("SELECT queue_paused FROM projects", 1_i64);
+    fixture.assert_scalar(&format!(
+        "SELECT COUNT(*) FROM tasks WHERE id='{other}' AND version={queued_version} AND lifecycle='ready'
+          AND NOT EXISTS(SELECT 1 FROM attempts WHERE task_id='{other}')"
+    ), 1_i64);
 }
 
 #[test]

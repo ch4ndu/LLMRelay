@@ -165,10 +165,17 @@ If the stop cannot be confirmed, choose **Keep open** to check its status.
 If installation fails, check the error shown in the workspace. Installation
 accepts current and supported older databases without upgrading them. When a
 database is incompatible, use a compatible build to access its history or choose
-**Start fresh…** and confirm **Create empty workspace**. The app displays both paths
+**Recovery steps → Start fresh…** when available and confirm **Create empty workspace**. The app displays both paths
 before creating a separate private folder. The old instance stays intact.
 The app and CLI remember the new default. Choose **Set up and start** in the new instance. Use `--data-dir` to return to the
 original folder. Finish pending installation or login changes before switching.
+
+If a request is unconfirmed, switching stays locked. Keep the original workspace
+and choose **Check connection**. This leaves the request intact. When connected,
+choose **Check request status** before deciding what to do. **Copy recovery
+details** copies reference numbers and service status without request contents,
+paths or logs. If the service exited with a start request still open, check the
+diagnostics first. **Stop service** clears that request before another start.
 
 If a login change is interrupted, status shows the current effective startup
 setting and the unfinished Enable or Disable operation separately. Use **Finish

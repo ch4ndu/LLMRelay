@@ -22188,6 +22188,81 @@ Deno.test("Project Single agent settings show the service's probe blocker and se
   }
 });
 
+Deno.test("Providers updates compatibility and imports a signed file without contacting providers", async () => {
+  const requests: string[] = [];
+  const status = {
+    sequence: null, updated_at: null, last_checked_at: null, expires_at: null,
+    automatic: false, expired: false, problem: null, conversation_versions: ["codex-cli 0.179.0"],
+  };
+  const lastChecked = "2026-12-18T18:00:00Z";
+  const expires = "2027-01-18T18:00:00Z";
+  let reply: unknown = status;
+  let code = 200;
+  globalThis.fetch = (async (input, init) => {
+    requests.push([init?.method ?? "GET", input, init?.body].join(" ").trim());
+    return new Response(JSON.stringify(reply), { status: code });
+  }) as typeof fetch;
+  try {
+    mount(<ProviderSettings validation={{ batches: [], proofs: [] }} onChanged={noop} />);
+    check(!requests.length, "opening Providers contacted a service");
+    click("Show update status");
+    await settle();
+    check(requests[0] === "GET /api/compatibility" &&
+      document.body.textContent?.includes("Included with LLMRelay"), "missing bundled compatibility status");
+    const daily = document.querySelector<HTMLInputElement>('[aria-label="Check automatically each day"]');
+    if (!daily) throw new Error("missing daily update preference");
+    reply = { ...status, automatic: true };
+    act(() => daily.click());
+    await settle();
+    check(requests[1] === 'POST /api/compatibility/settings {"automatic":true}' && daily.checked,
+      "the explicit preference did not persist");
+    reply = { ...status, sequence: 1, updated_at: lastChecked, last_checked_at: lastChecked,
+      expires_at: expires, automatic: true, expired: true };
+    click("Check for compatibility updates");
+    await settle();
+    check(requests[2] === "POST /api/compatibility/refresh {}" &&
+      document.body.textContent?.includes("expired") &&
+      document.body.textContent.includes(new Date(lastChecked).toLocaleString()), "missing expiry or local time");
+    const input = document.querySelector<HTMLInputElement>('input[type="file"][aria-label="Signed compatibility update"]');
+    if (!input) throw new Error("missing offline import");
+    const choose = (contents: string) => {
+      Object.defineProperty(input, "files", { configurable: true,
+        value: [new File([contents], "compatibility.signed.json", { type: "application/json" })] });
+      act(() => { input.dispatchEvent(new Event("change", { bubbles: true })); });
+    };
+    choose("x".repeat(512 * 1024 + 1));
+    await settle();
+    check(requests.length === 3 && document.body.textContent?.includes("512"), "oversized import reached the service");
+    const envelope = '{ "payload":"test", "signatures":[] }\n';
+    reply = { ...status, sequence: 2, updated_at: lastChecked, expires_at: expires, automatic: true };
+    choose(envelope);
+    await settle();
+    check(requests[3] === "POST /api/compatibility/import " + JSON.stringify({ envelope }) &&
+      document.body.textContent?.includes("Update imported"), "offline file changed or was not applied");
+    reply = { ...status, sequence: 5, updated_at: lastChecked, expires_at: expires, automatic: true,
+      problem: "Some entries require a newer version of LLMRelay. Check for an app update.", conversation_versions: [] };
+    click("Reload status");
+    await settle();
+    check(document.body.textContent?.includes("Check for an app update") &&
+      !document.body.textContent.includes("codex-cli 0.179.0") && !daily.disabled,
+      "partial support hid the app update guidance or retained withdrawn versions");
+    code = 422;
+    reply = { error: "private response" };
+    choose("bad signature");
+    await settle();
+    check(document.body.textContent?.includes("signed file") && !document.body.textContent.includes("private response"),
+      "bad import lacked safe recovery");
+    code = 404;
+    click("Reload status");
+    await settle();
+    check(requests.length === 7 && document.body.textContent?.includes("Update LLMRelay"),
+      "older service gave no recovery or additional actions were triggered");
+  } finally {
+    unmount();
+    globalThis.fetch = nativeFetch;
+  }
+});
+
 Deno.test("Providers checks AGY only on request and distinguishes installation from runtime eligibility", async () => {
   const path = "/api/providers/agy/installation";
   const requests: string[] = [];
@@ -22219,6 +22294,8 @@ Deno.test("Providers checks AGY only on request and distinguishes installation f
       [{ state: "installed", version: "1.5.31", runtime: "interactive_role_tools_observed", sign_in: "cli_available" },
         "Gemini quota unavailable"],
       [{ state: "installed", version: "1.6.1", runtime: "unqualified", sign_in: "unchecked" },
+        "no verified sign-in check"],
+      [{ state: "installed", version: "1.6.1", runtime: "interactive_role_tools_observed", sign_in: "unchecked" },
         "no verified sign-in check"],
       [{ state: "installed", version: "1.6.1", runtime: "unqualified", sign_in: "cli_available",
         gemini_quota_status: "available", gemini_quota_checked_at: "2026-12-17T16:00:00Z",
@@ -26928,10 +27005,28 @@ Deno.test("conversation knowledge start submit and steer bind original operation
   for (const action of ["start", "submit", "steer"] as const) {
     localStorage.clear();
     let version = 9; const previews: import("./types").KnowledgePreviewRequest[] = [];
+    let supported = false;
+    let buildIssue: string | null = "Installed build differs from the reviewed release.";
     const sent: import("./types").ConversationMutation[] = [];
     const conversation: import("./types").ConversationSummary = { id: "conversation", project_id: "p1", admission_id: admission.id, state: action === "steer" ? "running" : "idle", generation: "generation", session_id: "session", reservation_state: "running", active_turn_id: action === "steer" ? "turn-exact" : null, binding_valid: true, is_probe: false, created_at: "2026-11-09", updated_at: "2026-11-09" };
     globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url) === "/api/compatibility") {
+        return knowledgeJson({
+          sequence: null, updated_at: null, expires_at: null, last_checked_at: null, automatic: false,
+          expired: false, problem: null, conversation_versions: supported ? ["codex-cli 0.179.0"] : [],
+        });
+      }
       const body = JSON.parse(String(init?.body));
+      if (body.kind === "provider_validation_preview") {
+        return knowledgeJson({ result: {
+          preview_hash: "conversation-check", model_calls_required: 0, checks: [],
+          installations: [{
+            provider: "codex", executable_version: "codex-cli 0.179.0", executable_path: null, ready: false,
+            account_identity: null, authentication: "not_inspected", model_calls_disabled_reason: null, guidance: null,
+            conversation_unavailable_reason: supported ? buildIssue : null,
+          }],
+        } });
+      }
       if (String(url) === "/api/knowledge/read") {
         const read = body.read as import("./types").KnowledgeRead;
         if (read.kind === "search") return knowledgeJson([{ entry: knowledgeEntry(), title: "Exact knowledge", revision_id: "revision-approved" }]);
@@ -26973,6 +27068,17 @@ Deno.test("conversation knowledge start submit and steer bind original operation
         click(action === "steer" ? "Steer active turn" : "Send follow-up"); await settleKnowledge();
         check(sent.length === 0 && document.body.textContent?.includes("Prepare, preview and confirm again"), "stale consumer dispatched");
         click(action === "steer" ? "Prepare steer with knowledge" : "Prepare follow-up with knowledge"); await settleKnowledge(); click("Preview knowledge attachment"); await settleKnowledge(); toggleKnowledge("I confirm these exact included revisions");
+      }
+      if (action === "start") {
+        click("Ask / start conversation"); await settleKnowledge();
+        check(sent.length === 0 && document.body.textContent?.includes("isn’t reviewed for conversations") &&
+          document.querySelector<HTMLTextAreaElement>("#conversation-input")?.value === "Original send input",
+          "an unsupported CLI used a paid start or lost the draft");
+        supported = true;
+        click("Ask / start conversation"); await settleKnowledge();
+        check(sent.length === 0 && document.body.textContent?.includes("Installed build differs"),
+          "matching version bypassed the service’s installed build rejection");
+        buildIssue = null;
       }
       click(action === "start" ? "Ask / start conversation" : action === "submit" ? "Send follow-up" : "Steer active turn"); await settleKnowledge();
       check(sent.length === 1 && sent[0].action === "with_knowledge", "selected operation bypassed wrapper");

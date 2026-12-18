@@ -16,9 +16,7 @@
 //! The provider uses the person's existing sign-in and configuration in
 //! place; nothing here changes or copies them.
 
-use super::claude::{
-    uses_guarded_writer_policy, WRITER_VERSION_346, WRITER_VERSION_347, WRITER_VERSION_351,
-};
+use super::claude::{WRITER_VERSION_346, WRITER_VERSION_347, WRITER_VERSION_351};
 use super::codex::is_structured_version;
 use crate::config::InstancePaths;
 use crate::domain::{Provider, SessionOwner};
@@ -147,6 +145,12 @@ fn inputs() -> Result<Inputs> {
         exact_version: std::env::var("LLMRELAY_NATIVE_QUALIFICATION_EXACT_VERSION").ok(),
         conversation: false,
     })
+}
+
+// The ignored fixture accepts reviewed guarded profiles plus candidates it
+// can provision for evidence collection. It grants no production eligibility.
+fn uses_guarded_writer_policy(version: &str) -> bool {
+    super::claude::uses_guarded_writer_policy(version) || version == "2.1.352 (Claude Code)"
 }
 
 fn current_claude_writer(
@@ -1634,6 +1638,13 @@ async fn writer_setup(
     if inputs.provider == Provider::Agy && inputs.purpose.is_writer() && !main {
         store.agy_writer_fixture_version = inputs.exact_version.clone();
     }
+    if inputs.provider == Provider::Claude && inputs.purpose.is_writer() && !main {
+        if let Some(version @ "2.1.352 (Claude Code)") = inputs.exact_version.as_deref() {
+            store.compatibility_bundles = std::sync::Arc::new(
+                BundleSet::provisional_native_fixture_for(inputs.provider, version)?,
+            );
+        }
+    }
     let app = Application::new(paths, store, inputs.executable.clone())?;
     evidence["fixture_paths"] = json!(app.paths);
     evidence["llmrelay_executable"] = json!(super::executable_fingerprint(&inputs.executable)?);
@@ -2099,6 +2110,7 @@ fn claude_disposition_contract(first: &Value) -> Result<Value> {
         }
     }
     let revision = match first["launch"]["executable_version"].as_str() {
+        Some("2.1.352 (Claude Code)") => "claude-352-manual-trust-v1",
         Some(WRITER_VERSION_351) => "claude-351-manual-trust-v1",
         Some(WRITER_VERSION_347) => "claude-347-manual-trust-v1",
         Some(WRITER_VERSION_346) => "claude-346-manual-trust-v1",
@@ -2828,6 +2840,7 @@ fn claude_request_tools(
         WRITER_VERSION_346 => "2.1.346",
         WRITER_VERSION_347 => "2.1.347",
         WRITER_VERSION_351 => "2.1.351",
+        "2.1.352 (Claude Code)" => "2.1.352",
         _ => bail!("Unsupported Claude request inventory version"),
     };
     let parse_time = chrono::DateTime::parse_from_rfc3339;
@@ -3865,6 +3878,8 @@ async fn writer_pair() {
         "workspace_mode":if main {"main_checkout"}else{"isolated_worktree"},"requested_model": inputs.model, "requested_effort": inputs.effort, "native_budget": "one first turn and one retained resume; no retry"});
     evidence["purpose"] = json!(inputs.purpose);
     evidence["expected_exact_version"] = json!(inputs.exact_version);
+    evidence["os"] = json!(std::env::consts::OS);
+    evidence["arch"] = json!(std::env::consts::ARCH);
     evidence["release_eligibility"] = "unqualified".into();
     evidence["submission_allowance"] = if structured
         || current_claude_writer(
@@ -3996,6 +4011,7 @@ fn agy_writer_filesystem_policy() -> Result<()> {
     let epoch = uuid::Uuid::new_v4().to_string();
     let managed = super::agy_launch::prepare(
         &launch,
+        &BundleSet::embedded(),
         &service,
         &uuid::Uuid::new_v4().to_string(),
         &epoch,
@@ -4230,6 +4246,7 @@ fn fixture_claude_detects_uncalled_mcp_tools_and_retained_shapes() -> Result<()>
     for (version, native) in [
         (WRITER_VERSION_347, "2.1.347"),
         (WRITER_VERSION_351, "2.1.351"),
+        ("2.1.352 (Claude Code)", "2.1.352"),
     ] {
         assert!(check(&records, version).is_err());
         let mut candidate = records.clone();
@@ -4761,7 +4778,12 @@ fn fixture_current_tuple_has_no_model_effort_version_or_workspace_fallback() {
     inputs.effort = "high".into();
     inputs.exact_version = Some("2.1.325 (Claude Code)".into());
     assert!(writer_tuple(&inputs, false).is_ok());
-    for version in [WRITER_VERSION_346, WRITER_VERSION_347, WRITER_VERSION_351] {
+    for version in [
+        WRITER_VERSION_346,
+        WRITER_VERSION_347,
+        WRITER_VERSION_351,
+        "2.1.352 (Claude Code)",
+    ] {
         inputs.exact_version = Some(version.into());
         assert!(writer_tuple(&inputs, false).is_ok());
         assert!(writer_tuple(&inputs, true).is_err());
@@ -4787,7 +4809,7 @@ fn fixture_current_tuple_has_no_model_effort_version_or_workspace_fallback() {
         "2.1.326 (Claude Code)",
         "2.1.345 (Claude Code)",
         "2.1.348 (Claude Code)",
-        "2.1.352 (Claude Code)",
+        "2.1.352-beta (Claude Code)",
         "2.1.325",
         "unknown",
     ] {

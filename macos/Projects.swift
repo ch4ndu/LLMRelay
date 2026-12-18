@@ -141,7 +141,8 @@ private struct ProjectContext {
     func send(_ request: J, _ title: String, _ detail: String, operation: Bool = false,
               form: DesktopForm? = nil, validate: ((J) -> Bool)? = nil,
               success: ((J) -> Void)? = nil) {
-        guard ready(), request["kind"] == "add_project" || !project.isNull else { return }
+        let adding = request["kind"] == "register_project"
+        guard ready(), adding || !project.isNull else { return }
         var body = request
         let id = J.string(UUID().uuidString)
         if body["kind"] == "workflow" {
@@ -149,7 +150,6 @@ private struct ProjectContext {
         } else {
             body["operation_id"] = id
         }
-        let adding = body["kind"] == "add_project"
         let source = adding ? "" : "\n\n" + projectLabel
         let path = operation ? "/api/operation" : "/api/command"
         if let form {
@@ -228,7 +228,14 @@ private struct ProjectContext {
 private struct ProjectFolder {
     let input: String
     var path: String?
+    var inspection: ProjectInspection?
     var problem: String?
+
+    func matches(_ project: J) -> Bool {
+        if let path, project["repository_path"].text == path { return true }
+        guard let identity = inspection?.identity, !identity.isEmpty else { return false }
+        return project["repository_identity"].text == identity
+    }
 
     static func check(_ input: String) -> Self {
         guard input.hasPrefix("/"), !input.contains("\0") else {
@@ -265,9 +272,11 @@ struct ProjectsView: View {
     @State private var name = ""
     @State private var path = ""
     @State private var folder: ProjectFolder?
+    @State private var inspectionAttempt = 0
     @State private var automaticName = ""
     @State private var search = ""
     @State private var addedID = ""
+    @State private var justAdded = ""
     @State private var originalProject = ""
     @State private var originalTarget: J = .null
 
@@ -300,7 +309,7 @@ struct ProjectsView: View {
             } else if context.project.isNull {
                 ScrollView { projectList(context) }
             } else {
-                ProjectDetails(context: context)
+                ProjectDetails(context: context, justAdded: $justAdded)
                     .id([model.state["incarnation"].text, context.project.id, model.target["kind"].text, model.taskID])
             }
         }
@@ -311,7 +320,10 @@ struct ProjectsView: View {
         .onChange(of: model.state["projects"]) { _ in selectAddedProject() }
         .onChange(of: model.refreshing) { if !$0 { selectAddedProject() } }
         .onChange(of: addedID) { _ in selectAddedProject() }
-        .onChange(of: model.projectID) { _ in selectionChanged() }
+        .onChange(of: model.projectID) { value in
+            if value != justAdded { justAdded = "" }
+            selectionChanged()
+        }
         .onChange(of: model.target) { _ in selectionChanged() }
         .sheet(isPresented: $showSheet, onDismiss: reviewRegistration) {
             if let request {
@@ -361,11 +373,14 @@ struct ProjectsView: View {
         guard let request, request == model.addProjectRequest, !addedID.isEmpty, !model.busy, !model.readOnly,
               model.projectID == originalProject, model.target == originalTarget,
               let row = model.state["projects"].items.first(where: { $0.id == addedID }) else { return }
-        guard row["repository_path"].text == folder?.path, row["display_name"].text == name.trimmed else {
-            model.showError("The new project’s name or folder changed. Close this view and check Project settings.")
+        guard row["repository_path"].text == folder?.path, row["display_name"].text == name.trimmed,
+              row["repository_identity"].text == folder?.inspection?.identity,
+              row["base_revision"].text == folder?.inspection?.commit else {
+            model.showError("The saved project no longer matches the name, folder or commit you reviewed. Close this view and check Project settings.")
             return
         }
         clearRegistrationEdits()
+        justAdded = row.id
         model.finishAddingProject(request, created: true)
         model.openOverview(.projects, revision: model.state["revision"].text, project: row.id)
     }
@@ -373,9 +388,8 @@ struct ProjectsView: View {
     private func registration(_ context: ProjectContext, request: UUID) -> some View {
         let input = path
         let checked = folder?.input == input ? folder : nil
-        let duplicate = (checked?.path).flatMap { canonical in
-            context.state["projects"].items.first { $0["repository_path"].text == canonical }
-        }
+        let duplicate = context.state["projects"].items.first { checked?.matches($0) == true }
+        let reviewable = checked?.inspection != nil && checked?.problem == nil && !name.trimmed.isEmpty
         return VStack(alignment: .leading, spacing: 12) {
             Text("Add project").font(.title2.bold()).accessibilityAddTraits(.isHeader)
             Text("Choose a local Git project with at least one commit and no submodules.")
@@ -394,9 +408,24 @@ struct ProjectsView: View {
                     }
                 }
             }
-            .task(id: input) {
-                guard !input.isEmpty else { folder = nil; return }
-                let result = await Task.detached { ProjectFolder.check(input) }.value
+            .task(id: [input, String(inspectionAttempt), model.identity?.incarnation ?? ""]) {
+                folder = nil
+                guard !input.isEmpty else { return }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard !Task.isCancelled else { return }
+                var result = await Task.detached { ProjectFolder.check(input) }.value
+                guard !Task.isCancelled, path == input, request == model.addProjectRequest else { return }
+                if let canonical = result.path {
+                    do {
+                        let inspection = try await ProjectInspection.inspect(path: canonical, model: model)
+                        result.inspection = inspection
+                        result.problem = inspection.problem
+                    } catch DesktopError.unsupported {
+                        result.problem = "Update the LLMRelay service before adding this project. It needs to check your Git folder first."
+                    } catch {
+                        result.problem = error.localizedDescription
+                    }
+                }
                 guard !Task.isCancelled, path == input, request == model.addProjectRequest else { return }
                 folder = result
                 if let canonical = result.path, name.trimmed.isEmpty || name == automaticName {
@@ -406,14 +435,23 @@ struct ProjectsView: View {
             }
             if let canonical = checked?.path {
                 Text(verbatim: canonical).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-            } else if let problem = checked?.problem {
-                Text(verbatim: problem).foregroundColor(.orange)
-            } else if !input.isEmpty {
+            } else if checked == nil && !input.isEmpty {
                 Text("Checking folder…")
             }
             if let duplicate {
                 Text("Already added as \(duplicate["display_name"].text). Choose another folder or open this project.")
+                if duplicate["repository_path"].text != checked?.path {
+                    Text("These folders share one Git repository.").foregroundColor(.secondary)
+                    Text(verbatim: duplicate["repository_path"].text).textSelection(.enabled)
+                }
             } else {
+                if let problem = checked?.problem {
+                    Text(verbatim: problem).foregroundColor(.orange)
+                    Button("Check folder again") { inspectionAttempt += 1 }
+                } else if let inspection = checked?.inspection {
+                    Text(verbatim: inspection.summary).font(.headline)
+                    Text("Separate copies start from committed files. Local edits stay in this folder.")
+                }
                 TextField("Project name", text: $name)
                 Text("Automatic start stays off. Adding a project won’t start an agent or edit files.")
                 if checked?.path != nil && name.trimmed.isEmpty { Text("Enter a project name.") }
@@ -426,7 +464,7 @@ struct ProjectsView: View {
                 if let duplicate {
                     Button("Open project") {
                         guard request == model.addProjectRequest, context.verifySelection(),
-                              duplicate["repository_path"].text == checked?.path else { return }
+                              checked?.matches(duplicate) == true else { return }
                         showSheet = false
                         clearRegistrationEdits()
                         path = ""
@@ -436,11 +474,11 @@ struct ProjectsView: View {
                     }.desktopAction(.primary)
                 } else {
                     Button("Review project…") {
-                        guard request == model.addProjectRequest, checked?.path != nil, !name.trimmed.isEmpty,
+                        guard request == model.addProjectRequest, reviewable,
                               context.ready() else { return }
                         review = context
                         showSheet = false
-                    }.desktopAction(.primary).disabled(checked?.path == nil || name.trimmed.isEmpty || context.mutationIssue != nil)
+                    }.desktopAction(.primary).disabled(!reviewable || context.mutationIssue != nil)
                 }
             }
         }.textFieldStyle(.roundedBorder)
@@ -450,13 +488,14 @@ struct ProjectsView: View {
     private func reviewRegistration() {
         guard let context = review else { return }
         review = nil
-        guard let request, request == model.addProjectRequest, folder?.input == path,
-              let canonical = folder?.path, !name.trimmed.isEmpty, context.ready(),
-              !context.state["projects"].items.contains(where: { $0["repository_path"].text == canonical })
+        guard let request, request == model.addProjectRequest, let folder, folder.input == path, folder.problem == nil,
+              let inspection = folder.inspection, let canonical = folder.path, !name.trimmed.isEmpty, context.ready(),
+              !context.state["projects"].items.contains(where: folder.matches)
         else { return }
         let label = name.trimmed
-        context.send(["kind": "add_project", "display_name": .string(label), "path": .string(canonical)],
-                     "Add project", "\(label)\n\(canonical)\n\nRegister the current commit. Automatic start stays off. No agent starts or project files change.",
+        context.send(["kind": "register_project", "display_name": .string(label), "path": .string(canonical),
+                      "expected_commit": .string(inspection.commit), "expected_identity": .string(inspection.identity)],
+                     "Add project", "\(label)\n\(canonical)\n\(inspection.summary)\n\nRegister this commit. Separate copies start from committed files. Local edits stay in this folder. Automatic start stays off. No agent starts or project files change.",
                      validate: { reply in
             let result = reply["result"]
             return result["entity_kind"] == "project" && result["state"] == "created" && result["version"] == 1 &&
@@ -499,6 +538,7 @@ struct ProjectsView: View {
 @MainActor
 private struct ProjectDetails: View {
     let context: ProjectContext
+    @Binding var justAdded: String
     @State private var panel = "Setup"
     private var project: J { context.project }
 
@@ -522,7 +562,8 @@ private struct ProjectDetails: View {
             if let issue = context.mutationIssue { Text(issue).foregroundColor(.secondary) }
             Divider()
             if panel == "Setup" {
-                ProjectGuide(context: context)
+                ProjectGuide(context: context, justAdded: $justAdded)
+                    .onDisappear { justAdded = "" }
             } else {
                 HStack {
                     Button("Back to Setup") { context.model.guardedSelection($panel).wrappedValue = "Setup" }
@@ -1399,6 +1440,7 @@ private struct SetupProfileFields: View {
     @State private var checking = false
     @State private var feedback = ""
     @State private var recommendation: J = .null
+    @State private var previousSelections: [String: J] = [:]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1421,24 +1463,12 @@ private struct SetupProfileFields: View {
                     ForEach(efforts, id: \.self) { effort in Text(effort).tag(effort) }
                 }.frame(maxWidth: 215).accessibilityLabel("\(role.roleTitle) reasoning effort")
             }
-            TextField("Exact \(role.roleTitle) model ID", text: $choice.model)
-            if choice.provider == "codex" {
-                HStack {
-                    Button(loading ? "Reading…" : "Refresh local suggestions") { loadModels() }.disabled(loading)
-                    if catalog["provider"].text == choice.provider && !catalog["models"].items.isEmpty {
-                        Menu("Choose model") {
-                            ForEach(catalog["models"].items.map({ $0["slug"].text }), id: \.self) { slug in
-                                Button(slug) { choice.model = slug }
-                            }
-                        }.frame(maxWidth: 150)
-                    }
-                }
-                if catalog["provider"].text == choice.provider {
-                    if catalog["state"] == "unavailable" || catalog["models"].items.isEmpty {
-                        Text("Local suggestions unavailable. Enter the exact model ID.")
-                    } else if catalog["stale"].flag {
-                        Text("Local suggestions may be outdated. Confirm the exact model ID.")
-                    }
+            if !choice.provider.isEmpty {
+                Text(verbatim: choice.model.isEmpty ? "Choose a model" : "Model · " + choice.model)
+                    .textSelection(.enabled)
+                DisclosureGroup("Advanced model settings") {
+                    TextField("Exact \(role.roleTitle) model ID", text: $choice.model)
+                    if choice.provider == "codex" { modelSuggestions }
                 }
             }
             HStack {
@@ -1456,7 +1486,7 @@ private struct SetupProfileFields: View {
                     }
                 }
             } else if !choice.config.completeProfile {
-                Text("Choose a provider, then check local models or enter a model and effort.")
+                Text("Choose a provider and check local models. You can also enter a model in Advanced and choose an effort.")
             }
             if let draft, !choice.provider.isEmpty {
                 if !draft.supports(choice.adapter, role: role) || draft.adapters[choice.adapter]["provider"].text != choice.provider {
@@ -1472,8 +1502,29 @@ private struct SetupProfileFields: View {
         }
     }
 
+    @ViewBuilder private var modelSuggestions: some View {
+        HStack {
+            Button(loading ? "Reading…" : "Refresh local suggestions") { loadModels() }.disabled(loading)
+            if catalog["provider"].text == choice.provider && !catalog["models"].items.isEmpty {
+                Menu("Choose model") {
+                    ForEach(catalog["models"].items.map({ $0["slug"].text }), id: \.self) { slug in
+                        Button(slug) { choice.model = slug }
+                    }
+                }.frame(maxWidth: 150)
+            }
+        }
+        if catalog["provider"].text == choice.provider {
+            if catalog["state"] == "unavailable" || catalog["models"].items.isEmpty {
+                Text("Local suggestions unavailable. Enter the exact model ID.")
+            } else if catalog["stale"].flag {
+                Text("Local suggestions may be outdated. Confirm the exact model ID.")
+            }
+        }
+    }
+
     private func selectProvider(_ value: String) {
         guard value != choice.provider else { return }
+        if !choice.provider.isEmpty { previousSelections[choice.provider] = choice.config }
         var updated = choice
         if let draft {
             let id = draft.profileIDs[role] ?? ""
@@ -1481,6 +1532,9 @@ private struct SetupProfileFields: View {
         } else {
             updated.provider = value
         }
+        let previous = previousSelections[value]
+        updated.model = previous?["model"].text ?? recommendedAgentModel(value) ?? ""
+        updated.effort = previous?["effort"].text ?? (updated.model.isEmpty ? "" : "high")
         choice = updated
         catalog = .null
         checkedProfile = .null
@@ -1801,8 +1855,11 @@ private enum SetupEdit {
 @MainActor
 private struct ProjectGuide: View {
     let context: ProjectContext
+    @Binding var justAdded: String
     @State private var stage: SetupStage
     @State private var family: String
+    @State private var useForFutureTickets = false
+    @State private var selectedWriter = ""
     @State private var draft: SetupDraft
     @State private var form: DesktopForm?
     @State private var edit: SetupEdit?
@@ -1857,8 +1914,9 @@ private struct ProjectGuide: View {
     }
     private var waiting: Bool { !waitingForRevision.isNull && waitingForRevision == context.state["revision"] }
 
-    init(context: ProjectContext) {
+    init(context: ProjectContext, justAdded: Binding<String>) {
         self.context = context
+        _justAdded = justAdded
         let fromTicket = context.selectedDraft["workflow"]["family"]
         let preferred = fromTicket.isNull ? context.execution["default_family"] : fromTicket
         let team = !context.target.isNull || (!context.setup.isNull && fromTicket.isNull) || preferred != "single_agent"
@@ -1889,7 +1947,7 @@ private struct ProjectGuide: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             progress
-            if let form {
+            if let form, edit != .workflow || ![DesktopFormStatus.saved, .saving].contains(model.formStatus(form)) {
                 HStack {
                     DesktopFormNotice(model: model, form: form)
                     Spacer()
@@ -1921,6 +1979,7 @@ private struct ProjectGuide: View {
         }
         .onAppear { visible = true }
         .onDisappear { visible = false }
+        .onChange(of: stage) { _ in justAdded = "" }
         .onChange(of: serviceStep) { _ in
             guard form == nil || form.map({ model.formStatus($0) == .stale }) == true else { return }
             resetEditor()
@@ -1988,6 +2047,11 @@ private struct ProjectGuide: View {
 
     private var workflow: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if justAdded == context.project.id {
+                Label("Project added. No agent started or files changed.", systemImage: "checkmark.circle.fill")
+                Text("Registered commit · \(context.project["base_revision"].text.prefix(12))")
+                    .font(.callout).foregroundColor(.secondary)
+            }
             Text("How do you want to work?").font(.title3.bold())
             Group {
                 Text("Single agent").font(.headline)
@@ -2006,8 +2070,15 @@ private struct ProjectGuide: View {
             if !setup.isNull && state != "activated" && !starting {
                 Text("A team setup is saved. Choosing Single agent leaves that setup in place.")
             }
-            Text("You can start a draft with New ticket in the sidebar. Saving a draft won’t queue it.")
+            Text("Continue sets up \(familyName) for your first ticket. Your progress stays on this Mac. A draft won’t start work.")
         }
+    }
+
+    private var canChangeDefault: Bool {
+        let current = context.execution["default_family"].text
+        let preset = context.execution["default_preset"].text
+        return context.execution["default_version"].number != nil && !current.isEmpty &&
+            (current != family || (current == "single_agent" && !["", "single_agent"].contains(preset)))
     }
 
     @ViewBuilder private var defaultChoice: some View {
@@ -2017,10 +2088,10 @@ private struct ProjectGuide: View {
         if context.execution["default_version"].number == nil || current.isEmpty {
             Text("The default workflow is unavailable. Refresh project settings.")
         } else {
-            Text("New tickets default to \(current == "trip" ? "TRIP" : "Single agent").")
+            Text("New ticket in the sidebar uses \(current == "trip" ? "TRIP" : "Single agent") by default.")
             if retired { Text("The saved preset is retired. Save a supported default.") }
-            if current != family || retired {
-                Button("Make \(familyName) the default…") { saveDefault() }
+            if canChangeDefault && stage == .finish {
+                Button("Make \(familyName) the default…") { saveDefault(advance: false) }
                     .disabled(context.mutationIssue != nil || !model.formsAvailable || (edit != nil && edit != .workflow))
             }
         }
@@ -2030,11 +2101,19 @@ private struct ProjectGuide: View {
         if context.managesWorkflow {
             let version = context.trip["detected"]["manifest_version"].text
             let bundled = context.trip["bundled_version"].text
-            Text("LLMRelay uses its own TRIP \(bundled). Project files, standalone workflows and CLI preferences stay unchanged.")
-            if !version.isEmpty {
-                Text("This folder also has TRIP \(version). Both versions stay in place.")
-            } else if context.inspected && !["absent", "compatible"].contains(context.detectedKind) {
-                Text("This folder has its own workflow. LLMRelay leaves it in place.")
+            Text("LLMRelay uses built-in TRIP \(bundled). Project files, standalone workflows and CLI preferences stay unchanged.")
+            if context.inspected {
+                if context.detectedKind == "absent" {
+                    Label("No standalone TRIP installation needed. You can choose project instructions separately.",
+                          systemImage: "checkmark.circle.fill")
+                } else {
+                    Text(version.isEmpty ? "This folder also has standalone workflow files." : "Standalone TRIP \(version) found in this folder.")
+                    let reusable = draft.codexSuggestions
+                    if !reusable.isEmpty {
+                        Text("Reusable Codex settings in Team · " + setupRoles.filter { reusable[$0] != nil }
+                            .map(\.roleTitle).joined(separator: ", "))
+                    }
+                }
             }
         } else {
             Text("Update LLMRelay and restart the service to keep team setup separate from project files.")
@@ -2050,12 +2129,24 @@ private struct ProjectGuide: View {
         }
     }
 
-    private var writerActive: Bool {
-        guard let config = context.execution["configurations"].items.first, !config.id.isEmpty else { return false }
-        return context.execution["admissions"].items.contains {
-            $0["state"] == "activated" && $0["execution_config_revision_id"].text == config.id &&
-                writerProfiles.contains($0["profile_revision_id"].text)
+    private var activeWriters: [J] {
+        guard let config = context.execution["configurations"].items.first, !config.id.isEmpty else { return [] }
+        let profiles = Set(writerProfiles)
+        let active = Set(context.execution["admissions"].items.compactMap { admission -> String? in
+            guard admission["state"] == "activated", admission["execution_config_revision_id"].text == config.id else { return nil }
+            return admission["profile_revision_id"].text
+        })
+        return context.execution["profiles"].items.filter {
+            let id = $0["current_revision"].id
+            return active.contains(id) && profiles.contains(id)
         }
+    }
+
+    private var writerActive: Bool { !activeWriters.isEmpty }
+    private var writerID: String {
+        let writers = activeWriters.map { $0["current_revision"].id }
+        if writers.count == 1 { return writers[0] }
+        return writers.contains(selectedWriter) ? selectedWriter : ""
     }
 
     private var singleAgent: some View {
@@ -2065,7 +2156,7 @@ private struct ProjectGuide: View {
             Label("Writer profile", systemImage: writerProfiles.isEmpty ? "circle" : "checkmark.circle.fill")
             Label("Writer tested and activated", systemImage: writerActive ? "checkmark.circle.fill" : "circle")
             Text("Set up a writer in Providers. Sign in through the provider’s CLI. A test can use quota. The service checks eligibility again before work starts.")
-            Text("Use Back in Providers to return to this project. The team setup stays in place.")
+            Text("After activation, choose New Single agent ticket in Providers. The team setup stays in place.")
             if writerActive {
                 Button("Review writer profiles") { model.openProviders(.writers) }.desktopAction(.navigation)
             }
@@ -2079,11 +2170,22 @@ private struct ProjectGuide: View {
                 Text("Verification has changed. Go back and check this project again.")
             } else {
                 Text(single ? "A writer is active for this project." : "The team passed the local and published checks for this project.")
+                if single && context.selectedDraft.isNull {
+                    Picker("Writer for this ticket", selection: Binding(get: { writerID }, set: { selectedWriter = $0 })) {
+                        if activeWriters.count > 1 { Text("Choose a writer").tag("") }
+                        ForEach(activeWriters, id: \.id) { writer in
+                            Text(verbatim: writer["display_name"].text).tag(writer["current_revision"].id)
+                        }
+                    }
+                }
             }
             defaultChoice
             Text(context.project["queue_paused"].flag ? "Automatic start is off. Drafts stay unqueued." :
                 "Automatic start is on. Eligible queued tickets can start and spend quota. Drafts stay unqueued.")
-            Text("Choose New ticket in the sidebar to start a draft for this project. Check its workflow before choosing Queue task.")
+            if context.selectedDraft.isNull {
+                Text("Start a \(familyName) draft here. Review the settings before you queue it.")
+                if let reason = model.newTicketBlock { Text(verbatim: reason) }
+            }
         }
     }
 
@@ -2293,7 +2395,7 @@ extension ProjectGuide {
             }
             DisclosureGroup("Setup details") {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Project files · \(context.detectedKind.words)")
+                    Text("Standalone TRIP · " + (context.detectedKind == "absent" ? "None needed" : context.detectedKind.words))
                     Text("Team · \(context.trip["readiness"].text.words)")
                     Text(verbatim: context.trip["reason"].text)
                     if !setup.isNull { Text("Setup \(context.setupID.text) · \(state.words)") }
@@ -2343,8 +2445,15 @@ extension ProjectGuide {
         if stage == .folder {
             Button("Continue") { stage = .workflow }
         } else if stage == .workflow {
-            Button("Continue") {
+            if canChangeDefault {
+                Toggle("Use for future tickets", isOn: $useForFutureTickets)
+                    .toggleStyle(.checkbox)
+                    .disabled(context.mutationIssue != nil || !model.formsAvailable || (edit != nil && edit != .workflow))
+                    .help("Also make \(familyName) the default for new tickets in this project. Existing tickets stay unchanged.")
+            }
+            Button(useForFutureTickets && canChangeDefault ? "Continue…" : "Continue") {
                 guard context.verifySelection(), model.flushForms() else { return }
+                if useForFutureTickets && canChangeDefault { saveDefault(advance: true); return }
                 if edit == .workflow { resetEditor() }
                 stage = single ? .verification : Self.nextStage(context)
             }
@@ -2354,6 +2463,17 @@ extension ProjectGuide {
                     model.openOverview(.tickets, revision: context.state["revision"].text,
                                        project: context.project.id, task: context.selectedDraft.id)
                 }
+            } else if verified {
+                Button("New \(familyName) ticket") {
+                    guard context.verifySelection(), model.flushForms(), verified else { return }
+                    let revision = context.state["revision"].text
+                    if single, let config = context.execution["configurations"].items.first {
+                        model.newWriterTicket(project: context.project.id, revision: revision,
+                                              profile: writerID, configuration: config.id)
+                    } else if !single {
+                        model.newTeamTicket(project: context.project.id, revision: revision)
+                    }
+                }.disabled(model.newTicketBlock != nil || (single && writerID.isEmpty))
             } else {
                 Button("Open project board") {
                     model.openOverview(.board, revision: context.state["revision"].text, project: context.project.id)
@@ -2511,14 +2631,19 @@ extension ProjectGuide {
 
     private func chooseFamily(_ value: String) {
         guard value != family else { return }
+        useForFutureTickets = false
         family = value
         if let record = editor(.workflow) { model.saveForm(record, fields: ["family": .string(value)]) }
     }
 
-    private func saveDefault() {
+    private func saveDefault(advance: Bool) {
         guard context.ready(), let record = editor(.workflow) else { return }
         model.saveForm(record, fields: ["family": .string(family)])
-        context.saveDefault(family, form: record) { recordedChange() }
+        context.saveDefault(family, form: record) {
+            recordedChange()
+            useForFutureTickets = false
+            if advance { stage = single ? .verification : Self.nextStage(context) }
+        }
     }
 
     private func startProposal() {

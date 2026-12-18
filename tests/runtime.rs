@@ -652,6 +652,36 @@ async fn t10_pty_failure_child(mode: &str) {
     t10_wait_for_marker(&directory.join("release")).await;
 }
 
+// These local PTY children exercise the host, without running a provider.
+// Bind the actual child image to an embedded role contract in the disposable
+// session, just as a managed launch records its executable and policy.
+fn reserve_local_pty_role(
+    database: &rusqlite::Connection,
+    session: &str,
+    generation: &str,
+    epoch: &str,
+    cell: Option<&str>,
+    config: &mut LaunchConfig,
+) {
+    config.compatibility = Some(
+        agenticjira::provider_compatibility::BundleSet::embedded()
+            .resolve(config.provider, &config.executable_version, config.role)
+            .unwrap(),
+    );
+    let identity = providers::capability_identity(config).unwrap();
+    database.execute(
+        "INSERT INTO sessions(id,role_generation_id,provider,validation_cell,status,launch_config_json,
+            executable_version,transcript_epoch,capability_key,capability_identity_json,created_at,updated_at)
+         VALUES(?1,?2,?3,?4,'launch_reserved',?5,?6,?7,?8,?9,?10,?10)",
+        rusqlite::params![
+            session, generation, config.provider.to_string(), cell,
+            serde_json::to_string(config).unwrap(), config.executable_version, epoch,
+            providers::capability_identity_key(&identity).unwrap(),
+            serde_json::to_string(&identity).unwrap(), chrono::Utc::now().to_rfc3339(),
+        ],
+    ).unwrap();
+}
+
 async fn t10_pty_failure_cases(
     app: &Application,
     paths: &InstancePaths,
@@ -693,7 +723,7 @@ async fn t10_pty_failure_cases(
                 provider,
                 role: RoleKind::PlanReviewer,
                 executable: executable.clone(),
-                executable_version: "t10-pty-child".into(),
+                executable_version: providers::claude::EXACT_CLAUDE_VERSION.into(),
                 model: "local-child".into(),
                 effort: "none".into(),
                 cwd: codex_config.cwd.clone(),
@@ -710,7 +740,14 @@ async fn t10_pty_failure_cases(
             database.execute("INSERT INTO config_revisions(id,attempt_id,revision,config_json,created_at) VALUES(?1,?2,1,?3,?4)", rusqlite::params![config_id,attempt,serde_json::to_string(&config).unwrap(),now]).unwrap();
             database.execute("INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at) VALUES(?1,?2,'plan_reviewer','claude',1,1,'launch_reserved',?1,?3,?3)", rusqlite::params![generation,attempt,now]).unwrap();
             database.execute("INSERT INTO role_credentials(id,role_generation_id,token_hash,permissions_json,created_at) VALUES(?1,?2,?3,'[\"report_hook\"]',?4)", rusqlite::params![credential,generation,auth::hash_secret(&token),now]).unwrap();
-            database.execute("INSERT INTO sessions(id,role_generation_id,provider,validation_cell,status,launch_config_json,executable_version,transcript_epoch,created_at,updated_at) VALUES(?1,?2,'claude','T10','launch_reserved',?3,'t10-pty-child',?4,?5,?5)", rusqlite::params![session,generation,serde_json::to_string(&config).unwrap(),epoch,now]).unwrap();
+            reserve_local_pty_role(
+                &database,
+                &session,
+                &generation,
+                &epoch,
+                Some("T10"),
+                &mut config,
+            );
         } else {
             let request = ValidationLaunchRequest {
                 operation_id: format!("{task}-launch"),
@@ -1226,8 +1263,6 @@ async fn service_requested_stop_crosses_settling_deadline() {
            VALUES('a','t','c','planning','base',1,'running','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
          INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at)
            VALUES('g','a','manager','codex',1,1,'launch_reserved','authority','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
-         INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,executable_version,transcript_epoch,created_at,updated_at)
-           VALUES('s','g','codex','launch_reserved','{}','fixture','epoch','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
          INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at)
            VALUES('claim','t','a','settling-deadline-identity','running','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');",
     ).unwrap();
@@ -1238,13 +1273,13 @@ async fn service_requested_stop_crosses_settling_deadline() {
     ).unwrap();
     let supervisor = Supervisor::new(store.clone(), paths.transcripts.clone());
     let executable = std::env::current_exe().unwrap();
-    let launch = PreparedLaunch {
+    let mut launch = PreparedLaunch {
         config: LaunchConfig {
             compatibility: None,
             provider: Provider::Codex,
             role: RoleKind::Manager,
             executable: executable.clone(),
-            executable_version: "fixture".into(),
+            executable_version: providers::codex::EXACT_CODEX_VERSION.into(),
             model: "inert-local".into(),
             effort: "none".into(),
             cwd: project,
@@ -1274,6 +1309,7 @@ async fn service_requested_stop_crosses_settling_deadline() {
         ],
         supervision_executable: std::path::PathBuf::from(env!("CARGO_BIN_EXE_agenticjira")),
     };
+    reserve_local_pty_role(&database, "s", "g", "epoch", None, &mut launch.config);
     let identity = supervisor
         .spawn(
             "s",
@@ -1448,8 +1484,6 @@ async fn service_requested_stop_allows_exact_descendant_to_settle() {
            VALUES('a','t','c','planning','base',1,'running','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
          INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at)
            VALUES('g','a','manager','codex',1,1,'launch_reserved','authority','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
-         INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,executable_version,transcript_epoch,created_at,updated_at)
-           VALUES('s','g','codex','launch_reserved','{}','fixture','00000000-0000-4000-8000-000000000003','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
          INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at)
            VALUES('claim','t','a','settling-identity','running','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');",
     ).unwrap();
@@ -1460,13 +1494,13 @@ async fn service_requested_stop_allows_exact_descendant_to_settle() {
     ).unwrap();
     let supervisor = Supervisor::new(store.clone(), paths.transcripts.clone());
     let executable = std::env::current_exe().unwrap();
-    let launch = PreparedLaunch {
+    let mut launch = PreparedLaunch {
         config: LaunchConfig {
             compatibility: None,
             provider: Provider::Codex,
             role: RoleKind::Manager,
             executable: executable.clone(),
-            executable_version: "fixture".into(),
+            executable_version: providers::codex::EXACT_CODEX_VERSION.into(),
             model: "inert-local".into(),
             effort: "none".into(),
             cwd: project,
@@ -1802,6 +1836,14 @@ exit 23
         std::fs::read_to_string(short_launch.config.cwd.join("startup-count")).unwrap(),
         "started\n"
     );
+    reserve_local_pty_role(
+        &database,
+        "s",
+        "g",
+        "00000000-0000-4000-8000-000000000003",
+        None,
+        &mut launch.config,
+    );
     let identity = supervisor
         .spawn(
             "s",
@@ -1942,16 +1984,25 @@ async fn completed_local_ptys_are_released(
             ).unwrap();
             SessionOwner::RoleGeneration(owner_id.clone())
         };
-        database.execute(
-            "INSERT INTO sessions(id,role_generation_id,provider_validation_invocation_id,provider,status,
-                 launch_config_json,executable_version,transcript_epoch,created_at,updated_at)
-             VALUES(?1,?2,?3,'codex','launch_reserved','{}','fixture',?4,'now','now')",
-            rusqlite::params![
-                session, owner.role_generation_id(),
-                matches!(&owner, SessionOwner::ProviderValidationInvocation(_)).then_some(&owner_id),
-                epoch,
-            ],
-        ).unwrap();
+        if let Some(generation) = owner.role_generation_id() {
+            reserve_local_pty_role(
+                database,
+                &session,
+                generation,
+                &epoch,
+                None,
+                &mut launch.config,
+            );
+        } else {
+            database
+                .execute(
+                    "INSERT INTO sessions(id,provider_validation_invocation_id,provider,status,
+                     launch_config_json,executable_version,transcript_epoch,created_at,updated_at)
+                 VALUES(?1,?2,'codex','launch_reserved','{}','fixture',?3,'now','now')",
+                    rusqlite::params![session, owner_id, epoch],
+                )
+                .unwrap();
+        }
         let identity = supervisor.spawn(&session, &owner, &epoch, &launch).unwrap();
         store
             .update_session_running(&session, &epoch, &serde_json::to_string(&identity).unwrap())
@@ -2380,7 +2431,8 @@ async fn t10_role_auth_hook_and_human_boundary() {
         effort: "none".into(),
         prompt: "no inference".into(),
     };
-    let config = codex_plan_reviewer.config;
+    let mut config = codex_plan_reviewer.config;
+    config.executable = executable.clone();
     let failure_config = config.clone();
     store
         .reserve_validation(

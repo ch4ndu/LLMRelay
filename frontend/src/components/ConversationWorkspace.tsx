@@ -3,7 +3,7 @@ import { KnowledgeManifestDetail, SaveKnowledgeSource } from "./Knowledge";
 import type { KnowledgeConfirmation, KnowledgeConversationOperation, KnowledgePreviewRequest, KnowledgeSelection } from "../types";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  conversationMutate, conversationMutationIsCurrent,
+  ApiError, conversationMutate, conversationMutationIsCurrent, previewProviderValidation, providerCompatibility,
   conversationRead, conversationReadWithEpoch, isInstanceSwitchRefusal, knowledgeRead, operationId, prepareConversationMutation,
 } from "../api";
 import type {
@@ -99,6 +99,24 @@ function submittedMessage(request: ConversationMutation) {
   if (message.action === "start") return { draftKey: "", text: message.input };
   if (message.action === "submit" || message.action === "steer") {
     return { draftKey: message.conversation_id, text: message.input };
+  }
+}
+
+async function conversationCompatibilityIssue(epoch: number, signal: AbortSignal): Promise<string | undefined> {
+  const status = await providerCompatibility({ kind: "status" }, signal, epoch).catch((cause: unknown) => {
+    if (cause instanceof ApiError && cause.status === 404) return undefined;
+    throw cause;
+  });
+  if (!status) return; // Older services check compatibility themselves.
+  const check = await previewProviderValidation([
+    { provider: "codex", model: "gpt-6.1-sol", effort: "medium" },
+  ], epoch, signal);
+  const codex = check.installations.find((item) => item.provider === "codex");
+  const version = codex?.executable_version;
+  if (!version) return "Couldn’t read the Codex version. Check the installation in Providers.";
+  if (codex.conversation_unavailable_reason) return codex.conversation_unavailable_reason;
+  if (!status.conversation_versions.includes(version)) {
+    return `${version} isn’t reviewed for conversations. Check for compatibility updates in Providers.`;
   }
 }
 
@@ -409,6 +427,17 @@ function ProjectConversationWorkspace({ projectId, storageScope, workspaceEpoch,
     setBusy(true); setError(""); setNotice("");
     try {
       const mutationEpoch = await prepareConversationMutation(request, workspaceEpoch);
+      const action = request.action === "with_knowledge" ? request.operation.action : request.action;
+      if (["probe", "start", "resume"].includes(action)) {
+        const draftBefore = knowledgeLive.current;
+        const attachmentBefore = knowledgeDispatchIdentity.current;
+        const issue = await conversationCompatibilityIssue(mutationEpoch, lifetime.current.signal);
+        if (!mounted.current || currentSelection.current !== selectionAtSend) return;
+        if (issue || draftBefore !== knowledgeLive.current || attachmentBefore !== knowledgeDispatchIdentity.current) {
+          setNotice((issue ?? "Review the changed input and try again.") + " No model request was sent.");
+          return;
+        }
+      }
       const original: Journal = { id: mutationId(request), body: JSON.stringify(request), hash: await requestHash(request), conversation: "conversation_id" in request ? request.conversation_id : request.action === "with_knowledge" && "conversation_id" in request.operation ? request.operation.conversation_id : null, status: "published", request };
       if (!mounted.current) return;
       const fresh = await withStorageLock(journalKey, () => {
@@ -587,7 +616,7 @@ function ProjectConversationWorkspace({ projectId, storageScope, workspaceEpoch,
   return <section className="conversation-workspace" data-attention-target={`conversation:${target?.conversation_id || selected}`} tabIndex={-1} aria-labelledby="conversation-heading">
     <header className="page-heading"><div><span className="eyebrow">Work</span><h1 id="conversation-heading">Conversations</h1>
       <p>Ask an agent about your project files in a read-only conversation. Choose a verified agent profile before you start.</p>
-      <details><summary>Supported tools and limits</summary><p>Experimental read-only repository conversations. Qualified scope: macOS, codex-cli 0.167.0, gpt-6.1-sol, medium effort. Standalone enforcement and model lifecycle evidence are separate; model tool-denial was not observed. Each project still needs its own admission.</p></details>
+      <details><summary>Supported tools and limits</summary><p>Experimental read-only conversations use Codex on macOS with gpt-6.1-sol at medium effort. In Providers, choose Show update status to see compatible versions. Each project needs its own verification. Tool restrictions were tested separately. A model tool denial was not observed.</p></details>
     </div><button disabled={busy} onClick={() => { onLeaveTarget?.(); choose(""); }}>New conversation</button></header>
     <div className="button-row"><button onClick={() => { setRefresh((value) => value + 1); syncJournal(); }}>Refresh history</button><button onClick={() => onOpenSetup(projectId)}>Project setup</button><button onClick={onOpenProviders}>Providers</button></div>
     {(error || journalError) && <div role="alert"><p>Review Project setup and Providers for configuration problems. If a request may have been sent, use Check request status before trying again. Your input is retained.</p><ErrorNotice error={journalError || error} /></div>}

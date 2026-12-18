@@ -73,7 +73,7 @@ export function AgyInstallationCheck() {
           {result.runtime === "interactive_role_tools_observed" && <p>Verify and publish each TRIP worktree role in the project. For a Single agent writer, use gemini-4-neon-high at high effort in an isolated worktree. Verify and activate the profile in the project.</p>}
           {result.runtime === "interactive_candidate" && <p>This version is available for TRIP project verification. Single agent writing is awaiting release review.</p>}
           {result.runtime === "unqualified"
-            ? <p>This release has no verified AGY runtime for this version on this platform. You can save profiles, but you cannot activate TRIP roles or a Single agent writer with this version, even when signed in. Use a supported CLI version or update LLMRelay when support is available.</p>
+            ? <p>There is no verified AGY runtime for this version on this platform. You can save profiles, but you cannot activate TRIP roles or a Single agent writer with this version. Check for compatibility updates above, then check AGY status again.</p>
             : result.runtime === "interactive_role_tools_observed" || result.runtime === "interactive_candidate"
             ? <p>For an interactive qualification session, open <code>/mcp</code> in the managed terminal. Close the panel and return keyboard control after the LLMRelay tools appear. Folder trust applies to the displayed workspace.</p>
             : <p>In the macOS read-only session test, AGY lost access to its saved sign-in when LLMRelay protected Keychain files. Workflow roles still need verification inside LLMRelay.</p>}

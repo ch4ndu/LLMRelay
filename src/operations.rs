@@ -235,6 +235,12 @@ impl Application {
         if store.compatibility_bundles.is_synthetic() && !synthetic_dispatch_for_tests {
             bail!("production application cannot use a synthetic compatibility Store")
         }
+        if !synthetic_dispatch_for_tests && store.compatibility_bundles.catalog().is_none() {
+            let catalog = crate::catalog::Catalog::open(&paths.root)?;
+            store.compatibility_bundles = Arc::new(
+                crate::provider_compatibility::BundleSet::embedded().with_catalog(catalog),
+            );
+        }
         let schedule_clocks = Arc::new(Mutex::new(HashMap::new()));
         store.schedule_preparation_clocks = Some(schedule_clocks.clone());
         let permission_boot_id = Arc::new(uuid::Uuid::new_v4().to_string());
@@ -6185,6 +6191,9 @@ fn permanent_resume_rejection_category(error: &anyhow::Error) -> Option<&'static
     {
         return Some(compatibility.category());
     }
+    if error.is::<crate::providers::ProviderFilesChanged>() {
+        return Some("frozen_runtime_identity_changed");
+    }
     const FROZEN_IDENTITY_MISMATCH: &str = "executable, hook, security policy, arguments, environment, model, or effort changed; exact resume requires a fresh accounted session";
     const MISSING_FROZEN_IDENTITY: &str =
         "session predates frozen capability identity; exact resume requires a fresh accounted session";
@@ -7725,27 +7734,36 @@ impl Application {
         let installation = providers::inspect_installation(provider).map_err(|error| {
             format!("{name} was not found or its version could not be read ({error:#}). Install it or fix PATH, then preview again.")
         });
+        let bundles = &self.store.compatibility_bundles;
+        let diagnostic_profile = installation
+            .as_ref()
+            .ok()
+            .and_then(|cli| providers::checked_profile(bundles, cli, "diagnostics").ok());
         let package_issue = installation
             .as_ref()
             .ok()
             .filter(|cli| cli.provider == crate::domain::Provider::Codex)
             .and_then(|cli| {
+                let profile =
+                    bundles.profile_version(provider, &cli.executable_version, "writer")?;
                 providers::codex::require_structured_package(
                     &cli.executable.canonical_path,
-                    &cli.executable_version,
+                    &profile,
                 )
                 .err()
             })
             .map(|error| error.to_string());
         let account = match (&installation, provider) {
             (Err(reason), _) => Err(reason.clone()),
-            (Ok(installation), crate::domain::Provider::Codex)
+            (Ok(_), _) if diagnostic_profile.is_none() =>
+                Err("This installation does not match the current compatibility information. Check for updates.".into()),
+            (Ok(_), crate::domain::Provider::Codex)
                 if providers::codex::STRUCTURED_VERSIONS
-                    .contains(&installation.executable_version.as_str()) =>
+                    .contains(&diagnostic_profile.as_deref().unwrap_or_default()) =>
             {
                 providers::codex::inspect_structured_writer_account(
                     scope,
-                    &installation.executable_version,
+                    diagnostic_profile.as_deref().unwrap_or_default(),
                 )
                 .map_err(|error| codex_setup_unconfirmed(&error))
             }
@@ -7757,10 +7775,11 @@ impl Application {
             }
             (Ok(cli), crate::domain::Provider::Claude) => {
                 let mut observation = providers::claude::inspect_observation_account();
-                if !providers::claude::supports_cli_sign_in(&cli.executable_version) {
+                let profile=diagnostic_profile.as_deref().unwrap_or_default();
+                if !providers::claude::supports_cli_sign_in(profile) {
                     Ok(observation)
                 } else {
-                    match providers::claude::inspect_cli_sign_in(cli, scope) {
+                    match providers::claude::inspect_cli_sign_in(cli, scope,profile) {
                         Some(true) => {
                             observation.authentication = "cli_available".into();
                             Ok(observation)

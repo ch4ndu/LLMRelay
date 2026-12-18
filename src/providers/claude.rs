@@ -50,10 +50,9 @@ pub const SINGLE_AGENT_POLICY_REVISION: &str = "claude-single-agent-writer-v2";
 pub(crate) fn inspect_cli_sign_in(
     installation: &super::ProviderInstallation,
     scope: &Path,
+    profile_version: &str,
 ) -> Option<bool> {
-    if installation.provider != Provider::Claude
-        || !supports_cli_sign_in(&installation.executable_version)
-    {
+    if installation.provider != Provider::Claude || !supports_cli_sign_in(profile_version) {
         return None;
     }
     let (status, output) = super::bounded_inspection(
@@ -207,8 +206,13 @@ pub(crate) fn prepare_with_bundles(
         super::executable_and_version(Provider::Claude)?
     };
     let contract_binding = bundles.resolve(Provider::Claude, &version, role)?;
-    super::require_trip_selection(Provider::Claude, &version, model, effort)?;
-    let isolated = uses_isolated_trip_policy(&version);
+    super::require_trip_selection(
+        Provider::Claude,
+        contract_binding.profile_version(),
+        model,
+        effort,
+    )?;
+    let isolated = uses_isolated_trip_policy(contract_binding.profile_version());
     let report_prefix = format!("Bash({} role report:*)", executable_path.display());
     let context_command = format!("Bash({} role context)", executable_path.display());
     let readonly = role != RoleKind::Implementer;
@@ -527,8 +531,13 @@ pub(crate) fn single_agent_native(
     } else {
         super::executable_and_version(Provider::Claude)?
     };
+    let binding = request.bundles.resolve_policy(
+        Provider::Claude,
+        &version,
+        crate::provider_compatibility::PolicyMode::SingleAgentWriter,
+    )?;
     let (policy_revision, write_denials) =
-        single_agent_revision_and_write_denials(&version, request, &scope)?;
+        single_agent_revision_and_write_denials(binding.profile_version(), request, &scope)?;
     let canonical_role_socket = canonical_role_socket(request.role_socket)?;
     let mut settings_argument = native_sandbox_settings_argument(
         &request.assets.claude_implementer_settings,
@@ -538,7 +547,7 @@ pub(crate) fn single_agent_native(
         Some(&scope),
     )?;
     let mut settings_identity: serde_json::Value = serde_json::from_str(&settings_argument)?;
-    if uses_guarded_writer_policy(&version) {
+    if uses_guarded_writer_policy(binding.profile_version()) {
         let mut settings = settings_identity.clone();
         bind_writer_guard(
             &mut settings,
@@ -1305,7 +1314,7 @@ pub fn require_native_sandbox(
         .ok_or_else(|| {
             anyhow::anyhow!("Claude effective inline settings lost native permission denials")
         })?;
-    if uses_isolated_trip_policy(&identity.executable_version) {
+    if uses_isolated_trip_policy(identity.profile_version()) {
         let roots: Vec<PathBuf> = serde_json::from_value(
             identity.security_policy["native_sandbox"]["filesystem_deny_read"].clone(),
         )?;
@@ -1454,12 +1463,10 @@ pub(crate) fn literal_guidance_submission(
 }
 
 fn qualified_manager_guidance(binding: &crate::provider_compatibility::AuthorityBinding) -> bool {
-    use crate::provider_compatibility::{AuthorityBinding, BundleSet};
-    uses_isolated_trip_policy(&binding.exact_version)
+    binding.provider == Provider::Claude
+        && uses_isolated_trip_policy(binding.profile_version())
         && binding.contract_revision == "claude-isolated-role-v2"
-        && BundleSet::embedded()
-            .resolve(Provider::Claude, &binding.exact_version, RoleKind::Manager)
-            .is_ok_and(|current| AuthorityBinding::from(&current) == *binding)
+        && binding.matches_compiled_profile(RoleKind::Manager)
 }
 
 #[cfg(test)]
@@ -1572,6 +1579,7 @@ mod tests {
             pack_id: "llmrelay-claude-compatibility".into(),
             predicate_id: LITERAL_GUIDANCE_PREDICATE.into(),
             exact_version: "2.1.289 (Claude Code)".into(),
+            profile_version: None,
             contract_id: "claude-manager".into(),
             contract_revision: "claude-role-contract-v1".into(),
             effective_hash: "fixture".into(),
@@ -1669,7 +1677,11 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn isolated_trip_roles_bind_the_worktree_guard_to_both_launches() -> Result<()> {
-        for version in [WRITER_VERSION_347, WRITER_VERSION_351] {
+        for version in [
+            WRITER_VERSION_347,
+            WRITER_VERSION_351,
+            "2.1.352 (Claude Code)",
+        ] {
             check_isolated_trip_launches(version)?;
         }
         Ok(())
@@ -1692,6 +1704,18 @@ mod tests {
         std::fs::create_dir_all(&project)?;
         std::fs::create_dir_all(&fixture)?;
         let prepare = |cwd: &Path, role, model: &str, effort: &str, resume| {
+            let bundles = if version == "2.1.352 (Claude Code)" {
+                bundles
+                    .clone()
+                    .with_catalog(crate::catalog::Catalog::for_tests(
+                        Provider::Claude,
+                        version,
+                        WRITER_VERSION_351,
+                        &format!("trip:{role}"),
+                    ))
+            } else {
+                bundles.clone()
+            };
             prepare_with_bundles(
                 role,
                 model,
@@ -1721,6 +1745,13 @@ mod tests {
         ] {
             let launch = prepare(&project, role, CURRENT_SINGLE_AGENT_MODEL, "high", None)?;
             let mut identity = super::super::capability_identity(&launch.config)?;
+            assert_eq!(identity.executable_version, version);
+            if role == RoleKind::Manager {
+                assert!(
+                    literal_guidance_submission(identity.compatibility.as_ref(), "Check this")
+                        .is_ok()
+                );
+            }
             require_current_native_policy(&identity)?;
             let probe = prepare(&fixture, role, CURRENT_SINGLE_AGENT_MODEL, "high", None)?;
             let probe_identity = super::super::capability_identity(&probe.config)?;

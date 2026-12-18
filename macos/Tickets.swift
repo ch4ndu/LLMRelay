@@ -137,14 +137,14 @@ private struct TicketWorkflow: Equatable {
         guard single else { return nil }
         guard !configuration.isEmpty, !configurationRow(execution).isNull else {
             return execution["configurations"].items.isEmpty
-                ? "Add a configuration in Writer profiles to save on the server."
-                : "Choose a configuration to save on the server."
+                ? "Add a configuration in Writer profiles to save to the project."
+                : "Choose a configuration to save to the project."
         }
         guard let writer = execution.writers.first(where: { $0["current_revision"].id == profile }),
               TicketRole(writer["current_revision"]).complete else {
             return execution.writers.isEmpty
-                ? "Add a writer in Writer profiles to save on the server."
-                : "Choose a current writer profile to save on the server."
+                ? "Add a writer in Writer profiles to save to the project."
+                : "Choose a current writer profile to save to the project."
         }
         guard missingChecks(execution).isEmpty, Set(checks).count == checks.count, checks.count <= 32 else {
             return "Review the required checks. Choose up to 32 distinct checks from this configuration."
@@ -154,7 +154,7 @@ private struct TicketWorkflow: Equatable {
 
     func summary(_ execution: J) -> String {
         var result = single ? "Single agent" : "TRIP"
-        result += main ? " · Main checkout" : " · Isolated worktree"
+        result += main ? " · Original folder" : " · Separate copy"
         if single {
             let writer = execution.writers.first { $0["current_revision"].id == profile }
             result += "\n\(TicketRole(writer?["current_revision"] ?? .null).summary)"
@@ -278,8 +278,10 @@ struct TicketQueueState {
     private var action: J { decision["next_action"] }
     private var binding: J { action["binding"] }
     private var controls: [J] { decision["control_policy"]["allowed_controls"].items }
+    private var needsTeam: Bool { unfinishedTeamSetup(task: task, project: project, decision: decision) }
+    var projectAction: String { needsTeam ? "Continue setup" : "Open project setup" }
     private var code: String {
-        if task.needsTripSetup(in: project) { return "task.project_ready" }
+        if needsTeam { return "task.project_ready" }
         if task.retired { return "retired" }
         if !task.workspaceCurrent { return "workspace" }
         return task["lifecycle"] == "backlog" ? decision["primary_blocker"]["code"].text : decision["reason_code"].text
@@ -321,7 +323,7 @@ struct TicketQueueState {
         }
         switch code {
         case "task.project_ready", "scheduler.project_readiness_stale":
-            return ("Finish project setup", .project)
+            return (needsTeam ? teamSetupHint : "Finish project setup", .project)
         case "task.start_baseline_current", "scheduler.start_baseline_stale":
             return ("Review the project folder and registered commit", .project)
         case "task.valid_scope":
@@ -339,12 +341,12 @@ struct TicketQueueState {
         case "scheduler.conversation_repository_reserved": return ("A conversation is using this folder", .conversations)
         case "scheduler.dependency_incomplete": return ("Waiting for another ticket", .dependencies)
         case "scheduler.checkout_authorization_stale": return ("Review folder access in Workflow", .workflow)
-        case "scheduler.main_checkout_pending": return ("Verify Main checkout access", nil)
+        case "scheduler.main_checkout_pending": return ("Verify original folder access", nil)
         case "scheduler.queue_paused": return ("Automatic start off", nil)
         case "scheduler.repository_claim_active": return ("Waiting for another run to release this folder", nil)
         case "scheduler.global_capacity_full", "scheduler.manager_capacity_full": return ("Waiting for a free agent", nil)
         case "scheduler.ready_for_admission", "scheduler.awaiting_admission":
-            return (task["attention"] == "run_next_requested" ? "Preparing this ticket" : "Waiting for start checks", nil)
+            return (task["attention"] == "run_next_requested" ? "Preparing this ticket" : "Waiting for final checks before starting", nil)
         default:
             return decision.isNull ? ("Refresh to check this ticket", .refresh) : ("Check the hold in Decisions", .decisions)
         }
@@ -391,7 +393,7 @@ private struct TicketScope {
         let rows = queued.map { TicketQueueState(task: $0, project: project, decisions: decisions[$0.id] ?? []) }
         let eligible = rows.filter(\.eligibleForChecks).count
         let unknown = rows.filter { $0.decision.isNull }.count
-        let summary = "\(queued.count) queued · \(eligible) eligible for start checks"
+        let summary = "\(queued.count) queued · \(eligible) ready for final checks"
         return unknown == 0 ? summary : summary + " · \(unknown) unknown"
     }
 
@@ -445,11 +447,11 @@ private struct TicketScope {
             let result = response["result"]
             switch result["state"].text {
             case "profile_pending", "settings_pending_project_activation":
-                model.showError("Ticket saved in Drafts. Verify and activate its roles before choosing Queue task.")
+                model.showError("Ticket saved in Drafts. Verify and activate its roles before choosing Queue ticket.")
             case "start_baseline_stale":
                 model.showError("Ticket saved in Drafts. Review the registered commit and workflow files in Projects.")
             case "selection_changed_make_ready_again", "admission_invalidated":
-                model.showError("Ticket returned to Drafts. Review the changes before choosing Queue task again.")
+                model.showError("Ticket returned to Drafts. Review the changes before choosing Queue ticket again.")
             case "main_verification_requested":
                 model.showError("Verification was requested. Refresh to check the result before continuing.")
             default: break
@@ -505,8 +507,8 @@ private enum TicketEdit: Equatable {
 
     var saveLabel: String {
         switch self {
-        case .create: return "Save draft on server"
-        case .fields: return "Save changes on server"
+        case .create: return "Save to project"
+        case .fields: return "Save changes to project"
         case .workflow: return "Save workflow choice"
         case .role: return "Save role request"
         case .addDependency, .integration: return title
@@ -589,7 +591,7 @@ private struct TicketDraft: Equatable {
         if edit == .create || edit == .fields { parts.append("Priority · " + priorityLabel(priority)) }
         if edit == .create || edit == .workflow {
             parts.append(workflow.single ? "Single agent" : "TRIP")
-            parts.append(workflow.main ? "Main checkout" : "Isolated worktree")
+            parts.append(workflow.main ? "Original folder" : "Separate copy")
             if !workflow.configuration.isEmpty { parts.append("Configuration · " + workflow.configuration) }
             if !workflow.profile.isEmpty { parts.append("Writer · " + workflow.profile) }
             if !workflow.checks.isEmpty { parts.append("Checks · " + workflow.checks.joined(separator: ", ")) }
@@ -695,7 +697,7 @@ private struct TicketDraft: Equatable {
         switch edit {
         case .create, .fields:
             guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                return "Enter a title to save on the server."
+                return "Enter a title to save to the project."
             }
             guard title.unicodeScalars.count <= 200 else { return "Use at most 200 characters for the title." }
             if edit == .fields {
@@ -747,7 +749,7 @@ private struct TicketDraft: Equatable {
 
     func queueIssue(_ currentProject: J) -> String? {
         guard ordinaryCreate, currentProject["trip"]["readiness"] == "ready" else {
-            return "You can save a draft now. Finish project setup before queuing it."
+            return "You can save a draft now. " + teamSetupHint
         }
         for role in ticketRoles {
             let activated = TicketRole(currentProject["settings"]["roles"][role])
@@ -781,8 +783,8 @@ private struct TicketDraft: Equatable {
                     detail += project["queue_paused"].flag
                         ? "\n\nAutomatic start is off. This ticket will wait in the queue."
                         : "\n\nAutomatic start is on. This ticket may start immediately and use provider quota."
-                } else { detail += "\n\nSave on the server without starting a run." }
-                return TicketRequest(command, queue ? "Create and queue task" : edit.saveLabel, detail)
+                } else { detail += "\n\nSave to the project without starting a run." }
+                return TicketRequest(command, queue ? "Create and queue ticket" : edit.saveLabel, detail)
             }
             command["selection"] = workflow.selection(creating: true)
             if !source.isNull {
@@ -792,7 +794,7 @@ private struct TicketDraft: Equatable {
                     ? "\n\nLink conversation \(source["conversation_id"].text) without attaching any messages."
                     : "\n\nFreeze \(messages.count) reference messages from \(source["conversation_id"].text)."
             }
-            return TicketRequest(command, edit.saveLabel, detail + "\n\nSave on the server without starting a run or granting folder access.", route: .workflow)
+            return TicketRequest(command, edit.saveLabel, detail + "\n\nSave to the project without starting a run or granting folder access.", route: .workflow)
         case .fields:
             var command = task.taskCommand("update_task", fields)
             command["manual_order"] = task["manual_order"]
@@ -813,6 +815,91 @@ private struct TicketDraft: Equatable {
         case .integration:
             let command = task.taskCommand("record_integration", ["depends_on_task_id": .string(dependency), "git_ref": .string(reference)])
             return TicketRequest(command, edit.saveLabel, "Verify the accepted changes from \(name) at \(reference).")
+        }
+    }
+}
+
+private struct WriterTestFromDraft: EnvironmentKey {
+    static var defaultValue: (@MainActor (String, String, String) -> Void)? { nil }
+}
+
+extension EnvironmentValues {
+    var openTestFromDraft: (@MainActor (String, String, String) -> Void)? {
+        get { self[WriterTestFromDraft.self] }
+        set { self[WriterTestFromDraft.self] = newValue }
+    }
+}
+
+enum TicketSetupSelection {
+    case team(project: String)
+    case writer(project: String, profile: String, configuration: String)
+
+    @MainActor fileprivate func workflow(in scope: TicketScope) -> TicketWorkflow? {
+        var workflow = TicketWorkflow(task: .null, execution: scope.execution)
+        switch self {
+        case .team(let project):
+            guard scope.project.id == project, scope.project["trip"]["readiness"] == "ready" else { return nil }
+            workflow.single = false
+        case .writer(let project, let profile, let configuration):
+            workflow.single = true
+            workflow.profile = profile
+            workflow.configuration = configuration
+            let admission = scope.execution.admission(profile: profile, configuration: configuration)
+            guard scope.project.id == project, admission["state"] == "activated",
+                  workflow.issue(scope.execution) == nil else { return nil }
+        }
+        return workflow
+    }
+}
+
+extension DesktopModel {
+    func newWriterTicket(project: String, revision: String, profile: String, configuration: String) {
+        newTicketFromSetup(.writer(project: project, profile: profile, configuration: configuration), revision: revision)
+    }
+
+    func newTeamTicket(project: String, revision: String) {
+        newTicketFromSetup(.team(project: project), revision: revision)
+    }
+
+    private func newTicketFromSetup(_ choice: TicketSetupSelection, revision: String) {
+        guard page == .providers || page == .projects, !projectID.isEmpty, state["revision"].text == revision,
+              !creatingTicket, choice.workflow(in: TicketScope(self)) != nil else {
+            showError(DesktopError.stale.localizedDescription)
+            return
+        }
+        writerTicketSelection = choice
+        newTicket()
+        if !creatingTicket { writerTicketSelection = nil }
+    }
+}
+
+@MainActor
+struct ParkedTicketAction: View {
+    @ObservedObject var model: DesktopModel
+
+    var body: some View {
+        if let form = model.parkedTicket, !model.ticketHasEdits, form.scope.identity == model.identity,
+           form.scope.projectID == model.projectID, model.forms(.ticket).contains(form) {
+            let saved = model.formStatus(form) == .saved
+            HStack {
+                Label(saved ? "Your ticket is saved on this Mac." : "Your draft needs review on this Mac.",
+                      systemImage: "square.and.pencil")
+                if !form.fields["title"].text.isEmpty {
+                    Text(verbatim: form.fields["title"].text).foregroundColor(.secondary).lineLimit(1)
+                }
+                Spacer()
+                Button(saved ? "Return to my ticket" : "Review local draft") {
+                    guard model.parkedTicket == form, model.forms(.ticket).contains(form), model.flushForms(),
+                          !model.hasDraft, model.pending == nil else {
+                        model.showError("Finish the current changes and check any pending request before returning.")
+                        return
+                    }
+                    model.openOverview(.tickets, revision: model.state["revision"].text, project: form.scope.projectID)
+                    if model.page == .tickets && model.projectID == form.scope.projectID {
+                        model.resumeParkedTicket = true
+                    }
+                }.desktopAction(.navigation)
+            }.padding(.horizontal, 12).padding(.vertical, 6)
         }
     }
 }
@@ -888,8 +975,10 @@ struct TicketsView: View {
         .padding(12).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear {
             followSelection()
+            returnToDraft()
             beginRequestedTicket()
         }
+        .onChange(of: model.resumeParkedTicket) { _ in returnToDraft() }
         .onChange(of: model.creatingTicket) { _ in beginRequestedTicket() }
         .onChange(of: model.projectID) { id in
             if id != draftsProject { closeDrafts() }
@@ -910,13 +999,37 @@ struct TicketsView: View {
         .onChange(of: model.refreshing) { if !$0 { selectCreatedTicket() } }
     }
 
+    private func returnToDraft() {
+        guard model.resumeParkedTicket, model.page == .tickets else { return }
+        model.resumeParkedTicket = false
+        guard let form = model.parkedTicket, model.projectID == form.scope.projectID,
+              form.scope.identity == model.identity, model.forms(.ticket).contains(form) else {
+            model.showError("This draft changed. Check Local drafts in the original project.")
+            return
+        }
+        draftsProject = form.scope.projectID
+        requestedEdit = nil
+        if model.formStatus(form) == .saved { resume(form, scope: TicketScope(model)) }
+    }
+
     private func beginRequestedTicket() {
         guard model.creatingTicket, model.page == .tickets else { return }
+        let selection = model.writerTicketSelection
+        model.writerTicketSelection = nil
         model.creatingTicket = false
         guard !model.hasDraft, !model.state["projects"].items.isEmpty else { return }
         closeDrafts()
         choosingProject = model.project.isNull
-        if !choosingProject { request(.create, scope: TicketScope(model)) }
+        let scope = TicketScope(model)
+        if let selection {
+            guard let workflow = selection.workflow(in: scope) else {
+                model.showError("The workflow changed. Review this project’s setup before creating a ticket.")
+                return
+            }
+            begin(.create, scope: scope, workflow: workflow)
+        } else if !choosingProject {
+            request(.create, scope: scope)
+        }
     }
 
     private func followSelection() {
@@ -962,12 +1075,12 @@ struct TicketsView: View {
         if !model.formsAvailable { return "Check local storage and refresh to load your drafts." }
         if model.pending?.formID != nil { return "Check the saved request before starting another draft." }
         if model.forms(.ticket).contains(where: { $0.scope.taskID == taskID && model.formStatus($0) == .uncertain }) {
-            return "A save may have succeeded. Check the server tickets before discarding the uncertain draft."
+            return "A save may have succeeded. Check the project’s tickets before discarding the uncertain draft."
         }
         return nil
     }
 
-    private func begin(_ edit: TicketEdit, scope: TicketScope, promotion: J = .null) {
+    private func begin(_ edit: TicketEdit, scope: TicketScope, promotion: J = .null, workflow: TicketWorkflow? = nil) {
         guard scope.current, editor == nil, !model.ticketHasEdits, !scope.project.isNull,
               !model.busy, model.confirmation == nil, promotion == model.promotion,
               promotion.isNull || promotion["project_id"].text == scope.project.id else {
@@ -990,6 +1103,7 @@ struct TicketsView: View {
             })]
         }
         var draft = TicketDraft(edit, scope: TicketScope(model), form: form, source: source)
+        if let workflow { draft.workflow = workflow }
         if !promotion.isNull { draft.description = promotion["original_request"].text }
         model.saveForm(form, fields: draft.localFields)
         closeDrafts()
@@ -1012,6 +1126,7 @@ struct TicketsView: View {
             model.showError("This draft cannot be restored safely. Copy its text and review the current ticket.")
             return
         }
+        if model.parkedTicket?.id == form.id { model.parkedTicket = nil }
         closeDrafts()
         editor = draft
         model.ticketHasEdits = true
@@ -1020,7 +1135,7 @@ struct TicketsView: View {
     @ViewBuilder private func localDrafts(_ scope: TicketScope) -> some View {
         let forms = model.forms(.ticket)
         Text("Local drafts").font(.title2.bold())
-        Text("Resume a draft or copy its text. Local changes stay on this Mac until you save on the server.")
+        Text("Resume a draft or copy its text. Local changes stay on this Mac until you save to the project.")
         if model.pending?.formID != nil {
             Text("Check the saved request before resuming a draft.")
         }
@@ -1043,7 +1158,7 @@ struct TicketsView: View {
                 if scope.task.id != request.taskID || scope.task["version"] != request.version {
                     Text("The ticket changed. Go back and review it first.")
                 } else {
-                    Button(request.edit == .create ? "Start a separate draft" : "Start separate edits") {
+                    Button(request.edit == .create ? "Start another draft" : "Start separate edits") {
                         begin(request.edit, scope: scope)
                     }.disabled(startBlock(request.taskID) != nil)
                 }
@@ -1055,6 +1170,10 @@ struct TicketsView: View {
         guard let original = editor else { return }
         editor = nil
         model.ticketHasEdits = false
+        if original.edit == .create && model.page == .tickets {
+            section = "Active"
+            search = ""
+        }
         guard let result else { return }
         if original.edit == .create {
             revealCreation(result["entity_id"].text, for: original)
@@ -1199,6 +1318,11 @@ struct TicketsView: View {
 
     private func board(_ scope: TicketScope) -> some View {
         let needle = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let drafts = model.forms(.ticket).filter { form in
+            guard section == "Active", !scope.project.isNull else { return false }
+            return needle.isEmpty || localDraftTitle(form, model).localizedCaseInsensitiveContains(needle) ||
+                form.fields["description"].text.localizedCaseInsensitiveContains(needle)
+        }
         let rows = model.state["tasks"].items.filter { row in
             guard scope.project.isNull || row["project_id"].text == scope.project.id else { return false }
             let status = row["archived"].flag ? "Archive" : row.finished ? "Completed" : "Active"
@@ -1222,11 +1346,11 @@ struct TicketsView: View {
                     .desktopIcon("Find tickets", help: "Find tickets (⌘F)").keyboardShortcut("f")
             }
             HStack {
-                Text(rows.count == 1 ? "1 ticket" : "\(rows.count) tickets").foregroundColor(.secondary)
+                Text(rows.count == 1 ? "1 project ticket" : "\(rows.count) project tickets").foregroundColor(.secondary)
                 Spacer()
                 Toggle("Group by status", isOn: $grouped)
             }.font(.callout)
-            if rows.isEmpty {
+            if rows.isEmpty && drafts.isEmpty {
                 Text(needle.isEmpty ? "No tickets here." : "No tickets match this search.").foregroundColor(.secondary)
                 if !needle.isEmpty { Button("Clear search") { search = "" } }
                 Spacer()
@@ -1235,6 +1359,23 @@ struct TicketsView: View {
                     guard let id, scope.current, !model.ticketHasEdits, rows.contains(where: { $0.id == id }) else { return }
                     model.taskID = id
                 })) {
+                    if !drafts.isEmpty {
+                        Section("Private · On this Mac") {
+                            ForEach(drafts) { form in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(verbatim: localDraftTitle(form, model)).font(.headline).lineLimit(2)
+                                    if model.formStatus(form) == .saved && model.pending?.formID == nil {
+                                        Button("Resume") { resume(form, scope: scope) }.buttonStyle(.link)
+                                    } else {
+                                        Button("Review local drafts") {
+                                            requestedEdit = nil
+                                            draftsProject = scope.project.id
+                                        }.buttonStyle(.link)
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if grouped {
                         ForEach(lanes + other, id: \.self) { lifecycle in
                             let items = rows.filter { $0["lifecycle"].text == lifecycle }
@@ -1268,21 +1409,24 @@ struct TicketsView: View {
 }
 
 @MainActor
+private func localDraftTitle(_ form: DesktopForm, _ model: DesktopModel) -> String {
+    let taskID = form.scope.taskID
+    if !form.fields["title"].text.isEmpty { return form.fields["title"].text }
+    if taskID.isEmpty { return "Untitled ticket" }
+    if model.formStatus(form) == .stale { return "Earlier ticket edits" }
+    return model.state["tasks"].items.first {
+        $0.id == taskID && $0["project_id"].text == form.scope.projectID
+    }?["title"].text ?? "Ticket unavailable"
+}
+
+@MainActor
 private struct TicketDraftRow: View {
     @ObservedObject var model: DesktopModel
     let form: DesktopForm
     let resume: () -> Void
 
     private var fields: J { form.fields }
-    private var title: String {
-        let taskID = form.scope.taskID
-        if !fields["title"].text.isEmpty { return fields["title"].text }
-        if taskID.isEmpty { return "Untitled ticket" }
-        if model.formStatus(form) == .stale { return "Earlier ticket edits" }
-        return model.state["tasks"].items.first {
-            $0.id == taskID && $0["project_id"].text == form.scope.projectID
-        }?["title"].text ?? "Ticket unavailable"
-    }
+    private var title: String { localDraftTitle(form, model) }
 
     var body: some View {
         let edit = TicketEdit(fields: fields, taskID: form.scope.taskID)
@@ -1312,7 +1456,7 @@ private struct TicketDraftRow: View {
             }
             if !fields["single"].isNull {
                 Text(verbatim: (fields["single"].flag ? "Single agent" : "TRIP") +
-                    (fields["main"].flag ? " · Main checkout" : " · Isolated worktree"))
+                    (fields["main"].flag ? " · Original folder" : " · Separate copy"))
             }
             if !fields["source"].isNull {
                 Text("Conversation linked · \(fields["source"]["messages"].items.count) references")
@@ -1375,8 +1519,8 @@ private struct TicketEditor: View {
             !scope.execution.writers.contains { TicketRole($0["current_revision"]).complete })
     }
     private var saveIssue: String? {
-        if model.pending != nil { return "Check the saved request before saving on the server." }
-        if !model.formsAvailable || !model.storageAvailable { return "Check local storage and refresh before saving on the server." }
+        if model.pending != nil { return "Check the saved request before saving to the project." }
+        if !model.formsAvailable || !model.storageAvailable { return "Check local storage and refresh before saving to the project." }
         if model.forms(.ticket).contains(where: {
             $0.scope.taskID == draft.task.id && $0.id != draft.form.id && model.formStatus($0) == .uncertain
         }) {
@@ -1395,11 +1539,12 @@ private struct TicketEditor: View {
                     if stale {
                         recovery
                     } else {
-                        Text("Your draft is open. Save any writer changes, then use Back to Tickets.")
+                        Text("Your ticket is open. Save writer changes, then return to Tickets or save the draft and open a writer test.")
                             .foregroundColor(.secondary)
                     }
                     // Writer edits have their own validity and must survive a change to the ticket.
                     ProvidersView(model: model)
+                        .environment(\.openTestFromDraft, parkForWriterTest)
                 }
             } else if stale {
                 recovery
@@ -1460,7 +1605,7 @@ private struct TicketEditor: View {
             HStack {
                 Text(draft.edit.title).font(.title2.bold())
                 Text(verbatim: draft.project["display_name"].text).foregroundColor(.secondary)
-                DesktopHelp("Local drafts", "Edits save on this Mac, even with a blank title. Finish later keeps the draft in this project. Saving on the server removes this local copy. Queueing is a separate choice.")
+                DesktopHelp("Local drafts", "Edits save on this Mac, even with a blank title. Finish later keeps the draft in this project. Saving to the project removes this local copy. Queueing is a separate choice.")
             }
             if !draft.task.isNull { Text(verbatim: draft.task.ticketName).font(.headline).lineLimit(2) }
             GeometryReader { proxy in
@@ -1498,12 +1643,12 @@ private struct TicketEditor: View {
     @ViewBuilder private var otherEdits: some View {
         switch draft.edit {
         case .workflow:
-            TicketWorkflowFields(value: $draft.workflow, execution: scope.execution)
+            TicketWorkflowFields(value: $draft.workflow, execution: scope.execution, folder: scope.project["repository_path"].text)
             if draft.task.retired {
                 Text("This preset is retired. Choose TRIP or select a current writer for Single agent.")
             }
             if draft.task["lifecycle"] == "ready" {
-                Text("Saving returns this ticket to Drafts. Review its workspace before choosing Queue task again.")
+                Text("Saving returns this ticket to Drafts. Review its workspace before choosing Queue ticket again.")
             }
             if draft.task.mainCheckout && draft.task["lifecycle"] == "ready" &&
                 draft.task["workflow"]["checkout_authorized"] == false {
@@ -1530,6 +1675,17 @@ private struct TicketEditor: View {
         let queueIssue = draft.ordinaryCreate ? draft.queueIssue(scope.project) : nil
         let blocked = locked || issue != nil || status == .failed || status == .unsaved
         DesktopFormNotice(model: model, form: draft.form)
+        if let destination = model.ticketDestination, !locked {
+            HStack {
+                Button("Save on this Mac and open \(destination.label)") {
+                    guard scope.current, model.ticketDestination == destination, !locked,
+                          let form = savedDraft(), model.resumeForm(form) != nil else { return }
+                    finish(nil)
+                    model.navigate(destination)
+                }.desktopAction(.primary)
+                Button("Keep editing") { model.ticketDestination = nil }
+            }
+        }
         if !locked, let reason = issue ?? queueIssue {
             HStack {
                 Text(verbatim: reason).fixedSize(horizontal: false, vertical: true)
@@ -1544,7 +1700,7 @@ private struct TicketEditor: View {
             }.disabled(model.pending?.formID == draft.form.id)
             Spacer()
             if draft.ordinaryCreate {
-                Button("Create and queue task…") { save(queue: true) }
+                Button("Create and queue ticket…") { save(queue: true) }
                     .disabled(blocked || queueIssue != nil)
             }
             if choosingWriter && !needsWriter { writerSetup.desktopAction(.navigation) }
@@ -1561,6 +1717,28 @@ private struct TicketEditor: View {
                   model.formStatus(draft.form) == .saved else { return }
             model.openProviders(.writers)
         }.disabled(locked || model.pending != nil || status == .failed)
+    }
+
+    private func parkForWriterTest(revision: String, project: String, test: String) {
+        let task = model.state["tasks"].items.first { $0.id == test } ?? .null
+        let selection = task["workflow"]
+        let admission = scope.execution.admission(profile: selection["profile_revision_id"].text,
+                                                  configuration: selection["execution_config_revision_id"].text)
+        guard model.page == .providers, model.ticketHasEdits, !locked, !model.readOnly,
+              scope.revision.text == revision, model.state["revision"].text == revision,
+              project == scope.project.id, project == model.projectID, !test.isEmpty,
+              task["project_id"].text == project, task.single, admission["probe_task_id"].text == test else {
+            model.showError("This test or draft changed. Check your ticket and the test in Writer profiles.")
+            return
+        }
+        guard model.editedForm == nil, model.pending == nil, !model.busy, model.confirmation == nil else {
+            model.showError("Finish your writer changes and check any pending request before opening this test.")
+            return
+        }
+        guard let saved = savedDraft(), model.resumeForm(saved) != nil else { return }
+        model.parkedTicket = saved
+        finish(nil)
+        model.openOverview(.decisions, revision: revision, project: project, task: test)
     }
 
     private func finishRecovery() {
@@ -1595,16 +1773,21 @@ private struct TicketEditor: View {
         model.openOverview(.board, revision: selection.revision.text, project: form.scope.projectID)
     }
 
-    @discardableResult
-    private func finishLater() -> Bool {
-        guard !model.busy, model.confirmation == nil, model.flushForms() else { return false }
+    private func savedDraft() -> DesktopForm? {
+        guard !model.busy, model.confirmation == nil, model.flushForms() else { return nil }
         let form = draft.form
-        guard model.forms(.ticket).contains(where: {
+        guard let saved = model.forms(.ticket).first(where: {
             $0.id == form.id && $0.scope == form.scope && $0.fields == draft.localFields
         }) else {
             model.showError("The saved draft no longer matches these edits. Copy them before leaving.")
-            return false
+            return nil
         }
+        return saved
+    }
+
+    @discardableResult
+    private func finishLater() -> Bool {
+        guard savedDraft() != nil else { return false }
         finish(nil)
         return true
     }
@@ -1648,7 +1831,7 @@ private struct TicketEditor: View {
     }
 
     @ViewBuilder private var creation: some View {
-        TicketWorkflowFields(value: $draft.workflow, execution: scope.execution)
+        TicketWorkflowFields(value: $draft.workflow, execution: scope.execution, folder: scope.project["repository_path"].text)
         if draft.ordinaryCreate {
             DisclosureGroup("TRIP role overrides") {
                 ForEach(ticketRoles, id: \.self) { role in
@@ -1665,7 +1848,7 @@ private struct TicketEditor: View {
             }
         } else {
             if draft.workflow.issue(scope.execution) == nil {
-                Text("Save a draft first. Review the saved workflow and dependencies before choosing Queue task.")
+                Text("Save a draft first. Review the saved workflow and dependencies before choosing Queue ticket.")
             }
             if !draft.workflow.single { Text("This draft uses project roles. Set ticket overrides after saving.") }
             if !draft.roles.isEmpty {
@@ -1726,6 +1909,7 @@ private struct TicketEditor: View {
 private struct TicketWorkflowFields: View {
     @Binding var value: TicketWorkflow
     let execution: J
+    let folder: String
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -1735,12 +1919,21 @@ private struct TicketWorkflowFields: View {
             }.pickerStyle(.segmented)
             Text(value.single ? "One writer works in a saved conversation." : "TRIP uses separate roles for planning, implementation and review.")
             Picker("Workspace", selection: $value.main) {
-                Text("Isolated worktree").tag(false)
-                Text("Main checkout").tag(true)
+                Text("Separate copy").tag(false)
+                Text("Original folder").tag(true)
             }.pickerStyle(.segmented)
-            Text(value.main
-                ? "The writer can edit existing files and uncommitted work. Review the folder and allow access with Queue task."
-                : "The writer uses a separate app-owned checkout.").foregroundColor(.secondary)
+            if value.main {
+                Text(verbatim: folder).textSelection(.enabled)
+                Label("The writer can change your files, including edits you haven’t committed.", systemImage: "exclamationmark.triangle")
+                Text("Some writers require a separate copy. Editing this folder may need a paid check and help from the person running the service.")
+                HStack {
+                    Button("Switch to separate copy") { value.main = false }
+                    DesktopHelp("Original folder", "Queue ticket asks for access to this folder. LLMRelay checks compatibility before asking you to pay for verification. The service operator may need to record proof outside the app. If your folder or writer settings change, you may need to verify again.")
+                }
+            } else {
+                Text("Recommended. The writer edits a separate copy, keeping your original folder unchanged.")
+                    .foregroundColor(.secondary)
+            }
             if value.single { singleSelection }
         }
     }
@@ -1800,6 +1993,7 @@ private struct TicketRoleFields: View {
     @Binding var value: TicketRole
     @State private var catalog: J = .null
     @State private var catalogProvider = ""
+    @State private var previousSelections: [String: TicketRole] = [:]
     @State private var error = ""
 
     var body: some View {
@@ -1811,7 +2005,15 @@ private struct TicketRoleFields: View {
         let suggestions = Set(models + catalog["models"].items.map { $0["slug"].text }).filter { !$0.isEmpty }.sorted()
         VStack(alignment: .leading) {
             HStack {
-                Picker("Provider", selection: $value.provider) {
+                Picker("Provider", selection: Binding(get: { value.provider }, set: { provider in
+                    guard provider != value.provider else { return }
+                    if !value.provider.isEmpty { previousSelections[value.provider] = value }
+                    var next = TicketRole(.null)
+                    next.provider = provider
+                    next.model = recommendedAgentModel(provider) ?? ""
+                    next.effort = next.model.isEmpty ? "" : "high"
+                    value = previousSelections[provider] ?? next
+                })) {
                     Text("Choose").tag("")
                     ForEach(["codex", "claude", "agy"], id: \.self) { Text(ticketLabel($0)).tag($0) }
                 }.accessibilityLabel(label + " provider")
@@ -1876,7 +2078,7 @@ private struct TicketDetail: View {
 
     private var status: String {
         if task["archived"].flag { return "Archived" }
-        if task["lifecycle"] == "backlog" { return "Server draft" }
+        if task["lifecycle"] == "backlog" { return "Draft" }
         if task["lifecycle"] == "ready" { return "Queued" }
         return model.workspaceIndex.tickets.first { $0.id == task.id }?.status ?? ticketLabel(task["lifecycle"].text)
     }
@@ -2030,7 +2232,7 @@ private struct TicketDetail: View {
                 if task["lifecycle"] == "backlog" {
                     Button("Delete draft…", role: .destructive) {
                         scope.submit(TicketRequest(task.taskCommand("delete_draft_task"), "Delete draft permanently",
-                            "Permanently delete this server draft, role choices and dependencies. You cannot restore it. Local edits will no longer resume."))
+                            "Permanently delete this project draft, role choices and dependencies. You cannot restore it. Local edits will no longer resume."))
                     }.desktopAction(.destructive).disabled(!task["draft_deletion"]["allowed"].flag)
                 }
             }
@@ -2066,7 +2268,7 @@ private struct TicketDetail: View {
             Button("Show current workflow") { scope.open(.tickets) }
         } else {
             HStack {
-                Text(task.mainCheckout ? "Main checkout" : "Isolated worktree").font(.headline)
+                Text(task.mainCheckout ? "Original folder" : "Separate copy").font(.headline)
                 Spacer()
                 if task.editable {
                     Button("Change workflow or workspace") { edit(.workflow) }.disabled(scope.execution.isNull)
@@ -2163,10 +2365,16 @@ private struct TicketCheckout: View {
         scope.queueState.canPrepare && (!task.mainCheckout || scopeValid) && scope.model.pending == nil
     }
 
+    private var prepareLabel: String {
+        DecisionContext(scope.model, page: .tickets).queuedWriterTest ? "Prepare this test only" : "Prepare this ticket only"
+    }
+
     @ViewBuilder private func remedy(_ action: TicketQueueState.Remedy) -> some View {
         switch action {
         case .project:
-            Button("Open project setup") { scope.open(.projects) }
+            Button(scope.queueState.projectAction) {
+                scope.model.openOverview(.projects, revision: scope.revision.text, project: scope.project.id, task: task.id)
+            }
         case .workflow:
             Button("Review workflow") { tab = "Workflow" }
         case .content:
@@ -2200,7 +2408,7 @@ private struct TicketCheckout: View {
                 if let action = progress.remedy {
                     remedy(action).desktopAction(.primary)
                 }
-                Button("Queue task") { queue() }
+                Button("Queue ticket") { queue() }
                     .desktopAction(progress.remedy == nil ? .primary : .secondary)
                     .disabled(queueIssue != nil)
             }
@@ -2210,7 +2418,7 @@ private struct TicketCheckout: View {
                 remedy(action).desktopAction(.primary)
             } else if state.canPrepare {
                 Text("Prepare this ticket’s workspace, then choose Continue in Decisions. Automatic start stays off.")
-                Button("Prepare this ticket only…") { prepare() }
+                Button(prepareLabel + "…") { prepare() }
                     .desktopAction(.primary).disabled(!canPrepare)
                 if scope.model.pending != nil { Text("Check the saved request first.") }
             }
@@ -2226,31 +2434,35 @@ private struct TicketCheckout: View {
             return
         }
         let command = task.taskCommand("control", ["action": "run_next"])
-        let folder = task.mainCheckout ? "Use the authorized folder \(checkout["checkout_root"].text)." : "Create an isolated worktree."
+        let folder = task.mainCheckout ? "Use the authorized folder \(checkout["checkout_root"].text)." : "Create a separate copy."
         let detail = "\(folder) Prepare only this ticket, then pause. Automatic start stays off. Choose Continue in Decisions to run the agent and use provider quota."
-        scope.submit(TicketRequest(command, "Prepare this ticket only", detail))
+        scope.submit(TicketRequest(command, prepareLabel, detail))
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(task.workspaceCurrent ? (task.mainCheckout ? "Main checkout" : "Isolated worktree") : "Workspace unavailable").font(.headline)
+            Text(task.workspaceCurrent ? (task.mainCheckout ? "Original folder" : "Separate copy") : "Workspace unavailable").font(.headline)
             if task.mainCheckout {
                 if scopeValid {
                     Text(verbatim: checkout["checkout_root"].text).textSelection(.enabled)
-                    Text("The writer can edit files and uncommitted work here for this ticket and writer policy. Cancelling leaves changes in place. Acceptance does not commit or merge them.")
+                    Text("The writer can edit files and uncommitted work here. Cancelling leaves changes in place. Accepting won’t commit or merge them.")
+                    Text("This folder may require a paid check and proof recorded outside the app.")
+                    if task.editable {
+                        Button("Review separate copy option") { edit(.workflow) }.disabled(scope.execution.isNull)
+                    }
                     if task["lifecycle"] == "backlog" {
-                        Toggle("Allow the writer to edit this folder when I choose Queue task", isOn: Binding(
+                        Toggle("Allow the writer to edit this folder when I choose Queue ticket", isOn: Binding(
                             get: { consent == consentKey }, set: { consent = $0 ? consentKey : .null }
                         ))
                     }
-                } else { Text("The checkout scope is unavailable. Check the project path and writer settings, then refresh.") }
+                } else { Text("Can’t verify the original folder. Check the project path and writer settings, then refresh.") }
                 if !workflow["checkout_authorization_reason"].text.isEmpty {
                     DisclosureGroup("Access details") {
                         Text(verbatim: workflow["checkout_authorization_reason"].text).textSelection(.enabled)
                     }
                 }
                 if workflow["checkout_authorized"].flag && scopeValid {
-                    Text("Authorized for the current checkout and writer policy.").font(.callout)
+                    Text("You’ve allowed access for this folder and writer policy.").font(.callout)
                 } else if task["lifecycle"] == "ready" {
                     Text("In Workflow, save the workspace choice to return this ticket to Drafts for authorization.")
                 }
@@ -2274,7 +2486,7 @@ private struct TicketCheckout: View {
             let writer = task.single ? workflow["selected_profile_revision"] : task.setting("implementer")["config"]
             detail += "\n\nFor this ticket and writer policy, allow edits in \(checkout["checkout_root"].text), including uncommitted work. Cancelling leaves edits in place.\n\(TicketRole(writer).summary)"
         }
-        scope.submit(TicketRequest(command, "Queue task", detail), success: { _ in consent = .null })
+        scope.submit(TicketRequest(command, "Queue ticket", detail), success: { _ in consent = .null })
     }
 
     private var verification: some View {
@@ -2306,11 +2518,11 @@ private struct TicketCheckout: View {
             if let status = pending ?? controls.last {
                 Text(verbatim: "Verification · \(ticketLabel(status["payload"]["actor"].text)) · \(ticketLabel(status["state"].text))")
                 if status["state"] == "awaiting_native_evidence" {
-                    Text("Waiting for the service operator to publish matching evidence.")
+                    Text("Ask the person running the service to record the result outside the app. Don’t repeat the paid check.")
                 }
             }
             if active { Text("Wait for current sessions to stop before verifying another role.") }
-            Button(inspectingCheckout ? "Checking CLI…" : "Verify Main checkout access") {
+            Button(inspectingCheckout ? "Checking CLI…" : "Verify original folder access") {
                 inspectingCheckout = true
             }.disabled(inspectingCheckout || !scopeValid || !workflow["checkout_authorized"].flag || !valid || active || pending != nil)
             .task(id: inspectingCheckout) {
@@ -2321,14 +2533,14 @@ private struct TicketCheckout: View {
                     guard selectedRole == role else { return }
                     guard scope.current else { throw DesktopError.stale }
                     if let issue = try mainCheckoutIssue(installation, check: check, single: task.single) {
-                        scope.model.showError("Main checkout verification unavailable. " + issue)
+                        scope.model.showError("Can’t verify access to the original folder. " + issue)
                         return
                     }
                     var command = task.taskCommand("verify_main_checkout")
                     if !task.single { command["role"] = .string(selectedRole) }
                     let actor = task.single ? "Single agent" : ticketLabel(selectedRole)
-                    let detail = "\(actor) · \(config.summary)\n\(checkout["checkout_root"].text)\n\nRequest a native verification run in the authorized folder. This can use paid model calls and create verification files. The request alone does not establish access."
-                    scope.submit(TicketRequest(command, "Verify Main checkout access", detail, route: .workflow))
+                    let detail = "\(actor) · \(config.summary)\n\(checkout["checkout_root"].text)\n\nRun a check in this folder. It can use paid model calls and create files. The person running the service may need to record proof outside the app before the writer can start."
+                    scope.submit(TicketRequest(command, "Verify original folder access", detail, route: .workflow))
                 } catch {
                     guard !Task.isCancelled, scope.identity == scope.model.identity,
                           scope.model.page == .tickets, scope.model.taskID == task.id else { return }
@@ -2422,7 +2634,11 @@ private struct TicketWriter: View {
             }
         } else if admission["state"] == "pending" && !admission.id.isEmpty {
             if let probe {
-                Text(verbatim: "Verification run · " + probe["title"].text)
+                Text(verbatim: "Writer test · " + probe["title"].text)
+                Text(verbatim: writerTestStatus(probe, project: scope.project, decisions: scope.model.state["decisions"].items))
+                Button("Open test in Decisions") {
+                    scope.model.openOverview(.decisions, revision: scope.revision.text, project: scope.project.id, task: probe.id)
+                }.desktopAction(.navigation)
                 DisclosureGroup("Run details") {
                     Text(verbatim: "\(probe.id)\n\(run["stage_reason"].text)").textSelection(.enabled)
                 }
@@ -2438,7 +2654,7 @@ private struct TicketWriter: View {
                 }
             } else if admission["probe_task_id"].isNull || probe?.finished == true {
                 let selection = TicketRole(writer)
-                Text("A verification run uses provider quota in a separate worktree. Activation is a separate choice.")
+                Text("A writer test uses provider quota in a separate copy. Activation is a separate choice.")
                 Button(checkingWriter ? "Checking writer version…" : "Review verification run…") {
                     checkingWriter = true
                 }
@@ -2458,7 +2674,7 @@ private struct TicketWriter: View {
                         let command: J = ["kind": "probe_profile_admission", "project_id": .string(scope.project.id),
                                           "admission_id": .string(admission.id)]
                         scope.submit(TicketRequest(command, "Queue verification run",
-                            "Queue a verification ticket in its own worktree. This can use paid model calls. Activation remains separate.\nInstalled version \(result.version)\n" + binding, route: .workflow))
+                            "Queue a writer test in a separate copy. This can use paid model calls. Activation remains separate.\nInstalled version \(result.version)\n" + binding, route: .workflow))
                     } catch {
                         guard !Task.isCancelled, scope.identity == scope.model.identity,
                               scope.model.page == .tickets, scope.model.taskID == scope.task.id else { return }

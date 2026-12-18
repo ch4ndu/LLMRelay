@@ -18,15 +18,29 @@ fn snapshot_diff_trip_distinguishes_prepared_files_from_task_changes() -> Result
     snapshot_diff(Fixture::IsolatedTrip)
 }
 
+#[test]
+fn accepted_trip_patch_applies_to_a_clean_copy_of_the_reviewed_base() -> Result<()> {
+    snapshot_diff(Fixture::AcceptedText)
+}
+
+#[test]
+fn accepted_single_agent_patch_uses_the_frozen_candidate() -> Result<()> {
+    snapshot_diff(Fixture::SingleText)
+}
+
 enum Fixture {
     Main,
     SingleAgent,
     IsolatedTrip,
+    AcceptedText,
+    SingleText,
 }
 
 fn snapshot_diff(fixture: Fixture) -> Result<()> {
     let main = matches!(fixture, Fixture::Main);
     let isolated_trip = matches!(fixture, Fixture::IsolatedTrip);
+    let text = matches!(fixture, Fixture::AcceptedText | Fixture::SingleText);
+    let single = matches!(fixture, Fixture::SingleAgent | Fixture::SingleText);
     let (root, app, session, _) = crate::server::web_operation_tests::server_test_application();
     let repo = root.join("repo");
     fs::create_dir_all(repo.join("docs"))?;
@@ -45,7 +59,13 @@ fn snapshot_diff(fixture: Fixture) -> Result<()> {
         fs::write(repo.join(format!("a{n}")), b"unchanged")?;
     }
     let answer = repo.join("docs/answer");
-    fs::write(&answer, "base\n")?;
+    if text {
+        fs::write(&answer, "unrelated line\n1\n2\n3\nbase\r\n5\n6\n7\n8")?;
+        fs::write(repo.join("removed"), "gone")?;
+        fs::write(repo.join("empty removal"), "")?;
+    } else {
+        fs::write(&answer, "base\n")?;
+    }
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-qm", "Seed comparison fixture"]);
     let source = workspace::inspect(&repo)?;
@@ -90,15 +110,27 @@ fn snapshot_diff(fixture: Fixture) -> Result<()> {
     } else {
         None
     };
-    fs::write(&answer, "done\n")?;
-    symlink("docs/answer", repo.join("link"))?;
-    fs::write(repo.join("empty"), "")?;
-    fs::write(repo.join("binary"), b"bad\0data")?;
-    fs::File::create(repo.join("large"))?.set_len(TEXT_LIMIT + 1)?;
+    if !matches!(fixture, Fixture::SingleText) {
+        fs::write(repo.join("empty"), "")?;
+    }
+    if text {
+        fs::write(&answer, "unrelated line\n1\n2\n3\ndone\r\n5\n6\n7\n8")?;
+        fs::write(repo.join("new \"file\""), "一\r\ntwo")?;
+        fs::write(repo.join("empty addition"), "")?;
+        fs::remove_file(repo.join("removed"))?;
+        fs::remove_file(repo.join("empty removal"))?;
+    } else {
+        fs::write(&answer, "done\n")?;
+        symlink("docs/answer", repo.join("link"))?;
+        fs::write(repo.join("binary"), b"bad\0data")?;
+        fs::File::create(repo.join("large"))?.set_len(TEXT_LIMIT + 1)?;
+    }
     if isolated_trip {
         use std::os::unix::fs::PermissionsExt;
         fs::write(repo.join("executable"), b"")?;
         fs::set_permissions(repo.join("executable"), fs::Permissions::from_mode(0o755))?;
+    }
+    if isolated_trip || matches!(fixture, Fixture::AcceptedText) {
         let hash = hex::encode(Sha256::digest(b""));
         let profiles = ["manager", "explorer", "plan_reviewer", "implementer", "code_reviewer", "final_verifier"]
             .map(|role| json!({
@@ -134,12 +166,16 @@ fn snapshot_diff(fixture: Fixture) -> Result<()> {
     }
     save(
         &id,
-        if main { "accepted" } else { "candidate" },
+        if main || matches!(fixture, Fixture::AcceptedText) {
+            "accepted"
+        } else {
+            "candidate"
+        },
         "attempt",
         &candidate,
         &hash,
     )?;
-    if matches!(fixture, Fixture::SingleAgent) {
+    if single {
         let db = app.store.lock()?;
         let (definition, definition_hash) =
             crate::workflow::ensure_single_agent_definition(&db, "now")?;
@@ -157,31 +193,90 @@ fn snapshot_diff(fixture: Fixture) -> Result<()> {
     git(&repo, &["commit", "-qam", "Change checkout after freeze"]);
     let args =
         json!({"task_id":"task","attempt_id":"attempt","snapshot_id":id,"candidate_hash":hash});
-    let send = |body: Value| {
+    let post = |path: &str, body: Value| {
         crate::server::desktop::dispatch(
             &app,
             &[],
             crate::control::DesktopRequest {
                 incarnation: app.service_boot_id().into(),
                 method: "POST".into(),
-                path: "/api/snapshot-diff".into(),
+                path: path.into(),
                 body,
             },
         )
         .status()
     };
+    let send = |body| post("/api/snapshot-diff", body);
     assert_eq!(send(args.clone()), StatusCode::OK);
     let mut invalid = args.clone();
     invalid["path"] = json!("../private");
+    let patch = |body| post("/api/accepted-patch", body);
+    assert_eq!(patch(invalid.clone()), StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(send(invalid), StatusCode::UNPROCESSABLE_ENTITY);
+    let mut partial = args.clone();
+    partial["index"] = json!(1);
+    assert_eq!(patch(partial), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(patch(args.clone()), StatusCode::CONFLICT);
+    app.store.lock()?.execute_batch(
+        "UPDATE tasks SET lifecycle='done' WHERE id='task';
+         UPDATE attempts SET status='done',human_acceptance_at='now' WHERE id='attempt';",
+    )?;
+    if main || isolated_trip {
+        assert_eq!(patch(args.clone()), StatusCode::CONFLICT);
+    } else {
+        assert_eq!(patch(args.clone()), StatusCode::OK);
+        for key in ["task_id", "attempt_id", "snapshot_id", "candidate_hash"] {
+            let mut stale = args.clone();
+            stale[key] = json!("different");
+            assert_eq!(patch(stale), StatusCode::CONFLICT);
+        }
+        let exported = read(
+            &app.store,
+            &app.paths.artifacts,
+            serde_json::from_value(args.clone())?,
+            View::AcceptedPatch,
+        )?;
+        if text {
+            verify_roundtrip(&root, &candidate, &exported, if single { 5 } else { 6 })?;
+            assert_eq!(fs::read_to_string(&answer)?, "later edit\n");
+            if single {
+                app.store.lock()?.execute(
+                    "UPDATE workflow_result_bindings SET state='awaiting_human'",
+                    [],
+                )?;
+                assert_eq!(patch(args.clone()), StatusCode::CONFLICT);
+                app.store
+                    .lock()?
+                    .execute("UPDATE workflow_result_bindings SET state='accepted'", [])?;
+            }
+            fs::write(destination.join("docs/answer"), "tampered\n")?;
+            assert_eq!(patch(args), StatusCode::CONFLICT);
+            drop(app);
+            fs::remove_dir_all(root)?;
+            return Ok(());
+        }
+        assert_eq!(exported["kind"], "blocked");
+        assert_eq!(exported["reason"], "unsupported_files");
+        assert!(exported.get("patch_base64").is_none());
+        assert_eq!(
+            exported["files"],
+            json!([
+                {"path":"binary","reason":"binary"},
+                {"path":"large","reason":"too_large"},
+                {"path":"link","reason":"link"}
+            ])
+        );
+    }
     let get = |args: Value| {
         read(
             &app.store,
             &app.paths.artifacts,
             serde_json::from_value(args)?,
+            View::Comparison,
         )
     };
     let list = get(args.clone())?;
+    assert_eq!(list.get("index"), Some(&Value::Null));
     assert_eq!(
         list["baseline"],
         if main {
@@ -215,6 +310,10 @@ fn snapshot_diff(fixture: Fixture) -> Result<()> {
     assert_eq!(selected("empty")?["after"], "");
     assert_eq!(selected("large")?, json!({"kind":"too_large"}));
     assert_eq!(selected("binary")?, json!({"kind":"binary"}));
+    assert_eq!(change("binary")?["preview_kind"], "binary");
+    assert_eq!(change("large")?["preview_kind"], "too_large");
+    assert_eq!(change("docs/answer")?["preview_kind"], "text");
+    assert_eq!(change("link")?["preview_kind"], "text");
     if isolated_trip {
         assert_eq!(change("empty")?["setup"], "unchanged");
         for path in ["binary", "executable", "link"] {
@@ -256,6 +355,7 @@ fn snapshot_diff(fixture: Fixture) -> Result<()> {
     fs::write(destination.join("old/answer"), "done\n")?;
     symlink("old", destination.join("docs"))?;
     assert!(selected("docs/answer").is_err());
+    assert_eq!(patch(args.clone()), StatusCode::CONFLICT);
     if main {
         app.store
             .lock()?
@@ -272,5 +372,130 @@ fn snapshot_diff(fixture: Fixture) -> Result<()> {
     assert_eq!(send(args), StatusCode::CONFLICT);
     drop(app);
     fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+fn verify_roundtrip(
+    root: &Path,
+    candidate: &SnapshotManifest,
+    exported: &Value,
+    count: usize,
+) -> Result<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let base = candidate.original_base.as_str();
+    let mut batches = 0;
+    let mut batched = patch::Patch::default();
+    isolated_changes(candidate, None, 256, |changes| {
+        batches += 1;
+        for change in changes {
+            batched.push(
+                change,
+                &root.join("artifacts"),
+                exported["snapshot_id"].as_str().context("Snapshot")?,
+            )?;
+        }
+        Ok(())
+    })?;
+    assert!(batches > 1);
+    let mut result = json!({});
+    batched.finish(&mut result);
+    assert_eq!(result["patch_base64"], exported["patch_base64"]);
+    assert_eq!(exported["kind"], "patch");
+    assert_eq!(exported["file_count"], count);
+    assert_eq!(exported["baseline"], base);
+    let bytes = STANDARD.decode(exported["patch_base64"].as_str().context("Missing patch")?)?;
+    assert_eq!(exported["sha256"], hex::encode(Sha256::digest(&bytes)));
+    let text = std::str::from_utf8(&bytes)?;
+    assert!(!text.contains("unrelated line") && !text.contains("unchanged"));
+    let copy = root.join("clean");
+    git(
+        &root.join("repo"),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            copy.to_str().context("Test path")?,
+            base,
+        ],
+    );
+    fs::write(root.join("result.patch"), bytes)?;
+    git(&copy, &["apply", "--check", "../result.patch"]);
+    git(&copy, &["apply", "../result.patch"]);
+    assert_eq!(
+        fs::read_to_string(copy.join("docs/answer"))?,
+        "unrelated line\n1\n2\n3\ndone\r\n5\n6\n7\n8"
+    );
+    assert_eq!(fs::read_to_string(copy.join("new \"file\""))?, "一\r\ntwo");
+    assert_eq!(fs::read(copy.join("empty addition"))?, b"");
+    for absent in ["removed", "empty removal"] {
+        assert!(!copy.join(absent).try_exists()?);
+    }
+    git(&copy, &["add", "-A"]);
+    git(&copy, &["commit", "-qm", "Apply the accepted patch"]);
+    let integrated = workspace::inspect(&copy)?;
+    let changes = crate::snapshot::verify_integration(&integrated, candidate, &integrated.head)?;
+    assert_eq!(changes.len(), count);
+    Ok(())
+}
+
+#[test]
+fn preview_limits_include_the_lf_and_match_the_native_viewer() {
+    let kind = |before| {
+        Content::Text {
+            before,
+            after: String::new(),
+        }
+        .preview_kind()
+    };
+    assert_eq!(kind("\n".repeat(20_000)), "text");
+    assert_eq!(kind("\n".repeat(20_001)), "line_limit");
+    assert_eq!(kind("a".repeat(16_384)), "text");
+    assert_eq!(kind("a".repeat(16_384) + "\n"), "line_limit");
+}
+
+#[test]
+fn patch_is_all_or_nothing_for_unsafe_paths_modes_and_aggregate_size() -> Result<()> {
+    let removal = |path, mode, size| {
+        Change::new(
+            0,
+            path,
+            Before::Git {
+                mode,
+                size,
+                bytes: vec![b'x'; size as usize],
+            },
+            None,
+            false,
+        )
+    };
+    let blocked = |files: &[Change<'_>]| -> Result<Value> {
+        let mut result = json!({});
+        let mut patch = patch::Patch::default();
+        for change in files {
+            patch.push(change, Path::new("unused"), "unused")?;
+        }
+        patch.finish(&mut result);
+        assert_eq!(result["kind"], "blocked");
+        assert!(result.get("patch_base64").is_none());
+        Ok(result)
+    };
+    assert_eq!(blocked(&[])?["reason"], "no_changes");
+    let invalid = blocked(&[
+        removal("../escape", 0o100644, 0),
+        removal("nested/.Git/config", 0o100644, 0),
+        removal("name\n+++ b/other", 0o100644, 0),
+        removal("executable", 0o100755, 0),
+    ])?;
+    for i in 0..3 {
+        assert_eq!(invalid["files"][i]["reason"], "unsafe_path");
+    }
+    assert_eq!(invalid["files"][3]["reason"], "permissions");
+    let names = (0..16).map(|i| format!("large-{i}")).collect::<Vec<_>>();
+    let huge = names
+        .iter()
+        .map(|name| removal(name, 0o100644, TEXT_LIMIT))
+        .collect::<Vec<_>>();
+    assert_eq!(blocked(&huge)?["reason"], "too_large");
     Ok(())
 }

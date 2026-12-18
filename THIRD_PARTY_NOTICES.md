@@ -15,3 +15,6 @@ The direct Rust dependency `toml` 0.8.23 is dual-licensed under MIT or Apache-2.
 The direct dashboard dependencies are React 19.1.1, React DOM 19.1.1, react-markdown 10.1.0 and remark-gfm 4.0.1. The Markdown packages render agent plans, reports and feedback without raw HTML. Their 96 resolved transitive packages (the unified, remark, mdast, micromark, hast, unist and vfile families and small helper packages) use the MIT license, except @ungap/structured-clone 1.4.0, which uses ISC; react-markdown and remark-gfm are MIT. Direct build and test dependencies are TypeScript 5.9.2, Vite 7.1.5, the Vite React plugin 5.0.2, React type declarations 19.1.12 and 19.1.9, and happy-dom 18.0.1.
 
 The exact resolved frontend inventory and its license metadata are recorded in `frontend/deno.lock`. Before distributing a package outside this machine, regenerate the dependency inventory from the exact lockfiles and include the corresponding license texts. `scripts/package.sh` includes this notice but does not publish, install, sign, notarize, or upload anything.
+
+
+The compatibility verifier uses ed25519-dalek 2.2.0 and curve25519-dalek 4.1.3 (BSD-3-Clause). The additional transitive dependency versions are recorded in Cargo.lock.

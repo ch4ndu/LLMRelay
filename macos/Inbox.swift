@@ -6,6 +6,13 @@ struct Inbox: View {
     @State private var search = ""
     @FocusState private var searching: Bool
 
+    private var draftProjects: [J] {
+        let counts = model.ticketDraftCounts
+        return model.state["projects"].items.filter {
+            counts[$0.id] != nil && (model.workspaceProjectID.isEmpty || model.workspaceProjectID == $0.id)
+        }
+    }
+
     var body: some View {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         let revision = model.state["revision"].text
@@ -45,7 +52,19 @@ struct Inbox: View {
                                     }
                                 }
                             }
-                            if tickets.isEmpty && notices.isEmpty {
+                            if query.isEmpty && !draftProjects.isEmpty {
+                                let counts = model.ticketDraftCounts
+                                groupTitle("Private · On this Mac", draftProjects.reduce(0) { $0 + (counts[$1.id] ?? 0) })
+                                ForEach(draftProjects, id: \.id) { project in
+                                    Button {
+                                        model.openOverview(.tickets, revision: revision, project: project.id)
+                                    } label: {
+                                        Label("View drafts in \(project["display_name"].text)", systemImage: "square.and.pencil")
+                                    }
+                                    .buttonStyle(.link)
+                                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10)
+                                }
+                            } else if tickets.isEmpty && notices.isEmpty {
                                 Text(query.isEmpty ? "No tickets or notices here." : "No matches. Clear search to see all items.")
                                     .foregroundColor(.secondary).padding(.vertical, 22)
                             }
@@ -128,6 +147,17 @@ struct Inbox: View {
                 Text("Choose a local Git repository to get started.").foregroundColor(.secondary)
                 Button("Add project…") { model.addProject() }.desktopAction(.primary)
                 Button("Review providers") { model.openProviders(.overview) }.desktopAction(.navigation)
+            } else if !hasRows && !draftProjects.isEmpty {
+                Image(systemName: "square.and.pencil").font(.largeTitle).foregroundColor(.secondary)
+                Text("You have drafts on this Mac").font(.title2.bold())
+                Text("Resume a draft and save it to the project to see it in Inbox.")
+                if draftProjects.count == 1, let project = draftProjects.first {
+                    Button("View local drafts") {
+                        model.openOverview(.tickets, revision: model.state["revision"].text, project: project.id)
+                    }.desktopAction(.primary)
+                } else {
+                    Text("Choose a project under Private on the left.")
+                }
             } else {
                 Image(systemName: "tray").font(.largeTitle).foregroundColor(.secondary)
                 Text(hasRows ? "Select an item to review" : "No tickets here yet").font(.title2.bold())
