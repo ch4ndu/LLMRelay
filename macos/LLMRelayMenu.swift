@@ -62,11 +62,30 @@ private final class CommandRunner: Sendable {
     func run<Value: Sendable>(root: String, expectedInstanceKey: String?, arguments: [String],
                               decode: @escaping @Sendable (Data) throws -> Value,
                               completion: @escaping @MainActor @Sendable (Result<Value, Error>) -> Void) {
+        schedule(duringShutdown: arguments == ["quit"], operation: {
+            try decode(self.invoke(root: root, expectedInstanceKey: expectedInstanceKey, arguments: arguments))
+        }, completion: completion)
+    }
+
+    func previewStop(_ identity: InstanceIdentity,
+                     completion: @escaping @MainActor @Sendable (Result<StopImpact, Error>) -> Void) {
+        schedule(duringShutdown: true, operation: {
+            let key = identity.instance_key, root = identity.data_dir
+            let data = try self.invoke(root: root, expectedInstanceKey: key, arguments: ["status"])
+            let status = try JSONDecoder().decode(ServiceStatus.self, from: data)
+            guard status.instance_key == key, status.data_dir == root else { throw WorkspaceProblem.changed }
+            if !status.online { return status.desired_running ? .unknown : .idle }
+            guard let boot = status.incarnation else { throw WorkspaceProblem.changed }
+            let snapshot = try self.invoke(root: root, expectedInstanceKey: key, arguments: ["workspace"])
+            return try WorkspaceSnapshot.decode(snapshot, instanceKey: key, incarnation: boot).stopImpact
+        }, completion: completion)
+    }
+
+    private func schedule<Value: Sendable>(duringShutdown: Bool, operation: @escaping @Sendable () throws -> Value,
+                                           completion: @escaping @MainActor @Sendable (Result<Value, Error>) -> Void) {
         queue.async {
-            let result = Result {
-                try decode(self.invoke(root: root, expectedInstanceKey: expectedInstanceKey, arguments: arguments))
-            }
-            if arguments == ["quit"] {
+            let result = Result { try operation() }
+            if duringShutdown {
                 // AppKit spins a nested run loop while waiting for the termination
                 // reply. A quit invoked on the main queue can block that queue.
                 RunLoop.main.perform(inModes: [.common, .modalPanel]) {
@@ -256,7 +275,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     private var status: ServiceStatus? { workspace.status }
     private var busy = false
     private var queuedAction: (WorkspaceAction, ServiceStatus)?
-    private var quitting = false
+    private var shuttingDown: Bool { workspace.shutdown != nil }
     private var timer: Timer?
     private var failures = 0
     private var attentionLabel = "Attention unavailable"
@@ -401,7 +420,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     private var notificationsEnabled: Bool { preferenceKey.map { UserDefaults.standard.bool(forKey: $0) } ?? false }
 
     private func send(_ action: WorkspaceAction) {
-        guard !quitting else { return }
+        guard !shuttingDown else { return }
         if action == .refresh { refresh(); return }
         if action == .diagnostics { showDiagnostics(); return }
         guard !workspace.busy, let status else { return }
@@ -476,6 +495,8 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                     self.workspace.status = nil
                     self.workspace.installFailure = nil
                     self.workspace.startFailure = nil
+                    self.workspace.stopUnconfirmed = false
+                    self.workspace.justInstalled = false
                     self.ledger = Ledger()
                     self.ledgerReady = false
                     self.ledgerReconciled = false
@@ -518,16 +539,19 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private func perform(_ arguments: [String], completion: (@MainActor @Sendable (Data) throws -> Void)? = nil) {
-        guard let runner, let identity, !busy, !quitting else { return }
+        guard let runner, let identity, !busy, !shuttingDown else { return }
         let background = arguments == ["status"] || arguments == ["attention"]
-        let lifecycle = ["install", "start", "stop", "login"].contains(arguments.first ?? "")
+        let lifecycle = ["install", "start", "login"].contains(arguments.first ?? "")
         if lifecycle {
             guard !desktop.busy, desktop.confirmation == nil else { return }
             if arguments.first != "login" {
                 desktop.suspend()
                 workspace.startFailure = nil
+                workspace.justInstalled = false
+                workspace.stopUnconfirmed = false
                 notice = ""
             }
+            if arguments == ["install"] { workspace.installing = true }
             if arguments == ["start"] {
                 workspace.installFailure = nil
                 workspace.starting = true
@@ -542,6 +566,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             guard let self else { return }
             self.busy = false
             if !background { self.workspace.busy = false }
+            if arguments == ["install"] { self.workspace.installing = false }
             if arguments == ["start"] { self.workspace.starting = false }
             do {
                 let data = try result.get()
@@ -592,7 +617,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private func poll() {
-        guard !quitting else { return }
+        guard !shuttingDown else { return }
         guard identity != nil else { resolveInstance(); return }
         pollQueued = true
         advance()
@@ -600,7 +625,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
 
     private func advance() {
         guard !busy, identity != nil else { return }
-        if quitting { return }
+        if shuttingDown { return }
         if let (action, shown) = queuedAction {
             queuedAction = nil
             workspace.busy = false
@@ -642,6 +667,10 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             var status = try JSONDecoder().decode(ServiceStatus.self, from: data)
             guard status.data_dir == self.identity?.data_dir else { throw WorkspaceProblem.changed }
             status.bundledSHA256 = self.identity?.bundled_executable_sha256
+            if status.online {
+                if self.workspace.stopUnconfirmed { self.workspace.stopUnconfirmed = false }
+                if self.workspace.justInstalled { self.workspace.justInstalled = false }
+            }
             if let failure = self.workspace.startFailure, status.online || status.generation != failure.generation {
                 self.workspace.startFailure = nil
             }
@@ -649,6 +678,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                 self.waitingActivation = nil
                 return
             }
+            let recovered = self.workspace.problem != nil
             if !self.desktop.draftDetached, !status.online || status.incarnation != self.desktop.identity?.incarnation {
                 self.desktop.suspend(changed: status.online && status.incarnation?.isEmpty == false)
             }
@@ -656,19 +686,17 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             if !status.online || (self.workspace.snapshot != nil && status.incarnation != self.workspace.snapshot?.incarnation) {
                 self.workspace.clear()
             }
-            if self.status != nil && self.status != status { self.notice = "" }
+            if recovered || (self.status != nil && self.status != status) { self.notice = "" }
             if self.workspace.installFailure != nil, status.online || (self.status != nil && self.status != status) {
                 self.workspace.installFailure = nil
             }
             if self.status != status { self.workspace.status = status }
             if status.pending_installation {
-                self.notice = "Installation was interrupted. Repeat Install to reconcile it."
+                self.notice = "Installation was interrupted. Choose Install service to finish."
             } else if let pending = status.login_pending {
                 self.notice = "Login startup is currently \(status.login_enabled ? "enabled" : "disabled"). Finish the interrupted \(pending.rawValue) operation."
-            } else if status.observed == .draining {
-                self.notice = "Active work is draining. Wait for the service to stop before restarting it."
             }
-            if status.online {
+            if status.observed == .running {
                 self.nextStep = .attention
             } else {
                 self.resetAttention()
@@ -760,7 +788,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         func row(_ title: String, _ action: Selector? = nil, enabled: Bool = true, needsRunner: Bool = false) {
             let entry = NSMenuItem(title: String(title.prefix(160)), action: action, keyEquivalent: "")
             entry.target = self
-            entry.isEnabled = enabled && (!needsRunner || (!busy && !desktop.busy && desktop.confirmation == nil))
+            entry.isEnabled = enabled && !shuttingDown && (!needsRunner || (!busy && !desktop.busy && desktop.confirmation == nil))
             menu.addItem(entry)
         }
         row("Show workspace", #selector(showWorkspace))
@@ -770,22 +798,22 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         if status?.needsUpdate == true, status?.online == true {
             row("Stop the service when work is idle, then choose Update service.", nil, enabled: false)
         }
-        row(attentionLabel, nil, enabled: false)
+        if status?.observed == .running { row(attentionLabel, nil, enabled: false) }
         if let failure = workspace.installFailure { row(failure.title, nil, enabled: false) }
         if workspace.startFailure != nil { row("Open the workspace to review the startup error.", nil, enabled: false) }
         if !notice.isEmpty { row(notice, nil, enabled: false) }
         menu.addItem(.separator())
         row("Open dashboard", #selector(openDashboard), enabled: status?.online == true, needsRunner: true)
-        row(status?.installTitle ?? "Install dormant service", #selector(install), enabled: status?.canInstall == true, needsRunner: true)
+        row(status?.installTitle ?? "Install service", #selector(install), enabled: status?.canInstall == true, needsRunner: true)
         row("Start service", #selector(start), enabled: status?.canStart == true, needsRunner: true)
-        row("Stop service and drain work", #selector(stop), enabled: canStop, needsRunner: true)
+        row("Stop service", #selector(stop), enabled: canStop, needsRunner: true)
         row(status?.loginActionTitle ?? "Enable start at login", #selector(toggleLogin), enabled: canChangeLogin, needsRunner: true)
         row(notificationsEnabled ? "Disable notifications" : "Enable notifications…", #selector(toggleNotifications), enabled: identity != nil)
         row("Show diagnostics folder", #selector(showDiagnostics), enabled: identity != nil)
         row("Refresh status", #selector(refresh), enabled: runner != nil)
         row("Quit LLMRelay and stop service", #selector(quit))
         item.menu = menu
-        item.button?.title = status?.observed == .draining ? "LLMRelay · draining" : "LLMRelay"
+        item.button?.title = status?.observed == .draining || workspace.shutdown == .stopping ? "LLMRelay · stopping" : "LLMRelay"
     }
 
     private var canStop: Bool { status?.canStop == true }
@@ -801,7 +829,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             timer?.invalidate()
             guard alert.runModal() == .alertSecondButtonReturn, self.status == status else { poll(); return }
         }
-        perform(["install"]) { [weak self] _ in self?.notice = "Installed without starting. Choose Start service when ready." }
+        perform(["install"]) { [weak self] _ in self?.workspace.justInstalled = true }
     }
     @objc private func start() {
         guard let status, status.canStart else { return }
@@ -814,8 +842,9 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         }
     }
     @objc private func stop() {
-        guard canStop else { return }
-        perform(["stop"])
+        guard canStop, !busy, !shuttingDown, !desktop.busy, desktop.confirmation == nil,
+              let runner, let identity else { return }
+        requestShutdown(runner, identity, terminating: nil)
     }
     @objc private func toggleLogin() {
         guard let status, canChangeLogin else { return }
@@ -840,57 +869,113 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !quitting, window?.attachedSheet == nil else { return .terminateCancel }
+        guard !shuttingDown, window?.attachedSheet == nil else { return .terminateCancel }
         guard !desktop.busy, !workspace.busy else {
             presentWorkspace()
             notice = "Wait for the current action to finish, then quit again."
             return .terminateCancel
         }
-        if desktop.hasDraft {
-            presentWorkspace()
-            let alert = NSAlert()
-            alert.messageText = "Discard unsaved work and quit?"
-            alert.informativeText = "The draft or pending conversation import will be lost. Quitting stops the service and interrupts active work."
-            alert.addButton(withTitle: "Keep draft")
-            alert.addButton(withTitle: "Discard, stop service and quit")
-            guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
-        }
         guard let runner, let identity else {
             let alert = NSAlert()
             alert.messageText = "LLMRelay couldn’t identify the selected service"
-            alert.informativeText = "Quitting the app may leave a service running."
+            alert.informativeText = "Quitting the app may leave a service running." +
+                (desktop.hasDraft || hasComments ? " You’ll lose unsaved changes." : "")
             alert.addButton(withTitle: "Keep open")
             alert.addButton(withTitle: "Quit app only")
             return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
         }
+        requestShutdown(runner, identity, terminating: sender)
+        return .terminateLater
+    }
+
+    private var hasComments: Bool { desktop.reviewNotes.values.contains { !$0.isEmpty } }
+
+    private func requestShutdown(_ runner: CommandRunner, _ identity: InstanceIdentity, terminating sender: NSApplication?) {
         timer?.invalidate()
-        quitting = true
-        notice = "Stopping the service and waiting for active work to drain…"
+        workspace.shutdown = .checking
+        rebuildMenu()
+        runner.previewStop(identity) { [weak self] result in
+            guard let self else { sender?.reply(toApplicationShouldTerminate: false); return }
+            guard self.identity?.instance_key == identity.instance_key,
+                  !self.desktop.busy, self.desktop.confirmation == nil,
+                  self.confirmShutdown((try? result.get()) ?? .unknown, quitting: sender != nil) else {
+                self.resumeAfterShutdown()
+                sender?.reply(toApplicationShouldTerminate: false)
+                return
+            }
+            self.stopService(runner, identity, terminating: sender)
+        }
+    }
+
+    private func confirmShutdown(_ impact: StopImpact, quitting: Bool) -> Bool {
+        var details: [String] = []
+        switch impact {
+        case .active(let names):
+            details.append("Stopping the service can interrupt agents and checks for these items.\n\n" + names)
+        case .unknown:
+            details.append("LLMRelay couldn’t check for active work. Stopping the service can interrupt agents and checks.")
+        case .idle: break
+        }
+        let discard = quitting && desktop.hasDraft
+        if discard { details.append("You’ll lose any unsaved edits and pending imports.") }
+        if hasComments { details.append("You’ll lose unsent line comments.") }
+        guard !details.isEmpty else { return true }
+        if quitting { details.append("Closing the window instead leaves the service running.") }
+        let alert = NSAlert()
+        alert.messageText = quitting ? "Stop the service and quit?" : "Stop the service?"
+        alert.informativeText = details.joined(separator: "\n\n")
+        alert.addButton(withTitle: discard || hasComments ? "Keep editing" : "Keep running")
+        let stop = quitting ? "Stop work and quit" : "Stop service"
+        let discardAndStop = quitting ? "Discard, stop service and quit" : "Discard and stop service"
+        alert.addButton(withTitle: discard || hasComments ? discardAndStop : stop)
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    private func resumeAfterShutdown() {
+        workspace.shutdown = nil
+        rebuildMenu()
+        poll()
+    }
+
+    private func stopService(_ runner: CommandRunner, _ identity: InstanceIdentity, terminating sender: NSApplication?) {
+        workspace.shutdown = .stopping
+        notice = ""
+        rebuildMenu()
+        // The CLI's quit waits for the service to exit. Only AppKit's reply
+        // closes the desktop app, so the menu's Stop action can stay open.
         runner.run(root: identity.data_dir, expectedInstanceKey: identity.instance_key,
                    arguments: ["quit"], decode: { data in
             struct Receipt: Decodable { let instance_key: String; let stopped: Bool }
             let receipt = try JSONDecoder().decode(Receipt.self, from: data)
             guard receipt.instance_key == identity.instance_key, receipt.stopped else { throw WorkspaceProblem.changed }
-        }) { [weak self] result in
+        }) { [self] result in
             switch result {
             case .success:
-                sender.reply(toApplicationShouldTerminate: true)
+                if let sender { sender.reply(toApplicationShouldTerminate: true); return }
+                suspendWorkspace()
+                workspace.status = nil
+                workspace.startFailure = nil
+                workspace.stopUnconfirmed = false
+                resetAttention()
+                nextStep = nil
             case .failure(let error):
                 let alert = NSAlert()
                 alert.messageText = "Couldn’t confirm that the service stopped"
-                alert.informativeText = error.localizedDescription + "\n\nIf you quit the app now, the service may keep running."
+                alert.informativeText = error.localizedDescription + (sender == nil
+                    ? "\n\nCheck the service status before trying again."
+                    : "\n\nIf you quit the app now, the service may keep running.")
                 alert.addButton(withTitle: "Keep open")
-                alert.addButton(withTitle: "Quit app only")
-                let leave = alert.runModal() == .alertSecondButtonReturn
-                sender.reply(toApplicationShouldTerminate: leave)
-                if !leave {
-                    self?.quitting = false
-                    self?.notice = error.localizedDescription
-                    self?.poll()
+                if sender != nil { alert.addButton(withTitle: "Quit app only") }
+                if alert.runModal() == .alertSecondButtonReturn {
+                    sender?.reply(toApplicationShouldTerminate: true)
+                    return
                 }
+                workspace.stopUnconfirmed = true
+                workspace.status = nil
             }
+            resumeAfterShutdown()
+            sender?.reply(toApplicationShouldTerminate: false)
         }
-        return .terminateLater
     }
 
     @objc private func toggleNotifications() {

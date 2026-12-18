@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import CryptoKit
 import Darwin
@@ -1706,7 +1707,10 @@ final class DesktopModel: ObservableObject {
     @Published private(set) var problem: DesktopError?
     @Published private(set) var message = ""
     @Published private(set) var storageAvailable = false
-    @Published var ticketHasEdits = false
+    @Published var ticketHasEdits = false {
+        didSet { if !ticketHasEdits { clearTicketWarning() } }
+    }
+    @Published private(set) var editedForm: (id: UUID, name: String)?
     @Published var projectID = "" {
         didSet {
             guard projectID != oldValue else { return }
@@ -1729,7 +1733,7 @@ final class DesktopModel: ObservableObject {
 
     var task: J { state.row("tasks", taskID) }
     var project: J { state.row("projects", projectID) }
-    var hasDraft: Bool { ticketHasEdits || !promotion.isNull }
+    var hasDraft: Bool { ticketHasEdits || !promotion.isNull || editedForm != nil }
     var identity: DesktopIdentity? { client?.identity ?? draftIdentity }
     var readOnly: Bool { draftIdentity != nil || (problem != nil && !state.isNull) }
     private var draftIdentity: DesktopIdentity?
@@ -1751,6 +1755,28 @@ final class DesktopModel: ObservableObject {
 
     init(journal: DesktopJournal = DesktopJournal()) { self.journal = journal }
 
+    func trackEdits(_ id: UUID, name: String, dirty: Bool) {
+        if dirty {
+            editedForm = (id, name)
+        } else if editedForm?.id == id && draftIdentity == nil {
+            // A closed or hidden window can disappear while its draft is suspended.
+            editedForm = nil
+        }
+    }
+
+    func canDiscardEdits() -> Bool {
+        guard let form = editedForm else { return true }
+        guard !readOnly, !busy, confirmation == nil else { return false }
+        let origin = binding
+        let alert = NSAlert()
+        alert.messageText = "Discard changes to this \(form.name)?"
+        alert.informativeText = "These changes haven’t been saved. Keep editing to save them before leaving."
+        alert.addButton(withTitle: "Keep editing")
+        alert.addButton(withTitle: "Discard changes").hasDestructiveAction = true
+        return alert.runModal() == .alertSecondButtonReturn && origin == binding && editedForm?.id == form.id
+            && !readOnly && !busy && confirmation == nil
+    }
+
     func connect(_ client: NativeClient, revision: String, force: Bool = false) {
         guard !draftDetached || !hasDraft else { return }
         if draftDetached || identity != client.identity {
@@ -1769,12 +1795,12 @@ final class DesktopModel: ObservableObject {
             clearState(nil)
             return
         }
-        // Tickets owns the in-progress text. Keep its view and original identity mounted without a live client.
+        // Keep the draft's view and original identity mounted without a live client.
         draftIdentity = identity
         draftDetached = draftDetached || changed
         invalidateConnection()
-        page = .tickets
-        if draftDetached {
+        if editedForm == nil { page = .tickets }
+        if draftDetached && editedForm == nil {
             clearTarget()
             state = .null
             projectID = ""
@@ -1826,6 +1852,7 @@ final class DesktopModel: ObservableObject {
         clearTarget()
         promotion = .null
         ticketHasEdits = false
+        editedForm = nil
         page = .overview
         workspaceProjectID = ""
         creatingTicket = false
@@ -1897,6 +1924,9 @@ final class DesktopModel: ObservableObject {
     private func apply(_ snapshot: J, selectInitial: Bool) throws {
         if let previous = Int64(state["revision"].text), let current = Int64(snapshot["revision"].text),
            current < previous { throw DesktopError.changed }
+        if editedForm != nil && !projectID.isEmpty && snapshot.row("projects", projectID).isNull {
+            throw DesktopError.changed
+        }
         let first = state.isNull
         let changed = snapshot["revision"] != state["revision"]
         let session = state.row("active_sessions", sessionID)
@@ -1977,6 +2007,10 @@ final class DesktopModel: ObservableObject {
 
     func navigate(_ page: DesktopPage) {
         guard canLeave(page) else { return }
+        if page != self.page || !target.isNull {
+            guard canDiscardEdits() else { return }
+        }
+        if page != self.page { clearTicketWarning() }
         if page == .diagnostics && target["kind"] == "recovery_record" {
             guard state.offers(target, attentionID: targetAttentionID), state.resolves(target),
                   target["task_id"].text == taskID, target["project_id"].text == projectID else {
@@ -1999,20 +2033,19 @@ final class DesktopModel: ObservableObject {
         guard canLeave(destination), !ticketHasEdits,
               project.isEmpty || !state.row("projects", project).isNull else { return }
         let selected = !task.isNull && (project.isEmpty || task["project_id"].text == project)
-        select(destination, project: selected ? projectID : project, task: selected ? taskID : "", session: "")
+        guard select(destination, project: selected ? projectID : project, task: selected ? taskID : "", session: "") else { return }
         workspaceProjectID = project
     }
 
     func newTicket() {
-        guard canLeave(.tickets), !hasDraft else {
+        guard canLeave(.tickets), !ticketHasEdits, promotion.isNull else {
             showError("Finish your draft or discard the pending import in Tickets first.")
             return
         }
         let projects = state["projects"].items
         guard !projects.isEmpty else { navigate(.projects); return }
         let project = projects.count == 1 ? projects[0].id : visibleProjectID
-        creatingTicket = true
-        select(.tickets, project: project, task: "", session: "")
+        if select(.tickets, project: project, task: "", session: "") { creatingTicket = true }
     }
 
     func navigate(_ page: DesktopPage, target: J) {
@@ -2057,31 +2090,44 @@ final class DesktopModel: ObservableObject {
             showError("This selection is no longer available in the current snapshot. Refresh and choose it again.")
             return
         }
-        if page == .board || (page == .inbox && !workspaceProjectID.isEmpty) {
-            guard canLeave(page), !ticketHasEdits else { return }
-            workspaceProjectID = project
-        }
-        select(page, project: project, task: task, session: session)
+        guard select(page, project: project, task: task, session: session) else { return }
+        if page == .board || (page == .inbox && !workspaceProjectID.isEmpty) { workspaceProjectID = project }
         if !session.isEmpty && active.isNull {
             showError("This running session has no workflow controls in the current state. Only inspect its recorded output.")
         }
     }
 
+    private var ticketWarning: String {
+        page == .providers
+            ? "Return to your ticket and save or discard your edits first."
+            : "Save or discard your ticket edits before opening another item."
+    }
+
+    private func clearTicketWarning() {
+        if message == ticketWarning { message = "" }
+    }
+
     private func canLeave(_ destination: DesktopPage) -> Bool {
         guard !busy, !readOnly, confirmation == nil, destination == .overview || !state.isNull else { return false }
         if ticketHasEdits && destination != page {
-            showError("Save or discard your ticket edits before leaving Tickets.")
+            if page == .tickets && destination == .providers && !project.isNull && target.isNull && pending == nil { return true }
+            if page == .providers && destination == .tickets { return true }
+            showError(ticketWarning)
             return false
         }
         return true
     }
 
+    @discardableResult
     private func select(_ page: DesktopPage, project: String, task: String, session: String,
-                        target: J = .null, attentionID: String? = nil) {
-        guard canLeave(page) else { return }
+                        target: J = .null, attentionID: String? = nil) -> Bool {
+        guard canLeave(page) else { return false }
         guard !ticketHasEdits else {
-            showError("Save or discard your ticket edits before opening another item.")
-            return
+            showError(ticketWarning)
+            return false
+        }
+        if page != self.page || projectID != project || self.target != target {
+            guard canDiscardEdits() else { return false }
         }
         projectID = project
         taskID = task
@@ -2089,6 +2135,7 @@ final class DesktopModel: ObservableObject {
         self.target = target
         targetAttentionID = attentionID
         self.page = page
+        return true
     }
 
     func promote(_ draft: J) {
@@ -2100,8 +2147,7 @@ final class DesktopModel: ObservableObject {
             showError("The selected messages do not match this project or conversation. Review the selection again.")
             return
         }
-        promotion = draft
-        select(.tickets, project: projectID, task: "", session: "")
+        if select(.tickets, project: projectID, task: "", session: "") { promotion = draft }
     }
 
     func clearPromotion() { if !readOnly { promotion = .null } }
@@ -2289,8 +2335,8 @@ final class DesktopModel: ObservableObject {
 
     func reviewDiscard() {
         guard readOnly, hasDraft, !busy, confirmation == nil else { return }
-        confirmation = DesktopConfirmation(title: "Discard ticket draft",
-            detail: "Discard these unsaved edits or the pending conversation import and reload the workspace? This cannot be undone. Any saved request remains on disk.",
+        confirmation = DesktopConfirmation(title: "Discard unsaved work",
+            detail: "Discard all unsaved edits and any pending conversation import, then reload the workspace? This cannot be undone. Any saved request remains on disk.",
             binding: binding, action: .discardDraft)
     }
 
@@ -2324,7 +2370,7 @@ final class DesktopModel: ObservableObject {
                         current = try await client.read("/api/state")
                     } catch {
                         guard self.generation == review.binding.generation, !Task.isCancelled else { return }
-                        if self.ticketHasEdits || !self.promotion.isNull {
+                        if self.hasDraft {
                             self.readFailed(error as? DesktopError ?? .unavailable)
                         }
                         throw error
@@ -2527,7 +2573,11 @@ final class DesktopModel: ObservableObject {
         } else if result["state"].oneOf("workspace_recovery_stale", "workspace_recovery_required") {
             message = "The reservation changed or still needs recovery. Review the latest record in Diagnostics."
         } else if request.kind == "add_project" && result["state"] == "created" {
-            message = "Project added. Pickup starts paused. Configure a writer in Providers or create a draft in Tickets."
+            message = "Project added. Automatic start is off. Choose how to work in Manage projects."
+        } else if request.kind == "trip" && result["state"] == "trip_inspected" {
+            message = "Project checked. Review the setup steps."
+        } else if request.kind == "trip" && result["state"] == "discovery_ready" {
+            message = "Workspace prepared. Review the next step before starting an agent."
         } else if request.kind == "create_task" && result["state"] == "backlog" {
             message = "Draft saved as " + result["entity_id"].text + ". The ticket hasn’t been queued."
         } else {

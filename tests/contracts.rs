@@ -3011,9 +3011,9 @@ fn seed_synthetic_installed_project(
     provider: Provider,
 ) {
     let package_root =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/trip-explorer/0.12.0");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/trip-explorer/0.15.3");
     let source: serde_json::Value = serde_json::from_str(include_str!(
-        "../resources/trip-explorer/0.12.0/source-manifest.json"
+        "../resources/trip-explorer/0.15.3/source-manifest.json"
     ))
     .unwrap();
     let files = source["files"].as_object().unwrap();
@@ -6106,6 +6106,192 @@ fn authorized_setup_probe_fixture(name: &str) -> (Fixture, InstancePaths, String
     )
     .unwrap();
     (fixture, paths, setup)
+}
+
+#[test]
+fn managed_setup_activates_and_dispatches_without_installing_project_skills() {
+    for existing in [false, true] {
+        let fixture = Fixture::new(if existing {
+            "managed-existing"
+        } else {
+            "managed-bare"
+        });
+        let repository = fixture.repository("repo");
+        let local = repository.join(".agents/trip-explorer");
+        if existing {
+            std::fs::create_dir_all(&local).unwrap();
+            std::fs::write(local.join("config.json"), r#"{"standalone_only":true}"#).unwrap();
+            std::fs::write(repository.join("AGENTS.md"), "Project guidance\n").unwrap();
+        }
+        let project = workflow::execute(
+            &fixture.store,
+            &HumanCommand::AddProject {
+                operation_id: "register".into(),
+                path: repository.clone(),
+                display_name: "Managed".into(),
+            },
+        )
+        .unwrap()
+        .entity_id;
+        let paths = instance_paths(&fixture);
+        let inspect = || TripHumanAction::InspectProject {
+            project_id: project.clone(),
+        };
+        let initial = execute_trip(&fixture, &paths, "inspect", &inspect()).unwrap();
+        assert_eq!(initial.detail["observation"]["kind"], "absent");
+        if existing {
+            std::fs::write(local.join("manifest.json"), r#"{"version":"0.25.0"}"#).unwrap();
+            for skill in [
+                "trip-explorer-init",
+                "trip-explorer-upgrade",
+                "trip-explorer-workflow",
+            ] {
+                let directory = repository.join(".agents/skills").join(skill);
+                std::fs::create_dir_all(&directory).unwrap();
+                std::fs::write(directory.join("SKILL.md"), "untouched").unwrap();
+            }
+        }
+        let manager = role_override(Provider::Codex);
+        let setup = execute_trip(
+            &fixture,
+            &paths,
+            "begin",
+            &TripHumanAction::BeginSetup {
+                project_id: project.clone(),
+                expected_project_version: 1,
+                host_manager: manager.clone(),
+            },
+        )
+        .unwrap()
+        .entity_id;
+        record_synthetic_setup_observation(&fixture, &setup, RoleKind::Manager);
+        let mut proposal = setup_proposal(&manager);
+        proposal["guidance"] = if existing {
+            serde_json::json!(["AGENTS.md"])
+        } else {
+            serde_json::json!([])
+        };
+        proposal["agents_file"]["approved_content"] = if existing {
+            "Project guidance\n".into()
+        } else {
+            "".into()
+        };
+        let save = |proposal| TripHumanAction::SaveSetupDraft {
+            setup_operation_id: setup.clone(),
+            expected_project_version: 1,
+            proposal,
+        };
+        if existing {
+            let error =
+                execute_trip(&fixture, &paths, "legacy", &save(proposal.clone())).unwrap_err();
+            assert!(
+                error.to_string().contains("newer or unrecognized"),
+                "{error:#}"
+            );
+        }
+        proposal["workflow_storage"] = "application".into();
+        assert!(execute_trip(&fixture, &paths, "no-write", &save(proposal.clone())).is_err());
+        proposal["local_exclude"]["approved"] = false.into();
+        let saved = execute_trip(&fixture, &paths, "save", &save(proposal.clone())).unwrap();
+        assert_eq!(saved.detail["preimages"], serde_json::json!([]));
+        let hash = saved.detail["proposal_hash"].as_str().unwrap().to_owned();
+        execute_trip(
+            &fixture,
+            &paths,
+            "authorize",
+            &TripHumanAction::AuthorizeSetupProbes {
+                setup_operation_id: setup.clone(),
+                proposal_hash: hash,
+            },
+        )
+        .unwrap();
+        let activate = TripHumanAction::AdoptInstallation {
+            project_id: project.clone(),
+            expected_project_version: 1,
+            configuration: proposal,
+        };
+        assert!(execute_trip(&fixture, &paths, "too-early", &activate).is_err());
+        for role in [
+            RoleKind::Explorer,
+            RoleKind::PlanReviewer,
+            RoleKind::Implementer,
+            RoleKind::CodeReviewer,
+            RoleKind::FinalReviewer,
+        ] {
+            record_synthetic_setup_observation(&fixture, &setup, role);
+        }
+        execute_trip(&fixture, &paths, "activate", &activate).unwrap();
+        if existing {
+            assert_eq!(
+                std::fs::read_to_string(local.join("manifest.json")).unwrap(),
+                r#"{"version":"0.25.0"}"#
+            );
+            assert_eq!(
+                std::fs::read_to_string(local.join("config.json")).unwrap(),
+                r#"{"standalone_only":true}"#
+            );
+            assert_eq!(
+                std::fs::read_to_string(
+                    repository.join(".agents/skills/trip-explorer-workflow/SKILL.md")
+                )
+                .unwrap(),
+                "untouched"
+            );
+            std::fs::write(local.join("manifest.json"), r#"{"version":"0.26.0"}"#).unwrap();
+        } else {
+            assert!(!repository.join(".agents").exists());
+            assert!(!repository.join("AGENTS.md").exists());
+        }
+        assert_eq!(
+            execute_trip(&fixture, &paths, "reinspect", &inspect())
+                .unwrap()
+                .detail["readiness"],
+            "ready"
+        );
+        if existing {
+            let manifest = local.join("manifest.json");
+            std::fs::rename(&manifest, local.join("prior.json")).unwrap();
+            std::fs::create_dir(&manifest).unwrap();
+            let check = execute_trip(&fixture, &paths, "incomplete", &inspect()).unwrap();
+            assert_eq!(check.detail["observation"]["kind"], "partial");
+            assert_eq!(check.detail["readiness"], "ready");
+
+            std::fs::rename(&manifest, local.join("incomplete")).unwrap();
+            std::os::unix::fs::symlink("prior.json", &manifest).unwrap();
+            let check = execute_trip(&fixture, &paths, "unreadable", &inspect()).unwrap();
+            assert_eq!(check.detail["observation"]["kind"], "invalid");
+            assert_eq!(check.detail["readiness"], "ready");
+        }
+        workflow::execute(
+            &fixture.store,
+            &HumanCommand::SetQueuePaused {
+                operation_id: "start".into(),
+                project_id: project.clone(),
+                expected_version: 2,
+                paused: false,
+            },
+        )
+        .unwrap();
+        create_task(&fixture, &project, "managed-task", 1);
+        let plan = claim(&fixture, fixture.root.join("artifacts"));
+        let (path, policy): (String, String) = fixture
+            .connection()
+            .query_row(
+                "SELECT path,policy_json FROM workspaces WHERE id=?1",
+                params![plan.workspace_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let policy: serde_json::Value = serde_json::from_str(&policy).unwrap();
+        assert_eq!(policy["workflow_storage"], "application");
+        assert_eq!(
+            policy["files"].as_object().unwrap().len(),
+            usize::from(existing)
+        );
+        assert!(!PathBuf::from(path).join(".agents").exists());
+        agenticjira::trip::require_attempt_ready(&fixture.connection(), &plan.attempt_id, None)
+            .unwrap();
+    }
 }
 
 fn ready_revision_setup_probe_fixture(name: &str) -> (Fixture, InstancePaths, String, String) {
@@ -9625,7 +9811,24 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
         &std::fs::read(repository.join(".agents/trip-explorer/manifest.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(installed_manifest["bin"].as_object().unwrap().len(), 9);
+    assert_eq!(installed_config["reports"]["format"], "md");
+    let source: serde_json::Value = serde_json::from_str(include_str!(
+        "../resources/trip-explorer/0.15.3/source-manifest.json"
+    ))
+    .unwrap();
+    let expected_helpers: serde_json::Map<String, serde_json::Value> = source["files"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter_map(|(path, digest)| {
+            path.strip_prefix("bin/")
+                .map(|name| (name.to_owned(), digest.clone()))
+        })
+        .collect();
+    assert_eq!(
+        installed_manifest["bin"],
+        serde_json::Value::Object(expected_helpers)
+    );
     assert!(installed_manifest["base"]
         .get("references/adaptation-contract.md")
         .is_none());
@@ -16556,7 +16759,7 @@ fn blocked_role_result_invalidates_transition_authority_and_acceptance() {
 #[test]
 fn source_manifest_provenance_is_portable_and_stale_workspace_or_session_pins_fail_closed() {
     let manifest: serde_json::Value = serde_json::from_str(include_str!(
-        "../resources/trip-explorer/0.12.0/source-manifest.json"
+        "../resources/trip-explorer/0.15.3/source-manifest.json"
     ))
     .unwrap();
     let repository = manifest["source_repository"].as_str().unwrap();
@@ -16564,7 +16767,7 @@ fn source_manifest_provenance_is_portable_and_stale_workspace_or_session_pins_fa
     assert_eq!(repository, "trip-explorer-workflow");
     assert!(!repository.starts_with('/'));
     assert!(!repository.contains("/Users/"));
-    assert_eq!(source_head, "a3edbad8b10953ea9dbdba39b8d3523713da3e5c");
+    assert_eq!(source_head, "01f14352da164d508a10432fbacfd18a49b76a3f");
 
     let fixture = Fixture::new("stale-workspace-session-pins");
     let (_, _, plan) = new_task(&fixture, "pins", "pins-task");

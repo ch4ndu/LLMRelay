@@ -35,6 +35,7 @@ import type {
   Task,
   TranscriptPage,
   TripSetupProfile,
+  TripSetupProposal,
   TripSetupState,
   TripTaskVerification,
 } from "./types";
@@ -14683,17 +14684,7 @@ Deno.test("A held Single agent run shows its own report and answers only through
   }
 });
 
-Deno.test("Setup installation review explains the files and steps plainly and keeps exact bindings", async () => {
-  localStorage.clear();
-  const requests: Record<string, unknown>[] = [];
-  globalThis.fetch =
-    (async (_input: string | URL | Request, init?: RequestInit) => {
-      const request = JSON.parse(String(init?.body));
-      requests.push(request);
-      return setupReceipt(request, "trip_setup", request.setup_operation_id,
-        request.action === "authorize_installation" ? "installation_authorized" : "installation_finalized",
-        null, { proposal_hash: request.proposal_hash });
-    }) as typeof fetch;
+function setupInstallationFixture() {
   const fresh: Project = {
     ...initialized,
     trip: {
@@ -14786,6 +14777,132 @@ Deno.test("Setup installation review explains the files and steps plainly and ke
     created_at: "",
     updated_at: "",
   };
+  return { fresh, profiles, finalized };
+}
+
+Deno.test("Project Setup keeps bundled workflow settings separate and activates only the exact verified proposal", async () => {
+  const { fresh, profiles, finalized } = setupInstallationFixture();
+  const prior: TripSetupProposal = {
+    project_name: "Repository settings",
+    host_manager: { provider: "codex", model: "model", effort: "high" },
+    guidance: ["AGENTS.md", "README.md"],
+    documentation: { no_change_text: "No changes" },
+    testing: { coverage: "moderate" },
+    observability: { cmux: "off" },
+    verification: { focused: [], broad: [], cleanup: [] },
+    verification_contracts: {},
+    roles: {
+      explorer: { profile: "explorer" }, plan_reviewer: { profile: "plan_reviewer" },
+      implementer: { profile: "implementer" }, code_reviewer: { profile: "code_reviewer" },
+      final_verifier: { profile: "final_verifier" },
+    },
+    profiles,
+    adapters: { adapters: {} },
+    agents_file: { relative_path: "AGENTS.md", approved_content: "Proposed rewrite" },
+    local_exclude: { pattern: "/.local/trip-explorer/", approved: true },
+  };
+  const project: Project = {
+    ...fresh,
+    trip: {
+      ...fresh.trip!, setup_storage: "application", bundled_version: "0.15.3",
+      detected: {
+        kind: "conflicting", observation_hash: "e".repeat(64), conflicts: ["Old workflow"],
+        configuration: { ...prior }, adapters: { adapters: { local_cli: { kind: "builtin-cli" } } },
+      },
+    },
+  };
+  const show = (setup: TripSetupState) => (
+    <ProjectSetup project={project} setup={setup} onChanged={noop} onViewSession={cmuxFixture} />
+  );
+  const requests: Array<{
+    action: string;
+    proposal: TripSetupProposal;
+    configuration: TripSetupProposal;
+    expected_project_version: number;
+    project_id: string;
+  }> = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (_input, init) => {
+    const request = JSON.parse(String(init?.body));
+    requests.push(request);
+    if (request.action === "save_setup_draft") {
+      return setupReceipt(request, "trip_setup", request.setup_operation_id, "draft_saved",
+        project.version, { proposal_hash: "draft" });
+    }
+    return request.action === "adopt_installation"
+      ? setupReceipt(request, "project", project.id, "trip_adopted", project.version + 1, {})
+      : setupReceipt(request, "trip_setup", "new", "revision_draft_saved", project.version, {
+        supersedes_setup_operation_id: request.setup_operation_id,
+      });
+  };
+  try {
+    localStorage.clear();
+    mount(show({ ...finalized, state: "draft", proposal_hash: null, agents_file: { exists: false, content: "" } }));
+    check(findField("Project name").value === project.display_name &&
+      !document.body.textContent?.includes("Exact approved AGENTS.md content"),
+      "Bundled setup imported a local configuration or offered to rewrite AGENTS.md");
+    click("Agents");
+    check(!document.querySelector('option[value="local_cli"]'), "Imported repository adapter");
+    unmount();
+
+    for (const [state, content] of [["draft", ""], ["finalized", "# Current guidance\r\n"]] as const) {
+      localStorage.clear();
+      mount(show({ ...finalized, state, proposal: prior, agents_file: { exists: !!content, content } }));
+      check(!document.body.textContent?.includes("Approve installation"), "Legacy install offered");
+      click("Project settings");
+      if (state === "finalized") click("Propose reviewed configuration correction");
+      click("Review changes");
+      check(!document.body.textContent?.includes("Existing customization preservation"),
+        "Bundled configuration demanded a repository migration");
+      click(state === "draft" ? "Save setup proposal" : "Create corrected immutable revision");
+      await settle();
+      const saved = requests.at(-1)?.proposal;
+      check(requests.at(-1)?.action === (state === "draft" ? "save_setup_draft" : "revise_setup_draft") &&
+        saved?.workflow_storage === "application" &&
+        saved.local_exclude.approved === false && !("canonical_migration" in saved) &&
+        saved.agents_file.approved_content === content && saved.guidance.includes("AGENTS.md") === !!content &&
+        saved.guidance.includes("README.md"), "Correction carried repository write permissions or stale guidance");
+      unmount();
+    }
+
+    localStorage.clear();
+    const proposal = requests.at(-1)!.proposal;
+    const current: TripSetupState = {
+      ...finalized, state: "preflight_complete", proposal, proposal_hash: "f".repeat(64),
+      agents_file: { exists: true, content: proposal.agents_file.approved_content },
+    };
+    mount(show({ ...current, selected_profiles: current.selected_profiles.slice(1) }));
+    check(findButton("Activate team in LLMRelay").disabled, "Missing selection permitted activation");
+    rerender(show({ ...current, proposal_hash: null }));
+    check(findButton("Activate team in LLMRelay").disabled, "Missing proposal hash permitted activation");
+    rerender(show(current));
+    click("Activate", document.querySelector(".setup-stage-nav")!);
+    click("Activate team in LLMRelay");
+    await settle();
+    const activation = requests.at(-1);
+    check(activation?.action === "adopt_installation" && activation.project_id === project.id &&
+      activation.expected_project_version === project.version &&
+      JSON.stringify(activation.configuration) === JSON.stringify(proposal),
+      "Activation did not bind the exact saved proposal and project version");
+  } finally {
+    unmount();
+    localStorage.clear();
+    globalThis.fetch = original;
+  }
+});
+
+Deno.test("Setup installation review explains the files and steps plainly and keeps exact bindings", async () => {
+  localStorage.clear();
+  const requests: Record<string, unknown>[] = [];
+  globalThis.fetch =
+    (async (_input: string | URL | Request, init?: RequestInit) => {
+      const request = JSON.parse(String(init?.body));
+      requests.push(request);
+      return setupReceipt(request, "trip_setup", request.setup_operation_id,
+        request.action === "authorize_installation" ? "installation_authorized" : "installation_finalized",
+        null, { proposal_hash: request.proposal_hash });
+    }) as typeof fetch;
+  const { fresh, finalized } = setupInstallationFixture();
   const step = () =>
     [...document.querySelectorAll("fieldset.setup-step")].find((fieldset) =>
       fieldset.querySelector("legend")?.textContent ===

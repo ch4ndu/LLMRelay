@@ -169,6 +169,11 @@ const stageForProject = (
   setup: TripSetupState | undefined,
   trip: TripProjectState,
 ): SetupStage => {
+  if (trip.setup_storage === "application" && setup?.proposal &&
+    setup.proposal.workflow_storage !== "application" &&
+    ["draft", "probing", "preflight_complete", "finalized", "install_authorized"].includes(setup.state)) {
+    return "project-settings";
+  }
   switch (setup?.state) {
     case "draft":
       return setup.proposal_hash ? "agents" : "project-settings";
@@ -232,6 +237,9 @@ const isRoleConfig = (value: unknown) =>
 
 function isSetupProposal(value: unknown): boolean {
   if (!isRecord(value)) return false;
+  if (value.workflow_storage !== undefined &&
+    (value.workflow_storage !== "application" || value.canonical_migration != null ||
+      field(value.local_exclude, "approved") !== false)) return false;
   const { guidance, roles, profiles, adapters, verification, host_manager } = value;
   const definitions = field(adapters, "adapters");
   const agentsPath = field(value.agents_file, "relative_path");
@@ -390,7 +398,7 @@ const splitLines = (value: string) =>
   value.split("\n").map((item) => item.trim()).filter(Boolean);
 const splitCommands = (value: string) =>
   value.split("\n").filter((item) => !!item.trim());
-const setupSuggestion = (value: unknown): TripSetupSuggestion | undefined => {
+const setupSuggestion = (value: unknown, managed: boolean): TripSetupSuggestion | undefined => {
   if (
     !isRecord(value) || Object.keys(value).length === 0 ||
     !hasOnlyKeys(value, [
@@ -416,7 +424,7 @@ const setupSuggestion = (value: unknown): TripSetupSuggestion | undefined => {
       !Array.isArray(value.guidance) ||
       !value.guidance.every((item) => typeof item === "string" && !!item)
     ) return undefined;
-    result.guidance = value.guidance as string[];
+    result.guidance = value.guidance.filter((path) => !managed || path !== "AGENTS.md");
     actionable = true;
   }
   if ("documentation" in value) {
@@ -453,7 +461,7 @@ const setupSuggestion = (value: unknown): TripSetupSuggestion | undefined => {
     }
     result.verification = verification;
   }
-  if ("agents_content" in value) {
+  if (!managed && "agents_content" in value) {
     if (
       typeof value.agents_content !== "string" ||
       !value.agents_content.trim()
@@ -532,11 +540,13 @@ const setupDraftStorageKey = (
   project: Project,
   setup?: TripSetupState,
 ) => {
+  const mode = project.trip?.setup_storage === "application"
+    ? `application:${project.trip.bundled_version}:` : "";
   const revision = setup
     ? `${setup.setup_operation_id}:${setup.proposal_hash || "uncommitted"}`
     : `project:${project.version}`;
   return `${setupDraftProjectPrefix(project.id)}${
-    encodeURIComponent(revision)
+    encodeURIComponent(mode + revision)
   }`;
 };
 const removePersistedSetupDraft = (scope: string) => {
@@ -665,7 +675,8 @@ const retireOtherSetupDrafts = (projectId: string, currentScope: string) => {
 
 function hydratedDraft(project: Project, setup?: TripSetupState): SetupDraft {
   const saved = setup?.proposal;
-  const detected = project.trip?.detected?.configuration;
+  const managed = project.trip?.setup_storage === "application";
+  const detected = managed ? undefined : project.trip?.detected?.configuration;
   const source = (saved || detected || {}) as Record<string, unknown>;
   const verification = (source.verification || {}) as Record<string, unknown>;
   const testing = (source.testing || {}) as Record<string, unknown>;
@@ -680,12 +691,14 @@ function hydratedDraft(project: Project, setup?: TripSetupState): SetupDraft {
     const profile = profiles[profileId];
     if (profile) resultProfiles[role] = { ...profile };
   }
-  const migration = saved?.canonical_migration;
+  const migration = managed ? undefined : saved?.canonical_migration;
   return {
     projectName: typeof source.project_name === "string"
       ? source.project_name
       : project.display_name,
-    guidance: lineText(source.guidance || ["AGENTS.md"]),
+    guidance: managed
+      ? splitLines(lineText(source.guidance)).filter((path) => path !== "AGENTS.md").join("\n")
+      : lineText(source.guidance || ["AGENTS.md"]),
     documentation:
       typeof (source.documentation as Record<string, unknown> | undefined)
           ?.no_change_text === "string"
@@ -704,9 +717,9 @@ function hydratedDraft(project: Project, setup?: TripSetupState): SetupDraft {
     cmux: ["auto", "on", "off"].includes(String(observability.cmux))
       ? observability.cmux as SetupDraft["cmux"]
       : "off",
-    agentsContent: saved?.agents_file.approved_content ??
+    agentsContent: managed ? "" : saved?.agents_file.approved_content ??
       setup?.agents_file.content ?? "",
-    approveLocalExclude: saved?.local_exclude.approved ?? false,
+    approveLocalExclude: managed ? false : saved?.local_exclude.approved ?? false,
     profiles: resultProfiles,
     profileIds,
     migrationResolutions: migration?.resolutions || {},
@@ -752,6 +765,10 @@ export function ProjectSetup({
     reason: "Project setup has not been inspected",
     detected_installation: "unknown",
   };
+  const managed = trip.setup_storage === "application";
+  const workflowUnavailable = managed && !trip.bundled_version?.trim();
+  const legacyProposal = managed && !!setup?.proposal && setup.proposal.workflow_storage !== "application";
+  const recoveringFiles = legacyProposal && ["applying", "recovery_required"].includes(setup.state);
   const setupDraftKey = setupDraftStorageKey(project, setup);
   const persistedSetupDraft = useMemo(
     () => loadPersistedSetupDraft(setupDraftKey),
@@ -875,7 +892,7 @@ export function ProjectSetup({
   );
   const migrationItems = useMemo(
     () =>
-      ["compatible", "absent"].includes(detectedKind) ? [] : [
+      managed || ["compatible", "absent"].includes(detectedKind) ? [] : [
         ...((detected.conflicts as string[] | undefined) || []),
         ...((detected.partial_paths as string[] | undefined) || []).map((
           path,
@@ -884,12 +901,17 @@ export function ProjectSetup({
           path,
         ) => `alternate_root:${path}`),
       ],
-    [detected, detectedKind],
+    [managed, detected, detectedKind],
   );
   const existingAdapters =
-    (setup?.proposal?.adapters || detected.adapters || { adapters: {} })
+    (setup?.proposal?.adapters || (!managed && detected.adapters) || { adapters: {} })
       .adapters || {};
   const adapterOptions = { ...builtInAdapters, ...existingAdapters };
+  const legacyFileAction = (request: Record<string, unknown>) =>
+    managed && (["finalize_installation", "authorize_installation", "apply_installation"].includes(
+      String(request.action),
+    ) || (request.action === "recover_installation" &&
+      (!recoveringFiles || request.setup_operation_id !== setup?.setup_operation_id)));
 
   const notifySetupJournal = () => window.dispatchEvent(
     new window.CustomEvent(recoveryJournalChanged, { detail: operationStorageKey }),
@@ -942,6 +964,10 @@ export function ProjectSetup({
     const action = describeSetupAction(request, project.id);
     if (!action || (reviewed && JSON.stringify(action.request) !== reviewed.body)) {
       setError("The setup request could not be checked safely. Refresh Project setup and check the saved request.");
+      return;
+    }
+    if (legacyFileAction(action.request)) {
+      setError("This older request could change project files. Refresh setup and review the saved proposal.");
       return;
     }
     const signal = setupScope.current.signal;
@@ -1084,12 +1110,13 @@ export function ProjectSetup({
         resolutions: draft.migrationResolutions,
       }
       : undefined;
+    const guidance = splitLines(draft.guidance).filter((path) => path !== "AGENTS.md");
+    if (!managed || setup?.agents_file.exists) guidance.unshift("AGENTS.md");
     return {
+      ...(managed ? { workflow_storage: "application" } : {}),
       project_name: draft.projectName.trim(),
       host_manager: manager as RoleConfig,
-      guidance: Array.from(
-        new Set(["AGENTS.md", ...splitLines(draft.guidance)]),
-      ),
+      guidance: Array.from(new Set(guidance)),
       documentation: { no_change_text: draft.documentation },
       verification: {
         focused: splitCommands(draft.focused),
@@ -1104,11 +1131,11 @@ export function ProjectSetup({
       adapters: { adapters: proposalAdapters },
       agents_file: {
         relative_path: "AGENTS.md",
-        approved_content: draft.agentsContent,
+        approved_content: managed ? setup?.agents_file.content ?? "" : draft.agentsContent,
       },
       local_exclude: {
         pattern: "/.local/trip-explorer/",
-        approved: draft.approveLocalExclude,
+        approved: !managed && draft.approveLocalExclude,
       },
       ...(canonicalMigration
         ? { canonical_migration: canonicalMigration }
@@ -1133,7 +1160,16 @@ export function ProjectSetup({
     if (!draft.documentation.trim()) {
       return "Enter the documentation no-change text.";
     }
-    if (!draft.agentsContent.trim()) {
+    if (workflowUnavailable) return "Refresh setup to check the bundled TRIP version.";
+    if (managed && (setup.agents_file.error || typeof setup.agents_file.exists !== "boolean" ||
+      typeof setup.agents_file.content !== "string" ||
+      (!setup.agents_file.exists && setup.agents_file.content !== ""))) {
+      return "Refresh project setup to check AGENTS.md before saving.";
+    }
+    if (managed && splitLines(draft.guidance).some((path) =>
+      /^(?:\.agents\/(?:skills|trip-explorer|trip)|\.(?:claude|codex|gemini)\/skills)(?:\/|$)/i.test(path)
+    )) return "Choose project guidance outside the standalone workflow folders.";
+    if (!managed && !draft.agentsContent.trim()) {
       return "Review and approve the exact AGENTS.md content.";
     }
     for (const role of delegatedRoles) {
@@ -1342,7 +1378,7 @@ export function ProjectSetup({
   const hasUsableManagerReceipt = receiptsByRole.has("manager") &&
     !discoveryManagerHeld;
   const discoverySuggestion = usableManagerReceipts
-    .map((receipt) => setupSuggestion(receipt.evidence.setup_proposal_summary))
+    .map((receipt) => setupSuggestion(receipt.evidence.setup_proposal_summary, managed))
     .find((suggestion) => suggestion !== undefined);
   const suggestedPolicyLabels = discoverySuggestion
     ? [
@@ -1399,16 +1435,16 @@ export function ProjectSetup({
       } to the local draft. Nothing was saved or approved.`,
     );
   };
-  const allReceipts = ["manager", ...delegatedRoles].every((role) =>
-    receiptsByRole.has(role as Role)
-  );
+  const setupStopped = setup?.sessions.every((session) =>
+    ["exited", "launch_failed"].includes(session.status)
+  ) && !setup.recoveries?.length;
   const revisionEligible = !!setup && [
     "probing",
     "preflight_complete",
     "finalized",
     "install_authorized",
     "activated",
-  ].includes(setup.state);
+  ].includes(setup.state) && (!managed || setupStopped);
   const showProposalEditor = !!setup &&
     !discoveryManagerHeld &&
     (editingRevision || ["discovery", "draft"].includes(setup.state));
@@ -1534,7 +1570,7 @@ export function ProjectSetup({
         (selection.role === "manager" ||
           ("authority" in profile && profile.authority === authority &&
             "session" in profile && profile.session === sessionMode));
-      const bound = !!receipt && matchesSelection &&
+      const bound = !!receipt?.id && matchesSelection &&
         !!selection.current_adapter_hash &&
         receipt.adapter_hash === selection.current_adapter_hash &&
         !!receipt.capability_key &&
@@ -1556,6 +1592,22 @@ export function ProjectSetup({
   const unverifiedSetupProfiles = setupVerifications.filter((item) =>
     !item.passed
   );
+  const allReceipts = ROLES.every((role) => managed
+    ? setupVerifications.some((item) => item.selection.role === role && item.passed)
+    : receiptsByRole.has(role)
+  );
+  const reviewTeam = managed && !legacyProposal && !editingRevision && !!setup &&
+    ["probing", "preflight_complete"].includes(setup.state);
+  const activationProblem = !setupStopped
+    ? "Wait for setup sessions to finish and resolve any recovery steps."
+    : !allReceipts || setupVerifications.length !== ROLES.length
+    ? "Check all six selected roles in Agents before activating this team."
+    : workflowUnavailable || setup?.project_id !== project.id ||
+        (trip.setup_operation_id && setup.setup_operation_id !== trip.setup_operation_id) ||
+        !/^[a-f0-9]{64}$/.test(setup.proposal_hash ?? "") ||
+        setup.proposal?.workflow_storage !== "application" || !isSetupProposal(setup.proposal)
+    ? "Refresh project setup to review the saved proposal."
+    : "";
   return (
     <section
       className="trip-setup"
@@ -1584,19 +1636,23 @@ export function ProjectSetup({
       )}
       {journal.requests.map(({ action: { key, request, label }, identity }) => (
         <section key={key} className="warning" aria-label={`Saved ${label}`}>
-          <p>LLMRelay saved your {label} request. Refresh to see the latest project settings. To recover this request, send it again with its original details.</p>
+          <p>LLMRelay saved your {label} request. Refresh to see the latest project settings.{" "}
+            {legacyFileAction(request)
+              ? "This earlier file update is available for review only."
+              : "To recover this request, send it again with its original details."}
+          </p>
           <button type="button" disabled={!!busy} onClick={onChanged}>Refresh project setup</button>
           <details>
             <summary>Original request</summary>
             <pre>{JSON.stringify({ operation_id: identity.id, ...request }, null, 2)}</pre>
           </details>
-          <button
+          {!legacyFileAction(request) && <button
             type="button"
             disabled={!!busy}
             onClick={() => void runSetupAction(request, identity)}
           >
             Recover saved {label}
-          </button>
+          </button>}
         </section>
       ))}
       {unverifiedSetupProfiles.length > 0 && (
@@ -1659,9 +1715,11 @@ export function ProjectSetup({
         </section>
       )}
       <div className="setup-summary">
-        <span>
-          Detected: <strong>{detectedKind.replaceAll("_", " ")}</strong>
-        </span>
+        {managed
+          ? workflowUnavailable
+            ? <span className="warning">Refresh setup to check the bundled TRIP version.</span>
+            : <span>LLMRelay uses bundled TRIP <strong>{trip.bundled_version}</strong>. Project skills stay separate.</span>
+          : <span>Detected: <strong>{detectedKind.replaceAll("_", " ")}</strong></span>}
         <span>
           Workflow: <strong>{trip.workflow_id || "not activated"}</strong>
         </span>
@@ -1685,10 +1743,15 @@ export function ProjectSetup({
           </button>
         ))}
       </nav>
-      {(detected.conflicts as string[] | undefined)?.map((item) => (
+      {legacyProposal && !recoveringFiles && setup.state !== "activated" && (
+        <p className="warning">
+          This earlier proposal would change project files. Review Project settings and save a new proposal to continue.
+        </p>
+      )}
+      {!managed && (detected.conflicts as string[] | undefined)?.map((item) => (
         <p className="warning" key={item}>{item}</p>
       ))}
-      {detected.configuration_error && (
+      {!managed && detected.configuration_error && (
         <ErrorNotice error={detected.configuration_error} />
       )}
       {activeStage === "discover" && (
@@ -1756,7 +1819,7 @@ export function ProjectSetup({
           </div>
           <button
             className="primary"
-            disabled={!managerValid || detectedKind === "unknown" || !!busy}
+            disabled={!managerValid || detectedKind === "unknown" || workflowUnavailable || !!busy}
             title={detectedKind === "unknown"
               ? "Discover the existing installation first"
               : undefined}
@@ -2066,8 +2129,7 @@ export function ProjectSetup({
                       it replaces:{" "}
                       {suggestedPolicyLabels.join(", ")}. It leaves the manager,
                       delegated roles and profiles, test coverage,
-                      observability, local-exclude consent, and migration
-                      resolutions unchanged.
+                      {managed ? "and project files" : "observability, local-exclude consent, and migration resolutions"} unchanged.
                     </p>
                     <dl>
                       {discoverySuggestion.project_name !== undefined && (
@@ -2149,9 +2211,10 @@ export function ProjectSetup({
                     <p className="hint">
                       Applying changes only this unsaved browser draft. It runs
                       no command, changes no server state, and saves, approves,
-                      probes, or installs nothing. AGENTS.md remains subject to
-                      preservation checks, explicit save, preflight, and final
-                      installation approval.
+                      probes, or installs nothing.{" "}
+                      {managed
+                        ? "LLMRelay leaves AGENTS.md unchanged."
+                        : "AGENTS.md remains subject to preservation checks, explicit save, preflight, and final installation approval."}
                     </p>
                     {showProposalEditor && (
                       <button
@@ -2209,7 +2272,7 @@ export function ProjectSetup({
                         This creates a new immutable draft. The active
                         configuration, prior sessions, receipts, and approvals
                         remain unchanged until the corrected revision is
-                        separately probed, approved, and applied.
+                        separately checked and activated.
                       </p>
                     )}
                     <h5>Host manager profile</h5>
@@ -2306,8 +2369,9 @@ export function ProjectSetup({
                     <label>
                       Guidance paths{" "}
                       <small>
-                        One contained project-relative path per line; AGENTS.md
-                        is always included.
+                        {managed
+                          ? "Enter one project-relative path per line. LLMRelay includes AGENTS.md if it exists."
+                          : "One contained project-relative path per line. AGENTS.md is always included."}
                       </small>
                       <textarea
                         value={draft.guidance}
@@ -2367,40 +2431,45 @@ export function ProjectSetup({
                       executable, and every command still needs your approval
                       before it runs.
                     </p>
-                    <label>
-                      Exact approved AGENTS.md content<textarea
-                        className="guidance-content"
-                        value={draft.agentsContent}
-                        onChange={(event) =>
-                          setDraft({
-                            ...draft,
-                            agentsContent: event.target.value,
-                          })}
-                      />
-                    </label>
                     {setup.agents_file.error && (
                       <ErrorNotice error={setup.agents_file.error} />
                     )}
-                    <label className="toggle">
-                      <input
-                        type="checkbox"
-                        checked={draft.approveLocalExclude}
-                        onChange={(event) =>
-                          setDraft({
-                            ...draft,
-                            approveLocalExclude: event.target.checked,
-                          })}
-                      />Approve adding exactly{" "}
-                      <code>/.local/trip-explorer/</code>{" "}
-                      to the repository-local Git exclude only if needed
-                    </label>
+                    {managed
+                      ? setup.agents_file.exists && (
+                        <details>
+                          <summary>AGENTS.md · read only</summary>
+                          <pre>{setup.agents_file.content}</pre>
+                        </details>
+                      )
+                      : (
+                        <>
+                          <label>
+                            Exact approved AGENTS.md content<textarea
+                              className="guidance-content"
+                              value={draft.agentsContent}
+                              onChange={(event) =>
+                                setDraft({ ...draft, agentsContent: event.target.value })}
+                            />
+                          </label>
+                          <label className="toggle">
+                            <input
+                              type="checkbox"
+                              checked={draft.approveLocalExclude}
+                              onChange={(event) =>
+                                setDraft({ ...draft, approveLocalExclude: event.target.checked })}
+                            />Approve adding exactly{" "}
+                            <code>/.local/trip-explorer/</code>{" "}
+                            to the repository-local Git exclude only if needed
+                          </label>
+                        </>
+                      )}
                   </>
                 )}
                 {activeStage === "agents" && (
                   <>
                     <h5>Five delegated role profiles</h5>
                     <p className="hint">
-                      The service supports selected Codex and Claude native
+                      The service supports selected Codex, Claude and AGY native
                       profiles only after live preflight. Preserved custom
                       adapters stay visible but cannot be selected when their
                       contract is unsupported.
@@ -2626,7 +2695,7 @@ export function ProjectSetup({
                 )}
               </fieldset>
             )}
-          {activeStage === "agents" && setup.state === "draft" &&
+          {activeStage === "agents" && !legacyProposal && setup.state === "draft" &&
             setup.proposal_hash && (
             <fieldset className="setup-step">
               <legend>Allow paid agent tests</legend>
@@ -2648,7 +2717,7 @@ export function ProjectSetup({
               </button>
             </fieldset>
           )}
-          {activeStage === "agents" && setup.probe_attempt_id &&
+          {activeStage === "agents" && !legacyProposal && setup.probe_attempt_id &&
             ["probing", "preflight_complete"].includes(setup.state) && (
             <fieldset className="setup-step">
               <legend>Run and inspect live probes</legend>
@@ -2691,7 +2760,25 @@ export function ProjectSetup({
                 ))}
             </fieldset>
           )}
-          {activeStage === "review" && allReceipts && setup.proposal_hash &&
+          {reviewTeam && (activeStage === "review" || activeStage === "activate") && (
+            <fieldset className="setup-step">
+              <legend>Activate the team</legend>
+              <p>
+                Use the saved settings for <strong>{project.display_name}</strong>.
+                This leaves project files unchanged. Verify the team for tickets after activation.
+              </p>
+              {activationProblem && <p role="status">{activationProblem}</p>}
+              <button className="primary" disabled={!!busy || !!activationProblem}
+                onClick={() => void adopt()}>
+                Activate team in LLMRelay
+              </button>
+              <TechnicalDetails>
+                <p>Saved proposal {setup.proposal_hash}</p>
+                <pre>{JSON.stringify(setup.proposal, null, 2)}</pre>
+              </TechnicalDetails>
+            </fieldset>
+          )}
+          {activeStage === "review" && !managed && allReceipts && setup.proposal_hash &&
             ["probing", "preflight_complete", "finalized"].includes(
               setup.state,
             ) && (
@@ -2805,7 +2892,7 @@ export function ProjectSetup({
               </TechnicalDetails>
             </fieldset>
           )}
-          {activeStage === "activate" &&
+          {activeStage === "activate" && !managed &&
             setup.state === "install_authorized" && (
             <button
               className="primary"
@@ -2815,8 +2902,11 @@ export function ProjectSetup({
               Apply staged authorized installation
             </button>
           )}
-          {activeStage === "activate" && recoverSetupApply && (
+          {activeStage === "activate" && recoverSetupApply && (!managed || recoveringFiles) && (
             <section className="setup-step">
+              {recoveringFiles && <p className="warning">
+                This earlier installation already started. Recovery may overwrite project files, including local skills.
+              </p>}
               <p className="hint">{recoverSetupApply.reason}</p>
               <button
                 disabled={!recoverSetupApply.enabled || !!busy}
@@ -2881,7 +2971,7 @@ export function ProjectSetup({
           </button>
         </section>
       )}
-      {activeStage === "activate" && trip.readiness !== "ready" &&
+      {activeStage === "activate" && !reviewTeam && trip.readiness !== "ready" &&
         !["install_authorized", "applying", "recovery_required"].includes(
           setup?.state || "",
         ) && (

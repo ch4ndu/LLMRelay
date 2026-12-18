@@ -603,7 +603,7 @@ fn read_tasks(
                 LEFT JOIN workflow_run_bindings b ON b.attempt_id=a.id
                 WHERE a.task_id=t.id AND
                   COALESCE(b.family, CASE WHEN a.workflow_version IN (
-                    ?, 'trip-explorer-0.11.0-llmrelay-1', 'trip-explorer-0.9.0-llmrelay-1', 'trip-v1'
+                    ?, 'trip-explorer-0.12.0-llmrelay-1', 'trip-explorer-0.11.0-llmrelay-1', 'trip-explorer-0.9.0-llmrelay-1', 'trip-v1'
                   ) THEN 'trip' END)=?)",
         );
         filters.extend([crate::trip::WORKFLOW_ID, workflow]);

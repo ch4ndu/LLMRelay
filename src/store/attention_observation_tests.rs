@@ -1710,6 +1710,7 @@ fn stage_b_usage_conflicts_reach_visible_alternates_and_keep_zero_distinct() -> 
         .any(|group| group.key == "single_agent"));
     for (identity, expected) in [
         (crate::trip::WORKFLOW_ID, "trip"),
+        ("trip-explorer-0.12.0-llmrelay-1", "trip"),
         ("trip-explorer-0.11.0-llmrelay-1", "trip"),
         ("trip-explorer-0.9.0-llmrelay-1", "trip"),
         ("trip-v1", "trip"),

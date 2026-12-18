@@ -33,7 +33,10 @@ pub(crate) struct Request {
 // accepted snapshot and older TRIP attempts have no workflow_run_bindings row.
 const CURRENT: &str = "
     SELECT s.manifest_json, p.repository_identity, a.base_revision,
-           b.id, b.manifest_hash, b.manifest_json
+           b.id, b.manifest_hash, b.manifest_json,
+           CASE WHEN a.parent_attempt_id IS NULL AND COALESCE(run.family,'trip')='trip'
+                     AND json_extract(w.policy_json,'$.kind')='activated_project'
+                     AND b.id IS NULL THEN w.policy_json END
     FROM tasks t JOIN projects p ON p.id=t.project_id
     JOIN attempts a ON a.task_id=t.id
     JOIN workspaces w ON w.attempt_id=a.id AND w.repository_identity=p.repository_identity
@@ -83,18 +86,20 @@ pub(crate) fn read(store: &Store, artifacts: &Path, request: Request) -> Result<
         request.snapshot_id,
         request.candidate_hash
     ];
-    let (raw, repository, base, original) = store.lock()?.query_row(CURRENT, args, |row| {
-        let original = match row.get::<_, Option<String>>(3)? {
-            Some(id) => Some((id, row.get::<_, String>(4)?, row.get::<_, String>(5)?)),
-            None => None,
-        };
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            original,
-        ))
-    })?;
+    let (raw, repository, base, original, policy) =
+        store.lock()?.query_row(CURRENT, args, |row| {
+            let original = match row.get::<_, Option<String>>(3)? {
+                Some(id) => Some((id, row.get::<_, String>(4)?, row.get::<_, String>(5)?)),
+                None => None,
+            };
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                original,
+                row.get::<_, Option<String>>(6)?,
+            ))
+        })?;
     let candidate = manifest(
         &request.snapshot_id,
         &raw,
@@ -115,7 +120,11 @@ pub(crate) fn read(store: &Store, artifacts: &Path, request: Request) -> Result<
     } else {
         ensure!(candidate.baseline_snapshot_id.is_none(), "Missing baseline");
         response["baseline"] = json!(base);
-        isolated_changes(&candidate, request.index)?
+        let mut changes = isolated_changes(&candidate, request.index)?;
+        if let Some(policy) = policy.as_deref() {
+            identify_setup_files(&mut changes, policy);
+        }
+        changes
     };
     if request.index.is_some() {
         let change = changes.first().context("No such change")?;
@@ -126,10 +135,40 @@ pub(crate) fn read(store: &Store, artifacts: &Path, request: Request) -> Result<
     }
     // The store lock is released during filesystem and Git reads.
     ensure!(
-        store.lock()?.prepare(CURRENT)?.exists(args)?,
+        store
+            .lock()?
+            .query_row(CURRENT, args, |row| row.get::<_, Option<String>>(6))?
+            == policy,
         "Candidate changed"
     );
     Ok(response)
+}
+
+// Keep every Git difference. Only additions that match the original preparation
+// can be grouped. Reauthorized or inherited guidance may include task edits.
+fn identify_setup_files(changes: &mut [Change<'_>], policy: &str) {
+    let Ok(policy) = crate::trip::validate_materialized_policy(policy) else {
+        return;
+    };
+    let original = [
+        "guidance_reauthorizations",
+        "rework_guidance_sources",
+        "migration_guidance",
+    ]
+    .iter()
+    .all(|key| policy.get(*key).is_none());
+    for change in changes {
+        let Some(expected) = policy["files"].get(change.path).and_then(Value::as_str) else {
+            continue;
+        };
+        let unchanged = original
+            && change.before_mode.is_none()
+            && change.after_mode == Some(0o100644)
+            && change.after.is_some_and(|entry| {
+                entry.kind == "file" && entry.hash.as_deref() == Some(expected)
+            });
+        change.setup = Some(if unchanged { "unchanged" } else { "review" });
+    }
 }
 
 #[derive(Serialize)]
@@ -137,6 +176,8 @@ struct Change<'a> {
     index: usize,
     path: &'a str,
     status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    setup: Option<&'static str>,
     before_mode: Option<u32>,
     after_mode: Option<u32>,
     before_bytes: u64,
@@ -195,6 +236,7 @@ impl<'a> Change<'a> {
             index,
             path,
             status,
+            setup: None,
             before_mode,
             after_mode,
             before_bytes,

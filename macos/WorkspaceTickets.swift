@@ -1,11 +1,12 @@
 import SwiftUI
 
 enum TicketLane: CaseIterable {
-    case ready, running, attention, done
+    case draft, queued, running, attention, done
 
     var title: String {
         switch self {
-        case .ready: return "Ready"
+        case .draft: return "Drafts"
+        case .queued: return "Queued"
         case .running: return "In progress"
         case .attention: return "Needs attention"
         case .done: return "Done"
@@ -14,7 +15,8 @@ enum TicketLane: CaseIterable {
 
     var symbol: String {
         switch self {
-        case .ready: return "circle"
+        case .draft: return "square.and.pencil"
+        case .queued: return "clock"
         case .running: return "play.circle"
         case .attention: return "bell"
         case .done: return "checkmark.circle"
@@ -23,11 +25,18 @@ enum TicketLane: CaseIterable {
 
     var color: Color {
         switch self {
-        case .ready: return .secondary
+        case .draft, .queued: return .secondary
         case .running: return .blue
         case .attention: return .orange
         case .done: return .green
         }
+    }
+}
+
+extension J {
+    func needsTripSetup(in project: J) -> Bool {
+        self["lifecycle"] == "backlog" && self["workflow"]["family"] != "single_agent" &&
+            project["trip"]["readiness"] != "ready"
     }
 }
 
@@ -110,6 +119,7 @@ struct WorkspaceTicket: Identifiable {
         }
         providers.remove("")
         if providers.count > 1 { return "Multiple providers" }
+        if providers.isEmpty && lane == .draft { return "No provider set" }
         return Self.providerName(providers.first)
     }
 
@@ -126,14 +136,14 @@ struct WorkspaceTicket: Identifiable {
         self.task = task
         self.project = project
         self.sessions = sessions
-        (lane, status) = Self.classify(task, action, sessions)
+        (lane, status) = Self.classify(task, project, action, sessions)
         let progress = task["progress"]
         let times = [progress["last_meaningful_at"], progress["waiting_since"],
                      task["active_attempt"]["human_acceptance_at"]] + sessions.map { $0["updated_at"] }
         lastActivity = times.compactMap(\.timestampDate).max()
     }
 
-    private static func classify(_ task: J, _ item: J, _ sessions: [J]) -> (TicketLane, String) {
+    private static func classify(_ task: J, _ project: J, _ item: J, _ sessions: [J]) -> (TicketLane, String) {
         let lifecycle = task["lifecycle"].text
         let phase = task["active_attempt"]["phase"].text
         let attention = task["attention"].text
@@ -159,16 +169,20 @@ struct WorkspaceTicket: Identifiable {
         switch attention {
         case "paused": return (.attention, "Paused")
         case "pause_requested": return (.running, "Pausing")
-        case "queued_capacity": return (.ready, "Waiting for capacity")
-        case "run_next_requested": return (.ready, "Preparing")
+        case "queued_capacity": return (.queued, "Waiting for capacity")
+        case "run_next_requested": return (.queued, "Preparing")
         case "needs_input": return (.attention, "Needs your input")
         case "needs_human_review": return (.attention, "Your review")
         case "needs_review_budget", "needs_recovery", "resume_failed", "restart_parked", "blocked":
             return (.attention, desktopWords(attention).capitalized)
         default: break
         }
-        if lifecycle == "backlog" { return (.ready, "Draft") }
-        if lifecycle == "ready" { return (.ready, "Queued") }
+        if lifecycle == "backlog" {
+            return (.draft, task.needsTripSetup(in: project) ? "Draft · Finish project setup" : "Draft")
+        }
+        if lifecycle == "ready" {
+            return (.queued, project["queue_paused"].flag ? "Queued · Automatic start off" : "Queued")
+        }
         switch stage.isEmpty ? phase : stage {
         case "awaiting_plan_approval": return (.attention, "Approve plan")
         case "awaiting_implementation_authorization": return (.attention, "Allow file changes")

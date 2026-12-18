@@ -158,10 +158,11 @@ private struct DiffAnchor: Identifiable {
 private struct DiffNote: View {
     let path: String
     let anchor: DiffAnchor
-    let submit: (String, Int, Int, String) -> Void
+    let submit: (String, Int, Int, String) -> Bool
     @Environment(\.dismiss) private var dismiss
     @State private var note = ""
     @State private var through = ""
+    @State private var unavailable = false
 
     var body: some View {
         let last = through.isEmpty ? anchor.line : Int(through) ?? 0
@@ -169,19 +170,24 @@ private struct DiffNote: View {
         let body = note.trimmingCharacters(in: .whitespacesAndNewlines)
         VStack(alignment: .leading, spacing: 12) {
             Text("Review comment").font(.headline)
-            Text(verbatim: path).font(.callout.monospaced()).lineLimit(2).truncationMode(.middle)
+            Text(verbatim: path).font(.callout.monospaced()).lineLimit(3).truncationMode(.middle)
+                .textSelection(.enabled).help(path)
             HStack {
                 Text("\(anchor.side.capitalized) · Line \(anchor.line) through")
                 TextField(String(anchor.line), text: $through).frame(width: 70).accessibilityLabel("Last line")
             }
             if !valid { Text("Choose a line from \(anchor.line) to \(anchor.count).").foregroundColor(.orange) }
             TextEditor(text: $note).frame(height: 90).accessibilityLabel("Review comment")
+            if unavailable {
+                Text("Couldn’t add this comment. Copy your text and check that the file is still open for review.")
+                    .foregroundColor(.orange)
+            }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Add comment") {
-                    submit(anchor.side, anchor.line, last, body)
-                    dismiss()
+                    if submit(anchor.side, anchor.line, last, body) { dismiss() }
+                    else { unavailable = true }
                 }.keyboardShortcut(.defaultAction).disabled(!valid || body.isEmpty)
             }
         }.padding(20).frame(width: 400)
@@ -192,7 +198,7 @@ struct DiffViewer: View {
     let path: String
     let before: String
     let after: String
-    let onComment: (String, Int, Int, String) -> Void
+    let onComment: (String, Int, Int, String) -> Bool
     var initialSearch: String = ""
     var canComment: Bool = true
 
@@ -247,7 +253,6 @@ struct DiffViewer: View {
             }
         }
         .sheet(item: $anchor) { DiffNote(path: path, anchor: $0, submit: onComment) }
-        .onChange(of: canComment) { if !$0 { anchor = nil } }
     }
 
     private struct Query: Equatable {
@@ -260,6 +265,7 @@ struct DiffViewer: View {
     private func controls(_ proxy: ScrollViewProxy) -> some View {
         let targets = search.isEmpty ? selection?.changes ?? [] : selection?.matches ?? []
         let position = selected.flatMap { targets.firstIndex(of: $0) }
+        let unit = search.isEmpty ? (targets.count == 1 ? "change" : "changes") : (targets.count == 1 ? "match" : "matches")
         func move(_ delta: Int) {
             guard !targets.isEmpty else { return }
             let current = position ?? (delta > 0 ? -1 : 0)
@@ -280,7 +286,7 @@ struct DiffViewer: View {
                 Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
                     .buttonStyle(.plain).accessibilityLabel("Clear search")
             }
-            Text("\(position.map { String($0 + 1) + " / " } ?? "")\(targets.count) \(search.isEmpty ? "changes" : "matches")")
+            Text("\(position.map { String($0 + 1) + " / " } ?? "")\(targets.count) \(unit)")
                 .foregroundColor(.secondary).font(.caption.monospacedDigit()).fixedSize()
             Group {
                 Button { move(-1) } label: { Image(systemName: "chevron.up") }

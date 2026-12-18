@@ -95,6 +95,7 @@ export interface TripSetupProfile {
   session: "retained" | "fresh";
 }
 export interface TripSetupProposal {
+  workflow_storage?: "application";
   project_name: string;
   host_manager: RoleConfig;
   guidance: string[];
@@ -113,7 +114,7 @@ export interface TripSetupProposal {
     observation_hash: string;
     unresolved_conflicts: string[];
     resolutions: Record<string, string>;
-  };
+  } | null;
 }
 export interface TripSetupSuggestion {
   project_name?: string;
@@ -154,6 +155,8 @@ export type TripReadiness =
   | "invalid"
   | "recovery_required";
 export interface TripProjectState {
+  setup_storage?: "application";
+  bundled_version?: string;
   readiness: TripReadiness;
   reason: string;
   detected_installation: string;

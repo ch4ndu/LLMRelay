@@ -27,7 +27,9 @@ Extract the local package and open **LLMRelay.app**. Add a repository under **Ma
 
 Select a ticket to review saved files, verification and agent activity. **Show on board** highlights that ticket on its **Project board**. Select a timeline row to inspect the matching session, or choose **Sessions** for output, permissions and cmux access. **Decisions** keeps the full approval and recovery controls. Use **Overview** for service details and **Open dashboard** for browser access.
 
-Opening the app leaves the service in its current state. For a new background installation, check the displayed data directory, choose **Install dormant service**, then **Start service**. Login startup and notifications are separate choices. See [background service and menu bar](docs/OPERATIONS.md#background-service-and-menu-bar) for instance selection, stopping the service and cmux pairing.
+LLMRelay includes its own TRIP workflow. You can add a Git project without installing a TRIP skill globally or in the repository. Team setup saves the selected roles in LLMRelay and uses your normal provider CLIs. See [Project setup](docs/PROJECT_SETUP.md) for verification and activation.
+
+Opening the app leaves the service in its current state. For a new background installation, check the displayed data directory, choose **Install service**, then **Start service**. Login startup and notifications are separate choices. See [background service and menu bar](docs/OPERATIONS.md#background-service-and-menu-bar) for instance selection, stopping the service and cmux pairing.
 
 To run the dashboard in the foreground from a terminal instead, use the packaged CLI.
 

@@ -70,7 +70,7 @@ private struct InboxTicket: View {
             Text(verbatim: ticket.project["display_name"].text).fontWeight(.medium)
                 .lineLimit(1).truncationMode(.middle)
             Image(systemName: "chevron.right").font(.caption2)
-            Text(verbatim: String(ticket.id.prefix(8)).uppercased()).font(.caption.monospaced())
+            Text(verbatim: ticket.id).font(.caption.monospaced()).textSelection(.enabled)
                 .foregroundColor(.secondary).help(ticket.id)
             Spacer(minLength: 4)
             Button { open(.board) } label: {
@@ -140,14 +140,26 @@ private struct InboxTicket: View {
     @ViewBuilder private func overview(wide: Bool) -> some View {
         if attention.isEmpty {
             if !context.terminal && !task["progress"]["waiting_reason"].text.isEmpty {
-                Text(verbatim: task["progress"]["waiting_reason"].text).textSelection(.enabled)
+                if context.reviewingResult {
+                    DisclosureGroup("Review details") {
+                        Text(verbatim: task["progress"]["waiting_reason"].text).textSelection(.enabled)
+                    }
+                } else {
+                    Text(verbatim: task["progress"]["waiting_reason"].text).textSelection(.enabled)
+                }
             }
         } else {
             ForEach(attention, id: \.id) { item in
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(verbatim: item["title"].text).fontWeight(.medium)
-                        if !item["reason"].text.isEmpty {
+                        let review = context.reviewingResult && item["action"]["kind"] == "review_result"
+                        Text(verbatim: review ? "Ready for your review" : item["title"].text).fontWeight(.medium)
+                        if review {
+                            Text("Accepting won’t merge changes.").foregroundColor(.secondary)
+                            if !item["reason"].text.isEmpty {
+                                DisclosureGroup("Details") { Text(verbatim: item["reason"].text) }
+                            }
+                        } else if !item["reason"].text.isEmpty {
                             Text(verbatim: item["reason"].text).foregroundColor(.secondary)
                         }
                     }.textSelection(.enabled)
@@ -220,7 +232,7 @@ private struct InboxTicket: View {
         let total = delta ? paths.count : Int(manifest["total_entries"].number ?? Int64(paths.count))
         return VStack(alignment: .leading, spacing: 9) {
             HStack {
-                Text(delta ? "Changes" : "Saved files").font(.headline)
+                Text(delta ? "Changes" : "All saved files").font(.headline)
                 Spacer()
                 if context.exactSnapshot { Text("\(total)").font(.caption).foregroundColor(.secondary) }
             }
@@ -249,7 +261,7 @@ private struct InboxTicket: View {
                     }
                 }.evidenceCard()
                 ViewChanges(context: context)
-                if !delta { Text("The inventory includes unchanged files.").font(.caption).foregroundColor(.secondary) }
+                if !delta { Text("This list includes unchanged files. Choose View changes to see edits.").font(.caption).foregroundColor(.secondary) }
             } else {
                 Text(saved.isNull ? "No candidate snapshot yet." : "The snapshot is incomplete or out of date.")
                     .foregroundColor(.secondary)
@@ -331,7 +343,7 @@ private struct InboxTicket: View {
             let run = selection["latest_run"]
             let current = selection["selected_revision"].number != nil && selection["selected_revision"] == attempt["selected_checks_revision"] &&
                 selection["candidate_hash"] == candidate
-            let passed = current && passedCheck(run, candidate)
+            let passed = context.currentPass(selection)
             let failed = current && run["candidate_hash"] == candidate && run["status"] == "finished" &&
                 run["freshness_state"] == "failed" && (run["exit_code"].number ?? 0) != 0
             let outcome: String

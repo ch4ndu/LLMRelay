@@ -73,7 +73,18 @@ an explicit read, separate from normal state refresh. See
 [restoration and recovery](OPERATIONS.md#stop-and-recover) for batch limits,
 capacity delays and exact recovery-record selection.
 
-LLMRelay hosts the selected standalone TRIP Explorer v0.12.0 package. Its versioned skills, references, and optional helper scripts are copied verbatim from the selected source snapshot. Content hashes pin that snapshot, from upstream commit `a3edbad`. A separately versioned LLMRelay overlay maps role launch, context records, build execution, and integration writes onto the local engine. It does not remove the workflow's independent reviews, human approvals, test policy, ownership boundaries, or manager completion gate.
+LLMRelay bundles TRIP Explorer 0.15.3 from the local source commit
+`01f14352da164d508a10432fbacfd18a49b76a3f`. The source manifest pins the
+templates and optional helpers by content. A separate LLMRelay overlay
+controls role launch, context, build ownership, reviews and approval gates.
+Standalone workflow tools have no authority to launch or approve managed tasks.
+
+The app binds each activated team to the bundled workflow, source and overlay.
+It stores that configuration in the service database and verifies the binding
+again at launch. The global skill used from the CLI can change independently.
+A project-local installation is informational. Team setup reads approved
+project guidance and leaves standalone files alone. Older file-based
+activations and attempt history keep their original identities.
 
 Registering a Git repository creates a project record. Running ordinary tasks additionally requires a compatible, initialized project. The app's host manager remains the engineering owner; the five delegated roles are Explorer, plan reviewer, implementer/fixer, code reviewer, and fresh final verifier. Explorer runs only when the workflow's recorded conditions require it. Existing `final_reviewer` identifiers remain a storage compatibility detail.
 

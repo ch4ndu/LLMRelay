@@ -17,6 +17,12 @@ struct ProjectBoard: View {
         return ticket.matches(query)
     }
 
+    private var boardProject: J {
+        let projects = model.state["projects"].items
+        if model.workspaceProjectID.isEmpty && projects.count == 1 { return projects[0] }
+        return projects.first { $0.id == model.workspaceProjectID } ?? .null
+    }
+
     var body: some View {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         let tickets = model.workspaceTickets.filter { matches($0, query: query) }
@@ -48,8 +54,12 @@ struct ProjectBoard: View {
                             workflow = ""
                             highPriority = false
                         }.controlSize(.small)
+                    } else if tickets.isEmpty {
+                        Text(boardProject["queue_paused"].flag
+                             ? "Choose New ticket to save a draft. Automatic start is off. Change it in Manage tickets."
+                             : "Choose New ticket to save a draft.")
                     } else {
-                        Text("Select a ticket to see its evidence and next action.")
+                        Text("Select a ticket to see what to do next.")
                     }
                     Spacer()
                     Text("Local time")
@@ -72,8 +82,8 @@ struct ProjectBoard: View {
             Text("Project board").font(.title2.bold())
             Spacer()
             Button("Manage tickets") {
-                model.openOverview(.tickets, revision: model.state["revision"].text, project: model.workspaceProjectID)
-            }.help("Edit tickets, view the archive and control project pickup.")
+                model.openOverview(.tickets, revision: model.state["revision"].text, project: boardProject.id)
+            }.help("Edit tickets, view the archive and control automatic starts.")
             Button { model.newTicket() } label: {
                 Label("New ticket", systemImage: "plus")
             }
@@ -166,9 +176,15 @@ struct ProjectBoard: View {
                                 BoardCard(ticket: ticket, selected: selected == ticket.id)
                             }
                             .buttonStyle(.plain)
+                            .contextMenu {
+                                Button("Copy ticket ID") {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(ticket.id, forType: .string)
+                                }
+                            }
                             .id(ticket.id)
                         }
-                        if lane == .ready {
+                        if lane == .draft {
                             Button { model.newTicket() } label: { Label("New ticket", systemImage: "plus") }
                                 .buttonStyle(.plain).foregroundColor(.secondary).padding(.vertical, 8)
                         }
@@ -209,15 +225,14 @@ private struct BoardCard: View {
             HStack(spacing: 6) {
                 ProjectBadge(project: ticket.project)
                 Text(verbatim: ticket.project["display_name"].text).lineLimit(1).truncationMode(.middle)
-                Spacer(minLength: 0)
-                Text(verbatim: String(ticket.id.prefix(4)).uppercased()).font(.caption.monospaced())
             }
             .font(.callout).foregroundColor(.secondary)
+            Text(verbatim: ticket.id).font(.caption.monospaced()).foregroundColor(.secondary)
             Text(verbatim: ticket.task["title"].text)
                 .font(.system(size: 15, weight: .semibold)).lineLimit(3).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 5) {
                 Image(systemName: ticket.statusSymbol)
-                Text(verbatim: ticket.status).lineLimit(2)
+                Text(verbatim: ticket.status).lineLimit(3)
             }
             .font(.callout.weight(.medium)).foregroundColor(tint)
             .padding(ticket.lane == .attention ? 5 : 0)

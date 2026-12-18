@@ -5,15 +5,28 @@ use std::{fs, os::unix::fs::symlink};
 
 #[test]
 fn snapshot_diff_single_agent_uses_frozen_bytes_and_rejects_stale_bindings() -> Result<()> {
-    snapshot_diff(false)
+    snapshot_diff(Fixture::SingleAgent)
 }
 
 #[test]
 fn snapshot_diff_accepted_trip_uses_original_main_checkout_baseline() -> Result<()> {
-    snapshot_diff(true)
+    snapshot_diff(Fixture::Main)
 }
 
-fn snapshot_diff(main: bool) -> Result<()> {
+#[test]
+fn snapshot_diff_trip_distinguishes_prepared_files_from_task_changes() -> Result<()> {
+    snapshot_diff(Fixture::IsolatedTrip)
+}
+
+enum Fixture {
+    Main,
+    SingleAgent,
+    IsolatedTrip,
+}
+
+fn snapshot_diff(fixture: Fixture) -> Result<()> {
+    let main = matches!(fixture, Fixture::Main);
+    let isolated_trip = matches!(fixture, Fixture::IsolatedTrip);
     let (root, app, session, _) = crate::server::web_operation_tests::server_test_application();
     let repo = root.join("repo");
     fs::create_dir_all(repo.join("docs"))?;
@@ -82,6 +95,24 @@ fn snapshot_diff(main: bool) -> Result<()> {
     fs::write(repo.join("empty"), "")?;
     fs::write(repo.join("binary"), b"bad\0data")?;
     fs::File::create(repo.join("large"))?.set_len(TEXT_LIMIT + 1)?;
+    if isolated_trip {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(repo.join("executable"), b"")?;
+        fs::set_permissions(repo.join("executable"), fs::Permissions::from_mode(0o755))?;
+        let hash = hex::encode(Sha256::digest(b""));
+        let profiles = ["manager", "explorer", "plan_reviewer", "implementer", "code_reviewer", "final_verifier"]
+            .map(|role| json!({
+                "role":role,"settings_revision":1,"profile":{},"source":"project_default",
+                "profile_hash":hash,"project_config_revision_id":"config","project_configuration_hash":hash,
+                "adapter":"codex","adapter_hash":hash,"capability_id":role,"capability_key":hash,"capability_proof_hash":hash
+            }));
+        policy = json!({
+            "kind":"activated_project","workflow_id":crate::trip::WORKFLOW_ID,
+            "upstream_source_hash":crate::trip::source_hash(),"overlay_hash":crate::trip::overlay_hash(),
+            "manifest_hash":hash,"task_profiles":profiles,"base_project_configuration_distinct":true,
+            "files":{"empty":hash, "executable":hash, "binary":hash, "link":hash}
+        });
+    }
     let destination = snapshots.join(&id);
     let (mut candidate, _) = capture(&source, &repo, &destination)?;
     if let Some(original) = baseline {
@@ -96,7 +127,7 @@ fn snapshot_diff(main: bool) -> Result<()> {
             params![repo.to_str(), source.identity, source.head],
         )?;
         db.execute("UPDATE attempts SET base_revision=?1,candidate_hash=?2,accepted_snapshot_id=?3 WHERE id='attempt'",
-            params![source.head,hash,id])?;
+            params![source.head,hash,(!isolated_trip).then_some(&id)])?;
         db.execute("INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at)
                     VALUES('attempt','attempt',?1,?2,?3,?3,?4,'ready','now','now')",
             params![source.identity,repo.to_str(),source.head,policy.to_string()])?;
@@ -108,7 +139,7 @@ fn snapshot_diff(main: bool) -> Result<()> {
         &candidate,
         &hash,
     )?;
-    if !main {
+    if matches!(fixture, Fixture::SingleAgent) {
         let db = app.store.lock()?;
         let (definition, definition_hash) =
             crate::workflow::ensure_single_agent_definition(&db, "now")?;
@@ -160,13 +191,16 @@ fn snapshot_diff(main: bool) -> Result<()> {
         }
     );
     let files = list["files"].as_array().context("Expected changed files")?;
-    assert_eq!(files.len(), if main { 6 } else { 5 });
+    assert_eq!(files.len(), if main || isolated_trip { 6 } else { 5 });
     assert!(list.get("content").is_none());
-    let selected = |path: &str| -> Result<Value> {
-        let file = files
+    let change = |path: &str| {
+        files
             .iter()
             .find(|file| file["path"] == path)
-            .context("Missing change")?;
+            .with_context(|| format!("Missing change for {path}"))
+    };
+    let selected = |path: &str| -> Result<Value> {
+        let file = change(path)?;
         let mut request = args.clone();
         request["index"] = file["index"].clone();
         let reply = get(request)?;
@@ -181,6 +215,34 @@ fn snapshot_diff(main: bool) -> Result<()> {
     assert_eq!(selected("empty")?["after"], "");
     assert_eq!(selected("large")?, json!({"kind":"too_large"}));
     assert_eq!(selected("binary")?, json!({"kind":"binary"}));
+    if isolated_trip {
+        assert_eq!(change("empty")?["setup"], "unchanged");
+        for path in ["binary", "executable", "link"] {
+            assert_eq!(change(path)?["setup"], "review");
+        }
+        assert!(change("docs/answer")?["setup"].is_null());
+        for (key, value) in [
+            ("guidance_reauthorizations", json!([{}])),
+            ("workflow_id", json!("unrecognized")),
+        ] {
+            let mut changed = policy.clone();
+            changed[key] = value;
+            app.store.lock()?.execute(
+                "UPDATE workspaces SET policy_json=?1 WHERE id='attempt'",
+                params![changed.to_string()],
+            )?;
+            let comparison = get(args.clone())?;
+            let rows = comparison["files"].as_array().context("Missing changes")?;
+            assert_eq!(rows.len(), files.len());
+            assert!(rows.iter().all(|item| item["setup"] != "unchanged"));
+        }
+        app.store.lock()?.execute(
+            "UPDATE workspaces SET policy_json=?1 WHERE id='attempt'",
+            params![policy.to_string()],
+        )?;
+    } else {
+        assert!(files.iter().all(|item| item["setup"].is_null()));
+    }
     if main {
         assert_eq!(selected("notes")?["before"], "original notes");
     } else {
@@ -198,6 +260,10 @@ fn snapshot_diff(main: bool) -> Result<()> {
         app.store
             .lock()?
             .execute("UPDATE snapshots SET complete=0 WHERE kind='baseline'", [])?;
+    } else if isolated_trip {
+        app.store
+            .lock()?
+            .execute("UPDATE snapshots SET complete=0 WHERE kind='candidate'", [])?;
     } else {
         app.store
             .lock()?

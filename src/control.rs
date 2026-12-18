@@ -2766,12 +2766,29 @@ mod tests {
         assert_eq!(workspace["tasks"][0]["truncated"], false);
         let running = workspace["sessions"].as_array().unwrap();
         assert_eq!(running.len(), 2);
+        assert_eq!(
+            workspace["stop_task_ids"],
+            serde_json::json!([null, "task"])
+        );
         assert!(running
             .iter()
             .any(|session| session["id"] == binding.session_id && session["task_id"] == "task"));
         assert!(running.contains(&serde_json::json!({
             "id":"validation","task_id":null,"role":null,"provider":"codex","readiness":"unknown"
         })));
+        app.store.lock()?.execute_batch(
+            "UPDATE sessions SET status='exited';
+             INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,created_at)
+             VALUES('check-run','attempt','candidate','private-command','[]','/tmp','running','2026-01-03');",
+        )?;
+        let checking = crate::workflow::desktop_workspace(&app.store, "instance", "boot")?;
+        assert_eq!(checking["stop_task_ids"], serde_json::json!(["task"]));
+        assert!(!checking.to_string().contains("private-command"));
+        app.store
+            .lock()?
+            .execute("UPDATE check_runs SET status='finished'", [])?;
+        let idle = crate::workflow::desktop_workspace(&app.store, "instance", "boot")?;
+        assert_eq!(idle["stop_task_ids"], serde_json::json!([]));
         std::fs::remove_dir(&app.paths.socket_dir)?;
         std::fs::remove_dir_all(root)?;
         Ok(())

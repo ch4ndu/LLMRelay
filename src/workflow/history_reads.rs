@@ -321,6 +321,7 @@ pub(crate) fn usage_workflow_family(binding: Option<String>, identity: &str) -> 
         Some(_) => "unknown",
         None => match identity {
             crate::trip::WORKFLOW_ID
+            | "trip-explorer-0.12.0-llmrelay-1"
             | "trip-explorer-0.11.0-llmrelay-1"
             | "trip-explorer-0.9.0-llmrelay-1"
             | "trip-v1" => "trip",

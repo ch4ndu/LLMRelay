@@ -121,6 +121,13 @@ struct DecisionContext {
     }
     var terminal: Bool { task["archived"].flag || ["done", "cancelled"].contains(task["lifecycle"].text) }
     var live: Bool { !terminal && !attempt.id.isEmpty && !["done", "cancelled", "failed"].contains(attempt["status"].text) }
+    var reviewingResult: Bool {
+        guard live, task["lifecycle"] == "awaiting_review" else { return false }
+        if single {
+            return currentRun && !retired && run["probe_admission_id"].isNull && run["stage"] == "awaiting_human"
+        }
+        return phase == "awaiting_human_review" && !actions.contains { $0["kind"] == "migrate_attempt" }
+    }
     var retired: Bool {
         single && [task["workflow"]["preset"], run["preset"]].contains { !$0.isNull && $0 != "single_agent" }
     }
@@ -140,6 +147,11 @@ struct DecisionContext {
     func matching(_ list: String) -> [J] {
         guard !attempt.id.isEmpty else { return [] }
         return state[list].items.filter { $0["attempt_id"] == attempt["id"] && $0.permits("task_id", task["id"]) }
+    }
+
+    func currentPass(_ selection: J) -> Bool {
+        selection["selected_revision"].number != nil && selection["selected_revision"] == attempt["selected_checks_revision"] &&
+            selection["candidate_hash"] == attempt["candidate_hash"] && passedCheck(selection["latest_run"], attempt["candidate_hash"])
     }
 
     var sessions: [J] { matching("active_sessions").filter { $0["task_id"] == task["id"] } }
@@ -502,7 +514,9 @@ private struct TaskDecisions: View {
             content["content_revision"] == attempt["content_revision"] ? content : .null
     }
     private var sections: [String] {
-        ["Controls", "Decision", "Checks", "Saved files", "Reports", "Comments"]
+        context.reviewingResult
+            ? ["Decision", "Checks", "Saved files", "Controls", "Reports", "Comments"]
+            : ["Controls", "Decision", "Checks", "Saved files", "Reports", "Comments"]
     }
 
     var body: some View {
@@ -525,18 +539,12 @@ private struct TaskDecisions: View {
                 }.padding(.horizontal, 16)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        status.id("Controls")
-                        TaskControls(context: context)
-                        if !attempt.id.isEmpty {
-                            questions
-                            if !context.single {
-                                GuidancePanel(context: context)
-                                if instructionConflict { InstructionReview(context: context) }
-                            }
-                        }
+                        status
+                        if !context.reviewingResult { controls.id("Controls") }
                         decisions.id("Decision")
                         checks.id("Checks")
                         Group { CandidateFiles(context: context).id(context.snapshot.id) }.id("Saved files")
+                        if context.reviewingResult { controls.id("Controls") }
                         reportList.id("Reports")
                         TaskComments(context: context).id("Comments")
                     }
@@ -553,17 +561,30 @@ private struct TaskDecisions: View {
         }
     }
 
+    private var controls: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            TaskControls(context: context)
+            if !attempt.id.isEmpty {
+                questions
+                if !context.single {
+                    GuidancePanel(context: context)
+                    if instructionConflict { InstructionReview(context: context) }
+                }
+            }
+        }
+    }
+
     private var status: some View {
         let progress = task["progress"]
         let family = context.single ? "Single agent" : "TRIP"
-        let reviewing = task["lifecycle"] == "awaiting_review" &&
-            ["awaiting_human", "awaiting_human_review"].contains(context.phase)
-        let status = reviewing ? [family, attempt["phase"].words]
+        let status = context.reviewingResult ? [family, "Ready for your review"]
             : [family, task["lifecycle"].words, attempt["phase"].words, attempt["status"].words]
         return VStack(alignment: .leading, spacing: 7) {
             prose(status.filter { !$0.isEmpty }.joined(separator: " · ")).font(.headline)
             if context.terminal {
                 Text("This task is read-only. You can still add a note.")
+            } else if context.reviewingResult && progress["waiting_reason"].filled {
+                DisclosureGroup("Run details") { prose(progress["waiting_reason"].text) }
             } else if progress["waiting_reason"].filled {
                 prose(progress["waiting_reason"].text)
                 let responsible = [progress["responsible"].words, progress["responsible_role"].words]
@@ -1314,8 +1335,18 @@ struct InboxReviewBar: View {
                         Text("This ticket is read-only.")
                         Spacer()
                         Button("Open History") { context.model.navigate(.history) }
+                    } else if context.attempt.id.isEmpty && context.task.needsTripSetup(in: context.project) {
+                        Text("Finish project setup before queuing this draft.")
+                        Spacer()
+                        Button("Open project setup") { context.model.navigate(.projects) }
                     } else if context.attempt.id.isEmpty {
-                        Text("Review the workflow and queue this task in Tickets.")
+                        if context.task["lifecycle"] == "ready" {
+                            Text(context.project["queue_paused"].flag
+                                 ? "Queued. Automatic start is off for this project."
+                                 : "Queued. Eligible tickets can start automatically.")
+                        } else {
+                            Text("Review the draft and check what’s needed to queue it.")
+                        }
                         Spacer()
                         Button("Open Tickets") { context.model.navigate(.tickets) }
                     } else {
@@ -1403,12 +1434,18 @@ private struct TripDecisions: View {
 
     private var fullReview: some View {
         VStack(alignment: .leading, spacing: 16) {
-            if attempt["plan"].filled || ["awaiting_plan_approval", "awaiting_implementation_authorization"].contains(context.phase) {
+            if context.live && migration.isNull && context.phase == "awaiting_human_review" { result }
+            if context.reviewingResult {
+                DisclosureGroup("Plan and review details") {
+                    if attempt["plan"].filled { plan }
+                    reviews
+                    transitions
+                }
+            } else if attempt["plan"].filled || ["awaiting_plan_approval", "awaiting_implementation_authorization"].contains(context.phase) {
                 plan
             }
             if !migration.isNull { migrate }
             if context.live && migration.isNull {
-                if context.phase == "awaiting_human_review" { result }
                 if context.phase == "checks" && required.isEmpty && attempt["candidate_hash"].digest &&
                     attempt["status"] == "needs_input" && task["attention"] == "needs_input" {
                     missingChecks
@@ -1416,11 +1453,15 @@ private struct TripDecisions: View {
                 if let action = context.actions.first(where: { $0["kind"] == "authorize_additional_explorer" }) {
                     explorerApproval(action)
                 }
-                rows(context.controls.filter { $0["kind"] == "transition_proposal" }) { proposal in
-                    transition(proposal)
-                }
+                if !context.reviewingResult { transitions }
             }
-            reviews
+            if !context.reviewingResult { reviews }
+        }
+    }
+
+    private var transitions: some View {
+        rows(context.controls.filter { $0["kind"] == "transition_proposal" }) { proposal in
+            transition(proposal)
         }
     }
 
@@ -1596,8 +1637,10 @@ private struct TripDecisions: View {
 
     private var result: some View {
         panel("Review the result") {
-            Text("Check the reports, saved files and verification results against your criteria. Acceptance completes the task without merging or publishing.")
-            facts("Candidate \(attempt["candidate_hash"].text)\nSnapshot \(attempt["accepted_snapshot_id"].text)\nManager conformance revision \(attempt["manager_conformance_revision"].digits)")
+            Text("Check the saved files and test results below. Accepting finishes this ticket without merging or publishing changes.")
+            DisclosureGroup("Result details") {
+                facts("Candidate \(attempt["candidate_hash"].text)\nSnapshot \(attempt["accepted_snapshot_id"].text)\nManager conformance revision \(attempt["manager_conformance_revision"].digits)")
+            }
             if !canAccept {
                 Text("Acceptance requires the exact saved snapshot, current passing checks, completed work, manager handoff and final approval. Refresh if evidence is missing.")
             }
@@ -1876,7 +1919,7 @@ private struct SingleRun: View {
             reworkButton
         }
         if context.offersRun("accept_result") {
-            Text("Accepting completes the task. Integration is a separate decision.")
+            Text("Accepting finishes this ticket without merging or publishing changes.")
             acceptButton
             if !guidanceValid || !checksComplete {
                 Text("Review the instruction changes and selected checks. Some required evidence is missing.")
@@ -1983,9 +2026,13 @@ private func checkScope(_ check: J, command: String, directory: J) -> String {
 private struct CheckEvidence: View {
     let run: J
     let candidate: J
+    var selectedPass: Bool?
 
     private var status: String {
-        if passedCheck(run, candidate) { return "Passed on this candidate" }
+        if passedCheck(run, candidate) {
+            guard let selectedPass else { return "Passed on this candidate" }
+            return selectedPass ? "Passed · No action needed" : "No current pass"
+        }
         if run["status"] != "finished" { return run["status"].words }
         if let code = run["exit_code"].number, code != 0 { return "Failed · exit \(code)" }
         if run["candidate_hash"] != candidate || run["freshness_state"] != "current" { return "No current pass" }
@@ -2020,7 +2067,7 @@ private struct TripChecks: View {
     var body: some View {
         let selected = context.matching("trip_task_verification")
         let list = context.state["trip_checks"].items.filter { $0["project_id"] == context.project["id"] }
-        let passed = selected.filter { passedCheck($0["latest_run"], context.attempt["candidate_hash"]) }
+        let passed = selected.filter { context.currentPass($0) }
         if selected.isEmpty {
             Text("No selected checks are recorded. TRIP needs a required check to finish verification.")
         } else {
@@ -2074,33 +2121,50 @@ private struct TripCheck: View {
     }
 
     var body: some View {
+        let passed = context.currentPass(selection)
         VStack(alignment: .leading, spacing: 7) {
             prose("\(check["check_key"].text) · \(check["category"].words) · \(selection["required"].flag ? "required" : "optional")").font(.headline)
-            if check["original_text"].filled { prose(check["original_text"].text) }
+            if !selection["latest_run"].isNull {
+                CheckEvidence(run: selection["latest_run"], candidate: context.attempt["candidate_hash"], selectedPass: passed)
+            } else { Text("No run is recorded for this selection.") }
             if let text = checkCommand(command, single: false) {
-                facts("\(text)\nRun in \(command["cwd"].text) · timeout \(check["timeout_seconds"].digits) seconds")
-                DisclosureGroup("Selection and coverage") {
+                let description = "\(text)\nRun in \(command["cwd"].text) · timeout \(check["timeout_seconds"].digits) seconds"
+                if !passed { facts(description) }
+                DisclosureGroup("Command and coverage details") {
+                    if passed { facts(description) }
+                    if check["original_text"].filled { prose(check["original_text"].text) }
                     facts("Check \(selection["check_id"].text) · selection \(selection["selected_revision"].digits)\nCommand hash \(selection["exact_command_hash"].text)\nScope \(selection["scope_hash"].text)\nCandidate \(selection["candidate_hash"].text)")
                     evidence("Relevant inputs", check["relevant_inputs"])
                     evidence("Acceptance rows", check["acceptance_rows"])
                     evidence("Invalidation rules", check["invalidation"])
                 }
-                if !selection["latest_run"].isNull {
-                    CheckEvidence(run: selection["latest_run"], candidate: context.attempt["candidate_hash"])
-                } else { Text("No run is recorded for this selection.") }
-                prose("Permission · " + auth["state"].words)
-                if auth["coverage_explanation"].filled { prose(auth["coverage_explanation"].text) }
-                if auth["inactive_reason"].filled { prose(auth["inactive_reason"].text) }
-                if selection["latest_run"].checkInProgress {
-                    Text("Wait for this check to settle before requesting a new run.")
-                } else if actionable { actions(checkScope(selection, command: text, directory: command["cwd"])) }
-                else if auth["action_state"] != "inactive" && context.live {
-                    Text("The selected command or scope cannot be verified. Refresh before deciding.").foregroundColor(.orange)
+                if passed {
+                    if actionable {
+                        DisclosureGroup("Run this check again") {
+                            facts(description)
+                            permission(text)
+                        }
+                    }
+                } else {
+                    permission(text)
                 }
                 rule
-            } else {
+            } else if !passed {
                 Text("The service did not supply a complete command and folder. Refresh before deciding.")
             }
+        }
+    }
+
+    @ViewBuilder private func permission(_ text: String) -> some View {
+        prose("Permission · " + auth["state"].words)
+        if auth["coverage_explanation"].filled { prose(auth["coverage_explanation"].text) }
+        if auth["inactive_reason"].filled { prose(auth["inactive_reason"].text) }
+        if selection["latest_run"].checkInProgress {
+            Text("Wait for this check to settle before requesting a new run.")
+        } else if actionable {
+            actions(checkScope(selection, command: text, directory: command["cwd"]))
+        } else if auth["action_state"] != "inactive" && context.live {
+            Text("The selected command or scope cannot be verified. Refresh before deciding.").foregroundColor(.orange)
         }
     }
 
@@ -2302,8 +2366,15 @@ private struct GuidancePanel: View {
                 }
                 ForEach(messages, id: \.id) { item in
                     Divider()
-                    prose(item["body"].text)
-                    facts("\(item["state"].words) · \(item["created_at"].localTime) · revision \(item["message_revision"].digits)")
+                    if context.reviewingResult {
+                        DisclosureGroup("Message details · \(item["created_at"].localTime)") {
+                            prose(item["body"].text)
+                            facts("\(item["state"].words) · revision \(item["message_revision"].digits)")
+                        }
+                    } else {
+                        prose(item["body"].text)
+                        facts("\(item["state"].words) · \(item["created_at"].localTime) · revision \(item["message_revision"].digits)")
+                    }
                     if item["state"] == "delivery_unknown" {
                         Text("Delivery is unconfirmed. Inspect the agent’s output before taking further action.")
                         Button("Open Sessions") { context.model.navigate(.sessions) }

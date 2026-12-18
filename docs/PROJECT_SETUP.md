@@ -45,21 +45,22 @@ folder/hook prompts through the provider's normal controls.
 
 ## TRIP setup
 
-The following five stages apply to TRIP:
+Choose **Projects**, open the project and choose TRIP. LLMRelay uses the
+workflow included with this release. No local skill installation is required.
 
 | Stage | What to do |
 | --- | --- |
-| Discover | Inspect existing files, choose and launch the discovery manager, and follow its actual session output. |
-| Project settings | Review suggested guidance, documentation policy, and verification commands. |
-| Agents | Choose delegated role profiles; after saving the proposal, authorize and run the selected profile checks here. |
-| Review changes | Review preservation choices and save the proposal. After profile checks pass, inspect and approve the exact installation files here. |
-| Activate | Apply the authorized installation, then authorize, complete, and publish the separate runtime verification. |
+| Discover | Check the folder and current commit. Choose a manager. Preparing discovery leaves it paused until you start it. |
+| Project settings | Read the existing guidance, then review suggested files, documentation policy and check commands. |
+| Agents | Choose profiles for the five other roles. Check the installed CLIs before starting paid work. |
+| Review | Save the team and review which live checks are needed. Confirm only when ready to use provider allowance. |
+| Activate | Wait for all six roles to pass and the sessions to stop. Activate the saved team in LLMRelay, then verify ordinary task permissions. |
 
 Unsaved edits are retained in this browser for the same project and setup revision, including when you open session output and return or reload the same dashboard address. Saving the proposal or cancelling a correction clears its saved draft; a different setup revision does not inherit stale edits. This browser copy is not a server-side approval.
 
 Stage navigation does not approve anything or mark a check complete. The current server state determines the initial stage and available actions. Corrected configurations and interrupted setup retain their specific recovery and approval steps. Setup and runtime-admission cards rehydrate their cmux notices and controls from the current durable `cmux_surface` projection whenever the dashboard refreshes or reloads. A newer requested control revision is shown as pending before any historical actual-control value, so it never grants newly rendered local input authority. **View output** creates or focuses the selected live session's exact mode-neutral cmux surface in view-only mode; ended sessions show recorded output. **Take keyboard control** sends an explicit revision-bound acquire request to that same authenticated surface. Neither action starts another provider, resumes the setup workflow, or resumes a native conversation.
 
-After activation, **Setup verification history** retains installation evidence. It is separate from ordinary runtime permission. **Selected runtime verification** names the roles covered by the selected verification group; its proof count is not an overall project readiness count. A one-role correction does not erase proofs for other roles. Task **Agent settings** shows the current requested role configuration and its exact runtime evidence.
+After activation, **Setup verification history** retains setup evidence. It is separate from ordinary runtime permission. **Selected runtime verification** names the roles covered by the selected verification group; its proof count is not an overall project readiness count. A one-role correction does not erase proofs for other roles. Task **Agent settings** shows the current requested role configuration and its exact runtime evidence.
 
 Probe launch and resume controls explain when an active reader or Implementer in the same attempt must stop first. Sessions in another attempt do not create this UI hold. The service still checks authority and process state at dispatch. **View recorded output** on a stopped session reads retained output and never restarts it; a historical cmux failure cannot replace that output after refresh.
 
@@ -88,16 +89,27 @@ After **Stop discovery manager** has positively confirmed exit, **Restart discov
 
 Keep the LLMRelay executable and its data directory outside the repository being initialized. Setup isolates its empty fixture from the target repository and its Git common directory; a development executable built inside that same target cannot also remain accessible to the isolated agent. If this layout is detected, setup explains which location needs to move before launching a probe. Other repositories can still be initialized from a development build when their paths do not overlap.
 
-1. Review the detected TRIP installation and project guidance. A new project needs initialization; an existing installation may need adoption, conflict resolution, or a reviewed upgrade. Existing customized files and alternate skill roots are preserved.
+1. Review the detected standalone version and the bundled version. Existing
+   standalone files remain in place. Review any suggested role choices before
+   using them. The app checks models and permissions independently.
+
 2. Review the discovery manager’s suggested guidance and check commands. **Apply suggestions to draft** copies those policy fields into the editable form; it does not save or approve them. Choose the project test policy and each delegated profile explicitly. Existing draft edits change only when you apply a suggestion or edit the fields yourself. Unsupported adapters remain visible with their reason; the app does not silently substitute another model or provider.
 3. Review and authorize the required live profile probes. Setup shows the exact profiles and expected fresh-session cost before spending CLI allowance. Discovery and probes run in a private empty fixture with narrowly scoped authority; they do not grant ordinary task execution in the target repository.
-4. In **Review the files setup will write**, choose **Prepare final file preview** after the probe sessions exit. Compare each destination file’s **Before** and **After** content, then choose **Approve installation**. Preparing the preview does not change files or approve installation. Approval binds the displayed content and current destination files; changed files require a new preview. Hashes remain under **Technical details**. Approval to run probes and approval to install files are separate decisions.
-5. In **Activate**, choose **Apply staged authorized installation** to write the approved files. Adopting a compatible existing installation records it without writing those files. Installation validation and ordinary runtime readiness are separate. An interrupted or conflicting installation remains blocked with recovery details; it is never treated as a completed setup.
+4. Check the saved roles and guidance. A changed project or proposal needs
+   another review. LLMRelay never edits or creates `AGENTS.md` in this flow.
+5. Choose **Activate team in LLMRelay**. Activation records settings and
+   check results in LLMRelay’s database. It leaves the checkout and Git
+   exclusions unchanged.
+
 6. Prepare the missing ordinary runtime capability checks from Project Setup or Role Settings. Review their exact profiles, scope, and fresh-call count, explicitly authorize them, and launch the selected checks. They run in app-owned empty worktrees. Observe their output and any trust or permission requests in Workspace, then explicitly publish valid evidence. Setup probe receipts cannot substitute for these checks because the effective security policies differ. Tasks remain pending until their required current profiles have valid runtime evidence.
 
 Retained runtime checks first exit after observing their bounded commands, then resume once to report from the same native conversation. The fresh final-verifier check does not resume. If a reporting invocation exits without an accepted report, the check becomes failed once the service confirms that its processes have exited. Use **Prepare corrected runtime verification** after addressing the failure; this creates an explicitly authorized fresh scope. It does not replay the old observations or turn the failed check into a pass. Accepted evidence still requires a separate publication action.
 
-The canonical app-created paths are `.agents/skills/` for skills and `.agents/trip-explorer/` for project configuration, adapters, preflight, manifest, and base resources. Optional Python helpers are retained for upstream compatibility; the installed LLMRelay application does not require Python. Upgrades are explicit and compare the previous base, active project contents, and selected new base. The app does not automatically fetch or activate changes from the source checkout.
+On a Mac using the global standalone skill, keep the global installation in
+`~/.codex/skills/trip-explorer-workflow`. The global runner may still read
+project preferences in `.agents/trip-explorer/config.json`. That file alone
+does not indicate a local installation. LLMRelay can also work on a machine
+with no standalone TRIP installation.
 
 Install and sign in to each provider through its normal CLI before use. New projects start with their queue paused. LLMRelay sets `DISABLE_AUTOUPDATER=1` and `DISABLE_UPDATES=1` in each managed Claude child and its app-owned settings, including Claude version discovery: the first suppresses background updates and the second also blocks manual update/install paths in that process. This is process-scoped; user/global Claude sessions and manual CLI maintenance remain unchanged. See Claude Code’s [disable-auto-updates setup](https://code.claude.com/docs/en/setup#disable-auto-updates) and [environment-variable reference](https://code.claude.com/docs/en/env-vars). Adding a repository does not grant native provider trust: when a launched CLI asks about the folder or new or changed hooks, one operator chooses **Take keyboard control** in that exact project session, verifies the displayed folder/worktree, manually trusts only the intended scope, and reviews the generated hooks when the native prompt provides them. Answer in the same persistent cmux surface, then press **Ctrl-]** to detach and release control. Trust decisions belong to that CLI; a different worktree or changed hooks may require another prompt. LLMRelay does not automatically accept trust or retry setup for newly added projects. Completing manual setup does not establish runtime qualification. For Claude 2.1.325 qualification, the manager records a project-local ignored operator checklist correlating independent review of the exact inline hook definitions and runner, native folder/settings-source/trust evidence, and authenticated writer hook delivery for the same exact version, settings and launch; folder trust alone does not qualify that version.
 
@@ -105,17 +117,12 @@ See [provider compatibility and permissions](SECURITY.md) for supported Codex ac
 
 Provider profiles remain `Unverified` until matching local preflight succeeds. An imported upstream preflight document is validated as installation data, but cannot by itself prove the local executable and application sandbox behavior. Changing a profile creates a pending configuration revision and requires matching evidence before that profile can run. Failed or declined probes preserve the setup draft and do not activate the project.
 
-A valid standalone 0.12.0 installation still needs explicit application adoption,
-including when its manifest contains older LLMRelay metadata. Adoption leaves its
-files unchanged and records the active application binding in the database.
-Unknown configuration fields, unused profiles and adapters survive reviewed
-proposals. Choose individual regular guidance files; directories are rejected
-before installation. Setup evidence from an older workflow, source, overlay or
-prompt identity cannot qualify the current workflow. The human-input guidance
-changes the embedded TRIP overlay and Single agent prompt identities. Existing
-project activation or profile evidence may therefore require setup review and
-fresh matching checks. Standalone TRIP CLI preflight does not refresh the app’s
-evidence or authorize an unqualified provider mode.
+Standalone checks cannot qualify a provider for LLMRelay. The app binds a team
+to the bundled workflow, source and transport rules. When those change, open
+**Projects**, review the team and run the required checks again. A project
+using an older app release can keep its history. A local skill upgrade alone
+never updates the app. Choose individual regular files as guidance, outside
+standalone skill directories.
 
 Project activation can proceed with older attempts only after their processes
 are positively quiescent and pending review, recovery, permission, control and
@@ -359,7 +366,16 @@ admission and its own cleanup remain separate.
 
 ## Existing workflow files
 
-The setup page lists detected workflow locations and asks how to preserve the original content. Both supported resolution values currently install the pinned workflow at the canonical `.agents` paths and preserve originals of destination files that change. They do not automatically merge custom instructions. Preserved files are written under `.agents/trip-explorer/preserved/<setup-id>/`, retaining their original relative paths. Selecting a resolution changes the proposal only; file writes require the later exact installation approval and apply action.
+Project inspection reports standalone files as information. A newer, older,
+customized or incomplete installation needs no replacement. Only the project
+guidance you review is carried into an isolated task. LLMRelay keeps the
+workflow, role settings and evidence separate from the repository.
+
+For an old, unfinished setup, review the status before starting over. An old
+file installation that already began can require explicit recovery. LLMRelay
+checks the original authorization and file identities before replaying writes.
+It refuses to write a workflow prepared by a different bundle or to replace
+a newer standalone release. Preserve the original files if recovery is blocked.
 
 ## Capability checks and setup recovery
 
@@ -371,7 +387,7 @@ On a first Codex launch, open the session output to review the native folder and
 
 If a setup or runtime probe reports unresolved process ownership, its project setup view provides **Verify quiescence and reconcile**. Enter a short recovery note and let the service check the recorded operating-system process identities. The note cannot override a live or unknown process. Successful reconciliation refreshes the view and leaves the old credential revoked; a separate eligible resume receives a new credential bound to that exact invocation and its current setup or runtime authority. Use **Resume the stopped session** for setup or **Resume the verification** for runtime verification. A stale profile, consumed permission, superseded admission, or fresh-only final verifier cannot be resumed through recovery.
 
-After installation, ordinary runtime checks establish evidence for the policy used by task roles. Preparing the scope or editing a setting launches no agent. Human authorization, launching a check, and publishing its evidence are separate actions. Publication is bound to the exact current profile, configuration, adapter, native session, and observed policy. Only selected installed providers are required. A changed executable or proof may require fresh evidence and explicit task-profile reactivation; historical evidence stays available for diagnosis.
+After activation, ordinary runtime checks establish evidence for the policy used by task roles. Preparing the scope or editing a setting launches no agent. Human authorization, launching a check, and publishing its evidence are separate actions. Publication is bound to the exact current profile, configuration, adapter, native session, and observed policy. Only selected installed providers are required. A changed executable or proof may require fresh evidence and explicit task-profile reactivation; historical evidence stays available for diagnosis.
 
 When more than one runtime verification group exists, use **Runtime verification group** to return to earlier authorized checks. A correction for one role does not hide the remaining roles in an earlier group or authorize another launch.
 
@@ -485,14 +501,12 @@ refreshed task; a failed reservation stays in the task's history.
 
 ### Uncommitted setup changes
 
-A task workspace always starts from the project's registered commit, then
-receives the activated workflow files and approved guidance from the project
-folder. If setup ran again, or a guidance file was edited, without the change
-being committed, the committed copy can match neither the activated bytes nor
-the original that the installation approved for replacement. LLMRelay checks
-for this before **Queue task**, when a task is created as Ready, and again when
-a Ready task is picked up. The check names the affected files and stops there;
-it never overwrites them. To continue, commit or restore the listed changes,
+An isolated task starts from the project's registered commit. New app-managed
+teams add only the project guidance you chose. Old file-based activations may
+also have workflow files to check. A change in the working folder can conflict
+with the copy in Git. LLMRelay checks before **Queue task**, when a task is
+created as Ready, and again when it is picked up. It names the affected files
+and leaves them alone. Review and commit or restore the intended changes,
 then choose **Validate and relink** in Project settings. The same check reports
 a project folder that has moved past the registered commit.
 

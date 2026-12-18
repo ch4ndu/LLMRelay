@@ -1,5 +1,43 @@
 import SwiftUI
 
+@MainActor
+private struct UnsavedForm<Value: Equatable>: ViewModifier {
+    let model: DesktopModel
+    let name: String
+    let value: Value
+    @State var original: Value
+    @State private var id = UUID()
+
+    func body(content: Content) -> some View {
+        let dirty = value != original
+        content
+            .onAppear { model.trackEdits(id, name: name, dirty: dirty) }
+            .onChange(of: dirty) { model.trackEdits(id, name: name, dirty: $0) }
+            .onDisappear { model.trackEdits(id, name: name, dirty: false) }
+    }
+}
+
+extension View {
+    @MainActor
+    func protectEdits(_ model: DesktopModel, name: String, when dirty: Bool) -> some View {
+        modifier(UnsavedForm(model: model, name: name, value: dirty, original: false))
+    }
+
+    @MainActor
+    func protectEdits<Value: Equatable>(_ model: DesktopModel, name: String, value: Value) -> some View {
+        modifier(UnsavedForm(model: model, name: name, value: value, original: value))
+    }
+}
+
+extension DesktopModel {
+    func guardedSelection<Value: Equatable>(_ selection: Binding<Value>) -> Binding<Value> {
+        Binding(get: { selection.wrappedValue }, set: { value in
+            guard value != selection.wrappedValue, self.canDiscardEdits() else { return }
+            selection.wrappedValue = value
+        })
+    }
+}
+
 private extension DesktopPage {
     var symbol: String {
         switch self {
@@ -44,7 +82,7 @@ struct DesktopShell: View {
                     Divider()
                 }
                 if let status = workspace.status, status.needsUpdate && status.observed == .running {
-                    notice("This app and the installed service differ. When work is idle, choose Stop service and drain work in the LLMRelay menu, then Update service.")
+                    notice("This app and the installed service differ. When work is idle, choose Stop service in the LLMRelay menu, then Update service.")
                 }
                 if model.readOnly && model.hasDraft {
                     HStack {
@@ -52,7 +90,7 @@ struct DesktopShell: View {
                             ? "This draft belongs to a previous service session. It cannot be submitted here."
                             : "Your draft is read-only until the workspace refreshes.")
                         Spacer()
-                        Button("Discard draft…") { model.reviewDiscard() }
+                        Button("Discard unsaved work…") { model.reviewDiscard() }
                     }.padding(10)
                     Divider()
                 }
@@ -72,10 +110,11 @@ struct DesktopShell: View {
                     }
                     content.frame(maxWidth: .infinity, maxHeight: .infinity)
                 }.background(Color(nsColor: .windowBackgroundColor))
-                .disabled(model.busy || model.readOnly)
+                .disabled(model.busy || model.readOnly || workspace.status?.observed == .draining)
             }
             .frame(minWidth: 750, maxWidth: .infinity, maxHeight: .infinity)
         }
+        .disabled(workspace.shutdown != nil)
         .onAppear { applyAppearance() }
         .onChange(of: appearance) { _ in applyAppearance() }
         .sheet(item: Binding(get: { model.confirmation }, set: { if $0 == nil { model.cancelConfirmation() } })) { review in
@@ -106,7 +145,7 @@ struct DesktopShell: View {
                 Spacer()
                 Button { model.newTicket() } label: { Image(systemName: "plus") }
                     .buttonStyle(.plain).help("New ticket").accessibilityLabel("New ticket")
-                    .disabled(model.state.isNull || model.hasDraft || model.state["projects"].items.isEmpty)
+                    .disabled(model.state.isNull || model.ticketHasEdits || !model.promotion.isNull || model.state["projects"].items.isEmpty)
             }.padding(.horizontal, 18).frame(height: 62)
             ScrollView {
                 VStack(alignment: .leading, spacing: 3) {
@@ -118,7 +157,17 @@ struct DesktopShell: View {
                     if !model.state["projects"].items.isEmpty {
                         projectFilter(nil)
                         ForEach(model.state["projects"].items, id: \.id) { project in
-                            projectFilter(project)
+                            HStack(spacing: 2) {
+                                projectFilter(project)
+                                Button {
+                                    model.openOverview(.projects, revision: model.state["revision"].text, project: project.id)
+                                } label: {
+                                    Image(systemName: "gearshape").frame(width: 24, height: 28)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Project settings for \(project["display_name"].text)")
+                                .help("Project settings · \(project["repository_path"].text)")
+                            }
                         }
                     }
                     destination(.projects)
@@ -130,7 +179,7 @@ struct DesktopShell: View {
             }
             Divider()
             HStack(spacing: 8) {
-                if workspace.starting || model.busy || (model.refreshing && model.state.isNull) {
+                if workspace.starting || workspace.installing || workspace.shutdown != nil || model.busy || (model.refreshing && model.state.isNull) {
                     ProgressView().controlSize(.small)
                 } else {
                     Circle().fill(statusColor).frame(width: 8, height: 8)
@@ -152,7 +201,7 @@ struct DesktopShell: View {
 
     private var serviceLabel: String {
         if model.busy { return "Working…" }
-        if workspace.status?.observed == .running { return "Service running" }
+        if workspace.shutdown == nil && workspace.status?.observed == .running { return "Service running" }
         return workspace.serviceLabel
     }
 
@@ -174,6 +223,8 @@ struct DesktopShell: View {
             }.pickerStyle(.segmented)
             Divider()
             Label(serviceLabel, systemImage: "server.rack")
+            Text("Closing the window leaves the service running. Quit LLMRelay to stop it.")
+                .font(.callout).foregroundColor(.secondary)
             Text(verbatim: workspace.path).font(.caption).textSelection(.enabled).foregroundColor(.secondary)
             Button("Open dashboard") { settings = false; send(.dashboard) }
                 .disabled(workspace.status?.online != true || workspace.busy)
@@ -249,13 +300,13 @@ struct DesktopShell: View {
         HStack(spacing: 12) {
             Text(model.page.label).font(.title2.bold())
             Spacer(minLength: 4)
-            Picker("Project", selection: $model.projectID) {
+            Picker("Project", selection: model.guardedSelection($model.projectID)) {
                 Text("All projects").tag("")
                 ForEach(model.state["projects"].items, id: \.id) { project in
                     Text(verbatim: project["display_name"].text).tag(project.id)
                 }
             }.frame(maxWidth: 300)
-            Picker("Task", selection: $model.taskID) {
+            Picker("Task", selection: model.projectID.isEmpty ? model.guardedSelection($model.taskID) : $model.taskID) {
                 Text("No task selected").tag("")
                 ForEach(model.state["tasks"].items.filter {
                     model.projectID.isEmpty || $0["project_id"].text == model.projectID
@@ -269,7 +320,8 @@ struct DesktopShell: View {
     }
 
     @ViewBuilder private var content: some View {
-        switch model.page {
+        // Keep the ticket editor mounted during the provider setup detour.
+        switch model.page == .providers && model.ticketHasEdits ? .tickets : model.page {
         case .inbox: Inbox(model: model)
         case .board: ProjectBoard(model: model)
         case .overview: WorkspaceView(model: workspace, desktop: model, send: send)
@@ -364,11 +416,12 @@ struct DesktopShell: View {
     private func confirmation(_ review: DesktopConfirmation) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             Text(verbatim: review.title).font(.title2.bold())
-            Text(verbatim: workspace.path).font(.caption).foregroundColor(.secondary).textSelection(.enabled)
             ScrollView {
                 Text(verbatim: review.detail).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }.frame(maxHeight: 330)
+            Text(verbatim: "Service data folder · " + workspace.path)
+                .font(.caption).foregroundColor(.secondary).textSelection(.enabled)
             HStack {
                 Spacer()
                 Button("Cancel") { model.cancelConfirmation() }.keyboardShortcut(.cancelAction)

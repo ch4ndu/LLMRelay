@@ -29,7 +29,7 @@ struct Inbox: View {
                                     InboxNotice(model: model, item: item, revision: revision)
                                 }
                             }
-                            ForEach([TicketLane.attention, .running, .ready, .done], id: \.self) { lane in
+                            ForEach([TicketLane.attention, .running, .queued, .draft, .done], id: \.self) { lane in
                                 let rows = tickets.filter { $0.lane == lane }
                                 if !rows.isEmpty {
                                     groupTitle(lane == .running ? "Running" : lane.title, rows.count)
@@ -151,7 +151,7 @@ private struct InboxRow: View {
                 .font(.system(size: 14, weight: .semibold)).lineLimit(2).multilineTextAlignment(.leading)
             HStack(spacing: 5) {
                 Image(systemName: row.statusSymbol)
-                Text(verbatim: row.status).lineLimit(1)
+                Text(verbatim: row.status).lineLimit(2)
             }
             .font(.callout.weight(.medium)).foregroundColor(row.statusColor)
         }

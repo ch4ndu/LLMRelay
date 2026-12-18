@@ -93,6 +93,10 @@ private final class ChangesWindow: NSObject, NSWindowDelegate {
         controller.window.makeKeyAndOrderFront(nil)
     }
 
+    static func close(_ target: ChangeTarget) {
+        open[target.key]?.window.close()
+    }
+
     private init(model: DesktopModel, target: ChangeTarget) {
         key = target.key
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 790),
@@ -117,6 +121,31 @@ private final class ChangesWindow: NSObject, NSWindowDelegate {
     }
 }
 
+private struct ChangeFilter: Equatable {
+    var path = ""
+    var search = ""
+    var includeSetup = false
+
+    func candidates(_ files: [J]) -> [J] {
+        files.filter {
+            (includeSetup || !$0.unchangedSetup) &&
+                (path.isEmpty || $0["path"].text.localizedCaseInsensitiveContains(path))
+        }
+    }
+
+    func visible(_ files: [J], result: ChangeSearch?) -> [J] {
+        if search.isEmpty { return candidates(files) }
+        guard let result, result.filter == self else { return [] }
+        return candidates(files).filter { result.indices.contains($0.indexForDiff) }
+    }
+}
+
+private struct ChangeSearch {
+    let filter: ChangeFilter
+    var indices = Set<Int64>()
+    var skipped = 0
+}
+
 @MainActor
 private struct ChangesView: View {
     @ObservedObject var model: DesktopModel
@@ -127,17 +156,28 @@ private struct ChangesView: View {
     @State private var error = ""
     @State private var retry = 0
     @State private var showFiles = true
+    @State private var showDetails = false
     @State private var showNotes = false
-    @State private var filter = ""
+    @State private var filter = ChangeFilter()
     @State private var query = ""
-    @State private var activeSearch = ""
-    @State private var searching = false
-    @State private var matches = Set<Int64>()
-    @State private var skipped = 0
+    @State private var result: ChangeSearch?
 
     private var notes: [ReviewNote] { model.reviewNotes[target.key] ?? [] }
     private var files: [J] { listing["files"].items }
-    private var file: J { files.first { $0["index"].number == selected } ?? .null }
+    private var setupCount: Int { files.filter(\.unchangedSetup).count }
+    private var searching: Bool { !filter.search.isEmpty && result?.filter != filter }
+    private var visible: [J] { filter.visible(files, result: result) }
+    private var file: J {
+        let rows = visible
+        return rows.first { $0["index"].number == selected } ?? rows.first ?? .null
+    }
+    private var summary: String {
+        guard !listing.isNull else { return error.isEmpty ? "Comparing files…" : "Comparison unavailable" }
+        let count = files.count - setupCount
+        if setupCount == 0 { return count == 1 ? "1 changed file" : "\(count) changed files" }
+        let edits = count == 1 ? "1 task change" : "\(count) task changes"
+        return edits + " · " + (setupCount == 1 ? "1 unchanged setup file" : "\(setupCount) unchanged setup files")
+    }
     private var canComment: Bool {
         guard model.confirmation == nil, !model.busy, model.pending == nil,
               let task = model.state["tasks"].items.first(where: { $0["id"] == target.request["task_id"] }),
@@ -153,17 +193,16 @@ private struct ChangesView: View {
                 HStack {
                     Button { showFiles.toggle() } label: { Image(systemName: "sidebar.left") }
                         .help("Show or hide changed files").accessibilityLabel("Toggle files")
-                    Text("\(files.count) changed files").font(.headline)
-                    if !listing.isNull {
-                        Text(verbatim: "\(target.main ? "Starting snapshot" : "Base commit") \(listing["baseline"].text.prefix(10))  →  Result \(target.request["candidate_hash"].text.prefix(10))")
-                            .font(.callout.monospaced()).foregroundColor(.secondary).textSelection(.enabled)
-                    }
+                    Text(summary).font(.headline)
+                    Button { showDetails.toggle() } label: { Image(systemName: "questionmark.circle") }
+                        .buttonStyle(.plain).accessibilityLabel("About this comparison")
+                        .popover(isPresented: $showDetails) { comparisonDetails }
                     Spacer()
                     if canComment || !notes.isEmpty {
                         Button("Comments (\(notes.count))") { showNotes.toggle() }.popover(isPresented: $showNotes) {
                             ReviewNotes(model: model, key: target.key)
                                 .padding(16).frame(width: 420)
-                        }
+                        }.disabled(notes.isEmpty && (file.isNull || content["file"] != file))
                     } else {
                         Text("Read only").foregroundColor(.secondary)
                     }
@@ -175,40 +214,63 @@ private struct ChangesView: View {
                 }
             }
             .task(id: retry) { await loadList() }
-            .task(id: selected) { await loadFile() }
-            .task(id: activeSearch) { await search() }
+            .task(id: file["index"].number) { await loadFile() }
+            .task(id: filter) { await search(filter) }
         } else {
             Text("This result is no longer current. Reopen View changes from the ticket to review the latest version.")
                 .padding().frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
+    private var comparisonDetails: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if listing.isNull {
+                Text(error.isEmpty ? "Checking the saved result…" : "We couldn’t verify the saved comparison. The number of changes is unknown.")
+            } else {
+                Text("Search looks inside the files that match your filters.")
+                if setupCount > 0 {
+                    Text("Unchanged setup files already existed when work started. Include them to see the full Git comparison.")
+                }
+                Text(verbatim: "\(target.main ? "Starting snapshot" : "Base commit") \(listing["baseline"].text)\nResult \(target.request["candidate_hash"].text)")
+                    .font(.caption.monospaced()).foregroundColor(.secondary).textSelection(.enabled)
+            }
+        }.padding(14).frame(width: 320)
+    }
+
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 8) {
-            TextField("Filter paths", text: $filter)
-            HStack {
-                TextField("Find across files", text: $query)
-                    .onSubmit { activeSearch = query }
-                Button { activeSearch = query } label: { Image(systemName: "magnifyingglass") }
-                    .accessibilityLabel("Search all changed files").disabled(query.isEmpty || listing.isNull)
+            if setupCount > 0 {
+                Toggle("Include unchanged setup files", isOn: $filter.includeSetup)
+                    .help("These files were present when work started. Include them to see the full Git comparison.")
             }
-            if !activeSearch.isEmpty {
+            TextField("Filter paths", text: $filter.path)
+            HStack {
+                TextField("Find in listed files", text: $query)
+                    .onSubmit { filter.search = query }
+                    .onChange(of: query) { if $0 != filter.search { filter.search = "" } }
+                Button { filter.search = query } label: { Image(systemName: "magnifyingglass") }
+                    .accessibilityLabel("Search listed files").disabled(query.isEmpty)
+            }.disabled(listing.isNull)
+            if !filter.search.isEmpty {
                 HStack {
-                    Text(searching ? "Searching…" : "\(matches.count) files matched · \(skipped) skipped")
+                    Text(searching ? "Searching…" : "\(visible.count) matched · \(result?.skipped ?? 0) skipped")
                     Spacer()
-                    Button("Clear") { activeSearch = ""; query = "" }
+                    Button("Clear") { filter.search = ""; query = "" }
                 }.font(.caption)
             }
-            let visible = files.filter {
-                (filter.isEmpty || $0["path"].text.localizedCaseInsensitiveContains(filter)) &&
-                    (activeSearch.isEmpty || matches.contains($0["index"].number ?? -1))
-            }
-            List(visible, id: \.indexForDiff, selection: $selected) { item in
+            List(visible, id: \.indexForDiff, selection: Binding(get: { file["index"].number }, set: { selected = $0 })) { item in
                 HStack {
                     let status = item["status"].text
                     Text(status == "added" ? "A" : status == "deleted" ? "D" : "M")
                         .font(.callout.monospaced().bold()).foregroundColor(.secondary).help(status.capitalized)
-                    Text(verbatim: item["path"].text).lineLimit(2).truncationMode(.middle)
+                    VStack(alignment: .leading) {
+                        Text(verbatim: item["path"].text).lineLimit(2).truncationMode(.middle)
+                        if item.unchangedSetup {
+                            Text("Unchanged setup file").font(.caption).foregroundColor(.secondary)
+                        } else if item["setup"] == "review" {
+                            Text("Review setup file").font(.caption).foregroundColor(.orange)
+                        }
+                    }
                 }.help(item["path"].text).tag(item.indexForDiff)
             }.listStyle(.sidebar)
         }.padding(10)
@@ -218,14 +280,43 @@ private struct ChangesView: View {
         if !error.isEmpty {
             VStack {
                 Text(verbatim: error)
-                Button("Reload comparison") { selected = nil; activeSearch = ""; listing = .null; retry += 1 }
+                HStack {
+                    Button("Reload comparison") {
+                        selected = nil
+                        result = nil
+                        filter = ChangeFilter()
+                        query = ""
+                        listing = .null
+                        retry += 1
+                    }
+                    Button("Back to saved files") {
+                        let taskID = target.request["task_id"].text
+                        if model.taskID != taskID || ![.inbox, .decisions].contains(model.page) {
+                            let archived = model.state["tasks"].items.first { $0.id == taskID }?["archived"].flag == true
+                            model.openOverview(archived ? .decisions : .inbox, revision: model.state["revision"].text,
+                                               project: target.key[2], task: taskID)
+                        }
+                        if model.taskID == taskID && [.inbox, .decisions].contains(model.page) { ChangesWindow.close(target) }
+                    }.disabled(model.busy || model.confirmation != nil)
+                }
             }.padding()
         } else if listing.isNull {
             ProgressView("Comparing saved files…")
         } else if files.isEmpty {
             Text("No changes from the starting version.")
+        } else if searching {
+            ProgressView("Searching listed files…")
         } else if file.isNull {
-            Text("Choose a changed file.")
+            VStack {
+                if setupCount == files.count && !filter.includeSetup {
+                    Text("Only unchanged setup files differ from the base commit.")
+                    Button("Show setup files") { filter.includeSetup = true }
+                } else {
+                    Text((result?.skipped ?? 0) > 0 && !filter.search.isEmpty
+                         ? "No matches in the files we could search." : "No files match these filters.")
+                    Button("Clear filters") { filter.path = ""; filter.search = ""; query = "" }
+                }
+            }
         } else {
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
@@ -235,7 +326,7 @@ private struct ChangesView: View {
                     Text(verbatim: "\(mode("before")) → \(mode("after"))").font(.caption.monospaced())
                 }.padding(12)
                 Divider()
-                if content["index"].number == selected {
+                if content["file"] == file {
                     bodyForFile(content["content"])
                 } else {
                     ProgressView("Verifying file…").padding()
@@ -259,14 +350,16 @@ private struct ChangesView: View {
         } else if before.utf8.elementsEqual(after.utf8) {
             Text(before.isEmpty ? "Empty file. See the status and mode above." : "File mode or type changed. Text is identical.").padding()
         } else {
+            let item = file
             let path = file["path"].text
             DiffViewer(path: path, before: before, after: after, onComment: { side, start, end, text in
-                guard target.isCurrent(model), canComment else { return }
+                guard target.isCurrent(model), canComment, file == item, content["file"] == item else { return false }
                 model.reviewNotes[target.key, default: []].append(
                     ReviewNote(path: path, side: side, start: start, end: end, text: text))
                 showNotes = true
-            }, initialSearch: activeSearch, canComment: canComment)
-            .id([String(file.indexForDiff), activeSearch])
+                return true
+            }, initialSearch: filter.search, canComment: canComment)
+            .id([String(file.indexForDiff), filter.search])
         }
     }
 
@@ -284,7 +377,7 @@ private struct ChangesView: View {
             let result = try await model.readChanges(target)
             try Task.checkCancellation()
             listing = result
-            selected = files.first?.indexForDiff
+            selected = visible.first?.indexForDiff
         } catch { if !Task.isCancelled { self.error = message(error) } }
     }
 
@@ -296,42 +389,48 @@ private struct ChangesView: View {
 
     private func loadFile() async {
         content = .null
-        guard let selected, !file.isNull else { return }
+        let item = file
+        guard !listing.isNull else { return }
         error = ""
+        guard !item.isNull else { return }
         do {
-            let result = try await fetch(file)
+            let result = try await fetch(item)
             try Task.checkCancellation()
-            if self.selected == selected { content = result }
-        } catch { if !Task.isCancelled { self.error = message(error) } }
+            if file == item { content = result }
+        } catch { if !Task.isCancelled && file == item { self.error = message(error) } }
     }
 
-    private func search() async {
-        matches.removeAll()
-        skipped = 0
-        let term = activeSearch
-        searching = !term.isEmpty
-        guard searching else { return }
-        for item in files {
+    private func search(_ scope: ChangeFilter) async {
+        result = nil
+        let term = scope.search
+        guard !term.isEmpty else { return }
+        var found = ChangeSearch(filter: scope)
+        for item in scope.candidates(files) {
             do {
+                try Task.checkCancellation()
                 let value = try await fetch(item)["content"]
                 try Task.checkCancellation()
-                guard value["kind"] == "text" else { skipped += 1; continue }
+                guard value["kind"] == "text" else { found.skipped += 1; continue }
                 if value["before"].text.localizedCaseInsensitiveContains(term) ||
                     value["after"].text.localizedCaseInsensitiveContains(term) {
-                    matches.insert(item.indexForDiff)
-                    if matches.count == 1 { selected = item.indexForDiff }
+                    found.indices.insert(item.indexForDiff)
                 }
             } catch {
                 if Task.isCancelled { return }
-                skipped += 1
+                found.skipped += 1
             }
         }
-        searching = false
+        guard !Task.isCancelled, scope == filter else { return }
+        result = found
     }
 }
 
 private extension J {
     var indexForDiff: Int64 { self["index"].number ?? -1 }
+    var unchangedSetup: Bool {
+        self["setup"] == "unchanged" && self["status"] == "added" &&
+            self["before_mode"].isNull && self["after_mode"].number == 0o100644
+    }
 }
 
 struct ReviewNotes: View {

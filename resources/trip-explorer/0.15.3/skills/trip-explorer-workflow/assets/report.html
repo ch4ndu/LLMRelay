@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Task report</title>
+<style>
+:root{color-scheme:light dark;--bg:#f7f8fa;--fg:#202d3a;--muted:#536170;--line:#ccd4dc;--accent:#145d91;--surface:#fff}
+@media(prefers-color-scheme:dark){:root{--bg:#14202a;--fg:#e5edf3;--muted:#b4c3cf;--line:#43535f;--accent:#91cdf7;--surface:#1c2b37}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.65 system-ui,sans-serif}main{max-width:1000px;margin:auto;padding:36px 24px}h1,h2{line-height:1.2}h1{font-size:clamp(2rem,6vw,3.4rem);margin:.4em 0}h2{font-size:1.5rem}a{color:var(--accent);text-underline-offset:3px}nav{display:flex;flex-wrap:wrap;gap:12px 24px;margin:24px 0}.meta{color:var(--muted)}section{padding:20px 0;border-top:1px solid var(--line)}table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:12px;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}caption{text-align:left;color:var(--muted)}.table-wrap{overflow-x:auto}code,pre{background:var(--surface)}pre{padding:16px;overflow:auto}details{margin:16px 0}summary{cursor:pointer;font-weight:600}:focus-visible{outline:3px solid var(--accent);outline-offset:4px}.status{font-weight:600}p,li{overflow-wrap:anywhere}@media(max-width:520px){main{padding:20px 14px}th,td{padding:8px}}@media print{:root{--bg:white;--fg:black;--muted:#444;--line:#aaa;--accent:#222;--surface:white}main{max-width:none;padding:0}nav{display:none}details>*{display:block!important}details{content-visibility:visible}tr{break-inside:avoid}pre{white-space:pre-wrap}.table-wrap{overflow:visible}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<p class="meta">TRIP Explorer · Task report</p>
+<h1>Task title</h1>
+<p class="status">Draft · Implementation not authorized</p>
+<p class="meta">Record task ID, plan revision, candidate identity, and last update when applicable.</p>
+</header>
+<nav aria-label="Report sections">
+<a href="#request">Request</a><a href="#plan">Plan</a><a href="#acceptance">Acceptance</a><a href="#review">Review</a><a href="#verification">Verification</a><a href="#handoff">Next action</a>
+</nav>
+<section id="request"><h2>Requested outcome</h2><p>Replace with the user's outcome, scope, and constraints.</p></section>
+<section id="plan"><h2>Plan and decisions</h2><p>Identify the reviewed revision, scope and acceptance path. Link the original user decision and record its limits.</p></section>
+<section id="acceptance"><h2>Acceptance and progress</h2><div class="table-wrap"><table><thead><tr><th>Outcome</th><th>Status</th><th>Evidence / next step</th></tr></thead><tbody><tr id="acceptance-1"><td>Replace with an observable outcome</td><td>Planned</td><td>Not yet verified</td></tr></tbody></table></div></section>
+<section id="review"><h2>Review and disposition</h2><p>Record who raised each finding, the decision, what changed and the evidence that closed it. Link invocation receipts.</p></section>
+<section id="verification"><h2>Verification</h2><p>No checks recorded. Separate request evidence, builds/tests, and runtime/manual checks. Include candidate freshness and limitations.</p></section>
+<section id="handoff"><h2>Next authorized action</h2><p>Name the current candidate, outstanding user-visible outcome, next owner and authorized action.</p></section>
+</main>
+</body>
+</html>

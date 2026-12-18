@@ -126,7 +126,7 @@ window with **⌘W** leaves the menu bar available. Choose **Show workspace**
 five seconds after a successful check and backs off after failures. Background
 checks keep unchanged workspace controls in place.
 
-Choose **Install dormant service**, then **Start service** when ready. Installation
+Choose **Install service**, then **Start service** when ready. Installation
 copies the executable into an owned per-user installation and does not launch
 agents. **Start service** checks the private connection folder, requests a
 launch and waits up to 20 seconds for a reply from the installed process.
@@ -135,7 +135,7 @@ when starting at login. It will refuse an unsafe folder or an unrelated file
 at a socket path.
 
 If you see **Service update needed**, finish active work first. Choose
-**Stop service and drain work** if the service is running or an earlier start
+**Stop service** if the service is running or an earlier start
 request is still active. Choose **Update service**, then **Start service**.
 Your instance and task history stay in place. If you previously used start at
 login, enable it again after replacing the service.
@@ -146,9 +146,12 @@ If a process is still starting, refresh status before retrying. A timeout
 does not stop the process or reset the data folder.
 
 **Enable start at login** affects future login only. It does not start
-current work. **Stop service and drain work** records stopped intent before drain,
+current work. **Stop service** records stopped intent before drain,
 so a deliberate Stop stays stopped at the next login until you explicitly Start
 again. Disabling login startup does not stop a currently running instance.
+Before stopping or quitting, LLMRelay checks for sessions and checks in progress.
+If work may be interrupted, review the warning before continuing. **Stop service**
+leaves the window open so you can restart it.
 **Quit LLMRelay** (⌘Q) drains active work on the selected instance and waits
 for the host to stop. This also applies to a host started from a terminal.
 If the stop cannot be confirmed, choose **Keep open** to check its status.
@@ -159,7 +162,7 @@ accepts current and supported older databases without upgrading them. When a
 database is incompatible, use a compatible build to access its history or choose
 **Start fresh…** and confirm **Create new instance**. The app displays both paths
 before creating a separate private folder. The old instance stays intact.
-The app and CLI remember the new default. Choose **Install dormant service**,
+The app and CLI remember the new default. Choose **Install service**,
 then **Start service** in the new instance. Use `--data-dir` to return to the
 original folder. Finish pending installation or login changes before switching.
 

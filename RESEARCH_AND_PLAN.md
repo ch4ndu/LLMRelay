@@ -19,11 +19,11 @@ provider evidence is in the [verification record](docs/provider-qualification-20
 
 ## Required TRIP Explorer host — approved September 15, 2026
 
-LLMRelay is an extension of the standalone TRIP Explorer workflow, including
-project initialization. The current embedded source is the verbatim v0.11.0
-package from local upstream commit `c7b360b`, pinned by its content manifest.
-The October 3 internal adoption updates the application workflow identity and
-transport overlay separately from this repository's installed engineering tools.
+LLMRelay bundles TRIP Explorer 0.15.3 from local source commit `01f1435`.
+The app stores new project activations in its database. Its transport overlay,
+provider support and approval checks are independent of any skills installed
+for standalone CLI use. See [Workflows](docs/WORKFLOWS.md).
+
 The original v0.9.0 integration evidence below remains historical; current
 upgrade verification is tracked in [the next-task plan](docs/NEXT_MILESTONE_PLAN.md).
 The source repository and global workflow installation remain unchanged.

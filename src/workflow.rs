@@ -5449,6 +5449,35 @@ fn desktop_running_sessions(
     Ok(sessions)
 }
 
+// The dashboard history is bounded. Include older work, pending launches and
+// taskless sessions in the stop warning without publishing command details.
+fn desktop_stop_tasks(
+    store: &Store,
+    revision: &str,
+    visible_tasks: &HashSet<&str>,
+) -> Result<Vec<Option<String>>> {
+    let connection = store.lock()?;
+    let mut statement = connection.prepare(
+        "SELECT a.task_id FROM sessions s
+         LEFT JOIN role_generations g ON g.id=s.role_generation_id
+         LEFT JOIN attempts a ON a.id=g.attempt_id
+         WHERE s.status IN ('running','launch_reserved','interrupt_requested','recovery_required')
+         UNION SELECT a.task_id FROM attempts a JOIN check_runs c ON c.attempt_id=a.id
+         WHERE c.status IN ('running','launch_reserved','launch_ambiguous','recovery_required')
+         UNION SELECT a.task_id FROM attempts a JOIN launch_permits p ON p.attempt_id=a.id
+         WHERE p.state='issued' ORDER BY 1",
+    )?;
+    let tasks = statement
+        .query_map([], |row| {
+            Ok(row
+                .get::<_, Option<String>>(0)?
+                .filter(|id| visible_tasks.contains(id.as_str())))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    check_desktop_revision(&connection, revision)?;
+    Ok(tasks)
+}
+
 #[cfg(test)]
 #[test]
 fn desktop_running_sessions_reject_a_changed_workspace_revision() -> Result<()> {
@@ -5463,6 +5492,7 @@ fn desktop_running_sessions_reject_a_changed_workspace_revision() -> Result<()> 
         .err()
         .context("accepted a stale workspace revision")?;
     assert!(error.to_string().contains("workspace changed"));
+    assert!(desktop_stop_tasks(&store, &revision, &HashSet::new()).is_err());
     Ok(())
 }
 
@@ -5519,11 +5549,13 @@ pub(crate) fn desktop_workspace(
     let visible_tasks: HashSet<_> = snapshot.tasks.iter().map(|task| task.id.as_str()).collect();
     let sessions = desktop_running_sessions(store, &snapshot.revision, &visible_tasks)
         .context("read running sessions for the native workspace")?;
+    let stop_tasks = desktop_stop_tasks(store, &snapshot.revision, &visible_tasks)?;
     let mut workspace = json!({
         "instance_key": instance_key,
         "incarnation": incarnation,
         "revision": snapshot.revision,
         "sessions": sessions,
+        "stop_task_ids": stop_tasks,
     });
     workspace["projects"] = snapshot
         .projects
@@ -5629,7 +5661,19 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
                     queue_paused: row.get(5)?,
                     version: row.get(6)?,
                     settings: parse(row.get(7)?),
-                    trip: parse(row.get(8)?),
+                    trip: {
+                        let mut trip = parse(row.get(8)?);
+                        trip["setup_storage"] = "application".into();
+                        trip["bundled_version"] = crate::trip::PACKAGE_VERSION.into();
+                        if trip["readiness"] == "ready" && !crate::trip::matches_bundle(
+                            trip["workflow_id"].as_str(), trip["package_version"].as_str(),
+                            trip["upstream_source_hash"].as_str(), trip["overlay_hash"].as_str(),
+                        ) {
+                            trip["readiness"] = "needs_upgrade_review".into();
+                            trip["reason"] = "The bundled workflow changed. Review Project setup and check the roles again.".into();
+                        }
+                        trip
+                    },
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;

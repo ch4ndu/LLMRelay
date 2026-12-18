@@ -137,11 +137,15 @@ private struct TicketWorkflow: Equatable {
     func issue(_ execution: J) -> String? {
         guard single else { return nil }
         guard !configuration.isEmpty, !configurationRow(execution).isNull else {
-            return "Choose a current execution configuration. Add one in Providers if needed."
+            return execution["configurations"].items.isEmpty
+                ? "Set up a configuration in Providers before saving this draft."
+                : "Choose an execution configuration."
         }
         guard let writer = execution.writers.first(where: { $0["current_revision"].id == profile }),
               TicketRole(writer["current_revision"]).complete else {
-            return "Choose a current writer profile. Add one in Providers if needed."
+            return execution.writers.isEmpty
+                ? "Add a writer in Providers before saving this draft."
+                : "Choose a current writer profile."
         }
         guard missingChecks(execution).isEmpty, Set(checks).count == checks.count, checks.count <= 32 else {
             return "Review the required checks. Choose up to 32 distinct checks from this configuration."
@@ -255,6 +259,7 @@ private struct TicketRequest: Equatable {
 @MainActor
 private struct TicketScope {
     let model: DesktopModel
+    let page: DesktopPage
     let identity: DesktopIdentity?
     let revision: J
     let target: J
@@ -264,6 +269,7 @@ private struct TicketScope {
 
     init(_ model: DesktopModel) {
         self.model = model
+        page = model.page
         identity = model.identity
         revision = model.state["revision"]
         target = model.target
@@ -273,9 +279,24 @@ private struct TicketScope {
     }
 
     var current: Bool {
-        model.page == .tickets && identity != nil && identity == model.identity && revision == model.state["revision"] &&
+        page == .tickets && model.page == page && identity != nil && identity == model.identity && revision == model.state["revision"] &&
             target == model.target && task.id == model.taskID && project.id == model.projectID &&
             (task.isNull || task["project_id"].text == project.id) && model.task == task && model.project == project
+    }
+
+    var automaticStartChange: TicketRequest {
+        let turnOn = project["queue_paused"].flag
+        let count = model.state["tasks"].items.filter {
+            $0["project_id"].text == project.id && $0["lifecycle"] == "ready" && !$0["archived"].flag
+        }.count
+        let queued = count == 1 ? "1 ticket queued." : "\(count) tickets queued."
+        let command: J = ["kind": "set_queue_paused", "project_id": .string(project.id),
+                          "expected_version": project["version"], "paused": .bool(!turnOn)]
+        let title = turnOn ? "Start queued tickets automatically" : "Turn off automatic start"
+        let effect = turnOn
+            ? "Eligible tickets may start immediately and use provider quota. This also applies to future tickets you queue here. Drafts stay in Drafts."
+            : "Queued tickets in this project won’t start automatically. Running work continues."
+        return TicketRequest(command, title, "\(queued) \(effect)")
     }
 
     func submit(_ request: TicketRequest, id: String = UUID().uuidString, success: ((J) -> Void)? = nil) {
@@ -287,7 +308,11 @@ private struct TicketScope {
         else { model.showError(DesktopError.stale.localizedDescription); return }
         let path = request.route == .command ? "/api/command" : "/api/operation"
         let subject = taskScoped ? "\n\(task.ticketName) · version \(task["version"].number ?? 0)" : ""
-        let detail = "\(project["display_name"].text)\n\(project["repository_path"].text)\(subject)\n\n\(request.detail)"
+        let name = project["display_name"].text
+        let repository = project["repository_path"].text
+        let detail = command["kind"] == "set_queue_paused"
+            ? "\(name)\n\(request.detail)\n\n\(repository)"
+            : "\(name)\n\(repository)\(subject)\n\n\(request.detail)"
         model.submit(path, body: request.body(id), confirm: request.title, detail: detail, validate: { [task] response in
             let result = response["result"]
             return result["operation_id"].text == id && request.matches(result, task: task)
@@ -395,10 +420,14 @@ private struct TicketDraft: Equatable {
         }
     }
 
+    @MainActor func matchesProject(_ scope: TicketScope) -> Bool {
+        identity == scope.identity && target == scope.target && !project.isNull &&
+            project.id == scope.project.id && project["repository_identity"] == scope.project["repository_identity"] &&
+            project["repository_path"] == scope.project["repository_path"]
+    }
+
     @MainActor func issue(_ scope: TicketScope) -> String? {
-        guard scope.current, identity == scope.identity, target == scope.target, !project.isNull,
-              project.id == scope.project.id, project["repository_identity"] == scope.project["repository_identity"],
-              project["repository_path"] == scope.project["repository_path"], task.id == scope.task.id,
+        guard scope.current, matchesProject(scope), task.id == scope.task.id,
               task["version"] == scope.task["version"], task["archived"] == scope.task["archived"],
               task["lifecycle"] == scope.task["lifecycle"], task["active_attempt"]["id"] == scope.task["active_attempt"]["id"],
               task["workflow"]["selection_revision"] == scope.task["workflow"]["selection_revision"] else {
@@ -457,7 +486,7 @@ private struct TicketDraft: Equatable {
 
     func queueIssue(_ currentProject: J) -> String? {
         guard ordinaryCreate, currentProject["trip"]["readiness"] == "ready" else {
-            return "Finish TRIP setup in Projects before queueing."
+            return "You can save a draft now. Finish project setup before queuing it."
         }
         for role in ticketRoles {
             let activated = TicketRole(currentProject["settings"]["roles"][role])
@@ -487,7 +516,7 @@ private struct TicketDraft: Equatable {
                     let choice = roles[role] ?? TicketRole(project["settings"]["roles"][role])
                     detail += "\n\(ticketLabel(role)) · \(choice.summary)"
                 }
-                if queue { detail += "\n\nWork may start automatically when project pickup is on." }
+                if queue { detail += "\n\nIf automatic start is on, this ticket may start immediately and use provider quota." }
                 return TicketRequest(command, queue ? "Create and queue task" : edit.saveLabel, detail)
             }
             command["selection"] = workflow.selection(creating: true)
@@ -631,9 +660,9 @@ struct TicketsView: View {
             model.showError(DesktopError.stale.localizedDescription)
             return
         }
-        if edit == .create {
+        if edit == .create || edit == .workflow {
             model.navigate(.tickets)
-            model.taskID = ""
+            if edit == .create { model.taskID = "" }
         }
         editor = TicketDraft(edit, scope: TicketScope(model), promotion: promotion)
         model.ticketHasEdits = true
@@ -700,17 +729,14 @@ struct TicketsView: View {
                         }
                     }
                 }
-                Text("Choose a project to manage pickup and defaults.").foregroundColor(.secondary)
+                Text("Choose a project to manage automatic start and defaults.").foregroundColor(.secondary)
             } else {
                 Button("New ticket") { begin(.create, scope: scope) }.keyboardShortcut("n")
-                Text(paused ? "Pickup paused" : "Pickup on").foregroundColor(.secondary)
-                Button(paused ? "Resume pickup" : "Pause pickup") {
-                    let command: J = ["kind": "set_queue_paused", "project_id": .string(project.id),
-                                      "expected_version": project["version"], "paused": .bool(!paused)]
-                    scope.submit(TicketRequest(command, paused ? "Resume pickup" : "Pause pickup", paused
-                        ? "Eligible queued tasks in this project may start automatically."
-                        : "Stop automatic pickup for this project. Running tasks continue."))
+                Text(paused ? "Automatic start off" : "Automatic start on").foregroundColor(.secondary)
+                Button(paused ? "Turn on…" : "Turn off…") {
+                    scope.submit(scope.automaticStartChange)
                 }
+                .accessibilityLabel(paused ? "Turn on automatic start" : "Turn off automatic start")
                 if let version = execution["default_version"].number {
                     Menu("Default · " + ticketLabel(execution["default_family"].text)) {
                         ForEach(["trip", "single_agent"], id: \.self) { family in
@@ -756,7 +782,7 @@ struct TicketsView: View {
                     .accessibilityLabel("Find tickets").keyboardShortcut("f")
             }
             HStack {
-                Text("\(rows.count) tickets").foregroundColor(.secondary)
+                Text(rows.count == 1 ? "1 ticket" : "\(rows.count) tickets").foregroundColor(.secondary)
                 Spacer()
                 Toggle("Group by status", isOn: $grouped)
             }.font(.callout)
@@ -813,9 +839,27 @@ private struct TicketEditor: View {
     }
 
     var body: some View {
+        // The editor owns the unsaved text and request identity throughout setup.
+        if scope.page == .providers {
+            HStack {
+                Button("Return to ticket") { scope.model.navigate(.tickets) }
+                Text("Your ticket edits are still open. Save any writer changes before returning.")
+                    .foregroundColor(.secondary)
+            }
+            if draft.matchesProject(scope) {
+                ProvidersView(model: scope.model)
+            } else {
+                Text("The project changed. Return to the ticket to copy your edits.")
+            }
+        } else {
+            editor
+        }
+    }
+
+    private var editor: some View {
         let issue = draft.issue(scope)
         let queueIssue = draft.queueIssue(scope.project)
-        VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(draft.edit.title).font(.title2.bold())
                 Text(verbatim: draft.project["display_name"].text).foregroundColor(.secondary)
@@ -857,6 +901,15 @@ private struct TicketEditor: View {
                 Text("Check the outcome before submitting another request. Copy these edits before discarding this form to review the board.")
             } else if let reason = issue ?? (draft.ordinaryCreate ? queueIssue : nil) {
                 Text(verbatim: reason).foregroundColor(.secondary)
+            }
+            if (draft.edit == .create || draft.edit == .workflow) && draft.workflow.single &&
+                draft.workflow.issue(scope.execution) != nil && !uncertain && draft.matchesProject(scope) {
+                HStack {
+                    Button("Set up a writer…") { scope.open(.providers) }
+                        .disabled(scope.model.pending != nil)
+                    Text("Keep this ticket open while you set up a writer in Providers.")
+                        .foregroundColor(.secondary)
+                }
             }
             HStack {
                 Button(draft.edit.saveLabel) { save(queue: false) }.keyboardShortcut("s")
@@ -920,7 +973,9 @@ private struct TicketEditor: View {
                 }
             }
         } else {
-            Text("Save a draft first. Review the saved workflow and dependencies before choosing Queue task.")
+            if draft.workflow.issue(scope.execution) == nil {
+                Text("Save a draft first. Review the saved workflow and dependencies before choosing Queue task.")
+            }
             if !draft.workflow.single { Text("This draft uses project roles. Set task overrides after saving.") }
             if !draft.roles.isEmpty {
                 Button("Remove role overrides from draft") { draft.roles.removeAll() }
@@ -1351,9 +1406,14 @@ private struct TicketCheckout: View {
         } ?? .null
     }
 
+    private var needsProjectSetup: Bool {
+        task.needsTripSetup(in: scope.project) || readiness["primary_blocker"]["code"] == "task.project_ready"
+    }
+
     private var queueIssue: String? {
         guard task.workspaceCurrent else { return "Refresh to confirm the workspace before queueing." }
         if task.retired { return "Choose a supported workflow before queueing this retired preset." }
+        if needsProjectSetup { return "Finish project setup before queuing this draft." }
         let decision = readiness
         let action = decision["next_action"]
         let binding = action["binding"]
@@ -1397,14 +1457,20 @@ private struct TicketCheckout: View {
             }
             if task["lifecycle"] == "backlog" {
                 if let reason = queueIssue { Text(verbatim: reason).font(.callout) }
+                if readiness["primary_blocker"]["code"] == "task.project_ready",
+                   !readiness["primary_blocker"]["message"].text.isEmpty {
+                    DisclosureGroup("Technical details") {
+                        Text(verbatim: readiness["primary_blocker"]["message"].text).textSelection(.enabled)
+                    }
+                }
                 HStack {
                     Button("Queue task") { queue() }.disabled(queueIssue != nil)
-                    if !task.single && scope.project["trip"]["readiness"] != "ready" {
+                    if needsProjectSetup {
                         Button("Open project setup") { scope.open(.projects) }
                     }
                 }
             } else if task["lifecycle"] == "ready" {
-                Text(scope.project["queue_paused"].flag ? "Pickup is paused for this project." : "Eligible queued work can start automatically.")
+                Text(scope.project["queue_paused"].flag ? "Automatic start is off for this project." : "Eligible queued work can start automatically.")
             }
         }
         .onChange(of: consentKey) { _ in consent = .null }
@@ -1413,7 +1479,9 @@ private struct TicketCheckout: View {
     private func queue() {
         guard queueIssue == nil else { scope.model.showError(DesktopError.stale.localizedDescription); return }
         var command = task.taskCommand("make_ready")
-        var detail = "Eligible work can start automatically when pickup is on. Review approvals and control the run in Decisions."
+        var detail = scope.project["queue_paused"].flag
+            ? "Automatic start is off for this project. This ticket will wait in the queue."
+            : "This ticket may start immediately and use provider quota. Review approvals and control the run in Decisions."
         if task.mainCheckout {
             command["checkout_authorization"] = ["scope_hash": checkout["scope_hash"]]
             let writer = task.single ? workflow["selected_profile_revision"] : task.setting("implementer")["config"]

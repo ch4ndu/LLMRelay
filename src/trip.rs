@@ -17,8 +17,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-pub const WORKFLOW_ID: &str = "trip-explorer-0.12.0-llmrelay-1";
-pub const PACKAGE_VERSION: &str = "0.12.0";
+pub const WORKFLOW_ID: &str = "trip-explorer-0.15.3-llmrelay-1";
+pub const PACKAGE_VERSION: &str = "0.15.3";
 
 pub(crate) fn human_approval_context(
     connection: &Connection,
@@ -52,9 +52,9 @@ const MAX_LANE_SOURCE_BINDINGS: usize = 4096;
 const MAX_LANE_SOURCE_BINDING_BYTES: usize = 128 * 1024;
 
 const SOURCE_MANIFEST: &str =
-    include_str!("../resources/trip-explorer/0.12.0/source-manifest.json");
+    include_str!("../resources/trip-explorer/0.15.3/source-manifest.json");
 const OVERLAY: &str = include_str!("../resources/prompts/trip-overlay.md");
-const WORKFLOW: &str = include_str!("../resources/workflows/trip-explorer-0.12.0-llmrelay-1.json");
+const WORKFLOW: &str = include_str!("../resources/workflows/trip-explorer-0.15.3-llmrelay-1.json");
 
 const DELEGATED_ROLES: [RoleKind; 5] = [
     RoleKind::Explorer,
@@ -80,26 +80,33 @@ struct PackageFile {
 }
 
 const PACKAGE_FILES: &[PackageFile] = &[
-    PackageFile { relative: "bin/check_evidence.py", bytes: include_bytes!("../resources/trip-explorer/0.12.0/bin/check_evidence.py"), sha256: "c7b13ecd2e0dffeaf5f6d31c94ab53492b93ba6c43575a9052e8263b86bb2250" },
-    PackageFile { relative: "bin/claude_console.py", bytes: include_bytes!("../resources/trip-explorer/0.12.0/bin/claude_console.py"), sha256: "d899f71dfc5b019a404d7c267a84f7533fd390fb543291aab43ca906222509f5" },
-    PackageFile { relative: "bin/cmux_observer.py", bytes: include_bytes!("../resources/trip-explorer/0.12.0/bin/cmux_observer.py"), sha256: "c2dcc814681eba9186b62e9537edf8ad290aadeb80545e846f05518c18502307" },
-    PackageFile { relative: "bin/cmux_role_runner.py", bytes: include_bytes!("../resources/trip-explorer/0.12.0/bin/cmux_role_runner.py"), sha256: "cef80e3d91f6c3f611dff3a682ca9256aa69a6cdaffa2fdf8ccb6764a211b551" },
-    PackageFile { relative: "bin/role_config.py", bytes: include_bytes!("../resources/trip-explorer/0.12.0/bin/role_config.py"), sha256: "243032ab1f985aedc2be248d08f39b26e5b446c1bbdeb91676d1ab27440d05a6" },
-    PackageFile { relative: "bin/run_report.py", bytes: include_bytes!("../resources/trip-explorer/0.12.0/bin/run_report.py"), sha256: "cadd620dc5e2c8d43f237b52cb1ef79c0ce3b9dfa1caad1c2c072a347a27a323" },
-    PackageFile { relative: "bin/upgrade_preview.py", bytes: include_bytes!("../resources/trip-explorer/0.12.0/bin/upgrade_preview.py"), sha256: "550cd66ab495cb5df289629a9effaa8e204355e7be46bc58893eb8df692d79e1" },
-    PackageFile { relative: "bin/validate_installed.py", bytes: include_bytes!("../resources/trip-explorer/0.12.0/bin/validate_installed.py"), sha256: "8a988ab838fdb6e269177320b19b8d852e0c4d65728f2e8e31f474b24c874be7" },
-    PackageFile { relative: "bin/workflow_doctor.py", bytes: include_bytes!("../resources/trip-explorer/0.12.0/bin/workflow_doctor.py"), sha256: "5132bd349903a22fbaf2f1be4e12dfd6cafb92ccb00de608814969cece7e1b08" },
-    PackageFile { relative: "skills/trip-explorer-init/SKILL.md", bytes: include_bytes!("../resources/trip-explorer/0.12.0/skills/trip-explorer-init/SKILL.md"), sha256: "723ab8314ffbb4bc03091f3cc336b60e6f56289496aa6382dde28641bd4b0172" },
-    PackageFile { relative: "skills/trip-explorer-init/agents/openai.yaml", bytes: include_bytes!("../resources/trip-explorer/0.12.0/skills/trip-explorer-init/agents/openai.yaml"), sha256: "680e238c90633f55b137807a5b7369ed278ac7b7f4b99d7f2d18105b6103a414" },
-    PackageFile { relative: "skills/trip-explorer-upgrade/SKILL.md", bytes: include_bytes!("../resources/trip-explorer/0.12.0/skills/trip-explorer-upgrade/SKILL.md"), sha256: "7a9c62094a8927da9b8c33c605937cd4f875738c83fd571b0bb7ae8248e63fe0" },
-    PackageFile { relative: "skills/trip-explorer-upgrade/agents/openai.yaml", bytes: include_bytes!("../resources/trip-explorer/0.12.0/skills/trip-explorer-upgrade/agents/openai.yaml"), sha256: "1c6941574cf99cdcfee2f372aad1c9ad45dcf3434a654767d9f255ad8ca7c320" },
-    PackageFile { relative: "skills/trip-explorer-workflow/SKILL.md", bytes: include_bytes!("../resources/trip-explorer/0.12.0/skills/trip-explorer-workflow/SKILL.md"), sha256: "376e009353ff8eacd5e0d1b4a92b9131a82ae13fc5e44ed234c7ee44a86d69e6" },
-    PackageFile { relative: "skills/trip-explorer-workflow/agents/openai.yaml", bytes: include_bytes!("../resources/trip-explorer/0.12.0/skills/trip-explorer-workflow/agents/openai.yaml"), sha256: "8a7cf505b62f328f0959140ad0980b9b4ec23da64d942dcfe7d22533066e2681" },
-    PackageFile { relative: "skills/trip-explorer-workflow/references/behavior-testing.md", bytes: include_bytes!("../resources/trip-explorer/0.12.0/skills/trip-explorer-workflow/references/behavior-testing.md"), sha256: "af9919619a297c447a24a17b92246f7ba66d4232863e24b0f6be2d79a63f4229" },
-    PackageFile { relative: "skills/trip-explorer-workflow/references/evidence-format.md", bytes: include_bytes!("../resources/trip-explorer/0.12.0/skills/trip-explorer-workflow/references/evidence-format.md"), sha256: "56f80418dba6327643b0e7ac118e6b5376391e0099e47602f6edc9f6e34d2019" },
-    PackageFile { relative: "skills/trip-explorer-workflow/references/explorer-activation.md", bytes: include_bytes!("../resources/trip-explorer/0.12.0/skills/trip-explorer-workflow/references/explorer-activation.md"), sha256: "180a9858fc9c579408c2a8200394007fb4039801c7449ba0fc7bf5b0af5a746a" },
-    PackageFile { relative: "skills/trip-explorer-workflow/references/guidance-quality.md", bytes: include_bytes!("../resources/trip-explorer/0.12.0/skills/trip-explorer-workflow/references/guidance-quality.md"), sha256: "7d4d9cbfed98e265909d76dbbd1dc692e0cafba31810903efae75c00c53a50a4" },
-    PackageFile { relative: "skills/trip-explorer-workflow/references/maintenance.md", bytes: include_bytes!("../resources/trip-explorer/0.12.0/skills/trip-explorer-workflow/references/maintenance.md"), sha256: "ae12c0eee1d97d33748b24302faec609eca38cf28109ea50c43c57298cd521c9" },
+    PackageFile { relative: "bin/agy_cli.py", bytes: include_bytes!("../resources/trip-explorer/0.15.3/bin/agy_cli.py"), sha256: "7adebc09aea891b8e76620f0459d8c9ae401a5a82bec1d31e25d2f4f3d375434" },
+    PackageFile { relative: "bin/check_evidence.py", bytes: include_bytes!("../resources/trip-explorer/0.15.3/bin/check_evidence.py"), sha256: "c7b13ecd2e0dffeaf5f6d31c94ab53492b93ba6c43575a9052e8263b86bb2250" },
+    PackageFile { relative: "bin/claude_console.py", bytes: include_bytes!("../resources/trip-explorer/0.15.3/bin/claude_console.py"), sha256: "a67970d0756dfabff7279757d86cf0ba22e98ec10032cb6c5f6abf740309c08e" },
+    PackageFile { relative: "bin/cmux_observer.py", bytes: include_bytes!("../resources/trip-explorer/0.15.3/bin/cmux_observer.py"), sha256: "8d1e554760e87005aeb15d2be9c746bb97d483572cd62053beb3ae54ff1267e6" },
+    PackageFile { relative: "bin/cmux_role_runner.py", bytes: include_bytes!("../resources/trip-explorer/0.15.3/bin/cmux_role_runner.py"), sha256: "267d1345d096623e6bfc8203f070b9a9c9172e50c35dfb73a4e94d6bd12ac946" },
+    PackageFile { relative: "bin/role_config.py", bytes: include_bytes!("../resources/trip-explorer/0.15.3/bin/role_config.py"), sha256: "7acc2c6c1a22eca94c5179270ee451999606a5712c52fbcac5cf404eb830eca9" },
+    PackageFile { relative: "bin/run_report.py", bytes: include_bytes!("../resources/trip-explorer/0.15.3/bin/run_report.py"), sha256: "bd659c7a91128b39a6aa0e46104db4efa5822bf40be8ebad9d9f3a7cfda94a46" },
+    PackageFile { relative: "bin/runtime_storage.py", bytes: include_bytes!("../resources/trip-explorer/0.15.3/bin/runtime_storage.py"), sha256: "ed85523c6edfd36091f6b66c8626725f7d92c301333aeba6a9b899998777a006" },
+    PackageFile { relative: "bin/upgrade_preview.py", bytes: include_bytes!("../resources/trip-explorer/0.15.3/bin/upgrade_preview.py"), sha256: "d39a06326481466b81652ce02352280af6a50dbde1d1c9c3c9c1572dbfc8a2a4" },
+    PackageFile { relative: "bin/validate_installed.py", bytes: include_bytes!("../resources/trip-explorer/0.15.3/bin/validate_installed.py"), sha256: "d4678136097bbf20b48e01c81fc9f303020014222050515ecc550cbdae8b2891" },
+    PackageFile { relative: "bin/workflow_doctor.py", bytes: include_bytes!("../resources/trip-explorer/0.15.3/bin/workflow_doctor.py"), sha256: "a298024fde5ef0415c628ef127292c4db60844f65e0d51bae0346e44dd9a2f3a" },
+    PackageFile { relative: "skills/trip-explorer-init/SKILL.md", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-init/SKILL.md"), sha256: "e5449611a851d31eb83c73a55d4e8d41889601990aa8aaeb75d200f141b5a998" },
+    PackageFile { relative: "skills/trip-explorer-init/agents/openai.yaml", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-init/agents/openai.yaml"), sha256: "680e238c90633f55b137807a5b7369ed278ac7b7f4b99d7f2d18105b6103a414" },
+    PackageFile { relative: "skills/trip-explorer-upgrade/SKILL.md", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-upgrade/SKILL.md"), sha256: "01858c646dbf31d5b2d03ec5ee5a910706e7e9880ee9e39608fdd7478e46fc11" },
+    PackageFile { relative: "skills/trip-explorer-upgrade/agents/openai.yaml", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-upgrade/agents/openai.yaml"), sha256: "1c6941574cf99cdcfee2f372aad1c9ad45dcf3434a654767d9f255ad8ca7c320" },
+    PackageFile { relative: "skills/trip-explorer-workflow/SKILL.md", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-workflow/SKILL.md"), sha256: "8879180294da13b41def788bf3694d1dff2f6325a1dcae669282d9d44c1b7f41" },
+    PackageFile { relative: "skills/trip-explorer-workflow/agents/openai.yaml", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-workflow/agents/openai.yaml"), sha256: "6e13b92dd5a756d1e30d68148027c4ca804bcd9de7b5396ba40202c0ab25e6b3" },
+    PackageFile { relative: "skills/trip-explorer-workflow/assets/report.html", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-workflow/assets/report.html"), sha256: "675370a72136e9b07e67498a8fe707d17f41b59cbd75108d24d56ec39457216b" },
+    PackageFile { relative: "skills/trip-explorer-workflow/references/behavior-testing.md", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-workflow/references/behavior-testing.md"), sha256: "7168535ec60a7ae124c59eec2f408734688e0204860dfbcf3f9aa77e53cfb1c0" },
+    PackageFile { relative: "skills/trip-explorer-workflow/references/cmux-recovery.md", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-workflow/references/cmux-recovery.md"), sha256: "03cac8fa2614421163e1d16293185cdd27946332638f56ae55ee6b192b8bff9d" },
+    PackageFile { relative: "skills/trip-explorer-workflow/references/engineering-baseline.md", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-workflow/references/engineering-baseline.md"), sha256: "aab5a745a5fa37fb303d0cc71506095007829a008e90512665b9e1b0bce7ea0c" },
+    PackageFile { relative: "skills/trip-explorer-workflow/references/evidence-format.md", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-workflow/references/evidence-format.md"), sha256: "56f80418dba6327643b0e7ac118e6b5376391e0099e47602f6edc9f6e34d2019" },
+    PackageFile { relative: "skills/trip-explorer-workflow/references/explorer-activation.md", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-workflow/references/explorer-activation.md"), sha256: "113ce6ba4fa286e98fc0981b0049bd6c13bfb13741f959c05204be18f233047e" },
+    PackageFile { relative: "skills/trip-explorer-workflow/references/guidance-quality.md", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-workflow/references/guidance-quality.md"), sha256: "dd3d9b09b76f80f54441e92f260cc801093830581119b7fbe923e0f84bd993ed" },
+    PackageFile { relative: "skills/trip-explorer-workflow/references/maintenance.md", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-workflow/references/maintenance.md"), sha256: "90c2de9d9fb1240324d0e30cd09a19c8b8da74e7665a4683aaf64da6199e92ae" },
+    PackageFile { relative: "skills/trip-explorer-workflow/references/reports.md", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-workflow/references/reports.md"), sha256: "75292f583687fa349458561925ca845459bed66eea3b107b34e8ef9f5747bc4e" },
+    PackageFile { relative: "skills/trip-explorer-workflow/references/review-budgets.md", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-workflow/references/review-budgets.md"), sha256: "e8b9fb80d7b6fd33b3753ad93ce06870433da92d351ffa1501aaf4e9747f5d5e" },
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -178,6 +185,23 @@ struct SetupProposal {
     canonical_migration: Option<serde_json::Value>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl SetupProposal {
+    fn application_owned(&self) -> bool {
+        self.extra
+            .get("workflow_storage")
+            .and_then(serde_json::Value::as_str)
+            == Some("application")
+    }
+}
+
+// Application activations bind the embedded workflow, source and overlay as one
+// identity. Legacy activations instead bind the bytes of a repository manifest.
+fn application_policy(policy: &serde_json::Value) -> bool {
+    policy["kind"] == "activated_project"
+        && policy["workflow_storage"] == "application"
+        && policy["manifest_hash"] == crate::workflow_resources::workflow_hash()
 }
 
 pub(crate) struct SetupManagerStopPreparation {
@@ -350,10 +374,22 @@ pub fn overlay_hash() -> String {
 pub fn register_project_state(connection: &Connection, project_id: &str, now: &str) -> Result<()> {
     connection.execute(
         "INSERT OR IGNORE INTO trip_project_state(project_id,readiness,reason,detected_installation,detected_json,updated_at)
-         VALUES(?1,'not_initialized','TRIP Explorer 0.12.0 has not been inspected and activated for this project','unknown','{}',?2)",
+         VALUES(?1,'not_initialized','Open Project setup to choose how agents will work on this project.','unknown','{}',?2)",
         params![project_id, now],
     )?;
     Ok(())
+}
+
+pub(crate) fn matches_bundle(
+    workflow: Option<&str>,
+    version: Option<&str>,
+    upstream: Option<&str>,
+    overlay: Option<&str>,
+) -> bool {
+    workflow == Some(WORKFLOW_ID)
+        && version == Some(PACKAGE_VERSION)
+        && upstream == Some(source_hash().as_str())
+        && overlay == Some(overlay_hash().as_str())
 }
 
 pub fn require_project_ready(connection: &Connection, project_id: &str) -> Result<()> {
@@ -385,19 +421,30 @@ pub fn require_project_ready(connection: &Connection, project_id: &str) -> Resul
     if readiness != "ready" {
         bail!("project TRIP readiness is {readiness}; execution requires ready")
     }
-    if workflow.as_deref() != Some(WORKFLOW_ID)
-        || version.as_deref() != Some(PACKAGE_VERSION)
-        || upstream.as_deref() != Some(source_hash().as_str())
-        || overlay.as_deref() != Some(overlay_hash().as_str())
-    {
+    if !matches_bundle(
+        workflow.as_deref(),
+        version.as_deref(),
+        upstream.as_deref(),
+        overlay.as_deref(),
+    ) {
         bail!("project activation does not match the pinned workflow, source, and overlay")
     }
-    let config:Option<String>=connection.query_row(
-        "SELECT r.config_json FROM trip_project_state s JOIN trip_config_revisions r ON r.id=s.active_config_revision_id
-         WHERE s.project_id=?1",params![project_id],|row|row.get(0)
+    let binding:Option<(String,Option<String>)>=connection.query_row(
+        "SELECT r.config_json,s.manifest_hash FROM trip_project_state s JOIN trip_config_revisions r ON r.id=s.active_config_revision_id
+         WHERE s.project_id=?1 AND r.project_id=s.project_id",params![project_id],|row|Ok((row.get(0)?,row.get(1)?))
     ).optional()?;
+    let config = binding
+        .as_ref()
+        .map(|(value, _)| serde_json::from_str::<serde_json::Value>(value))
+        .transpose()?;
+    if let (Some(config), Some((_, hash))) = (&config, &binding) {
+        if (config["workflow_storage"] == "application")
+            != (hash.as_deref() == Some(crate::workflow_resources::workflow_hash().as_str()))
+        {
+            bail!("The active team no longer matches the bundled workflow. Review Project setup.")
+        }
+    }
     let unsupported_tier = config
-        .and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok())
         .and_then(|value| {
             value
                 .get("profiles")
@@ -2394,10 +2441,14 @@ fn validate_policy_identity(
     {
         bail!("materialized worktree policy identity does not match the pinned TRIP workflow")
     }
+    let managed = application_policy(&policy);
+    if policy.get("workflow_storage").is_some() && !managed {
+        bail!("The task workflow changed. Review Project setup before starting a new task.")
+    }
     let files = policy
         .get("files")
         .and_then(serde_json::Value::as_object)
-        .filter(|files| !files.is_empty())
+        .filter(|files| !files.is_empty() || managed)
         .ok_or_else(|| anyhow!("materialized worktree policy requires a nonempty file map"))?;
     if files
         .values()
@@ -2518,7 +2569,7 @@ fn inspect_project(
     if repository.identity != expected_identity {
         bail!("registered repository identity changed")
     }
-    let observation = detect_installation(&repository.root)?;
+    let observation = observe_standalone(&repository.root);
     let mut detected = serde_json::to_value(&observation)?;
     if let Some(object) = detected.as_object_mut() {
         object.insert(
@@ -2541,8 +2592,11 @@ fn inspect_project(
             }
         }
     }
-    let observed_manifest =
-        hash_file(&repository.root.join(".agents/trip-explorer/manifest.json"))?;
+    let observed_manifest = if observation.kind == "compatible" {
+        hash_file(&repository.root.join(".agents/trip-explorer/manifest.json"))?
+    } else {
+        None
+    };
     let now = Utc::now().to_rfc3339();
     let mut connection = store.lock()?;
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2564,17 +2618,21 @@ fn inspect_project(
         if matches!(current.as_str(), "setup_in_progress" | "recovery_required") {
             (current, current_reason)
         } else if current == "ready"
-            && observation.kind == "compatible"
             && current_pins
-            && activated_manifest == observed_manifest
+            && (activated_manifest.as_deref()
+                == Some(crate::workflow_resources::workflow_hash().as_str())
+                || (observation.kind == "compatible" && activated_manifest == observed_manifest))
         {
             (
                 "ready".into(),
-                "Pinned TRIP Explorer installation is activated and unchanged".into(),
+                "The project is ready to use the bundled workflow.".into(),
             )
         } else {
             let (readiness, reason) = readiness_from_observation(&observation);
-            let reason = if current == "ready" && observation.kind == "compatible" {
+            let reason = if current == "ready" && !current_pins {
+                "The bundled workflow changed. Review Project setup and check the roles again."
+                    .into()
+            } else if current == "ready" && observation.kind == "compatible" {
                 "Activated TRIP Explorer manifest changed and requires explicit validation".into()
             } else {
                 reason
@@ -3066,7 +3124,7 @@ fn begin_setup(
             params![uuid::Uuid::new_v4().to_string(), setup_id, attempt_id, fixture_project_id, fixture.identity, json_hash(host_manager)?, now],
         )?;
         tx.execute(
-            "UPDATE trip_project_state SET readiness='setup_in_progress',reason='Setup discovery is awaiting the selected manager',setup_operation_id=?1,detected_installation='unknown',updated_at=?2 WHERE project_id=?3",
+            "UPDATE trip_project_state SET readiness='setup_in_progress',reason='Setup is paused. Open Project setup to start the selected manager.',setup_operation_id=?1,detected_installation='unknown',updated_at=?2 WHERE project_id=?3",
             params![setup_id, now, project_id],
         )?;
         record_trip_progress(&tx, receipt, "trip_setup", &setup_id)?;
@@ -3847,7 +3905,7 @@ fn save_setup_draft(
         params![proposal_json.to_string(), proposal_hash, preimages_hash, now, setup_id],
     )?;
     tx.execute(
-        "UPDATE trip_project_state SET reason='Setup draft requires separate probe authorization',updated_at=?1 WHERE project_id=?2",
+        "UPDATE trip_project_state SET reason='Review the role checks in Project setup before starting them.',updated_at=?1 WHERE project_id=?2",
         params![now, project_id],
     )?;
     let result = operation_result(
@@ -6590,6 +6648,7 @@ fn finalize_installation(
     }
     let proposal: SetupProposal = serde_json::from_str(&proposal_json)?;
     let root = crate::workspace::inspect(Path::new(&repository_path))?.root;
+    require_legacy_write(&root, &proposal)?;
     let files = installation_files(store, setup_id, &root, &proposal, runtime)?;
     let source_bindings=files.iter().map(|file|serde_json::json!({
         "relative_path":file.relative,"source_sha256":file.source_hash,"preimage_sha256":file.preimage_hash
@@ -7017,7 +7076,9 @@ fn apply_installation(
     }
     let root = crate::workspace::inspect(Path::new(&repository_path))?.root;
     let proposal: SetupProposal = serde_json::from_str(&proposal_json)?;
+    require_legacy_write(&root, &proposal)?;
     let files = frozen_installation_files(store, setup_id)?;
+    require_current_installation_plan(&files)?;
     let source_bindings=files.iter().map(|file|serde_json::json!({
         "relative_path":file.relative,"source_sha256":file.source_hash,"preimage_sha256":file.preimage_hash
     })).collect::<Vec<_>>();
@@ -7114,6 +7175,9 @@ fn recover_installation(
         )?
     };
     let root = crate::workspace::inspect(Path::new(&path))?.root;
+    let proposal: SetupProposal = serde_json::from_str(&proposal_json)?;
+    require_legacy_write(&root, &proposal)?;
+    require_current_installation_plan(&frozen_installation_files(store, setup_id)?)?;
     // An interrupted install can outlive the attempt state that allowed it.
     // Recheck before replaying any outstanding filesystem writes.
     let quiescence = verify_project_activation_boundary(store, &project_id)?;
@@ -7135,7 +7199,6 @@ fn recover_installation(
         )?;
         bail!("recovered installation does not match the approved pinned package")
     }
-    let proposal: SetupProposal = serde_json::from_str(&proposal_json)?;
     let manifest_hash = hash_file(&root.join(".agents/trip-explorer/manifest.json"))?
         .ok_or_else(|| anyhow!("recovered manifest is missing"))?;
     match activate_configuration(
@@ -7178,16 +7241,17 @@ fn adopt_installation(
 ) -> Result<OperationResult> {
     let operation_id = receipt.operation_id;
     let observation = inspect_project(store, project_id, None, false)?;
-    if observation
-        .get("observation")
-        .and_then(|value| value.get("kind"))
-        .and_then(|value| value.as_str())
-        != Some("compatible")
+    let proposal: SetupProposal = serde_json::from_value(configuration.clone())?;
+    validate_setup_proposal(&proposal)?;
+    if !proposal.application_owned()
+        && observation
+            .get("observation")
+            .and_then(|value| value.get("kind"))
+            .and_then(|value| value.as_str())
+            != Some("compatible")
     {
         bail!("only a valid pinned upstream installation can be adopted without a three-way migration proposal")
     }
-    let proposal: SetupProposal = serde_json::from_value(configuration.clone())?;
-    validate_setup_proposal(&proposal)?;
     let repository_path: String = {
         let connection = store.lock()?;
         connection.query_row(
@@ -7198,21 +7262,26 @@ fn adopt_installation(
     };
     let root = PathBuf::from(repository_path).canonicalize()?;
     validate_guidance_files(&root, &proposal)?;
-    let manifest_path = root.join(".agents/trip-explorer/manifest.json");
-    let manifest_hash = hash_file(&manifest_path)?
-        .ok_or_else(|| anyhow!("compatible installation manifest is missing"))?;
-    let installed_config: serde_json::Value =
-        serde_json::from_slice(&fs::read(root.join(".agents/trip-explorer/config.json"))?)?;
-    let proposed_config = project_configuration(&proposal)?;
-    if installed_config != proposed_config
-        || serde_json::from_slice::<serde_json::Value>(&fs::read(
-            root.join(".agents/trip-explorer/adapters.json"),
-        )?)? != proposal.adapters
-    {
-        bail!(
+    let manifest_hash = if proposal.application_owned() {
+        crate::workflow_resources::workflow_hash()
+    } else {
+        let manifest_path = root.join(".agents/trip-explorer/manifest.json");
+        let manifest_hash = hash_file(&manifest_path)?
+            .ok_or_else(|| anyhow!("compatible installation manifest is missing"))?;
+        let installed_config: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join(".agents/trip-explorer/config.json"))?)?;
+        let proposed_config = project_configuration(&proposal)?;
+        if installed_config != proposed_config
+            || serde_json::from_slice::<serde_json::Value>(&fs::read(
+                root.join(".agents/trip-explorer/adapters.json"),
+            )?)? != proposal.adapters
+        {
+            bail!(
             "adoption configuration must exactly match the existing validated config and adapters"
         )
-    }
+        }
+        manifest_hash
+    };
     let host_manager = proposal
         .host_manager
         .as_ref()
@@ -7273,9 +7342,9 @@ fn adopt_installation(
         params![project_id,revision],
     )?;
     tx.execute(
-        "UPDATE trip_project_state SET readiness='ready',reason='Existing exact installation adopted after validation',active_config_revision_id=?1,
+        "UPDATE trip_project_state SET readiness='ready',reason=?9,setup_operation_id=?10,active_config_revision_id=?1,
          workflow_id=?2,package_version=?3,upstream_source_hash=?4,overlay_hash=?5,manifest_hash=?6,activated_at=?7,updated_at=?7 WHERE project_id=?8",
-        params![revision,WORKFLOW_ID,PACKAGE_VERSION,source_hash(),overlay_hash(),manifest_hash,now,project_id],
+        params![revision,WORKFLOW_ID,PACKAGE_VERSION,source_hash(),overlay_hash(),manifest_hash,now,project_id,if proposal.application_owned() {"All six roles are ready. LLMRelay will use its bundled workflow."} else {"Existing exact installation adopted after validation"}, setup_id],
     )?;
     let prior_settings: String = tx.query_row(
         "SELECT settings_json FROM projects WHERE id=?1",
@@ -12738,7 +12807,7 @@ fn verified_policy_paths(workspace: &Path, policy: &serde_json::Value) -> Result
         .get("files")
         .and_then(|value| value.as_object())
         .ok_or_else(|| anyhow!("ready task worktree lacks its verified policy file map"))?;
-    if policy_files.is_empty() {
+    if policy_files.is_empty() && !application_policy(policy) {
         bail!("ready worktree policy file map is empty")
     }
     let mut excluded = BTreeSet::new();
@@ -13921,11 +13990,31 @@ fn task_verification_rows(connection: &Connection) -> Result<Vec<serde_json::Val
     Ok(result)
 }
 
+// Standalone files are optional hints during discovery. An unsafe or unreadable
+// tree must never grant adoption or write authority, or prevent app-only setup.
+fn observe_standalone(root: &Path) -> InstallationObservation {
+    detect_installation(root).unwrap_or_else(|_| InstallationObservation {
+        kind: "invalid".into(),
+        canonical_root: ".agents/skills".into(),
+        alternate_roots: vec![],
+        manifest_version: None,
+        customized: false,
+        partial_paths: vec![],
+        conflicts: vec![
+            "LLMRelay could not safely read the standalone workflow. Its files will be left alone."
+                .into(),
+        ],
+        hashes: BTreeMap::new(),
+    })
+}
+
 fn detect_installation(root: &Path) -> Result<InstallationObservation> {
     let canonical = root.canonicalize()?;
     let state = canonical.join(".agents/trip-explorer");
     let skill_root = canonical.join(".agents/skills");
     let alternate = canonical.join(".claude/skills");
+    ensure_no_symlink_ancestry(&canonical, &state.join("manifest.json"))?;
+    ensure_no_symlink_ancestry(&canonical, &skill_root)?;
     let required = [
         "trip-explorer-init",
         "trip-explorer-upgrade",
@@ -13937,10 +14026,21 @@ fn detect_installation(root: &Path) -> Result<InstallationObservation> {
             partial.push(format!(".agents/skills/{name}"));
         }
     }
-    if state.exists() {
+    // The global CLI can keep a preferences file and backups here without installing any skills.
+    if state.exists()
+        && (!state.is_dir()
+            || fs::read_dir(&state)?.any(|entry| {
+                entry.map_or(true, |entry| {
+                    !matches!(
+                        entry.file_name().to_str(),
+                        Some("config.json" | "preserved")
+                    )
+                })
+            }))
+    {
         partial.push(".agents/trip-explorer".into());
     }
-    let alternate_roots = if alternate.exists() {
+    let alternate_roots = if required.iter().any(|name| alternate.join(name).exists()) {
         vec![".claude/skills".into()]
     } else {
         vec![]
@@ -14086,20 +14186,20 @@ fn readiness_from_observation(observation: &InstallationObservation) -> (Project
     match observation.kind.as_str() {
         "absent" => (
             ProjectReadiness::NotInitialized,
-            "No canonical TRIP Explorer installation was found".into(),
+            "Set up the bundled workflow to use a team of agents.".into(),
         ),
         "compatible" => (
             ProjectReadiness::NeedsUpgradeReview,
-            "Compatible installation detected; explicit validation and adoption are required"
+            "Standalone workflow found. Check the roles in Project setup to use LLMRelay."
                 .into(),
         ),
         "partial" | "invalid" => (
             ProjectReadiness::Invalid,
-            "Partial or invalid TRIP Explorer installation requires reconciliation".into(),
+            "Some standalone workflow files are incomplete. Project setup can continue without changing them.".into(),
         ),
         "customized" | "incompatible" | "alternate_root" => (
             ProjectReadiness::NeedsUpgradeReview,
-            "Existing installation requires an explicit three-way canonical migration review"
+            "Standalone workflow found. Project setup uses the bundled version and leaves those files alone."
                 .into(),
         ),
         _ => (
@@ -14110,6 +14210,14 @@ fn readiness_from_observation(observation: &InstallationObservation) -> (Project
 }
 
 fn validate_setup_proposal(proposal: &SetupProposal) -> Result<()> {
+    if proposal.extra.contains_key("workflow_storage") && !proposal.application_owned() {
+        bail!("Unknown workflow storage. Start a new setup in LLMRelay.")
+    }
+    if proposal.application_owned()
+        && (proposal.canonical_migration.is_some() || proposal.local_exclude["approved"] != false)
+    {
+        bail!("App setup cannot change project workflow files or Git exclusions.")
+    }
     if proposal.project_name.trim().is_empty() {
         bail!("project_name is required")
     }
@@ -14142,7 +14250,7 @@ fn validate_setup_proposal(proposal: &SetupProposal) -> Result<()> {
     for guidance in &proposal.guidance {
         validate_relative(guidance)?;
     }
-    if !proposal.guidance.iter().any(|path| path == "AGENTS.md") {
+    if !proposal.application_owned() && !proposal.guidance.iter().any(|path| path == "AGENTS.md") {
         bail!("approved root AGENTS.md must be included in project guidance")
     }
     let expected: BTreeSet<_> = DELEGATED_ROLES.iter().map(|r| r.to_string()).collect();
@@ -14305,6 +14413,10 @@ fn setup_proposal_preserving_configuration(
     setup_id: &str,
     proposed: &serde_json::Value,
 ) -> Result<SetupProposal> {
+    if proposed["workflow_storage"] == "application" {
+        // Project-local adapters and commands are not inputs to managed setup.
+        return Ok(serde_json::from_value(proposed.clone())?);
+    }
     let repository: String = store.lock()?.query_row(
         "SELECT p.repository_path FROM trip_setup_operations so JOIN projects p ON p.id=so.project_id WHERE so.id=?1",
         params![setup_id], |row| row.get(0),
@@ -14384,7 +14496,38 @@ fn setup_proposal_preserving_configuration(
 }
 
 fn validate_guidance_files(root: &Path, proposal: &SetupProposal) -> Result<()> {
+    if proposal.application_owned() {
+        let path = root.join("AGENTS.md");
+        ensure_no_symlink_ancestry(root, &path)?;
+        let existing = match fs::read_to_string(&path) {
+            Ok(content) => {
+                if !proposal.guidance.iter().any(|path| path == "AGENTS.md") {
+                    bail!("Include the existing AGENTS.md in project guidance.")
+                }
+                content
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error.into()),
+        };
+        if proposal.agents_file["approved_content"] != existing {
+            bail!("AGENTS.md changed. Refresh Project setup to review the latest guidance.")
+        }
+    }
     for relative in &proposal.guidance {
+        if proposal.application_owned()
+            && [
+                ".agents/skills",
+                ".agents/trip-explorer",
+                ".agents/trip",
+                ".claude/skills",
+                ".codex/skills",
+                ".gemini/skills",
+            ]
+            .iter()
+            .any(|prefix| Path::new(&relative.to_ascii_lowercase()).starts_with(prefix))
+        {
+            bail!("Choose project guidance outside standalone workflow folders.")
+        }
         let path = contained_path(root, relative, false)?;
         match fs::symlink_metadata(&path) {
             Ok(metadata) if !metadata.is_file() => {
@@ -14392,7 +14535,9 @@ fn validate_guidance_files(root: &Path, proposal: &SetupProposal) -> Result<()> 
             }
             Ok(_) => {}
             Err(error)
-                if error.kind() == std::io::ErrorKind::NotFound && relative == "AGENTS.md" => {}
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && relative == "AGENTS.md"
+                    && !proposal.application_owned() => {}
             Err(error) => {
                 return Err(error).with_context(|| format!("read guidance file {relative}"))
             }
@@ -14412,6 +14557,9 @@ fn validate_agents_preservation(
     };
     let root = PathBuf::from(repository).canonicalize()?;
     validate_guidance_files(&root, proposal)?;
+    if proposal.application_owned() {
+        return Ok(());
+    }
     let path = root.join("AGENTS.md");
     ensure_no_symlink_ancestry(&root, &path)?;
     let existing = match fs::read(&path) {
@@ -14431,15 +14579,60 @@ fn validate_agents_preservation(
     Ok(())
 }
 
+fn require_current_installation_plan(files: &[JournalFile]) -> Result<()> {
+    let manifest = files
+        .iter()
+        .find(|file| file.relative == ".agents/trip-explorer/manifest.json")
+        .ok_or_else(|| anyhow!("The approved file list is missing the workflow manifest."))?;
+    let document: serde_json::Value = serde_json::from_slice(&manifest.bytes)?;
+    let pins = &document["llmrelay"];
+    if !matches_bundle(
+        pins["workflow_id"].as_str(),
+        document["version"].as_str(),
+        pins["upstream_source_hash"].as_str(),
+        pins["overlay_hash"].as_str(),
+    ) {
+        bail!("These files were prepared by another version of LLMRelay. No files were written. Review Project setup again.")
+    }
+    Ok(())
+}
+
+fn require_legacy_write(root: &Path, proposal: &SetupProposal) -> Result<()> {
+    if proposal.application_owned() {
+        bail!("This setup is stored in LLMRelay. Activate the checked roles without installing files.")
+    }
+    let path = root.join(".agents/trip-explorer/manifest.json");
+    ensure_no_symlink_ancestry(root, &path)?;
+    if path.is_file() {
+        let manifest: serde_json::Value = serde_json::from_slice(&fs::read(path)?)
+            .context("Cannot identify the existing workflow. Start a new setup in LLMRelay to leave it unchanged.")?;
+        let version = manifest["version"].as_str().unwrap_or_default();
+        let numeric = |s: &str| {
+            s.split('.')
+                .map(str::parse::<u32>)
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let parts = numeric(version).unwrap_or_default();
+        if parts.len() != 3 || parts > numeric(PACKAGE_VERSION)? {
+            bail!("The standalone workflow is newer or unrecognized. Start a new setup in LLMRelay to leave it unchanged.")
+        }
+    }
+    Ok(())
+}
+
 fn validate_canonical_migration(
     store: &Store,
     setup_id: &str,
     proposal: &SetupProposal,
 ) -> Result<()> {
+    if proposal.application_owned() {
+        return Ok(());
+    }
     let repository: String = {
         let connection = store.lock()?;
         connection.query_row("SELECT p.repository_path FROM trip_setup_operations so JOIN projects p ON p.id=so.project_id WHERE so.id=?1",params![setup_id],|row|row.get(0))?
     };
+    require_legacy_write(Path::new(&repository), proposal)?;
     let observation = detect_installation(Path::new(&repository))?;
     if matches!(observation.kind.as_str(), "absent" | "compatible") {
         if proposal.canonical_migration.is_some() {
@@ -14506,6 +14699,19 @@ fn validate_canonical_migration(
     Ok(())
 }
 
+// Only the legacy file installer produces a standalone runner configuration.
+// Its preview and approved output must include the same 0.15 report format.
+fn standalone_configuration(proposal: &SetupProposal) -> Result<serde_json::Value> {
+    let mut config = project_configuration(proposal)?;
+    if config.get("reports").is_none() {
+        config["reports"] = serde_json::json!({"format":"md"});
+    }
+    if !matches!(config["reports"]["format"].as_str(), Some("md" | "html")) {
+        bail!("Choose Markdown or HTML for standalone TRIP reports before installing.")
+    }
+    Ok(config)
+}
+
 fn installation_files(
     store: &Store,
     setup_id: &str,
@@ -14525,7 +14731,7 @@ fn installation_files(
         .ok_or_else(|| anyhow!("host manager preflight receipt is missing"))?;
     let manager_receipt = receipts.remove(manager_index);
     preflight["llmrelay"] = serde_json::json!({"host_manager_receipt": manager_receipt});
-    let config = project_configuration(proposal)?;
+    let config = standalone_configuration(proposal)?;
     let config_bytes = pretty_json(&config)?;
     let adapters_bytes = pretty_json(&proposal.adapters)?;
     let preflight_bytes = pretty_json(&preflight)?;
@@ -14607,6 +14813,9 @@ fn proposed_preimages(
     setup_id: &str,
     proposal: &SetupProposal,
 ) -> Result<Vec<serde_json::Value>> {
+    if proposal.application_owned() {
+        return Ok(Vec::new());
+    }
     let path: String = {
         let connection = store.lock()?;
         connection.query_row("SELECT p.repository_path FROM trip_setup_operations so JOIN projects p ON p.id=so.project_id WHERE so.id=?1",params![setup_id],|row|row.get(0))?
@@ -14622,7 +14831,7 @@ fn proposal_installation_skeleton(
     proposal: &SetupProposal,
 ) -> Result<Vec<JournalFile>> {
     let placeholder = serde_json::json!({"profiles":"pending live probes"});
-    let config = project_configuration(proposal)?;
+    let config = standalone_configuration(proposal)?;
     let mut files = Vec::new();
     for file in PACKAGE_FILES {
         if let Some(rest) = file.relative.strip_prefix("skills/") {
@@ -15247,118 +15456,17 @@ fn rework_guidance_source(
     })))
 }
 
-pub fn materialize_project_policy(
+fn materialize_legacy_package(
     store: &Store,
+    borrowed: bool,
     attempt_id: &str,
+    root: &Path,
     workspace: &Path,
-) -> Result<serde_json::Value> {
-    let resolved_workspace = workspace
-        .canonicalize()
-        .context("Resolve the workspace before TRIP policy preparation")?;
-    let (frozen_policy_json, frozen_workspace_path): (String, String) = store.lock()?.query_row(
-        "SELECT policy_json,path FROM workspaces WHERE attempt_id=?1",
-        params![attempt_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    let workspace = Path::new(&frozen_workspace_path);
-    if workspace.canonicalize()? != resolved_workspace {
-        bail!("The workspace reservation path changed before TRIP policy preparation; no files were changed.")
-    }
-    let frozen_policy: serde_json::Value = serde_json::from_str(&frozen_policy_json)?;
-    let borrowed = crate::workspace::policy_mode(&frozen_policy)?
-        == crate::domain::WorkspaceMode::MainCheckout;
-    let (root, manifest_hash, guidance, rework_source, migration_guidance): (
-        String,
-        String,
-        String,
-        Option<std::result::Result<ReworkGuidanceSource, String>>,
-        Option<serde_json::Value>,
-    ) = {
-        let connection = store.lock()?;
-        require_attempt_ready(&connection, attempt_id, None)?;
-        let (root, manifest_hash, guidance, active_configuration): (String, String, String, String) = connection.query_row(
-            "SELECT p.repository_path,s.manifest_hash,json_extract(r.config_json,'$.guidance'),r.id
-             FROM attempts a JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
-             JOIN trip_project_state s ON s.project_id=p.id JOIN trip_config_revisions r ON r.id=s.active_config_revision_id
-             WHERE a.id=?1 AND s.readiness='ready'",
-            params![attempt_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))
-        )?;
-        let rework_source = rework_guidance_source(
-            &connection,
-            attempt_id,
-            &manifest_hash,
-            &active_configuration,
-        )?;
-        let migration: Option<(String, String, bool)> = connection.query_row(
-            "SELECT preserved_json,from_workflow_id,COALESCE(config_revision_id=?3 AND target_manifest_hash=?4
-                AND target_workflow_hash=?5 AND target_source_hash=?6 AND target_overlay_hash=?7,0)
-             FROM trip_legacy_migrations WHERE attempt_id=?1 AND to_workflow_id=?2",
-            params![attempt_id,WORKFLOW_ID,active_configuration,manifest_hash,
-                crate::workflow_resources::workflow_hash(),source_hash(),overlay_hash()],
-            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-        ).optional()?;
-        let migration_guidance = if let Some((preserved, from_workflow, target_bound)) = migration {
-            let preserved: serde_json::Value = serde_json::from_str(&preserved)?;
-            if !target_bound || preserved["prior_workflow"].as_str() != Some(from_workflow.as_str())
-            {
-                bail!("migration receipt does not match the authorized source and activated target")
-            }
-            Some(verified_migration_guidance(
-                &connection,
-                attempt_id,
-                workspace,
-                &preserved,
-            )?)
-        } else {
-            None
-        };
-        (
-            root,
-            manifest_hash,
-            guidance,
-            rework_source,
-            migration_guidance,
-        )
-    };
-    let root = PathBuf::from(root).canonicalize()?;
-    if borrowed {
-        let connection = store.lock()?;
-        let task_id: String = connection.query_row(
-            "SELECT task_id FROM attempts WHERE id=?1",
-            params![attempt_id],
-            |row| row.get(0),
-        )?;
-        crate::workflow::validate_workspace_checkout(&connection, &task_id, &frozen_policy)?;
-        let claimed: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM workspaces w JOIN attempts a ON a.id=w.attempt_id JOIN claims c ON
-               (c.attempt_id=a.id OR (c.attempt_id=a.parent_attempt_id AND EXISTS(SELECT 1 FROM rework_intents ri
-                  WHERE ri.new_attempt_id=a.id AND ri.parent_attempt_id=c.attempt_id AND ri.state='materializing')))
-             JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
-             WHERE a.id=?1 AND c.repository_identity=w.repository_identity
-               AND w.repository_identity=p.repository_identity
-               AND c.state IN ('reserved','running') AND w.state IN ('reserved','unknown','recovery_required'))",
-            params![attempt_id], |row| row.get(0),
-        )?;
-        if !claimed
-            || connection.query_row(
-                crate::review::ACTIVE_WRITER_SQL,
-                params![attempt_id],
-                |row| row.get::<_, bool>(0),
-            )?
-        {
-            bail!("Main checkout policy preparation requires its physical repository claim and no active writer; stop the writer before retrying.")
-        }
-        if root != resolved_workspace
-            || Path::new(&frozen_workspace_path).canonicalize()? != root
-            || frozen_policy["checkout_authorization"]["checkout_root"].as_str() != root.to_str()
-        {
-            bail!("The authorized Main checkout changed. Relink the project and authorize it with Queue task; TRIP did not change checkout files.")
-        }
-    } else if root == resolved_workspace {
-        bail!("TRIP preparation at the registered checkout requires explicit Main checkout authorization; no files were changed.")
-    }
+    manifest_hash: &str,
+) -> Result<BTreeMap<String, serde_json::Value>> {
+    let mut copied = BTreeMap::new();
     let manifest_path = root.join(".agents/trip-explorer/manifest.json");
-    if hash_file(&manifest_path)?.as_deref() != Some(manifest_hash.as_str()) {
+    if hash_file(&manifest_path)?.as_deref() != Some(manifest_hash) {
         if borrowed {
             bail!("The activated TRIP manifest is missing or changed. Restore matching files or review Project setup; Main checkout preparation never overwrites them.")
         }
@@ -15366,19 +15474,13 @@ pub fn materialize_project_policy(
     }
     let manifest: serde_json::Value = serde_json::from_slice(&fs::read(&manifest_path)?)?;
     let read_activated = |source: &Path, expected: &str| -> Result<Vec<u8>> {
-        let result = read_verified_regular(&root, source, expected);
+        let result = read_verified_regular(root, source, expected);
         if borrowed {
             result.context("TRIP activated files are unavailable or changed. Restore matching files or review Project setup; Main checkout preparation never overwrites them")
         } else {
             result
         }
     };
-    let mut copied = BTreeMap::new();
-    let allowed_prefixes = [
-        ".agents/skills/",
-        ".agents/trip-explorer/bin/",
-        ".agents/trip-explorer/base/",
-    ];
     for (relative, expected) in manifest
         .get("base")
         .and_then(|v| v.as_object())
@@ -15494,12 +15596,138 @@ pub fn materialize_project_policy(
         workspace,
         &workspace.join(".agents/trip-explorer/manifest.json"),
         &manifest_bytes,
-        &manifest_hash,
+        manifest_hash,
     )?;
     copied.insert(
         ".agents/trip-explorer/manifest.json".into(),
-        serde_json::Value::String(manifest_hash.clone()),
+        serde_json::Value::String(manifest_hash.to_owned()),
     );
+    Ok(copied)
+}
+
+pub fn materialize_project_policy(
+    store: &Store,
+    attempt_id: &str,
+    workspace: &Path,
+) -> Result<serde_json::Value> {
+    let resolved_workspace = workspace
+        .canonicalize()
+        .context("Resolve the workspace before TRIP policy preparation")?;
+    let (frozen_policy_json, frozen_workspace_path): (String, String) = store.lock()?.query_row(
+        "SELECT policy_json,path FROM workspaces WHERE attempt_id=?1",
+        params![attempt_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let workspace = Path::new(&frozen_workspace_path);
+    if workspace.canonicalize()? != resolved_workspace {
+        bail!("The workspace reservation path changed before TRIP policy preparation; no files were changed.")
+    }
+    let frozen_policy: serde_json::Value = serde_json::from_str(&frozen_policy_json)?;
+    let borrowed = crate::workspace::policy_mode(&frozen_policy)?
+        == crate::domain::WorkspaceMode::MainCheckout;
+    let (root, manifest_hash, guidance, rework_source, migration_guidance): (
+        String,
+        String,
+        String,
+        Option<std::result::Result<ReworkGuidanceSource, String>>,
+        Option<serde_json::Value>,
+    ) = {
+        let connection = store.lock()?;
+        require_attempt_ready(&connection, attempt_id, None)?;
+        let (root, manifest_hash, guidance, active_configuration): (String, String, String, String) = connection.query_row(
+            "SELECT p.repository_path,s.manifest_hash,json_extract(r.config_json,'$.guidance'),r.id
+             FROM attempts a JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
+             JOIN trip_project_state s ON s.project_id=p.id JOIN trip_config_revisions r ON r.id=s.active_config_revision_id
+             WHERE a.id=?1 AND s.readiness='ready'",
+            params![attempt_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))
+        )?;
+        let rework_source = rework_guidance_source(
+            &connection,
+            attempt_id,
+            &manifest_hash,
+            &active_configuration,
+        )?;
+        let migration: Option<(String, String, bool)> = connection.query_row(
+            "SELECT preserved_json,from_workflow_id,COALESCE(config_revision_id=?3 AND target_manifest_hash=?4
+                AND target_workflow_hash=?5 AND target_source_hash=?6 AND target_overlay_hash=?7,0)
+             FROM trip_legacy_migrations WHERE attempt_id=?1 AND to_workflow_id=?2",
+            params![attempt_id,WORKFLOW_ID,active_configuration,manifest_hash,
+                crate::workflow_resources::workflow_hash(),source_hash(),overlay_hash()],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+        ).optional()?;
+        let migration_guidance = if let Some((preserved, from_workflow, target_bound)) = migration {
+            let preserved: serde_json::Value = serde_json::from_str(&preserved)?;
+            if !target_bound || preserved["prior_workflow"].as_str() != Some(from_workflow.as_str())
+            {
+                bail!("migration receipt does not match the authorized source and activated target")
+            }
+            Some(verified_migration_guidance(
+                &connection,
+                attempt_id,
+                workspace,
+                &preserved,
+            )?)
+        } else {
+            None
+        };
+        (
+            root,
+            manifest_hash,
+            guidance,
+            rework_source,
+            migration_guidance,
+        )
+    };
+    let root = PathBuf::from(root).canonicalize()?;
+    if borrowed {
+        let connection = store.lock()?;
+        let task_id: String = connection.query_row(
+            "SELECT task_id FROM attempts WHERE id=?1",
+            params![attempt_id],
+            |row| row.get(0),
+        )?;
+        crate::workflow::validate_workspace_checkout(&connection, &task_id, &frozen_policy)?;
+        let claimed: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspaces w JOIN attempts a ON a.id=w.attempt_id JOIN claims c ON
+               (c.attempt_id=a.id OR (c.attempt_id=a.parent_attempt_id AND EXISTS(SELECT 1 FROM rework_intents ri
+                  WHERE ri.new_attempt_id=a.id AND ri.parent_attempt_id=c.attempt_id AND ri.state='materializing')))
+             JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
+             WHERE a.id=?1 AND c.repository_identity=w.repository_identity
+               AND w.repository_identity=p.repository_identity
+               AND c.state IN ('reserved','running') AND w.state IN ('reserved','unknown','recovery_required'))",
+            params![attempt_id], |row| row.get(0),
+        )?;
+        if !claimed
+            || connection.query_row(
+                crate::review::ACTIVE_WRITER_SQL,
+                params![attempt_id],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            bail!("Main checkout policy preparation requires its physical repository claim and no active writer; stop the writer before retrying.")
+        }
+        if root != resolved_workspace
+            || Path::new(&frozen_workspace_path).canonicalize()? != root
+            || frozen_policy["checkout_authorization"]["checkout_root"].as_str() != root.to_str()
+        {
+            bail!("The authorized Main checkout changed. Relink the project and authorize it with Queue task; TRIP did not change checkout files.")
+        }
+    } else if root == resolved_workspace {
+        bail!("TRIP preparation at the registered checkout requires explicit Main checkout authorization; no files were changed.")
+    }
+    let managed = manifest_hash == crate::workflow_resources::workflow_hash();
+    let mut copied = if managed {
+        BTreeMap::new()
+    } else {
+        materialize_legacy_package(
+            store,
+            borrowed,
+            attempt_id,
+            &root,
+            workspace,
+            &manifest_hash,
+        )?
+    };
     let guidance: Vec<String> = serde_json::from_str(&guidance)?;
     let mut preserved_guidance = Vec::new();
     for relative in guidance {
@@ -15582,7 +15810,19 @@ pub fn materialize_project_policy(
     if task_profiles.len() != 6 {
         bail!("attempt policy materialization requires six frozen effective task profiles")
     }
+    let allowed_prefixes: &[&str] = if managed {
+        &[]
+    } else {
+        &[
+            ".agents/skills/",
+            ".agents/trip-explorer/bin/",
+            ".agents/trip-explorer/base/",
+        ]
+    };
     let mut policy = serde_json::json!({"kind":"activated_project","workflow_id":WORKFLOW_ID,"upstream_source_hash":source_hash(),"overlay_hash":overlay_hash(),"manifest_hash":manifest_hash,"files":copied,"allowed_prefixes":allowed_prefixes,"base_project_configuration_distinct":true,"task_profiles":task_profiles,"uncommitted_guidance":"approved overlay; not asserted present in base Git revision"});
+    if managed {
+        policy["workflow_storage"] = "application".into();
+    }
     for key in [
         "baseline_snapshot_id",
         "main_verification",
@@ -15761,64 +16001,66 @@ pub fn start_baseline_problem(
             root.display()
         )));
     }
-    let manifest_path = root.join(".agents/trip-explorer/manifest.json");
-    let Some(observed_manifest) = hash_file(&manifest_path)? else {
-        return Ok(Some(
+    let mut expected: Vec<(String, String, bool)> = Vec::new();
+    if manifest_hash != crate::workflow_resources::workflow_hash() {
+        let manifest_path = root.join(".agents/trip-explorer/manifest.json");
+        let Some(observed_manifest) = hash_file(&manifest_path)? else {
+            return Ok(Some(
             "The activated workflow files are missing from the project folder (.agents/trip-explorer/manifest.json). Restore them, or open Project setup to set up the project again.".into(),
         ));
-    };
-    if observed_manifest != manifest_hash {
-        return Ok(Some(
+        };
+        if observed_manifest != manifest_hash {
+            return Ok(Some(
             "The activated workflow files in the project folder changed after setup (.agents/trip-explorer/manifest.json). Open Project setup to review the change. LLMRelay will not overwrite it.".into(),
         ));
-    }
-    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(&manifest_path)?)?;
-    // Mirrors the destinations `materialize_project_policy` writes.
-    let mut expected: Vec<(String, String, bool)> = Vec::new();
-    for (relative, hash) in manifest
-        .get("base")
-        .and_then(|value| value.as_object())
-        .into_iter()
-        .flatten()
-    {
-        validate_relative(relative)?;
-        let hash = hash.as_str().unwrap_or_default().to_owned();
+        }
+        let manifest: serde_json::Value = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+        // Mirrors the destinations `materialize_project_policy` writes.
+        for (relative, hash) in manifest
+            .get("base")
+            .and_then(|value| value.as_object())
+            .into_iter()
+            .flatten()
+        {
+            validate_relative(relative)?;
+            let hash = hash.as_str().unwrap_or_default().to_owned();
+            expected.push((
+                format!(".agents/trip-explorer/base/{PACKAGE_VERSION}/{relative}"),
+                hash.clone(),
+                false,
+            ));
+            if let Some(rest) = relative.strip_prefix("skills/") {
+                expected.push((format!(".agents/skills/{rest}"), hash, false));
+            }
+        }
+        for (relative, hash) in manifest
+            .get("bin")
+            .and_then(|value| value.as_object())
+            .into_iter()
+            .flatten()
+        {
+            validate_relative(relative)?;
+            expected.push((
+                format!(".agents/trip-explorer/bin/{relative}"),
+                hash.as_str().unwrap_or_default().to_owned(),
+                false,
+            ));
+        }
+        for (relative, hash_key) in [
+            (".agents/trip-explorer/config.json", "config_sha256"),
+            (".agents/trip-explorer/adapters.json", "adapters_sha256"),
+            (".agents/trip-explorer/preflight.json", "preflight_sha256"),
+        ] {
+            if let Some(hash) = manifest.get(hash_key).and_then(|value| value.as_str()) {
+                expected.push((relative.into(), hash.into(), false));
+            }
+        }
         expected.push((
-            format!(".agents/trip-explorer/base/{PACKAGE_VERSION}/{relative}"),
-            hash.clone(),
+            ".agents/trip-explorer/manifest.json".into(),
+            manifest_hash.clone(),
             false,
         ));
-        if let Some(rest) = relative.strip_prefix("skills/") {
-            expected.push((format!(".agents/skills/{rest}"), hash, false));
-        }
     }
-    for (relative, hash) in manifest
-        .get("bin")
-        .and_then(|value| value.as_object())
-        .into_iter()
-        .flatten()
-    {
-        validate_relative(relative)?;
-        expected.push((
-            format!(".agents/trip-explorer/bin/{relative}"),
-            hash.as_str().unwrap_or_default().to_owned(),
-            false,
-        ));
-    }
-    for (relative, hash_key) in [
-        (".agents/trip-explorer/config.json", "config_sha256"),
-        (".agents/trip-explorer/adapters.json", "adapters_sha256"),
-        (".agents/trip-explorer/preflight.json", "preflight_sha256"),
-    ] {
-        if let Some(hash) = manifest.get(hash_key).and_then(|value| value.as_str()) {
-            expected.push((relative.into(), hash.into(), false));
-        }
-    }
-    expected.push((
-        ".agents/trip-explorer/manifest.json".into(),
-        manifest_hash.clone(),
-        false,
-    ));
     let guidance: Vec<String> = guidance
         .as_deref()
         .map(serde_json::from_str)
@@ -15828,6 +16070,8 @@ pub fn start_baseline_problem(
         validate_relative(&relative)?;
         if let Some(hash) = hash_file(&root.join(&relative))? {
             expected.push((relative, hash, true));
+        } else if manifest_hash == crate::workflow_resources::workflow_hash() {
+            return Ok(Some(format!("Project guidance is missing ({relative}). Restore the file or update Project setup.")));
         }
     }
     let paths = expected
@@ -16388,7 +16632,7 @@ fn bounded_inventory(store: &Store, project_id: &str) -> Result<serde_json::Valu
         let kind = entry.file_type()?;
         entries.push(serde_json::json!({"name":name,"kind":if kind.is_dir(){"directory"}else if kind.is_file(){"file"}else{"other"}}));
     }
-    let installation = detect_installation(&repo.root)?;
+    let installation = observe_standalone(&repo.root);
     Ok(
         serde_json::json!({"repository_root":repo.root,"repository_identity":repo.identity,"head":repo.head,"branch":repo.branch,"dirty":repo.dirty,"entries":entries,"trip_installation":installation}),
     )
@@ -17354,6 +17598,7 @@ fn collect_tree_hashes(
     if !directory.exists() {
         return Ok(());
     }
+    ensure_no_symlink_ancestry(root, directory)?;
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let path = entry.path();

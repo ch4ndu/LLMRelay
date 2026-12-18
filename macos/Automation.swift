@@ -71,7 +71,7 @@ private struct AutomationWorkspace: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Picker("Automation section", selection: $section) {
+            Picker("Automation section", selection: scope.model.guardedSelection($section)) {
                 ForEach(["Project knowledge", "Task knowledge", "Profile sets", "Recipes", "Schedules"], id: \.self) {
                     Text($0).tag($0)
                 }
@@ -629,13 +629,17 @@ private struct NoteDraft: View {
         NoteSourcePicker(scope: scope, selectors: $selectors).id(scope.task.id)
         HStack {
             Button("Save knowledge draft…", action: save).disabled(!valid)
-            Button("Discard draft edits", action: cancel)
+            Button("Discard draft edits") { if scope.model.canDiscardEdits() { cancel() } }
             if !sameRepository {
                 Text("The project repository changed. Copy your edits and reopen the note.")
             } else if !valid {
                 Text("Use a title up to 256 bytes, a statement up to 8192 bytes, 1–16 sources and up to 16 tags. Category and tags allow 64 bytes each.").font(.caption)
             }
         }
+        .protectEdits(scope.model, name: "project note", value: [
+            J.string(title), .string(statement), .string(category), .string(tags),
+            .array(selectors), .string(commit), .string(path)
+        ])
     }
 
     private var repository: some View {
@@ -1522,8 +1526,9 @@ private struct ProfileEditor: View {
                              outcome: "saved", title: "Save profile set",
                              detail: "\(name)\nConfiguration \(config.text)\n\(roleSummary(roles))", saved: close)
             }.disabled(!valid)
-            Button("Discard edits", action: close)
+            Button("Discard edits") { if scope.model.canDiscardEdits() { close() } }
         }
+        .protectEdits(scope.model, name: "profile set", value: [.string(name), roles, config])
     }
 }
 
@@ -1709,8 +1714,12 @@ private struct RecipeEditor: View {
         }
         HStack {
             Button("Save recipe…", action: save).disabled(!canSave)
-            Button("Discard edits", action: close)
+            Button("Discard edits") { if scope.model.canDiscardEdits() { close() } }
         }
+        .protectEdits(scope.model, name: "recipe", value: [
+            J.string(name), .string(title), .string(description), .string(criteria), .string(priority),
+            .bool(single), .string(configuration), .string(profile), .array(selected.map(J.string))
+        ])
     }
 
     @ViewBuilder private var writerFields: some View {
@@ -1964,8 +1973,9 @@ private struct ScheduleEditor: View {
         if !scope.editable(base, .schedule) { Text("This schedule changed. Copy your edits and reopen it.") }
         HStack {
             Button(enabled ? "Save enabled schedule…" : "Save paused schedule…", action: save).disabled(!valid)
-            Button("Discard edits", action: close)
+            Button("Discard edits") { if scope.model.canDiscardEdits() { close() } }
         }
+        .protectEdits(scope.model, name: "schedule", value: [name, revision, cadence, anchor])
     }
 
     private func save() {
