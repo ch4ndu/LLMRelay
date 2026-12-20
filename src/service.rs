@@ -96,6 +96,7 @@ pub struct ServiceStatus {
     pub data_dir: PathBuf,
     pub diagnostics: PathBuf,
     pub installed: bool,
+    pub has_workspace_data: bool,
     pub login_enabled: bool,
     pub login_pending: Option<LoginOperation>,
     pub desired_running: bool,
@@ -195,11 +196,14 @@ pub(crate) fn environment() -> Result<Vec<(String, String)>> {
 impl Layout {
     fn new(paths: &InstancePaths) -> Result<Self> {
         let (home, _, uid) = owner_identity()?;
+        Ok(Self::in_home(paths, home, uid))
+    }
+    fn in_home(paths: &InstancePaths, home: PathBuf, uid: u32) -> Self {
         let key = paths.root_key();
         let base = home.join("Library/Application Support/LLMRelay/Services");
         let directory = base.join(&key);
         let label = format!("com.llmrelay.service.{key}");
-        Ok(Self {
+        Self {
             paths: paths.clone(),
             uid,
             lifecycle: base.join(format!("{key}.lock")),
@@ -211,7 +215,7 @@ impl Layout {
             directory,
             label,
             home,
-        })
+        }
     }
 
     fn lock(&self) -> Result<LifecycleLock> {
@@ -781,29 +785,180 @@ pub(crate) fn acquire_install_owner(paths: &InstancePaths) -> Result<InstanceLoc
     acquire_stopped_owner(paths, Store::open_maintenance_readonly)
 }
 
-pub(crate) fn create_instance(id: uuid::Uuid) -> Result<InstancePaths> {
+// A switch only publishes a different default. Never open either database,
+// move drafts, or process a pending request as part of changing the selector.
+pub(crate) fn switch_workspace(
+    current: &InstancePaths,
+    destination: &Path,
+    create: bool,
+    confirm: Option<&str>,
+) -> Result<serde_json::Value> {
+    require_macos()?;
     let (home, _, _) = owner_identity()?;
-    create_instance_in(&home, id)
+    switch_workspace_in(&home, current, destination, create, confirm)
 }
 
-fn create_instance_in(home: &Path, id: uuid::Uuid) -> Result<InstancePaths> {
-    use std::os::unix::fs::DirBuilderExt;
-    let instances = crate::config::instances_directory(home);
-    create_owned_directories(home, &instances)?;
-    let selection = instances.join("current");
-    if let Some(bytes) = read_optional(&selection, 36)? {
-        uuid::Uuid::parse_str(std::str::from_utf8(&bytes)?)?;
+struct StoppedWorkspace {
+    _lifecycle: LifecycleLock,
+    _instance: Option<InstanceLock>,
+    _journal: File,
+    fingerprint: String,
+    pending: bool,
+}
+
+fn stopped_workspace(home: &Path, paths: &InstancePaths, create: bool) -> Result<StoppedWorkspace> {
+    let layout = Layout::in_home(paths, home.to_owned(), fs::metadata(home)?.uid());
+    let lifecycle = layout.lock()?;
+    if layout.pending.try_exists()?
+        || publish_path(&layout.pending)?.try_exists()?
+        || layout.read_login()?.is_some()
+        || publish_path(&layout.login)?.try_exists()?
+        || publish_path(&layout.manifest)?.try_exists()?
+    {
+        bail!("Finish installation or login changes and turn off start at login first.")
     }
-    let name = id.to_string();
-    let directory = instances.join(&name);
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&directory)
-        .context("Could not create a new private instance folder")?;
-    sync_dir(&instances)?;
-    let paths = InstancePaths::resolve(Some(directory))?;
-    crate::config::atomic_write_mode(&selection, name.as_bytes(), Some(0o600))?;
-    Ok(paths)
+    let manifest = layout.read_manifest()?;
+    if let Some(record) = &manifest {
+        if create
+            || record.desired_running
+            || record.login_enabled
+            || record.login_pending.is_some()
+            || matches!(layout.loaded_job(record)?, Some(LaunchJob::Active(_)))
+        {
+            bail!("Stop the service and turn off start at login in both workspaces first.")
+        }
+    }
+    let (instance, directory) = if create {
+        if paths.root.try_exists()? {
+            bail!("This folder already exists. Review the workspace again.")
+        }
+        (None, None)
+    } else {
+        verify_directory_chain(home, &paths.root)?;
+        let root = fs::symlink_metadata(&paths.root)?;
+        verify_metadata(&root, true, true)?;
+        // Installation may be blocked by the database version or a recovery hold.
+        // Unlike install/uninstall, switching takes only a process ownership lock.
+        create_owned_directories(home, &paths.runtime)?;
+        let owner =
+            InstanceLock::acquire(paths).context("Couldn’t confirm the service stopped.")?;
+        (Some(owner), Some((root.dev(), root.ino())))
+    };
+
+    // Share DesktopJournal's advisory lock with every running copy of the app.
+    let journals = home.join("Library/Application Support/LLMRelayMenu");
+    let journal = journals.join(paths.root_key());
+    create_owned_directories(home, &journal)?;
+    verify_metadata(&fs::symlink_metadata(journals)?, true, true)?;
+    verify_metadata(&fs::symlink_metadata(&journal)?, true, true)?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(journal.join("requests.lock"))?;
+    verify_metadata(&lock.metadata()?, false, true)?;
+    if lock.metadata()?.nlink() != 1 {
+        bail!("The workspace request lock has unexpected links.")
+    }
+    lock.try_lock_exclusive()
+        .context("Another window is saving a request.")?;
+    let fingerprint = |name: &str| -> Result<Option<String>> {
+        let path = journal.join(name);
+        let Some(data) = read_optional(&path, 2 * 1024 * 1024)? else {
+            return Ok(None);
+        };
+        if fs::symlink_metadata(path)?.nlink() != 1 {
+            bail!("The workspace request file has unexpected links.")
+        }
+        Ok(Some(hash(&data)))
+    };
+    let pending = fingerprint("pending.json")?;
+    let forms = fingerprint("forms.json")?;
+    if create && (pending.is_some() || forms.is_some()) {
+        bail!("This workspace already has saved work.")
+    }
+    let fingerprint = hash(&serde_json::to_vec(&(
+        &paths.root,
+        directory,
+        manifest,
+        &pending,
+        forms,
+    ))?);
+    Ok(StoppedWorkspace {
+        _lifecycle: lifecycle,
+        _instance: instance,
+        _journal: lock,
+        fingerprint,
+        pending: pending.is_some(),
+    })
+}
+
+fn switch_workspace_in(
+    home: &Path,
+    current: &InstancePaths,
+    destination: &Path,
+    create: bool,
+    confirm: Option<&str>,
+) -> Result<serde_json::Value> {
+    let instances = crate::config::instances_directory(home);
+    let original = crate::config::original_root(home)?;
+    let name = destination
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("Missing workspace name")?;
+    if create || destination != original {
+        let id = uuid::Uuid::parse_str(name)?;
+        if destination != instances.join(id.to_string()) {
+            bail!("Choose a workspace managed by this app.")
+        }
+    }
+    let target = InstancePaths::resolve(Some(destination.to_owned()))?;
+    if target.root != destination
+        || current.root == target.root
+        || current.root != crate::config::default_root(home)?
+    {
+        bail!("The default workspace changed. Reopen LLMRelay and review it again.")
+    }
+    create_owned_directories(home, &instances)?;
+    let from = stopped_workspace(home, current, false)?;
+    let to = stopped_workspace(home, &target, create)?;
+    // All switches from this default must own its lifecycle lock. Check again
+    // after taking both locks to reject stale previews and concurrent switches.
+    if current.root != crate::config::default_root(home)? {
+        bail!("The selected workspace changed.")
+    }
+    let token = hash(&serde_json::to_vec(&(
+        &from.fingerprint,
+        &to.fingerprint,
+        create,
+    ))?);
+    if let Some(confirmed) = confirm {
+        if token != confirmed {
+            bail!("The workspace or its saved work changed. Review it again.")
+        }
+        let selection = instances.join("current");
+        if create {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(destination)?;
+            create_owned_directories(home, &target.runtime)?;
+            sync_dir(&instances)?;
+        }
+        let _created_owner = create.then(|| InstanceLock::acquire(&target)).transpose()?;
+        if destination == original {
+            if destination != crate::config::original_root(home)? {
+                bail!("The original workspace changed.")
+            }
+            remove_if_present(&selection)?;
+        } else {
+            crate::config::atomic_write_mode(&selection, name.as_bytes(), Some(0o600))?;
+        }
+    }
+    Ok(serde_json::json!({
+        "instance_key":current.root_key(), "destination":destination, "confirmation":token,
+        "pending":from.pending, "destination_pending":to.pending, "selected":confirm.is_some()
+    }))
 }
 
 fn installer_bytes() -> Result<Vec<u8>> {
@@ -1193,6 +1348,7 @@ pub(crate) async fn status(paths: &InstancePaths) -> Result<ServiceStatus> {
             data_dir: owned.root.clone(),
             diagnostics: owned.logs,
             installed: manifest.is_some(),
+            has_workspace_data: owned.database.try_exists().unwrap_or(true),
             login_enabled: login.0,
             login_pending: login.1,
             desired_running: manifest.as_ref().is_some_and(|m| m.desired_running),
@@ -1403,7 +1559,7 @@ fn read_optional(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
 fn read_owned_optional(path: &Path, limit: u64, private: bool) -> Result<Option<Vec<u8>>> {
     let mut file = match OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)
     {
         Ok(file) => file,
@@ -1592,27 +1748,134 @@ mod tests {
     }
 
     #[test]
-    fn fresh_instance_preserves_legacy_and_remembers_only_a_private_folder() -> Result<()> {
-        let home = std::env::temp_dir().join(format!("relay-home-{}", uuid::Uuid::new_v4()));
+    fn workspace_switch_keeps_both_journals_and_returns_to_the_original() -> Result<()> {
+        for legacy in [false, true] {
+            let home = std::env::temp_dir().join(format!("relay-switch-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&home)?;
+            let home = fs::canonicalize(home)?;
+            let instances = crate::config::instances_directory(&home);
+            let original = if legacy {
+                home.join("Library/Application Support/AgenticJira")
+            } else {
+                instances.join("Default")
+            };
+            create_owned_directories(&home, &original)?;
+            let paths = InstancePaths::resolve(Some(original.clone()))?;
+            let journal = |p: &InstancePaths| {
+                home.join("Library/Application Support/LLMRelayMenu")
+                    .join(p.root_key())
+            };
+            let old = journal(&paths);
+            create_owned_directories(&home, &old)?;
+            let write =
+                |p: &Path, data: &[u8]| crate::config::atomic_write_mode(p, data, Some(0o600));
+            write(&old.join("pending.json"), b"request A")?;
+            write(&old.join("forms.json"), b"draft A")?;
+            write(&original.join("sentinel"), b"original")?;
+            let next = instances.join(uuid::Uuid::new_v4().to_string());
+            let choose =
+                |token: Option<&str>| switch_workspace_in(&home, &paths, &next, true, token);
+            let preview = choose(None)?;
+            assert_eq!(preview["pending"], true);
+            assert_eq!(preview["selected"], false);
+            assert!(!next.exists());
+            let token = preview["confirmation"].as_str().unwrap();
+            write(&old.join("forms.json"), b"draft B")?;
+            assert!(choose(Some(token)).is_err());
+            write(&old.join("forms.json"), b"draft A")?;
+            fs::hard_link(old.join("pending.json"), old.join("duplicate"))?;
+            assert!(choose(Some(token)).is_err());
+            fs::remove_file(old.join("duplicate"))?;
+            write(&old.join("pending.json"), b"request B")?;
+            assert!(choose(Some(token)).is_err());
+            write(&old.join("pending.json"), b"request A")?;
+            let concurrent = InstanceLock::acquire(&paths)?;
+            assert!(choose(Some(token)).is_err());
+            drop(concurrent);
+            let journal_lock = File::open(old.join("requests.lock"))?;
+            journal_lock.try_lock_exclusive()?;
+            assert!(choose(Some(token)).is_err());
+            drop(journal_lock);
+            assert_eq!(crate::config::default_root(&home)?, original);
+            let committed = choose(Some(token))?;
+            assert_eq!(committed["selected"], true);
+            assert_eq!(crate::config::default_root(&home)?, next);
+            assert!(choose(Some(token)).is_err());
+            let fresh = InstancePaths::resolve(Some(next.clone()))?;
+            assert!(!fresh.database.exists());
+            assert!(!journal(&fresh).join("pending.json").exists());
+            write(&journal(&fresh).join("pending.json"), b"request C")?;
+            let back =
+                |token: Option<&str>| switch_workspace_in(&home, &fresh, &original, false, token);
+            let preview = back(None)?;
+            assert_eq!(preview["destination_pending"], true);
+            let token = preview["confirmation"].as_str().unwrap();
+            write(&old.join("pending.json"), b"request D")?;
+            assert!(back(Some(token)).is_err());
+            write(&old.join("pending.json"), b"request A")?;
+            back(Some(token))?;
+            assert_eq!(crate::config::default_root(&home)?, original);
+            assert_eq!(fs::read(original.join("sentinel"))?, b"original");
+            assert_eq!(fs::read(old.join("pending.json"))?, b"request A");
+            assert_eq!(fs::read(old.join("forms.json"))?, b"draft A");
+            assert_eq!(
+                fs::read(journal(&fresh).join("pending.json"))?,
+                b"request C"
+            );
+            assert_eq!(
+                switch_workspace_in(&home, &paths, &next, false, None)?["destination_pending"],
+                true
+            );
+            fs::remove_dir_all(home)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_switch_refuses_explicit_roots_and_unfinished_lifecycle_changes() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("relay-switch-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&home)?;
         let home = fs::canonicalize(home)?;
         let instances = crate::config::instances_directory(&home);
-        let resolve = || crate::config::default_root(&home);
-        assert_eq!(resolve()?, instances.join("Default"));
-        let legacy = home.join("Library/Application Support/AgenticJira");
-        fs::create_dir_all(&legacy)?;
-        fs::write(legacy.join("sentinel"), b"original")?;
-        assert_eq!(resolve()?, legacy);
-        let id = uuid::Uuid::new_v4();
-        let fresh = create_instance_in(&home, id)?;
-        assert_eq!(resolve()?, fresh.root);
-        assert!(fs::read_dir(&fresh.root)?.next().is_none());
-        assert!(!fresh.database.exists());
-        assert!(create_instance_in(&home, id).is_err());
-        assert_eq!(fs::read(legacy.join("sentinel"))?, b"original");
-        assert_eq!(InstancePaths::resolve(Some(legacy.clone()))?.root, legacy);
-        fs::write(instances.join("current"), "../AgenticJira")?;
-        assert!(resolve().is_err());
+        let original = instances.join("Default");
+        create_owned_directories(&home, &original)?;
+        let paths = InstancePaths::resolve(Some(original.clone()))?;
+        let explicit = InstancePaths::resolve(Some(home.join("explicit")))?;
+        let next = instances.join(uuid::Uuid::new_v4().to_string());
+        let choose = || switch_workspace_in(&home, &paths, &next, true, None);
+        assert!(switch_workspace_in(&home, &explicit, &next, true, None).is_err());
+        assert!(switch_workspace_in(&home, &paths, &explicit.root, false, None).is_err());
+        let layout = Layout::in_home(&paths, home.clone(), fs::metadata(&home)?.uid());
+        let lock = layout.lock()?;
+        assert!(choose().is_err());
+        drop(lock);
+        create_owned_directories(&home, &layout.directory)?;
+        crate::config::atomic_write_mode(&layout.pending, b"pending", Some(0o600))?;
+        assert!(choose().is_err());
+        fs::remove_file(&layout.pending)?;
+        create_owned_directories(&home, layout.login.parent().unwrap())?;
+        crate::config::atomic_write_mode(&layout.login, b"login", Some(0o600))?;
+        assert!(choose().is_err());
+        fs::remove_file(&layout.login)?;
+        let preview = choose()?;
+        // An interruption after creating the folder but before publication
+        // leaves the old default selected. Retrying cannot adopt new content.
+        create_owned_directories(&home, &next)?;
+        assert!(
+            switch_workspace_in(&home, &paths, &next, true, preview["confirmation"].as_str())
+                .is_err()
+        );
+        assert_eq!(crate::config::default_root(&home)?, original);
+        fs::remove_dir(&next)?;
+        std::os::unix::fs::symlink(&original, &next)?;
+        assert!(switch_workspace_in(&home, &paths, &next, false, None).is_err());
+        fs::remove_file(next)?;
+        crate::config::atomic_write_mode(
+            &instances.join("current"),
+            b"../AgenticJira",
+            Some(0o600),
+        )?;
+        assert!(crate::config::default_root(&home).is_err());
         fs::remove_dir_all(home)?;
         Ok(())
     }
@@ -1727,7 +1990,7 @@ mod tests {
                 instance_id: uuid::Uuid::new_v4().to_string(),
                 boot_id: boot.into(),
                 pid: 1,
-                address: "http://127.0.0.1:1".into(),
+                address: format!("unix://{}", paths.control_socket.display()),
                 data_dir: paths.root.clone(),
                 control_socket: paths.control_socket.clone(),
                 role_socket: paths.role_socket.clone(),

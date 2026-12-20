@@ -28,17 +28,42 @@ fn accepted_single_agent_patch_uses_the_frozen_candidate() -> Result<()> {
     snapshot_diff(Fixture::SingleText)
 }
 
+#[test]
+fn accepted_files_cover_large_binary_links_modes_deletions_and_setup() -> Result<()> {
+    snapshot_diff(Fixture::AcceptedMixed)
+}
+
+#[test]
+fn saved_paths_only_reserve_snapshot_metadata_at_the_root() {
+    for path in [
+        ".agenticjira-snapshot-meta",
+        ".agenticjira-snapshot-meta/manifest.json",
+        "nested/.GiT/config",
+        "nested/.git",
+        "nested/../file",
+        "/absolute",
+        "nested//name",
+        "nested/file\0",
+    ] {
+        assert!(!valid_saved_path(path), "{path:?}");
+    }
+    assert!(valid_saved_path("docs/.agenticjira-snapshot-meta"));
+    assert!(valid_saved_path("module/.agenticjira-snapshot-meta/index"));
+}
+
 enum Fixture {
     Main,
     SingleAgent,
     IsolatedTrip,
     AcceptedText,
     SingleText,
+    AcceptedMixed,
 }
 
 fn snapshot_diff(fixture: Fixture) -> Result<()> {
     let main = matches!(fixture, Fixture::Main);
     let isolated_trip = matches!(fixture, Fixture::IsolatedTrip);
+    let mixed = matches!(fixture, Fixture::AcceptedMixed);
     let text = matches!(fixture, Fixture::AcceptedText | Fixture::SingleText);
     let single = matches!(fixture, Fixture::SingleAgent | Fixture::SingleText);
     let (root, app, session, _) = crate::server::web_operation_tests::server_test_application();
@@ -125,12 +150,25 @@ fn snapshot_diff(fixture: Fixture) -> Result<()> {
         fs::write(repo.join("binary"), b"bad\0data")?;
         fs::File::create(repo.join("large"))?.set_len(TEXT_LIMIT + 1)?;
     }
-    if isolated_trip {
+    if mixed {
+        fs::remove_file(repo.join("a1"))?;
+        fs::write(repo.join("transient"), "never in the starting commit")?;
+        git(&repo, &["add", "transient"]);
+        fs::remove_file(repo.join("transient"))?;
+        fs::write(repo.join("docs/.agenticjira-snapshot-meta"), "nested file")?;
+        fs::create_dir_all(repo.join("module/.agenticjira-snapshot-meta"))?;
+        fs::write(
+            repo.join("module/.agenticjira-snapshot-meta/index"),
+            "nested directory",
+        )?;
+        fs::File::create(repo.join("large"))?.set_len(crate::snapshot::FILE_LIMIT)?;
+    }
+    if isolated_trip || mixed {
         use std::os::unix::fs::PermissionsExt;
         fs::write(repo.join("executable"), b"")?;
         fs::set_permissions(repo.join("executable"), fs::Permissions::from_mode(0o755))?;
     }
-    if isolated_trip || matches!(fixture, Fixture::AcceptedText) {
+    if isolated_trip || mixed || matches!(fixture, Fixture::AcceptedText) {
         let hash = hex::encode(Sha256::digest(b""));
         let profiles = ["manager", "explorer", "plan_reviewer", "implementer", "code_reviewer", "final_verifier"]
             .map(|role| json!({
@@ -166,7 +204,7 @@ fn snapshot_diff(fixture: Fixture) -> Result<()> {
     }
     save(
         &id,
-        if main || matches!(fixture, Fixture::AcceptedText) {
+        if main || mixed || matches!(fixture, Fixture::AcceptedText) {
             "accepted"
         } else {
             "candidate"
@@ -217,14 +255,64 @@ fn snapshot_diff(fixture: Fixture) -> Result<()> {
     partial["index"] = json!(1);
     assert_eq!(patch(partial), StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(patch(args.clone()), StatusCode::CONFLICT);
+    let files = |body| post("/api/accepted-files", body);
+    assert_eq!(files(args.clone()), StatusCode::UNPROCESSABLE_ENTITY);
+    let mut page = args.clone();
+    page["index"] = json!(0);
+    page["project_id"] = json!("project");
+    assert_eq!(files(page.clone()), StatusCode::CONFLICT);
     app.store.lock()?.execute_batch(
         "UPDATE tasks SET lifecycle='done' WHERE id='task';
          UPDATE attempts SET status='done',human_acceptance_at='now' WHERE id='attempt';",
     )?;
     if main || isolated_trip {
         assert_eq!(patch(args.clone()), StatusCode::CONFLICT);
+        assert_eq!(files(page), StatusCode::CONFLICT);
     } else {
         assert_eq!(patch(args.clone()), StatusCode::OK);
+        assert_eq!(files(page.clone()), StatusCode::OK);
+        for key in [
+            "project_id",
+            "task_id",
+            "attempt_id",
+            "snapshot_id",
+            "candidate_hash",
+        ] {
+            let mut stale = page.clone();
+            stale[key] = json!("different");
+            assert_eq!(files(stale), StatusCode::CONFLICT);
+        }
+        if mixed {
+            assert!(candidate
+                .entries
+                .iter()
+                .any(|e| e.deleted && e.path == "transient"));
+            let comparison = read(
+                &app.store,
+                &app.paths.artifacts,
+                serde_json::from_value(args)?,
+                View::Comparison,
+            )?;
+            let changes = comparison["files"].as_array().context("Missing changes")?;
+            let deletions: Vec<_> = changes
+                .iter()
+                .filter(|item| item["status"] == "deleted")
+                .map(|item| &item["path"])
+                .collect();
+            assert_eq!(deletions, ["a1"]);
+            for path in [
+                "docs/.agenticjira-snapshot-meta",
+                "module/.agenticjira-snapshot-meta/index",
+            ] {
+                assert!(changes.iter().any(|item| item["path"] == path));
+            }
+            verify_accepted_files(&app.store, &app.paths.artifacts, page.clone(), &candidate)?;
+            fs::write(destination.join("a0"), "tampered!")?;
+            assert_eq!(files(page), StatusCode::CONFLICT);
+            drop(app);
+            fs::remove_dir_all(root)?;
+            return Ok(());
+        }
         for key in ["task_id", "attempt_id", "snapshot_id", "candidate_hash"] {
             let mut stale = args.clone();
             stale[key] = json!("different");
@@ -239,12 +327,14 @@ fn snapshot_diff(fixture: Fixture) -> Result<()> {
         if text {
             verify_roundtrip(&root, &candidate, &exported, if single { 5 } else { 6 })?;
             assert_eq!(fs::read_to_string(&answer)?, "later edit\n");
+            verify_native_delivery(&app.store, &root, &candidate, page.clone())?;
             if single {
                 app.store.lock()?.execute(
                     "UPDATE workflow_result_bindings SET state='awaiting_human'",
                     [],
                 )?;
                 assert_eq!(patch(args.clone()), StatusCode::CONFLICT);
+                assert_eq!(files(page), StatusCode::CONFLICT);
                 app.store
                     .lock()?
                     .execute("UPDATE workflow_result_bindings SET state='accepted'", [])?;
@@ -375,6 +465,59 @@ fn snapshot_diff(fixture: Fixture) -> Result<()> {
     Ok(())
 }
 
+fn verify_accepted_files(
+    store: &Store,
+    artifacts: &Path,
+    mut request: Value,
+    candidate: &SnapshotManifest,
+) -> Result<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let mut index = 0;
+    let mut parts = 0;
+    while index < candidate.entries.len() {
+        request["index"] = json!(index);
+        let page = read(
+            store,
+            artifacts,
+            serde_json::from_value(request.clone())?,
+            View::AcceptedFiles,
+        )?;
+        assert!(serde_json::to_vec(&page)?.len() < 15 * 1024 * 1024);
+        assert_eq!(page["index"], index);
+        assert_eq!(page["entry_count"], candidate.entries.len());
+        assert_eq!(page["total_bytes"], candidate.total_bytes);
+        assert_eq!(page["baseline"], candidate.original_base);
+        let entries = page["entries"].as_array().context("Missing files")?;
+        assert!(!entries.is_empty());
+        for value in entries {
+            let entry = &candidate.entries[index];
+            assert_eq!(
+                serde_json::from_value::<SnapshotEntry>(value.clone())?,
+                *entry
+            );
+            if entry.kind == "file" {
+                let bytes = STANDARD.decode(value["data"].as_str().context("Missing file")?)?;
+                assert_eq!(bytes.len() as u64, entry.bytes);
+                assert_eq!(Some(hex::encode(Sha256::digest(&bytes))), entry.hash);
+            } else {
+                assert!(value.get("data").is_none());
+            }
+            index += 1;
+        }
+        parts += 1;
+    }
+    assert!(parts > 1);
+    request["index"] = json!(index);
+    assert!(read(
+        store,
+        artifacts,
+        serde_json::from_value(request)?,
+        View::AcceptedFiles
+    )
+    .is_err());
+    Ok(())
+}
+
 fn verify_roundtrip(
     root: &Path,
     candidate: &SnapshotManifest,
@@ -497,5 +640,183 @@ fn patch_is_all_or_nothing_for_unsafe_paths_modes_and_aggregate_size() -> Result
         .map(|name| removal(name, 0o100644, TEXT_LIMIT))
         .collect::<Vec<_>>();
     assert_eq!(blocked(&huge)?["reason"], "too_large");
+    Ok(())
+}
+
+fn verify_native_delivery(
+    store: &Store,
+    root: &Path,
+    candidate: &SnapshotManifest,
+    mut target: Value,
+) -> Result<()> {
+    let repo = root.join("repo");
+    let artifacts = root.join("artifacts");
+    target["index"] = Value::Null;
+    let preview = || {
+        delivery::preview(
+            store,
+            &artifacts,
+            serde_json::from_value(target.clone()).unwrap(),
+        )
+    };
+    let run = |command: &Value| {
+        delivery::execute(store, &artifacts, serde_json::from_value(command.clone())?)
+    };
+    let command = |view: &Value| {
+        json!({"kind":"checkout_delivery","action":view["action"],"target":target,
+         "operation_id":uuid::Uuid::new_v4().to_string(),"preview":view["preview"]})
+    };
+    assert_eq!(preview()["state"], "blocked");
+    let checkout = root.join("delivery");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            checkout.to_str().unwrap(),
+            &candidate.original_base,
+        ],
+    );
+    let checkout = checkout.canonicalize()?;
+    store.lock()?.execute(
+        "UPDATE projects SET repository_path=?1",
+        [checkout.to_str()],
+    )?;
+    assert_eq!(preview()["state"], "blocked", "Live roles prevent delivery");
+    store.lock()?.execute_batch(
+        "UPDATE sessions SET status='exited',exit_json='{\"process_group_quiescent\":true}';
+        UPDATE role_generations SET status='exited';",
+    )?;
+    let view = preview();
+    assert_eq!(view["state"], "ready", "{view}");
+    let apply = command(&view);
+    let answer = checkout.join("docs/answer");
+    let old = fs::read(&answer)?;
+    fs::write(&answer, b"user edit")?;
+    assert!(run(&apply).is_err());
+    assert_eq!(fs::read(&answer)?, b"user edit");
+    fs::write(&answer, &old)?;
+    let other = checkout.join("empty addition");
+    symlink(&answer, &other)?;
+    assert_eq!(preview()["state"], "blocked");
+    fs::remove_file(&other)?;
+    let lock = fs::File::open(artifacts.join("delivery.lock"))?;
+    fs2::FileExt::try_lock_exclusive(&lock)?;
+    assert!(run(&apply)
+        .unwrap_err()
+        .to_string()
+        .contains("Another delivery is still running"));
+    fs2::FileExt::unlock(&lock)?;
+    let receipt = run(&apply)?;
+    assert_eq!(receipt["result"]["state"], "applied", "{receipt}");
+    assert_eq!(run(&apply)?, receipt, "Lost receipt replay");
+    assert_eq!(
+        fs::read_to_string(&answer)?,
+        "unrelated line\n1\n2\n3\ndone\r\n5\n6\n7\n8"
+    );
+    assert_eq!(
+        fs::read_to_string(checkout.join("new \"file\""))?,
+        "一\r\ntwo"
+    );
+    assert!(!checkout.join("removed").try_exists()?);
+    let applied = fs::read(&answer)?;
+    let mut interrupted = receipt["result"].clone();
+    interrupted["state"] = "interrupted".into();
+    store.lock()?.execute(
+        "UPDATE operation_receipts SET operation_kind='taskdeck_delivery_pending',result_json=?1
+         WHERE operation_id=?2 AND operation_kind='taskdeck_delivery'",
+        params![interrupted.to_string(), apply["operation_id"].as_str()],
+    )?;
+    assert!(store.lock()?.execute(
+        "INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at)
+          VALUES('racing','task','attempt',?1,'reserved','now','now')",
+          [&candidate.repository_identity]).unwrap_err().to_string().contains("finish applying"));
+    for sql in [
+        "UPDATE tasks SET archived_at='now' WHERE id='task'",
+        "UPDATE projects SET repository_path='elsewhere'",
+    ] {
+        assert!(store
+            .lock()?
+            .execute(sql, [])
+            .unwrap_err()
+            .to_string()
+            .contains("finish applying"));
+    }
+    // Move one addition back into staging to model an interruption. A
+    // conflict on a later file must be found before republishing this one.
+    let vault = artifacts.join(format!(
+        "delivery-{}",
+        apply["operation_id"].as_str().unwrap()
+    ));
+    let mut additions = view["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter(|(_, file)| file["status"] == "added")
+        .map(|(index, file)| (index, checkout.join(file["path"].as_str().unwrap())));
+    let (index, first) = additions.next().unwrap();
+    let (_, later) = additions.next().unwrap();
+    let later_bytes = fs::read(&later)?;
+    fs::rename(&first, vault.join(format!("new-{index}")))?;
+    fs::write(&later, b"conflicting edit")?;
+    assert_eq!(preview()["state"], "blocked");
+    assert_eq!(run(&apply)?["result"]["state"], "interrupted");
+    assert!(!first.try_exists()?);
+    assert_eq!(fs::read(&later)?, b"conflicting edit");
+    fs::write(&later, later_bytes)?;
+    assert_eq!(preview()["state"], "interrupted");
+    assert_eq!(
+        run(&apply)?,
+        receipt,
+        "Reconcile a partial publication before the final receipt"
+    );
+    let undo = command(&preview());
+    git(
+        &checkout,
+        &["checkout", "-q", "-b", "same-commit-new-branch"],
+    );
+    assert_eq!(preview()["state"], "blocked");
+    assert!(run(&undo).is_err());
+    git(&checkout, &["checkout", "-q", "--detach"]);
+    fs::write(&answer, b"later user edit")?;
+    assert!(run(&undo).is_err());
+    assert_eq!(fs::read(&answer)?, b"later user edit");
+    fs::write(&answer, applied)?;
+    let undone = run(&undo)?;
+    assert_eq!(undone["result"]["state"], "undone");
+    assert_eq!(fs::read(&answer)?, old);
+    assert_eq!(fs::read(checkout.join("removed"))?, b"gone");
+    assert!(!other.try_exists()?);
+    assert_eq!(preview()["state"], "ready");
+
+    // A conflicting edit following interruption must never be rewritten, even
+    // if the user chooses to release the reservation instead of resuming it.
+    let mut stopped = undone["result"].clone();
+    stopped["state"] = "interrupted".into();
+    store.lock()?.execute(
+        "UPDATE operation_receipts SET operation_kind='taskdeck_delivery_pending',result_json=?1
+         WHERE operation_id=?2 AND operation_kind='taskdeck_delivery'",
+        params![stopped.to_string(), undo["operation_id"].as_str()],
+    )?;
+    fs::write(&answer, b"keep this edit")?;
+    let pending = preview();
+    assert_eq!(pending["state"], "blocked");
+    assert_eq!(pending["pending"]["operation_id"], undo["operation_id"]);
+    assert_eq!(pending["pending"]["preview"], undo["preview"]);
+    assert_eq!(run(&undo)?["result"]["state"], "interrupted");
+    let mut release = command(&pending["pending"]);
+    release["action"] = "keep".into();
+    let released = run(&release)?;
+    assert_eq!(released["result"]["state"], "kept");
+    assert_eq!(run(&release)?, released);
+    assert_eq!(run(&undo)?["result"]["state"], "kept");
+    assert!(preview()["pending"].is_null());
+    assert_eq!(fs::read(&answer)?, b"keep this edit");
+    store
+        .lock()?
+        .execute("UPDATE projects SET repository_path=?1", [repo.to_str()])?;
     Ok(())
 }

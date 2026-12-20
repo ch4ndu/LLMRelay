@@ -514,6 +514,7 @@ impl<'a> ComparisonReads<'a> {
 fn normalize_query(query: &mut WorkflowComparisonQuery) -> Result<HistoryDateRange> {
     for value in [
         &mut query.project_id,
+        &mut query.task_id,
         &mut query.workflow,
         &mut query.preset,
         &mut query.provider,
@@ -591,6 +592,10 @@ fn read_tasks(
     if let Some(project) = query.project_id.as_deref() {
         sql.push_str(" AND t.project_id=?");
         filters.push(project);
+    }
+    if let Some(ticket) = query.task_id.as_deref() {
+        sql.push_str(" AND t.id=?");
+        filters.push(ticket);
     }
     if let Some(workflow) = query.workflow.as_deref() {
         // Match the historical fallback in usage_workflow_family. Keep all runs of selected tasks.
@@ -1024,6 +1029,7 @@ fn select_units<'a>(
             .project_id
             .as_ref()
             .is_some_and(|v| v != &task.project)
+            || query.task_id.as_ref().is_some_and(|v| v != &task.id)
         {
             continue;
         }
@@ -2756,6 +2762,36 @@ mod comparison_query_tests {
             ] {
                 assert_eq!(error.to_string(), expected, "{start} to {end}");
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn history_scope_restricts_tickets_runs_and_session_totals() -> Result<()> {
+        let store = dataset()?;
+        for (ticket, runs, sessions) in [("t", 2, 3), ("failure", 1, 0)] {
+            for (cohort, expected) in [(ComparisonCohort::Task, 1), (ComparisonCohort::Run, runs)] {
+                let query = WorkflowComparisonQuery {
+                    cohort,
+                    project_id: Some("p".into()),
+                    task_id: Some(ticket.into()),
+                    ..Default::default()
+                };
+                let page = workflow_comparisons(&store, query, "instance")?;
+                assert_eq!(page.total_selected_units, expected);
+                assert_eq!(page.selection.task_id.as_deref(), Some(ticket));
+            }
+            let query = crate::domain::UsageComparisonQuery {
+                project_id: Some("p".into()),
+                task_id: Some(ticket.into()),
+                ..Default::default()
+            };
+            let page = crate::workflow::usage_comparisons(&store, query, "instance")?;
+            assert_eq!(page.task_id.as_deref(), Some(ticket));
+            assert_eq!(
+                page.groups.iter().map(|g| g.sessions).sum::<usize>(),
+                sessions
+            );
         }
         Ok(())
     }

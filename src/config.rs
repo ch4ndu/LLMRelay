@@ -8,8 +8,6 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_PORT: u16 = 4317;
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InstancePaths {
     pub root: PathBuf,
@@ -126,18 +124,20 @@ pub(crate) fn default_root(home: &Path) -> Result<PathBuf> {
                 .context("Selected LLMRelay instance is unavailable")?;
             Ok(path)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let legacy = home.join("Library/Application Support/AgenticJira");
-            let default = instances.join("Default");
-            // Existing installations, sockets and recovery points are bound to their path.
-            Ok(if !default.try_exists()? && legacy.try_exists()? {
-                legacy
-            } else {
-                default
-            })
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => original_root(home),
         Err(error) => Err(error).context("Read LLMRelay instance selection"),
     }
+}
+
+pub(crate) fn original_root(home: &Path) -> Result<PathBuf> {
+    let legacy = home.join("Library/Application Support/AgenticJira");
+    let default = instances_directory(home).join("Default");
+    // Existing installations, sockets and recovery points are bound to their path.
+    Ok(if !default.try_exists()? && legacy.try_exists()? {
+        legacy
+    } else {
+        default
+    })
 }
 
 fn validate_private_directory(path: &Path) -> Result<()> {

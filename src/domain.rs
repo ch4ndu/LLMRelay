@@ -801,6 +801,10 @@ pub struct AgentProfileInput {
 #[serde(deny_unknown_fields)]
 pub struct TaskWorkflowSelectionInput {
     pub family: WorkflowFamily,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trip_team: Option<TripTeamInput>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_parallel: bool,
     #[serde(default, skip_serializing_if = "SingleAgentPreset::is_legacy")]
     pub preset: SingleAgentPreset,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -813,6 +817,23 @@ pub struct TaskWorkflowSelectionInput {
     pub profile_revision_id: Option<String>,
     #[serde(default)]
     pub check_ids: Vec<String>,
+}
+
+/// Portable choices only. Verification and access stay bound to this task's project.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TripTeamInput {
+    pub roles: std::collections::BTreeMap<String, RoleOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<TeamPresetReference>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TeamPresetReference {
+    pub id: String,
+    pub name: String,
+    pub revision: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -874,6 +895,9 @@ pub enum WorkflowCommand {
         expected_version: i64,
         #[serde(default)]
         role: Option<RoleKind>,
+        /// Record the result of this one TRIP check from its authenticated report.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        publish_functional: bool,
     },
     SetProjectWorkflowDefault {
         operation_id: String,
@@ -1116,6 +1140,8 @@ pub struct TaskSelectedProfileRevisionDto {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TaskWorkflowDto {
     pub family: WorkflowFamily,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_parallel: bool,
     #[serde(default)]
     pub preset: SingleAgentPreset,
     #[serde(default)]
@@ -1126,6 +1152,10 @@ pub struct TaskWorkflowDto {
     pub checkout_scope: Option<TaskCheckoutScope>,
     #[serde(default)]
     pub checkout_authorized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_checkout_actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub completed_checkout_checks: Vec<serde_json::Value>,
     #[serde(default)]
     pub checkout_authorization_reason: Option<String>,
     pub definition_id: Option<String>,
@@ -1955,7 +1985,7 @@ impl fmt::Display for TaskLifecycle {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RoleOverride {
     pub provider: Provider,
     pub model: String,
@@ -2132,6 +2162,8 @@ pub enum HistorySourceKind {
 pub struct HistorySearchQuery {
     pub query: String,
     pub project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
     pub kind: Option<HistorySourceKind>,
     #[serde(default)]
     pub exclude_archived: bool,
@@ -2159,6 +2191,8 @@ pub struct HistorySearchHit {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct HistorySearchPage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
     pub results: Vec<HistorySearchHit>,
     pub next_cursor: Option<String>,
 }
@@ -2184,6 +2218,8 @@ pub struct UsageComparisonQuery {
     #[serde(default)]
     pub group_by: UsageGroupBy,
     pub project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
     pub workflow: Option<String>,
     pub role: Option<String>,
     pub start_date: Option<String>,
@@ -2206,6 +2242,8 @@ pub struct UsageComparisonGroup {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct UsageComparisonPage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
     pub groups: Vec<UsageComparisonGroup>,
     pub next_cursor: Option<String>,
 }
@@ -2238,6 +2276,8 @@ pub struct WorkflowComparisonQuery {
     pub cohort: ComparisonCohort,
     pub group_by: ComparisonDimension,
     pub project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
     pub workflow: Option<String>,
     pub preset: Option<String>,
     pub provider: Option<String>,
@@ -3743,8 +3783,8 @@ impl AttentionActionKind {
             Self::ReviewResult => "Review result",
             Self::AnswerQuestion => "Answer question",
             Self::OpenAgentOutput => "Open agent output",
-            Self::OpenProjectSetup => "Open project setup",
-            Self::OpenAgentSettings => "Open agent settings",
+            Self::OpenProjectSetup => "Open project settings",
+            Self::OpenAgentSettings => "Review task team",
             Self::OpenDiagnostics => "Open service details",
             Self::ResolveIssue => "Resolve issue",
         }
@@ -3821,8 +3861,10 @@ impl DesktopActivation {
         incarnation: &str,
         entries: Vec<DesktopAttentionEntry>,
     ) -> DesktopTarget {
-        let stale = || {
-            DesktopTarget::Stale { message: "This attention episode changed or is no longer available. The dashboard was opened without selecting a replacement.".into() }
+        let stale = || DesktopTarget::Stale {
+            message:
+                "This notification changed or is no longer available. Select a task on the board."
+                    .into(),
         };
         if self.instance_key != instance_key {
             return stale();
@@ -4463,6 +4505,8 @@ pub enum HumanCommand {
         operation_id: String,
         project_id: String,
         path: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_head: Option<String>,
         expected_version: i64,
     },
     CreateTask {
@@ -4584,6 +4628,16 @@ pub enum HumanCommand {
         attempt_id: String,
         expected_version: i64,
         plan_hash: String,
+    },
+    RequestPlanChanges {
+        operation_id: String,
+        project_id: String,
+        task_id: String,
+        attempt_id: String,
+        expected_version: i64,
+        plan_hash: String,
+        feedback: String,
+        authorize_extra_review: bool,
     },
     ReviewVerdict {
         operation_id: String,
@@ -4812,6 +4866,7 @@ impl HumanCommand {
             | Self::ActivateTaskProfile { operation_id, .. }
             | Self::Control { operation_id, .. }
             | Self::ApprovePlan { operation_id, .. }
+            | Self::RequestPlanChanges { operation_id, .. }
             | Self::ReviewVerdict { operation_id, .. }
             | Self::ExtendReviewBudget { operation_id, .. }
             | Self::HumanReview { operation_id, .. }

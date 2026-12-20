@@ -250,7 +250,7 @@ fn tick_steps(app: &Application) -> Result<serde_json::Value> {
                         message: if manager {
                             "The previous Manager session can’t resume. Verify the Manager profile, then use Change manager after the previous session stops.".into()
                         } else {
-                            "An agent profile for this task needs verification before work can continue. Open the task's agent settings or Project setup and run the offered verification.".into()
+                            "Taskdeck needs to check this team again. Review the task and check provider access before continuing.".into()
                         },
                     },
                 )
@@ -1440,6 +1440,18 @@ fn evaluate_attempt_owner(connection: &Connection, attempt: &Attempt) -> Result<
                     Vec::new(),
                 ));
             };
+            let mut controls = vec!["approve_plan".into()];
+            if crate::trip::plan_revision_extension(
+                connection,
+                &attempt.project_id,
+                &attempt.task_id,
+                &attempt.id,
+                &plan_hash,
+            )?
+            .is_some()
+            {
+                controls.push("request_plan_changes".into());
+            }
             Ok(blocked_attempt_decision(
                 attempt,
                 "workflow.awaiting_human_plan_approval",
@@ -1465,7 +1477,7 @@ fn evaluate_attempt_owner(connection: &Connection, attempt: &Attempt) -> Result<
                     },
                     accounting_note: None,
                 }),
-                vec!["approve_plan".into()],
+                controls,
             ))
         }
         "awaiting_implementation_authorization" => Ok(blocked_attempt_decision(
@@ -4707,6 +4719,21 @@ fn advance_checks(
 // boundary. A second request after that report would violate the role contract.
 const MANAGER_HANDOFF: &str = "Inspect the approved final review, exact candidate and check results. Submit handoff_ready once as your last action and end the turn. The service moves the task to user review. Do not propose a transition.";
 
+fn final_handoff_notice(connection: &Connection, attempt: &Attempt) -> Result<String> {
+    let final_review: String = connection.query_row(
+        "SELECT json_object('final_review_request_id',id,'candidate_hash',candidate_hash,'reviewer_generation_id',role_generation_id,'verdict',verdict,'delivery_state',delivery_state)
+         FROM review_requests
+         WHERE attempt_id=?1 AND review_kind='final' AND candidate_hash=?2
+           AND verdict='approved' AND delivery_state='finished'
+         ORDER BY updated_at DESC LIMIT 1",
+        params![attempt.id, attempt.candidate_hash],
+        |row| row.get(0),
+    )?;
+    Ok(format!(
+        "Final review approved. Read context and use this exact approved tuple: {final_review}. {MANAGER_HANDOFF}"
+    ))
+}
+
 fn advance_handoff(
     app: &Application,
     attempt: &Attempt,
@@ -4766,26 +4793,11 @@ fn advance_handoff(
         }
         HandoffSelection::ProviderHeld(held) => Ok(provider_hold_wait(&attempt.id, &held)),
         HandoffSelection::StopManager | HandoffSelection::WaitForManagerHandoff => {
-            let final_review: String = {
+            let notice = {
                 let connection = app.store.lock()?;
-                connection.query_row(
-                    "SELECT json_object('final_review_request_id',id,'candidate_hash',candidate_hash,'reviewer_generation_id',role_generation_id,'verdict',verdict,'delivery_state',delivery_state)
-                     FROM review_requests
-                     WHERE attempt_id=?1 AND review_kind='final' AND candidate_hash=?2
-                       AND verdict='approved' AND delivery_state='finished'
-                     ORDER BY updated_at DESC LIMIT 1",
-                    params![attempt.id, attempt.candidate_hash],
-                    |row| row.get(0),
-                )?
+                final_handoff_notice(&connection, attempt)?
             };
-            queue_manager_notice(
-                app,
-                attempt,
-                &format!(
-                    "Final review approved. Read context and use this exact approved tuple: {final_review}. {MANAGER_HANDOFF}"
-                ),
-                false,
-            )?;
+            queue_manager_notice(app, attempt, &notice, false)?;
             if let Some(value) =
                 quiesce_manager_for_obligation(app, attempt, "current_final_review_handoff")?
             {
@@ -7873,24 +7885,174 @@ fn latest_rework_feedback(app: &Application, attempt: &str) -> Result<Option<Str
         .optional()?)
 }
 
+fn current_plan_revision_notice(
+    connection: &Connection,
+    attempt: &Attempt,
+) -> Result<Option<String>> {
+    if let Some(request) = crate::trip::pending_plan_revision(connection, &attempt.id)? {
+        return Ok(Some(
+            crate::trip::plan_revision_notice(&request).to_string(),
+        ));
+    }
+    // Only the latest plan review can request another revision.
+    Ok(connection
+        .query_row(
+            "SELECT id,candidate_hash,verdict,feedback FROM review_requests
+             WHERE rowid=(SELECT MAX(rowid) FROM review_requests WHERE attempt_id=?1 AND review_kind='plan')
+               AND delivery_state='finished' AND verdict IN ('request_changes','needs_rework')",
+            params![attempt.id],
+            |row| {
+                Ok(crate::store::plan_rejection_notice(
+                    &row.get::<_, String>(0)?,
+                    &row.get::<_, String>(1)?,
+                    &row.get::<_, String>(2)?,
+                    &row.get::<_, String>(3)?,
+                )
+                .to_string())
+            },
+        )
+        .optional()?)
+}
+
+// A wake-up is only a hint. A delayed notice must still describe the current
+// obligation when the idle bridge claims it, even after a retained resume.
+pub(crate) fn current_manager_notice(
+    connection: &Connection,
+    attempt_id: &str,
+) -> Result<Option<String>> {
+    let Some(attempt) = active_attempts_from_connection(connection)?
+        .into_iter()
+        .find(|a| a.id == attempt_id && a.status == "running" && a.attention == "none")
+    else {
+        return Ok(None);
+    };
+    let body = match evaluate_attempt_owner(connection, &attempt)?.advance {
+        AttemptAdvance::Planning(PlanningSelection::WaitForManagerPlan) => {
+            if let Some(revision) = current_plan_revision_notice(connection, &attempt)? {
+                let pending: bool = connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM guidance_messages g
+                     JOIN role_generations rg ON rg.id=g.role_generation_id AND rg.status='running'
+                     WHERE g.attempt_id=?1 AND g.body=?2 AND g.state='queued'
+                       AND g.reason IN ('engine_plan_rejection_notice','engine_plan_rejection_notice_blocked_hold'))",
+                    params![attempt.id, revision],
+                    |row| row.get(0),
+                )?;
+                if pending {
+                    return Ok(Some(revision));
+                }
+            }
+            quiescent_planning_explorer_decision_on(connection, &attempt)?
+                .map(|id| planning_explorer_evidence_notice(&attempt, &id))
+        }
+        AttemptAdvance::Implementation(ImplementationSelection::WaitForIntegrationRequest {
+            ..
+        }) => Some(INTEGRATION_READY_NOTICE.into()),
+        AttemptAdvance::Implementation(ImplementationSelection::RepairHandoffBlocked {
+            notice,
+            ..
+        }) => Some(notice),
+        AttemptAdvance::Implementation(ImplementationSelection::WaitForManagerTransition)
+            if attempt.candidate_hash.is_some()
+                && current_manager_transition(connection, &attempt, "code_review", false)?
+                    .is_none() =>
+        {
+            Some(CANDIDATE_FROZEN_NOTICE.into())
+        }
+        AttemptAdvance::Checks(ChecksSelection::ConformanceMissing) => {
+            Some(CONFORMANCE_NOTICE.into())
+        }
+        AttemptAdvance::Checks(ChecksSelection::WaitForFinalExplorerDecision) => {
+            Some(FINAL_EXPLORER_NOTICE.into())
+        }
+        AttemptAdvance::Handoff(HandoffSelection::WaitForManagerHandoff) => {
+            Some(final_handoff_notice(connection, &attempt)?)
+        }
+        _ => None,
+    };
+    body.map(|text| manager_notice_text(connection, attempt_id, &text, true))
+        .transpose()
+}
+
+// A repair can keep the same Manager generation. Give each new candidate
+// and review round a distinct obligation, including before lane integration.
+// Read the current candidate here because freeze can update it in this tick.
+fn manager_notice_text(
+    connection: &Connection,
+    attempt_id: &str,
+    body: &str,
+    interactive: bool,
+) -> Result<String> {
+    if !interactive
+        || !matches!(
+            body,
+            CANDIDATE_FROZEN_NOTICE
+                | INTEGRATION_READY_NOTICE
+                | CONFORMANCE_NOTICE
+                | FINAL_EXPLORER_NOTICE
+        )
+    {
+        return Ok(body.to_owned());
+    }
+    let (candidate, repair): (Option<String>, Option<String>) = connection.query_row(
+        "SELECT a.candidate_hash,(SELECT r.id FROM review_requests r
+           WHERE r.attempt_id=a.id AND r.review_kind IN ('code','final')
+             AND r.delivery_state='finished' AND r.verdict IN ('request_changes','needs_rework')
+           ORDER BY r.rowid DESC LIMIT 1)
+         FROM attempts a WHERE a.id=?1",
+        [attempt_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let mut text = body.to_owned();
+    if let Some(hash) = candidate {
+        text.push_str(&format!(" Current candidate {hash}."));
+    }
+    if let Some(id) = repair {
+        text.push_str(&format!(" Repair after review {id}."));
+    }
+    Ok(text)
+}
+
+fn manager_notice_target(
+    connection: &Connection,
+    attempt_id: &str,
+) -> Result<Option<(String, bool)>> {
+    let current: Option<(String, Option<String>)> = connection.query_row(
+        "SELECT rg.id,(SELECT s.id FROM sessions s WHERE s.role_generation_id=rg.id AND s.status='running'
+                         ORDER BY s.created_at DESC,s.rowid DESC LIMIT 1)
+         FROM role_generations rg JOIN attempts a ON a.id=rg.attempt_id
+         JOIN role_settings rs ON rs.task_id=a.task_id AND rs.role='manager' AND rs.effective_generation_id=rg.id
+         WHERE rg.attempt_id=?1 AND rg.role='manager' AND rg.status='running' ORDER BY rg.generation DESC LIMIT 1",
+        [attempt_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    let Some((generation, session)) = current else {
+        return Ok(None);
+    };
+    let interactive = match session {
+        Some(id) => crate::store::interactive_codex_manager(connection, &id)?,
+        None => false,
+    };
+    Ok(Some((generation, interactive)))
+}
+
 fn manager_notice_pending_on(
     connection: &Connection,
     attempt: &Attempt,
     body: &str,
     one_shot: bool,
 ) -> Result<bool> {
+    let Some((generation, interactive)) = manager_notice_target(connection, &attempt.id)? else {
+        return Ok(false);
+    };
+    let body = manager_notice_text(connection, &attempt.id, body, interactive)?;
     Ok(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM role_generations rg
-           JOIN attempts a ON a.id=rg.attempt_id
-           JOIN role_settings rs ON rs.task_id=a.task_id AND rs.role='manager'
-             AND rs.effective_generation_id=rg.id
-           WHERE rg.attempt_id=?1 AND rg.role='manager' AND rg.status='running'
-             AND NOT EXISTS(SELECT 1 FROM guidance_messages guidance
-               WHERE guidance.attempt_id=?1 AND guidance.role_generation_id=rg.id
+        "SELECT NOT EXISTS(SELECT 1 FROM guidance_messages guidance
+               WHERE guidance.attempt_id=?1 AND guidance.role_generation_id=?4
                  AND guidance.body=?2
+                 AND COALESCE(guidance.reason,'') NOT IN ('awaiting_supported_idle_boundary','human_guidance_edited','human_guidance_cancelled')
                  AND (?3 OR guidance.state IN
-                   ('queued','delivery_reserved','written_awaiting_submit','submitted'))))",
-        params![attempt.id, body, one_shot],
+                   ('queued','delivery_reserved','written_awaiting_submit','submitted')))",
+        params![attempt.id, body, one_shot, generation],
         |row| row.get(0),
     )?)
 }
@@ -7918,29 +8080,31 @@ fn queue_manager_notice_on(
     {
         return Ok(false);
     }
-    let generation:Option<String>=connection.query_row("SELECT rg.id FROM role_generations rg JOIN attempts a ON a.id=rg.attempt_id JOIN role_settings rs ON rs.task_id=a.task_id AND rs.role='manager' AND rs.effective_generation_id=rg.id WHERE rg.attempt_id=?1 AND rg.role='manager' AND rg.status='running' ORDER BY rg.generation DESC LIMIT 1",params![attempt.id],|row|row.get(0)).optional()?;
-    if let Some(generation) = generation {
-        // The Manager can acknowledge a notice before completing its action in
-        // the same turn. Let that turn finish before retrying a missing action.
+    if let Some((generation, interactive)) = manager_notice_target(connection, &attempt.id)? {
+        // Acknowledging a notice without finishing the requested action must
+        // not start another paid turn on this interactive Manager invocation.
+        let body = manager_notice_text(connection, &attempt.id, body, interactive)?;
         let changed = connection.execute(
             "INSERT INTO guidance_messages(id,attempt_id,role_generation_id,body,state,reason,created_at)
-             SELECT ?1,?2,?3,?4,'queued','awaiting_supported_idle_boundary',?6
+             SELECT ?1,?2,?3,?4,'queued','engine_manager_notice',?6
              WHERE NOT EXISTS(
                SELECT 1 FROM guidance_messages g
                WHERE g.attempt_id=?2 AND g.role_generation_id=?3 AND g.body=?4
+                 AND COALESCE(g.reason,'') NOT IN ('awaiting_supported_idle_boundary','human_guidance_edited','human_guidance_cancelled')
                  AND (?5 OR g.state IN ('queued','delivery_reserved','written_awaiting_submit','submitted')
-                   OR (g.state='acknowledged' AND EXISTS(
+                   OR (g.state IN ('acknowledged','delivery_unknown') AND EXISTS(
                      SELECT 1 FROM sessions s WHERE s.id=g.delivery_session_id
                        AND s.role_generation_id=g.role_generation_id
                        AND s.transcript_epoch=g.delivery_transcript_epoch
-                       AND s.status='running' AND s.readiness_state='busy'))))",
+                       AND s.status='running' AND (?7 OR s.readiness_state='busy')))))",
             params![
                 uuid::Uuid::new_v4().to_string(),
                 attempt.id,
                 generation,
                 body,
                 one_shot,
-                Utc::now().to_rfc3339()
+                Utc::now().to_rfc3339(),
+                interactive
             ],
         )?;
         return Ok(changed == 1);
@@ -8503,7 +8667,7 @@ fn continue_ownership_disposes_only_captured_control_and_workspace() {
 }
 
 #[cfg(test)]
-fn running_attempt_store(
+pub(crate) fn running_attempt_store(
     name: &str,
 ) -> (std::path::PathBuf, std::path::PathBuf, crate::store::Store) {
     let root = std::env::temp_dir().join(format!("agenticjira-{name}-{}", uuid::Uuid::new_v4()));
@@ -8563,6 +8727,40 @@ fn acknowledged_manager_notice_waits_for_idle_before_retrying() {
             .unwrap();
         assert!(queue(CONFORMANCE_NOTICE));
         assert!(!queue(CONFORMANCE_NOTICE));
+        // The interactive bridge must not re-prompt after an acknowledged
+        // update on this invocation, even when the Manager returns to idle.
+        use crate::providers::codex::{
+            structured_writer::{MANAGER_TERMINAL, MODEL, TRIP_TRANSPORT},
+            CATALOG_BRIDGE_VERSION,
+        };
+        let launch = serde_json::json!({
+            "provider":"codex", "role":"manager", "model":MODEL, "effort":"high",
+            "argv":[crate::providers::CODEX_TRIP_BRIDGE], "executable_version":CATALOG_BRIDGE_VERSION,
+            "security_policy":{"transport":TRIP_TRANSPORT, "manager_terminal":MANAGER_TERMINAL,
+                "denied_read_floor":{"additional_denied_roots":[]}}
+        });
+        connection.execute(
+            "UPDATE sessions SET provider='codex',executable_version=?1,launch_config_json=?2 WHERE id='s'",
+            params![CATALOG_BRIDGE_VERSION, launch.to_string()],
+        ).unwrap();
+        connection
+            .execute(
+                "UPDATE guidance_messages SET state='acknowledged',acknowledged_at='now',
+               delivery_session_id='s',delivery_transcript_epoch='epoch' WHERE attempt_id='a'",
+                [],
+            )
+            .unwrap();
+        assert!(!queue(CONFORMANCE_NOTICE));
+        assert!(!queue(FINAL_EXPLORER_NOTICE));
+        connection
+            .execute(
+                "UPDATE attempts SET candidate_hash='revised' WHERE id='a'",
+                [],
+            )
+            .unwrap();
+        assert!(queue(CONFORMANCE_NOTICE));
+        assert!(!queue(CONFORMANCE_NOTICE));
+        assert!(queue(FINAL_EXPLORER_NOTICE));
     }
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
@@ -8774,6 +8972,14 @@ fn planning_explorer_notice_revalidates_selected_obligation_before_enqueue() {
                 .unwrap();
             assert_eq!(generation, "manager");
             assert!(body.contains("report decision for attempt a (candidate none)"));
+            assert_eq!(
+                current_manager_notice(&connection, "a").unwrap(),
+                Some(body)
+            );
+            connection
+                .execute("UPDATE tasks SET attention='paused' WHERE id='t'", [])
+                .unwrap();
+            assert!(current_manager_notice(&connection, "a").unwrap().is_none());
         } else {
             assert_eq!(outcome["action"], "waiting", "{invalidation}: {outcome}");
             assert_eq!(notice_count, 0, "{invalidation}");

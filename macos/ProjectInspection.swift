@@ -5,7 +5,13 @@ struct ProjectInspection {
     let commit: String
     let identity: String
     let problem: String?
+    let supportsRelink: Bool
     private let dirty: J
+
+    var directSummary: String {
+        if dirty == true { return (branch ?? "Detached HEAD") + " · " + commit.prefix(10) + " · Includes local edits." }
+        return summary
+    }
 
     var summary: String {
         let revision = (branch ?? "Detached HEAD") + " · " + commit.prefix(10)
@@ -16,17 +22,57 @@ struct ProjectInspection {
         }
     }
 
-    @MainActor static func inspect(path: String, model: DesktopModel) async throws -> Self {
-        let reply = try await model.read("/api/project-inspection", body: ["kind": "folder", "path": .string(path)])
+    @MainActor static func inspect(path: String, model: DesktopModel, headOnly: Bool = false) async throws -> Self {
+        let reply = try await model.read("/api/project-inspection", body: ["kind": headOnly ? "head" : "folder", "path": .string(path)])
         let issue: String?
         switch reply["problem"].text {
         case "no_commit": issue = "This project needs a first Git commit. Commit your files, then choose the folder again."
-        case "submodules": issue = "This project uses Git submodules. LLMRelay can’t copy them safely yet. Choose a project without submodules."
-        case "unreadable": issue = "LLMRelay couldn’t read this Git project. Check folder access and choose the top-level project folder."
+        case "submodules": issue = "This project uses Git submodules. Taskdeck can’t copy them safely yet. Choose a project without submodules."
+        case "unreadable":
+            issue = headOnly ? "The folder is missing or unavailable. Check its location and access."
+                : "Taskdeck couldn’t read this Git project. Check folder access and choose the top-level project folder."
         default: issue = nil
         }
         return Self(branch: reply["branch"].isNull ? nil : reply["branch"].text, commit: reply["commit"].text,
-                    identity: reply["identity"].text, problem: issue, dirty: reply["dirty"])
+                    identity: reply["identity"].text, problem: issue, supportsRelink: reply["supports_expected_head"].flag, dirty: reply["dirty"])
+    }
+}
+
+struct TicketFolderReview {
+    let key: [String]
+    let inspection: ProjectInspection
+
+    static func binding(_ project: J, _ identity: DesktopIdentity?) -> [String] {
+        [identity?.instanceKey ?? "", identity?.incarnation ?? "", project.id, project["repository_path"].text,
+         project["repository_identity"].text, project["base_revision"].text]
+    }
+
+    func change(in project: J) -> String? {
+        if let issue = inspection.problem { return issue }
+        if inspection.identity != project["repository_identity"].text {
+            return "The saved folder now belongs to a different Git project. Restore the original folder."
+        }
+        let saved = project["base_revision"].text
+        guard inspection.commit != saved else { return nil }
+        return "The folder changed from commit \(saved.prefix(10)) to \(inspection.commit.prefix(10))."
+    }
+}
+
+extension View {
+    @MainActor func reviewTicketFolder(_ model: DesktopModel, project: J) -> some View {
+        let key = TicketFolderReview.binding(project, model.identity)
+        return task(id: key + [model.page.rawValue, model.taskID, String(model.readOnly)]) {
+            guard !model.readOnly, !project.id.isEmpty, model.identity != nil else { return }
+            // Recheck when entering a project or ticket, never during ordinary state polling.
+            do {
+                let observed = try await ProjectInspection.inspect(path: project["repository_path"].text, model: model, headOnly: true)
+                guard !Task.isCancelled, key == TicketFolderReview.binding(project, model.identity) else { return }
+                model.folderReview = TicketFolderReview(key: key, inspection: observed)
+            } catch {
+                // Older services can still check the baseline when queueing. Don't carry a stale warning across visits.
+                if !Task.isCancelled && model.folderReview?.key == key { model.folderReview = nil }
+            }
+        }
     }
 }
 
@@ -42,7 +88,7 @@ struct GuideChooser: View {
         Button("Browse committed guides…") { showing = true }
             .sheet(isPresented: $showing) {
                 GuideBrowser(project: project, paths: $paths, model: model)
-                    .id([project.id, project["base_revision"].text])
+                    .id([project.id, project["base_revision"].text]).desktopDialog()
             }
     }
 }
@@ -139,7 +185,7 @@ private struct GuideBrowser: View {
     private var browser: some View {
         HStack(alignment: .top, spacing: 14) {
             VStack(alignment: .leading) {
-                TextField("Find a guide", text: $search).textFieldStyle(.roundedBorder)
+                TextField("Find a guide", text: $search).desktopFind().textFieldStyle(.roundedBorder)
                     .onChange(of: search) { _ in selection = nil }
                 let matches = files.filter { search.isEmpty || $0.localizedCaseInsensitiveContains(search) }
                 if matches.isEmpty {

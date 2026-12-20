@@ -81,7 +81,7 @@ impl Patch {
     }
 }
 
-fn safe_path(path: &str) -> bool {
+pub(super) fn safe_path(path: &str) -> bool {
     !path.contains(['\\', ':'])
         && !path.chars().any(|c| c.is_control() || matches!(c,
             '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'))

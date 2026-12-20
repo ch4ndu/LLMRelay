@@ -85,7 +85,6 @@ pub struct Application {
     dispatch_enabled: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
     drain_progress: Arc<Mutex<DrainProgress>>,
-    pub(crate) bootstrap: auth::BootstrapIssuer,
     paired_cmux: Arc<Mutex<Option<crate::supervisor::PairedCmuxProof>>>,
     coordinator_lock: Arc<Mutex<()>>,
     intake_lock: Arc<Mutex<()>>,
@@ -280,7 +279,6 @@ impl Application {
             dispatch_enabled: Arc::new(AtomicBool::new(dispatch_enabled)),
             draining: Arc::new(AtomicBool::new(false)),
             drain_progress: Arc::new(Mutex::new(DrainProgress::default())),
-            bootstrap: auth::BootstrapIssuer::default(),
             paired_cmux: Arc::new(Mutex::new(None)),
             coordinator_lock: Arc::new(Mutex::new(())),
             intake_lock: Arc::new(Mutex::new(())),
@@ -663,7 +661,10 @@ impl Application {
             entries,
         );
         if serde_json::to_vec(&target)?.len() > 4096 {
-            return Ok(crate::domain::DesktopTarget::Stale { message: "This attention binding exceeds the desktop limit. Choose an item from the dashboard.".into() });
+            return Ok(crate::domain::DesktopTarget::Stale {
+                message: "This notification is too large to open. Select the task on the board."
+                    .into(),
+            });
         }
         Ok(target)
     }
@@ -4943,7 +4944,7 @@ impl Application {
             }
         ) && (!self.dispatch_enabled() || self.is_draining())
         {
-            bail!("Setup is on hold. Check service status and refresh Project setup.")
+            bail!("Preparation is on hold. Check service status and refresh Project settings.")
         }
         if matches!(
             command,
@@ -5511,7 +5512,10 @@ impl Application {
             child_policy["lineage_snapshot_id"] = snapshot.clone().into();
             child_policy["rework_start_snapshot_id"] = snapshot.clone().into();
         } else {
-            child_policy = serde_json::json!({"lineage_snapshot_id":snapshot,"no_auto_commit":true,"no_auto_merge":true});
+            child_policy = serde_json::json!({
+                "lineage_snapshot_id":snapshot, "no_auto_commit":true, "no_auto_merge":true,
+                "workspace_mode":"isolated_worktree", "workspace_ownership":"owned_worktree"
+            });
         }
         let base: String = {
             let connection = self.store.lock()?;
@@ -5760,7 +5764,13 @@ impl Application {
         if workspace_changed != 1 {
             bail!("rework workspace changed before atomic publication")
         }
-        let moved=transaction.execute("UPDATE claims SET attempt_id=?1,task_id=?2,updated_at=?3 WHERE attempt_id=?4 AND state='running'",params![attempt_id,task,finished,parent])?;
+        let moved = transaction.execute(
+            "UPDATE claims SET attempt_id=?1,task_id=?2,updated_at=?3,
+                separate_workspace=CASE WHEN separate_workspace IS NOT NULL THEN
+                    (SELECT id FROM workspaces WHERE attempt_id=?1 AND state='ready') END
+             WHERE attempt_id=?4 AND state='running'",
+            params![attempt_id, task, finished, parent],
+        )?;
         if moved != 1 {
             let reason = "parent repository claim is not safely transferable";
             transaction.execute(
@@ -6571,6 +6581,118 @@ impl Application {
         Ok(result)
     }
 
+    // The approval covers one role and only its authenticated observation. Never
+    // turn the challenge, provider text, or an unchanged file into a report.
+    fn publish_requested_main_check(
+        &self,
+        control: &str,
+        payload: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        use rusqlite::params;
+        let session = payload["session_id"]
+            .as_str()
+            .context("Missing check session")?;
+        let probe = payload["probe_id"]
+            .as_str()
+            .context("Missing check identity")?;
+        let (receipt, native, observation): (String, String, String) = self.store.lock()?.query_row(
+            "SELECT receipt.result_json,s.native_session_id,
+                    json_extract(report.metadata_json,'$.validation_observation.functional')
+             FROM controls c JOIN operation_receipts receipt ON receipt.operation_id=c.requested_operation_id
+             JOIN sessions s ON s.id=json_extract(c.payload_json,'$.session_id')
+             JOIN role_generations g ON g.id=s.role_generation_id AND g.attempt_id=c.attempt_id
+             JOIN role_results report ON report.session_id=s.id AND report.role_generation_id=g.id
+             WHERE c.id=?1 AND c.requested_operation_id=c.id AND c.kind='main_checkout_verify'
+               AND c.state IN ('awaiting_native_evidence','finished')
+               AND receipt.actor_key='human_control' AND receipt.operation_kind='workflow_command'
+               AND s.id=?2 AND g.id=?3 AND s.transcript_epoch=?4 AND s.capability_key=?5
+               AND g.role=?6 AND report.outcome='capability_observed'
+               AND json_extract(report.metadata_json,'$.runtime_report_format')='functional-v2'",
+            params![control, session, payload["role_generation_id"].as_str(), payload["transcript_epoch"].as_str(),
+                payload["capability_key"].as_str(), payload["actor"].as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).context("The check has no matching approval and authenticated report")?;
+        let receipt: serde_json::Value = serde_json::from_str(&receipt)?;
+        let approved = &receipt["detail"];
+        if receipt["state"] != "main_verification_requested"
+            || receipt["entity_id"] != payload["task_id"]
+            || approved["publish_functional"] != true
+            || approved["qualification_contract"] != "functional-v2"
+            || [
+                "actor",
+                "actor_settings",
+                "authorization",
+                "probe_id",
+                "nonce",
+                "max_turns",
+            ]
+            .iter()
+            .any(|key| approved[*key] != payload[*key])
+        {
+            bail!("The completed folder check differs from its approval")
+        }
+        // Publication rechecks exact report count, correlation, current native
+        // identity, task permissions, exit quiescence and the observed files.
+        let proof = crate::domain::FunctionalCapabilityProofInput {
+            qualification_contract: crate::domain::FunctionalQualificationContract::V2,
+            operation_id: format!("main-check-{probe}"),
+            session_id: session.into(),
+            evidence_reference: format!("main-check/{control}/{session}"),
+            main: Some(crate::domain::FunctionalMainEvidence {
+                observation_request_hash: payload["observation_request_hash"]
+                    .as_str()
+                    .context("Missing observation identity")?
+                    .into(),
+                native_command: payload["observation_request"]["command"]
+                    .as_str()
+                    .context("Missing observation command")?
+                    .into(),
+                native_session_id: native,
+                role_generation_id: payload["role_generation_id"]
+                    .as_str()
+                    .context("Missing check generation")?
+                    .into(),
+                observation: serde_json::from_str(&observation)?,
+            }),
+        };
+        let published = self.record_functional_main_checkout_proof(&proof)?;
+        if let Some(error) = published["artifact_cleanup_error"].as_str() {
+            bail!("Check recorded. Review temporary files before continuing. {error}")
+        }
+        if self.store.lock()?.execute(
+            "UPDATE controls SET payload_json=json_set(payload_json,'$.publication_complete',json('true'),'$.executable_version',?1),updated_at=?2
+             WHERE id=?3 AND state='finished' AND json_extract(payload_json,'$.probe_id')=?4",
+            params![published["capability_identity"]["executable_version"].as_str(), Utc::now().to_rfc3339(), control, probe],
+        )? != 1 {
+            bail!("The completed check no longer belongs to this task")
+        }
+        Ok(
+            serde_json::json!({"action":"main_verification_published","session_id":session,"control_id":control}),
+        )
+    }
+
+    fn settle_requested_main_publication(
+        &self,
+        control: &str,
+        payload: &serde_json::Value,
+    ) -> Result<Option<serde_json::Value>> {
+        match self.publish_requested_main_check(control, payload) {
+            Ok(action) => Ok(Some(action)),
+            Err(error) => {
+                let reason = format!("{error:#}");
+                self.store.lock()?.execute(
+                    "UPDATE controls SET payload_json=json_set(payload_json,'$.publication_error',?1),updated_at=?2
+                     WHERE id=?3 AND state IN ('awaiting_native_evidence','finished') AND json_extract(payload_json,'$.probe_id')=?4",
+                    rusqlite::params![reason, Utc::now().to_rfc3339(), control, payload["probe_id"].as_str()],
+                )?;
+                Ok(Some(
+                    serde_json::json!({"action":"main_verification_publication_blocked",
+                    "control_id":control,"reason":reason,"retry_started":false}),
+                ))
+            }
+        }
+    }
+
     fn cleanup_terminal_main_artifacts(
         &self,
         control: &str,
@@ -6743,6 +6865,16 @@ impl Application {
         let pending: Option<(String,String,String)> = self.store.lock()?.query_row("SELECT c.id,c.attempt_id,c.payload_json FROM controls c
             JOIN workspaces w ON w.attempt_id=c.attempt_id AND w.state='ready' WHERE c.kind='main_checkout_verify'
             AND (c.state IN ('native_requested','native_running','native_stopping')
+              OR (c.state IN ('awaiting_native_evidence','finished')
+                AND json_extract(c.payload_json,'$.publish_functional')=1
+                AND json_extract(c.payload_json,'$.qualification_contract')='functional-v2'
+                AND json_type(c.payload_json,'$.publication_error') IS NULL
+                AND json_type(c.payload_json,'$.artifact_cleanup_error') IS NULL
+                AND json_type(c.payload_json,'$.publication_complete') IS NULL
+                AND json_type(c.payload_json,'$.coding_started') IS NULL
+                AND EXISTS(SELECT 1 FROM attempts a JOIN tasks t ON t.id=a.task_id
+                           WHERE a.id=c.attempt_id AND a.status='needs_input'
+                             AND t.lifecycle='in_progress' AND t.attention='needs_input'))
               OR (c.state='awaiting_native_evidence' AND (EXISTS(SELECT 1 FROM attempts a JOIN tasks t ON t.id=a.task_id
                   WHERE a.id=c.attempt_id AND t.lifecycle='cancelled')
                 OR EXISTS(SELECT 1 FROM controls stop WHERE stop.attempt_id=c.attempt_id
@@ -6785,12 +6917,17 @@ impl Application {
             AND kind IN ('cancel','pause_now','pause_after_role') AND state IN ('requested','draining')) FROM tasks t WHERE t.id=?2",
             params![attempt,task], |row|row.get(0))?;
         let turns = payload["turns_reserved"].as_u64().unwrap_or(0);
-        let evidence_pending: bool = self.store.lock()?.query_row(
-            "SELECT state='awaiting_native_evidence' FROM controls WHERE id=?1",
+        let check_state: String = self.store.lock()?.query_row(
+            "SELECT state FROM controls WHERE id=?1",
             params![control],
             |row| row.get(0),
         )?;
-        if evidence_pending && !cancelled {
+        if check_state == "finished" || (check_state == "awaiting_native_evidence" && !cancelled) {
+            // Resume only the local publication after an interrupted commit.
+            // Never dispatch another turn from a completed check.
+            if functional && payload["publish_functional"] == true && !cancelled {
+                return self.settle_requested_main_publication(&control, &payload);
+            }
             return Ok(None);
         }
         if turns == 0 && !expired && !cancelled {
@@ -7328,6 +7465,10 @@ impl Application {
             params![task],
         )?;
         transaction.commit()?;
+        drop(connection);
+        if functional && payload["publish_functional"] == true {
+            return self.settle_requested_main_publication(&control, &payload);
+        }
         Ok(Some(
             serde_json::json!({"action":"main_verification_requires_native_evidence","session_id":session,
             "message":if functional {"Publish the exact typed functional Main evidence with capability record-proof; functional evidence does not attest OS confinement."} else {"Inspect exact native protected-root denial evidence and record it with capability record-proof. File/recall observations alone do not qualify Main permissions."}}),

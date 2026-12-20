@@ -16,8 +16,9 @@ fn missing_profile_observation_names_the_stale_fact_instead_of_an_unknown_versio
     };
     assert!(missing_selection_observation(&selection, &[]).contains("not been verified yet"));
     assert!(
-        missing_selection_observation(&selection, &[receipt("older", "success")])
-            .contains("changed after they were last verified")
+        missing_selection_observation(&selection, &[receipt("older", "success")]).contains(
+            "The agent settings changed. Return to the task and choose Prepare and queue"
+        )
     );
     assert!(
         missing_selection_observation(&selection, &[receipt("current", "failure")])
@@ -25,7 +26,7 @@ fn missing_profile_observation_names_the_stale_fact_instead_of_an_unknown_versio
     );
     assert!(
         missing_selection_observation(&selection, &[receipt("current", "success")])
-            .contains("Newer agent evidence replaced")
+            .contains("A newer check replaced the saved result")
     );
     for message in [
         missing_selection_observation(&selection, &[]),
@@ -195,7 +196,6 @@ fn runtime_failure_attention_tracks_exact_published_replacements() {
         );
         AttentionSources {
             projects: &projects,
-            workflow_execution: &[],
             tasks: &tasks,
             sessions: &[],
             recovery: &[],
@@ -223,11 +223,11 @@ fn runtime_failure_attention_tracks_exact_published_replacements() {
         .contains("declined a required verification check"));
     assert!(reviewer
         .reason
-        .contains("Project setup > Runtime verification"));
+        .contains("Review any interrupted checks in Project settings"));
     assert!(reviewer
         .reason
-        .contains("inspect the Code reviewer's recorded output"));
-    assert!(reviewer.reason.contains("Prepare a new verification"));
+        .contains("Review the Code reviewer’s session"));
+    assert!(reviewer.reason.contains("Prepare and queue"));
     assert!(!reviewer.reason.contains("GROUP-IDENTITY-DUMP"));
     assert!(reviewer
         .details
@@ -251,11 +251,11 @@ fn runtime_failure_attention_tracks_exact_published_replacements() {
     assert_eq!(task_attention[0].role, Some(RoleKind::CodeReviewer));
     assert!(task_attention[0]
         .reason
-        .contains("Open the task's Roles tab"));
+        .contains("Open the task and review the team"));
     assert!(task_attention[0]
         .reason
-        .contains("inspect the Code reviewer's recorded output"));
-    assert!(!task_attention[0].reason.contains("Project setup"));
+        .contains("Review the Code reviewer’s session"));
+    assert!(!task_attention[0].reason.contains("Project settings"));
     assert_eq!(
         task_attention[0].target,
         Some(AttentionTarget::Task(crate::domain::TaskAttentionTarget {

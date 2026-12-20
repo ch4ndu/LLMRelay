@@ -17,6 +17,14 @@ pub(super) enum Request {
     Folder {
         path: String,
     },
+    Head {
+        path: String,
+    },
+    NoteFile {
+        project_id: String,
+        base_revision: String,
+        path: String,
+    },
     Guides {
         project_id: String,
         base_revision: String,
@@ -27,15 +35,26 @@ pub(super) enum Request {
 pub(super) fn read(store: &Store, request: Request) -> Result<Value> {
     let mut result = serde_json::to_value(&request)?;
     match request {
-        Request::Folder { path } => {
+        Request::Folder { path } | Request::Head { path } => {
             let path = Path::new(&path);
             ensure!(path.is_absolute(), "Choose a project folder");
-            match folder(path) {
+            // Selected ticket checks need identity and commit only. Avoid traversing
+            // the working tree or reading uncommitted files on navigation.
+            let review = result["kind"] == "folder";
+            let inspected = if review {
+                folder(path)
+            } else {
+                workspace::inspect_for_registration(path)
+            };
+            match inspected {
                 Ok(project) => {
                     result["branch"] = json!(project.branch);
                     result["commit"] = json!(project.head);
                     result["identity"] = json!(project.identity);
-                    result["dirty"] = json!(dirty(&project.root).ok());
+                    if review {
+                        result["supports_expected_head"] = json!(true);
+                        result["dirty"] = json!(dirty(&project.root).ok());
+                    }
                     result["problem"] = Value::Null;
                 }
                 Err(error) => {
@@ -48,6 +67,14 @@ pub(super) fn read(store: &Store, request: Request) -> Result<Value> {
                     });
                 }
             }
+        }
+        Request::NoteFile {
+            project_id,
+            base_revision,
+            path,
+        } => {
+            crate::knowledge::check_note_file(store, &project_id, &base_revision, &path)?;
+            result["available"] = json!(true);
         }
         Request::Guides {
             project_id,
@@ -87,6 +114,10 @@ fn folder(path: &Path) -> Result<workspace::RepositoryInfo> {
 // Even status can launch clean/process filters. Override configured drivers
 // for this one invocation. Smudged files may conservatively appear modified.
 fn dirty(root: &Path) -> Result<bool> {
+    Ok(!working_changes(root)?.is_empty())
+}
+
+pub(crate) fn working_changes(root: &Path) -> Result<Vec<u8>> {
     let filters = workspace::read_only_git_command(root)?
         .args([
             "config",
@@ -129,11 +160,12 @@ fn dirty(root: &Path) -> Result<bool> {
             "--porcelain=v1",
             "--no-renames",
             "--ignore-submodules=all",
-            "--untracked-files=normal",
+            "--untracked-files=all",
+            "-z",
         ])
         .output()?;
     ensure!(status.status.success(), "Unknown local edits");
-    Ok(!status.stdout.is_empty())
+    Ok(status.stdout)
 }
 
 fn object_id(value: &str) -> bool {

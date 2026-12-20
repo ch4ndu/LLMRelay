@@ -127,6 +127,7 @@ struct SessionHandle {
     codex_helper_image: Option<Mutex<Option<ExecutableFingerprint>>>,
     codex_helper_identity: Mutex<Option<NativeHelperIdentity>>,
     role_mcp_helper: Mutex<Option<RoleMcpHelper>>,
+    manager_notice: tokio::sync::Notify,
     agy_turn: Mutex<Option<crate::providers::agy_launch::RoleSession>>,
     reader_pending: Arc<AtomicBool>,
     launch_anchor_cleanup_pending: AtomicBool,
@@ -1176,6 +1177,7 @@ impl Supervisor {
                 codex_helper_image: None,
                 codex_helper_identity: Mutex::new(None),
                 role_mcp_helper: Mutex::new(None),
+                manager_notice: tokio::sync::Notify::new(),
                 agy_turn: Mutex::new(None),
                 reader_pending: Arc::clone(&reader_pending),
                 launch_anchor_cleanup_pending: AtomicBool::new(false),
@@ -2567,6 +2569,7 @@ impl Supervisor {
             codex_helper_image,
             codex_helper_identity: Mutex::new(None),
             role_mcp_helper: Mutex::new(None),
+            manager_notice: tokio::sync::Notify::new(),
             agy_turn: Mutex::new(managed.map(|m| m.session)),
             reader_pending: Arc::new(AtomicBool::new(true)),
             launch_anchor_cleanup_pending: AtomicBool::new(false),
@@ -3395,6 +3398,7 @@ impl Supervisor {
             }
         }
         sessions.remove(&handle.session_id);
+        handle.manager_notice.notify_waiters();
         Ok(())
     }
 
@@ -4560,6 +4564,38 @@ impl Supervisor {
             }
         }
         peer_matches_managed_identity_or_descendant(peer, &inventory, &managed_members)
+    }
+
+    pub(crate) fn notify_manager_notice(&self, session_id: &str) -> Result<()> {
+        if let Some(handle) = self.attached_handle(session_id)? {
+            handle.manager_notice.notify_one();
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn wait_for_manager_notice(
+        &self,
+        session_id: &str,
+        role_generation_id: &str,
+        transcript_epoch: &str,
+    ) -> Result<()> {
+        let handle = self.handle(session_id)?;
+        if !handle.owner.is_role_generation(role_generation_id)
+            || handle.transcript_epoch != transcript_epoch
+        {
+            bail!("Manager notice requested for a different invocation")
+        }
+        // The notice is only a wake-up. Pending work stays in the store until claimed.
+        let mut notified = std::pin::pin!(handle.manager_notice.notified());
+        notified.as_mut().enable();
+        if !Arc::ptr_eq(&handle, &self.handle(session_id)?) {
+            bail!("Manager invocation changed before waiting for a notice")
+        }
+        notified.await;
+        if !Arc::ptr_eq(&handle, &self.handle(session_id)?) {
+            bail!("Manager invocation changed while waiting for a notice")
+        }
+        Ok(())
     }
 
     pub async fn await_role_attachment(
@@ -6426,6 +6462,70 @@ exit 23
         }
     }
 
+    fn make_handle(session: &str, owner: SessionOwner) -> Arc<SessionHandle> {
+        Arc::new(SessionHandle {
+            session_id: session.into(),
+            owner,
+            transcript_epoch: "epoch".into(),
+            process: ProcessIdentity {
+                pid: 42,
+                process_group_id: 42,
+                native_start_marker: "fixture".into(),
+                observed_started_at: "now".into(),
+            },
+            group_leader: ProcessGenerationAnchor {
+                pid: 42,
+                process_group_id: 42,
+                native_start_marker: "fixture".into(),
+                boot_identity: "fixture".into(),
+            },
+            child: Mutex::new(Box::new(RunningChild {
+                kill_count: Arc::new(Default::default()),
+            })),
+            input: Mutex::new(Box::new(std::io::sink())),
+            conversation_input: Mutex::new(None),
+            io_boundary: Mutex::new(()),
+            known_members: Mutex::new(HashMap::new()),
+            first_stop_requested_at: Mutex::new(None),
+            codex_helper_image: None,
+            codex_helper_identity: Mutex::new(None),
+            role_mcp_helper: Mutex::new(None),
+            manager_notice: tokio::sync::Notify::new(),
+            agy_turn: Mutex::new(None),
+            reader_pending: Arc::new(AtomicBool::new(false)),
+            launch_anchor_cleanup_pending: AtomicBool::new(false),
+            _master: Mutex::new(None),
+        })
+    }
+
+    #[test]
+    fn manager_notice_wait_is_bound_to_one_invocation() -> Result<()> {
+        use futures_util::FutureExt;
+
+        let store = Store::open(std::path::Path::new(":memory:"))?;
+        let supervisor = Supervisor::new(store, Default::default());
+        let attach = || {
+            let handle = make_handle("session", SessionOwner::RoleGeneration("g".into()));
+            let mut sessions = supervisor.sessions.write().unwrap();
+            sessions.insert("session".into(), handle);
+        };
+        attach();
+        let wait =
+            |generation, epoch| supervisor.wait_for_manager_notice("session", generation, epoch);
+        supervisor.notify_manager_notice("unattached")?;
+        supervisor.notify_manager_notice("session")?;
+        assert!(wait("old", "epoch").now_or_never().unwrap().is_err());
+        assert!(wait("g", "old").now_or_never().unwrap().is_err());
+        wait("g", "epoch").now_or_never().unwrap()?;
+
+        let mut pending = std::pin::pin!(wait("g", "epoch"));
+        assert!(pending.as_mut().now_or_never().is_none());
+        supervisor.notify_manager_notice("session")?;
+        attach();
+        assert!(pending.now_or_never().unwrap().is_err());
+        Ok(())
+    }
+
     #[test]
     fn contended_launch_anchor_cleanup_leaves_sibling_lookup_available() -> Result<()> {
         let root = std::env::temp_dir().join(format!(
@@ -6438,40 +6538,6 @@ exit 23
         std::fs::write(&anchor, b"anchor")?;
         let supervisor =
             Supervisor::new(Store::open(std::path::Path::new(":memory:"))?, root.clone());
-        let make_handle = |session: &str, owner| {
-            Arc::new(SessionHandle {
-                session_id: session.into(),
-                owner,
-                transcript_epoch: "epoch".into(),
-                process: ProcessIdentity {
-                    pid: 42,
-                    process_group_id: 42,
-                    native_start_marker: "fixture".into(),
-                    observed_started_at: "now".into(),
-                },
-                group_leader: ProcessGenerationAnchor {
-                    pid: 42,
-                    process_group_id: 42,
-                    native_start_marker: "fixture".into(),
-                    boot_identity: "fixture".into(),
-                },
-                child: Mutex::new(Box::new(RunningChild {
-                    kill_count: Arc::new(Default::default()),
-                })),
-                input: Mutex::new(Box::new(std::io::sink())),
-                conversation_input: Mutex::new(None),
-                io_boundary: Mutex::new(()),
-                known_members: Mutex::new(HashMap::new()),
-                first_stop_requested_at: Mutex::new(None),
-                codex_helper_image: None,
-                codex_helper_identity: Mutex::new(None),
-                role_mcp_helper: Mutex::new(None),
-                agy_turn: Mutex::new(None),
-                reader_pending: Arc::new(AtomicBool::new(false)),
-                launch_anchor_cleanup_pending: AtomicBool::new(false),
-                _master: Mutex::new(None),
-            })
-        };
         let settled = make_handle("settled", SessionOwner::Conversation("c".into()));
         let sibling = make_handle("sibling", SessionOwner::RoleGeneration("g".into()));
         {
@@ -6662,6 +6728,7 @@ exit 23
                         codex_helper_image: None,
                         codex_helper_identity: Mutex::new(None),
                         role_mcp_helper: Mutex::new(None),
+                        manager_notice: tokio::sync::Notify::new(),
                         agy_turn: Mutex::new(None),
                         reader_pending: Arc::new(AtomicBool::new(false)),
                         launch_anchor_cleanup_pending: AtomicBool::new(false),
@@ -7220,6 +7287,7 @@ exec /bin/sleep 5
                 codex_helper_image: None,
                 codex_helper_identity: Mutex::new(None),
                 role_mcp_helper: Mutex::new(None),
+                manager_notice: tokio::sync::Notify::new(),
                 agy_turn: Mutex::new(None),
                 reader_pending: Arc::new(AtomicBool::new(true)),
                 launch_anchor_cleanup_pending: AtomicBool::new(false),
@@ -7903,6 +7971,7 @@ exec /bin/sleep 5
                 codex_helper_image: None,
                 codex_helper_identity: Mutex::new(None),
                 role_mcp_helper: Mutex::new(None),
+                manager_notice: tokio::sync::Notify::new(),
                 agy_turn: Mutex::new(None),
                 reader_pending: Arc::new(AtomicBool::new(false)),
                 launch_anchor_cleanup_pending: AtomicBool::new(false),
@@ -7939,6 +8008,7 @@ exec /bin/sleep 5
                 codex_helper_image: None,
                 codex_helper_identity: Mutex::new(None),
                 role_mcp_helper: Mutex::new(None),
+                manager_notice: tokio::sync::Notify::new(),
                 agy_turn: Mutex::new(None),
                 reader_pending: Arc::new(AtomicBool::new(false)),
                 launch_anchor_cleanup_pending: AtomicBool::new(false),
@@ -8152,6 +8222,7 @@ exec /bin/sleep 5
             codex_helper_image: None,
             codex_helper_identity: Mutex::new(None),
             role_mcp_helper: Mutex::new(None),
+            manager_notice: tokio::sync::Notify::new(),
             agy_turn: Mutex::new(None),
             reader_pending: Arc::new(AtomicBool::new(false)),
             launch_anchor_cleanup_pending: AtomicBool::new(false),
@@ -8371,6 +8442,7 @@ exec /bin/sleep 5
                         codex_helper_image: None,
                         codex_helper_identity: Mutex::new(None),
                         role_mcp_helper: Mutex::new(None),
+                        manager_notice: tokio::sync::Notify::new(),
                         agy_turn: Mutex::new(None),
                         reader_pending: Arc::new(AtomicBool::new(false)),
                         launch_anchor_cleanup_pending: AtomicBool::new(false),
@@ -9949,6 +10021,7 @@ exec /bin/sleep 5
                     codex_helper_image: None,
                     codex_helper_identity: Mutex::new(None),
                     role_mcp_helper: Mutex::new(None),
+                    manager_notice: tokio::sync::Notify::new(),
                     agy_turn: Mutex::new(None),
                     reader_pending: Arc::new(AtomicBool::new(false)),
                     launch_anchor_cleanup_pending: AtomicBool::new(false),
@@ -10652,6 +10725,7 @@ exec /bin/sleep 5
                 codex_helper_image: None,
                 codex_helper_identity: Mutex::new(None),
                 role_mcp_helper: Mutex::new(None),
+                manager_notice: tokio::sync::Notify::new(),
                 agy_turn: Mutex::new(None),
                 reader_pending: Arc::new(AtomicBool::new(false)),
                 launch_anchor_cleanup_pending: AtomicBool::new(false),

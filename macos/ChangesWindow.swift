@@ -1,5 +1,4 @@
 import AppKit
-import Darwin
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -72,6 +71,7 @@ struct ChangeTarget {
 final class SavedComparison: ObservableObject {
     let target: ChangeTarget
     @Published var feedback = ""
+    @Published fileprivate var selectedFile: Int64?
     @Published private(set) var listing: J = .null
     @Published private(set) var error = ""
     @Published private(set) var loading = false
@@ -79,8 +79,17 @@ final class SavedComparison: ObservableObject {
 
     private init(target: ChangeTarget) { self.target = target }
 
+    // Task, review controls and the diff window must observe the same verified
+    // listing and the same preview failures. Release it with the final view.
+    private struct Reference { weak var value: SavedComparison? }
+    private static var active: [[String]: Reference] = [:]
+
     static func review(_ target: ChangeTarget) -> SavedComparison {
-        ChangesWindow.existing(target) ?? SavedComparison(target: target)
+        if let current = active[target.key]?.value { return current }
+        active = active.filter { $0.value.value != nil }
+        let comparison = SavedComparison(target: target)
+        active[target.key] = Reference(value: comparison)
+        return comparison
     }
 
     var files: [J] { listing["files"].items }
@@ -146,8 +155,8 @@ final class SavedComparison: ObservableObject {
 
     static func message(_ failure: Error) -> String {
         switch failure as? DesktopError {
-        case .unsupported: return "Update the service to compare saved files, then reopen the ticket."
-        case .refused, .invalid: return "The saved files could not be verified. Refresh the ticket and retry."
+        case .unsupported: return "Update the service to compare saved files, then reopen the task."
+        case .refused, .invalid: return "The saved files could not be verified. Refresh the task and retry."
         default: return "Couldn’t verify the comparison. Check the service and retry."
         }
     }
@@ -186,7 +195,7 @@ struct PreviewStatus: View {
                                 }.frame(maxWidth: .infinity, alignment: .leading)
                             }.frame(maxHeight: 210)
                             Button("Close") { showing = false }.keyboardShortcut(.cancelAction)
-                        }.padding().frame(width: 395)
+                        }.padding().frame(width: 395).desktopDialog()
                     }
             }
         }
@@ -228,55 +237,64 @@ struct ViewChanges: View {
     }
 }
 
-enum AcceptedPatchFile: LocalizedError {
-    case destination, write
+@MainActor
+struct TaskChanges: View {
+    let context: DecisionContext
+    let compact: Bool
+    @StateObject private var comparison: SavedComparison
 
-    var errorDescription: String? {
-        switch self {
-        case .destination: return "Choose a new .patch file outside your projects and LLMRelay’s data folder."
-        case .write: return "Couldn’t save the patch. Choose a writable folder and a new file name."
-        }
+    init(context: DecisionContext, target: ChangeTarget, compact: Bool) {
+        self.context = context
+        self.compact = compact
+        _comparison = StateObject(wrappedValue: SavedComparison.review(target))
     }
-    static func saveOffMain(_ data: Data, to destination: URL, projectPaths: [String], dataDirectory: String) async throws {
-        try save(data, to: destination, projectPaths: projectPaths, dataDirectory: dataDirectory)
-    }
 
-    static func save(_ data: Data, to destination: URL, projectPaths: [String], dataDirectory: String) throws {
-        let name = destination.lastPathComponent
-        guard destination.isFileURL, destination.pathExtension.lowercased() == "patch",
-              !name.contains("/"), !name.contains("\0"), !data.isEmpty,
-              !projectPaths.isEmpty, dataDirectory.hasPrefix("/") else { throw Self.destination }
-
-        // Pin the chosen folder for validation, staging and exclusive publication.
-        let parent = destination.deletingLastPathComponent()
-        let folder = Darwin.open(parent.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard folder >= 0 else { throw Self.destination }
-        defer { Darwin.close(folder) }
-        var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-        guard fcntl(folder, F_GETPATH, &path) == 0 else { throw Self.destination }
-        let actual = URL(fileURLWithPath: String(cString: path)).resolvingSymlinksInPath()
-        for root in projectPaths + [dataDirectory] {
-            guard root.hasPrefix("/") else { throw Self.destination }
-            let components = URL(fileURLWithPath: root).resolvingSymlinksInPath().pathComponents
-            guard !actual.pathComponents.starts(with: components, by: {
-                $0.caseInsensitiveCompare($1) == .orderedSame
-            }) else { throw Self.destination }
-        }
-
-        try Task.checkCancellation()
-        let temporary = ".llmrelay-" + UUID().uuidString
-        let fd = openat(folder, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw Self.write }
-        defer {
-            Darwin.close(fd)
-            unlinkat(folder, temporary, 0)
-        }
-        try FileHandle(fileDescriptor: fd, closeOnDealloc: false).write(contentsOf: data)
-        guard fsync(fd) == 0 else { throw Self.write }
-        try Task.checkCancellation()
-        guard renameatx_np(folder, temporary, folder, name, UInt32(RENAME_EXCL)) == 0 else {
-            throw errno == EEXIST ? Self.destination : Self.write
-        }
+    var body: some View {
+        let files = comparison.files.filter { !$0.unchangedSetup }
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(comparison.summary).font(.headline)
+                Spacer()
+                ViewChanges(context: context, comparison: comparison)
+            }
+            if !comparison.error.isEmpty {
+                Text(verbatim: comparison.error).foregroundColor(.orange)
+                Button("Retry") { comparison.load(context.model, retry: true) }.disabled(comparison.loading)
+            } else if !files.isEmpty {
+                let added = files.filter { $0["status"] == "added" }.count
+                let deleted = files.filter { $0["status"] == "deleted" }.count
+                Text("\(added) added · \(files.count - added - deleted) modified · \(deleted) deleted")
+                    .font(.callout).foregroundColor(.secondary)
+                LazyVStack(spacing: 8) {
+                    ForEach(files.prefix(compact ? 4 : files.count), id: \.indexForDiff) { item in
+                        Divider()
+                        Button {
+                            guard context.current, context.targetMatches, comparison.target.isCurrent(context.model) else {
+                                context.model.showError(DesktopError.stale.localizedDescription)
+                                return
+                            }
+                            comparison.selectedFile = item.indexForDiff
+                            ChangesWindow.show(model: context.model, comparison: comparison)
+                        } label: {
+                            HStack {
+                                Text(verbatim: item["path"].text).font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
+                                Spacer()
+                                Text(verbatim: item["status"].text.capitalized).font(.caption).foregroundColor(.secondary)
+                                Image(systemName: "chevron.right").font(.caption)
+                            }.contentShape(Rectangle())
+                        }.buttonStyle(.plain).help("Open saved comparison for " + item["path"].text)
+                    }
+                }
+                if compact && files.count > 4 {
+                    Button("All changed files") { context.model.ticketFilters.taskTab = .changes }.desktopAction(.navigation)
+                }
+            }
+            if !compact {
+                Text(context.main ? "Compared with the starting snapshot of your original folder." :
+                    "Compared with the starting commit. Unchanged setup files are hidden.")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+        }.onAppear { comparison.load(context.model) }
     }
 }
 
@@ -296,6 +314,8 @@ private struct AcceptedReceipt: View {
     let context: DecisionContext
     @StateObject private var comparison: SavedComparison
     @State private var destination: URL?
+    @State private var copying = false
+    @State private var progress = ""
     @State private var status = ""
     @State private var unsupported: [J] = []
     @State private var saved: URL?
@@ -310,33 +330,45 @@ private struct AcceptedReceipt: View {
     var body: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Ticket complete · Accepted changes").font(.headline)
+                Text("Task complete · Accepted changes").font(.headline)
                 Text(context.main ? "Work was done in your original folder. Acceptance didn’t publish it." :
-                     "LLMRelay saved a separate copy. Accepting didn’t change your original folder.")
+                     "Taskdeck saved a separate copy. Accepting didn’t change your original folder.")
                 Text(verbatim: comparison.summary).font(.callout).foregroundColor(.secondary)
                 PreviewStatus(comparison: comparison)
                 if !context.main && comparison.setupCount > 0 {
-                    Text("The patch includes setup files added before the agent started. Choose Include unchanged setup files in the changes window to review them.")
+                    Text("The saved copy and patch include setup files. Turn on Include unchanged setup files to review them.")
                 }
                 HStack {
                     ViewChanges(context: context, comparison: comparison)
                     if !context.main {
-                        Button(destination == nil ? "Save patch…" : "Saving…") { chooseDestination() }
-                            .disabled(!comparison.verified || destination != nil || model.busy || model.readOnly || model.managedDataDirectory == nil)
-                        DesktopHelp("Save patch", "Save the complete text change, including any setup files added since the starting commit. This does not apply or publish them. Apply the patch to a clean copy of the starting commit in your Git app. If another ticket depends on this work, open its Dependencies in Tickets and choose Record integration after merging.\n\nStarting commit \(context.attempt["base_revision"].text)")
+                        let unavailable = destination != nil || model.busy || model.readOnly || model.managedDataDirectory == nil
+                        Button("Save copy…") { chooseFolder() }.disabled(unavailable)
+                        Button("Save patch…") { chooseDestination() }.disabled(unavailable || !comparison.verified)
+                        DesktopHelp("Save accepted work", "Save copy creates a new folder with the entire accepted project in Files. Changes.json lists confirmed removals. If the comparison is unavailable, it marks missing files as unverified. Keep the copy private.\n\nSave patch works for text changes. Apply it to a clean copy of the starting commit in your Git app. Neither action changes your project. After merging, choose Record integration in a dependent task’s Dependencies.\n\nStarting commit \(context.attempt["base_revision"].text)")
                     }
+                }
+                if !context.main {
+                    CheckoutDelivery(model: model, comparison: comparison)
+                        .disabled(destination != nil || model.busy || model.readOnly)
                 }
                 if !context.main && model.managedDataDirectory == nil {
                     Text("Reconnect to the service to verify its storage folder before saving.").foregroundColor(.secondary)
                 }
-                if let saved {
-                    Text(verbatim: "Patch saved to " + saved.path).textSelection(.enabled)
-                    Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([saved]) }
+                if destination != nil {
+                    HStack {
+                        ProgressView().controlSize(.small)
+                        Text(verbatim: progress)
+                    }
+                } else if let saved {
+                    Text(verbatim: (copying ? "Project copy saved to " : "Patch saved to ") + saved.path).textSelection(.enabled)
+                    Button("Show in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([copying ? saved.appendingPathComponent("Files") : saved])
+                    }
                 } else if !status.isEmpty {
                     Text(verbatim: status).foregroundColor(.orange)
                 }
                 if !unsupported.isEmpty {
-                    DisclosureGroup("Files that can’t be saved (\(unsupported.count))") {
+                    DisclosureGroup("Files that need Save copy (\(unsupported.count))") {
                         ForEach(Array(unsupported.enumerated()), id: \.offset) { _, file in
                             Text(verbatim: file["path"].text + " · " + issue(file["reason"].text))
                                 .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
@@ -351,17 +383,40 @@ private struct AcceptedReceipt: View {
         }
     }
 
+    private func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.title = "Save a separate project copy"
+        panel.message = "Choose a location outside your projects. The new folder includes all saved files, even unchanged ones. Keep it private."
+        panel.prompt = "Save copy"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = false
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        let hash = context.attempt["candidate_hash"].text.prefix(8)
+        guard hash.count == 8, hash.allSatisfy(\.isHexDigit) else {
+            status = "Refresh this task to confirm which result to save."
+            return
+        }
+        beginSave(folder.appendingPathComponent("Taskdeck-\(hash)", isDirectory: true), copy: true)
+    }
+
     private func chooseDestination() {
         let panel = NSSavePanel()
         panel.title = "Save accepted changes"
         panel.message = "Choose a new .patch file outside your projects. Existing files won’t be replaced."
         panel.canCreateDirectories = false
-        panel.nameFieldStringValue = "LLMRelay-" + String(context.attempt["candidate_hash"].text.prefix(8)) + ".patch"
+        panel.nameFieldStringValue = "Taskdeck-" + String(context.attempt["candidate_hash"].text.prefix(8)) + ".patch"
         if let type = UTType(filenameExtension: "patch") { panel.allowedContentTypes = [type] }
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        beginSave(url, copy: false)
+    }
+
+    private func beginSave(_ url: URL, copy: Bool) {
         saved = nil
         status = ""
         unsupported = []
+        copying = copy
+        progress = copy ? "Checking the saved files…" : "Saving patch…"
         destination = url
     }
 
@@ -373,44 +428,69 @@ private struct AcceptedReceipt: View {
         return target
     }
 
+    private func export(to url: URL) throws -> AcceptedExport {
+        let projects = model.state["projects"].items
+        guard let directory = model.managedDataDirectory, !projects.isEmpty else {
+            throw DesktopError.invalid
+        }
+        let protected = try projects.flatMap { project -> [String] in
+            let identity = project["repository_identity"].text
+            guard identity.hasPrefix("git:/") else { throw DesktopError.invalid }
+            let common = URL(fileURLWithPath: String(identity.dropFirst(4)))
+            return common.lastPathComponent == ".git" ? [common.deletingLastPathComponent().path, common.path] : [common.path]
+        }
+        return AcceptedExport(url: url, protectedPaths: protected + [directory],
+                              checkoutPaths: projects.map { $0["repository_path"].text })
+    }
+
     private func save(to url: URL) async {
         defer { destination = nil }
         do {
             let target = try currentTarget()
+            let baseline = context.attempt["base_revision"].text
+            guard !baseline.isEmpty else { throw DesktopError.invalid }
+            if copying {
+                let output = try export(to: url)
+                try await output.saveCopy(baseline: baseline, hash: target.request["candidate_hash"].text,
+                                          changes: comparison.verified ? comparison.files : nil) { index in
+                    _ = try currentTarget()
+                    let page = try await model.acceptedFiles(target, index: index)
+                    _ = try currentTarget()
+                    progress = "Saving copy · \(index + Int64(page["entries"].items.count)) of \(page["entry_count"].number ?? 0)"
+                    return page
+                } verify: {
+                    _ = try currentTarget()
+                    guard try export(to: url) == output else { throw DesktopError.stale }
+                }
+                saved = url
+                return
+            }
             let response = try await model.acceptedPatch(target)
             try Task.checkCancellation()
             _ = try currentTarget()
-            guard !context.attempt["base_revision"].text.isEmpty,
-                  response["baseline"] == context.attempt["base_revision"] else { throw DesktopError.stale }
+            guard response["baseline"].text == baseline else { throw DesktopError.stale }
             if response["kind"] == "blocked" {
                 unsupported = response["files"].items
                 switch response["reason"].text {
                 case "no_changes": status = "There are no changes to save."
-                case "too_large": status = "This result is too large for a patch. Nothing was saved."
-                default: status = "Some changes can’t be saved in a text patch. Nothing was saved."
+                case "too_large": status = "This result is too large for a patch. Choose Save copy to get all the files."
+                default: status = "This result needs more than a text patch. Choose Save copy to get all the files."
                 }
                 return
             }
             guard response["kind"] == "patch", let bytes = Data(base64Encoded: response["patch_base64"].text),
-                  let directory = model.managedDataDirectory else { throw DesktopError.invalid }
-            guard response["file_count"].number == Int64(comparison.files.count) else { throw DesktopError.invalid }
-            let projects = try model.state["projects"].items.flatMap { project -> [String] in
-                let identity = project["repository_identity"].text
-                guard identity.hasPrefix("git:/") else { throw DesktopError.invalid }
-                let common = URL(fileURLWithPath: String(identity.dropFirst(4)))
-                let root = common.lastPathComponent == ".git" ? common.deletingLastPathComponent() : common
-                return [project["repository_path"].text, root.path, common.path]
-            }
-            try await AcceptedPatchFile.saveOffMain(bytes, to: url, projectPaths: projects, dataDirectory: directory)
+                  response["file_count"].number == Int64(comparison.files.count) else { throw DesktopError.invalid }
+            let output = try export(to: url)
+            try await output.savePatch(bytes)
             saved = url
         } catch is CancellationError where Task.isCancelled {
             return
         } catch DesktopError.unsupported {
-            status = "Update the service to save an accepted patch. You can still view the changes."
+            status = "Update the service to save these files. You can still view the changes."
         } catch is DesktopError, is CancellationError {
-            status = "Couldn’t verify the accepted changes. Refresh the ticket and try again. Nothing was saved."
+            status = "Couldn’t verify the accepted changes. Refresh the task and try again. Nothing was saved."
         } catch {
-            status = (error as? AcceptedPatchFile ?? .write).localizedDescription
+            status = (error as? AcceptedExport.Failure ?? .write).localizedDescription
         }
     }
 
@@ -432,8 +512,6 @@ private final class ChangesWindow: NSObject, NSWindowDelegate {
     private let window: NSWindow
     private let key: [String]
     private let comparison: SavedComparison
-
-    static func existing(_ target: ChangeTarget) -> SavedComparison? { open[target.key]?.comparison }
 
     static func show(model: DesktopModel, comparison: SavedComparison) {
         let target = comparison.target
@@ -536,11 +614,11 @@ private struct ChangesView: View {
         }
         guard let task = model.state["tasks"].items.first(where: { $0["id"] == target.request["task_id"] }),
               !task["archived"].flag && !["done", "cancelled"].contains(task["lifecycle"].text) else {
-            return "This ticket is read-only."
+            return "This task is read-only."
         }
         let run = task["workflow"]["run"]
         if run["rework_unavailable_reason"] == "admission_inactive" {
-            return "This writer is no longer active. Verify a writer in Providers for a follow-up ticket."
+            return "This writer is no longer active. Verify a writer in Providers for a follow-up task."
         }
         let offered = target.single ? run["probe_admission_id"].isNull && run["available_actions"].items.contains("request_rework")
             : task["active_attempt"]["phase"] == "awaiting_human_review" && task["lifecycle"] == "awaiting_review"
@@ -556,7 +634,7 @@ private struct ChangesView: View {
                     Text(comparison.summary).font(.headline)
                     Button { showDetails.toggle() } label: { Image(systemName: "questionmark.circle") }
                         .buttonStyle(.borderless).desktopIcon("About this comparison")
-                        .popover(isPresented: $showDetails) { comparisonDetails }
+                        .popover(isPresented: $showDetails) { comparisonDetails.desktopDialog() }
                     Spacer()
                     UnsentReviewDrafts(model: model, excluding: target.key)
                     if !notes.isEmpty {
@@ -583,7 +661,11 @@ private struct ChangesView: View {
                 }
             }
             .accentColor(accent)
-            .onAppear { comparison.load(model) }
+            .onAppear {
+                comparison.load(model)
+                showSelectedFile()
+            }
+            .onChange(of: comparison.selectedFile) { _ in showSelectedFile() }
             .onChange(of: visible.map(\.indexForDiff)) { indices in
                 if !indices.contains(where: { $0 == selected }) { selected = indices.first }
             }
@@ -598,7 +680,7 @@ private struct ChangesView: View {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Comparison unavailable").font(.headline)
                 Text(model.readOnly ? "Reconnect to the service to check the saved files." :
-                        "This result changed. Reopen View changes from the ticket to review the latest version.")
+                        "This result changed. Reopen View changes from the task to review the latest version.")
                 if !notes.isEmpty && model.identity?.instanceKey == target.key[0] && model.identity?.incarnation == target.key[1] {
                     Text("Your comments stay with this result. Find them in Decisions until you quit.")
                     UnsentReviewDrafts(model: model)
@@ -606,6 +688,15 @@ private struct ChangesView: View {
                 Button("Close") { ChangesWindow.close(target) }.keyboardShortcut(.cancelAction)
             }.padding().frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+
+    private func showSelectedFile() {
+        guard let index = comparison.selectedFile,
+              files.contains(where: { $0.indexForDiff == index }) else { return }
+        filter = ChangeFilter()
+        query = ""
+        selected = index
+        comparison.selectedFile = nil
     }
 
     private var comparisonDetails: some View {
@@ -630,9 +721,9 @@ private struct ChangesView: View {
                 Toggle("Include unchanged setup files", isOn: $filter.includeSetup)
                     .help("These files were present when work started. Include them to see the full Git comparison.")
             }
-            TextField("Filter paths", text: $filter.path).disabled(listing.isNull)
+            TextField("Filter paths", text: $filter.path).desktopFind().disabled(listing.isNull)
             HStack {
-                TextField("Find in listed files", text: $query)
+                TextField("Find in listed files", text: $query).desktopFind(priority: 1)
                     .onSubmit { filter.search = query }
                     .onChange(of: query) { if $0 != filter.search { filter.search = "" } }
                 Button { filter.search = query } label: { Image(systemName: "magnifyingglass") }
@@ -649,7 +740,7 @@ private struct ChangesView: View {
                 if let result, result.filter == filter, !result.skipped.isEmpty {
                     Button("\(result.skipped.count) couldn’t be searched") { showSkipped = true }
                         .desktopAction(.navigation)
-                        .popover(isPresented: $showSkipped) { skippedFiles(result) }
+                        .popover(isPresented: $showSkipped) { skippedFiles(result).desktopDialog() }
                 }
             }
             List(visible, id: \.indexForDiff, selection: Binding(get: { file["index"].number }, set: { selected = $0 })) { item in
@@ -912,7 +1003,7 @@ struct UnsentReviewDrafts: View {
                         }.frame(maxHeight: 300)
                         if locked { Text("Finish the current request before discarding comments.").font(.callout) }
                         Button("Close") { showing = false }.keyboardShortcut(.cancelAction)
-                    }.padding().frame(width: 440)
+                    }.padding().frame(width: 440).desktopDialog()
                     .alert(item: $discarding) { draft in
                         Alert(title: Text("Discard these unsent comments?"),
                               message: Text("You can’t undo this. Copy the comments first if you want to keep them."),
@@ -985,6 +1076,7 @@ struct ReviewNotes: View {
                 if locked { Text("Finish the current request or reconnect before editing drafts.").font(.caption) }
             } else { Text("No draft comments remain.").foregroundColor(.secondary) }
         }
+        .desktopDialog()
         .alert(item: $removing) { note in
             Alert(title: Text("Remove draft comment?"), message: Text(verbatim: note.location),
                   primaryButton: .cancel(Text("Keep draft")), secondaryButton: .destructive(Text("Remove")) {
@@ -1015,6 +1107,125 @@ struct ReviewNotes: View {
                 model.reviewNotes[key] = revised
                 editing = nil
             }.desktopAction(.primary).disabled(locked || stale || text.isEmpty || bytes > ReviewNote.limit)
+        }
+    }
+}
+
+extension ChangeTarget {
+    var deliveryRequest: J {
+        var value = request
+        value["project_id"] = .string(key[2])
+        value["index"] = .null
+        return value
+    }
+}
+
+@MainActor
+private struct CheckoutDelivery: View {
+    @ObservedObject var model: DesktopModel
+    @ObservedObject var comparison: SavedComparison
+    @State private var preview: J = .null
+    @State private var refresh = 0
+    @State private var error = ""
+    @State private var loading = false
+
+    private var target: ChangeTarget { comparison.target }
+    private var undo: Bool { preview["action"] == "undo" }
+    private var retry: Bool { preview["state"] == "interrupted" }
+    private var label: String {
+        if retry { return undo ? "Resume Undo" : "Resume Apply" }
+        return undo ? "Undo" : "Apply to project"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if loading {
+                Text("Checking your project…").foregroundColor(.secondary)
+            } else if !error.isEmpty {
+                Text(error).foregroundColor(.orange)
+            } else if preview["state"] == "blocked" {
+                Text(verbatim: preview["reason"].text).foregroundColor(.secondary)
+            } else if !preview.isNull {
+                if retry {
+                    Text("Delivery stopped before every file was verified. Check the project and resume to finish. Other work waits until then.")
+                        .foregroundColor(.orange)
+                } else if undo {
+                    Label("Applied to your project", systemImage: "checkmark.circle")
+                }
+                HStack {
+                    Button(label + "…") { submit() }
+                        .disabled(!comparison.verified || !target.isCurrent(model))
+                    Button("Show in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: preview["root"].text)])
+                    }
+                }
+            }
+            if !loading && !preview["pending"].isNull {
+                Button("Keep current files and stop delivery…") { keepCurrent() }
+                Text("This leaves any partial changes in the project and releases the queue. Review the files first.")
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            if !loading {
+                Button("Check project again") { refresh += 1 }.buttonStyle(.link)
+            }
+        }
+        .task(id: refresh) { await check() }
+    }
+
+    private func check() async {
+        guard !target.main, target.isCurrent(model) else { return }
+        loading = true
+        defer { loading = false }
+        do {
+            let value = try await model.read("/api/delivery/preview", body: target.deliveryRequest)
+            guard !Task.isCancelled, target.isCurrent(model) else { return }
+            preview = value
+            error = ""
+        } catch {
+            if !Task.isCancelled { self.error = "Couldn’t check the original folder. Refresh and try again." }
+        }
+    }
+
+    private func keepCurrent() {
+        guard target.isCurrent(model), preview["pending"]["target"] == target.deliveryRequest else { return }
+        let command: J = ["kind": "checkout_delivery", "target": target.deliveryRequest,
+                          "operation_id": .string(UUID().uuidString.lowercased()),
+                          "preview": preview["pending"]["preview"], "action": "keep"]
+        model.submit("/api/delivery/command", body: command, confirm: "Keep current files",
+                     detail: "Stop this delivery and allow queued work to start. No files will be changed. The original folder may contain only part of the result. You can still export the saved copy.") { _ in
+            preview = .null
+            refresh += 1
+        }
+    }
+
+    private func submit() {
+        let files = preview["files"].items
+        guard comparison.verified, target.isCurrent(model), preview["target"] == target.deliveryRequest,
+              files.count == comparison.files.count, zip(files, comparison.files).allSatisfy({
+                  $0["path"] == $1["path"] && $0["status"] == $1["status"]
+              }) else {
+            error = "The saved files changed. Reopen the task and review all changes."
+            return
+        }
+        let operation: J = retry ? preview["resume_operation_id"] : .string(UUID().uuidString.lowercased())
+        let command: J = ["kind": "checkout_delivery", "target": preview["target"],
+                          "operation_id": operation, "preview": preview["preview"], "action": preview["action"]]
+        let list = files.map { file -> String in
+            let status = file["status"].text
+            let verb: String
+            switch status {
+            case "added": verb = undo ? "Remove" : "Add"
+            case "deleted": verb = undo ? "Restore" : "Remove"
+            default: verb = undo ? "Restore" : "Edit"
+            }
+            return verb + " · " + file["path"].text
+        }.joined(separator: "\n")
+        let effect = undo ? "Restore the original files. Taskdeck stops if they changed after Apply."
+            : "Copy all accepted changes, including setup files, into the original folder. Taskdeck keeps a private backup."
+        model.submit("/api/delivery/command", body: command, confirm: label,
+                     detail: effect + "\nNo commit or push.\n\n" + preview["root"].text + "\n\n" + list) { _ in
+            preview = .null
+            refresh += 1
         }
     }
 }

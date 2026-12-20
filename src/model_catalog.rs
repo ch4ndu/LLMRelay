@@ -13,7 +13,7 @@ use std::io::Read;
 use std::path::PathBuf;
 
 const MAX_CACHE_BYTES: u64 = 1024 * 1024;
-const MAX_MODELS: usize = 100;
+pub(crate) const MAX_MODELS: usize = 100;
 const MAX_TEXT_BYTES: usize = 256;
 const STALE_AFTER_HOURS: i64 = 24;
 
@@ -42,7 +42,7 @@ pub struct ModelCatalogResponse {
 }
 
 impl ModelCatalogResponse {
-    fn unavailable(provider: &str, reason: &'static str) -> Self {
+    pub(crate) fn unavailable(provider: &str, reason: &'static str) -> Self {
         Self {
             provider: provider.to_owned(),
             state: "unavailable",
@@ -84,7 +84,7 @@ pub fn read(provider: &str) -> ModelCatalogResponse {
     if !metadata.is_file() || metadata.len() > MAX_CACHE_BYTES {
         return ModelCatalogResponse::unavailable(
             provider,
-            "Codex local model metadata is malformed or exceeds the dashboard limit; enter the exact model manually.",
+            "Codex local model metadata is malformed or exceeds the display limit; enter the exact model manually.",
         );
     }
     let Ok(file) = fs::File::open(&path) else {
@@ -107,7 +107,7 @@ pub fn read(provider: &str) -> ModelCatalogResponse {
     if bytes.len() > MAX_CACHE_BYTES as usize {
         return ModelCatalogResponse::unavailable(
             provider,
-            "Codex local model metadata is malformed or exceeds the dashboard limit; enter the exact model manually.",
+            "Codex local model metadata is malformed or exceeds the display limit; enter the exact model manually.",
         );
     }
     let Ok(cache) = serde_json::from_slice::<Value>(&bytes) else {
@@ -154,7 +154,7 @@ fn parse_codex_cache(cache: Value) -> ModelCatalogResponse {
     if models.len() > MAX_MODELS {
         return ModelCatalogResponse::unavailable(
             "codex",
-            "Codex local model metadata exceeds the dashboard limit; enter the exact model manually.",
+            "Codex local model metadata exceeds the display limit; enter the exact model manually.",
         );
     }
     let entries = models.iter().filter_map(parse_entry).collect::<Vec<_>>();

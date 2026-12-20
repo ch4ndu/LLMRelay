@@ -44,8 +44,90 @@ pub(crate) fn human_approval_context(
     context["plan_approved"] = approved.into();
     context["implementation_authorized"] =
         (approved && context["implementation_authorized_at"].is_string()).into();
+    if let Some(request) = pending_plan_revision(connection, attempt_id)? {
+        context["plan_change_request"] = plan_revision_notice(&request);
+    }
     context["guidance"] = "These are the recorded gates for the exact current plan. Gates marked true are already satisfied; historical requests to wait for those same approvals do not require another approval. Read current authenticated role context before acting. Preserve independent holds, scope limits, check permissions, review budgets and final human acceptance.".into();
     Ok(context)
+}
+
+pub(crate) fn plan_revision_notice(request: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "instruction":"The user requested a revised plan. Review the feedback, select enabled project checks with select_checks, and report a changed plan_ready with the required metadata and matching structured_plan.verification_matrix. A new independent review and user approvals are required before any implementation.",
+        "required_metadata":{"supersedes_plan_hash":request["plan_hash"]},
+        "feedback":request["feedback"],
+    })
+}
+
+// The request applies only until another plan goes to review. Resumed Managers
+// receive the same feedback even if the original session has already stopped.
+pub(crate) fn pending_plan_revision(
+    connection: &Connection,
+    attempt_id: &str,
+) -> Result<Option<serde_json::Value>> {
+    let detail: Option<String> = connection
+        .query_row(
+            "SELECT json_extract(e.detail_json,'$.detail')
+         FROM attempts a JOIN audit_events e ON e.entity_kind='task' AND e.entity_id=a.task_id
+         WHERE a.id=?1 AND a.phase='planning' AND a.plan_hash IS NULL
+           AND e.actor_kind='human' AND e.event_code='human.command.applied'
+           AND json_extract(e.detail_json,'$.state')='plan_changes_requested'
+           AND json_extract(e.detail_json,'$.detail.attempt_id')=a.id
+           AND json_extract(e.detail_json,'$.detail.plan_hash')=(
+             SELECT candidate_hash FROM review_requests
+             WHERE attempt_id=a.id AND review_kind='plan' ORDER BY rowid DESC LIMIT 1)
+         ORDER BY e.rowid DESC LIMIT 1",
+            params![attempt_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(detail.map(|raw| serde_json::from_str(&raw)).transpose()?)
+}
+
+/// None means the reviewed plan cannot be reopened. Otherwise the value says
+/// whether it needs an explicit one-call extension to the independent review budget.
+pub(crate) fn plan_revision_extension(
+    connection: &Connection,
+    project_id: &str,
+    task_id: &str,
+    attempt_id: &str,
+    plan_hash: &str,
+) -> Result<Option<bool>> {
+    if crate::workflow::attempt_family(connection, attempt_id)?
+        != crate::domain::WorkflowFamily::Trip
+        || crate::store::failure_stop_fence(connection, attempt_id)?.is_some()
+        || crate::store::provider_failure_hold_in_attempt(connection, attempt_id)?.is_some()
+    {
+        return Ok(None);
+    }
+    let budget: Option<(i64, i64, i64)> = connection.query_row(
+        "SELECT b.initial_allowance,b.extension_allowance,b.spent
+         FROM attempts a JOIN tasks t ON t.id=a.task_id
+         JOIN trip_structured_plans p ON p.id=a.structured_plan_id AND p.attempt_id=a.id AND p.plan_hash=a.plan_hash
+         JOIN review_requests r ON r.id=p.review_request_id AND r.attempt_id=a.id AND r.candidate_hash=p.plan_hash
+         JOIN review_budgets b ON b.attempt_id=a.id AND b.review_kind='plan'
+         JOIN role_settings rs ON rs.task_id=t.id AND rs.role='manager'
+         JOIN role_generations rg ON rg.id=rs.effective_generation_id AND rg.attempt_id=a.id AND rg.role='manager'
+         WHERE t.project_id=?1 AND t.id=?2 AND a.id=?3 AND a.plan_hash=?4
+           AND t.archived_at IS NULL AND t.lifecycle IN ('in_progress','validation') AND t.attention='none'
+           AND a.phase='awaiting_plan_approval' AND a.status='running' AND a.plan_approved_at IS NULL
+           AND a.candidate_hash IS NULL AND a.accepted_snapshot_id IS NULL
+           AND rg.status IN ('running','exited')
+           AND p.reviewed_at IS NOT NULL AND p.approved_at IS NULL AND p.implementation_authorized_at IS NULL
+           AND r.review_kind='plan' AND r.verdict='approved' AND r.delivery_state='finished'
+           AND r.rowid=(SELECT MAX(rowid) FROM review_requests WHERE attempt_id=a.id AND review_kind='plan')
+           AND EXISTS(SELECT 1 FROM trip_verification_checks c JOIN trip_project_state s ON s.project_id=c.project_id
+             WHERE c.project_id=t.project_id AND c.enabled=1 AND c.config_revision_id=s.active_config_revision_id)
+           AND NOT EXISTS(SELECT 1 FROM attempts newer WHERE newer.task_id=t.id
+             AND (newer.created_at,newer.id)>(a.created_at,a.id))",
+        params![project_id, task_id, attempt_id, plan_hash],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional()?;
+    Ok(budget.and_then(|(initial, extension, spent)| {
+        let total = initial + extension;
+        let needs_extra = extension == 0 || spent == total;
+        (spent <= total && total + i64::from(needs_extra) <= 5).then_some(needs_extra)
+    }))
 }
 
 const MAX_LANE_SOURCE_BINDINGS: usize = 4096;
@@ -374,7 +456,7 @@ pub fn overlay_hash() -> String {
 pub fn register_project_state(connection: &Connection, project_id: &str, now: &str) -> Result<()> {
     connection.execute(
         "INSERT OR IGNORE INTO trip_project_state(project_id,readiness,reason,detected_installation,detected_json,updated_at)
-         VALUES(?1,'not_initialized','Open Project setup to choose how agents will work on this project.','unknown','{}',?2)",
+         VALUES(?1,'not_initialized','Create a task and choose a team to get started.','unknown','{}',?2)",
         params![project_id, now],
     )?;
     Ok(())
@@ -391,6 +473,8 @@ pub(crate) fn matches_bundle(
         && upstream == Some(source_hash().as_str())
         && overlay == Some(overlay_hash().as_str())
 }
+
+pub(crate) const TEAM_CHECK_REQUIRED: &str = "This team needs a check before the task can start.";
 
 pub fn require_project_ready(connection: &Connection, project_id: &str) -> Result<()> {
     let state: Option<(
@@ -416,7 +500,7 @@ pub fn require_project_ready(connection: &Connection, project_id: &str) -> Resul
         )
         .optional()?;
     let Some((readiness, workflow, version, upstream, overlay)) = state else {
-        bail!("project is not initialized for TRIP Explorer")
+        bail!(TEAM_CHECK_REQUIRED)
     };
     if readiness != "ready" {
         bail!("project TRIP readiness is {readiness}; execution requires ready")
@@ -441,7 +525,7 @@ pub fn require_project_ready(connection: &Connection, project_id: &str) -> Resul
         if (config["workflow_storage"] == "application")
             != (hash.as_deref() == Some(crate::workflow_resources::workflow_hash().as_str()))
         {
-            bail!("The active team no longer matches the bundled workflow. Review Project setup.")
+            bail!("The workflow changed. Open the task and review the team.")
         }
     }
     let unsupported_tier = config
@@ -470,6 +554,19 @@ pub fn require_task_profiles_activated(
     task_id: &str,
     runtime: &CapabilityRuntime,
 ) -> Result<()> {
+    if let Some((_, error)) = first_task_profile_issue(connection, task_id, runtime)? {
+        return Err(error);
+    }
+    Ok(())
+}
+
+// A failed combined create-and-queue still saves one draft. Tell the client
+// which role to review without returning provider or launch diagnostics.
+pub(crate) fn first_task_profile_issue(
+    connection: &Connection,
+    task_id: &str,
+    runtime: &CapabilityRuntime,
+) -> Result<Option<(&'static str, anyhow::Error)>> {
     let repository: String = connection
         .query_row(
             "SELECT p.repository_path FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?1",
@@ -478,7 +575,7 @@ pub fn require_task_profiles_activated(
         )
         .optional()?
         .ok_or_else(|| anyhow!("task does not exist"))?;
-    for role in APP_ROLES {
+    let check = |role: &str| -> Result<()> {
         let setting: Option<(i64, String)> = connection
             .query_row(
                 "SELECT revision,config_json FROM role_settings WHERE task_id=?1 AND role=?2 ORDER BY revision DESC LIMIT 1",
@@ -515,8 +612,14 @@ pub fn require_task_profiles_activated(
             &runtime.compatibility_bundles,
         )
         .with_context(|| format!("role {role} lacks exact current runtime authority"))?;
+        Ok(())
+    };
+    for role in APP_ROLES {
+        if let Err(error) = check(role) {
+            return Ok(Some((role, error)));
+        }
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(crate) fn task_profile_descriptor(
@@ -1337,7 +1440,7 @@ pub(crate) fn read_only_profile_boundary(
     let verify_again = || {
         ReadOnlyProfileBoundary::Pending {
         reason: "evidence_stale",
-        message: format!("The new {label} settings need their agent profile verified again before the next {label} session can start. Open the task's Agent settings and verify the profile."),
+        message: format!("The {label} settings changed. Taskdeck needs to check access before this agent can start. Review the team on the task."),
         needs_person: true,
         settings_revision: revision,
     }
@@ -2443,7 +2546,7 @@ fn validate_policy_identity(
     }
     let managed = application_policy(&policy);
     if policy.get("workflow_storage").is_some() && !managed {
-        bail!("The task workflow changed. Review Project setup before starting a new task.")
+        bail!("The workflow changed. Review the team when you create a new task.")
     }
     let files = policy
         .get("files")
@@ -2658,8 +2761,7 @@ fn inspect_project(
         } else {
             let (readiness, reason) = readiness_from_observation(&observation);
             let reason = if current == "ready" && !current_pins {
-                "The bundled workflow changed. Review Project setup and check the roles again."
-                    .into()
+                "The workflow changed. Open the task and review the team.".into()
             } else if current == "ready" && observation.kind == "compatible" {
                 "Activated TRIP Explorer manifest changed and requires explicit validation".into()
             } else {
@@ -3181,10 +3283,10 @@ fn begin_setup(
             ],
         )?;
         if recorded != 1 {
-            bail!("Project setup changed. Refresh the project before starting again.")
+            bail!("Team preparation changed. Refresh the project before starting again.")
         }
         tx.execute(
-            "UPDATE trip_project_state SET readiness='setup_in_progress',reason='Setup is paused. Open Project setup to start the selected manager.',setup_operation_id=?1,detected_installation='unknown',updated_at=?2 WHERE project_id=?3",
+            "UPDATE trip_project_state SET readiness='setup_in_progress',reason='Team preparation paused. Open the task and choose Prepare and queue to continue.',setup_operation_id=?1,detected_installation='unknown',updated_at=?2 WHERE project_id=?3",
             params![setup_id, now, project_id],
         )?;
         record_trip_progress(&tx, receipt, "trip_setup", &setup_id)?;
@@ -3533,7 +3635,7 @@ fn setup_before_preparation(
     let review = |setup| RestoredSetup {
         setup,
         readiness: ProjectReadiness::NeedsUpgradeReview,
-        reason: "Open Project setup and start again to check the roles.".into(),
+        reason: "Open the task and choose Prepare and queue to check the team again.".into(),
     };
     let Some(activation) = &preparation.activation else {
         if !prior.is_some_and(|prior| {
@@ -3686,7 +3788,7 @@ fn cancel_setup_preparation(
     attempt: &str,
 ) -> Result<OperationResult> {
     const CHANGED: &str =
-        "Preparation can no longer be cancelled. Refresh Project setup and check the manager.";
+        "Preparation can no longer be cancelled. Refresh Project settings and check the Manager.";
     let preparation = {
         let connection = store.lock()?;
         if let Some(result) = lookup_trip_receipt(&connection, receipt)? {
@@ -3697,7 +3799,7 @@ fn cancel_setup_preparation(
             .ok_or_else(|| anyhow!(CHANGED))?
     };
     let inspection = inspect_project_repository(store, project)
-        .context("Check the project folder and refresh Project setup.")?;
+        .context("Check the project folder and refresh Project settings.")?;
     if inspection.path != preparation.repository
         || inspection.root != Path::new(&preparation.repository)
         || inspection.expected_identity != preparation.identity
@@ -3706,7 +3808,7 @@ fn cancel_setup_preparation(
         bail!(CHANGED)
     }
     let workspace = crate::workspace::inspect(&preparation.workspace)
-        .context("The setup folder is unavailable. Refresh Project setup.")?;
+        .context("The test folder is unavailable. Refresh Project settings.")?;
     if workspace.identity != preparation.fixture_identity
         || workspace.head != preparation.base
         || workspace.root != preparation.workspace
@@ -3714,7 +3816,7 @@ fn cancel_setup_preparation(
         bail!(CHANGED)
     }
     verified_policy_paths(&workspace.root, &serde_json::from_str(&preparation.policy)?)
-        .context("The setup folder changed. Refresh Project setup.")?;
+        .context("The test folder changed. Refresh Project settings.")?;
     // Dispatch acquires this same store lock and immediate transaction both
     // when issuing a launch permit and when reserving the actual session.
     let mut connection = store.lock()?;
@@ -4532,7 +4634,7 @@ fn save_setup_draft(
         params![proposal_json.to_string(), proposal_hash, preimages_hash, now, setup_id],
     )?;
     tx.execute(
-        "UPDATE trip_project_state SET reason='Review the role checks in Project setup before starting them.',updated_at=?1 WHERE project_id=?2",
+        "UPDATE trip_project_state SET reason='Return to the task to review the team checks before they start.',updated_at=?1 WHERE project_id=?2",
         params![now, project_id],
     )?;
     let result = operation_result(
@@ -5960,7 +6062,7 @@ pub(crate) fn require_current_runtime_admission_scope(
     {
         RuntimeScopeValidation::Current(_) => Ok(()),
         RuntimeScopeValidation::Drift(reason) => Err(anyhow!(reason)).context(
-            "This verification no longer matches the current app or agent settings. Prepare a new verification in Runtime verification.",
+            "This check no longer matches the current app or agent settings. Choose Prepare and queue on the draft to check access again.",
         ),
     }
 }
@@ -7218,7 +7320,7 @@ fn mark_setup_workspace_recovery(
         params![error, now, setup_id, attempt_id],
     )? != 1
     {
-        bail!("Setup changed. Refresh Project setup to check its status.")
+        bail!("Preparation changed. Refresh Project settings to check its status.")
     }
     tx.execute(
         "UPDATE trip_project_state
@@ -8264,7 +8366,7 @@ pub(crate) fn pending_attempt_migration(
         Some((plan, config, true, Some(policy), Some(hash))) if sha256(policy.as_bytes()) == hash => {
             Ok(Some(Ok((plan, config))))
         }
-        Some(_) => Ok(Some(Err("Pending workflow migration no longer matches its frozen authorization and activated target. Review project setup before recovering it."))),
+        Some(_) => Ok(Some(Err("The workflow migration no longer matches the approved changes. Review Project settings before recovering it."))),
         None => Ok(None),
     }
 }
@@ -9319,6 +9421,24 @@ pub(crate) fn record_structured_plan(
         bail!("structured plan verification_matrix must exactly match the current selected-check revision")
     }
     let plan_hash = sha256(plan_text.as_bytes());
+    if let Some(request) = pending_plan_revision(connection, &context.attempt_id)? {
+        if report.metadata["supersedes_plan_hash"] != request["plan_hash"]
+            || request["plan_hash"] == plan_hash
+        {
+            bail!("Report a changed plan with metadata.supersedes_plan_hash matching the plan change request")
+        }
+        if selected_ids.is_empty() {
+            bail!("Select an enabled project check before reporting the revised plan")
+        }
+        // A resumed Manager can answer from the authenticated checkpoint before
+        // the queued notice reaches an idle terminal. Don't send it a second time.
+        connection.execute(
+            "UPDATE guidance_messages SET state='cancelled',reason='plan_revision_received'
+             WHERE attempt_id=?1 AND body=?2 AND state='queued'
+               AND reason IN ('engine_plan_rejection_notice','engine_plan_rejection_notice_blocked_hold')",
+            params![context.attempt_id, plan_revision_notice(&request).to_string()],
+        )?;
+    }
     let id = uuid::Uuid::new_v4().to_string();
     connection.execute(
         "INSERT INTO trip_structured_plans(id,attempt_id,plan_hash,plan_json,workflow_id,profile_revision_id,criteria_hash,verification_hash,ownership_hash,conformance_hash,explorer_decision_id,created_at)
@@ -14844,20 +14964,21 @@ fn readiness_from_observation(observation: &InstallationObservation) -> (Project
     match observation.kind.as_str() {
         "absent" => (
             ProjectReadiness::NotInitialized,
-            "Set up the bundled workflow to use a team of agents.".into(),
+            "Create a task and choose a team to get started.".into(),
         ),
         "compatible" => (
             ProjectReadiness::NeedsUpgradeReview,
-            "Standalone workflow found. Check the roles in Project setup to use LLMRelay."
+            "Taskdeck uses its built-in workflow and leaves the project’s workflow files alone."
                 .into(),
         ),
         "partial" | "invalid" => (
             ProjectReadiness::Invalid,
-            "Some standalone workflow files are incomplete. Project setup can continue without changing them.".into(),
+            "Some workflow files are incomplete. Taskdeck can continue without changing them."
+                .into(),
         ),
         "customized" | "incompatible" | "alternate_root" => (
             ProjectReadiness::NeedsUpgradeReview,
-            "Standalone workflow found. Project setup uses the bundled version and leaves those files alone."
+            "Taskdeck uses its built-in workflow and leaves the project’s workflow files alone."
                 .into(),
         ),
         _ => (
@@ -14869,7 +14990,7 @@ fn readiness_from_observation(observation: &InstallationObservation) -> (Project
 
 fn validate_setup_proposal(proposal: &SetupProposal) -> Result<()> {
     if proposal.extra.contains_key("workflow_storage") && !proposal.application_owned() {
-        bail!("Unknown workflow storage. Start a new setup in LLMRelay.")
+        bail!("Unknown workflow storage. Open a new task and choose a team.")
     }
     if proposal.application_owned()
         && (proposal.canonical_migration.is_some() || proposal.local_exclude["approved"] != false)
@@ -15168,7 +15289,7 @@ fn validate_guidance_files(root: &Path, proposal: &SetupProposal) -> Result<()> 
             Err(error) => return Err(error.into()),
         };
         if proposal.agents_file["approved_content"] != existing {
-            bail!("AGENTS.md changed. Refresh Project setup to review the latest guidance.")
+            bail!("AGENTS.md changed. Refresh Project settings to review the latest guidance.")
         }
     }
     for relative in &proposal.guidance {
@@ -15189,7 +15310,7 @@ fn validate_guidance_files(root: &Path, proposal: &SetupProposal) -> Result<()> 
         let path = contained_path(root, relative, false)?;
         match fs::symlink_metadata(&path) {
             Ok(metadata) if !metadata.is_file() => {
-                bail!("Guidance must use regular files: {relative}. Select the individual regular files inside this directory in Project setup.")
+                bail!("The instruction path {relative} must point to a file. Restore the expected file before continuing.")
             }
             Ok(_) => {}
             Err(error)
@@ -15250,7 +15371,7 @@ fn require_current_installation_plan(files: &[JournalFile]) -> Result<()> {
         pins["upstream_source_hash"].as_str(),
         pins["overlay_hash"].as_str(),
     ) {
-        bail!("These files were prepared by another version of LLMRelay. No files were written. Review Project setup again.")
+        bail!("Another version prepared these files. No files were written. Review Project settings again.")
     }
     Ok(())
 }
@@ -15262,8 +15383,9 @@ fn require_legacy_write(root: &Path, proposal: &SetupProposal) -> Result<()> {
     let path = root.join(".agents/trip-explorer/manifest.json");
     ensure_no_symlink_ancestry(root, &path)?;
     if path.is_file() {
-        let manifest: serde_json::Value = serde_json::from_slice(&fs::read(path)?)
-            .context("Cannot identify the existing workflow. Start a new setup in LLMRelay to leave it unchanged.")?;
+        let manifest: serde_json::Value = serde_json::from_slice(&fs::read(path)?).context(
+            "Cannot identify the existing workflow. Prepare a new task to leave it unchanged.",
+        )?;
         let version = manifest["version"].as_str().unwrap_or_default();
         let numeric = |s: &str| {
             s.split('.')
@@ -15272,7 +15394,7 @@ fn require_legacy_write(root: &Path, proposal: &SetupProposal) -> Result<()> {
         };
         let parts = numeric(version).unwrap_or_default();
         if parts.len() != 3 || parts > numeric(PACKAGE_VERSION)? {
-            bail!("The standalone workflow is newer or unrecognized. Start a new setup in LLMRelay to leave it unchanged.")
+            bail!("The standalone workflow is newer or unrecognized. Prepare a new task to leave it unchanged.")
         }
     }
     Ok(())
@@ -16126,7 +16248,7 @@ fn materialize_legacy_package(
     let manifest_path = root.join(".agents/trip-explorer/manifest.json");
     if hash_file(&manifest_path)?.as_deref() != Some(manifest_hash) {
         if borrowed {
-            bail!("The activated TRIP manifest is missing or changed. Restore matching files or review Project setup; Main checkout preparation never overwrites them.")
+            bail!("The TRIP manifest is missing or changed. Restore the approved files in the original folder. Taskdeck won’t overwrite them.")
         }
         bail!("activated manifest drifted before worktree materialization")
     }
@@ -16134,7 +16256,7 @@ fn materialize_legacy_package(
     let read_activated = |source: &Path, expected: &str| -> Result<Vec<u8>> {
         let result = read_verified_regular(root, source, expected);
         if borrowed {
-            result.context("TRIP activated files are unavailable or changed. Restore matching files or review Project setup; Main checkout preparation never overwrites them")
+            result.context("TRIP files are unavailable or changed. Restore the approved files in the original folder. Taskdeck won’t overwrite them")
         } else {
             result
         }
@@ -16402,7 +16524,7 @@ pub fn materialize_project_policy(
             continue;
         }
         let source = contained_path(&root, &relative, true)
-            .with_context(|| format!("TRIP guidance {relative} is unavailable. Restore the activated guidance or review Project setup; Main checkout preparation never creates guidance files."))?;
+            .with_context(|| format!("The instructions at {relative} are missing. Restore the approved file in the original folder. Taskdeck won’t create it."))?;
         let bytes = fs::read(&source)?;
         let expected = sha256(&bytes);
         let destination = workspace.join(&relative);
@@ -16410,7 +16532,7 @@ pub fn materialize_project_policy(
             let observed = hash_file(&destination)?;
             if observed.as_deref() != Some(expected.as_str()) {
                 if borrowed {
-                    bail!("TRIP guidance {relative} differs from the activated source. Restore matching guidance or review Project setup; no Main checkout files were changed.")
+                    bail!("The instructions at {relative} changed. Restore the approved file. Taskdeck left the original folder unchanged.")
                 }
                 // A rework child keeps its source's guidance only where the
                 // parent's policy pinned exactly that reauthorized content.
@@ -16688,12 +16810,12 @@ fn project_baseline_problem(
         let manifest_path = root.join(".agents/trip-explorer/manifest.json");
         let Some(observed_manifest) = hash_file(&manifest_path)? else {
             return Ok(Some(
-            "The activated workflow files are missing from the project folder (.agents/trip-explorer/manifest.json). Restore them, or open Project setup to set up the project again.".into(),
+            "Restore the missing workflow file at .agents/trip-explorer/manifest.json in the project folder.".into(),
         ));
         };
         if observed_manifest != manifest_hash {
             return Ok(Some(
-            "The activated workflow files in the project folder changed after setup (.agents/trip-explorer/manifest.json). Open Project setup to review the change. LLMRelay will not overwrite it.".into(),
+            "The project’s .agents/trip-explorer/manifest.json changed. Restore the approved version. Taskdeck won’t overwrite it.".into(),
         ));
         }
         let manifest: serde_json::Value = serde_json::from_slice(&fs::read(&manifest_path)?)?;
@@ -16748,7 +16870,9 @@ fn project_baseline_problem(
         if let Some(hash) = hash_file(&root.join(&relative))? {
             expected.push((relative, hash, true));
         } else if manifest_hash == crate::workflow_resources::workflow_hash() {
-            return Ok(Some(format!("Project guidance is missing ({relative}). Restore the file or update Project setup.")));
+            return Ok(Some(format!(
+                "The instructions at {relative} are missing. Restore the file before continuing."
+            )));
         }
     }
     let paths = expected
@@ -17813,7 +17937,7 @@ fn write_activated_policy_file(
     let observed = hash_file(destination)?;
     if borrowed {
         if observed.as_deref() != Some(expected) || sha256(bytes) != expected {
-            bail!("TRIP policy file {} is missing or differs from the activated configuration. Restore matching files or review Project setup; Main checkout preparation never copies or overwrites them.", destination.display())
+            bail!("The TRIP policy file {} is missing or changed. Restore the approved file in the original folder. Taskdeck won’t overwrite it.", destination.display())
         }
         return Ok(());
     }
@@ -18938,8 +19062,8 @@ mod read_only_profile_boundary_tests {
              "INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,evidence_json,created_at) VALUES('fence','a','candidate','/usr/bin/true','[]','/tmp','running','{}','2026-01-01T00:00:00Z')",
              "DELETE FROM check_runs WHERE id='fence'"),
             ("check_running",
-             "INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,evidence_json,created_at) VALUES('fence','a','candidate','/usr/bin/true','[]','/tmp','launch_ambiguous','{}','2026-01-01T00:00:00Z')",
-             "DELETE FROM check_runs WHERE id='fence'"),
+             "INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,evidence_json,created_at) VALUES('launch-fence','a','candidate','/usr/bin/true','[]','/tmp','launch_ambiguous','{}','2026-01-01T00:00:00Z')",
+             "DELETE FROM check_runs WHERE id='launch-fence'"),
             ("attempt_not_current",
              "UPDATE attempts SET status='needs_input' WHERE id='a'",
              "UPDATE attempts SET status='running' WHERE id='a'"),

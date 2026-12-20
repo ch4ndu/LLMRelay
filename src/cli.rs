@@ -1,4 +1,4 @@
-use crate::config::{InstancePaths, DEFAULT_PORT};
+use crate::config::InstancePaths;
 use crate::control::{self, ControlRequest};
 use crate::domain::{
     AttachmentBinding, CapabilityProofInput, HookEnvelope, HumanCommand, LaunchHandshake,
@@ -17,7 +17,7 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Parser)]
-#[command(name = "llmrelay", version, about = "Local LLMRelay workflow host")]
+#[command(name = "llmrelay", version, about = "Local Taskdeck workflow host")]
 pub struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -25,6 +25,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Run the local Taskdeck service on its private sockets.
     Serve(ServeArgs),
     /// Review an unsigned catalog or validate a signed release offline.
     #[command(subcommand)]
@@ -105,8 +106,12 @@ struct ServiceArgs {
 enum ServiceAction {
     Resolve,
     #[command(hide = true)]
-    CreateInstance {
-        id: uuid::Uuid,
+    SwitchWorkspace {
+        destination: PathBuf,
+        #[arg(long)]
+        create: bool,
+        #[arg(long)]
+        confirm: Option<String>,
     },
     #[command(hide = true)]
     Quit,
@@ -124,14 +129,6 @@ enum ServiceAction {
     Workspace,
     #[command(about = "Read one private native desktop request from standard input")]
     Desktop,
-    Dashboard {
-        #[arg(long, requires_all = ["attention_id", "episode_key"])]
-        instance_key: Option<String>,
-        #[arg(long, requires_all = ["instance_key", "episode_key"])]
-        attention_id: Option<String>,
-        #[arg(long, requires_all = ["instance_key", "attention_id"])]
-        episode_key: Option<String>,
-    },
     PairCmux,
 }
 
@@ -149,13 +146,6 @@ struct ServiceRunArgs {
 struct ServeArgs {
     #[arg(long)]
     data_dir: Option<PathBuf>,
-    #[arg(long, default_value_t = DEFAULT_PORT)]
-    port: u16,
-    #[arg(
-        long,
-        help = "Do not open the authenticated dashboard in the default browser"
-    )]
-    no_open: bool,
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=720), help = "Create a verified in-service backup every 1 to 720 hours; disabled by default")]
     backup_every_hours: Option<u16>,
     #[arg(
@@ -224,7 +214,7 @@ struct AttachArgs {
     cmux_binding_revision: Option<i64>,
 }
 
-/// Shows the generated output export of one dashboard-created history pane in
+/// Shows the generated output export of one Taskdeck history pane in
 /// a read-only pager. It accepts a view ID only, never a file path.
 #[derive(Debug, Args)]
 struct HistoryArgs {
@@ -353,6 +343,9 @@ enum CapabilityCommand {
     ReturnKeyboard {
         #[arg(long)]
         session: String,
+        /// Refuse to take control if the role has since restarted.
+        #[arg(long)]
+        expected_epoch: Option<String>,
     },
     Resize {
         #[arg(long)]
@@ -565,6 +558,8 @@ impl WorkflowSelectionArgs {
         };
         Ok(Some(crate::domain::TaskWorkflowSelectionInput {
             family: family.parse().map_err(|error: String| anyhow!(error))?,
+            trip_team: None,
+            allow_parallel: false,
             preset: self
                 .preset
                 .map(|value| value.parse())
@@ -997,7 +992,7 @@ struct UnixConnectProbeArgs {
 async fn run_service(args: ServiceArgs) -> Result<()> {
     if matches!(
         args.action,
-        ServiceAction::CreateInstance { .. } | ServiceAction::Quit
+        ServiceAction::SwitchWorkspace { .. } | ServiceAction::Quit
     ) && (args.data_dir.is_none() || args.expected_instance_key.is_none())
     {
         bail!("This action requires --data-dir and --expected-instance-key")
@@ -1007,10 +1002,7 @@ async fn run_service(args: ServiceArgs) -> Result<()> {
     {
         bail!("Desktop requests require --data-dir and --expected-instance-key")
     }
-    let report_bundle = matches!(
-        args.action,
-        ServiceAction::Resolve | ServiceAction::CreateInstance { .. }
-    );
+    let report_bundle = matches!(args.action, ServiceAction::Resolve);
     let (paths, bundled_hash) = tokio::task::spawn_blocking(move || -> Result<_> {
         let paths = InstancePaths::resolve(args.data_dir)?;
         let hash = report_bundle
@@ -1028,10 +1020,16 @@ async fn run_service(args: ServiceArgs) -> Result<()> {
         bail!("The selected instance changed. No service command was dispatched.")
     }
     let result = match args.action {
-        ServiceAction::CreateInstance { id } => {
-            let new =
-                tokio::task::spawn_blocking(move || crate::service::create_instance(id)).await??;
-            serde_json::json!({"instance_key":new.root_key(),"data_dir":new.root,"diagnostics":new.logs,"bundled_executable_sha256":bundled_hash})
+        ServiceAction::SwitchWorkspace {
+            destination,
+            create,
+            confirm,
+        } => {
+            control::check_desktop_offline(&paths.control_socket).await?;
+            tokio::task::spawn_blocking(move || {
+                crate::service::switch_workspace(&paths, &destination, create, confirm.as_deref())
+            })
+            .await??
         }
         ServiceAction::Quit => {
             crate::service::quit(&paths).await?;
@@ -1088,24 +1086,6 @@ async fn run_service(args: ServiceArgs) -> Result<()> {
             native_service_request(&paths, ControlRequest::AttentionSnapshot).await?
         }
         ServiceAction::PairCmux => native_service_request(&paths, ControlRequest::PairCmux).await?,
-        ServiceAction::Dashboard {
-            instance_key,
-            attention_id,
-            episode_key,
-        } => {
-            let activation = match (instance_key, attention_id, episode_key) {
-                (Some(instance_key), Some(attention_id), Some(episode_key)) => {
-                    Some(crate::domain::DesktopActivation {
-                        instance_key,
-                        attention_id,
-                        episode_key,
-                    })
-                }
-                (None, None, None) => None,
-                _ => bail!("Desktop activation requires all three identity fields"),
-            };
-            native_service_request(&paths, ControlRequest::OpenDashboard { activation }).await?
-        }
     };
     tokio::task::spawn_blocking(move || {
         let mut line = serde_json::to_vec(&result)?;
@@ -1198,14 +1178,11 @@ pub async fn run(cli: Cli) -> Result<()> {
             .await??;
             crate::server::serve_locked(
                 paths,
-                0,
-                false,
                 crate::database::BackupOptions {
                     every_hours: None,
                     directory: None,
                 },
                 lock,
-                true,
             )
             .await
         }
@@ -1215,8 +1192,6 @@ pub async fn run(cli: Cli) -> Result<()> {
                 .init();
             crate::server::serve(
                 InstancePaths::resolve(args.data_dir)?,
-                args.port,
-                !args.no_open,
                 crate::database::BackupOptions {
                     every_hours: args.backup_every_hours,
                     directory: args.backup_dir,
@@ -1411,7 +1386,7 @@ async fn run_history(args: HistoryArgs) -> Result<()> {
     let error = history_pager_command(export, term.as_deref()).exec();
     Err(error).with_context(|| {
         format!(
-            "could not start the secure pager {}; read this output in the dashboard instead",
+            "could not start the secure pager {}; read this output in Taskdeck instead",
             crate::cmux::HISTORY_PAGER
         )
     })
@@ -1870,8 +1845,11 @@ async fn run_capability(args: CapabilityArgs) -> Result<()> {
                 lease,
             }
         }
-        CapabilityCommand::ReturnKeyboard { session } => {
-            return return_role_keyboard(&paths, &session).await;
+        CapabilityCommand::ReturnKeyboard {
+            session,
+            expected_epoch,
+        } => {
+            return return_role_keyboard(&paths, &session, expected_epoch.as_deref()).await;
         }
         CapabilityCommand::Resize {
             session,
@@ -2096,7 +2074,11 @@ fn terminal_size() -> Option<(u16, u16)> {
 const ATTACHMENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const ATTACHMENT_POLL_TIMEOUT: Duration = Duration::from_secs(5);
 
-async fn return_role_keyboard(paths: &InstancePaths, session: &str) -> Result<()> {
+async fn return_role_keyboard(
+    paths: &InstancePaths,
+    session: &str,
+    expected_epoch: Option<&str>,
+) -> Result<()> {
     let record = control::request(
         &paths.control_socket,
         &ControlRequest::CapabilityInspect {
@@ -2105,6 +2087,9 @@ async fn return_role_keyboard(paths: &InstancePaths, session: &str) -> Result<()
     )
     .await?
     .result;
+    if expected_epoch.is_some_and(|epoch| record["transcript_epoch"].as_str() != Some(epoch)) {
+        bail!("This session changed. Check AGY session status before returning control.")
+    }
     match record["role_tool_inventory"].as_str() {
         Some("keyboard_returned") => {
             println!("LLMRelay already has keyboard control.");
@@ -2285,7 +2270,7 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
         Ok(response) => response,
         Err(error) => {
             // This is the only failure report a cmux-created client emits.
-            // It records no provider action and lets a later dashboard retry
+            // It records no provider action and lets a later retry in Taskdeck
             // create a fresh owned surface instead of using this one.
             if let (Some(route_id), Some(binding), Some(binding_revision)) = (
                 args.cmux_surface_route_id.as_deref(),
@@ -2333,9 +2318,9 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
     } else if attached.result["control_available"] == false {
         attachment_notice("This session is view only. Review permission requests in LLMRelay. Press Ctrl-] to detach without stopping the provider.");
     } else if persistent_cmux_surface {
-        attachment_notice("attached view-only to the persistent cmux surface; dashboard Take or Release changes a revision on this same authenticated connection. Ctrl-] detaches without stopping the provider");
+        attachment_notice("attached view-only to the persistent cmux surface; Taskdeck Take or Release changes a revision on this same authenticated connection. Ctrl-] detaches without stopping the provider");
     } else if args.view_only {
-        attachment_notice("attached read-only; output remains connected without an input lease. Ctrl-] detaches, and dashboard Take keyboard control opens a separate explicit control attachment");
+        attachment_notice("attached read-only; output remains connected without an input lease. Ctrl-] detaches, and Taskdeck Take keyboard control opens a separate explicit control attachment");
     } else {
         attachment_notice(
             "Attached in view-only mode because another terminal has keyboard control. Rerun with --takeover to take control.",
@@ -2456,7 +2441,7 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
                                 ));
                             }
                         } else if next_owns_input && !owns_input {
-                            attachment_notice("dashboard keyboard-control intent is active on this authenticated attachment; Ctrl-] detaches and releases it without stopping the provider");
+                            attachment_notice("Taskdeck keyboard-control intent is active on this authenticated attachment; Ctrl-] detaches and releases it without stopping the provider");
                             if let Some((rows, cols)) = terminal_size() {
                                 attachment_request(
                                     &mut connection,
@@ -2467,7 +2452,7 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
                             last_renewal = Instant::now();
                         } else if !next_owns_input && owns_input {
                             attachment_notice(response.result["message"].as_str().unwrap_or(
-                                "keyboard control returned to view-only; submit a new explicit dashboard Take request to try again",
+                                "keyboard control returned to view-only; submit a new explicit Taskdeck Take request to try again",
                             ));
                         }
                         persistent_authority = next_authority;
@@ -2501,7 +2486,7 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
                         if connection.is_poisoned() {
                             return Err(error);
                         }
-                        attachment_notice(&format!("input ownership ended ({error:#}); this attachment is now view-only; submit a new explicit dashboard Take request to try again"));
+                        attachment_notice(&format!("input ownership ended ({error:#}); this attachment is now view-only; submit a new explicit Taskdeck Take request to try again"));
                     }
                 }
             }
@@ -3275,13 +3260,7 @@ mod attach_input_tests {
             selected.root.to_str().unwrap(),
             "--expected-instance-key",
             &key,
-            "dashboard",
-            "--instance-key",
-            &key,
-            "--attention-id",
-            "attention",
-            "--episode-key",
-            "episode",
+            "workspace",
         ])?;
         let error = super::run(cli).await.unwrap_err();
         tokio::fs::remove_dir_all(root).await?;

@@ -5,6 +5,7 @@ private let conversationModel = "gpt-6.1-sol"
 private let conversationEffort = "medium"
 
 enum ConversationSupport {
+    enum Check { case unchecked, supported, unavailable, unknown }
     static let selection: J = ["provider": "codex", "model": .string(conversationModel),
                                "effort": .string(conversationEffort)]
 
@@ -13,12 +14,12 @@ enum ConversationSupport {
         guard !version.isEmpty else { return "Version unknown. Check the Codex installation and try again." }
         if !reason.isEmpty { return "Unavailable · " + reason }
         guard let versions else {
-            return "Conversation support unknown. Reload compatibility status in Providers or update LLMRelay."
+            return "Conversation support unknown. Reload compatibility status in Providers or update Taskdeck."
         }
         guard versions.contains(version) else {
             return "This version isn’t reviewed for conversations. Check for compatibility updates in Providers."
         }
-        return "Reviewed for \(conversationModel) at \(conversationEffort) effort. Verify the project profile in Conversations."
+        return "Reviewed for \(conversationModel) at \(conversationEffort) effort."
     }
 
     @MainActor static func issue(_ model: DesktopModel) async throws -> String? {
@@ -151,6 +152,7 @@ private struct ConversationProject: View {
     @ObservedObject var model: DesktopModel
     let project: String
     @State private var page = ConversationPage.start
+    @State private var codexSupport = ConversationSupport.Check.unchecked
     @State private var catalog = ConversationCatalog()
     @State private var pages: [String: Int] = [:]
     @State private var reload = 0
@@ -202,13 +204,13 @@ private struct ConversationProject: View {
                 Button("Profile setup") { open(.setup) }
                 Button("Refresh history") { reload += 1; model.refresh() }
                 Spacer()
-                Button("Project setup") { model.navigate(.projects) }
+                Button("Project settings") { model.navigate(.projects) }
                 Button("Providers") { model.openProviders(.overview) }.desktopAction(.navigation)
             }
             if !failure.isEmpty { Text(verbatim: failure).foregroundColor(.red) }
             if checkingVersion { ProgressView("Checking Codex compatibility…").controlSize(.small) }
             if destination == .start || destination == .setup {
-                ConversationInspection(model: model)
+                ConversationInspection(model: model, support: $codexSupport)
             }
             if !model.target.isNull {
                 HStack {
@@ -240,7 +242,7 @@ private struct ConversationProject: View {
     private var sidebar: some View {
         VStack(alignment: .leading) {
             Text("Saved conversations").font(.headline)
-            TextField("Filter by date, state or ID", text: $filter)
+            TextField("Filter by date, state or ID", text: $filter).desktopFind()
             if !current && failure.isEmpty { ProgressView("Loading conversations…").controlSize(.small) }
             if current && conversations.isEmpty {
                 Text(filter.isEmpty ? "No saved conversations." : "No matches in loaded conversations.")
@@ -257,8 +259,8 @@ private struct ConversationProject: View {
             }.accessibilityLabel("Saved conversations").disabled(!current)
             more("list", "Load more conversations")
             if current && !catalog.source.isEmpty {
-                Button("Open ticket source") { open(.history(ConversationLink(id: catalog.source, probe: false))) }
-                    .help("Read the conversation linked to the selected ticket.")
+                Button("Open task source") { open(.history(ConversationLink(id: catalog.source, probe: false))) }
+                    .help("Read the conversation linked to the selected task.")
             }
         }
     }
@@ -269,14 +271,21 @@ private struct ConversationProject: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("New conversation").font(.title2.bold())
-                    Text("Ask about project files in a read-only session. The service checks access again before starting.")
-                    Picker("Activated profile", selection: $admissionID) {
-                        Text("Choose a profile").tag("")
-                        ForEach(currentAdmissions, id: \.id) { item in
-                            let profile = item["profile_revision_id"].text
-                            Text(verbatim: "\(conversationModel) · medium · \(profile.prefix(8)) · \(item.id.prefix(8))").tag(item.id)
-                        }
-                    }.disabled(!current)
+                    Text("Ask Codex about your files without changing them. Sending a message can use credits.")
+                    if current && currentAdmissions.isEmpty {
+                        starter
+                    } else if !current && failure.isEmpty {
+                        Text("Checking saved conversations and profiles…").foregroundColor(.secondary)
+                    }
+                    if !currentAdmissions.isEmpty {
+                        Picker("Activated profile", selection: $admissionID) {
+                            Text("Choose a profile").tag("")
+                            ForEach(currentAdmissions, id: \.id) { item in
+                                let profile = item["profile_revision_id"].text
+                                Text(verbatim: "\(conversationModel) · medium · \(profile.prefix(8)) · \(item.id.prefix(8))").tag(item.id)
+                            }
+                        }.disabled(!current)
+                    }
                     if let admission = currentAdmissions.first(where: { $0.id == admissionID }),
                        let profile = catalog.profiles.first(where: { $0.id == admission["profile_revision_id"].text }) {
                         profileInfo(profile)
@@ -284,11 +293,8 @@ private struct ConversationProject: View {
                                              input: draft(""), ready: current, send: sendFromSelection)
                             .id(admission.id)
                     } else if current {
-                        if currentAdmissions.isEmpty {
-                            Text("No active profile for the latest configuration in the loaded records. Check Profile setup or load more records.")
-                            Button("Set up a profile") { open(.setup) }.desktopAction(.primary)
-                        } else {
-                            Text("Select an activated profile to write your first message.")
+                        if !currentAdmissions.isEmpty {
+                            Text("Choose an active profile to write your first message.")
                         }
                         if let draft = drafts[""] { Text(verbatim: draft).textSelection(.enabled) }
                     }
@@ -340,7 +346,7 @@ private struct ConversationProject: View {
     private var profilePaging: some View {
         HStack {
             more("profiles", "Load more profiles")
-            more("admissions", "Load more admissions")
+            more("admissions", "Load more access records")
         }
     }
 
@@ -392,7 +398,7 @@ private struct ConversationProject: View {
                     return
                 } catch {
                     guard origin == key, !Task.isCancelled else { return }
-                    failure = "Could not verify this ticket’s conversation source. Refresh history to try again."
+                    failure = "Could not verify this task’s conversation source. Refresh history to try again."
                 }
             }
             guard origin == key, !Task.isCancelled else { return }
@@ -581,16 +587,39 @@ private struct ConversationProject: View {
         }
     }
 
+    @ViewBuilder private var starter: some View {
+        Text("Conversations need their own read-only profile, even if you already have a writer.")
+        if codexSupport == .unchecked {
+            Text("Choose Check Codex locally above to see if this version can start conversations. The check is free.")
+        } else if codexSupport == .unavailable {
+            Text("This Codex installation can’t start conversations. Review support in Providers before setting up a profile.")
+            Button("Check provider support") { model.openProviders(.overview) }.desktopAction(.navigation)
+        } else if configurations.isEmpty {
+            Text("This project has no agent settings yet. Preparing a Single agent task saves them for this project.")
+            Button("New task") { model.newTicket() }.desktopAction(.primary)
+        } else if catalog.more.contains("profiles") || catalog.more.contains("admissions") {
+            Text("No active profile in these results. Load the remaining records below before creating another profile.")
+        } else {
+            let saved = catalog.profiles.contains { $0.qualified && $0["execution_config_revision_id"].text == configurations.first?.id }
+            Text(saved ? "Review the saved profile and its test before activating it." :
+                    "Save a conversation profile, test it, then activate it. The test uses credits.")
+            Button(saved ? "Review profile" : "Set up a profile") { open(.setup) }.desktopAction(.primary)
+        }
+    }
+
     private var setup: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Conversation profiles").font(.title2.bold())
             Text("Read-only Codex · \(conversationModel) · \(conversationEffort) effort. Sign in through the Codex CLI. Writer access is separate.")
             Text("Saving and preparing are free. Review the paid test result before activation.").font(.callout)
-            DesktopHelp("Experimental conversations", "Tool restrictions were tested separately. A model tool denial was not observed. The service checks this project, CLI and profile before starting.")
+            DesktopHelp("Conversation access", "This profile only asks about your project. Save the settings, prepare the profile, run a paid test and review its result before activation. Taskdeck checks your project, Codex version and access again before starting.")
+            if codexSupport == .unavailable {
+                Text("This version can’t start conversations. Review support in Providers before testing.").foregroundColor(.orange)
+            }
             if configurations.isEmpty {
-                Text("Save an execution configuration for this project first.")
+                Text("This project has no agent settings yet. Preparing a Single agent task saves them for this project.")
                 if !instructions.isEmpty { Text(verbatim: instructions).textSelection(.enabled) }
-                Button("Open Writer profiles") { model.openProviders(.writers) }.desktopAction(.navigation)
+                Button("New task") { model.newTicket() }.desktopAction(.navigation)
             } else {
                 Picker("Execution configuration", selection: $configID) {
                     Text("Choose saved settings").tag("")
@@ -984,14 +1013,14 @@ private struct ConversationThread: View {
             search.isEmpty || $0.heading.localizedCaseInsensitiveContains(search) || $0.text.localizedCaseInsensitiveContains(search)
         }
         return ScrollViewReader { proxy in
-            TextField("Find a recorded message or tool summary", text: $search)
+            TextField("Find a recorded message or tool summary", text: $search).desktopFind(priority: 1)
             HStack {
                 Button("First") { proxy.scrollTo("first", anchor: .top) }
                 Button("Latest") { proxy.scrollTo("latest", anchor: .bottom) }
                 if !search.isEmpty { Text("\(entries.count) matches") }
                 Spacer()
                 if !conversation["is_probe"].flag {
-                    Button("Ticket sources (\(selected.count))") { proxy.scrollTo("sources", anchor: .top) }
+                    Button("Task sources (\(selected.count))") { proxy.scrollTo("sources", anchor: .top) }
                     Button("Message") { proxy.scrollTo("compose", anchor: .bottom) }
                 }
             }.controlSize(.small)
@@ -1056,10 +1085,10 @@ private struct ConversationThread: View {
             } else if message["selectable"].flag {
                 HStack {
                     if !conversation["is_probe"].flag {
-                        Toggle("Ticket source", isOn: Binding(get: { selected[message.id] == message["content_hash"].text }, set: { value in
+                        Toggle("Task source", isOn: Binding(get: { selected[message.id] == message["content_hash"].text }, set: { value in
                             selected[message.id] = value ? message["content_hash"].text : nil
                             linkOnly = false
-                        })).accessibilityLabel("Include message \(entry.id) from \(entry.heading) as a ticket source")
+                        })).accessibilityLabel("Include message \(entry.id) from \(entry.heading) as a task source")
                     }
                     Button("Save as knowledge") { writingNote = message }
                         .disabled(!writingNote.isNull || model.conversationHeld)
@@ -1083,8 +1112,8 @@ private struct ConversationThread: View {
         let changed = sources.count != selected.count
         let exceeds = sources.count > 16 || bytes > 24576
         return VStack(alignment: .leading, spacing: 6) {
-            Text("Create ticket from conversation").font(.headline)
-            Text("The ticket keeps the conversation link. Selected excerpts are frozen as untrusted references when you save the draft.")
+            Text("Create task from conversation").font(.headline)
+            Text("The task keeps the conversation link. Selected excerpts are frozen as untrusted references when you save the draft.")
             if changed {
                 Text("A selected message changed or is unavailable. Clear the selection and review current messages.").foregroundColor(.red)
             } else if sources.isEmpty {
@@ -1102,7 +1131,7 @@ private struct ConversationThread: View {
                 }
             }
             HStack {
-                Button("Review in Tickets…") {
+                Button("Review in Tasks…") {
                     guard ready, !changed, !exceeds, !sources.isEmpty || linkOnly else { return }
                     let first = history.messages.first { $0["source"]["kind"] == "user" && $0["selectable"].flag }
                     var draft: J = ["project_id": .string(project),
@@ -1111,7 +1140,7 @@ private struct ConversationThread: View {
                     if sources.isEmpty { draft["link_only"] = true }
                     model.promote(draft)
                     if sources.isEmpty && model.promotion.isNull && !model.ticketHasEdits {
-                        model.showError("Tickets could not import a conversation link alone. Select a recorded message or use Open dashboard to save just the link.")
+                        model.showError("Tasks could not import a conversation link alone. Select a recorded message to include with the link.")
                     }
                 }.disabled(!ready || changed || exceeds || (sources.isEmpty && !linkOnly))
                 Button("Clear selection") { selected.removeAll(); linkOnly = false }
@@ -1265,7 +1294,7 @@ private struct ConversationComposer: View {
         VStack(alignment: .leading) {
             Text("Choose approved reference material for this input. Notes grant no permissions.")
             HStack {
-                TextField("Search approved notes", text: $query)
+                TextField("Search approved notes", text: $query).desktopFind()
                     .onChange(of: query) { _ in hits = []; after = .null; searched = false }
                 Button("Search") { findNotes(after: .null) }.disabled(query.utf8.count > 512)
             }

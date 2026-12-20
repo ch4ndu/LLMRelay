@@ -8,116 +8,131 @@ struct InboxDetail: View {
     var body: some View {
         let context = DecisionContext(model, page: .inbox)
         if context.task == ticket.task && context.project.id == ticket.task["project_id"].text && !context.project.id.isEmpty {
-            InboxTicket(context: context, ticket: ticket)
+            TaskPage(context: context, ticket: ticket)
                 .id(context.key)
+                .reviewTicketFolder(model, project: ticket.project)
         } else {
-            Text("This ticket changed. Refresh and choose it again.").foregroundColor(.secondary)
+            Text("This task changed. Refresh and choose it again.").foregroundColor(.secondary)
         }
     }
 }
 
-private enum InboxTab: String, CaseIterable {
-    case overview = "Overview", agents = "Agents", activity = "Activity"
+enum TaskTab: String, CaseIterable {
+    case overview = "Overview", changes = "Changes", activity = "Activity", context = "Context"
 }
 
 @MainActor
-private struct InboxTicket: View {
+private struct TaskPage: View {
     let context: DecisionContext
     let ticket: WorkspaceTicket
-    @State private var tab = InboxTab.overview
+    @State private var reports: J = .null
+    @State private var readError = ""
+    @State private var reload = 0
+    @State private var openedReport: TaskReport?
 
+    private var model: DesktopModel { context.model }
     private var task: J { ticket.task }
+    private var attempt: J { context.attempt }
+    private var tab: TaskTab { model.ticketFilters.taskTab }
     private var attention: [J] {
-        context.attention.filter { !context.sessionRequests.contains($0) }
+        context.attention.filter {
+            !context.sessionRequests.contains($0) &&
+                !(context.showsResultDecision && $0["action"]["kind"] == "review_result")
+        }
     }
     private var revision: String { context.state["revision"].text }
 
+    private var reportRecords: [J] {
+        guard reports["task_id"] == task["id"], reports["attempt_id"] == attempt["id"],
+              reports["content_revision"] == attempt["content_revision"] else { return [] }
+        return reports["records"].items
+    }
+
     var body: some View {
         GeometryReader { geometry in
-            let inset: CGFloat = geometry.size.width < 630 ? 16 : 26
+            let inset: CGFloat = geometry.size.width < 760 ? 16 : 26
             VStack(spacing: 0) {
-                toolbar.padding(.horizontal, inset).frame(height: 54)
-                Divider()
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        summary
-                        tabs
-                        switch tab {
-                        case .overview:
-                            overview(wide: geometry.size.width >= 580)
-                        case .agents:
-                            timeline
-                            agents
-                        case .activity:
-                            RecentSessionActivity(state: context.state, task: task)
-                            Button("Full ticket history") { open(.history) }
+                summary.padding(.horizontal, inset).padding(.top, 20)
+                tabs.padding(.horizontal, inset).padding(.top, 10)
+                if tab == .context {
+                    ScrollView { ProjectLedgerView(model: model, taskID: ticket.id).padding(inset) }
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            switch tab {
+                            case .overview:
+                                overview(wide: geometry.size.width >= 825)
+                            case .changes:
+                                savedFiles(compact: false).taskPanel()
+                                AcceptedChanges(context: context)
+                            case .activity:
+                                activity
+                            case .context: EmptyView()
+                            }
                         }
-                    }
-                    .padding(inset).frame(maxWidth: .infinity, alignment: .leading)
-                }.id(context.acceptedResult)
+                        .padding(inset).frame(maxWidth: .infinity, alignment: .leading)
+                    }.id(tab)
+                }
                 Divider()
                 InboxReviewBar(context: context)
                     .padding(.horizontal, inset).padding(.vertical, 13)
                     .background(Color.secondary.opacity(0.04))
-            }.onChange(of: context.acceptedResult) { accepted in
-                if accepted { tab = .overview }
             }
         }
         .background(Color(nsColor: .textBackgroundColor))
-    }
-
-    private var toolbar: some View {
-        HStack(spacing: 9) {
-            ProjectBadge(project: ticket.project)
-            Text(verbatim: ticket.project["display_name"].text).fontWeight(.medium)
-                .lineLimit(1).truncationMode(.middle)
-            Spacer(minLength: 4)
-            Button { open(.board) } label: {
-                Label("Show on board", systemImage: "rectangle.split.3x1")
-            }.buttonStyle(.plain).fixedSize()
-            Menu {
-                Button("Open Tickets") { open(.tickets) }
-                Button("Review in Decisions") { open(.decisions) }
-                Button("Sessions") { open(.sessions) }
-                Button("History") { open(.history) }
-            } label: { Text("More") }
-                .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("More ticket actions")
+        .sheet(item: $openedReport) { report in
+            ReportReader(model: model, report: report).desktopDialog()
+        }
+        .task(id: [model.page.rawValue, revision, attempt["content_revision"].text, String(reload)]) {
+            guard model.page == .inbox, !attempt.id.isEmpty,
+                  reports["attempt_id"] != attempt["id"] || reports["content_revision"] != attempt["content_revision"] else { return }
+            readError = ""
+            do { reports = try await context.readReports() }
+            catch {
+                if !Task.isCancelled {
+                    readError = error is CancellationError ? DesktopError.stale.localizedDescription : error.localizedDescription
+                }
+            }
         }
     }
 
     private var summary: some View {
-        let color = ticket.statusColor
-        return VStack(alignment: .leading, spacing: 11) {
-            HStack(alignment: .top) {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 10) {
                 Text(verbatim: task["title"].text).font(.title.bold()).textSelection(.enabled)
+                    .lineLimit(3).help(task["title"].text)
                     .frame(maxWidth: .infinity, alignment: .leading).accessibilityAddTraits(.isHeader)
-                Label { Text(verbatim: ticket.status) } icon: { Image(systemName: ticket.statusSymbol) }
-                    .font(.caption.bold()).foregroundColor(color).lineLimit(2)
-                    .padding(.horizontal, 9).padding(.vertical, 5)
-                    .background(color.opacity(0.10), in: Capsule())
-            }
-            HStack(spacing: 13) {
-                Label(ticket.workflow, systemImage: "square.stack.3d.up")
-                Label(ticket.provider, systemImage: "terminal")
-                if !ticket.timestamp.isEmpty { Label(ticket.timestamp, systemImage: "clock") }
-            }.font(.callout).foregroundColor(.secondary)
-            DisclosureGroup("Ticket details and acceptance criteria") {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(verbatim: ticket.id).font(.caption.monospaced())
-                    if !task["description"].text.isEmpty { Text(verbatim: task["description"].text) }
-                    ForEach(Array(task["acceptance_criteria"].items.enumerated()), id: \.offset) { _, item in
-                        Text(verbatim: "• " + item.text)
+                HStack(spacing: 14) {
+                    if task["archived"].flag { Label("Archived", systemImage: "archivebox") }
+                    Label(ticket.teamLabel, systemImage: context.single ? "terminal" : "person.2")
+                    Label(ticket.location, systemImage: ticket.originalFolder ? "folder" : "arrow.triangle.branch")
+                        .help(context.workspace)
+                    if !attempt["plan_hash"].text.isEmpty {
+                        Text("Plan · \(String(attempt["plan_hash"].text.prefix(8)))").help(attempt["plan_hash"].text)
                     }
-                }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
-            }.font(.callout)
+                }.lineLimit(1).font(.callout).foregroundColor(.secondary)
+            }
+            Label { Text(verbatim: ticket.status) } icon: { Image(systemName: ticket.statusSymbol) }
+                .font(.caption.bold()).foregroundColor(ticket.statusColor).lineLimit(2)
+                .padding(.horizontal, 9).padding(.vertical, 5)
+                .background(ticket.statusColor.opacity(0.10), in: Capsule())
+            if ticket.liveCount > 0 {
+                Button { open(.sessions) } label: {
+                    Label("Watch", systemImage: "rectangle.split.2x1")
+                }.desktopAction(.primary).fixedSize()
+                    .help("Watch the \(ticket.liveCount) live sessions on this task.")
+            }
         }
     }
 
     private var tabs: some View {
         VStack(spacing: 0) {
             HStack(spacing: 20) {
-                ForEach(InboxTab.allCases, id: \.self) { item in
-                    Button { tab = item } label: {
+                ForEach(TaskTab.allCases, id: \.self) { item in
+                    Button {
+                        guard tab != item, tab != .context || model.canDiscardEdits() else { return }
+                        model.ticketFilters.taskTab = item
+                    } label: {
                         Text(item.rawValue).fontWeight(.semibold).padding(.vertical, 10)
                             .foregroundColor(tab == item ? .accentColor : .secondary)
                             .overlay(alignment: .bottom) {
@@ -127,20 +142,171 @@ private struct InboxTicket: View {
                 }
                 Spacer()
                 Button("Decisions") { open(.decisions) }.controlSize(.small)
-                Button("Tickets") { open(.tickets) }.controlSize(.small)
-                    .help("Edit this ticket, check the workflow or queue the ticket.")
+                Button("Task settings") { open(.tickets) }.controlSize(.small)
+                    .help("Review details, change the workflow or queue this task.")
             }
             Divider()
         }
     }
 
     @ViewBuilder private func overview(wide: Bool) -> some View {
+        if wide {
+            HStack(alignment: .top, spacing: 17) {
+                mainColumn
+                sideColumn.frame(minWidth: 270, idealWidth: 320, maxWidth: 380)
+            }
+        } else {
+            mainColumn
+            sideColumn
+        }
         AcceptedChanges(context: context)
+    }
+
+    private var mainColumn: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Your request").font(.headline)
+                Text(verbatim: task["description"].text.isEmpty ? task["title"].text : task["description"].text)
+                ForEach(Array(task["acceptance_criteria"].items.enumerated()), id: \.offset) { _, item in
+                    Text(verbatim: "• " + item.text)
+                }
+                ForEach(reportRecords.filter { $0["kind"] == "rework_request" }, id: \.id) { request in
+                    Divider()
+                    Text(verbatim: "Requested changes · " + request["summary"].text)
+                }
+            }.textSelection(.enabled).taskPanel()
+            VStack(alignment: .leading, spacing: 10) {
+                if context.boundResult {
+                    Text("Agent’s result").font(.headline)
+                    Text(verbatim: context.run["result"]["summary"].text).textSelection(.enabled)
+                    DisclosureGroup("Full report and evidence") { AgentResultSummary(result: context.run["result"]) }
+                } else if let manager = reportRecords.last(where: {
+                    $0["role"] == "manager" && $0["superseded_by_native_turn"].isNull && !$0["summary"].text.isEmpty
+                }) {
+                    Text("Latest Manager report").font(.headline)
+                    Text(verbatim: manager["summary"].text).textSelection(.enabled)
+                } else {
+                    Text(context.terminal ? "Outcome" : "What’s happening").font(.headline)
+                    Text(verbatim: ticket.status)
+                }
+                if context.beforeStart && !context.terminal {
+                    queueState
+                } else if context.main && !context.single && context.phase == "planning" && !context.terminal &&
+                    (task["workflow"]["completed_checkout_checks"].items.isEmpty == false ||
+                        context.matching("controls").contains(where: { $0["kind"] == "main_checkout_verify" })) {
+                    TaskQueueControls(model: model)
+                }
+                nextActions
+                if ticket.liveCount > 0 {
+                    Button("Watch \(ticket.liveCount) live sessions") { open(.sessions) }.desktopAction(.navigation)
+                }
+            }.taskPanel()
+            if !attempt.id.isEmpty { savedFiles(compact: true).taskPanel() }
+        }
+    }
+
+    private var queueState: some View {
+        let queue = ProjectQueue(model.workspaceIndex.byProject[ticket.project.id] ?? [])
+        return VStack(alignment: .leading, spacing: 8) {
+            if let place = queue.position(ticket.id) {
+                Text("Position \(place) of \(queue.waiting.count) in this queue")
+                if ticket.originalFolder, let occupant = queue.occupying {
+                    Text(verbatim: "Using the original folder · " + occupant.task["title"].text)
+                }
+                if let earlier = queue.earlierTask(for: ticket, decisions: context.decisions) {
+                    let snapshot = revision
+                    Button("Open earlier task") {
+                        model.openOverview(.inbox, revision: snapshot, project: ticket.project.id, task: earlier.id)
+                    }.desktopAction(.navigation).help(earlier.task["title"].text)
+                }
+            }
+            TaskQueueControls(model: model)
+        }
+    }
+
+    private var sideColumn: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if !context.single && !attempt.id.isEmpty {
+                let reportLinks = TaskReport.current(context)
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Reports").font(.headline)
+                    if reportLinks.isEmpty { Text("No verified reports for this revision yet.").foregroundColor(.secondary) }
+                    ForEach(reportLinks) { report in
+                        Button { openedReport = report } label: {
+                            HStack {
+                                Image(systemName: "doc.richtext")
+                                Text(verbatim: report.title).fontWeight(.medium)
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.caption)
+                            }.contentShape(Rectangle())
+                        }.buttonStyle(.plain).foregroundColor(.accentColor).help("Read or save as HTML")
+                        if report.id != reportLinks.last?.id { Divider() }
+                    }
+                    if !reportLinks.contains(where: { $0.kind == "final" }) {
+                        Text("Final verification is unavailable for this revision.").font(.caption).foregroundColor(.secondary)
+                    }
+                }.taskPanel()
+            }
+            verification.taskPanel()
+            if !readError.isEmpty { reportError }
+        }
+    }
+
+    private var reportError: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(verbatim: readError).foregroundColor(.orange)
+            Button("Reload reports") { reload += 1 }
+        }
+    }
+
+    @ViewBuilder private var activity: some View {
+        HStack {
+            Text("Activity").font(.headline)
+            Spacer()
+            Button("Full task history") { open(.history) }.desktopAction(.navigation)
+        }
+        Text(verbatim: task["description"].text.isEmpty ? task["title"].text : task["description"].text)
+            .textSelection(.enabled).taskPanel()
+        if !readError.isEmpty { reportError }
+        if reports["truncated"].flag {
+            Text("Showing recent reports. Open Full task history for earlier work.").foregroundColor(.secondary)
+        }
+        ForEach(reportRecords, id: \.id) { record in
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(record["kind"] == "rework_request" ? "Your change request" : desktopWords(record["role"].text).capitalized)
+                        .font(.headline)
+                    Spacer()
+                    Text(verbatim: record["created_at"].localTime).font(.caption).foregroundColor(.secondary)
+                }
+                if !record["superseded_by_native_turn"].isNull { Text("Superseded").foregroundColor(.secondary) }
+                Text(verbatim: record["summary"].text)
+                if !record["plan"].text.isEmpty && record["summary"] != record["plan"] {
+                    DisclosureGroup("Plan from this report") { Text(verbatim: record["plan"].text) }
+                }
+            }.textSelection(.enabled).taskPanel()
+        }
+        timeline
+        agents
+        RecentSessionActivity(state: context.state, task: task)
+    }
+
+    @ViewBuilder private func savedFiles(compact: Bool) -> some View {
+        if let target = ChangeTarget(context) {
+            TaskChanges(context: context, target: target, compact: compact).id(target.key)
+        } else {
+            Text("Changes").font(.headline)
+            Text(context.snapshot.isNull ? "No saved changes yet." : "This result can’t be verified. Refresh to check the saved files.")
+                .foregroundColor(.secondary)
+        }
+    }
+
+    @ViewBuilder private var nextActions: some View {
         WaitingRequests(context: context)
         if context.needsTeamSetup {
-            Text("Your draft is saved. Open Tickets to edit it or change the workflow.")
+            Text("Your draft is saved. Choose Task settings to edit it or change the workflow.")
             if !task["progress"]["waiting_reason"].text.isEmpty {
-                DisclosureGroup("Setup details") {
+                DisclosureGroup("Agent check details") {
                     Text(verbatim: task["progress"]["waiting_reason"].text).textSelection(.enabled)
                 }
             }
@@ -179,25 +345,6 @@ private struct InboxTicket: View {
                 }.font(.callout)
             }
         }
-        if !context.attempt.id.isEmpty {
-            if context.boundResult {
-                Text("Agent’s result").font(.headline)
-                Text(verbatim: context.run["result"]["summary"].text).lineLimit(3).textSelection(.enabled)
-                DisclosureGroup("Full report and evidence") {
-                    AgentResultSummary(result: context.run["result"])
-                }
-            }
-            if wide {
-                HStack(alignment: .top, spacing: 20) {
-                    savedFiles
-                    verification
-                }
-            } else {
-                verification
-                savedFiles
-            }
-            timeline
-        }
     }
 
     private func attentionLabel(_ item: J) -> String {
@@ -231,58 +378,6 @@ private struct InboxTicket: View {
 
     private func open(_ page: DesktopPage) {
         context.model.openOverview(page, revision: revision, project: context.project.id, task: ticket.id)
-    }
-
-    private var savedFiles: some View {
-        let saved = context.snapshot
-        let manifest = saved["manifest"]
-        let entries = manifest["entries"].items
-        let delta = !manifest["baseline_snapshot_id"].text.isEmpty && manifest["task_changed_paths"].isPathList
-        let paths = delta ? manifest["task_changed_paths"].items.map(\.text) : entries.map { $0["path"].text }
-        let total = delta ? paths.count : Int(manifest["total_entries"].number ?? Int64(paths.count))
-        return VStack(alignment: .leading, spacing: 9) {
-            HStack {
-                Text(delta ? "Saved edits" : "All saved files").font(.headline)
-                Spacer()
-                if context.exactSnapshot { Text("\(total)").font(.caption).foregroundColor(.secondary) }
-            }
-            if context.exactSnapshot {
-                VStack(spacing: 0) {
-                    if paths.isEmpty {
-                        Text(delta ? "No paths listed. Open the comparison to see the changes." : "No files listed.").padding(10)
-                    }
-                    ForEach(Array(paths.prefix(4).enumerated()), id: \.offset) { index, path in
-                        if index > 0 { Divider() }
-                        let file = entries.first { $0["path"].text == path }
-                        HStack {
-                            Image(systemName: file?["deleted"].flag == true ? "minus.circle" : "doc")
-                            Text(verbatim: path).font(.callout.monospaced()).lineLimit(1)
-                                .truncationMode(.middle).help(path).textSelection(.enabled)
-                            Spacer(minLength: 0)
-                            if let bytes = file?["bytes"].number, file?["deleted"].flag == false {
-                                Text(verbatim: ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
-                                    .font(.caption).foregroundColor(.secondary)
-                            }
-                        }.padding(10)
-                    }
-                    if total > 4 {
-                        Divider()
-                        Button("Review file list in Decisions") { open(.decisions) }.desktopAction(.navigation).padding(8)
-                    }
-                }.evidenceCard()
-                if !context.showsResultDecision && !context.acceptedResult { ViewChanges(context: context) }
-                if !delta {
-                    Text(context.acceptedResult ? "This list includes unchanged files. Choose View accepted changes to see edits." :
-                        "This list includes unchanged files. Choose View changes to see edits.")
-                        .font(.caption).foregroundColor(.secondary)
-                }
-            } else {
-                Text(saved.isNull ? "No result files yet. Refresh after the agent finishes." : "Saved files are incomplete or out of date. Refresh to check again.")
-                    .foregroundColor(.secondary)
-            }
-            Label(context.main ? "Original folder" : "Separate copy", systemImage: "arrow.triangle.branch")
-                .font(.caption).foregroundColor(context.main ? .orange : .secondary)
-        }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var verification: some View {
@@ -377,13 +472,6 @@ private struct InboxTicket: View {
             }
         }
         return rows
-    }
-}
-
-private extension J {
-    var isPathList: Bool {
-        guard case .array(let paths) = self else { return false }
-        return paths.allSatisfy { !$0.text.isEmpty }
     }
 }
 

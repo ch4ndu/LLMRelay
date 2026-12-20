@@ -191,8 +191,13 @@ pub fn history_search(
     if query.query.is_empty() || query.query.len() > 256 {
         bail!("Enter a search between 1 and 256 UTF-8 bytes.")
     }
-    if query.project_id.as_ref().is_some_and(|id| id.len() > 256) {
-        bail!("Invalid project filter.")
+    if query.project_id.as_ref().is_some_and(|id| id.len() > 256)
+        || query
+            .task_id
+            .as_ref()
+            .is_some_and(|id| id.is_empty() || id.len() > 256)
+    {
+        bail!("Invalid project or ticket filter.")
     }
     let cursor = query.cursor.take();
     let filters = serde_json::to_value(&query)?;
@@ -209,7 +214,7 @@ pub fn history_search(
         substr(display_name,1,256),substr(title,1,256),archived
       FROM visible WHERE instr(lower(text),lower(?1))>0
         AND (?2 IS NULL OR project_id=?2) AND (?3 IS NULL OR kind=?3)
-        AND (?4=0 OR archived=0)
+        AND (?4=0 OR archived=0) AND (?8 IS NULL OR task_id=?8)
         AND (?5 IS NULL OR (created_at,kind,id)>(?5,?6,?7))
       ORDER BY created_at,kind,id LIMIT 41"
     ))?;
@@ -220,9 +225,11 @@ pub fn history_search(
         query.exclude_archived,
         last.first(),
         last.get(1),
-        last.get(2)
+        last.get(2),
+        query.task_id
     ])?;
     let mut page = crate::domain::HistorySearchPage {
+        task_id: query.task_id,
         results: vec![],
         next_cursor: None,
     };
@@ -427,13 +434,17 @@ pub fn usage_comparisons(
     };
     use std::collections::{BTreeMap, HashMap};
     if query.project_id.as_ref().is_some_and(|id| id.len() > 256)
+        || query
+            .task_id
+            .as_ref()
+            .is_some_and(|id| id.is_empty() || id.len() > 256)
         || query.role.as_ref().is_some_and(|role| role.len() > 256)
         || query
             .workflow
             .as_deref()
             .is_some_and(|family| !["trip", "single_agent", "unknown"].contains(&family))
     {
-        bail!("Choose valid project, workflow and role filters.")
+        bail!("Choose valid project, ticket, workflow and role filters.")
     }
     let dates = HistoryDateRange::parse(query.start_date.as_deref(), query.end_date.as_deref())?;
     let cursor = query.cursor.take();
@@ -471,6 +482,10 @@ pub fn usage_comparisons(
     let mut buckets = BTreeMap::<String, UsageBucket>::new();
     for (id, session) in &sessions {
         if !session.visible
+            || query
+                .task_id
+                .as_ref()
+                .is_some_and(|ticket| ticket != &session.task_id)
             || query
                 .project_id
                 .as_ref()
@@ -595,6 +610,7 @@ pub fn usage_comparisons(
         bail!("Usage comparisons are unavailable: a saved response cannot be linked to its sessions. Inspect the saved usage ownership records before comparing usage.")
     }
     let mut page = UsageComparisonPage {
+        task_id: query.task_id,
         groups: vec![],
         next_cursor: None,
     };

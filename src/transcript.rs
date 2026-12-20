@@ -1081,7 +1081,7 @@ pub fn open_bound_history_export(path: &Path, expected_hash: &str) -> Result<Fil
     if bytes.len() as u64 > MAX_HISTORY_EXPORT_BYTES
         || hex::encode(Sha256::digest(&bytes)) != expected_hash
     {
-        bail!("history output changed after this pane was requested; choose Open history pane again from the dashboard")
+        bail!("history output changed after this pane was requested; reopen the pane from History in Taskdeck")
     }
     file.rewind()?;
     Ok(file)

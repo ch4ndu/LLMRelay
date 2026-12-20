@@ -16,7 +16,7 @@ struct CompatibilityUpdates: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("Compatibility updates").font(.headline)
-                    DesktopHelp("Compatibility updates", "Online checks download signed information from GitHub. To update offline, import compatibility.signed.json from LLMRelay’s compatibility releases. Offline copies can miss withdrawn support. Checks won’t install a CLI or grant project access.")
+                    DesktopHelp("Compatibility updates", "Online checks download signed information from GitHub. To update offline, import compatibility.signed.json from Taskdeck’s compatibility releases. Offline copies can miss withdrawn support. Checks won’t install a CLI or grant project access.")
                     Spacer()
                     if running { ProgressView().controlSize(.small) }
                     Button("Reload status") { run(Self.statusRequest) }
@@ -88,7 +88,7 @@ struct CompatibilityUpdates: View {
         let updated = status["updated_at"]
         let expires = status["expires_at"]
         let source = updated.isNull ? "Signed compatibility update" : "Signed update saved " + updated.localTime
-        return [status["sequence"].isNull ? "Included with LLMRelay" : source,
+        return [status["sequence"].isNull ? "Included with Taskdeck" : source,
                 checked.isNull ? "No online check yet" : "Last online check " + checked.localTime,
                 expires.isNull ? nil : (status["expired"].flag ? "Expired " : "Expires ") + expires.localTime]
             .compactMap { $0 }.joined(separator: " · ")
@@ -132,9 +132,9 @@ struct CompatibilityUpdates: View {
             guard identity == model.identity, !Task.isCancelled else { return }
             switch error {
             case DesktopError.unsupported:
-                self.error = "Update LLMRelay and restart the service to use compatibility updates."
+                self.error = "Update Taskdeck and restart the service to use compatibility updates."
             case DesktopError.refused where request.path == "/api/compatibility/import":
-                self.error = "Couldn’t accept this update. Choose the latest signed file from LLMRelay."
+                self.error = "Couldn’t accept this update. Choose the latest signed file from Taskdeck."
             case DesktopError.refused where request.path == "/api/compatibility/refresh":
                 self.error = "Couldn’t download a verified update. Check your connection or import a signed file."
             default:
@@ -211,7 +211,7 @@ private struct UpgradeCheck: View {
                 let projects = UpgradePreview.projects(state, provider: provider)
                 Text("Projects using this CLI (\(projects.count))").font(.headline)
                 if projects.isEmpty {
-                    Text("No matching TRIP roles, saved writers or open tickets in the current records.")
+                    Text("No project teams, saved agents or open tasks use this CLI.")
                 }
                 ForEach(projects) { project in
                     let path = state["projects"].items.first { $0.id == project.id }?["repository_path"].text ?? ""
@@ -220,7 +220,7 @@ private struct UpgradeCheck: View {
                     if !path.isEmpty { Text(verbatim: path).font(.caption).textSelection(.enabled) }
                 }
                 if version != installed {
-                    Text("After a change, check again. Verify and publish affected roles in TRIP setup. Verify and activate each affected writer in Writer profiles.")
+                    Text("After updating, choose Check again for this provider. Open each affected task to review any new access checks.")
                         .font(.callout).foregroundColor(.secondary)
                 }
                 if provider == "codex" {
@@ -337,7 +337,7 @@ enum UpgradePreview {
         return state["projects"].items.compactMap { project in
             guard let used = roles[project.id] else { return nil }
             let names = (RunRole.tripOrder + ["single_agent"]).filter(used.contains).map {
-                $0 == "single_agent" ? "Single agent writer" : desktopWords($0).capitalized
+                $0 == "single_agent" ? "Single agent" : desktopWords($0).capitalized
             }
             return Project(id: project.id, name: project["display_name"].text, roles: names)
         }

@@ -1,4 +1,3 @@
-use crate::auth;
 use crate::config::{atomic_write, InstancePaths};
 use crate::control;
 use crate::database::{
@@ -9,194 +8,32 @@ use crate::domain::{
     HumanCommand, KnowledgeObservation, ProviderValidationSelection, RoleKind, WorkflowCommand,
 };
 use crate::operations::Application;
-use crate::protocol::{self, ClientKind};
+use crate::protocol;
 use crate::store::Store;
 use anyhow::{anyhow, bail, Context, Result};
-use axum::body::Body;
-use axum::extract::rejection::QueryRejection;
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
-use axum::http::{header, HeaderMap, HeaderName, Method, StatusCode};
-use axum::middleware::{self, Next};
+use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::Json;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::cmp::Ordering;
-use std::collections::VecDeque;
 use std::fs::OpenOptions;
-use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering as AtomicOrdering},
-    Arc, Mutex,
+    Arc,
 };
 use std::time::{Duration, Instant};
-use subtle::{Choice, ConstantTimeEq};
-use tokio::net::{TcpListener, UnixListener};
-use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use tokio::net::UnixListener;
+use tokio::sync::watch;
 
 pub(crate) mod desktop;
-
-mod embedded {
-    include!(concat!(env!("OUT_DIR"), "/embedded_assets.rs"));
-}
-
-const MAX_STATE_WAITERS: usize = 64;
-const MAX_INCARNATION_BYTES: usize = 128;
-const DEFAULT_STATE_WAIT_MILLIS: u64 = 25_000;
-const STATE_WAIT_MILLIS: RangeInclusive<u64> = 1_000..=25_000;
-const SESSION_HEADER: &str = "x-llmrelay-session";
-const SESSION_COOKIE_ID_HEADER: &str = "x-llmrelay-session-cookie-id";
-const MAX_BROWSER_SESSIONS: usize = 64;
-const MAX_SESSION_COOKIE_VALUE_BYTES: usize = 256;
 const MAX_RUNTIME_BINDINGS_RESPONSE_BYTES: usize = 1024 * 1024;
-const FOUNDATION_HTML: &[u8] = include_bytes!("../resources/foundation.html");
-const FOUNDATION_SCRIPT_HASH: &str = "M3FozmdV2ADs48JBK4/oXK4FeuXYmWzZrC/+l6Ye23c=";
 
-#[derive(Clone)]
-struct WebState {
-    app: Application,
-    instance_id: String,
-    boot_id: String,
-    allowed_hosts: Vec<String>,
-    session_cookie: String,
-    session_cookie_id_name: String,
-    browser_sessions: Arc<Mutex<VecDeque<BrowserSession>>>,
-    shutdown: watch::Receiver<bool>,
-    state_waiters: Arc<Semaphore>,
-}
-
-struct BrowserSession {
-    cookie_hash: [u8; 32],
-    api_token_hash: [u8; 32],
-}
-
-impl BrowserSession {
-    fn new(cookie: &str, api_token: &str) -> Self {
-        Self {
-            cookie_hash: Sha256::digest(cookie.as_bytes()).into(),
-            api_token_hash: Sha256::digest(api_token.as_bytes()).into(),
-        }
-    }
-
-    fn matches(&self, presented: &Self) -> Choice {
-        self.cookie_hash.ct_eq(&presented.cookie_hash)
-            & self.api_token_hash.ct_eq(&presented.api_token_hash)
-    }
-}
-
-/// Browsers scope cookies by host but not port, so both names use the data directory's prefix.
-fn browser_session_cookie_names(data_dir: &std::path::Path) -> (String, String) {
-    let digest = hex::encode(Sha256::digest(data_dir.as_os_str().as_encoded_bytes()));
-    let prefix = &digest[..20];
-    (
-        format!("llmrelay_session_{prefix}"),
-        format!("llmrelay_sid_{prefix}"),
-    )
-}
-
-/// Snapshot served by both `/api/state` and state waits. `incarnation` is the
-/// serving process identity: a restart or offline restore can lower the
-/// revision, so cursors are only comparable within one incarnation.
+/// A revision is comparable only within one service incarnation.
 #[derive(Serialize)]
 struct StateSnapshot {
     incarnation: String,
     #[serde(flatten)]
     state: AppStateDto,
-}
-
-#[derive(Serialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
-enum StateWaitResponse {
-    StateChanged {
-        incarnation: String,
-        revision: String,
-        state: StateSnapshot,
-    },
-    Reset {
-        incarnation: String,
-        revision: String,
-        state: StateSnapshot,
-    },
-    Unchanged {
-        incarnation: String,
-        revision: String,
-    },
-}
-
-impl StateWaitResponse {
-    fn state_changed(state: StateSnapshot) -> Self {
-        Self::StateChanged {
-            incarnation: state.incarnation.clone(),
-            revision: state.state.revision.clone(),
-            state,
-        }
-    }
-
-    fn reset(state: StateSnapshot) -> Self {
-        Self::Reset {
-            incarnation: state.incarnation.clone(),
-            revision: state.state.revision.clone(),
-            state,
-        }
-    }
-}
-
-enum StateWait {
-    Respond(StateWaitResponse),
-    ShuttingDown,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StateWaitQuery {
-    incarnation: String,
-    revision: String,
-    timeout_ms: Option<String>,
-}
-
-struct StateWaitRequest {
-    incarnation: String,
-    revision: i64,
-    timeout: Duration,
-}
-
-impl TryFrom<StateWaitQuery> for StateWaitRequest {
-    type Error = &'static str;
-
-    fn try_from(query: StateWaitQuery) -> std::result::Result<Self, Self::Error> {
-        if query.incarnation.is_empty() || query.incarnation.len() > MAX_INCARNATION_BYTES {
-            return Err("incarnation must be 1 to 128 bytes");
-        }
-        let revision = canonical_decimal(&query.revision)
-            .and_then(|revision| i64::try_from(revision).ok())
-            .ok_or(
-                "revision must be a canonical unsigned decimal within the signed 64-bit range",
-            )?;
-        let timeout_millis = match query.timeout_ms.as_deref() {
-            None => DEFAULT_STATE_WAIT_MILLIS,
-            Some(timeout) => canonical_decimal(timeout)
-                .filter(|millis| STATE_WAIT_MILLIS.contains(millis))
-                .ok_or("timeout_ms must be a canonical decimal from 1000 to 25000")?,
-        };
-        Ok(Self {
-            incarnation: query.incarnation,
-            revision,
-            timeout: Duration::from_millis(timeout_millis),
-        })
-    }
-}
-
-/// Accepts `0` or digits without a leading zero, so every value has one
-/// spelling and clients may order revisions by length, then lexicographically.
-fn canonical_decimal(value: &str) -> Option<u64> {
-    let canonical = !value.is_empty()
-        && value.bytes().all(|byte| byte.is_ascii_digit())
-        && (value == "0" || !value.starts_with('0'));
-    canonical.then(|| value.parse().ok()).flatten()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -210,11 +47,6 @@ pub struct InstanceRecord {
     pub role_socket: PathBuf,
     pub started_at: String,
     pub status: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct BootstrapRequest {
-    token: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -467,14 +299,6 @@ impl WebOperation {
     }
 }
 
-fn declared_features(headers: &HeaderMap) -> Vec<String> {
-    headers
-        .get(protocol::HTTP_HEADER)
-        .and_then(|value| protocol::parse_declaration(value.as_bytes(), ClientKind::Browser).ok())
-        .map(|declaration| declaration.required_features)
-        .unwrap_or_default()
-}
-
 struct ScheduledBackup {
     interval: Duration,
     destination: PathBuf,
@@ -631,12 +455,7 @@ fn record_backup_event(
     }
 }
 
-pub(crate) async fn serve(
-    paths: InstancePaths,
-    requested_port: u16,
-    open_browser: bool,
-    backup_options: BackupOptions,
-) -> Result<()> {
+pub(crate) async fn serve(paths: InstancePaths, backup_options: BackupOptions) -> Result<()> {
     let owned = paths.clone();
     let (lock, backup_options) = tokio::task::spawn_blocking(move || -> Result<_> {
         backup_options.resolve(&owned)?;
@@ -644,15 +463,7 @@ pub(crate) async fn serve(
         Ok((Arc::new(InstanceLock::acquire(&owned)?), backup_options))
     })
     .await??;
-    serve_locked(
-        paths,
-        requested_port,
-        open_browser,
-        backup_options,
-        lock,
-        false,
-    )
-    .await
+    serve_locked(paths, backup_options, lock).await
 }
 
 fn bind_local_sockets(app: &Application) -> Result<(UnixListener, UnixListener)> {
@@ -663,11 +474,8 @@ fn bind_local_sockets(app: &Application) -> Result<(UnixListener, UnixListener)>
 
 pub(crate) async fn serve_locked(
     paths: InstancePaths,
-    requested_port: u16,
-    open_browser: bool,
     backup_options: BackupOptions,
     lock: Arc<InstanceLock>,
-    background: bool,
 ) -> Result<()> {
     let startup_paths = paths.clone();
     let startup_lock = lock.clone();
@@ -678,7 +486,7 @@ pub(crate) async fn serve_locked(
     crate::database::recover_interrupted_restore_locked(&paths)?;
     crate::database::validate_live_database_family(&paths)?;
     let store = crate::database::open_service_locked(&paths, &lock)?;
-    let executable = std::env::current_exe().context("resolve LLMRelay executable")?;
+    let executable = std::env::current_exe().context("resolve Taskdeck service executable")?;
     let app = Application::new(paths.clone(), store, executable)?;
     let restore_held = crate::database::hold_active(&app.store)?;
     let retired_cmux_presentations = app
@@ -738,28 +546,16 @@ pub(crate) async fn serve_locked(
     );
     Ok((app, backup_configuration))
     }).await??;
-    let listener = TcpListener::bind(SocketAddr::new(
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        requested_port,
-    ))
-    .await
-    .with_context(|| format!("bind loopback port {requested_port}"))?;
-    let bound = listener.local_addr()?;
     let endpoint_app = app.clone();
     let (control_listener, role_listener) =
         tokio::task::spawn_blocking(move || bind_local_sockets(&endpoint_app)).await??;
     let instance_id = uuid::Uuid::new_v4().to_string();
     let boot_id = app.service_boot_id().to_owned();
-    let bootstrap = if background {
-        None
-    } else {
-        Some(app.bootstrap.issue()?)
-    };
     let record = InstanceRecord {
         instance_id: instance_id.clone(),
         boot_id: boot_id.clone(),
         pid: std::process::id(),
-        address: format!("http://127.0.0.1:{}", bound.port()),
+        address: format!("unix://{}", paths.control_socket.display()),
         data_dir: paths.root.clone(),
         control_socket: paths.control_socket.clone(),
         role_socket: paths.role_socket.clone(),
@@ -779,34 +575,13 @@ pub(crate) async fn serve_locked(
     let interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
-    println!("LLMRelay {}", crate::VERSION);
+    println!("Taskdeck {}", crate::VERSION);
     println!("Instance: {} (boot {})", record.instance_id, record.boot_id);
     println!("Data: {}", paths.root.display());
     println!("Logs: {}", paths.logs.display());
     println!("Role socket: {}", paths.role_socket.display());
 
-    let clean_dashboard_url = record.address.clone();
-    let bootstrap_url = bootstrap
-        .map(|token| auth::dashboard_bootstrap_url(&record.address, &token, None, false))
-        .transpose()?;
-
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    let (session_cookie, session_cookie_id_name) = browser_session_cookie_names(&paths.root);
-    let web_state = WebState {
-        app: app.clone(),
-        instance_id: instance_id.clone(),
-        boot_id: boot_id.clone(),
-        allowed_hosts: vec![
-            format!("127.0.0.1:{}", bound.port()),
-            format!("localhost:{}", bound.port()),
-        ],
-        session_cookie,
-        session_cookie_id_name,
-        browser_sessions: Arc::new(Mutex::new(VecDeque::new())),
-        shutdown: shutdown_rx.clone(),
-        state_waiters: Arc::new(Semaphore::new(MAX_STATE_WAITERS)),
-    };
-    let router = web_router(web_state);
     let (failure_tx, mut failure_rx) = watch::channel(None::<String>);
     let control_app = app.clone();
     let control_instance = serde_json::to_value(&record)?;
@@ -937,42 +712,8 @@ pub(crate) async fn serve_locked(
             backup.finish(&coordinator_app).await;
         }
     });
-    let mut opener_shutdown = shutdown_rx.clone();
-    let opener_task = if let Some(bootstrap_url) = bootstrap_url.filter(|_| open_browser) {
-        Some(tokio::spawn(async move {
-            tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
-                changed = opener_shutdown.changed() => {
-                    if changed.is_err() || *opener_shutdown.borrow() {
-                        return
-                    }
-                }
-            }
-            match open_default_browser(&bootstrap_url).await {
-                Ok(()) => {
-                    println!("Dashboard: {clean_dashboard_url}");
-                    println!("The default browser accepted the dashboard launch request; authentication completes when it exchanges the one-use link.");
-                }
-                Err(error) => {
-                    eprintln!("Could not open the default browser: {error:#}");
-                    println!("Manual dashboard login: {bootstrap_url}");
-                }
-            }
-        }))
-    } else {
-        if !background {
-            let token = app.bootstrap.issue()?;
-            println!("Automatic browser opening disabled by --no-open.");
-            let url = auth::dashboard_bootstrap_url(&record.address, &token, None, false)?;
-            println!("Manual dashboard login: {url}");
-        } else {
-            println!(
-                "Dashboard: {} (use Open dashboard to authenticate)",
-                record.address
-            );
-        }
-        None
-    };
+
+    println!("Taskdeck ready. Open Taskdeck.app or use llmrelay status.");
     let signal_shutdown = shutdown_tx.clone();
     let signal_app = app.clone();
     let shutdown_owner = tokio::spawn(async move {
@@ -985,20 +726,17 @@ pub(crate) async fn serve_locked(
         )
         .await
     });
-    let server_result = axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            loop {
-                tokio::select! {
-                    changed = shutdown_rx.changed() => {
-                        if changed.is_err() || *shutdown_rx.borrow() { break }
-                    }
-                    changed = failure_rx.changed() => {
-                        if changed.is_err() || failure_rx.borrow().is_some() { break }
-                    }
-                }
+
+    loop {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() { break }
             }
-        })
-        .await;
+            changed = failure_rx.changed() => {
+                if changed.is_err() || failure_rx.borrow().is_some() { break }
+            }
+        }
+    }
 
     backup_cancelled.store(true, AtomicOrdering::SeqCst);
     let _ = shutdown_tx.send(true);
@@ -1019,10 +757,6 @@ pub(crate) async fn serve_locked(
         .err()
         .map(|error| format!("control listener task failed: {error}"));
 
-    if let Some(task) = opener_task {
-        let _ = task.await;
-    }
-
     let listener_failure = failure_tx
         .borrow()
         .clone()
@@ -1030,7 +764,7 @@ pub(crate) async fn serve_locked(
         .or(coordinator_error)
         .or(control_error);
     let final_record = InstanceRecord {
-        status: if listener_failure.is_some() || server_result.is_err() {
+        status: if listener_failure.is_some() {
             "unhealthy".to_owned()
         } else {
             "stopped".to_owned()
@@ -1043,7 +777,6 @@ pub(crate) async fn serve_locked(
     })
     .await??;
     drop(lock);
-    server_result.context("dashboard listener failed")?;
     if let Some(error) = listener_failure {
         Err(anyhow!(error))
     } else {
@@ -1100,495 +833,6 @@ async fn shutdown_owner(
     }
 }
 
-async fn api_desktop_target(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-    Query(activation): Query<crate::domain::DesktopActivation>,
-) -> Response {
-    if let Err(response) = require_browser(&state, &headers) {
-        return response;
-    }
-    if !declared_features(&headers)
-        .iter()
-        .any(|feature| feature == protocol::DESKTOP_TARGET_FEATURE)
-    {
-        return (
-            StatusCode::CONFLICT,
-            "Reload the dashboard to open desktop attention",
-        )
-            .into_response();
-    }
-    let incarnation = state.instance_id.clone();
-    match tokio::task::spawn_blocking(move || state.app.desktop_target(&activation)).await {
-        Ok(Ok(mut target)) => {
-            if let crate::domain::DesktopTarget::Current {
-                incarnation: current,
-                ..
-            } = &mut target
-            {
-                *current = incarnation;
-            }
-            Json(target).into_response()
-        }
-        Ok(Err(_)) => (
-            StatusCode::CONFLICT,
-            "Attention could not be revalidated. Refresh the dashboard.",
-        )
-            .into_response(),
-        Err(_) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Desktop attention is unavailable",
-        )
-            .into_response(),
-    }
-}
-
-fn web_router(web_state: WebState) -> Router {
-    let operational = Router::new()
-        .route("/api/health", get(health))
-        .route("/api/state", get(api_state))
-        .route("/api/desktop-target", get(api_desktop_target))
-        .route("/api/state/wait", get(api_state_wait))
-        .route("/api/restart-preview", get(api_restart_preview))
-        .route("/api/model-catalog", get(api_model_catalog))
-        .route("/api/compatibility", get(api_compatibility_status))
-        .route(
-            "/api/compatibility/{action}",
-            post(api_compatibility_action).layer(DefaultBodyLimit::max(1024 * 1024)),
-        )
-        .route("/api/providers/agy/installation", get(api_agy_installation))
-        .route(
-            "/api/providers/agy/sessions/{session}/{epoch}/startup",
-            get(api_agy_startup),
-        )
-        .route(
-            "/api/tasks/{task_id}/role-preparations",
-            get(api_role_preparations),
-        )
-        .route("/api/tasks/{task_id}/content", get(api_task_content))
-        .route(
-            "/api/tasks/{task_id}/guidance-reauthorization",
-            get(api_guidance_reauthorization),
-        )
-        .route("/api/tasks/{task_id}/activity", get(api_task_activity))
-        .route("/api/history/search", get(api_history_search))
-        .route("/api/history/source", get(api_historical_source))
-        .route("/api/history/usage", get(api_usage_comparisons))
-        .route("/api/history/comparisons", get(api_workflow_comparisons))
-        .route(
-            "/api/history/comparisons/evidence",
-            get(api_comparison_evidence),
-        )
-        .route("/api/permission-coverage", post(api_permission_coverage))
-        .route("/api/knowledge/preview", post(api_knowledge_preview))
-        .route("/api/knowledge/read", post(api_knowledge_read))
-        .route("/api/knowledge/command", post(api_knowledge_command))
-        .route("/api/command", post(api_command))
-        .route("/api/operation", post(api_operation))
-        .route("/api/diagnostics", get(api_diagnostics))
-        .route(
-            "/api/diagnostics/runtime-bindings",
-            get(api_diagnostics_runtime_bindings),
-        )
-        .route_layer(middleware::from_fn_with_state(
-            web_state.clone(),
-            guard_operational_protocol,
-        ));
-    Router::new()
-        .route("/", get(index))
-        .route(
-            "/api/bootstrap",
-            post(bootstrap_session).layer(DefaultBodyLimit::max(4 * 1024)),
-        )
-        .route("/api/protocol", get(api_protocol))
-        .merge(operational)
-        .route("/{*asset}", get(asset))
-        .fallback(not_found)
-        .layer(middleware::from_fn_with_state(web_state.clone(), guard_api))
-        .with_state(web_state)
-}
-
-async fn open_default_browser(url: &str) -> Result<()> {
-    let url = url.to_owned();
-    tokio::task::spawn_blocking(move || auth::open_browser_blocking(&url)).await?
-}
-
-async fn guard_api(State(state): State<WebState>, request: Request, next: Next) -> Response {
-    if !request.uri().path().starts_with("/api/") {
-        return next.run(request).await;
-    }
-    let bootstrap = request.method() == Method::POST && request.uri().path() == "/api/bootstrap";
-    let headers = request.headers();
-    let authority_matches = request.uri().authority().is_none_or(|authority| {
-        request.uri().scheme_str() == Some("http")
-            && single_header(headers, header::HOST) == Ok(Some(authority.as_str()))
-    });
-    let admitted = if !authority_matches {
-        Err((StatusCode::FORBIDDEN, "invalid request authority").into_response())
-    } else if bootstrap {
-        check_origin(&state, headers, true)
-    } else {
-        require_browser(&state, headers)
-    };
-    let mut response = match admitted {
-        Ok(()) => next.run(request).await,
-        Err(response) => response,
-    };
-    for (name, value) in [
-        (header::CACHE_CONTROL, "no-store"),
-        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        (header::REFERRER_POLICY, "no-referrer"),
-    ] {
-        response
-            .headers_mut()
-            .insert(name, header::HeaderValue::from_static(value));
-    }
-    response
-}
-
-async fn index(State(state): State<WebState>, headers: HeaderMap) -> Response {
-    match check_origin(&state, &headers, false) {
-        Ok(()) => embedded_response("/"),
-        Err(response) => response,
-    }
-}
-
-async fn asset(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-    AxumPath(asset): AxumPath<String>,
-) -> Response {
-    match check_origin(&state, &headers, false) {
-        Ok(()) => embedded_response(&format!("/{asset}")),
-        Err(response) => response,
-    }
-}
-
-fn embedded_response(path: &str) -> Response {
-    let Some(&(_, bytes, content_type)) =
-        embedded::ASSETS.iter().find(|(route, _, _)| *route == path)
-    else {
-        return (StatusCode::NOT_FOUND, "not found").into_response();
-    };
-    embedded_asset_response(bytes, content_type)
-}
-
-fn embedded_asset_response(bytes: &'static [u8], content_type: &str) -> Response {
-    let mut response = Response::new(Body::from(bytes));
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        content_type.parse().expect("generated asset content type"),
-    );
-    response
-        .headers_mut()
-        .insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
-    response.headers_mut().insert(
-        header::HeaderName::from_static("x-agenticjira-asset-identity"),
-        embedded::ASSET_IDENTITY.parse().unwrap(),
-    );
-    let script_sources = if bytes == FOUNDATION_HTML {
-        format!("'self' 'sha256-{FOUNDATION_SCRIPT_HASH}'")
-    } else {
-        "'self'".to_owned()
-    };
-    response.headers_mut().insert(
-        header::CONTENT_SECURITY_POLICY,
-        format!("default-src 'none'; script-src {script_sources}; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; font-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
-            .parse()
-            .unwrap(),
-    );
-    response
-}
-
-async fn bootstrap_session(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-    Json(request): Json<BootstrapRequest>,
-) -> Response {
-    if let Err(response) = check_origin(&state, &headers, true) {
-        return response;
-    }
-    if state.app.bootstrap.consume(&request.token).is_err() {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "bootstrap credential is invalid, expired, or consumed",
-        )
-            .into_response();
-    }
-    let session = auth::issue_secret();
-    let credentials = tokio::task::spawn_blocking(|| -> Result<(String, String)> {
-        use std::io::Read;
-        let api_token = auth::issue_api_token()?;
-        let mut tag = [0_u8; 16];
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut tag)?;
-        Ok((api_token, hex::encode(tag)))
-    })
-    .await;
-    let Ok(Ok((api_token, session_id))) = credentials else {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "browser authentication unavailable",
-        )
-            .into_response();
-    };
-    if let Ok(mut sessions) = state.browser_sessions.lock() {
-        if sessions.len() == MAX_BROWSER_SESSIONS {
-            sessions.pop_front();
-        }
-        sessions.push_back(BrowserSession::new(&session, &api_token));
-    } else {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "browser authentication state unavailable",
-        )
-            .into_response();
-    }
-    let mut response = Json(serde_json::json!({
-        "authenticated": true,
-        "api_token": api_token,
-        "session_id": session_id,
-        "session_cookie_id_name": state.session_cookie_id_name,
-    }))
-    .into_response();
-    response.headers_mut().append(
-        header::SET_COOKIE,
-        format!(
-            "{}={session}; HttpOnly; SameSite=Strict; Path=/",
-            state.session_cookie
-        )
-        .parse()
-        .unwrap(),
-    );
-    response.headers_mut().append(
-        header::SET_COOKIE,
-        format!(
-            "{}={session_id}; SameSite=Strict; Path=/",
-            state.session_cookie_id_name
-        )
-        .parse()
-        .unwrap(),
-    );
-    response
-}
-
-async fn health(State(state): State<WebState>, headers: HeaderMap) -> Response {
-    if let Err(response) = require_browser(&state, &headers) {
-        return response;
-    }
-    Json(serde_json::json!({"status": "running", "instance_id": state.instance_id, "boot_id": state.boot_id, "dashboard": "embedded", "asset_identity":embedded::ASSET_IDENTITY})).into_response()
-}
-
-async fn api_state(State(state): State<WebState>, headers: HeaderMap) -> Response {
-    if let Err(response) = require_browser(&state, &headers) {
-        return response;
-    }
-    match blocking_snapshot(&state).await {
-        Ok(snapshot) => Json(snapshot).into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error":format!("{error:#}")})),
-        )
-            .into_response(),
-    }
-}
-
-async fn api_state_wait(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-    query: std::result::Result<Query<StateWaitQuery>, QueryRejection>,
-) -> Response {
-    if let Err(response) = require_browser(&state, &headers) {
-        return response;
-    }
-    let request = match query {
-        Ok(Query(query)) => StateWaitRequest::try_from(query).map_err(str::to_owned),
-        Err(rejection) => Err(rejection.body_text()),
-    };
-    let request = match request {
-        Ok(request) => request,
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error":error})),
-            )
-                .into_response()
-        }
-    };
-    let mut shutdown = state.shutdown.clone();
-    if *shutdown.borrow_and_update() {
-        return state_wait_unavailable("service is shutting down");
-    }
-    let Ok(permit) = Arc::clone(&state.state_waiters)
-        .try_acquire_owned()
-        .map(Arc::new)
-    else {
-        return state_wait_unavailable("too many dashboard state waits are active");
-    };
-    let deadline = tokio::time::sleep(request.timeout);
-    match wait_for_state(&state, &request, &permit, &mut shutdown, deadline).await {
-        Ok(StateWait::Respond(response)) => Json(response).into_response(),
-        Ok(StateWait::ShuttingDown) => state_wait_unavailable("service is shutting down"),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error":format!("{error:#}")})),
-        )
-            .into_response(),
-    }
-}
-
-/// Once shutdown begins the wait closes, even while one of its reads is still
-/// running, and a response completed as shutdown began is withheld.
-async fn wait_for_state(
-    state: &WebState,
-    request: &StateWaitRequest,
-    permit: &Arc<OwnedSemaphorePermit>,
-    shutdown: &mut watch::Receiver<bool>,
-    deadline: impl Future<Output = ()>,
-) -> Result<StateWait> {
-    let response = tokio::select! {
-        biased;
-        // A dropped sender also means the service is stopping.
-        _ = shutdown.wait_for(|stopping| *stopping) => return Ok(StateWait::ShuttingDown),
-        response = respond_to_cursor(state, request, permit, deadline) => response,
-    };
-    if *shutdown.borrow() {
-        return Ok(StateWait::ShuttingDown);
-    }
-    response.map(StateWait::Respond)
-}
-
-/// Waits until the committed revision differs from the client cursor. Each
-/// iteration registers for wakes before reading the revision, so a commit that
-/// lands between the read and the wait still wakes this waiter.
-async fn respond_to_cursor(
-    state: &WebState,
-    request: &StateWaitRequest,
-    permit: &Arc<OwnedSemaphorePermit>,
-    deadline: impl Future<Output = ()>,
-) -> Result<StateWaitResponse> {
-    if request.incarnation != state.instance_id {
-        let snapshot = waiter_snapshot(state, permit).await?;
-        return Ok(StateWaitResponse::reset(snapshot));
-    }
-    tokio::pin!(deadline);
-    loop {
-        let changed = state.app.store.state_changes().notified();
-        tokio::pin!(changed);
-        changed.as_mut().enable();
-        let revision = blocking_wait_read(state, permit, Store::state_revision).await?;
-        match revision.cmp(&request.revision) {
-            Ordering::Greater => {
-                let snapshot = waiter_snapshot(state, permit).await?;
-                return Ok(StateWaitResponse::state_changed(snapshot));
-            }
-            Ordering::Less => {
-                let snapshot = waiter_snapshot(state, permit).await?;
-                return Ok(StateWaitResponse::reset(snapshot));
-            }
-            Ordering::Equal => {}
-        }
-        tokio::select! {
-            biased;
-            () = &mut changed => {}
-            () = &mut deadline => {
-                return Ok(StateWaitResponse::Unchanged {
-                    incarnation: state.instance_id.clone(),
-                    revision: request.revision.to_string(),
-                })
-            }
-        }
-    }
-}
-
-/// Builds the projection on the blocking pool: it holds the store lock and
-/// samples processes, neither of which may run on an executor thread.
-async fn blocking_snapshot(state: &WebState) -> Result<StateSnapshot> {
-    let store = state.app.store.clone();
-    let projection = tokio::task::spawn_blocking(move || crate::workflow::state(&store))
-        .await
-        .context("state snapshot task failed")??;
-    Ok(StateSnapshot {
-        incarnation: state.instance_id.clone(),
-        state: projection,
-    })
-}
-
-async fn waiter_snapshot(
-    state: &WebState,
-    permit: &Arc<OwnedSemaphorePermit>,
-) -> Result<StateSnapshot> {
-    Ok(StateSnapshot {
-        incarnation: state.instance_id.clone(),
-        state: blocking_wait_read(state, permit, crate::workflow::state).await?,
-    })
-}
-
-/// Runs a waiter's store read on the blocking pool. The read owns a share of
-/// the waiter's permit until it returns, so a waiter that is cancelled or
-/// closed by shutdown keeps its capacity while that read is queued or running.
-async fn blocking_wait_read<T: Send + 'static>(
-    state: &WebState,
-    permit: &Arc<OwnedSemaphorePermit>,
-    read: fn(&Store) -> Result<T>,
-) -> Result<T> {
-    let store = state.app.store.clone();
-    let permit = Arc::clone(permit);
-    tokio::task::spawn_blocking(move || {
-        let output = read(&store);
-        drop(permit);
-        output
-    })
-    .await
-    .context("state wait read task failed")?
-}
-
-fn state_wait_unavailable(reason: &str) -> Response {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        [(header::RETRY_AFTER, "1")],
-        Json(serde_json::json!({"error":reason})),
-    )
-        .into_response()
-}
-
-async fn api_restart_preview(State(state): State<WebState>, headers: HeaderMap) -> Response {
-    if let Err(response) = require_browser(&state, &headers) {
-        return response;
-    }
-    let app = state.app.clone();
-    match tokio::task::spawn_blocking(move || app.restart_preview()).await {
-        Ok(Ok(value)) => Json(value).into_response(),
-        Ok(Err(error)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error":format!("{error:#}")})),
-        )
-            .into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error":format!("restart preview task failed: {error}")})),
-        )
-            .into_response(),
-    }
-}
-
-async fn api_agy_startup(
-    State(state): State<WebState>,
-    AxumPath((session, epoch)): AxumPath<(String, String)>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(response) = require_browser(&state, &headers) {
-        return response;
-    }
-    let permits = Arc::clone(&state.app.blocking_operations);
-    match admitted_blocking_work(permits, move || agy_startup(&state.app, &session, &epoch)).await {
-        Ok(response) => response,
-        Err(_) => agy_startup_unavailable(),
-    }
-}
-
 fn agy_startup(app: &Application, session: &str, epoch: &str) -> Response {
     let supervisor = &app.supervisor;
     match supervisor
@@ -1619,70 +863,6 @@ fn compatibility_response(app: &Application, action: &str, body: serde_json::Val
     }
 }
 
-async fn api_compatibility_status(State(state): State<WebState>) -> Response {
-    compatibility_response(&state.app, "status", serde_json::Value::Null)
-}
-
-async fn api_compatibility_action(
-    State(state): State<WebState>,
-    AxumPath(action): AxumPath<String>,
-    Json(body): Json<serde_json::Value>,
-) -> Response {
-    if !matches!(action.as_str(), "import" | "refresh" | "settings") {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let permits = state.app.blocking_operations.clone();
-    admitted_blocking_work(permits, move || {
-        compatibility_response(&state.app, &action, body)
-    })
-    .await
-    .unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())
-}
-
-async fn api_agy_installation(State(state): State<WebState>, headers: HeaderMap) -> Response {
-    if let Err(response) = require_browser(&state, &headers) {
-        return response;
-    }
-    match admitted_blocking_work(state.app.blocking_operations.clone(), move || {
-        crate::providers::agy::inspect(&state.app.store.compatibility_bundles)
-    })
-    .await
-    {
-        Ok(installation) => Json(installation).into_response(),
-        Err(_) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error":"AGY inspection is unavailable. Try again."})),
-        )
-            .into_response(),
-    }
-}
-
-async fn api_model_catalog(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-    Query(query): Query<ModelCatalogQuery>,
-) -> Response {
-    if let Err(response) = require_browser(&state, &headers) {
-        return response;
-    }
-    if let Err(response) = query.validate() {
-        return response;
-    }
-    let permits = Arc::clone(&state.app.blocking_operations);
-    match admitted_blocking_work(permits, move || {
-        Json(crate::model_catalog::read(&query.provider)).into_response()
-    })
-    .await
-    {
-        Ok(response) => response,
-        Err(_) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error":"The model catalog could not be read. Try again."})),
-        )
-            .into_response(),
-    }
-}
-
 impl ModelCatalogQuery {
     fn validate(&self) -> Result<(), Response> {
         if !matches!(self.provider.as_str(), "codex" | "claude" | "agy") {
@@ -1696,66 +876,6 @@ impl ModelCatalogQuery {
     }
 }
 
-#[derive(Debug)]
-enum BlockingWorkError {
-    Admission,
-    Interrupted(tokio::task::JoinError),
-}
-
-impl std::fmt::Display for BlockingWorkError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Admission => formatter.write_str("blocking operation admission unavailable"),
-            Self::Interrupted(error) => {
-                write!(formatter, "blocking operation interrupted: {error}")
-            }
-        }
-    }
-}
-
-// The closure owns admission until the blocking work ends, even if its HTTP
-// caller disconnects or is cancelled while awaiting the result.
-async fn admitted_blocking_work<T: Send + 'static>(
-    permits: Arc<Semaphore>,
-    work: impl FnOnce() -> T + Send + 'static,
-) -> std::result::Result<T, BlockingWorkError> {
-    let permit = permits
-        .acquire_owned()
-        .await
-        .map_err(|_| BlockingWorkError::Admission)?;
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        work()
-    })
-    .await
-    .map_err(BlockingWorkError::Interrupted)
-}
-
-async fn api_role_preparations(
-    State(state): State<WebState>,
-    AxumPath(task_id): AxumPath<String>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(response) = require_browser(&state, &headers) {
-        return response;
-    }
-    let permits = Arc::clone(&state.app.blocking_operations);
-    match admitted_blocking_work(permits, move || read_role_preparations(&state.app, &task_id)).await
-    {
-        Ok(Ok(value)) => Json(value).into_response(),
-        Ok(Err(error)) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({"error":format!("{error:#}")})),
-        )
-            .into_response(),
-        Err(error) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error":format!("role preparation could not finish: {error:#}")})),
-        )
-            .into_response(),
-    }
-}
-
 fn read_role_preparations(app: &Application, task_id: &str) -> Result<Vec<serde_json::Value>> {
     let executable = std::env::current_exe().context("resolve current LLMRelay executable")?;
     crate::workflow::role_preparations(
@@ -1765,67 +885,6 @@ fn read_role_preparations(app: &Application, task_id: &str) -> Result<Vec<serde_
         &app.paths.role_socket,
         &executable,
     )
-}
-
-async fn api_guidance_reauthorization(
-    State(state): State<WebState>,
-    AxumPath(task_id): AxumPath<String>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(response) = require_browser(&state, &headers) {
-        return response;
-    }
-    let store = state.app.store.clone();
-    match tokio::task::spawn_blocking(move || {
-        crate::trip::guidance_reauthorization_preview(&store, &task_id)
-    })
-    .await
-    {
-        Ok(Ok(value)) => Json(value).into_response(),
-        Ok(Err(error)) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({"error":format!("{error:#}")})),
-        )
-            .into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error":format!("guidance preview read failed: {error}")})),
-        )
-            .into_response(),
-    }
-}
-
-async fn api_task_content(
-    State(state): State<WebState>,
-    AxumPath(task_id): AxumPath<String>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(response) = require_browser(&state, &headers) {
-        return response;
-    }
-    let store = state.app.store.clone();
-    match tokio::task::spawn_blocking(move || crate::workflow::task_content(&store, &task_id)).await
-    {
-        Ok(Ok(value)) => Json(value).into_response(),
-        Ok(Err(error)) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(serde_json::json!({"error":format!("{error:#}")})),
-        )
-            .into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error":format!("task content read failed: {error}")})),
-        )
-            .into_response(),
-    }
-}
-
-async fn api_command(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-    Json(command): Json<HumanCommand>,
-) -> Response {
-    api_command_with_executor(state, headers, command, execute_command).await
 }
 
 fn execute_command(app: &Application, command: &HumanCommand) -> Response {
@@ -1879,44 +938,6 @@ fn human_command_error_response(operation_id: &str, error: &anyhow::Error) -> Re
     )
 }
 
-async fn api_command_with_executor(
-    state: WebState,
-    headers: HeaderMap,
-    command: HumanCommand,
-    execute: impl FnOnce(&Application, &HumanCommand) -> Response + Send + 'static,
-) -> Response {
-    if let Err(response) = require_browser(&state, &headers) {
-        return response;
-    }
-    let task_knowledge_command = match command_features(&declared_features(&headers), &command) {
-        Ok(knowledge) => knowledge,
-        Err(response) => return response,
-    };
-    let permits = Arc::clone(&state.app.blocking_operations);
-    let operation_id = command.operation_id().to_owned();
-    match admitted_blocking_work(permits, move || execute(&state.app, &command)).await {
-        Ok(response) => response,
-        Err(error) => {
-            let outcome_unknown = matches!(error, BlockingWorkError::Interrupted(_));
-            if task_knowledge_command {
-                return knowledge_mutation_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    &operation_id,
-                    outcome_unknown,
-                );
-            }
-            let message = if outcome_unknown {
-                "The request outcome is unknown. Refresh and check before retrying."
-            } else {
-                "The request was not started because the service cannot accept more work."
-            };
-            (StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({"error":format!("{message} {error}"),"operation_id":operation_id,"outcome_unknown":outcome_unknown})),
-            ).into_response()
-        }
-    }
-}
-
 fn command_features(features: &[String], command: &HumanCommand) -> Result<bool, Response> {
     if matches!(
         command,
@@ -1928,7 +949,7 @@ fn command_features(features: &[String], command: &HumanCommand) -> Result<bool,
         return Err((
             StatusCode::CONFLICT,
             Json(serde_json::json!({
-                "error":"Reload the dashboard to stop this scheduled occurrence."
+                "error":"Update Taskdeck to stop this scheduled occurrence."
             })),
         )
             .into_response());
@@ -1943,7 +964,7 @@ fn command_features(features: &[String], command: &HumanCommand) -> Result<bool,
         return Err((
             StatusCode::CONFLICT,
             Json(serde_json::json!({
-                "error":"Reload the dashboard to review and authorize scheduled execution."
+                "error":"Update Taskdeck to review and authorize scheduled execution."
             })),
         )
             .into_response());
@@ -1960,7 +981,7 @@ fn command_features(features: &[String], command: &HumanCommand) -> Result<bool,
         return Err((
             StatusCode::CONFLICT,
             Json(serde_json::json!({
-                "error":"Reload the dashboard to prepare task knowledge.",
+                "error":"Update Taskdeck to prepare task knowledge.",
                 "operation_id":command.operation_id(),
                 "outcome_unknown":false
             })),
@@ -1974,7 +995,7 @@ fn command_features(features: &[String], command: &HumanCommand) -> Result<bool,
     {
         return Err((
             StatusCode::CONFLICT,
-            Json(serde_json::json!({"error":"Reload the dashboard to use Single agent recipes."})),
+            Json(serde_json::json!({"error":"Update Taskdeck to use Single agent recipes."})),
         )
             .into_response());
     }
@@ -1989,60 +1010,17 @@ fn command_features(features: &[String], command: &HumanCommand) -> Result<bool,
     {
         return Err((
             StatusCode::CONFLICT,
-            Json(serde_json::json!({"error":"Reload the dashboard to add comments."})),
+            Json(serde_json::json!({"error":"Update Taskdeck to add comments."})),
         )
             .into_response());
     }
     Ok(task_knowledge_command)
 }
 
-async fn api_diagnostics(State(state): State<WebState>, headers: HeaderMap) -> Response {
-    if let Err(response) = require_browser(&state, &headers) {
-        return response;
-    }
-    let permits = Arc::clone(&state.app.blocking_operations);
-    match admitted_blocking_work(permits, move || read_diagnostics(&state.app)).await {
-        Ok(Ok(response)) => response,
-        Ok(Err(error)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error":format!("{error:#}")})),
-        )
-            .into_response(),
-        Err(_) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error":"Diagnostics could not be read. Try again."})),
-        )
-            .into_response(),
-    }
-}
-
 fn read_diagnostics(app: &Application) -> Result<Response> {
     app.diagnostics
         .read_sanitized(500)
         .map(|events| Json(serde_json::json!({"events":events})).into_response())
-}
-
-async fn api_diagnostics_runtime_bindings(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(response) = require_browser(&state, &headers) {
-        return response;
-    }
-    let permits = Arc::clone(&state.app.blocking_operations);
-    match admitted_blocking_work(permits, move || runtime_bindings_bytes(&state.app)).await {
-        Ok(Ok(body)) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
-        Ok(Err(error)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error":format!("{error:#}")})),
-        )
-            .into_response(),
-        Err(_) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error":"Runtime bindings could not be read. Try again."})),
-        )
-            .into_response(),
-    }
 }
 
 fn runtime_bindings_bytes(app: &Application) -> Result<Vec<u8>> {
@@ -2064,11 +1042,6 @@ fn runtime_bindings_bytes(app: &Application) -> Result<Vec<u8>> {
     Ok(body)
 }
 
-fn require_knowledge(state: &WebState, headers: &HeaderMap) -> Result<(), Response> {
-    require_browser(state, headers)?;
-    require_knowledge_feature(&declared_features(headers))
-}
-
 fn require_knowledge_feature(features: &[String]) -> Result<(), Response> {
     if !features
         .iter()
@@ -2077,7 +1050,7 @@ fn require_knowledge_feature(features: &[String]) -> Result<(), Response> {
         return Err((
             StatusCode::CONFLICT,
             Json(serde_json::json!({
-                "error":"Reload the dashboard to use project knowledge.",
+                "error":"Update Taskdeck to use project knowledge.",
                 "outcome_unknown":false
             })),
         )
@@ -2150,20 +1123,6 @@ struct KnowledgeCommandResult<'a, T> {
     result: T,
 }
 
-async fn knowledge_body<T: serde::de::DeserializeOwned>(
-    state: &WebState,
-    request: Request,
-) -> Result<T, Response> {
-    if let Err(response) = require_knowledge(state, request.headers()) {
-        return Err(response);
-    }
-    let body = axum::body::to_bytes(request.into_body(), crate::knowledge::PREVIEW_REQUEST_BYTES).await
-        .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, Json(serde_json::json!({
-            "error":"Shorten the input or select fewer entries; knowledge requests allow at most 32 KiB."
-        }))).into_response())?;
-    parse_knowledge_body(&body)
-}
-
 fn parse_knowledge_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Response> {
     serde_json::from_slice(body).map_err(|_| {
         (
@@ -2197,49 +1156,25 @@ fn knowledge_mutation_error(
         .into_response()
 }
 
-async fn knowledge_work<T: Serialize>(
-    state: WebState,
-    limit: usize,
-    operation_id: Option<String>,
-    work: impl FnOnce(&Store) -> Result<T> + Send + 'static,
-) -> Response {
-    knowledge_response_work(state, limit, operation_id, move |store| {
-        let value = work(store).map_err(|error| (error, false))?;
-        serde_json::to_vec(&value).map_err(|error| (error.into(), true))
-    })
-    .await
-}
-
 type KnowledgeBytes = Result<Vec<u8>, (anyhow::Error, bool)>;
-
-async fn knowledge_response_work(
-    state: WebState,
-    limit: usize,
-    operation_id: Option<String>,
-    work: impl FnOnce(&Store) -> KnowledgeBytes + Send + 'static,
-) -> Response {
-    let permits = Arc::clone(&state.app.blocking_operations);
-    let result = admitted_blocking_work(permits, move || work(&state.app.store)).await;
-    knowledge_response(limit, operation_id.as_deref(), result)
-}
 
 fn knowledge_response(
     limit: usize,
     operation_id: Option<&str>,
-    result: Result<KnowledgeBytes, BlockingWorkError>,
+    result: KnowledgeBytes,
 ) -> Response {
     let result = match result {
-        Ok(Ok(bytes)) if bytes.len() > limit => Ok(Err((
+        Ok(bytes) if bytes.len() > limit => Err((
             anyhow!(
                 "The knowledge response is too large; narrow the search or open one exact revision"
             ),
             true,
-        ))),
+        )),
         result => result,
     };
     match (result, operation_id) {
-        (Ok(Ok(bytes)), _) => ([(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
-        (Ok(Err((error, after_work))), Some(id)) => {
+        (Ok(bytes), _) => ([(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
+        (Err((error, after_work)), Some(id)) => {
             // Validation and ownership errors precede commit. A failed commit or
             // unreadable receipt can leave the exact operation unconfirmed.
             let outcome_unknown = after_work || error.is::<serde_json::Error>()
@@ -2247,52 +1182,10 @@ fn knowledge_response(
                     if !matches!(sqlite, rusqlite::Error::QueryReturnedNoRows));
             knowledge_mutation_error(StatusCode::CONFLICT, id, outcome_unknown)
         }
-        (Ok(Err((error, _))), None) => (StatusCode::CONFLICT, Json(serde_json::json!({
+        (Err((error, _)), None) => (StatusCode::CONFLICT, Json(serde_json::json!({
             "error":format!("Review the project knowledge selection, refresh its preview and try again. {error:#}")
         }))).into_response(),
-        (Err(BlockingWorkError::Admission), Some(id)) => {
-            knowledge_mutation_error(StatusCode::SERVICE_UNAVAILABLE, id, false)
-        }
-        (Err(BlockingWorkError::Interrupted(_)), Some(id)) => {
-            knowledge_mutation_error(StatusCode::INTERNAL_SERVER_ERROR, id, true)
-        }
-        (Err(BlockingWorkError::Admission), None) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Refresh and try again when the service is available",
-        ).into_response(),
-        (Err(BlockingWorkError::Interrupted(_)), None) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error":"The knowledge read was interrupted. Refresh and try again."})),
-        ).into_response(),
     }
-}
-
-async fn api_knowledge_preview(State(state): State<WebState>, request: Request) -> Response {
-    let request =
-        match knowledge_body::<crate::domain::KnowledgePreviewRequest>(&state, request).await {
-            Ok(request) => request,
-            Err(response) => return response,
-        };
-    knowledge_work(
-        state,
-        crate::knowledge::PREVIEW_RESPONSE_BYTES,
-        None,
-        move |store| Ok(serde_json::to_value(store.knowledge_preview(&request)?)?),
-    )
-    .await
-}
-
-async fn api_knowledge_read(State(state): State<WebState>, request: Request) -> Response {
-    let request = match knowledge_body::<KnowledgeReadRequest>(&state, request).await {
-        Ok(request) => request,
-        Err(response) => return response,
-    };
-    let limit = knowledge_read_limit(&request.read);
-    knowledge_response_work(state, limit, None, move |store| {
-        knowledge_read_bytes(store, &request.project_id, request.read, limit)
-            .map_err(|error| (error, false))
-    })
-    .await
 }
 
 fn knowledge_read_limit(read: &KnowledgeRead) -> usize {
@@ -2373,20 +1266,6 @@ fn bounded_freshness(
     })
 }
 
-async fn api_knowledge_command(State(state): State<WebState>, request: Request) -> Response {
-    let request = match knowledge_body::<KnowledgeCommand>(&state, request).await {
-        Ok(request) => request,
-        Err(response) => return response,
-    };
-    knowledge_response_work(
-        state,
-        crate::knowledge::PREVIEW_RESPONSE_BYTES,
-        Some(request.operation_id().to_owned()),
-        move |store| request.execute(store),
-    )
-    .await
-}
-
 impl KnowledgeCommand {
     fn operation_id(&self) -> &str {
         match self {
@@ -2457,53 +1336,6 @@ impl KnowledgeCommand {
     }
 }
 
-async fn api_operation(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-    Json(operation): Json<WebOperation>,
-) -> Response {
-    if let Err(response) = require_browser(&state, &headers) {
-        return response;
-    }
-    if let Err(response) = operation_features(&declared_features(&headers), &operation, None) {
-        return response;
-    }
-    let checked_operation_id = operation.checked_operation_id().map(str::to_owned);
-    let permit = match Arc::clone(&state.app.blocking_operations)
-        .acquire_owned()
-        .await
-    {
-        Ok(permit) => permit,
-        Err(_) => {
-            if let Some(id) = checked_operation_id.as_deref() {
-                return checked_operation_error_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    id,
-                    false,
-                    false,
-                    "The request was not started. Try again after refreshing.",
-                );
-            }
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({"error":"blocking operation admission is unavailable"})),
-            )
-                .into_response();
-        }
-    };
-    let app = state.app.clone();
-    let worker_id = checked_operation_id.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let result = execute_operation(&app, &state.boot_id, operation, OperationSource::Browser);
-        web_operation_response(&app, worker_id.as_deref(), Ok(result))
-    })
-    .await;
-    result.unwrap_or_else(|error| {
-        web_operation_response(&state.app, checked_operation_id.as_deref(), Err(error))
-    })
-}
-
 fn require_feature(features: &[String], required: &str) -> Result<(), Response> {
     require_operation_feature(features, required, None)
 }
@@ -2546,11 +1378,18 @@ fn operation_features(
 }
 
 enum OperationSource {
+    #[cfg(test)]
     Browser,
     Desktop,
-    DesktopSession { expected_epoch: String },
-    DesktopCheck { expected_candidate_hash: String },
-    DesktopCheckpoint { expected_generation_id: String },
+    DesktopSession {
+        expected_epoch: String,
+    },
+    DesktopCheck {
+        expected_candidate_hash: String,
+    },
+    DesktopCheckpoint {
+        expected_generation_id: String,
+    },
 }
 
 fn execute_operation(
@@ -2575,6 +1414,7 @@ fn execute_operation(
         } => {
             app.supervisor.reconcile()?;
             match source {
+                #[cfg(test)]
                 OperationSource::Browser => app.reviews.freeze(&attempt_id, &snapshot_kind),
                 OperationSource::DesktopCheckpoint {
                     expected_generation_id,
@@ -2715,6 +1555,7 @@ fn execute_operation(
                     &check,
                     Some(&expected_candidate_hash),
                 ),
+                #[cfg(test)]
                 OperationSource::Browser => {
                     app.checks
                         .run_selected_browser(&operation_id, &attempt_id, &check)
@@ -3026,155 +1867,6 @@ fn checked_operation_error_response(
     (status, Json(body)).into_response()
 }
 
-fn require_browser(state: &WebState, headers: &HeaderMap) -> std::result::Result<(), Response> {
-    check_origin(state, headers, true)?;
-    if !has_browser_session(state, headers) {
-        let mut response = (StatusCode::UNAUTHORIZED, "browser session required").into_response();
-        response.headers_mut().insert(
-            SESSION_COOKIE_ID_HEADER,
-            state
-                .session_cookie_id_name
-                .parse()
-                .expect("generated session cookie name"),
-        );
-        return Err(response);
-    }
-    Ok(())
-}
-
-async fn api_protocol(State(state): State<WebState>, headers: HeaderMap) -> Response {
-    if let Err(response) = require_browser(&state, &headers) {
-        return response;
-    }
-    Json(protocol::Descriptor::new(
-        state.instance_id,
-        ClientKind::Browser,
-    ))
-    .into_response()
-}
-
-async fn guard_operational_protocol(
-    State(state): State<WebState>,
-    request: Request,
-    next: Next,
-) -> Response {
-    if let Err(response) = require_operational_protocol(&state, request.headers()) {
-        return response;
-    }
-    next.run(request).await
-}
-
-fn require_operational_protocol(
-    state: &WebState,
-    headers: &HeaderMap,
-) -> std::result::Result<(), Response> {
-    require_browser(state, headers)?;
-    let declarations = headers.get_all(protocol::HTTP_HEADER);
-    let mut values = declarations.iter();
-    let result = match (values.next(), values.next()) {
-        (None, _) => Err(protocol::ProtocolError::new("missing", None)),
-        (Some(_), Some(_)) => Err(protocol::ProtocolError::new("malformed", None)),
-        (Some(value), None) => {
-            protocol::parse_declaration(value.as_bytes(), ClientKind::Browser).map(|_| ())
-        }
-    };
-    if let Err(error) = result {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"error":error.guidance,"protocol_error":error})),
-        )
-            .into_response());
-    }
-    Ok(())
-}
-
-async fn not_found() -> impl IntoResponse {
-    (StatusCode::NOT_FOUND, "not found")
-}
-
-fn single_header(headers: &HeaderMap, name: HeaderName) -> std::result::Result<Option<&str>, ()> {
-    let all = headers.get_all(name);
-    let mut values = all.iter();
-    match (values.next(), values.next()) {
-        (None, _) => Ok(None),
-        (Some(value), None) => value.to_str().map(Some).map_err(|_| ()),
-        (Some(_), Some(_)) => Err(()),
-    }
-}
-
-fn check_origin(
-    state: &WebState,
-    headers: &HeaderMap,
-    check_fetch_site: bool,
-) -> std::result::Result<(), Response> {
-    let invalid = |name| (StatusCode::FORBIDDEN, name).into_response();
-    let host = single_header(headers, header::HOST)
-        .ok()
-        .flatten()
-        .filter(|host| state.allowed_hosts.iter().any(|allowed| allowed == host))
-        .ok_or_else(|| invalid("invalid Host header"))?;
-    let origin =
-        single_header(headers, header::ORIGIN).map_err(|_| invalid("invalid Origin header"))?;
-    let site = single_header(headers, HeaderName::from_static("sec-fetch-site"))
-        .map_err(|_| invalid("invalid Sec-Fetch-Site header"))?;
-    if let Some(origin) = origin {
-        if origin.strip_prefix("http://") != Some(host) {
-            return Err(invalid("invalid Origin header"));
-        }
-    } else if check_fetch_site && !matches!(site, None | Some("same-origin" | "none")) {
-        return Err(invalid("cross-site request rejected"));
-    }
-    Ok(())
-}
-
-fn has_browser_session(state: &WebState, headers: &HeaderMap) -> bool {
-    let (Some(cookie), Ok(Some(api_token))) = (
-        instance_session_cookie(&state.session_cookie, headers),
-        single_header(headers, HeaderName::from_static(SESSION_HEADER)),
-    ) else {
-        return false;
-    };
-    if api_token.len() != 64 || !api_token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return false;
-    }
-    let presented = BrowserSession::new(cookie, api_token);
-    state.browser_sessions.lock().is_ok_and(|sessions| {
-        let matched = sessions.iter().fold(Choice::from(0), |matched, session| {
-            matched | session.matches(&presented)
-        });
-        bool::from(matched)
-    })
-}
-
-/// The one value of this instance's cookie. An unreadable Cookie header or a
-/// repeated or malformed instance cookie authenticates nothing, because the
-/// browser's choice among them cannot be known.
-fn instance_session_cookie<'a>(name: &str, headers: &'a HeaderMap) -> Option<&'a str> {
-    let mut found = None;
-    for header in headers.get_all(header::COOKIE) {
-        for pair in header.to_str().ok()?.split(';') {
-            let Some((cookie, value)) = pair.trim().split_once('=') else {
-                continue;
-            };
-            if cookie != name {
-                continue;
-            }
-            if found.is_some() || !is_cookie_value(value) {
-                return None;
-            }
-            found = Some(value);
-        }
-    }
-    found
-}
-
-/// RFC 6265 cookie-octets without quoting, within a fixed bound.
-fn is_cookie_value(value: &str) -> bool {
-    let cookie_octet =
-        |byte: u8| matches!(byte, 0x21 | 0x23..=0x2b | 0x2d..=0x3a | 0x3c..=0x5b | 0x5d..=0x7e);
-    (1..=MAX_SESSION_COOKIE_VALUE_BYTES).contains(&value.len()) && value.bytes().all(cookie_octet)
-}
-
 fn append_startup_event(paths: &InstancePaths, record: &InstanceRecord) -> Result<()> {
     use std::io::Write;
     let path = paths.logs.join("agenticjira.jsonl");
@@ -3189,10 +1881,14 @@ fn append_startup_event(paths: &InstancePaths, record: &InstanceRecord) -> Resul
     file.flush()?;
     Ok(())
 }
+#[derive(serde::Deserialize)]
+struct ActivityQuery {
+    cursor: Option<String>,
+}
 
 #[cfg(test)]
 pub(crate) mod web_operation_tests {
-    use super::*;
+    include!("server/operation_test_support.rs");
     use crate::config::InstancePaths;
     use crate::domain::{AttachmentBinding, ProcessIdentity};
     use crate::store::Store;
@@ -3476,7 +2172,7 @@ pub(crate) mod web_operation_tests {
             every_hours: Some(1),
             directory: Some(paths.root.join("backups")),
         };
-        let error = serve(paths.clone(), 0, false, options).await.unwrap_err();
+        let error = serve(paths.clone(), options).await.unwrap_err();
         assert!(error.to_string().contains("overlap"));
         assert!(!paths.root.exists());
     }
@@ -3728,7 +2424,7 @@ pub(crate) mod web_operation_tests {
     fn browser_state(app: Application) -> (WebState, HeaderMap, watch::Sender<bool>) {
         let browser_secret = "server-boundary-browser-session";
         let api_token = "ab".repeat(32);
-        let (shutdown_tx, shutdown) = watch::channel(false);
+        let (shutdown_tx, _) = watch::channel(false);
         let (session_cookie, session_cookie_id_name) =
             browser_session_cookie_names(&app.paths.root);
         let state = WebState {
@@ -3742,8 +2438,6 @@ pub(crate) mod web_operation_tests {
                 browser_secret,
                 &api_token,
             )]))),
-            shutdown,
-            state_waiters: Arc::new(Semaphore::new(MAX_STATE_WAITERS)),
         };
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -3766,35 +2460,6 @@ pub(crate) mod web_operation_tests {
         .await
         .unwrap();
         serde_json::from_slice(&bytes).unwrap()
-    }
-
-    #[test]
-    fn embedded_pages_disallow_forms_and_pin_the_foundation_script() {
-        use base64::Engine;
-
-        let dashboard = embedded_response("/");
-        let foundation = embedded_asset_response(FOUNDATION_HTML, "text/html; charset=utf-8");
-        for response in [&dashboard, &foundation] {
-            assert_eq!(response.status(), StatusCode::OK);
-            let policy = response.headers()[header::CONTENT_SECURITY_POLICY]
-                .to_str()
-                .unwrap();
-            assert!(policy
-                .split(';')
-                .any(|directive| directive.trim() == "form-action 'none'"));
-        }
-
-        let html = std::str::from_utf8(FOUNDATION_HTML).unwrap();
-        let (_, script_and_tail) = html.split_once("<script>").unwrap();
-        let (script, _) = script_and_tail.split_once("</script>").unwrap();
-        let digest = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(script));
-        let script_policy = format!("script-src 'self' 'sha256-{digest}'");
-        let policy = foundation.headers()[header::CONTENT_SECURITY_POLICY]
-            .to_str()
-            .unwrap();
-        assert!(policy
-            .split(';')
-            .any(|directive| directive.trim() == script_policy));
     }
 
     fn fixture_launch(root: &std::path::Path) -> crate::domain::LaunchConfig {
@@ -5134,6 +3799,7 @@ updated: 2026-01-01T00:00:00Z
                 operation_id: "relink-observation-repository".into(),
                 project_id: project.clone(),
                 path: relinked,
+                expected_head: None,
                 expected_version: 1,
             },
         )
@@ -5562,673 +4228,6 @@ updated: 2026-01-01T00:00:00Z
         assert_eq!(response.status(), StatusCode::CONFLICT);
         assert_eq!(snapshot(), before);
         let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[tokio::test]
-    async fn operational_protocol_guard_is_auth_first_and_descriptor_is_authenticated() {
-        let (root, app, _, _) = server_test_application();
-        let (state, mut headers, _) = browser_state(app);
-        let valid = r#"{"generation":1,"client_kind":"browser","required_features":["http_operational_v1"]}"#;
-        let mut unauthenticated = headers.clone();
-        unauthenticated.remove(header::COOKIE);
-        assert_eq!(
-            require_operational_protocol(&state, &unauthenticated)
-                .unwrap_err()
-                .status(),
-            StatusCode::UNAUTHORIZED
-        );
-        assert_eq!(
-            api_protocol(State(state.clone()), unauthenticated.clone())
-                .await
-                .status(),
-            StatusCode::UNAUTHORIZED
-        );
-        let descriptor = api_protocol(State(state.clone()), headers.clone()).await;
-        assert_eq!(descriptor.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(descriptor.into_body(), 4096)
-            .await
-            .unwrap();
-        let descriptor: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(descriptor["instance_id"], state.instance_id);
-        assert!(descriptor.get("boot_id").is_none());
-        let refused = require_operational_protocol(&state, &headers).unwrap_err();
-        assert_eq!(refused.status(), StatusCode::CONFLICT);
-        let bytes = axum::body::to_bytes(refused.into_body(), 4096)
-            .await
-            .unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["protocol_error"]
-                ["reason"],
-            "missing"
-        );
-        for (declaration, reason) in [
-            (
-                r#"{"generation":0,"client_kind":"browser","required_features":[]}"#,
-                "incompatible_generation",
-            ),
-            (
-                r#"{"generation":2,"client_kind":"browser","required_features":[]}"#,
-                "incompatible_generation",
-            ),
-            (
-                r#"{"generation":1,"client_kind":"browser","required_features":["provider_support"]}"#,
-                "missing_required_feature",
-            ),
-            (
-                r#"{"generation":1,"client_kind":"human_cli","required_features":[]}"#,
-                "wrong_client_kind",
-            ),
-            (
-                r#"{"generation":1,"client_kind":"browser","required_features":[],"extra":true}"#,
-                "malformed",
-            ),
-        ] {
-            headers.insert(
-                protocol::HTTP_HEADER,
-                HeaderValue::from_str(declaration).unwrap(),
-            );
-            let refused = require_operational_protocol(&state, &headers).unwrap_err();
-            let bytes = axum::body::to_bytes(refused.into_body(), 4096)
-                .await
-                .unwrap();
-            assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["protocol_error"]
-                    ["reason"],
-                reason
-            );
-        }
-        headers.insert(protocol::HTTP_HEADER, HeaderValue::from_str(valid).unwrap());
-        assert!(require_operational_protocol(&state, &headers).is_ok());
-        headers.append(protocol::HTTP_HEADER, HeaderValue::from_str(valid).unwrap());
-        assert_eq!(
-            require_operational_protocol(&state, &headers)
-                .unwrap_err()
-                .status(),
-            StatusCode::CONFLICT
-        );
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[tokio::test]
-    async fn every_operational_route_rejects_before_body_or_query_extraction() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let (root, app, target, other) = server_test_application();
-        let hold_id = uuid::Uuid::new_v4().to_string();
-        let hook_id = uuid::Uuid::new_v4().to_string();
-        // Synthetic exited rows exercise HTTP recovery, not real-process stop evidence.
-        {
-            let connection = app.store.lock().unwrap();
-            let exit = serde_json::json!({"success":true,"process_group_quiescent":true,"source":"synthetic_http_fixture"}).to_string();
-            for binding in [&target, &other] {
-                connection
-                    .execute(
-                        "UPDATE sessions SET status='exited',readiness_state='busy',exit_json=?1 WHERE id=?2",
-                        params![exit, binding.session_id],
-                    )
-                    .unwrap();
-                connection
-                    .execute(
-                        "UPDATE role_generations SET status='exited' WHERE id=?1",
-                        params![binding.role_generation_id],
-                    )
-                    .unwrap();
-            }
-            connection
-                .execute(
-                    "INSERT INTO hook_events(id,session_id,role_generation_id,provider,event_name,payload_json,
-                   peer_pid,peer_process_group_id,peer_start_marker,provenance_state,received_at)
-                 VALUES(?1,?2,?3,'codex','StopFailure','{}',?4,?5,?6,
-                   'managed_process_group_untrusted_payload','2026-01-01T00:00:00Z')",
-                    params![
-                        hook_id,
-                        target.session_id,
-                        target.role_generation_id,
-                        target.process.pid,
-                        target.process.process_group_id,
-                        target.process.native_start_marker,
-                    ],
-                )
-                .unwrap();
-            connection
-                .execute(
-                    "INSERT INTO provider_failure_holds(id,attempt_id,role_generation_id,session_id,transcript_epoch,
-                   failure_hook_event_id,failure_kind,attribution,created_at,state)
-                 VALUES(?1,'attempt',?2,?3,?4,?5,'billing_error','startup_invocation','2026-01-01T00:00:00Z','active')",
-                    params![
-                        hold_id,
-                        target.role_generation_id,
-                        target.session_id,
-                        target.transcript_epoch,
-                        hook_id,
-                    ],
-                )
-                .unwrap();
-        }
-        let inventory = |app: &Application| -> String {
-            app.store
-                .lock()
-                .unwrap()
-                .query_row(
-                    "SELECT json_array((SELECT COUNT(*) FROM sessions),(SELECT COUNT(*) FROM role_generations),
-                   (SELECT COUNT(*) FROM launch_permits),(SELECT COUNT(*) FROM resume_invocations),
-                   (SELECT COALESCE(SUM(resume_count),0) FROM sessions),(SELECT COUNT(*) FROM guidance_messages),
-                   (SELECT COUNT(*) FROM guidance_messages WHERE state='queued'),(SELECT COUNT(*) FROM role_results),
-                   (SELECT COUNT(*) FROM snapshots),(SELECT COUNT(*) FROM controls))",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap()
-        };
-        let preserved = inventory(&app);
-        let version: i64 = app
-            .store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT version FROM tasks WHERE id=?1",
-                params!["task"],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let (state, headers, _shutdown) = browser_state(app.clone());
-        let cookie = headers[header::COOKIE].to_str().unwrap().to_owned();
-        let session_header = headers[SESSION_HEADER].to_str().unwrap().to_owned();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server =
-            tokio::spawn(async move { axum::serve(listener, web_router(state)).await.unwrap() });
-        let checked_app = app.clone();
-        // Assertion panics must not skip joining the listener and deleting its fixture.
-        let checks = tokio::spawn(async move {
-            let request = |method: &str, path: &str, declaration: &str, body: &str, cookie: &str| {
-                let request = format!(
-                    "{method} {path} HTTP/1.1\r\nHost: server-boundary.test\r\nCookie: {cookie}\r\nX-LLMRelay-Session: {session_header}\r\n{declaration}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
-                );
-                async move {
-                    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
-                    stream.write_all(request.as_bytes()).await.unwrap();
-                    let mut response = Vec::new();
-                    stream.read_to_end(&mut response).await.unwrap();
-                    String::from_utf8(response).unwrap()
-                }
-            };
-            let exchange = |method: &str, path: &str, declaration: &str, body: &str| {
-                let response = request(method, path, declaration, body, &cookie);
-                async move {
-                    let text = response.await;
-                    let body: serde_json::Value =
-                        serde_json::from_str(text.split_once("\r\n\r\n").unwrap().1).unwrap();
-                    (text, body)
-                }
-            };
-            for (method, path) in [
-                ("GET", "/api/health"),
-                ("GET", "/api/state"),
-                ("GET", "/api/state/wait?revision=invalid"),
-                ("GET", "/api/restart-preview"),
-                ("GET", "/api/model-catalog?provider=invalid"),
-                ("GET", "/api/compatibility"),
-                ("POST", "/api/compatibility/refresh"),
-                ("POST", "/api/compatibility/import"),
-                ("POST", "/api/compatibility/settings"),
-                ("GET", "/api/providers/agy/installation"),
-                ("GET", "/api/providers/agy/sessions/fixture/epoch/startup"),
-                ("GET", "/api/tasks/fixture/role-preparations"),
-                ("GET", "/api/tasks/fixture/guidance-reauthorization"),
-                ("GET", "/api/diagnostics"),
-                ("GET", "/api/diagnostics/runtime-bindings"),
-                ("POST", "/api/command"),
-                ("POST", "/api/operation"),
-            ] {
-                let (text, _) = exchange(method, path, "", "{").await;
-                assert!(text.starts_with("HTTP/1.1 409"), "{path}: {text}");
-                assert!(text.contains("\"reason\":\"missing\""), "{path}: {text}");
-            }
-            let declaration = format!(
-                "{}: {}\r\n",
-                protocol::HTTP_HEADER,
-                serde_json::json!({"generation":1,"client_kind":"browser","required_features":["http_operational_v1"]}),
-            );
-            let (text,status)=exchange("GET","/api/compatibility",&declaration,"").await;
-            assert!(text.starts_with("HTTP/1.1 200"),"{text}");
-            assert_eq!(status["automatic"],false);
-            assert!(status["sequence"].is_null());
-            let (text,_)=exchange("POST","/api/compatibility/import",&declaration,r#"{"envelope":"{}"}"#).await;
-            assert!(text.starts_with("HTTP/1.1 422"),"{text}");
-            let (text,_)=exchange("POST","/api/compatibility/refresh",&declaration,r#"{"url":"https://example.org"}"#).await;
-            assert!(text.starts_with("HTTP/1.1 422"),"{text}");
-            let (text,preferences)=exchange("POST","/api/compatibility/settings",&declaration,r#"{"automatic":true}"#).await;
-            assert!(text.starts_with("HTTP/1.1 200"),"{text}");
-            assert_eq!(preferences["automatic"],true);
-            assert!(preferences["sequence"].is_null());
-            let path = "/api/diagnostics/runtime-bindings";
-            let text = request("GET", path, "", "", "").await;
-            assert!(text.starts_with("HTTP/1.1 401"), "{text}");
-            let text = request("GET", path, &declaration, "", "").await;
-            assert!(text.starts_with("HTTP/1.1 401"), "{text}");
-            let (text, bindings) = exchange("GET", path, &declaration, "").await;
-            assert!(text.starts_with("HTTP/1.1 200"), "{text}");
-            assert_eq!(bindings, serde_json::json!({"bindings":[]}));
-            let (text, before) = exchange("GET", "/api/state", &declaration, "").await;
-            assert!(text.starts_with("HTTP/1.1 200"), "{text}");
-            let session = before["active_sessions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|session| session["id"] == target.session_id)
-                .unwrap();
-            assert_eq!(session["status"], "exited");
-            assert_eq!(session["readiness"], "busy");
-            assert_eq!(session["provider_failure_holds"][0]["id"], hold_id);
-            let attention_id = format!("provider_failure_hold:{hold_id}");
-            assert!(before["attention"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|item| item["id"] == attention_id));
-            let operation_id = uuid::Uuid::new_v4().to_string();
-            let mut release = serde_json::json!({"kind":"release_provider_failure_hold","operation_id":operation_id,
-                "task_id":"task","attempt_id":"attempt","session_id":target.session_id,"hold_id":hold_id,"expected_task_version":version});
-            let stale_id = uuid::Uuid::new_v4().to_string();
-            let mut stale = release.clone();
-            stale["operation_id"] = serde_json::json!(stale_id);
-            stale["expected_task_version"] = serde_json::json!(version - 1);
-            let (text, refused) =
-                exchange("POST", "/api/command", &declaration, &stale.to_string()).await;
-            assert!(text.starts_with("HTTP/1.1 409"), "{text}");
-            assert_eq!(refused["operation_id"], stale_id);
-            assert_eq!(refused["error"], "task version is stale");
-            assert!(refused.get("protocol_error").is_none());
-            let (text, unchanged) = exchange("GET", "/api/state", &declaration, "").await;
-            assert!(text.starts_with("HTTP/1.1 200"), "{text}");
-            assert_eq!(unchanged["tasks"][0]["version"], version);
-            assert_eq!(unchanged["active_sessions"], before["active_sessions"]);
-            assert_eq!(inventory(&checked_app), preserved);
-            let receipt_count = |id: &str| -> i64 {
-                checked_app.store.lock().unwrap()
-                    .query_row(
-                        "SELECT COUNT(*) FROM operation_receipts WHERE operation_id=?1 AND actor_key='human_control' AND operation_kind='human_command'",
-                        params![id],
-                        |row| row.get(0),
-                    )
-                    .unwrap()
-            };
-            assert_eq!(receipt_count(&stale_id), 0);
-            let stored_request = release.to_string();
-            let (text, released) =
-                exchange("POST", "/api/command", &declaration, &stored_request).await;
-            assert!(text.starts_with("HTTP/1.1 200"), "{text}");
-            assert_eq!(released["result"]["operation_id"], operation_id);
-            assert_eq!(released["result"]["entity_kind"], "provider_failure_hold");
-            assert_eq!(released["result"]["entity_id"], hold_id);
-            assert_eq!(released["result"]["state"], "released");
-            assert_eq!(released["result"]["version"], version + 1);
-            let (text, after) = exchange("GET", "/api/state", &declaration, "").await;
-            assert!(text.starts_with("HTTP/1.1 200"), "{text}");
-            let mut preserved_sessions = before["active_sessions"].clone();
-            preserved_sessions
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .find(|session| session["id"] == target.session_id)
-                .unwrap()["provider_failure_holds"] = serde_json::json!([]);
-            assert_eq!(after["active_sessions"], preserved_sessions);
-            assert!(!after["attention"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|item| item["id"] == attention_id));
-            assert_eq!(after["tasks"][0]["version"], version + 1);
-            assert_eq!(after["guidance"], before["guidance"]);
-            assert_eq!(
-                after["tasks"][0]["snapshots"],
-                before["tasks"][0]["snapshots"]
-            );
-            assert_eq!(inventory(&checked_app), preserved);
-            let (text, replayed) =
-                exchange("POST", "/api/command", &declaration, &stored_request).await;
-            assert!(text.starts_with("HTTP/1.1 200"), "{text}");
-            assert_eq!(replayed, released);
-            assert_eq!(receipt_count(&operation_id), 1);
-            release["expected_task_version"] = serde_json::json!(version + 1);
-            let (text, conflict) =
-                exchange("POST", "/api/command", &declaration, &release.to_string()).await;
-            assert!(text.starts_with("HTTP/1.1 409"), "{text}");
-            assert_eq!(conflict["operation_id"], operation_id);
-            assert_eq!(
-                conflict["error"],
-                "operation ID was already used with different input"
-            );
-            assert!(conflict.get("protocol_error").is_none());
-            let (text, final_state) = exchange("GET", "/api/state", &declaration, "").await;
-            assert!(text.starts_with("HTTP/1.1 200"), "{text}");
-            for field in ["active_sessions", "guidance", "tasks"] {
-                assert_eq!(final_state[field], after[field], "{field}");
-            }
-            assert_eq!(receipt_count(&operation_id), 1);
-            assert_eq!(receipt_count(&stale_id), 0);
-            assert_eq!(inventory(&checked_app), preserved);
-        })
-        .await;
-        server.abort();
-        let _ = server.await;
-        drop((headers, _shutdown, app));
-        std::fs::remove_dir_all(root).unwrap();
-        checks.unwrap();
-    }
-
-    #[tokio::test]
-    async fn browser_sessions_authenticate_only_their_issued_pair() {
-        let (first_root, first_app, _, _) = server_test_application();
-        let (second_root, second_app, _, _) = server_test_application();
-        let (first, mut anonymous, _) = browser_state(first_app);
-        let (second, _, _) = browser_state(second_app);
-        anonymous.remove(header::COOKIE);
-        anonymous.remove(SESSION_HEADER);
-        assert_ne!(first.session_cookie, second.session_cookie);
-        assert_ne!(first.session_cookie_id_name, second.session_cookie_id_name);
-        for state in [&first, &second] {
-            let prefix = state
-                .session_cookie
-                .strip_prefix("llmrelay_session_")
-                .unwrap();
-            assert_eq!(prefix.len(), 20);
-            assert_eq!(
-                state.session_cookie_id_name,
-                format!("llmrelay_sid_{prefix}")
-            );
-        }
-        let bootstrap = |state: WebState| {
-            let anonymous = anonymous.clone();
-            async move {
-                let token = state.app.bootstrap.issue().unwrap();
-                let response =
-                    bootstrap_session(State(state), anonymous, Json(BootstrapRequest { token }))
-                        .await;
-                assert_eq!(response.status(), StatusCode::OK);
-                let cookie = response
-                    .headers()
-                    .get_all(header::SET_COOKIE)
-                    .iter()
-                    .find_map(|header| {
-                        let value = header.to_str().ok()?;
-                        value.starts_with("llmrelay_session_").then_some(value)
-                    })
-                    .unwrap()
-                    .to_owned();
-                let data = knowledge_response_json(response).await;
-                assert_eq!(data["authenticated"], true);
-                let api_token = data["api_token"].as_str().unwrap();
-                assert_eq!(api_token.len(), 64);
-                assert!(api_token.bytes().all(|byte| byte.is_ascii_hexdigit()));
-                (cookie, api_token.to_owned())
-            }
-        };
-        let (first_set, first_token) = bootstrap(first.clone()).await;
-        let (second_set, second_token) = bootstrap(second.clone()).await;
-        let (fresh_set, fresh_token) = bootstrap(first.clone()).await;
-        let (fresh_cookie, _) = fresh_set.split_once("; ").unwrap();
-        let (first_cookie, attributes) = first_set.split_once("; ").unwrap();
-        assert_eq!(attributes, "HttpOnly; SameSite=Strict; Path=/");
-        let (name, secret) = first_cookie.split_once('=').unwrap();
-        assert_eq!(name, first.session_cookie);
-        let (second_cookie, _) = second_set.split_once("; ").unwrap();
-        assert!(second_cookie.starts_with(&format!("{}=", second.session_cookie)));
-        let presenting = |cookies: &[String], token: &str| {
-            let mut headers = anonymous.clone();
-            headers.insert(SESSION_HEADER, HeaderValue::from_str(token).unwrap());
-            for cookie in cookies {
-                headers.append(header::COOKIE, HeaderValue::from_str(cookie).unwrap());
-            }
-            headers
-        };
-        let both = [first_cookie.to_owned(), second_cookie.to_owned()];
-        assert!(has_browser_session(
-            &first,
-            &presenting(&both, &first_token)
-        ));
-        assert!(has_browser_session(
-            &second,
-            &presenting(&both, &second_token)
-        ));
-        assert!(!has_browser_session(
-            &second,
-            &presenting(&both, &first_token)
-        ));
-        assert!(!has_browser_session(
-            &first,
-            &presenting(&both, &fresh_token)
-        ));
-        assert!(has_browser_session(
-            &first,
-            &presenting(&[fresh_cookie.to_owned()], &fresh_token)
-        ));
-        for refused in [
-            vec![first_cookie.to_owned()],
-            vec![format!("{}={secret}", second.session_cookie)],
-            vec![format!("llmrelay_session={secret}")],
-        ] {
-            assert!(!has_browser_session(
-                &second,
-                &presenting(&refused, &second_token)
-            ));
-        }
-        for refused in [
-            vec![format!("{first_cookie}; {first_cookie}")],
-            vec![first_cookie.to_owned(), first_cookie.to_owned()],
-            vec![format!("{first_cookie}; {name}=other")],
-            vec![format!("{name}=")],
-            vec![format!("{name}=\"{secret}\"")],
-            vec![format!(
-                "{name}={}",
-                "a".repeat(MAX_SESSION_COOKIE_VALUE_BYTES + 1)
-            )],
-        ] {
-            assert!(
-                !has_browser_session(&first, &presenting(&refused, &first_token)),
-                "{refused:?}"
-            );
-        }
-        let mut unreadable = presenting(&[first_cookie.to_owned()], &first_token);
-        unreadable.append(
-            header::COOKIE,
-            HeaderValue::from_bytes(b"theme=\xff").unwrap(),
-        );
-        assert!(!has_browser_session(&first, &unreadable));
-        let _ = std::fs::remove_dir_all(first_root);
-        let _ = std::fs::remove_dir_all(second_root);
-    }
-
-    #[tokio::test]
-    async fn api_router_requires_session_pairs_and_sets_security_headers() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        async fn exchange(
-            address: SocketAddr,
-            method: &str,
-            path: &str,
-            headers: &[u8],
-            body: &str,
-        ) -> String {
-            let mut request = format!("{method} {path} HTTP/1.1\r\n").into_bytes();
-            request.extend_from_slice(headers);
-            request.extend_from_slice(
-                format!(
-                    "Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                )
-                .as_bytes(),
-            );
-            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
-            stream.write_all(&request).await.unwrap();
-            let mut response = Vec::new();
-            stream.read_to_end(&mut response).await.unwrap();
-            String::from_utf8(response).unwrap()
-        }
-
-        fn assert_response(response: &str, status: u16) {
-            let headers = response
-                .split_once("\r\n\r\n")
-                .unwrap()
-                .0
-                .to_ascii_lowercase();
-            assert!(
-                headers.starts_with(&format!("http/1.1 {status} ")),
-                "{response}"
-            );
-            for header in [
-                "\r\ncache-control: no-store",
-                "\r\nx-content-type-options: nosniff",
-                "\r\nreferrer-policy: no-referrer",
-            ] {
-                assert!(headers.contains(header), "{response}");
-            }
-        }
-
-        fn advertised_cookie_name(response: &str) -> Option<&str> {
-            response.split_once("\r\n\r\n")?.0.lines().find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case(SESSION_COOKIE_ID_HEADER)
-                    .then_some(value.trim())
-            })
-        }
-
-        let (root, app, _, _) = server_test_application();
-        let (mut state, _, _shutdown) = browser_state(app.clone());
-        state.allowed_hosts = vec!["localhost:1234".into(), "127.0.0.1:1234".into()];
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server =
-            tokio::spawn(async move { axum::serve(listener, web_router(state)).await.unwrap() });
-        let checks = tokio::spawn(async move {
-            let host = b"Host: localhost:1234\r\n";
-            let token = app.bootstrap.issue().unwrap();
-            let body = serde_json::json!({"token":token}).to_string();
-            let oversized = format!("{body}{}", " ".repeat(4 * 1024));
-            assert_response(
-                &exchange(address, "POST", "/api/bootstrap", host, &oversized).await,
-                413,
-            );
-            let response = exchange(address, "POST", "/api/bootstrap", host, &body).await;
-            assert_response(&response, 200);
-            let (headers, body) = response.split_once("\r\n\r\n").unwrap();
-            let cookies: Vec<_> = headers
-                .lines()
-                .filter_map(|line| line.strip_prefix("set-cookie: "))
-                .collect();
-            assert_eq!(cookies.len(), 2);
-            let cookie = cookies
-                .iter()
-                .find(|cookie| cookie.starts_with("llmrelay_session_"))
-                .unwrap()
-                .strip_suffix("; HttpOnly; SameSite=Strict; Path=/")
-                .unwrap();
-            let (cookie_name, _) = cookie.split_once('=').unwrap();
-            let prefix = cookie_name.strip_prefix("llmrelay_session_").unwrap();
-            let body: serde_json::Value = serde_json::from_str(body).unwrap();
-            assert_eq!(body["authenticated"], true);
-            let tag_name = body["session_cookie_id_name"].as_str().unwrap();
-            assert_eq!(tag_name, format!("llmrelay_sid_{prefix}"));
-            let session_id = body["session_id"].as_str().unwrap();
-            assert_eq!(session_id.len(), 32);
-            assert!(session_id
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
-            let tag_cookie = format!("{tag_name}={session_id}");
-            let tag_header = format!("{tag_cookie}; SameSite=Strict; Path=/");
-            assert!(cookies.contains(&tag_header.as_str()));
-            let api_token = body["api_token"].as_str().unwrap();
-            let declaration = serde_json::json!({
-                "generation":1,"client_kind":"browser","required_features":["http_operational_v1"]
-            });
-            let base = format!(
-                "Host: localhost:1234\r\nCookie: theme=dark\r\nCookie: {tag_cookie}; {cookie}\r\nX-LLMRelay-Protocol: {declaration}\r\n"
-            );
-            let tag_only = format!(
-                "Host: localhost:1234\r\nCookie: {tag_cookie}\r\nX-LLMRelay-Session: {api_token}\r\nX-LLMRelay-Protocol: {declaration}\r\n"
-            );
-            let paired = format!("{base}X-LLMRelay-Session: {api_token}\r\n");
-            let next_bootstrap = serde_json::json!({"token":app.bootstrap.issue().unwrap()});
-            let next_response = exchange(
-                address,
-                "POST",
-                "/api/bootstrap",
-                host,
-                &next_bootstrap.to_string(),
-            )
-            .await;
-            assert_response(&next_response, 200);
-            let next_body: serde_json::Value =
-                serde_json::from_str(next_response.split_once("\r\n\r\n").unwrap().1).unwrap();
-            let next_tag = next_body["session_id"].as_str().unwrap();
-            assert_ne!(next_tag, session_id);
-            assert_eq!(next_body["session_cookie_id_name"], tag_name);
-            let next_token = next_body["api_token"].as_str().unwrap();
-            let mismatched = format!("{base}X-LLMRelay-Session: {next_token}\r\n");
-            for path in ["/api/protocol", "/api/health", "/api/state"] {
-                for headers in [&base, &mismatched, &tag_only] {
-                    let response = exchange(address, "GET", path, headers.as_bytes(), "").await;
-                    assert_response(&response, 401);
-                    assert_eq!(advertised_cookie_name(&response), Some(tag_name));
-                }
-                assert_response(
-                    &exchange(address, "GET", path, paired.as_bytes(), "").await,
-                    200,
-                );
-            }
-            let different_tag =
-                paired.replace(tag_cookie.as_str(), &format!("{tag_name}={next_tag}"));
-            assert_response(
-                &exchange(address, "GET", "/api/health", different_tag.as_bytes(), "").await,
-                200,
-            );
-            let exact_origin = format!("{paired}Origin: http://localhost:1234\r\n");
-            assert_response(
-                &exchange(address, "GET", "/api/health", exact_origin.as_bytes(), "").await,
-                200,
-            );
-            for origin in [
-                "https://localhost:1234",
-                "http://127.0.0.1:1234",
-                "http://localhost:1235",
-            ] {
-                let headers = format!("{base}Origin: {origin}\r\n");
-                let response =
-                    exchange(address, "GET", "/api/health", headers.as_bytes(), "").await;
-                assert_response(&response, 403);
-                assert_eq!(advertised_cookie_name(&response), None);
-            }
-            let bad_host = b"Host: unrecognized.test:1234\r\n";
-            let response = exchange(address, "GET", "/api/health", bad_host, "").await;
-            assert_response(&response, 403);
-            assert_eq!(advertised_cookie_name(&response), None);
-            for malformed in [
-                &b"Host: localhost:1234\r\n"[..],
-                b"Host: \xff\r\n",
-                b"Origin: \xff\r\n",
-                b"Origin: http://localhost:1234\r\nOrigin: http://localhost:1234\r\n",
-                b"Sec-Fetch-Site: \xff\r\n",
-                b"Sec-Fetch-Site: same-origin\r\nSec-Fetch-Site: same-origin\r\n",
-            ] {
-                let mut headers = paired.as_bytes().to_vec();
-                if malformed == b"Host: \xff\r\n" {
-                    headers.drain(..host.len());
-                }
-                headers.extend_from_slice(malformed);
-                let response = exchange(address, "GET", "/api/health", &headers, "").await;
-                assert!(
-                    response.starts_with("HTTP/1.1 403") || response.starts_with("HTTP/1.1 400"),
-                    "{response}"
-                );
-                assert_eq!(advertised_cookie_name(&response), None);
-            }
-        });
-        let result = checks.await;
-        server.abort();
-        let _ = server.await;
-        let _ = std::fs::remove_dir_all(root);
-        result.unwrap();
     }
 
     async fn invoke_operation(
@@ -7449,43 +5448,6 @@ updated: 2026-01-01T00:00:00Z
         let _ = std::fs::remove_dir_all(root);
     }
 
-    async fn invoke_state_wait(
-        state: &WebState,
-        headers: &HeaderMap,
-        query: &str,
-    ) -> (StatusCode, HeaderMap, serde_json::Value) {
-        let uri: axum::http::Uri = format!("/api/state/wait?{query}").parse().unwrap();
-        let response = api_state_wait(
-            State(state.clone()),
-            headers.clone(),
-            Query::try_from_uri(&uri),
-        )
-        .await;
-        let status = response.status();
-        let response_headers = response.headers().clone();
-        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024 * 1024)
-            .await
-            .unwrap();
-        let body = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-            serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())
-        });
-        (status, response_headers, body)
-    }
-
-    /// Deterministic deadline: runs `action` when the waiter first parks, then
-    /// expires on the next poll unless a wake already ended the wait.
-    fn expire_after_parking(action: impl FnOnce() + Unpin) -> impl Future<Output = ()> {
-        let mut action = Some(action);
-        std::future::poll_fn(move |context| match action.take() {
-            Some(action) => {
-                action();
-                context.waker().wake_by_ref();
-                std::task::Poll::Pending
-            }
-            None => std::task::Poll::Ready(()),
-        })
-    }
-
     fn insert_project(app: &Application, id: &str) {
         app.store
             .lock()
@@ -7496,389 +5458,6 @@ updated: 2026-01-01T00:00:00Z
                 params![id],
             )
             .unwrap();
-    }
-
-    fn cursor(state: &WebState, revision: i64) -> StateWaitRequest {
-        StateWaitRequest {
-            incarnation: state.instance_id.clone(),
-            revision,
-            timeout: Duration::from_millis(DEFAULT_STATE_WAIT_MILLIS),
-        }
-    }
-
-    fn wait_json(outcome: StateWait) -> serde_json::Value {
-        match outcome {
-            StateWait::Respond(response) => serde_json::to_value(response).unwrap(),
-            StateWait::ShuttingDown => panic!("state wait unexpectedly reported shutdown"),
-        }
-    }
-
-    fn waiter_permit(state: &WebState) -> Arc<OwnedSemaphorePermit> {
-        Arc::new(
-            Arc::clone(&state.state_waiters)
-                .try_acquire_owned()
-                .unwrap(),
-        )
-    }
-
-    /// Resolves once every waiter permit is free again, which requires each
-    /// blocking read that shares one to have exited.
-    async fn waiter_permits_released(state: &WebState) {
-        let all = u32::try_from(MAX_STATE_WAITERS).unwrap();
-        let released = tokio::time::timeout(
-            Duration::from_secs(30),
-            state.state_waiters.acquire_many(all),
-        );
-        drop(released.await.expect("blocked reads exit").unwrap());
-    }
-
-    fn poll_once<F: Future>(future: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
-        future.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
-    }
-
-    #[tokio::test]
-    async fn state_wait_authenticates_before_validating_exact_cursor_bounds() {
-        let (root, app, _, _) = server_test_application();
-        let (state, headers, _shutdown) = browser_state(app.clone());
-        let malformed = "incarnation=&revision=01";
-        let mut anonymous = headers.clone();
-        anonymous.remove(header::COOKIE);
-        let mut foreign_host = headers.clone();
-        foreign_host.insert(header::HOST, HeaderValue::from_static("attacker.test"));
-        let mut foreign_origin = headers.clone();
-        foreign_origin.insert(
-            header::ORIGIN,
-            HeaderValue::from_static("http://attacker.test"),
-        );
-        for (rejected, status) in [
-            (&anonymous, StatusCode::UNAUTHORIZED),
-            (&foreign_host, StatusCode::FORBIDDEN),
-            (&foreign_origin, StatusCode::FORBIDDEN),
-        ] {
-            assert_eq!(
-                invoke_state_wait(&state, rejected, malformed).await.0,
-                status
-            );
-        }
-
-        let incarnation = &state.instance_id;
-        let oversized = "i".repeat(MAX_INCARNATION_BYTES + 1);
-        for query in [
-            String::new(),
-            format!("incarnation={incarnation}"),
-            "incarnation=&revision=0".to_owned(),
-            format!("incarnation={oversized}&revision=0"),
-            format!("incarnation={incarnation}&revision=01"),
-            format!("incarnation={incarnation}&revision=-1"),
-            format!("incarnation={incarnation}&revision=%2B1"),
-            format!("incarnation={incarnation}&revision=1.0"),
-            format!("incarnation={incarnation}&revision=9223372036854775808"),
-            format!("incarnation={incarnation}&revision=0&timeout_ms=999"),
-            format!("incarnation={incarnation}&revision=0&timeout_ms=25001"),
-            format!("incarnation={incarnation}&revision=0&timeout_ms=01000"),
-            format!("incarnation={incarnation}&revision=0&revision=1"),
-            format!("incarnation={incarnation}&revision=0&since=1"),
-        ] {
-            let (status, _, body) = invoke_state_wait(&state, &headers, &query).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
-            assert!(body["error"].is_string(), "{query}");
-        }
-        assert_eq!(state.state_waiters.available_permits(), MAX_STATE_WAITERS);
-
-        drop((state, app));
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[tokio::test]
-    async fn state_wait_resolves_changed_reset_and_unchanged_cursors_without_writing() {
-        let (root, app, _, _) = server_test_application();
-        let (state, headers, _shutdown) = browser_state(app.clone());
-        let current = app.store.state_revision().unwrap();
-        assert!(current > 0, "fixture rows advance the committed revision");
-        let incarnation = &state.instance_id;
-
-        let (status, _, changed) = invoke_state_wait(
-            &state,
-            &headers,
-            &format!("incarnation={incarnation}&revision=0"),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(changed["outcome"], "state_changed");
-        assert_eq!(changed["incarnation"], incarnation.as_str());
-        assert_eq!(changed["revision"], current.to_string());
-        assert_eq!(changed["state"]["revision"], current.to_string());
-        assert_eq!(changed["state"]["incarnation"], incarnation.as_str());
-
-        for query in [
-            format!("incarnation={incarnation}&revision={}", current + 1),
-            format!("incarnation={incarnation}&revision={}", i64::MAX),
-            format!("incarnation=previous-service&revision={current}&timeout_ms=1000"),
-        ] {
-            let (status, _, reset) = invoke_state_wait(&state, &headers, &query).await;
-            assert_eq!(status, StatusCode::OK, "{query}");
-            assert_eq!(reset["outcome"], "reset", "{query}");
-            assert_eq!(reset["incarnation"], incarnation.as_str(), "{query}");
-            assert_eq!(reset["state"]["revision"], current.to_string(), "{query}");
-        }
-
-        let mut shutdown = state.shutdown.clone();
-        let unchanged = wait_json(
-            wait_for_state(
-                &state,
-                &cursor(&state, current),
-                &waiter_permit(&state),
-                &mut shutdown,
-                std::future::ready(()),
-            )
-            .await
-            .unwrap(),
-        );
-        assert_eq!(
-            unchanged,
-            serde_json::json!({"outcome":"unchanged","incarnation":incarnation,"revision":current.to_string()})
-        );
-
-        let response = api_state(State(state.clone()), headers.clone()).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let snapshot: serde_json::Value = serde_json::from_slice(
-            &axum::body::to_bytes(response.into_body(), 64 * 1024 * 1024)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(snapshot["incarnation"], incarnation.as_str());
-        assert_eq!(snapshot["revision"], current.to_string());
-        assert_eq!(snapshot["schema"], 8);
-        let keys = |value: &serde_json::Value| {
-            value
-                .as_object()
-                .unwrap()
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(keys(&snapshot), keys(&changed["state"]));
-        assert_eq!(
-            app.store.state_revision().unwrap(),
-            current,
-            "reads never write"
-        );
-
-        drop((state, app));
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[tokio::test]
-    async fn parked_state_wait_wakes_on_coalesced_store_commits_and_closes_on_shutdown() {
-        let (root, app, _, _) = server_test_application();
-        let (state, headers, shutdown_tx) = browser_state(app.clone());
-        let current = app.store.state_revision().unwrap();
-        let mut shutdown = state.shutdown.clone();
-
-        let lock_free_while_parked = std::cell::Cell::new(false);
-        let timed_out = wait_json(
-            wait_for_state(
-                &state,
-                &cursor(&state, current),
-                &waiter_permit(&state),
-                &mut shutdown,
-                expire_after_parking(|| {
-                    lock_free_while_parked.set(app.store.connection.try_lock().is_ok())
-                }),
-            )
-            .await
-            .unwrap(),
-        );
-        assert!(
-            lock_free_while_parked.get(),
-            "a parked waiter holds no store lock"
-        );
-        assert_eq!(timed_out["outcome"], "unchanged");
-
-        let woken = wait_json(
-            wait_for_state(
-                &state,
-                &cursor(&state, current),
-                &waiter_permit(&state),
-                &mut shutdown,
-                expire_after_parking(|| {
-                    insert_project(&app, "wake-first");
-                    insert_project(&app, "wake-second");
-                }),
-            )
-            .await
-            .unwrap(),
-        );
-        assert_eq!(woken["outcome"], "state_changed");
-        assert_eq!(woken["revision"], (current + 2).to_string());
-        let projects = woken["state"]["projects"].as_array().unwrap();
-        for id in ["wake-first", "wake-second"] {
-            assert!(projects.iter().any(|project| project["id"] == id), "{id}");
-        }
-
-        let closing = wait_for_state(
-            &state,
-            &cursor(&state, current + 2),
-            &waiter_permit(&state),
-            &mut shutdown,
-            expire_after_parking(|| shutdown_tx.send(true).unwrap()),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(closing, StateWait::ShuttingDown));
-        let (status, response_headers, _) = invoke_state_wait(
-            &state,
-            &headers,
-            &format!("incarnation={}&revision=0", state.instance_id),
-        )
-        .await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(response_headers[header::RETRY_AFTER], "1");
-        assert_eq!(state.state_waiters.available_permits(), MAX_STATE_WAITERS);
-
-        drop((state, app));
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[tokio::test]
-    async fn state_waiter_limit_rejects_excess_and_cancellation_frees_permits_after_reads_exit() {
-        let (root, app, _, _) = server_test_application();
-        let (state, headers, _shutdown) = browser_state(app.clone());
-        let incarnation = state.instance_id.clone();
-        let older = format!("incarnation={incarnation}&revision=0");
-
-        let held = state
-            .state_waiters
-            .try_acquire_many(MAX_STATE_WAITERS as u32)
-            .unwrap();
-        let (status, response_headers, body) = invoke_state_wait(&state, &headers, &older).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(response_headers[header::RETRY_AFTER], "1");
-        assert!(body["error"].is_string());
-        drop(held);
-        assert_eq!(
-            invoke_state_wait(&state, &headers, &older).await.2["outcome"],
-            "state_changed"
-        );
-
-        // A parked waiter has no read in flight, so cancelling it frees its
-        // permit at once.
-        let current = app.store.state_revision().unwrap();
-        let request = cursor(&state, current);
-        let permit = waiter_permit(&state);
-        let parked = std::cell::Cell::new(false);
-        {
-            let mut shutdown = state.shutdown.clone();
-            let waiting = wait_for_state(
-                &state,
-                &request,
-                &permit,
-                &mut shutdown,
-                std::future::poll_fn(|_| {
-                    parked.set(true);
-                    std::task::Poll::Pending
-                }),
-            );
-            let mut waiting = std::pin::pin!(waiting);
-            std::future::poll_fn(|context| {
-                assert!(waiting.as_mut().poll(context).is_pending());
-                if parked.get() {
-                    std::task::Poll::Ready(())
-                } else {
-                    std::task::Poll::Pending
-                }
-            })
-            .await;
-        }
-        drop(permit);
-        assert_eq!(state.state_waiters.available_permits(), MAX_STATE_WAITERS);
-
-        // Cancelled while its read waits for the store lock, a waiter keeps its
-        // permit until that read exits.
-        let equal: axum::http::Uri =
-            format!("/api/state/wait?incarnation={incarnation}&revision={current}")
-                .parse()
-                .unwrap();
-        let store_lock = app.store.connection.lock().unwrap();
-        {
-            let pending = api_state_wait(
-                State(state.clone()),
-                headers.clone(),
-                Query::try_from_uri(&equal),
-            );
-            assert!(poll_once(std::pin::pin!(pending)).is_pending());
-        }
-        assert_eq!(
-            state.state_waiters.available_permits(),
-            MAX_STATE_WAITERS - 1
-        );
-        drop(store_lock);
-        waiter_permits_released(&state).await;
-
-        drop((state, app));
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[tokio::test]
-    async fn state_wait_shutdown_during_blocked_reads_answers_503_and_keeps_their_permit() {
-        let (root, app, _, _) = server_test_application();
-        // A stale cursor blocks in its revision read; another incarnation's
-        // cursor blocks while building its reset snapshot.
-        for foreign in [false, true] {
-            let (state, headers, shutdown_tx) = browser_state(app.clone());
-            let incarnation = if foreign {
-                "previous-service"
-            } else {
-                state.instance_id.as_str()
-            };
-            let stale: axum::http::Uri =
-                format!("/api/state/wait?incarnation={incarnation}&revision=0")
-                    .parse()
-                    .unwrap();
-            let store_lock = app.store.connection.lock().unwrap();
-            let pending = api_state_wait(
-                State(state.clone()),
-                headers.clone(),
-                Query::try_from_uri(&stale),
-            );
-            let mut pending = std::pin::pin!(pending);
-            assert!(poll_once(pending.as_mut()).is_pending());
-            shutdown_tx.send(true).unwrap();
-            let std::task::Poll::Ready(response) = poll_once(pending.as_mut()) else {
-                panic!("shutdown left the {incarnation} wait blocked on its read");
-            };
-            assert_eq!(
-                response.status(),
-                StatusCode::SERVICE_UNAVAILABLE,
-                "{incarnation}"
-            );
-            assert_eq!(response.headers()[header::RETRY_AFTER], "1");
-            assert_eq!(
-                state.state_waiters.available_permits(),
-                MAX_STATE_WAITERS - 1,
-                "{incarnation}"
-            );
-            drop(store_lock);
-            waiter_permits_released(&state).await;
-        }
-
-        // A response that completes as shutdown begins is still withheld.
-        let (state, _, shutdown_tx) = browser_state(app.clone());
-        let mut shutdown = state.shutdown.clone();
-        let closing = wait_for_state(
-            &state,
-            &cursor(&state, app.store.state_revision().unwrap()),
-            &waiter_permit(&state),
-            &mut shutdown,
-            async { shutdown_tx.send(true).unwrap() },
-        )
-        .await
-        .unwrap();
-        assert!(matches!(closing, StateWait::ShuttingDown));
-
-        drop((state, app));
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -7916,249 +5495,5 @@ updated: 2026-01-01T00:00:00Z
 
         drop((state, app));
         let _ = std::fs::remove_dir_all(root);
-    }
-}
-
-async fn api_permission_coverage(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-    Json(sample): Json<crate::domain::PermissionCoverageSample>,
-) -> Response {
-    if let Err(response) = require_browser(&state, &headers) {
-        return response;
-    }
-    if !declared_features(&headers)
-        .iter()
-        .any(|f| f == protocol::TASK_INTERACTIONS_FEATURE)
-    {
-        return (
-            StatusCode::CONFLICT,
-            Json(
-                serde_json::json!({"error":"Reload the dashboard to preview permission coverage."}),
-            ),
-        )
-            .into_response();
-    }
-    let store = state.app.store.clone();
-    match tokio::task::spawn_blocking(move || crate::permissions::coverage_preview(&store, &sample))
-        .await
-    {
-        Ok(Ok(value)) => Json(value).into_response(),
-        Ok(Err(error)) => (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"error":format!("{error:#}")})),
-        )
-            .into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error":error.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-#[derive(serde::Deserialize)]
-struct ActivityQuery {
-    cursor: Option<String>,
-}
-
-fn require_history_insights(state: &WebState, headers: &HeaderMap) -> Result<(), Response> {
-    require_browser(state, headers)?;
-    if !declared_features(headers)
-        .iter()
-        .any(|f| f == protocol::HISTORY_INSIGHTS_FEATURE)
-    {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error":"Reload the dashboard to use History search and usage comparisons."
-            })),
-        )
-            .into_response());
-    }
-    Ok(())
-}
-
-async fn api_history_search(
-    State(state): State<WebState>,
-    axum::extract::Query(query): axum::extract::Query<crate::domain::HistorySearchQuery>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(response) = require_history_insights(&state, &headers) {
-        return response;
-    }
-    let store = state.app.store.clone();
-    match tokio::task::spawn_blocking(move || {
-        crate::workflow::history_search(&store, query, &state.instance_id)
-    })
-    .await
-    {
-        Ok(Ok(value)) => Json(value).into_response(),
-        Ok(Err(error)) => (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"error":error.to_string()})),
-        )
-            .into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error":error.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-async fn api_historical_source(
-    State(state): State<WebState>,
-    axum::extract::Query(key): axum::extract::Query<crate::domain::HistoricalSourceKey>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(response) = require_history_insights(&state, &headers) {
-        return response;
-    }
-    let store = state.app.store.clone();
-    match tokio::task::spawn_blocking(move || crate::workflow::historical_source(&store, &key)).await {
-        Ok(Ok(Some(value))) => Json(value).into_response(),
-        Ok(Ok(None)) => (StatusCode::NOT_FOUND, Json(serde_json::json!({"error":"This exact historical source is unavailable. Refresh the search results."}))).into_response(),
-        Ok(Err(error)) => (StatusCode::CONFLICT, Json(serde_json::json!({"error":error.to_string()}))).into_response(),
-        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":error.to_string()}))).into_response(),
-    }
-}
-
-async fn api_usage_comparisons(
-    State(state): State<WebState>,
-    axum::extract::Query(query): axum::extract::Query<crate::domain::UsageComparisonQuery>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(response) = require_history_insights(&state, &headers) {
-        return response;
-    }
-    let store = state.app.store.clone();
-    match tokio::task::spawn_blocking(move || {
-        crate::workflow::usage_comparisons(&store, query, &state.instance_id)
-    })
-    .await
-    {
-        Ok(Ok(value)) => Json(value).into_response(),
-        Ok(Err(error)) => (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"error":error.to_string()})),
-        )
-            .into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error":error.to_string()})),
-        )
-            .into_response(),
-    }
-}
-fn require_workflow_comparisons(state: &WebState, headers: &HeaderMap) -> Result<(), Response> {
-    require_browser(state, headers)?;
-    if !declared_features(headers)
-        .iter()
-        .any(|f| f == protocol::WORKFLOW_COMPARISONS_FEATURE)
-    {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({
-                "error":"Reload the dashboard to use workflow comparisons."
-            })),
-        )
-            .into_response());
-    }
-    Ok(())
-}
-
-async fn api_workflow_comparisons(
-    State(state): State<WebState>,
-    axum::extract::Query(query): axum::extract::Query<crate::domain::WorkflowComparisonQuery>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(response) = require_workflow_comparisons(&state, &headers) {
-        return response;
-    }
-    let store = state.app.store.clone();
-    match tokio::task::spawn_blocking(move || {
-        crate::comparisons::workflow_comparisons(&store, query, &state.instance_id)
-    })
-    .await
-    {
-        Ok(Ok(value)) => Json(value).into_response(),
-        Ok(Err(error)) => (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"error":error.to_string()})),
-        )
-            .into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error":error.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-async fn api_comparison_evidence(
-    State(state): State<WebState>,
-    axum::extract::Query(query): axum::extract::Query<crate::domain::ComparisonEvidenceQuery>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(response) = require_workflow_comparisons(&state, &headers) {
-        return response;
-    }
-    let store = state.app.store.clone();
-    match tokio::task::spawn_blocking(move || {
-        crate::comparisons::comparison_evidence(&store, query, &state.instance_id)
-    })
-    .await
-    {
-        Ok(Ok(value)) => Json(value).into_response(),
-        Ok(Err(error)) => (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"error":error.to_string()})),
-        )
-            .into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error":error.to_string()})),
-        )
-            .into_response(),
-    }
-}
-
-async fn api_task_activity(
-    State(state): State<WebState>,
-    AxumPath(task_id): AxumPath<String>,
-    axum::extract::Query(query): axum::extract::Query<ActivityQuery>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(response) = require_browser(&state, &headers) {
-        return response;
-    }
-    if !declared_features(&headers)
-        .iter()
-        .any(|f| f == protocol::TASK_INTERACTIONS_FEATURE)
-    {
-        return (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"error":"Reload the dashboard to read task activity."})),
-        )
-            .into_response();
-    }
-    let store = state.app.store.clone();
-    match tokio::task::spawn_blocking(move || {
-        crate::workflow::task_activity(&store, &task_id, query.cursor.as_deref())
-    })
-    .await
-    {
-        Ok(Ok(value)) => Json(value).into_response(),
-        Ok(Err(error)) => (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"error":error.to_string()})),
-        )
-            .into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error":error.to_string()})),
-        )
-            .into_response(),
     }
 }

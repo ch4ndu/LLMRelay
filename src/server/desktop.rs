@@ -19,6 +19,7 @@ use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 
 mod inspection;
+pub(crate) use inspection::working_changes;
 
 // Native admission already holds the blocking permit. Never re-enter an HTTP handler here.
 pub(crate) fn dispatch(
@@ -141,6 +142,9 @@ fn read(app: &Application, features: &[String], path: &str) -> Result<Response, 
         ["providers", "agy", "installation"] => {
             Json(crate::providers::agy::inspect(&store.compatibility_bundles)).into_response()
         }
+        ["providers", "agy", "models"] => {
+            Json(crate::providers::agy::models(&store.compatibility_bundles)).into_response()
+        }
         ["providers", "agy", "sessions", session, epoch, "startup"] => {
             agy_startup(app, &segment(session)?, &segment(epoch)?)
         }
@@ -240,13 +244,39 @@ fn post_json(
             Ok(execute_command(app, &command))
         }
         "/api/operation" => operation(app, features, body),
+        "/api/delivery/preview" => Ok(Json(crate::snapshot::comparison::delivery::preview(
+            &app.store,&app.paths.artifacts,typed(body)?,
+        )).into_response()),
+        "/api/delivery/command" => {
+            use crate::snapshot::comparison::delivery;
+            let result = delivery::execute(&app.store, &app.paths.artifacts, typed(body)?);
+            let status = match &result {
+                Err(error) if error.is::<delivery::PreflightRefused>() => StatusCode::UNPROCESSABLE_ENTITY,
+                _ => StatusCode::CONFLICT,
+            };
+            Ok(read_result(result,status))
+        }
+        "/api/ledger/read" => Ok(read_result(
+            crate::ledger::read(&app.store, typed(body)?), StatusCode::CONFLICT,
+        )),
+        "/api/ledger/correction" => Ok(read_result(
+            crate::ledger::correct(&app.store, &typed(body)?), StatusCode::UNPROCESSABLE_ENTITY,
+        )),
         "/api/project-inspection" => inspection::read(&app.store, typed(body)?)
             .map(|value| Json(value).into_response())
             .map_err(|_| error(StatusCode::CONFLICT,
                 "Couldn’t check this project or preview the guide. Refresh the project and choose a committed text file.")),
-        "/api/snapshot-diff" | "/api/accepted-patch" => {
+        "/api/snapshot-diff" | "/api/accepted-patch" | "/api/accepted-files" => {
             use crate::snapshot::comparison::{read, View};
-            let view = if path == "/api/accepted-patch" {
+            let view = if path == "/api/accepted-files" {
+                if body.get("index").and_then(Value::as_u64).is_none() {
+                    return Err(error(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "Choose a starting point for the saved files.",
+                    ));
+                }
+                View::AcceptedFiles
+            } else if path == "/api/accepted-patch" {
                 if body.get("index").is_some() {
                     return Err(error(
                         StatusCode::UNPROCESSABLE_ENTITY,
@@ -293,7 +323,7 @@ fn knowledge(store: &Store, path: &str, body: Value) -> Result<Response, Respons
             let limit = knowledge_read_limit(&request.read);
             let result = knowledge_read_bytes(store, &request.project_id, request.read, limit)
                 .map_err(|cause| (cause, false));
-            knowledge_response(limit, None, Ok(result))
+            knowledge_response(limit, None, result)
         }
         "/api/knowledge/preview" => {
             let request = parse_knowledge_body(&bytes)?;
@@ -301,16 +331,12 @@ fn knowledge(store: &Store, path: &str, body: Value) -> Result<Response, Respons
                 .knowledge_preview(&request)
                 .map_err(|cause| (cause, false))
                 .and_then(|value| serde_json::to_vec(&value).map_err(|cause| (cause.into(), true)));
-            knowledge_response(PREVIEW_RESPONSE_BYTES, None, Ok(result))
+            knowledge_response(PREVIEW_RESPONSE_BYTES, None, result)
         }
         "/api/knowledge/command" => {
             let request: KnowledgeCommand = parse_knowledge_body(&bytes)?;
             let id = request.operation_id().to_owned();
-            knowledge_response(
-                PREVIEW_RESPONSE_BYTES,
-                Some(&id),
-                Ok(request.execute(store)),
-            )
+            knowledge_response(PREVIEW_RESPONSE_BYTES, Some(&id), request.execute(store))
         }
         _ => return Err(unsupported()),
     })

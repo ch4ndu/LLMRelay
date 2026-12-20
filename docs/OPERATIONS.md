@@ -2,12 +2,12 @@
 
 [Back to README](../README.md)
 
-Examples below use `llmrelay` on PATH. If you have not added it to PATH, substitute the full path to your packaged `bin/llmrelay`. Building a development executable is covered in [Building LLMRelay](BUILDING.md).
+Examples below use `llmrelay` on PATH. If you have not added it to PATH, substitute the full path to your packaged `bin/llmrelay`. Building a development executable is covered in [Building Taskdeck](BUILDING.md).
 
 ## Review a saved result
 
-In **Inbox**, select a result and choose **View changes**. The same button
-appears under **Saved files** in **Decisions**. The separate window compares
+Open the task from the board, select **Changes** and choose **View changes**
+or **View accepted changes**. The separate window compares
 saved files against the task's original baseline, even if the checkout has
 changed since submission. Choose a file, switch between unified and split
 views, search, or adjust the display settings.
@@ -17,23 +17,28 @@ Review them under **Comments** and submit them with the rework request in
 the main window. Drafts stay in memory. Opening the window or adding a
 comment does not send feedback or change the files.
 
+Acceptance records your decision. An **Original folder** task already changed
+the checkout. For a **Separate workspace** task, review **Accepted changes**
+before choosing **Apply to project**. See [delivery and recovery](TASKDECK_LEDGER_DELIVERY.md#applying-a-result)
+for file limits, **Undo** and interrupted deliveries.
+
 The inline viewer supports UTF-8 text up to 512 KiB per side, 20,000 lines
 and 16 KiB per line. Larger files and binary data retain their file summary.
 If the result changes, reopen **View changes** from the current result.
 
 ## Check a CLI update
 
-Choose **Providers → Overview → Compare CLI versions**. Select Codex,
-Claude Code or AGY, enter the proposed version and click **Check update
-compatibility**. The preview compares local service metadata for TRIP and
-Single agent and lists projects to review. It never installs a CLI or
-requests a model turn. After an update, check sign-in and verify the
-affected profiles before starting work.
+Choose **Providers → Overview → Check all locally**. Under **Compare CLI
+versions**, select Codex, Claude Code or AGY, enter the proposed version
+and click **Compare**. The preview lists affected projects. It never
+installs a CLI or requests a model turn.
 
-For an already installed version, use the same comparison to find affected
-projects. **Check AGY status** checks sign-in and Gemini quota separately.
-If account checks succeed but the installed version has no reviewed runtime,
-you can save the profile and use a reviewed version for project verification.
+After updating a provider, choose **Check for compatibility updates**, then
+**Check again** beside that provider. AGY reports sign-in and Gemini quota separately
+when supported. Open the affected draft in **Task settings** and choose
+**Prepare and queue** to review any missing checks. A new structured Codex
+Manager needs exact CLI 0.178.0 and a [rechecked team](TASKDECK_MANAGER.md).
+
 Repeating login or folder trust cannot add support for a new CLI version.
 If Codex reports an incomplete installation, install the complete matching
 macOS package and check **Providers → Overview** again. A standalone executable
@@ -44,17 +49,36 @@ See [local inspection](PROJECT_SETUP.md#providers-local-inspection) for coverage
 
 | What you see | What to do first |
 | --- | --- |
-| The dashboard will not sign in | Choose **Open dashboard** in the companion, or use the current one-use link from a foreground terminal. A clean URL alone does not sign in another browser. |
-| A task is Ready but has not started | Check whether the project queue is paused, another task is using the repository, or the app shows a missing prerequisite. |
-| An agent asks for folder trust or terminal input | Open its output and take keyboard control. Read and answer the prompt, then release control with **Ctrl-]**. |
-| A task needs a decision | Open **Needs your attention** and follow the action for that task. |
+| Taskdeck cannot reach the service | Check the selected data folder, start the service and refresh. Update an older service once work is idle. |
+| A task in To do has not started | Open its card. Check whether it is still a draft, automatic start is off, an earlier task holds the folder or a required check is missing. |
+| An agent requests permission for an action | Choose **Review permission** when offered or open **More → Sessions → Approvals**. Check the project, task, session and command before deciding. |
+| An agent asks for folder trust or terminal input | Open its session in **Watch**, choose **Take keyboard** and review the request. Choose **Return control** when finished. |
+| A task needs a decision | Open **All projects → Needs you** and follow the action for that task. |
 | A request timed out or its result is unknown | Refresh and inspect the current result before submitting it again. |
 | Work is waiting after restart | Open the task and use **Resume after restart** or the recovery action offered. |
 | An agent appears finished but the task is still active | Read the task's reason. Terminal text alone does not confirm completion. Use an explicit stop or recovery control only when appropriate to the displayed state. |
 
-Closing the browser or output view does not stop work. Use task controls for
-pause/cancel, and `llmrelay stop --drain` for a planned service shutdown. Wait for
-confirmation that processes have stopped before treating shutdown as complete.
+Keep Taskdeck running and the task selected during preparation. For a provider
+prompt, choose **Open session**, then **Open terminal in Watch**. If several
+sessions are waiting, use **More → Sessions** to match the project, role and
+folder. Choose **Take keyboard** only for the matching live session. If AGY
+needs its role tools, enter `/mcp`, wait for them to appear and press Escape
+to close the panel. Choose **Return control** to release the keyboard. Use
+**Check AGY session status** if the session still looks stuck.
+
+Choose **Return to task** in the preparation banner to continue. No cmux
+pairing is needed. **Stop preparing** prevents the next step and leaves the
+draft and any current session in place.
+
+After restarting the app, reopen the saved task. Check any unresolved request
+before asking to continue. Taskdeck rechecks eligibility and the saved results.
+The previous preparation’s consent does not carry over. Review any remaining
+paid checks and access requests. A changed folder, agent or CLI, conflicting
+results or missing evidence can require [a recovery step](PROJECT_SETUP.md#interruptions-during-preparation).
+
+Closing an output view does not stop an agent. Use task controls to pause or
+cancel. For a planned shutdown, use `llmrelay stop --drain` and wait for the
+service to confirm that processes have stopped.
 
 A **session** is one agent conversation. **Recorded output** is its saved text.
 When a technical detail says **quiescent**, it means the relevant processes have
@@ -66,39 +90,41 @@ first task, use the [README walkthrough](../README.md#create-a-useful-first-task
 
 ## Background service and menu bar
 
-Open the packaged `LLMRelay.app` to manage one instance. New installations use
+Open the packaged `Taskdeck.app` to manage one instance. New installations use
 `~/Library/Application Support/LLMRelay/Instances/Default`. To select another
 instance, launch the app executable with `--data-dir /absolute/path`. Verify
 the path before installing or starting the service.
 
-When the service connects, **Inbox** opens with tickets across projects.
-Select a project in the sidebar to narrow the Inbox or **Project board**.
-Choose **All projects** to clear the scope. **New ticket** uses the selected
-project or asks you to choose one. **Browse → Tickets** includes archived work.
-Use **Settings** at the bottom of the sidebar to choose System,
-Light or Dark appearance.
+Choose **All projects** for a summary of work across projects. Select a
+project to see its board and queue. **New task** uses the selected
+project or asks you to choose one. Choose the workflow, team and work location
+for this task. **Settings** controls the app’s appearance.
 
-Select a ticket to see the files and checks recorded for the result. A saved
-inventory can include unchanged files. Choose **Decisions** for the full
-evidence, plan approval and permission to change files. **Accept result**
-asks for confirmation and never merges the changes. **Show on board**
-selects the ticket in its project. Selecting a card opens the ticket. Use Back to return.
+Open any card for the full task, including its request, decisions, evidence,
+changes and activity. Choose **Watch** to see the task’s agents. **Return control**
+releases a terminal keyboard without sending keystrokes to the provider.
+Choose **Open task** in session details to return. See [Manager and Watch](TASKDECK_MANAGER.md)
+and [Project ledger and delivery](TASKDECK_LEDGER_DELIVERY.md).
 
 Select an agent on the timeline to open its session. Elapsed times cover the latest
 observed run from start to the last update or current snapshot. They can
 include idle time. The service keeps a bounded list of sessions. Use **History**
-for earlier activity. In **Sessions**, choose **All sessions** to clear the
-project, task and agent filters before checking the **Approval inbox**.
-Choose **Read recorded output** to inspect the transcript and follow live
-output when available. **Queue guidance** sends instructions to the running
-Manager at a safe pause. It grants no permission.
+under **More** for earlier activity. In **More → Sessions**, choose **All sessions** to clear the
+project, task and agent filters before checking **Approvals**.
+Choose **Read recorded output** to inspect the transcript. To type in
+a live interactive terminal, choose **Open terminal in Watch**. On supported
+sessions, **Queue guidance** delivers instructions at a safe pause.
+Structured Codex Managers with keyboard support receive questions and
+steering through Watch. Instructions never grant permission.
 
-In **Overview**, search tasks, check **Needs attention** or select **Running**
-to see sessions, including conversations. Overview descriptions are limited to
+Click the service status at the bottom of the sidebar or choose
+**Settings → Overview** for service controls and recovery. For tasks, use
+**All projects** to search across projects or check **Needs you** and
+**In progress**. Overview descriptions are limited to
 8,192 characters and the overview response to 8 MiB. Use the sidebar to open
 the full work area. Native service requests and responses are bounded at 1 MiB
 and 16 MiB respectively, including framing. If a view fails, refresh and check
-service status. Use **Open dashboard** for larger views or older services.
+service status. Update an older service when work is idle.
 Drain work before replacing a running service.
 
 If the app shows **Unconfirmed request**, refresh and inspect the affected
@@ -122,7 +148,7 @@ that the conversation is history only and its reservation has been released,
 privately. This leaves the original delivery unresolved and lets you start
 a separate conversation.
 
-Use **⌘F** in **Inbox**, **Project board** or **Overview** to search and **⌘R**
+Use **⌘F** on the board to search and **⌘R**
 to refresh. Wait for the local save indicator before leaving a draft.
 If a draft belongs to an older project or service, review and copy any text
 you need before discarding it. Closing the
@@ -135,7 +161,7 @@ Choose **Set up and start** on first use. Installation
 copies the executable into an owned per-user installation and does not launch
 agents. **Start service** checks the private connection folder, requests a
 launch and waits up to 20 seconds for a reply from the installed process.
-LLMRelay recreates a missing temporary connection folder at startup, including
+Taskdeck recreates a missing temporary connection folder at startup, including
 when starting at login. It will refuse an unsafe folder or an unrelated file
 at a socket path.
 
@@ -154,10 +180,10 @@ does not stop the process or reset the data folder.
 current work. **Stop service** records stopped intent before drain,
 so a deliberate Stop stays stopped at the next login until you explicitly Start
 again. Disabling login startup does not stop a currently running instance.
-Before stopping or quitting, LLMRelay checks for sessions and checks in progress.
+Before stopping or quitting, Taskdeck checks for sessions and checks in progress.
 If work may be interrupted, review the warning before continuing. **Stop service**
 leaves the window open so you can restart it.
-**Quit LLMRelay** (⌘Q) drains active work on the selected instance and waits
+**Quit Taskdeck** (⌘Q) drains active work on the selected instance and waits
 for the host to stop. This also applies to a host started from a terminal.
 If the stop cannot be confirmed, choose **Keep open** to check its status.
 **Quit app only** leaves the service state uncertain.
@@ -167,11 +193,17 @@ accepts current and supported older databases without upgrading them. When a
 database is incompatible, use a compatible build to access its history or choose
 **Recovery steps → Start fresh…** when available and confirm **Create empty workspace**. The app displays both paths
 before creating a separate private folder. The old instance stays intact.
-The app and CLI remember the new default. Choose **Set up and start** in the new instance. Use `--data-dir` to return to the
-original folder. Finish pending installation or login changes before switching.
+The app and CLI remember the new default. Choose **Set up and start** in the
+new instance when ready. To go back, open **Recovery steps** and choose
+**Return to folder…**. Stop both services, disable start at login and finish
+pending installation or login changes before switching. Launches with
+`--data-dir` stay on the specified folder.
 
-If a request is unconfirmed, switching stays locked. Keep the original workspace
-and choose **Check connection**. This leaves the request intact. When connected,
+Drafts and unconfirmed requests stay with their workspace. Switching checks
+both folders again at confirmation and never resends a request. If the app
+cannot verify a folder or its pending request, it leaves the selection alone.
+To check an unconfirmed request, return to its original workspace and
+choose **Check connection**. When connected,
 choose **Check request status** before deciding what to do. **Copy recovery
 details** copies reference numbers and service status without request contents,
 paths or logs. If the service exited with a start request still open, check the
@@ -193,7 +225,6 @@ llmrelay service --data-dir /absolute/path start
 llmrelay service --data-dir /absolute/path status
 llmrelay service --data-dir /absolute/path workspace
 llmrelay service --data-dir /absolute/path login enable
-llmrelay service --data-dir /absolute/path dashboard
 llmrelay service --data-dir /absolute/path stop
 llmrelay service --data-dir /absolute/path login disable
 llmrelay service --data-dir /absolute/path uninstall
@@ -222,12 +253,6 @@ The per-user installation lives under
 `~/Library/Application Support/LLMRelay/Services/`; logs stay in the selected
 instance's `logs` directory, available through **Show diagnostics folder**.
 
-**Open dashboard** requests a fresh one-use sign-in and opens the browser. The
-pending sign-in expires after 60 seconds; requesting another replaces only the
-pending link, leaving existing signed-in browser sessions valid. Background logs
-and command responses contain no sign-in token. A clean dashboard URL alone is
-insufficient for authentication.
-
 Choose **Enable notifications…** to request macOS notification permission.
 Notifications contain generic attention text, without task titles or transcripts.
 The current attention list establishes a quiet baseline. New supported attention
@@ -241,10 +266,12 @@ requests after restart. An uncertain delivery is suppressed; a confirmed failure
 gets at most one retry. Bounded history, missing status and truncated snapshots
 can establish another quiet baseline. This favors avoiding replay and historical
 notification floods; it does not promise exactly-once delivery or delivery of
-every episode. The dashboard remains the complete attention surface.
+every episode. Taskdeck remains the complete attention surface.
 
-For automatic output routing from a background host, run the following from a
-human terminal inside the supported cmux application:
+### Optional cmux pairing
+
+Use **Watch** for the built-in terminal. For automatic output routing from
+a background host to cmux, run this command from your shell in cmux.
 
 ```sh
 llmrelay service --data-dir /absolute/path pair-cmux
@@ -253,7 +280,7 @@ llmrelay service --data-dir /absolute/path pair-cmux
 Pairing belongs to that live cmux generation and service incarnation. It survives
 the pairing command's exit, but cmux or service restart requires pairing again.
 It does not change cmux settings or bypass its independent endpoint policy.
-If endpoint access is unavailable, use [manual terminal attachment](#attach-from-a-terminal).
+If pairing fails, keep using **Watch** or [attach manually](#attach-from-a-terminal).
 Foreground hosting inside cmux retains its existing ancestry checks.
 
 ## Requests with an uncertain result
@@ -274,9 +301,9 @@ to repeat a provider launch or discard a reservation.
 
 The Approvals view keeps the original request for an unresolved action, including
 across closing and reopening the view. A refused retry retains that request until
-its original outcome is resolved. If saving or reading the browser's approval
+its original outcome is resolved. If saving or reading Taskdeck’s approval
 record fails, the view sends no new action. If the service confirms success but
-the browser cannot clear that record, the view reports the cleanup problem
+Taskdeck cannot clear that record, the view reports the cleanup problem
 without treating the confirmed action as failed.
 
 Migration and setup-manager replacement can advance the version before final
@@ -287,25 +314,14 @@ setup discovery with the newly selected manager. See
 [interrupted setup and workspace recovery](PROJECT_SETUP.md#interrupted-setup-and-workspace-recovery)
 for the corresponding project controls.
 
-## Startup and browser authentication
+## Startup and native access
 
-The dashboard waits for committed state changes instead of refreshing every two
-seconds. A separate 30-second reconciliation read refreshes process observations,
-lease expiry and other time-dependent data, and recovers missed notifications.
-Transient failures use bounded retry delays while retaining the last snapshot.
-The existing refresh/reconcile control requests a fresh authoritative read.
-Returning to the browser tab or restoring its network connection also requests
-a fresh read, updating the open task without submitting workflow actions.
-After a service restart, the dashboard resets its cursor to the new service
-identity; if its browser session is no longer valid, use the current startup
-authentication flow below.
+The app uses the matching bundled CLI and private local sockets. It never opens a browser. A different service incarnation invalidates the previous connection. Refresh and reconcile any uncertain operation before retrying it.
 
-**Needs your attention** and **Approvals** include items across projects; their
-counts stay visible in the top bar. Selecting an item opens its exact task,
-attempt, session, permission, recovery record or project setup when that
-binding is still current, on the task tab that holds it (live output opens the
-**Activity** tab). If it changed or its panel is absent, the dashboard explains
-the failure and refreshes once; opening an item never executes its action. A
+Open a card on the board to review its task, attempt and recovery options.
+Choose **More → Sessions → Approvals** for permission requests. When the
+destination changes or disappears, Taskdeck explains the failure and
+refreshes once. Opening an item never executes its action. A
 selected recovery record that resolves stays non-actionable instead of silently
 selecting another record. Open the task normally from the board, history or the
 restart row's **Open task** button to return to its current recovery view.
@@ -329,23 +345,19 @@ approval and implementation authorization alongside their saved original prompt,
 so a satisfied approval checkpoint does not require another approval. Independent
 holds, verification permissions and final human acceptance still apply.
 
-The optional menu companion can send native notifications after you explicitly
-enable them. The dashboard attention rail remains the authoritative list; see
-[background service and menu bar](#background-service-and-menu-bar).
+You can enable native alerts in the menu. Opening an alert rechecks the exact task and its current state.
 
 The default macOS data directory on a clean installation is `~/Library/Application Support/LLMRelay/Instances/Default`. An explicit data directory must be absolute and must be reused for every command targeting that instance.
 
 ```sh
-llmrelay serve --data-dir "$PWD/.local/my-agenticjira" --port 0
+llmrelay serve --data-dir "$PWD/.local/my-agenticjira"
 ```
 
-Run `serve` from a terminal inside cmux to enable automatic attachment creation and focus. The host must verify its process ancestry for the current service boot; a reachable socket or a copied cmux environment variable is not sufficient. An outside-cmux or inconclusive host keeps workflow control available and shows the manual attachment command instead.
+For optional cmux routing, run `serve` from a terminal inside cmux to enable automatic attachment creation and focus. The host must verify its process ancestry for the current service boot; a reachable socket or a copied cmux environment variable is not sufficient. An outside-cmux or inconclusive host keeps workflow control available and shows the manual attachment command instead.
 
 Automatic cmux commands use the exact absolute executable captured from that still-live ancestor. They never resolve `cmux` again through `PATH`.
 
-Keep that terminal open. The selected startup behavior is for `serve` to open and authenticate the dashboard in your default browser automatically. After the one-use login exchange, the browser shows the clean loopback address; there is no task/session ID to add manually. The service still reports its actual address, instance and boot IDs, data and log paths, and role socket.
-
-Use `serve --no-open` for a terminal-only or headless instance. In that mode, or if the operating-system browser opener fails, use the one-use dashboard login link printed in the service terminal. The fragment credential is exchanged for an in-memory, HttpOnly, same-site browser session and removed from the address bar and current history entry. A different browser without that session must still authenticate; the clean URL does not grant public control access.
+Keep that terminal open while you use this foreground instance.
 
 In another terminal:
 
@@ -357,50 +369,49 @@ llmrelay diagnostics --data-dir "$PWD/.local/my-agenticjira"
 
 `status` reports session counts by state and compact records for the 100 most recently created sessions. `session_summary.truncated` identifies a partial history; `coordinator.active`, active checks and process-inventory uncertainty are separate current-state observations. Launch configurations and full historical records are omitted from status so accumulated history cannot overflow its control-message limit. Use `capability inspect --session <id>` for one full record.
 
-LLMRelay stores human control authority separately from role credentials. Role processes cannot use same-user Unix access as human authority. Service hooks, human authentication, session state, and other repositories remain outside an implementer's write root.
+Taskdeck stores human control authority separately from role credentials. Role processes cannot use same-user Unix access as human authority. Service hooks, human authentication, session state, and other repositories remain outside an implementer's write root.
 
 ## Attach from a terminal
 
-For automatic dashboard presentation, LLMRelay owns one cmux workspace per task in the current service boot and one active, mode-neutral terminal for each exact live role-session binding. **View output** creates or focuses that terminal in view-only mode. It does not acquire, release, renew, resize, or take over a keyboard lease. **Take keyboard control** requests a revision-bound acquire on the same authenticated attachment connection; **Release keyboard control** or **Ctrl-]** returns that connection to view-only without stopping the provider. Keep the terminal hosting `serve` open: cmux presentation is separate from the service and does not install a background service.
+In **Watch**, choose **Return control** to release the keyboard. The
+**Ctrl-]** shortcut below applies to a manual `llmrelay attach` session.
 
-If a bounded create, focus, health, or global-tree observation does not yield the exact validated identity required by the protocol, LLMRelay records the reservation as unknown and does not retry or reuse it. **Discard unknown reservation** is an authenticated human action available only while the exact provider binding is still live and no child attachment is live. It retires the durable reservation without addressing, closing, or selecting any possible cmux surface; opening again remains a separate explicit action. If the exact attachment client is live while the surface identity is unknown, LLMRelay reports `unknown_live` and keeps that authenticated output connection alive in a distinct Hold state. Hold preserves the durable control record but does not treat it as local authority: the client sends no renew, input, resize, acquire, release, or takeover request until a later exact sync resolves the presentation. Detach or any rejected late input operation clears the connection's in-memory secret and reconciles the durable state. A timeout, denial, malformed response, invalid UTF-8, oversized output, or error text never proves terminal loss.
+For optional cmux presentation, Taskdeck owns one cmux workspace per task in the current service boot and one active, mode-neutral terminal for each exact live role-session binding. **Open in cmux** creates a view-only terminal. **Show in cmux** focuses an existing one. It does not acquire, release, renew, resize, or take over a keyboard lease. **Take keyboard control** requests a revision-bound acquire on the same authenticated attachment connection; **Release keyboard control** or **Ctrl-]** returns that connection to view-only without stopping the provider. Keep the terminal hosting `serve` open: cmux presentation is separate from the service and does not install a background service.
+
+If a bounded create, focus, health, or global-tree observation does not yield the exact validated identity required by the protocol, Taskdeck records the reservation as unknown and does not retry or reuse it. **Discard unknown reservation** is an authenticated human action available only while the exact provider binding is still live and no child attachment is live. It retires the durable reservation without addressing, closing, or selecting any possible cmux surface; opening again remains a separate explicit action. If the exact attachment client is live while the surface identity is unknown, Taskdeck reports `unknown_live` and keeps that authenticated output connection alive in a distinct Hold state. Hold preserves the durable control record but does not treat it as local authority: the client sends no renew, input, resize, acquire, release, or takeover request until a later exact sync resolves the presentation. Detach or any rejected late input operation clears the connection's in-memory secret and reconciles the durable state. A timeout, denial, malformed response, invalid UTF-8, oversized output, or error text never proves terminal loss.
 
 Only a successful, schema-valid global `system.tree` inventory can prove that an owned workspace or surface disappeared. A validated loss never creates a replacement in the same operation while its exact attachment is live or its matching bounded human lease remains active. The loss first returns `Retire`; the connection clears its in-memory secret/lease and then detaches to record the exact binding ended. A positively observed expiry of that exact bounded lease is the only alternate retirement proof. Only after that durable retirement may a later explicit View reserve one fresh view-only terminal with retained output replayed for the exact transcript epoch. It does not restore a prior lease, focus or inject into the old pane, restart the provider, resume workflow work, or resume the native conversation. A live attachment that ends or fails while its pane still exists follows the same historical-pane rule: a later View creates a fresh view-only surface in the still-owned task workspace.
 
-To watch an existing live session manually, use the same instance data directory and the session ID shown by LLMRelay:
+To watch an existing live session manually, use the same instance data directory and the session ID shown by Taskdeck:
 
 ```sh
 llmrelay attach --data-dir "$PWD/.local/my-agenticjira" --session <SESSION_ID> --view-only
 ```
 
-A `--view-only` attachment reads captured output without requesting or renewing an input lease. Omit that flag to request exclusive keyboard control. Its opening message says whether it owns input or is view-only. If another viewer owns input, use `--takeover` explicitly to transfer control; the former owner's lease no longer authorizes input. Only the input owner changes the provider's terminal dimensions. Use **Ctrl-]** to detach and return to your shell without stopping the provider. **Ctrl-C** is sent to the provider while you own input. This manual diagnostic path does not adopt, focus, close, or mutate a dashboard-owned persistent surface.
+A `--view-only` attachment reads captured output without requesting or renewing an input lease. Omit that flag to request exclusive keyboard control. Its opening message says whether it owns input or is view-only. If another viewer owns input, use `--takeover` explicitly to transfer control; the former owner's lease no longer authorizes input. Only the input owner changes the provider's terminal dimensions. Use **Ctrl-]** to detach and return to your shell without stopping the provider. **Ctrl-C** is sent to the provider while you own input. This manual diagnostic path does not adopt, focus, close, or mutate a persistent Taskdeck pane.
 
 Attaching does not launch another agent or resume an ended conversation. It stays bound to the exact session generation and transcript epoch; a service restart or replacement requires a new attachment after the appropriate recovery action. A control client renews its input lease while connected and releases it on normal detach. A connection that stops sending requests for 90 seconds is closed and its attachment ownership is released; normal output polling keeps a healthy attachment connected even when the agent is quiet. If ownership is lost, it becomes view-only and does not silently take control again. Output retained after a normal provider exit can drain to an already connected client, but a new live attachment requires a running session. A capture-gap message means older output was removed by bounded retention.
 
-## Editing drafts in multiple windows
+## Saved drafts
 
-You can edit a task form in more than one dashboard window. Windows at the same browser origin coordinate saved-draft updates and the related workspace request records. When another window changes the saved copy, the form keeps your current text visible and offers recovery choices before saving again. There is still one durable saved draft for each task, and one shared new-task draft. Text kept only in an open form is not a separate durable draft: copy it before closing or refreshing that window.
-
-If the browser cannot coordinate safe saving, the form explains the problem and keeps your text visible. Keep the form open, copy your text, and restore browser support before trying again. A request is not sent until its recovery record can be saved safely. If the server has already saved a change but local cleanup cannot finish, use **Finish saving locally** after recovery; this does not send the task request again. For an uncertain request, refresh and check the task board before explicitly retrying the retained request.
-
-After upgrading LLMRelay, reload older dashboard tabs before editing across windows. Coordination requires all participating pages to use the updated dashboard at the same origin; older tabs do not participate.
+Use **Finish later** to keep edits on this Mac. If Taskdeck cannot confirm a save, keep the form open and copy the text before leaving. Browser-only drafts from older releases remain in the original browser profile.
 
 ## Restart and restore
 
-LLMRelay restores the browser workspace independently from execution. The selected project, open task, page, board and Workspace Active/Completed section persist locally, and an open task keeps its tab while the dashboard stays open. Live output belongs to cmux; old embedded-terminal layout and scrollback settings are no longer used. Reopening an ended session shows recorded history and never launches a provider. LLMRelay does not register its short-lived attachment command as cmux resume metadata: the command contains an exact process binding and route token which must not be restored after that binding changes. After a service restart, recover or resume eligible work in LLMRelay and open its current attachment; LLMRelay creates terminal access from the new current binding.
+Opening a project or task does not resume execution. Check the task page for the last recorded outcome.
 
 Guidance that was being delivered when the service stopped is marked as uncertain at the next startup and is never sent again automatically. It becomes submitted only if the agent's own prompt-submit event for the same session and invocation later matches the recorded submitted form; otherwise it stays uncertain and is shown as such. Queued guidance that had not started delivery stays queued for the next safe boundary. A session whose launch never began is recorded as proven nondelivery and may be replaced; a session that had started but whose process ownership is unknown needs recovery before anything is delivered to it.
 
-Automatic work resumption is off by default and remains off across service restarts until you enable **Resume eligible work automatically** under the Workspace page's **Restart and recovery tools**. During a deliberate restart, stop with drain so the service records the exact running native bindings before it interrupts them:
+Automatic resume is off by default. **More → Diagnostics → Restart → Turn on automatic resume** enables it across projects and service restarts. Eligible sessions can use provider quota. During a deliberate restart, stop with drain so the service records the exact running native bindings before it interrupts them:
 
 ```sh
 llmrelay stop --drain \
   --data-dir "$PWD/.local/my-agenticjira"
 llmrelay serve \
-  --data-dir "$PWD/.local/my-agenticjira" --port 0
+  --data-dir "$PWD/.local/my-agenticjira"
 ```
 
-Use the authenticated dashboard automatically opened by `serve`, or the current one-use login link when running with `--no-open`. The service holds all captured previously running work, including blocked or skipped native-resume candidates. Missing native history or matching current Supported capability evidence cannot silently trigger a fresh session. Legacy Codex Implementer Supported rows remain demoted because they predate the service-recorded native-policy identity checks. Migration 017 also demotes old Codex Manager/Reviewer Supported rows that lack the denied-read-floor marker to Unverified while preserving their proofs, evidence references, timestamps, and prior gaps. Those historical rows cannot authorize a launch or resume under the new key. An explicit Continue or recovery action can release the hold for normal workflow dispatch only after positive process-quiescence checks; it does not itself perform a native resume. In the Workspace page, choose **Open task** on the relevant row under **Waiting after restart**. Its task exposes **Resume after restart** only when the exact binding is eligible. Use **Continue with a new session** only when its separately checked recovery prerequisites are satisfied. The equivalent non-browser commands are:
+Use the task page to review recovery options or select the exact session from the terminal.
 
 ```sh
 llmrelay resume-work \
@@ -409,7 +420,7 @@ llmrelay resume-work \
   --data-dir "$PWD/.local/my-agenticjira" --eligible
 ```
 
-Every selected-session response lists that session’s durable `resumed`, `queued_capacity`, `blocked`, or `failed` result and reason; the restoration list separately retains skipped candidates and their reasons. Submitting a request is not reported as a successful resume. Resume always uses the recorded provider’s exact native session, worktree, generation, candidate/review authorization, configuration, credentials, budgets, and normal capacity locks. A Claude executable changed by an external upgrade or another user-managed session legitimately fails the frozen executable check; LLMRelay does not pin, downgrade, or copy the old binary, so recovery requires a fresh accounted handoff. Paused, Needs input, Awaiting review, completed, cancelled, archived, isolated-validation, stale/replaced, missing-history, incompatible-policy, or process-uncertain sessions remain stopped. There is no fresh-session fallback labeled as restoration. Auto mode retries only a capacity wait; a real preflight or proven non-delivery failure remains visible for human recovery instead of spending another provider turn automatically.
+Every selected-session response lists that session’s durable `resumed`, `queued_capacity`, `blocked`, or `failed` result and reason; the restoration list separately retains skipped candidates and their reasons. Submitting a request is not reported as a successful resume. Resume always uses the recorded provider’s exact native session, worktree, generation, candidate/review authorization, configuration, credentials, budgets, and normal capacity locks. A Claude executable changed by an external upgrade or another user-managed session legitimately fails the frozen executable check; Taskdeck does not pin, downgrade, or copy the old binary, so recovery requires a fresh accounted handoff. Paused, Needs input, Awaiting review, completed, cancelled, archived, isolated-validation, stale/replaced, missing-history, incompatible-policy, or process-uncertain sessions remain stopped. There is no fresh-session fallback labeled as restoration. Auto mode retries only a capacity wait; a real preflight or proven non-delivery failure remains visible for human recovery instead of spending another provider turn automatically.
 
 A host-restart resume includes a fixed notice identifying the host interruption
 and telling the agent to verify any in-flight command before repeating it. The
@@ -451,7 +462,7 @@ Compare it with the approved plan, then choose **Approve planned documentation
 update**. The preview is read-only; approval uses the exact displayed content
 hashes and task bindings, never the comparison. If the task, attempt or plan
 changes after preview, approval is refused until you review a fresh preview.
-LLMRelay never restores or discards the edit for you. Other recovery holds must
+Taskdeck never restores or discards the edit for you. Other recovery holds must
 be resolved through their own actions.
 
 When an automatic instruction delivery failed because such a file still differs
@@ -483,7 +494,7 @@ the implementation or its reviews. Ordinary recovery and review gates still appl
 
 ### Preview and bounded restoration
 
-Use **Preview restart** under **Restart and recovery tools** in Workspace, or run
+Choose **More → Diagnostics → Restart → Preview restart**, or run
 `llmrelay restart-preview --data-dir <INSTANCE>` against the running service, to
 inspect recorded sessions before stopping work. Preview runs only when requested.
 It does not drain, signal, reconcile, reserve a launch, or change saved state.
@@ -504,8 +515,10 @@ does not approve a recovery or change any workflow state. The unscoped `state`
 command still returns the full workspace projection and has a 16 MiB response
 limit. Control requests remain limited to 1 MiB.
 
-One distinct selected session uses the direct resume path. **Resume eligible**
-and selections with two or more distinct sessions create a durable batch of at
+Choose **Select eligible matches**, review the selection including hidden
+rows, then choose **Resume selected**. One selected session uses the direct
+resume path. The CLI's `--eligible` option and selections with two or more
+distinct sessions create a durable batch of at
 most four, ordered by manager role, candidate creation time and session ID.
 Responses distinguish queued work from resumed sessions and list every omitted
 session. Replaying an operation returns its original result without adding work.
@@ -537,16 +550,16 @@ Output ownership is recorded before a check starts, so a service interruption
 or an early inspection failure cannot erase the need to verify stream closure.
 A proven failure to start the process clears that provisional output hold.
 If a check stops but its output remains open, the task stays in recovery. Keep
-LLMRelay running: it retains the output readers and checks them without waiting
+Taskdeck running: it retains the output readers and checks them without waiting
 indefinitely. Once both streams close, it saves that evidence before releasing
 the readers. Recovery still verifies the recorded process generations and group;
-closed output alone does not prove those processes stopped. Restarting LLMRelay
+closed output alone does not prove those processes stopped. Restarting Taskdeck
 before output closure loses those readers, so same-boot recovery cannot clear
 this particular hold using only absent recorded processes. A verified operating
 system restart can establish that the prior output writers are gone. Human
 annotations cannot replace either proof.
 
-If saving a check's completion fails, LLMRelay retains its pending recovery
+If saving a check's completion fails, Taskdeck retains its pending recovery
 transition along with the output readers. Once storage is writable again, it
 records an actionable recovery hold and any observed output closure without
 rerunning the command or treating its unsaved result as a pass.
@@ -565,7 +578,7 @@ current process state; active or unknown processes still require reconciliation.
 If the connection fails before a reply arrives, the outcome remains uncertain:
 inspect the instance status before deciding whether another stop is needed.
 
-Drain disables new dispatch, interrupts owned PTY and configured-check processes, and waits until recorded processes are absent. Closing the browser does not stop the host. Nondelivery requires evidence that the provider never started, such as an explicit pre-provider failure acknowledgement from the launch wrapper. Proven provider nondelivery keeps the request unspent, but uncertain wrapper cleanup still fences another launch until positive reconciliation. Once the provider starts, cleanup can prove that its processes stopped, but cannot prove that it never received the prompt; an uncertain delivery keeps its review round spent and its workflow authority fenced until recovery. Recovery records the process-group leader's generation separately from the provider child and observed descendants. After an unexpected restart, complete process inventory may prove those generations absent or positively identify an unrelated replacement group without signaling it. A changed stable operating-system boot UUID can prove prior-boot absence; restarting LLMRelay or migrating an older identity format cannot. Human recovery text is an annotation and cannot declare an unknown process quiescent.
+Drain disables new dispatch, interrupts owned PTY and configured-check processes, and waits until recorded processes are absent. Closing the window does not stop the host. Nondelivery requires evidence that the provider never started, such as an explicit pre-provider failure acknowledgement from the launch wrapper. Proven provider nondelivery keeps the request unspent, but uncertain wrapper cleanup still fences another launch until positive reconciliation. Once the provider starts, cleanup can prove that its processes stopped, but cannot prove that it never received the prompt; an uncertain delivery keeps its review round spent and its workflow authority fenced until recovery. Recovery records the process-group leader's generation separately from the provider child and observed descendants. After an unexpected restart, complete process inventory may prove those generations absent or positively identify an unrelated replacement group without signaling it. A changed stable operating-system boot UUID can prove prior-boot absence; restarting Taskdeck or migrating an older identity format cannot. Human recovery text is an annotation and cannot declare an unknown process quiescent.
 
 Offline diagnostics and sanitized export use the same selected data directory:
 
@@ -580,15 +593,13 @@ The export is a standards-compatible ZIP containing `manifest.json`, sanitized a
 
 Setup previews, runtime proof challenges, local workspace and service paths, and freeform failure details are omitted. Correlation IDs, states, timestamps, hashes, capability keys, and normalized failure categories remain available for debugging.
 
-If the dashboard reports **browser session required**, use the authenticated browser opened by the current `serve` startup, or the current one-use login link when running with `--no-open`. A previously consumed link is not reusable after its session is lost. If a Unix socket path is rejected, choose a normal absolute data directory; LLMRelay uses a deterministic short private socket directory and fails closed on symlinks, wrong ownership, or permissive existing directories. If a task is blocked on setup or capability, open its project setup and review the exact missing profile or installation evidence. Existing files and native provider policy must be preserved; editing global hooks or adding bypass flags is not a recovery action.
-
 ## Existing installation compatibility
 
-`llmrelay` is the primary executable and package name. Packages also include `bin/agenticjira` as a legacy executable alias. Both use the same instance selection. An explicit `--data-dir` takes precedence over a saved fresh instance. Without either, LLMRelay uses the existing `~/Library/Application Support/AgenticJira` folder if the new Default folder does not exist. This preserves path-bound installations, sockets, logs and recovery points. The repository itself also remains at `/Users/murali/Private/GitHub/AgenticJira`.
+`llmrelay` is the primary executable and package name. Packages also include `bin/agenticjira` as a legacy executable alias. Both use the same instance selection. An explicit `--data-dir` takes precedence over a saved fresh instance. Without either, Taskdeck uses the existing `~/Library/Application Support/AgenticJira` folder if the new Default folder does not exist. This preserves path-bound installations, sockets, logs and recovery points. The repository itself also remains at `/Users/murali/Private/GitHub/AgenticJira`.
 
 ## Recovery actions and bounded waits
 
-Needs your attention and the owning task/setup screen explain who can advance a
+The board, the task and Project settings explain who can advance a
 blocked operation, what it is waiting for, and the available action. A visible
 action is guidance: the service rechecks its current task version, session,
 generation, policy and process ownership when submitted. A stale screen cannot
@@ -596,10 +607,10 @@ authorize a replacement or bypass an approval.
 
 | Situation | Next action and boundary |
 | --- | --- |
-| Agent asks a question or reports a blocker | Read the report shown in the task’s **Overview**. In TRIP, **Send reply** sends guidance to the manager, including when another role asked the question; it does not approve or continue work. Check the reply’s delivery state and choose **Retry** in Controls when offered and the issue is resolved. For a Single agent run, enter the answer beside **Resume agent** and use that action when offered. Existing candidate reports, review budgets and approval gates are preserved. |
+| Agent asks a question or reports a blocker | Read the report shown in the task’s **Overview**. For TRIP, use **Send reply** when available or type in the interactive Manager terminal in Watch. A reply cannot approve work. Check the reply’s delivery state and choose **Retry** in Controls when offered and the issue is resolved. For a Single agent run, enter the answer beside **Resume agent** and use that action when offered. Existing candidate reports, review budgets and approval gates are preserved. |
 | Exact native resume rejected after runtime identity changes | Review the reason. **Start a fresh session** is available only if the same role profile and current authority still qualify. It consumes a fresh call; it is not native resume. |
 | Role, candidate, configuration, hook trust, native history or invocation provenance changed | Review the current role authority or prepare corrected verification. Old approval evidence cannot be reused as replacement authority. |
-| Resume or review authority already spent | New explicit authorization is required; the dashboard cannot reset the allowance. Unknown permanent rejections remain terminal with their reason. |
+| Resume or review authority already spent | New explicit authorization is required; Taskdeck cannot reset the allowance. Unknown permanent rejections remain terminal with their reason. |
 | Reviewer exited without a verdict | A known conversation offers **Resume the stopped session**. If no resumable conversation was established, the service measures the current profile and records recovery without starting another agent. The delivered review remains spent. |
 | Failed reviewer has used its authorized rounds, below the five-review limit | **Allow one more code review** or **Allow one more plan review** adds exactly one authorized round. It does not launch an agent; refresh and use **Start a fresh session** only when the exact recovery binding qualifies. |
 | Saved candidate needs code review after all five ordinary reviews were spent | The task explains **Code review limit reached**. Continue, Run next and Retry cannot add a sixth review. Leave the candidate held for inspection or use **Cancel**, which preserves recorded work and history. The dedicated final-repair recheck retains its separate receipt rules. |
@@ -607,7 +618,7 @@ authorize a replacement or bypass an approval.
 | Workspace preparation refused to overwrite changed workflow or guidance files | The task explains which case applies. A guidance file that differs from the commit can be restored and the reservation retried. Workflow files changed again after setup cannot be fixed by retrying, because the workspace always starts from the recorded commit: choose **Verify and cancel reservation** (this cancels the task), commit the changes, choose **Validate and relink**, then create the task again. The failed reservation stays recorded. |
 | Service cannot prove process exit | Resolve exact process ownership before resuming or replacing work. A quiet terminal is not proof of exit. |
 | Graceful stop exceeds 30 seconds | The service records recovery for the exact managed process. Choose **Ask it to stop again** or explicitly **Force stop this process** when offered. |
-| Browser request times out | Refresh and reconcile. The operation may have succeeded; retain its operation ID until a definitive result rather than submit a new operation blindly. |
+| A request times out | Refresh and reconcile. The operation may have succeeded; retain its operation ID until a definitive result rather than submit a new operation blindly. |
 
 The question panel uses the exact report linked to the current input hold. A later report from another role does not replace it. If its source is missing, superseded or belongs to a replaced session, the panel explains that and offers **Refresh** and **Open Activity**. Activity retains report history. A report without a recorded plan link can open the task’s current plan only as context; the agent’s own wording identifies any intended section.
 
@@ -633,8 +644,8 @@ current authenticated invocation. A valid internal handoff does not create a new
 human-input hold. An unusable historical handoff requests one Manager correction
 and cannot silently fall back to older instructions.
 
-For an eligible failed task session, **Stop failed session and pause task** in
-Session Access requests a graceful stop for that exact session and reserves a
+For an eligible failed task session, **Stop failed session and pause task**
+in **More → Sessions** requests a graceful stop for that session and reserves a
 durable task pause. Other active agents may finish their current work. The
 button does not mark the provider ready, resend input or switch models. A setup
 session uses its existing setup controls instead.
@@ -759,11 +770,9 @@ and `requested_by` stay, and the audit event keeps the previous row and your
 reason. Nothing is resumed, released or dispatched, and task holds, attention
 and review counts are unchanged. Identical replay returns the stored result.
 
-Browser reads have an eight-second response deadline and mutations have a
-15-second response deadline. These bound browser waiting, not the lifetime of an
-accepted operation. Selected checks return after reservation and spawn are
+A client timeout does not stop an accepted operation. Selected checks return after reservation and spawn are
 recorded; a service-owned worker continues output capture and the check's own
-timeout. Closing the browser or aborting its request does not cancel the check.
+timeout. Closing the window or aborting its request does not cancel the check.
 After service restart, check recovery uses the recorded check and process identity.
 
 After a CLI upgrade, an old native session may fail exact resume because its
@@ -776,7 +785,7 @@ failures and missing invocation provenance retain their separate recovery routes
 Upgrade-rejection evidence records the actual attempted executable and capability
 identity separately from the old session. Fresh recovery requires the latest
 applicable evidence itself to be Supported for that identity and role profile.
-A newer unverified or unsupported result blocks a stale dashboard action, and the
+A newer unverified or unsupported result blocks a stale action, and the
 service rechecks the evidence at final dispatch before reserving provider work.
 
 ### Replan after a terminal review
@@ -846,10 +855,10 @@ path with portable provenance changes the manifest hash. Existing project setup,
 attempt workspaces and retained sessions remain bound to their recorded identity;
 the new build does not silently rewrite those bindings.
 
-When the dashboard reports stale project readiness, use the project setup flow to
-review and activate the current bundled workflow and complete the required fresh
-role qualification. An attempt pinned to the previous workflow or workspace policy
-still needs fresh attempt lineage through the available task recovery controls.
+When Taskdeck reports stale project readiness, open the draft’s **Task
+settings** and choose **Prepare and queue**. Review the current team and
+the proposed checks. An attempt pinned to the previous workflow or
+workspace policy still needs a fresh attempt through task recovery.
 Project reactivation alone does not make an old attempt or native session current.
 An exact-resume refusal requires the appropriate fresh accounted session flow and
 current capability evidence; repeatedly retrying the old binding cannot repair it.
@@ -860,8 +869,8 @@ reuse old qualification evidence to bypass these checks.
 ## Database restore points
 
 The database commands operate on the instance selected by `--data-dir` and never
-migrate it. Inspect, check and manual backup require current schema 53. Verify
-and restore accept schema 53 and the supported prior schemas 31–52, requiring the
+migrate it. Inspect, check and manual backup require current schema 55. Verify
+and restore accept schema 55 and the supported prior schemas 31–54, requiring the
 manifest version to match the actual SQLite version. Unknown versions are refused.
 
 Service start holds the exclusive instance lock, reconciles an interrupted
@@ -872,7 +881,7 @@ the default backup directory. It checks migration space again after publication.
 A failed preflight or backup prevents migration. Missing and already-current
 databases do not require this extra snapshot.
 
-Supported schemas 31–52 then upgrade to 53 through the existing migration
+Supported schemas 31–54 then upgrade to 55 through the existing migration
 transactions. Each failed migration rolls back its own transaction; earlier
 successful steps may remain committed. The failure identifies the verified
 restore point and offline recovery command. Startup never automatically restores
@@ -957,7 +966,7 @@ the next attempt is due one interval after that attempt finishes, including a
 failed attempt. Delayed service ticks do not produce a catch-up burst. Restart
 begins a new schedule and requires the flags again. Draining and database restore
 holds suppress new backups. This schedule is configured at launch, not saved in
-dashboard settings, and does not run while the service is stopped.
+app settings, and does not run while the service is stopped.
 
 The worker uses its own read-only connection and a consistent committed WAL
 snapshot. It releases that source snapshot after copying and verifies the staged
@@ -998,11 +1007,11 @@ bindings still match the journal. Changed evidence is a refusal, not permission
 to overwrite it. Later replacement phases are reconciled from the journal.
 
 A restored instance is held for reconciliation. Old credentials, reusable
-permission rules and automatic resume authority are invalidated. The dashboard
+permission rules and automatic resume authority are invalidated. Taskdeck
 may be available for inspection and safe recovery, but execution remains fenced.
 Restoring an older snapshot first installs its original schema and commits this
 hold. A later service start makes a new verified snapshot and attempts the
-supported forward upgrade while retaining the hold. This build serves schema 53;
+supported forward upgrade while retaining the hold. This build serves schema 55;
 a persistent migration defect still requires a corrected build or operator
 repair. Restoring the data does not promise that a failing migration will succeed
 or launch a compatible older executable.
@@ -1023,14 +1032,14 @@ Success on `release-hold` leaves projects and work paused: resuming normal work
 is a separate explicit action and requires current authority. Release does not
 restore old approvals or launch agents.
 
-The dashboard shows one instance restore-hold explanation with exact recorded
+Taskdeck shows one instance restore-hold explanation with exact recorded
 session, claim, check, freeze and recovery blockers, plus affected-task links.
 Current boot, displaced-process, journal and external-path checks remain marked
 unobserved until offline verification. Offline release uses the same recorded
 prerequisite enumeration and still performs its current environment checks.
-A dashboard explanation cannot release the hold.
+A status message cannot release the hold.
 
-If the displaced database was unreadable, LLMRelay cannot inventory all old
+If the displaced database was unreadable, Taskdeck cannot inventory all old
 processes. It records a valid OS boot identity before replacement and requires a
 verified machine reboot after that point before release, in addition to the
 other prerequisites. A reboot performed before restore does not satisfy this
@@ -1041,32 +1050,23 @@ inventory query cannot use the unreadable-data fallback.
 
 ## Provider compatibility explanations
 
-Role settings, project setup and diagnostics show the reviewed contract candidate,
-missing evidence and next step for a provider profile. Expand details for the pack,
-contract revision and observed version. A candidate match is not a Supported profile:
-the existing exact-profile qualification requirements still apply.
+**Providers → Overview** shows the service’s current support for each
+installed version. **Verification history** shows results tied to projects
+and tasks. A supported version still needs current evidence for the exact
+agent and access requested. Existing sessions retain their recorded binding.
 
-Unknown provider versions cannot use a matching contract's launch or resume paths.
-Follow the displayed next step rather than repeatedly retrying the old session.
-The current bundle names exact Codex CLI 0.157.1 as a candidate. Older 0.155.1
-proofs remain historical and cannot authorize the new executable. The Claude
-bundle has no production version selector yet, so it directs operators to an
-updated LLMRelay release. Native role qualification remains required for each
-exact profile; engineering fixtures do not supply that evidence. Manifests are
-shipped with the application, not downloaded or edited
-through dashboard settings.
+The app accepts [signed compatibility updates](PROVIDER_COMPATIBILITY.md)
+for the supported update channels. An update cannot add a missing adapter
+or replace a project check. If the installation is unsupported after a
+refresh, use a listed version or wait for an app update.
 
 ## Local client protocol compatibility
 
-The dashboard, human CLI, and cmux attachment client use protocol generation 1.
-Use the CLI packaged with the running service. The browser discovers the
-authenticated `/api/protocol` descriptor before operational requests and refreshes
-that discovery after observing a different service incarnation. Every operational
-HTTP request must declare a compatible generation and required transport features.
+The bundled client negotiates the current generation and required features over private local sockets.
 The human control socket requires a compatible Hello before any business request;
 attachment connections identify themselves separately from ordinary CLI clients.
 
-A protocol refusal occurs before business dispatch. Reload the dashboard or use
+A protocol refusal occurs before business dispatch. Update Taskdeck or use
 a matching packaged CLI; do not automatically restart the service or replay a
 mutation. An old or closed control connection may prevent discovery entirely.
 That does not establish whether the server is old or merely unavailable. Ordinary
@@ -1078,11 +1078,17 @@ provider, replace native capability evidence, or grant workflow or input authori
 
 ## Foreground recipe schedules
 
-In a project’s Task templates page, create a daily or weekly schedule for an exact recipe
-revision. New schedules start paused. **Enable** or **Resume** arms the next strictly
-future occurrence; **Pause** stops intake. Times are canonical UTC, with a local-time
-preview; daily means 24 hours and weekly means 7 days, not a DST-aware local calendar.
-Edits reanchor to a future occurrence without changing already-created tasks.
+On the Mac, open **More → Automation** and create a recipe first. Choose **Use for
+schedule** on the saved recipe to start with that revision. For project notes,
+choose **I wrote it** for your own information or **Choose a file…** for a
+source at the registered commit. Local edits to the file are excluded.
+
+Under **Automation → Schedules**, create a daily or weekly schedule for an
+exact recipe revision. New schedules start paused. **Enable schedule** or
+**Resume schedule** arms the next future occurrence. **Pause future drafts**
+stops intake. The service stores UTC times and shows a local preview.
+Intervals are 24 hours or seven days, so the local hour can change at a
+clock change. Edits leave existing drafts intact.
 
 Scheduling runs only while the foreground service runs and execution is enabled,
 with drain and restore holds respected. In **Create draft** mode it creates backlog drafts, including
@@ -1095,7 +1101,7 @@ The page shows next fire and last outcome, including missed or skipped-ineligibl
 events. Ineligible pinned configuration/checks are reported and that occurrence is
 not retried; re-save the recipe and explicitly edit the schedule to its new revision.
 Archiving a recipe pauses its schedules; archiving schedules preserves fire history.
-A profile set cannot be archived while active recipe/schedule references depend on it.
+The service preserves team revisions referenced by recipes and schedules.
 Created tasks retain their provenance and ordinary authority checks.
 
 Automatic recipe execution is retired. Existing automatic schedules keep their
@@ -1120,7 +1126,12 @@ another request. No old grant can authorize a new launch or signal after restore
 
 ### Sessions waiting at startup
 
-A running provider process is not proof that work has begun. The session card shows **Waiting for startup** while its current readiness is unknown, including after a retained resume. Choose **View output** to inspect a possible native startup prompt, then **Take keyboard control** if it needs an answer. If Codex displays **Hooks need review**, inspect the listed hooks before deciding whether to trust them. Choose **Release keyboard control** afterward so automatic work can continue. The notice clears when current readiness is reported or the process exits; it does not infer a particular prompt from terminal text or authorize hook trust. Process, launch, readiness, and capture diagnostics remain under **Technical details**.
+**Waiting for startup** means the service has not confirmed readiness.
+Open the session in **Watch** to check for a native prompt. If the session
+accepts input, choose **Take keyboard**, inspect the folder and hooks, then
+choose **Return control** after answering. A process can be running without
+having started the task. The notice clears on confirmed readiness or exit.
+Use **Technical details** for process, launch and capture diagnostics.
 
 ## Permission notices and appearance
 
@@ -1143,14 +1154,14 @@ available, while process-dependent actions wait. A drain cannot report verified
 quiescence or finish shutdown solely because its lists are empty when the process
 inventory is unknown.
 
-The dashboard lists current waits in **Waiting for you now**. A managed approval opens the exact request in Approvals; a provider-native prompt or turn failure opens the exact agent output. An independent task hold remains visible alongside an approval. A failed or uncertain approval response requests fresh state and is never automatically resent.
+**All projects → Needs you** lists current waits. On the task, **Review permission** opens the exact request in Approvals. **Open waiting session** takes you to the agent that needs input. An independent task hold remains visible alongside an approval. A failed or uncertain approval response requests fresh state and is never automatically resent.
 
-For a generic native prompt, **Dismiss notice** in Session Access hides the
-currently displayed notice throughout LLMRelay. This acknowledgement is shared
-across dashboards and survives reconnect and service restart. It does not answer
+For a generic native prompt, **Dismiss notice…** in the session hides the
+currently displayed notice throughout Taskdeck. This acknowledgement is shared
+across windows and survives reconnect and service restart. It does not answer
 the prompt, resolve a permission request, change readiness or grant permission.
-The session retains **Notice dismissed; native status unknown**, and **View
-output** and keyboard control remain available. Exact managed approvals remain
+The session warns that the provider may still be waiting. You can still
+read the output and take keyboard control when available. Exact managed approvals remain
 visible and actionable independently.
 
 Dismissal covers only notifications already included in that displayed notice.
@@ -1165,21 +1176,9 @@ appears in attention when trusted input acceptance has not been observed for
 30 seconds. The notice opens that agent's output. It is an observation, not a
 claim that the agent is stuck or permission to resend. An older invocation's
 hook, ordinary tool activity or a running process cannot establish acceptance.
-The dashboard's existing 30-second state refresh updates time-dependent notices
-even without a committed state change, so the notice can appear on the next
-refresh after its threshold; background-browser throttling or disconnection may
-delay presentation. Initial-launch acceptance is not covered by this notice.
+Refresh the task to recheck time-sensitive notices after reconnecting. Use the menu bar to manage notifications and Settings to choose the appearance.
 
-If dashboard rendering fails, the page displays a recovery screen with an
-explicit **Reload page** button and collapsed, sanitized technical details.
-Reloading does not replay a mutation. The boundary covers rendering failures;
-ordinary request failures continue to use the existing error messages.
-
-Choose **Enable browser notifications** to enable alerts for this dashboard visit and request browser permission if needed. Previously granted site permission does not enable app alerts by itself. New waits may notify while the dashboard is unfocused; denied or unavailable browser support leaves the in-app notice available. Initial and reset snapshots list current waits without replaying historical alerts. An alert is navigation, never permission or proof of provider execution. External Codex completion watchers are separate local engineering tooling.
-
-Session Access keeps **Session open**, native accepted-turn evidence and report submission separate. An implementation report awaits processing or verification; neither label means the task is accepted. A later accepted turn can make that report historical. For native dialogs without a supported signal, use **View output** and explicit keyboard control; the app does not guess from terminal text. See the [signal matrix](PERMISSION_SIGNAL_MATRIX.md).
-
-The sidebar **Appearance** selector offers System, Light and Dark. An explicit choice overrides the operating-system preference and is stored for this browser origin. System follows the operating-system preference; unavailable or invalid preference storage falls back to System.
+The session view keeps **Session open**, native accepted-turn evidence and report submission separate. An implementation report awaits processing or verification; neither label means the task is accepted. A later accepted turn can make that report historical. For native dialogs without a supported signal, use **View output** and explicit keyboard control; the app does not guess from terminal text. See the [signal matrix](PERMISSION_SIGNAL_MATRIX.md).
 
 ### Provider capacity and usage recovery
 
@@ -1191,17 +1190,18 @@ known reset time. IDs and source bindings remain in Technical details.
 
 For a live failed invocation, choose **Stop failed session and pause task** when
 the service offers its exact binding. Wait for confirmed exit and process-group
-quiescence. The dashboard then permits a separate **Release provider hold**
+quiescence. Taskdeck then permits a separate **Release provider hold**
 request. Release sends no input. Use **Continue**, **Run next**, or an eligible
 existing resume action separately; queued or blocked receipts are not running
 claims. Pending or uncertain stop/release requests retain their original identity
 and payload across reconnects; refresh does not retry them automatically.
 Normal Pause and Cancel controls remain subject to their existing prerequisites.
 
-**Choose model or provider** opens the affected role settings. Manager replacement
-uses the existing manager-change controls; implementer/reviewer replacement still
-requires the appropriate verified checkpoint. Explorer and setup actors do not
-gain a new checkpoint switch. Follow their displayed existing controls instead.
+For a task that has never started, review **Task settings → Workflow**.
+Choose the team or agent before queueing again. A running task keeps its
+recorded agents. Resolve the hold on its existing session, or preserve the
+work and create a new task if that session cannot continue. Changing a preset
+does not update an active session.
 
 Claude can report subscription allowance rejection through the same `rate_limit`
 failure hook used for other limits. The recovery guidance therefore says a rate
@@ -1272,7 +1272,7 @@ replaying workflow actions. A lost transaction or failed rollback, savepoint
 release or commit remains a workflow failure.
 
 Candidate observations are private. Opening, resolving or changing a visible
-observation advances the dashboard revision; unchanged sweep timestamps do not.
+observation advances Taskdeck revision; unchanged sweep timestamps do not.
 Read-only process snapshots retain unknown ownership as unknown.
 
 The [workflow guide](WORKFLOWS.md) lists thresholds and recurrence rules. The
@@ -1287,43 +1287,35 @@ subject, not absence from a page or activity from another role.
 
 ## Completed setup and runtime probe sessions
 
-After a retained Codex or Claude discovery/profile-probe session, or a fresh
-Claude final-verifier probe, submits its accepted capability report, the coordinator closes that same invocation once its current
-native Stop and process inventory prove it is idle. Human keyboard control,
-pending permissions, uncertain guidance and recovery holds prevent the stop.
-The stop reservation is one-shot and does not launch a replacement or spend
-another resume. Setup still waits for a confirmed process exit before admitting
-the next stage. A saved discovery proposal does not need editing while that exit
-is pending; inspect **View output** and any recovery action if it remains open.
+During preparation Taskdeck waits for the exact session to finish its
+approved work. It checks the native stop and process inventory before
+closing the invocation. An input lease, pending permission, uncertain
+delivery or recovery can hold this step. Inspect the session, answer any
+prompt and return the keyboard. See [interrupted checks](PROJECT_SETUP.md#interruptions-during-preparation)
+if the session has stopped but its status remains unresolved.
 
-Ordinary runtime probes use the same guarded turn closure. The first retained
-invocation exits without a report and keeps its one recall allowance. After
-positive exit evidence, **Resume same native session** starts that recall;
-LLMRelay never spends it automatically. The accepted reporting turn, including
-a fresh-only final verifier, also closes once idle. Closing a failed report
-preserves its failure; closing a passed report leaves **Publish exact ordinary
-proof** as a separate action. The exact authorized fixture, profile, permit,
-current invocation and report stay bound throughout.
+The first retained runtime turn exits without a report. After confirmed
+exit, the app can use its approved follow-up to collect the report from
+the same conversation. The Final Verifier starts fresh. Taskdeck records
+a passing result only when the fixture, settings, attempts, commands,
+invocation and accepted report match. Closing a session cannot turn failure
+into success. A rejected report stays in the history of that invocation.
 
-When runtime command evidence fails the exact native command/count check,
-LLMRelay records the rejection against that invocation and marks verification
-failed. It does not save an accepted role result or publish proof. The same
-guarded idle closure releases the session; the rejection remains visible after
-exit. Choose **Prepare a new verification** to review a corrected scope and its
-additional call allowance. Replaying the rejected submission returns the same
-rejection, and neither closure nor replay authorizes another agent call.
+For a failed check, correct the cause and return to **Prepare and queue**
+on the draft. A fresh check needs new approval. Refreshing or resubmitting
+a rejected report cannot authorize another paid call.
 
 ## Missing-report reminders
 
 In project settings, enable **Remind agents to submit reports**, then choose **Save report reminders**. The setting is off by default and applies to eligible current and future sessions. Additional prompts may use provider quota. Each role generation can spend at most two reservations across its lifetime; cancellation, restart, resume and toggling the setting do not refund them. A replacement generation has its own allowance.
 
-The existing guidance display records the reservation count and delivery state. Queued or typed text is not proof of submission; matching native prompt evidence establishes submission, and explicit acknowledgement is separate. Worker reminders do not require a manager acknowledgement. If delivery is uncertain, inspect the agent output before deciding what to do next; LLMRelay does not resend the reminder or Enter automatically.
+The existing guidance display records the reservation count and delivery state. Queued or typed text is not proof of submission; matching native prompt evidence establishes submission, and explicit acknowledgement is separate. Worker reminders do not require a manager acknowledgement. If delivery is uncertain, inspect the agent output before deciding what to do next; Taskdeck does not resend the reminder or Enter automatically.
 
 Disabling and saving prevents future writes, including Enter if it has not been written yet. Text already pasted cannot be retracted. Pauses, permission requests, recovery holds and manual input ownership continue to take precedence. Missing trustworthy safe-stop evidence leaves the session ineligible: reminders do not resolve the provider-dependent automatic-readiness limitation.
 
 ## History search
 
-**History → Tasks** retains completed and archived tasks with the existing
+**More → History → Tasks** retains completed and archived tasks with the existing
 Archive and Restore controls. **Search** reads saved task text, human comments,
 report summaries and plans, review feedback, Explorer decisions, result feedback
 and rework feedback across all attempts. Archived tasks are included unless you
@@ -1333,8 +1325,8 @@ when an internal project identifier is supplied directly.
 Choose a project or source filter, enter text, then select **Search**. Matching
 is literal: `%`, `_` and quotes have no special meaning. ASCII letters ignore
 case; other letters match case exactly. Queries are limited to 256 UTF-8 bytes.
-Results show bounded excerpts, with up to 40 results per page. **Load more**
-continues the same query; if saved state changes or the service restarts, use
+Results show bounded excerpts, with up to 40 results per page. **Next page**
+continues the same query. If saved state changes or the service restarts, use
 **Refresh search**. Changing filters discards the earlier pages.
 
 Select a result to read that exact saved source, including a previous attempt.
@@ -1347,18 +1339,18 @@ historical evidence never grants approval or changes workflow state.
 
 ## Codex observed usage
 
-Session cards show **Observed usage (partial)** or **Usage unavailable**. Expand
-**Technical details** for current-turn and session counts, observed response count,
-source and last observation time. The task **Summary** shows its durable observed
-total across attempts and sessions, including sessions outside the dashboard's
-recent-history window. Cached input is included in input; reasoning is included
+In **More → Sessions**, expand **Session details → Identifiers and usage**
+for current-turn and session counts, observed response count, source and last
+observation time. For totals across attempts, open **Providers → Usage**,
+choose a project and expand **Tokens by task** under **Recorded task usage**.
+Only tasks with reported counts appear in the list. Cached input is included in input; reasoning is included
 in output. Neither is added again to the provider-reported total. An explicitly
 observed zero is zero; an absent cache-write count is unavailable.
 
-**History → Observed usage and comparisons → Session usage** compares projects, workflow families or roles.
-Choose filters and select **Apply**. **Sessions started (UTC)** selects sessions
-by their saved start date, including both selected endpoint dates; the values
-include those sessions' lifetime observations, even responses observed later.
+**More → History → Usage and comparisons → Session usage** compares projects, workflow families or roles.
+Choose filters and select **Apply**. **From** and **Through** select
+sessions by creation date, including both local days. The values include
+those sessions' lifetime observations, even responses observed later.
 These are session cohorts, not spending totals for a calendar interval. Archived
 tasks and earlier attempts in ordinary projects are included; internal setup
 fixtures are excluded. Unrecognized workflow identities appear as **Unknown
@@ -1394,8 +1386,8 @@ promotes readiness or releases a provider hold.
 ## Claude report permissions and policy migration
 
 Managed Claude read-only roles use the supported `default` permission mode. If a
-direct `role report` command reaches the Approval inbox, inspect the exact command
-and choose **Approve once** or **Deny**. Always approve is unavailable. The same
+direct `role report` command reaches **Approvals**, inspect the exact command
+and choose **Allow once** or **Deny**. Always approve is unavailable. The same
 one-time fallback applies to direct ordinary `role context --index` and
 `role context --page <cursor>` commands; bare context, shell filters and wrappers
 gain no approval exception. A report command must still
@@ -1421,56 +1413,68 @@ from the earlier permission-mode migration. Requalify affected profiles and Main
 actors under this policy before new admission; frozen sessions keep their old
 identity. This change does not retroactively combine those qualification rounds.
 
-The mode, reviewer hooks and workspace/protected-root write denials change the
-Claude read-only capability identity. Historical evidence and sessions retain
-their frozen identity. Requalify affected selected profiles, reverify Main actors
-where applicable, and use the versioned **Change Manager** action with current
-proof, including when the selected settings revision is unchanged. Preserve the
-existing plan, review budgets and history; replacement does not approve a plan.
+An older Claude permission policy stays bound to the existing attempt.
+Recheck the team and, when applicable, the original folder before new work.
+Previously recorded Manager holds and changes retain their review budgets
+and history. **Continue manager**, when offered, releases only its own hold.
+An earlier failed check stays failed. The service needs confirmed process
+exit, a proven launch failure or a recorded `not_started` state with no
+reservation or owner. Missing session information cannot prove a safe stop.
 
-A failed Main checkout verification does not block **Stop Manager**, either
-**Change Manager** form, or **Continue Manager** when ownership is positively
-settled: its exact session and actor generation show a quiescent exit or proven
-launch nondelivery, or the service recorded `not_started` with no reserved launch
-or live owner.
-The failed record stays unchanged. Active verification, missing or mismatched
-ownership, unresolved resumes, recovery, restart, or keyboard control still
-block these actions. Older sessionless failures without that disposition
-remain holds; absence of a session alone does not prove that nothing started.
-
-Check old-generation guidance and permission waits before replacement. Safe-idle
-replacement requires attention `none` and no unresolved native permission; the
-interrupt form requests a stop when that boundary is unavailable, without
-clearing unrelated attention or recovery holds. **Edit** and **Cancel** apply only
-to unreserved ordinary queued guidance for the current Manager generation, as
-described in [Workflows](WORKFLOWS.md#dashboard-workspace). A version conflict
-on a first submission requires refreshing before submitting a correction. An uncertain
-response retains the original request: inspect its outcome before retrying that saved
-request. A refusal of the replay does not settle the earlier unknown outcome.
+Resolve pending permissions or uncertain deliveries on the original session.
+**Edit guidance** and **Cancel guidance** apply only to unreserved messages
+for the current Manager generation, as described in
+[Workflows](WORKFLOWS.md#task-page-and-watch). Refresh after a version
+conflict. If the response is uncertain, inspect the outcome before retrying
+the saved request. A refused replay cannot settle the original uncertainty.
 Generated reminders, old-generation messages, and reserved or unconfirmed
 deliveries still require their specifically bound recovery actions.
-If it cannot be delivered legitimately to the original generation, stop migration
-for a bounded recovery decision rather than editing records or claiming delivery.
+If delivery to the original generation cannot be verified, keep the recorded
+hold for recovery.
 This change performs no live migration and does not attest network, process or
 outside-protected-root write confinement; see [Security](SECURITY.md#claude-terminal-permissions).
 
 ## Main checkout verification recovery
 
-Task Overview shows the authorized checkout and **Verify Main checkout access**.
+Open the task to review the **Original folder** path and permissions. For
+TRIP, **Check team access…** can continue an interrupted sequence. Review the
+roles, installed versions, remaining paid turns, temporary files and Manager
+handoff. With automatic start off, a queued check waits for you to turn it on.
+The app continues only from a matching sequence of completed checks. If an
+earlier request has an unknown outcome, check its status first.
+
+The service request `verify_main_checkout` accepts an optional
+`publish_functional: true` for one explicitly selected TRIP role. This asks
+the service to record the result locally after validating the exact functional
+report. It does not authorize a different role or another attempt. Omit the
+flag for manual review in the service protocol. The Mac app requires
+**Separate workspace** for Single agent. An older direct-access run
+requires separately reviewed native evidence. A passing test in a
+separate workspace cannot supply that evidence.
+
+The service checks the approved folder and settings, exact native session
+and invocation, recorded observation and test files. It requires one accepted
+passing report for the final turn and a confirmed process exit. It removes
+only its own unchanged test files. Missing, ambiguous or changed evidence,
+a failed stop or a cleanup error halts automatic progress. Inspect the session
+and files before continuing. A saved proof can exist even if cleanup failed.
+
+To return to a paused sequence, reopen **Task settings → Workflow** on
+the affected task and review the remaining team access request.
+
 A pending verification or possibly active current-attempt session blocks another
 request. For TRIP, a recorded pre-launch failure is terminal and can permit an
 explicit new verification after its control settles and the prerequisite is
 corrected, subject to the current admission and ownership checks. An exited
 session still requires proven process-group quiescence. Historical sessions
-from older attempts do not themselves block the current action. Refreshing never
-sends a new verification automatically.
+from older attempts do not themselves block the current action. Refreshing
+alone cannot authorize a new check.
 
-Single-agent retains one writer generation per attempt, including a generation
-whose native launch failed. If its existing verification is awaiting valid
-evidence, finish that recorded evidence flow. A failed reservation cannot be
-replaced by requesting verification again in the same attempt: cancel the run,
-wait for ownership to settle, and verify fresh authorized lineage. Correcting a
-launch prerequisite does not clear the retained-writer binding.
+Older Single agent attempts retain one writer generation even after a
+failed native launch. A failed reservation cannot be replaced within
+that attempt. Preserve any changes, resolve process ownership and use a
+new task in a separate workspace. Fixing a launch prerequisite alone cannot
+change the recorded writer binding.
 
 Functional Main verification offers publication only after its final turn exits
 with verified quiescence and one accepted passed report revalidates against that
@@ -1509,11 +1513,11 @@ uncertain, the service retains the exact verification and session for explicit
 recovery and preserves the existing resume-failure hold instead of treating the
 launch as not started.
 
-When verification awaits native evidence, inspect its exact session output and
+For manual publication, inspect the exact session output and
 review the recorded observations before publishing matching evidence through the
 contract-specific proof operation. Functional-v2 uses the typed functional proof
 path; inspect current `capability record-proof --help` for its file input. Legacy
-denial payloads cannot substitute for functional observations. The dashboard does not infer proof from consent or completion.
+denial payloads cannot substitute for functional observations. Taskdeck does not infer proof from consent or completion.
 Timeout/cancellation requests a stop and retains uncertainty until exit is
 established; neither authorizes a replacement. Do not overwrite files or reset
 the checkout to recover verification. Corrected scope or profile settings need
@@ -1538,9 +1542,9 @@ checks; functional qualification does not release them.
 
 ## Experimental conversation recovery
 
-Structured conversations are available through the project-scoped Conversations dashboard. Execution remains closed while the compiled manifest is unqualified. The experimental `qualified_split_evidence_v1` label distinguishes real-model lifecycle evidence from standalone enforcement diagnostics; it does not claim an observed denied model-tool call. Release qualification does not replace per-project probing and activation. Active conversations share repository and global work capacity with tasks, and their processes count toward session limits. Reserved, stopping and uncertain ownership continue to hold capacity.
+Structured conversations are available through the project-scoped Conversations page. Execution remains closed while the compiled manifest is unqualified. The experimental `qualified_split_evidence_v1` label distinguishes real-model lifecycle evidence from standalone enforcement diagnostics; it does not claim an observed denied model-tool call. Release qualification does not replace per-project probing and activation. Active conversations share repository and global work capacity with tasks, and their processes count toward session limits. Reserved, stopping and uncertain ownership continue to hold capacity.
 
-The dashboard’s Interrupt turn targets the exact session generation and active turn. It waits for both the native acknowledgement and correlated terminal outcome, keeping the process and capacity reservation for a follow-up. The legacy process-stop operation remains separate. Disconnect idle session records one stop request for the exact owned idle process; only verified descendant quiescence releases capacity. Intentional transport closure alone is not proof of exit. Restored pending controls require reconciliation and never automatically resend a signal. Genuine uncertain model input remains held.
+Taskdeck’s Interrupt turn targets the exact session generation and active turn. It waits for both the native acknowledgement and correlated terminal outcome, keeping the process and capacity reservation for a follow-up. The legacy process-stop operation remains separate. Disconnect idle session records one stop request for the exact owned idle process; only verified descendant quiescence releases capacity. Intentional transport closure alone is not proof of exit. Restored pending controls require reconciliation and never automatically resend a signal. Genuine uncertain model input remains held.
 
 Ordinary same-instance recovery may resume an exact native thread only after validating its binding, admission, native history and prior process quiescence. Uncertain delivery remains blocked rather than replayed. The bounded qualification fixture covers forced loss of an idle owned process followed by same-instance application reconstruction and resume; that evidence must not be described as an OS reboot or active-turn process-loss qualification.
 
@@ -1550,19 +1554,18 @@ Startup failures after process creation retain cleanup ownership and attempt exa
 
 A recorded terminal turn remains authoritative if a steering acknowledgement arrives late. The acknowledgement settles against the exact generation, thread and turn without reactivating the completed turn; duplicate terminal notifications do not create another completion.
 
-The browser saves each conversation mutation’s exact request and operation identity before delivery, scoped to the data root and project. Reload reads the saved receipt without resending. Missing receipts and uncertain delivery keep sending blocked; a definitive persisted refusal or confirmed result can release the exact saved request. Unreadable and legacy session-scoped journals stay visible for inspection. Do not clear browser storage to resolve an uncertain request.
+Taskdeck saves each conversation mutation’s exact request and operation identity before delivery, scoped to the data root and project. Reload reads the saved receipt without resending. Missing receipts and uncertain delivery keep sending blocked; a definitive persisted refusal or confirmed result can release the exact saved request. Unreadable and legacy session-scoped journals stay visible for inspection. Do not clear local draft storage to resolve an uncertain request.
 
 Promoted tasks retain immutable conversation source bundles in the state database and backups. Task edits and later conversation activity cannot rewrite them. A source-linked draft cannot be deleted; archive it when available. Restoring a backup preserves these reference bundles but never restores authority to resume a native conversation.
 
-After reconciliation proves the exact uncertain conversation is history-only and its process has exited, **Retain uncertainty and allow separate work** preserves the full original request for inspection and releases only its browser active-request slot. This explicit action does not resolve delivery, resend input, or enable the old conversation. A separate new conversation requires a new deliberate Start. The dashboard checks fresh service evidence and retains the archived request before removing the active slot; storage failure keeps sending blocked. Serialized request limits are checked before publication, and receipt envelopes allow bounded recovery of earlier size-validation refusals. Proven wrapper-spawn nondelivery has an explicit refusal receipt; other failures remain uncertain.
-
+After reconciliation proves the exact uncertain conversation is history-only and its process has exited, **Retain uncertainty and allow separate work** preserves the full original request for inspection and releases only its active request slot. This explicit action does not resolve delivery, resend input, or enable the old conversation. A separate new conversation requires a new deliberate Start. Taskdeck checks fresh service evidence and retains the archived request before removing the active slot; storage failure keeps sending blocked. Serialized request limits are checked before publication, and receipt envelopes allow bounded recovery of earlier size-validation refusals. Proven wrapper-spawn nondelivery has an explicit refusal receipt; other failures remain uncertain.
 
 ## Workflow and provider comparisons
 
-Open **History → Observed usage and comparisons**, select task or run comparisons,
+Open **More → History → Usage and comparisons**, select task or run comparisons,
 choose filters and grouping, and select **Apply**. Task cohorts use task creation;
 run cohorts use attempt creation, not execution start. Date endpoints are
-inclusive UTC days. Archived ordinary tasks and earlier runs are included;
+inclusive local days. Archived ordinary tasks and earlier runs are included;
 internal fixture projects are excluded. Never-run tasks remain visible.
 
 Filters include project, workflow, preset, provider, exact model and effort,
@@ -1572,10 +1575,10 @@ matching-execution token observations have a separately labeled scope. Missing
 historical identity is not filled from today's configuration. No cost estimate
 or causal provider ranking is produced.
 
-Use **Inspect all evidence** or a metric's inspection action to read exact
+Select a metric and choose **Inspect evidence** to read exact
 historical task/run/session, decision, check, recovery and timing facts. Source
 links read supported historical sources separately; unavailable sources do not
-replace saved facts. **Open task (current context)** opens current task state.
+replace saved facts. **Open task** opens current task state.
 Applied results retain their filters while controls are edited. Changed saved
 state or service incarnation requires **Apply again**, including before the
 first evidence read. Groups and evidence pages contain at most 50 rows within
@@ -1608,7 +1611,7 @@ process ownership, resume authority or approval.
 
 ## Knowledge history and recovery
 
-An uncertain knowledge mutation retains its operation ID and original body in browser storage. Refresh and inspect its outcome before choosing an explicit exact retry; do not clear the saved request merely because a response was lost. Project and task changes cannot redirect a pending completion into the new view.
+An uncertain knowledge mutation retains its operation ID and original body in local draft storage. Refresh and inspect its outcome before choosing an explicit exact retry; do not clear the saved request merely because a response was lost. Project and task changes cannot redirect a pending completion into the new view.
 
 Private database backups retain knowledge revisions, approval events, receipts and frozen manifests. Restore preserves those historical bytes, but environmental source observations require a new explicit revalidation before future attachments. An old revalidation receipt cannot clear the restore hold. Direct assertions remain assertions. Revalidating knowledge does not release execution recovery holds or restore conversation admission.
 

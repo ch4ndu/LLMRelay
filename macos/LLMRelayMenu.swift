@@ -53,7 +53,7 @@ private final class CommandRunner: Sendable {
         let url = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/llmrelay")
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
         guard values.isRegularFile == true, values.isSymbolicLink != true else {
-            throw MenuError.message("The bundled LLMRelay executable is missing or was replaced by a link. Reinstall the package.")
+            throw MenuError.message("The bundled Taskdeck executable is missing or was replaced by a link. Reinstall the package.")
         }
         executable = url
         desktopQueue.maxConcurrentOperationCount = 3
@@ -294,17 +294,21 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.title = "LLMRelay"
+        item.button?.title = "Taskdeck"
         center.delegate = self
         installMainMenu()
         do {
             runner = try CommandRunner()
             let arguments = CommandLine.arguments
-            if let index = arguments.firstIndex(of: "--data-dir") {
-                guard index + 1 < arguments.count, arguments[index + 1].hasPrefix("/") else {
-                    throw MenuError.message("--data-dir requires an absolute instance path.")
+            for (index, argument) in arguments.enumerated() where argument == "--data-dir" || argument.hasPrefix("--data-dir=") {
+                let folder = argument == "--data-dir"
+                    ? (arguments.dropFirst(index + 1).first ?? "")
+                    : String(argument.dropFirst("--data-dir=".count))
+                guard !workspace.explicitFolder, folder.hasPrefix("/") else {
+                    throw MenuError.message("Open Taskdeck with one absolute data folder path.")
                 }
-                selectedRoot = arguments[index + 1]
+                selectedRoot = folder
+                workspace.explicitFolder = true
             }
         } catch {
             runner = nil
@@ -323,15 +327,15 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             item.submenu = menu
             return menu
         }
-        let app = submenu("LLMRelay")
-        app.addItem(withTitle: "About LLMRelay", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        let app = submenu("Taskdeck")
+        app.addItem(withTitle: "About Taskdeck", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         app.addItem(.separator())
-        app.addItem(withTitle: "Hide LLMRelay", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        app.addItem(withTitle: "Hide Taskdeck", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         app.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
             .keyEquivalentModifierMask = [.command, .option]
         app.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         app.addItem(.separator())
-        app.addItem(withTitle: "Quit LLMRelay", action: #selector(quit), keyEquivalent: "q").target = self
+        app.addItem(withTitle: "Quit Taskdeck", action: #selector(quit), keyEquivalent: "q").target = self
         submenu("File").addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         let edit = submenu("Edit")
         edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
@@ -342,7 +346,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         edit.addItem(.separator())
-        edit.addItem(withTitle: "Find in workspace", action: #selector(find), keyEquivalent: "f").target = self
+        edit.addItem(withTitle: "Find", action: #selector(find), keyEquivalent: "f").target = self
         submenu("View").addItem(withTitle: "Refresh", action: #selector(refresh), keyEquivalent: "r").target = self
         let windows = submenu("Window")
         windows.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
@@ -363,7 +367,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         if window == nil {
             let root = DesktopShell(model: desktop, workspace: workspace) { [weak self] in self?.send($0) }
             let window = NSWindow(contentViewController: NSHostingController(rootView: root))
-            window.title = "LLMRelay"
+            window.title = "Taskdeck"
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
             window.contentMinSize = NSSize(width: 968, height: 540)
             window.setContentSize(NSSize(width: 1330, height: 808))
@@ -383,19 +387,20 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         window?.isVisible == true && window?.isMiniaturized == false && !NSApp.isHidden
     }
 
-    private var canFind: Bool {
-        workspaceVisible && window?.isKeyWindow == true && ([.inbox, .board].contains(desktop.page)
-            || (desktop.page == .overview && workspace.snapshot?.isEmpty == false)) && !desktop.busy && !desktop.readOnly && desktop.confirmation == nil
+    private var findTarget: DesktopFindField.Anchor? {
+        guard let active = NSApp.keyWindow else { return nil }
+        if active === window, desktop.busy || desktop.readOnly || desktop.confirmation != nil { return nil }
+        return DesktopFindField.target(in: active)
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        menuItem.action != #selector(find) || canFind
+        menuItem.action != #selector(find) || findTarget != nil
     }
 
     @objc private func find() {
-        guard canFind else { return }
-        if desktop.page == .overview { workspace.searchRequested = true }
-        else { desktop.workspaceSearchRequested = true }
+        guard let field = findTarget else { return }
+        field.scrollToVisible(field.bounds)
+        field.focus?()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -406,6 +411,10 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         guard sender === window else { return true }
+        guard desktop.terminalOwner.isEmpty else {
+            desktop.showError("Return control in Watch before closing.")
+            return false
+        }
         guard !desktop.busy, !shuttingDown else {
             notice = "Wait for the current action to finish before closing."
             return false
@@ -415,15 +424,16 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     func windowWillClose(_ notification: Notification) { suspendWorkspace() }
     func windowDidMiniaturize(_ notification: Notification) { suspendWorkspace() }
     func windowDidDeminiaturize(_ notification: Notification) { refresh() }
+    func applicationDidBecomeActive(_ notification: Notification) { checkNotificationAccess() }
     func applicationDidHide(_ notification: Notification) { suspendWorkspace() }
     func applicationDidUnhide(_ notification: Notification) { if workspaceVisible { refresh() } }
 
     private func suspendWorkspace() {
+        guard desktop.terminalOwner.isEmpty else { return }
         generation += 1
         waitingActivation = nil
         desktop.suspend()
         forceWorkspace = false
-        workspace.searchRequested = false
         if nextStep == .workspace { nextStep = nil }
         if identity != nil { workspace.clear() }
     }
@@ -435,6 +445,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         guard !shuttingDown else { return }
         if action == .refresh { refresh(); return }
         if action == .diagnostics { showDiagnostics(); return }
+        if action == .notifications { toggleNotifications(); return }
         if action == .notificationSettings { notificationSettings(); return }
         guard !workspace.busy, !workspace.settingUp, let status else { return }
         if busy {
@@ -446,60 +457,123 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         }
         switch action {
         case .refresh: refresh()
-        case .dashboard: openDashboard()
         case .install: install()
         case .start: start()
         case .stop: stop()
         case .diagnostics: showDiagnostics()
-        case .startFresh: confirmFreshInstance()
+        case .startFresh: prepareWorkspace()
+        case .selectWorkspace(let path): prepareWorkspace(path)
+        case .notifications: toggleNotifications()
         case .setupAndStart: setupAndStart()
         case .login: toggleLogin()
         case .notificationSettings: notificationSettings()
         }
     }
 
-    private func confirmFreshInstance() {
-        guard let window, window.attachedSheet == nil, let status, status.canStartFresh,
-              !workspace.stopUnconfirmed, !desktop.hasDraft, !desktop.busy, !hasComments,
+    private struct SwitchReceipt: Decodable, Equatable {
+        let instance_key, destination, confirmation: String
+        let pending, destination_pending, selected: Bool
+    }
+
+    private func prepareWorkspace(_ existing: String? = nil) {
+        let saved = desktop.pending
+        guard let runner, let window, window.attachedSheet == nil, let status, status.canStartFresh,
+              !workspace.explicitFolder, !workspace.stopUnconfirmed,
               status.data_dir == selectedRoot, status.instance_key == identity?.instance_key,
-              desktop.pending == nil, desktop.confirmation == nil, desktop.storageAvailable,
-              desktop.verifyNoPending(status.instance_key) else {
-            notice = "Check for unsaved edits, comments and saved requests before switching workspaces."
+              existing.map({ workspace.otherWorkspaces.contains($0) }) ?? true,
+              desktop.verifyWorkspaceSwitch(status.instance_key, expected: saved) else {
+            notice = "Check the connection and finish any open edits before switching workspaces."
             return
         }
-        let id = UUID().uuidString.lowercased()
-        let folder = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/LLMRelay/Instances/\(id)").path
-        let alert = NSAlert()
-        alert.messageText = "Switch to an empty workspace?"
-        alert.informativeText = "Keep all original data here\n\(selectedRoot)\n\nUse this new folder by default in the app and command line\n\(folder)\n\nThe app won’t move projects, install software or start the service."
-        alert.addButton(withTitle: "Cancel")
-        alert.addButton(withTitle: "Create empty workspace")
+        let folder = existing ?? WorkspaceFolders.instances.appendingPathComponent(UUID().uuidString.lowercased()).path
+        let arguments = ["switch-workspace", folder] + (existing == nil ? ["--create"] : [])
         timer?.invalidate()
         busy = true
         workspace.busy = true
         rebuildMenu()
-        alert.beginSheetModal(for: window) { [weak self] response in
+        runner.run(root: selectedRoot, expectedInstanceKey: status.instance_key, arguments: arguments, decode: {
+            try JSONDecoder().decode(SwitchReceipt.self, from: $0)
+        }) { [weak self] result in
             guard let self else { return }
-            self.busy = false
-            self.workspace.busy = false
-            if response == .alertSecondButtonReturn, self.status == status, !self.workspace.stopUnconfirmed, !self.desktop.hasDraft,
-               !self.hasComments, self.desktop.pending == nil, self.desktop.verifyNoPending(status.instance_key) {
-                self.resolveInstance(freshID: id)
-            } else {
-                self.rebuildMenu()
-                self.poll()
+            guard let preview = try? result.get(), !preview.selected, preview.destination == folder,
+                  preview.instance_key == status.instance_key, preview.pending == (saved != nil),
+                  preview.confirmation.utf8.count == 64, self.status == status,
+                  window.attachedSheet == nil, self.workspaceVisible, self.desktop.verifyWorkspaceSwitch(status.instance_key, expected: saved) else {
+                self.endSwitchReview("Couldn’t verify both folders. Check that both services are stopped and start at login is off. Refresh before trying again.")
+                return
+            }
+            let alert = NSAlert()
+            alert.messageText = existing == nil ? "Switch to an empty workspace?" : "Return to this workspace?"
+            var detail = "Keep projects and drafts here\n\(status.data_dir)\n\nUse this folder in the app and command line\n\(folder)"
+            if let saved {
+                detail += "\n\n“\(saved.title)” is unconfirmed. Return to the first folder in Recovery steps to check it. Don’t repeat the action."
+            }
+            if preview.destination_pending { detail += "\n\nThe selected folder also has an unconfirmed request." }
+            alert.informativeText = detail + "\n\nNothing will be sent or started."
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: existing == nil ? "Create empty workspace" : "Return to folder")
+            alert.beginSheetModal(for: window) { [weak self] response in
+                guard let self else { return }
+                guard response == .alertSecondButtonReturn else { self.endSwitchReview(""); return }
+                guard self.status == status, !self.workspace.stopUnconfirmed,
+                      self.identity?.instance_key == status.instance_key,
+                      self.desktop.verifyWorkspaceSwitch(status.instance_key, expected: saved) else {
+                    self.endSwitchReview("This workspace changed. Review the current request before switching.")
+                    return
+                }
+                self.selectWorkspace(runner, arguments: arguments, preview: preview)
             }
         }
     }
 
-    private func resolveInstance(freshID: String? = nil) {
+    private func endSwitchReview(_ message: String) {
+        busy = false
+        workspace.busy = false
+        notice = message
+        rebuildMenu()
+        poll()
+    }
+
+    private func selectWorkspace(_ runner: CommandRunner, arguments: [String], preview: SwitchReceipt) {
+        runner.run(root: selectedRoot, expectedInstanceKey: preview.instance_key,
+                   arguments: arguments + ["--confirm", preview.confirmation], decode: {
+            try JSONDecoder().decode(SwitchReceipt.self, from: $0)
+        }) { [weak self] result in
+            guard let self else { return }
+            let receipt = try? result.get()
+            let confirmed = receipt?.selected == true && receipt?.confirmation == preview.confirmation &&
+                receipt?.instance_key == preview.instance_key && receipt?.destination == preview.destination
+            // A lost reply could follow publication. Resolve the actual default once,
+            // even on failure. Never replay the switch or send a saved action.
+            self.suspendWorkspace()
+            self.identity = nil
+            self.selectedRoot = ""
+            self.desktop.managedDataDirectory = nil
+            self.workspace.path = ""
+            self.workspace.status = nil
+            self.workspace.installFailure = nil
+            self.workspace.startFailure = nil
+            self.workspace.justInstalled = false
+            self.workspace.notificationsDenied = false
+            self.workspace.notificationsEnabled = false
+            self.workspace.otherWorkspaces = []
+            self.ledger = Ledger()
+            self.ledgerReady = false
+            self.ledgerReconciled = false
+            self.deliveryInFlight = false
+            self.nextStep = nil
+            self.attentionLabel = "Attention unavailable"
+            self.busy = false
+            self.resolveInstance(afterSwitch: confirmed ? preview.destination : "")
+        }
+    }
+
+    private func resolveInstance(afterSwitch: String? = nil) {
         guard let runner, !busy else { return }
         timer?.invalidate()
         busy = true
         workspace.busy = true
-        let arguments = freshID.map { ["create-instance", $0] } ?? ["resolve"]
-        runner.run(root: selectedRoot, expectedInstanceKey: identity?.instance_key, arguments: arguments, decode: {
+        runner.run(root: selectedRoot, expectedInstanceKey: identity?.instance_key, arguments: ["resolve"], decode: {
             try JSONDecoder().decode(InstanceIdentity.self, from: $0)
         }) { [weak self] result in
             guard let self else { return }
@@ -508,30 +582,20 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             do {
                 let identity = try result.get()
                 guard identity.data_dir.hasPrefix("/"), identity.instance_key == self.digest(identity.data_dir),
-                      freshID == nil || identity.data_dir.hasSuffix("/LLMRelay/Instances/" + (freshID ?? "")),
                       identity.diagnostics == URL(fileURLWithPath: identity.data_dir).appendingPathComponent("logs").path else {
                     throw MenuError.message("The bundled command returned a different instance identity.")
-                }
-                if freshID != nil {
-                    self.suspendWorkspace()
-                    self.workspace.status = nil
-                    self.workspace.installFailure = nil
-                    self.workspace.startFailure = nil
-                    self.workspace.justInstalled = false
-                    self.workspace.notificationsDenied = false
-                    self.ledger = Ledger()
-                    self.ledgerReady = false
-                    self.ledgerReconciled = false
-                    self.deliveryInFlight = false
-                    self.nextStep = nil
-                    self.attentionLabel = "Attention unavailable"
                 }
                 self.identity = identity
                 self.desktop.managedDataDirectory = identity.data_dir
                 self.selectedRoot = identity.data_dir
                 self.workspace.path = identity.data_dir
+                self.workspace.otherWorkspaces = self.workspace.explicitFolder ? [] : WorkspaceFolders.others(excluding: identity.data_dir)
                 self.workspace.clear()
-                self.notice = freshID == nil ? "" : "Empty workspace selected. The original folder was kept. Choose Set up and start."
+                if let afterSwitch {
+                    self.notice = identity.data_dir == afterSwitch
+                        ? "Workspace selected. To switch back, open Recovery steps."
+                        : "Couldn’t confirm the switch. Check the selected folder above. Nothing was sent again."
+                } else { self.notice = "" }
                 UserDefaults.standard.set(identity.data_dir, forKey: "root.\(identity.instance_key)")
                 self.loadLedger()
                 self.reconcileNotifications()
@@ -539,7 +603,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                 self.poll()
             } catch {
                 self.notice = error.localizedDescription
-                if freshID == nil { self.workspace.clear(.configuration(self.notice)) }
+                self.workspace.clear(.configuration(self.notice))
                 self.failures = min(self.failures + 1, 4)
                 self.rebuildMenu()
                 self.schedulePoll()
@@ -770,7 +834,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             self.attentionLabel = snapshot.state == "unavailable" ? "Attention unavailable"
                 : "\(snapshot.count) need attention" + (snapshot.state == "complete" ? "" : " (truncated)")
             self.consume(snapshot)
-            guard self.workspaceVisible else { return }
+            guard self.workspaceVisible || self.desktop.preparation != nil || !self.desktop.queuedFolderChecks.isEmpty else { return }
             guard let boot = self.status?.incarnation, !boot.isEmpty, let identity = self.identity, let runner = self.runner else {
                 self.workspace.clear(.incompatible)
                 self.desktop.suspend()
@@ -832,6 +896,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private func rebuildMenu() {
+        if workspace.notificationsEnabled != notificationsEnabled { workspace.notificationsEnabled = notificationsEnabled }
         let menu = NSMenu()
         menu.autoenablesItems = false
         func row(_ title: String, _ action: Selector? = nil, enabled: Bool = true, needsRunner: Bool = false) {
@@ -852,7 +917,9 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         if workspace.startFailure != nil { row("Open the workspace to review the startup error.", nil, enabled: false) }
         if !notice.isEmpty { row(notice, nil, enabled: false) }
         menu.addItem(.separator())
-        row("Open dashboard", #selector(openDashboard), enabled: status?.online == true, needsRunner: true)
+        if let warning = status?.startWarning, workspace.canStart || workspace.canSetUpAndStart {
+            row(warning, nil, enabled: false)
+        }
         if workspace.canSetUpAndStart {
             row("Set up and start", #selector(setupAndStart), needsRunner: true)
         }
@@ -871,9 +938,9 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         if workspace.notificationsDenied { row("Notification settings…", #selector(notificationSettings)) }
         row("Show diagnostics folder", #selector(showDiagnostics), enabled: identity != nil)
         row("Refresh status", #selector(refresh), enabled: runner != nil)
-        row("Quit LLMRelay and stop service", #selector(quit))
+        row("Quit Taskdeck and stop service", #selector(quit))
         item.menu = menu
-        item.button?.title = status?.observed == .draining || workspace.shutdown == .stopping ? "LLMRelay · stopping" : "LLMRelay"
+        item.button?.title = status?.observed == .draining || workspace.shutdown == .stopping ? "Taskdeck · stopping" : "Taskdeck"
     }
 
     private var canChangeLogin: Bool {
@@ -895,7 +962,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         if status.login_enabled {
             let alert = NSAlert()
             alert.messageText = "Replace the service and turn off start at login?"
-            alert.informativeText = "Your data will stay in this folder. To restore automatic startup, choose Enable start at login in the LLMRelay menu after installation."
+            alert.informativeText = "Your data will stay in this folder. To restore automatic startup, choose Enable start at login in the Taskdeck menu after installation."
             alert.addButton(withTitle: "Cancel")
             alert.addButton(withTitle: status.installTitle)
             timer?.invalidate()
@@ -909,7 +976,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             let result = try JSONDecoder().decode(ServiceStatus.self, from: data)
             guard result.data_dir == status.data_dir, result.generation == status.generation,
                   result.observed == .running, result.incarnation?.isEmpty == false else {
-                throw MenuError.message("LLMRelay couldn’t confirm that this service started. Refresh status before retrying.")
+                throw MenuError.message("Taskdeck couldn’t confirm that this service started. Refresh status before retrying.")
             }
         }
     }
@@ -921,10 +988,6 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     @objc private func toggleLogin() {
         guard let status, canChangeLogin else { return }
         perform(["login", status.nextLoginOperation.rawValue]) { [weak self] _ in self?.notice = "Login preference saved. This did not start or stop current work." }
-    }
-    @objc private func openDashboard() {
-        guard status?.online == true else { return }
-        perform(["dashboard"])
     }
     @objc private func refresh() {
         generation += 1
@@ -951,7 +1014,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         guard desktop.flushForms() else { presentWorkspace(); return .terminateCancel }
         guard let runner, let identity else {
             let alert = NSAlert()
-            alert.messageText = "LLMRelay couldn’t identify the selected service"
+            alert.messageText = "Taskdeck couldn’t identify the selected service"
             alert.informativeText = "Quitting the app may leave a service running." +
                 (desktop.hasDraft || hasComments ? " You’ll lose unsaved changes." : "")
             alert.addButton(withTitle: "Keep open")
@@ -993,7 +1056,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             details.append("Stopping can interrupt agents and checks for the items below.")
             affected = names
         case .unknown:
-            details.append("LLMRelay couldn’t check for active work. Stopping the service can interrupt agents and checks.")
+            details.append("Taskdeck couldn’t check for active work. Stopping the service can interrupt agents and checks.")
         case .idle: break
         }
         let discard = quitting && desktop.hasDraft
@@ -1098,7 +1161,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     @objc private func notificationSettings() {
         guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.notifications"),
               NSWorkspace.shared.open(url) else {
-            notice = "Open Notifications in System Settings or System Preferences and allow alerts for LLMRelay."
+            notice = "Open Notifications in System Settings or System Preferences and allow alerts for Taskdeck."
             return
         }
     }
@@ -1247,8 +1310,8 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         guard persistLedger() else { return }
         deliveryInFlight = true
         let content = UNMutableNotificationContent()
-        content.title = "LLMRelay needs your attention"
-        content.body = "Open LLMRelay to review the current item. No action has been approved."
+        content.title = "Taskdeck needs your attention"
+        content.body = "Open Taskdeck to review the current item. No action has been approved."
         content.sound = .default
         content.userInfo = ["instance_key": identity.instance_key, "attention_id": entry.attention_id, "episode_key": episode]
         center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { [weak self] error in

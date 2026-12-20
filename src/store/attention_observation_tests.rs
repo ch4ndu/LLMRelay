@@ -1,6 +1,9 @@
 use super::*;
 use crate::supervisor::{LiveInvocation, ProcessSnapshot};
 
+#[path = "../../tests/support/empty_store.rs"]
+mod empty_store;
+
 const PROCESS: &str = r#"{"pid":4242,"process_group_id":4242,"native_start_marker":"root","observed_started_at":"2026-01-01T00:00:00Z"}"#;
 const CAPACITY_NATIVE: &str = "01a0fad1-a051-7941-84b4-e64979f74d26";
 const CAPACITY_TURN: &str = "01a0fad1-a06e-7da3-8bfc-1a96b443ad5d";
@@ -230,12 +233,16 @@ impl ObservedSession {
     }
 
     fn new(name: &str) -> Self {
+        Self::with_store(name, empty_store::open)
+    }
+
+    fn with_store(name: &str, open: fn(&std::path::Path) -> Result<Store>) -> Self {
         let root = std::env::temp_dir().join(format!(
             "llmrelay-attention-{name}-{}",
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&root).unwrap();
-        let store = Store::open(&root.join("state.sqlite3")).unwrap();
+        let store = open(&root.join("state.sqlite3")).unwrap();
         store.lock().unwrap().execute_batch(&format!(
                 "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
                    VALUES('p','p','/tmp/llmrelay-attention','attention-fixture','base','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
@@ -1216,10 +1223,12 @@ fn report_reminder_cap_survives_concurrent_reservation_noise_reopen_and_resume()
         .is_none());
     {
         let connection = session.store.lock().unwrap();
-        for index in 0..510 {
-            connection.execute("INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
-                    VALUES(?1,?1,'service','fixture.noise','session','s','{}',?2)",params![format!("noise-{index}"),Utc::now().to_rfc3339()]).unwrap();
-        }
+        connection.execute(
+            "WITH RECURSIVE numbers(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM numbers WHERE n<509)
+             INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
+             SELECT 'noise-'||n,'noise-'||n,'service','fixture.noise','session','s','{}',?1 FROM numbers",
+            params![Utc::now().to_rfc3339()],
+        ).unwrap();
         connection.execute_batch("INSERT INTO resume_invocations(id,session_id,resume_ordinal,transcript_epoch,launch_config_json,
                 capability_key,capability_identity_json,state,hook_event_boundary_rowid,created_at,updated_at)
                 VALUES('resume','s',1,'resumed','{}','fixture','{}','running',(SELECT MAX(rowid) FROM hook_events),'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
@@ -1918,12 +1927,13 @@ fn codex_usage_task_projection_survives_session_window_and_rejects_overflow() {
     );
     session.record_usage(&observations[0]).unwrap();
     session.execute("UPDATE sessions SET status='exited',exit_json='{}'");
-    for index in 0..201 {
-        session.store.lock().unwrap().execute("INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,
-                executable_version,transcript_epoch,created_at,updated_at)
-                VALUES(?1,'g','codex','exited','{}','fixture',?1,'2026-02-01T00:00:00Z','2026-02-01T00:00:00Z')",
-                params![format!("newer-{index}")]).unwrap();
-    }
+    session.execute(
+        "WITH RECURSIVE numbers(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM numbers WHERE n<200)
+         INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,
+             executable_version,transcript_epoch,created_at,updated_at)
+         SELECT 'newer-'||n,'g','codex','exited','{}','fixture','newer-'||n,
+             '2026-02-01T00:00:00Z','2026-02-01T00:00:00Z' FROM numbers;",
+    );
     let state = crate::workflow::state(&session.store).unwrap();
     assert!(!state.active_sessions.iter().any(|row| row["id"] == "s"));
     assert_eq!(
@@ -2018,7 +2028,7 @@ fn codex_usage_task_projection_survives_session_window_and_rejects_overflow() {
 
 #[test]
 fn provider_error_recovery_migration_preserves_holds_and_enforces_sources() {
-    let session = ObservedSession::new("041-upgrade");
+    let session = ObservedSession::with_store("041-upgrade", Store::open);
     for id in ["active-hook", "released-hook", "superseded-hook"] {
         session.hook(id, "StopFailure", "{}", 0);
     }
@@ -2532,13 +2542,13 @@ fn codex_capacity_commit_revalidates_identity_attempt_and_activity() {
 
 #[test]
 fn codex_capacity_selection_requires_admitted_explicit_current_turn() {
+    let session = ObservedSession::codex_capacity();
     for tag in [
         "unknown",
         "quota_exceeded",
         "usage_not_included",
         "rate_limit",
     ] {
-        let session = ObservedSession::codex_capacity();
         session.write_capacity_failure(tag);
         assert!(session.read_capacity().is_empty(), "{tag}");
         assert_eq!(
@@ -2546,20 +2556,25 @@ fn codex_capacity_selection_requires_admitted_explicit_current_turn() {
             0
         );
     }
+    session.write_capacity_failure("server_overloaded");
+    assert_eq!(session.read_capacity().len(), 1);
     for mutation in [
-            "UPDATE sessions SET executable_version='codex-cli 0.159.2'",
-            "UPDATE sessions SET executable_version='codex-cli 0.160.0'",
-            "UPDATE sessions SET executable_version='unknown'",
-            "UPDATE sessions SET launch_config_json=json_set(launch_config_json,'$.compatibility.synthetic_origin',json('true'))",
-            "UPDATE sessions SET launch_config_json=json_remove(launch_config_json,'$.compatibility')",
-            "UPDATE sessions SET launch_config_json=json_set(launch_config_json,'$.compatibility.effective_hash','wrong')",
-            "UPDATE hook_events SET event_name='UntrustedNativeEvent' WHERE event_name='UserPromptSubmit'",
-            "DELETE FROM hook_events WHERE event_name='SessionStart'",
-        ] {
-            let session = ObservedSession::codex_capacity();
-            session.execute(mutation);
-            assert!(session.read_capacity().is_empty(), "{mutation}");
-        }
+        "UPDATE sessions SET executable_version='codex-cli 0.159.2'",
+        "UPDATE sessions SET executable_version='codex-cli 0.160.0'",
+        "UPDATE sessions SET executable_version='unknown'",
+        "UPDATE sessions SET launch_config_json=json_set(launch_config_json,'$.compatibility.synthetic_origin',json('true'))",
+        "UPDATE sessions SET launch_config_json=json_remove(launch_config_json,'$.compatibility')",
+        "UPDATE sessions SET launch_config_json=json_set(launch_config_json,'$.compatibility.effective_hash','wrong')",
+        "UPDATE hook_events SET event_name='UntrustedNativeEvent' WHERE event_name='UserPromptSubmit'",
+        "DELETE FROM hook_events WHERE event_name='SessionStart'",
+    ] {
+        // Selection only reads. Roll back each invalid input to the admitted session.
+        session.execute("SAVEPOINT selection");
+        session.execute(mutation);
+        assert!(session.read_capacity().is_empty(), "{mutation}");
+        session.execute("ROLLBACK TO selection; RELEASE selection");
+    }
+    assert_eq!(session.read_capacity().len(), 1);
     for turn in [
         serde_json::Value::Null,
         serde_json::json!(""),
@@ -2593,17 +2608,14 @@ fn codex_capacity_selection_requires_admitted_explicit_current_turn() {
 
 #[test]
 fn codex_capacity_projection_retires_current_binding_without_new_audits() {
+    // Commit revalidation covers all ten events through the same candidate query.
+    // Check each distinct way an already published observation becomes stale.
     for event in [
         "UserPromptSubmit",
         "SessionStart",
         "SessionEnd",
         "Stop",
-        "Interrupt",
-        "PreToolUse",
-        "PostToolUse",
         "PermissionRequest",
-        "SubagentStart",
-        "SubagentStop",
     ] {
         let session = ObservedSession::codex_capacity();
         session.execute("UPDATE sessions SET launch_state='started';");

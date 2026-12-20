@@ -2279,7 +2279,7 @@ pub(crate) fn conversation_attention_in(
         id: format!("conversation:{conversation_id}:{generation}"),
         category: if recovery { AttentionCategory::Recovery } else { AttentionCategory::Compatibility },
         title: if recovery { "Conversation needs recovery" } else { "Conversation setup needs attention" }.into(),
-        reason: if recovery { "Open the exact conversation and check its recorded outcome before sending again. Reconcile checks process state without resending input." } else { "Open the recorded conversation to inspect its history. Review Project setup and prepare a current profile before starting new work; history-only sessions cannot resume." }.into(),
+        reason: if recovery { "Open the exact conversation and check its recorded outcome before sending again. Reconcile checks process state without resending input." } else { "Open the recorded conversation to inspect its history. This conversation is read-only. Start a new conversation to continue working." }.into(),
         task_title: None, role: None,
         action: AttentionAction { kind: AttentionActionKind::ResolveIssue, label: "Open conversation".into() },
         target: Some(AttentionTarget::Conversation { project_id, conversation_id, generation, request_id: None, turn_id, operation_id }),

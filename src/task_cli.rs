@@ -31,6 +31,9 @@ pub enum RoleOperation {
     ContextRole,
     /// Private MCP transport observation. This never submits a prompt or changes workflow state.
     McpToolsListed,
+    /// Private bridge operations. A cancelled wait never claims a notice.
+    WaitForManagerNotice,
+    ClaimManagerNotice,
     AgyToolsListed {
         names: Vec<String>,
     },
@@ -116,6 +119,8 @@ pub(crate) enum RoleContextSection {
     RepairHandoffTemplate,
     StructuredPlan,
     ImplementationCapsule,
+    ProjectLedger,
+    Ledger,
 }
 
 impl RoleContextSection {
@@ -130,6 +135,7 @@ pub(crate) struct RoleContextCursor {
     pub page: usize,
     pub revision: String,
     pub scope: String,
+    pub search: Option<String>,
 }
 
 impl RoleContextCursor {
@@ -142,7 +148,14 @@ impl RoleContextCursor {
             bail!("role context cursor exceeds 128 bytes or contains invalid characters")
         }
         let fields = cursor.split(':').collect::<Vec<_>>();
-        let ["v1", section, page, revision, scope] = fields.as_slice() else {
+        let (fields, search) = match fields.as_slice() {
+            ["v1", "ledger", _, _, _, term] if !term.is_empty() && term.len() <= 32 => {
+                (&fields[..5], Some((*term).to_owned()))
+            }
+            ["v1", "ledger", ..] => bail!("invalid project ledger cursor"),
+            _ => (fields.as_slice(), None),
+        };
+        let ["v1", section, page, revision, scope] = fields else {
             bail!("role context cursor has an unsupported version or shape")
         };
         let section = RoleContextSection::parse(section)?;
@@ -167,6 +180,7 @@ impl RoleContextCursor {
             page: page.parse()?,
             revision: (*revision).to_owned(),
             scope: (*scope).to_owned(),
+            search,
         })
     }
 }
@@ -272,9 +286,21 @@ async fn handle(
     first_frame_result.map_err(|_| anyhow::anyhow!("role first-frame deadline expired"))??;
     drop(first_frame_permit);
     let request: RoleRequest = serde_json::from_str(&line)?;
+    let waiting = matches!(request.operation, RoleOperation::WaitForManagerNotice);
+    let cancelled_wait = |error: &std::io::Error| {
+        waiting
+            && matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionAborted
+            )
+    };
     let operation_kind = match &request.operation {
         RoleOperation::Context => "context",
         RoleOperation::ContextRole => "context_role",
+        RoleOperation::WaitForManagerNotice => "wait_for_manager_notice",
+        RoleOperation::ClaimManagerNotice => "claim_manager_notice",
         RoleOperation::McpToolsListed | RoleOperation::AgyToolsListed { .. } => "mcp_tools_listed",
         RoleOperation::AgyHook { .. } => "agy_hook",
         RoleOperation::McpTool { .. } => "mcp_tool",
@@ -306,8 +332,12 @@ async fn handle(
     let mut trailing = [0_u8; 1];
     let dispatched = tokio::select! {
         biased;
+        _ = stop.wait_for(|stopping| *stopping), if waiting => return Ok(()),
         read = reader.read(&mut trailing) => {
             let (reason, message) = match read {
+                // A terminal keystroke can win the bridge's select and drop its wait.
+                Ok(0) if waiting => return Ok(()),
+                Err(error) if cancelled_wait(&error) => return Ok(()),
                 Ok(0) => (
                     "permission IPC connection disconnected before response delivery",
                     "role IPC client disconnected before response delivery".to_owned(),
@@ -366,6 +396,9 @@ async fn handle(
     }
     .await;
     if let Err(error) = write_result {
+        if cancelled_wait(&error) {
+            return Ok(());
+        }
         crate::permissions::mark_response_delivery_unknown(
             &app.store,
             &connection_nonce,
@@ -373,7 +406,9 @@ async fn handle(
         )?;
         return Err(error.into());
     }
-    crate::permissions::mark_response_delivered(&app.store, &connection_nonce)?;
+    if !waiting {
+        crate::permissions::mark_response_delivered(&app.store, &connection_nonce)?;
+    }
     Ok(())
 }
 
@@ -400,6 +435,7 @@ async fn validate_request_peer(
     peer: RolePeer,
     catalog: Option<Vec<String>>,
     attended_tool: Option<String>,
+    manager_notice: bool,
 ) -> Result<(ExecutionContext, RolePeerProvenance)> {
     let initial = app.store.execution_context(credential)?;
     let (session_id, generation_id, _, _) = role_invocation(&initial);
@@ -435,13 +471,21 @@ async fn validate_request_peer(
         let provenance = app
             .supervisor
             .validate_role_peer(invocation.0, invocation.1, peer)?;
-        if let ExecutionContext::Trip(role) = &context {
-            if role.provider == crate::domain::Provider::Codex {
+        match &context {
+            ExecutionContext::Trip(role) if role.provider == crate::domain::Provider::Codex => {
                 let connection = app.store.lock()?;
                 crate::store::require_codex_trip_peer(
                     &connection, invocation.0, &role.role.to_string(), &provenance, None,
                 )?;
+                if manager_notice
+                    && (role.role != crate::domain::RoleKind::Manager
+                        || !crate::store::interactive_codex_manager(&connection, &role.session_id)?)
+                {
+                    bail!("Manager notices require an interactive Codex TRIP Manager")
+                }
             }
+            _ if manager_notice => bail!("Manager notices require a Codex TRIP role"),
+            _ => {}
         }
         if let Some(catalog) = catalog {
             app.supervisor.record_role_tool_inventory((invocation.0, invocation.1, invocation.3), &provenance, app.executable_path(), &catalog)?;
@@ -521,6 +565,10 @@ async fn dispatch(
         })
         .await??;
     }
+    let manager_notice = matches!(
+        request.operation,
+        RoleOperation::WaitForManagerNotice | RoleOperation::ClaimManagerNotice
+    );
     let (context, provenance) = validate_request_peer(
         app,
         &request.credential,
@@ -534,6 +582,7 @@ async fn dispatch(
             RoleOperation::McpTool { name, .. } => Some(name.clone()),
             _ => None,
         },
+        manager_notice,
     )
     .await?;
     let provider = match &context {
@@ -599,7 +648,31 @@ async fn dispatch(
     };
     match request.operation {
         RoleOperation::Context => app.role_context_payload(&context),
-        RoleOperation::AgyHook { .. } | RoleOperation::McpTool { .. } => {
+        RoleOperation::WaitForManagerNotice if manager_notice => {
+            app.supervisor
+                .wait_for_manager_notice(
+                    &context.session_id,
+                    &context.role_generation_id,
+                    &context.transcript_epoch,
+                )
+                .await?;
+            Ok(serde_json::Value::Null)
+        }
+        RoleOperation::ClaimManagerNotice if manager_notice => {
+            let store = app.store.clone();
+            let permit = Arc::clone(&app.blocking_operations).acquire_owned().await?;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                Ok(serde_json::json!(
+                    store.claim_codex_manager_notice(&context)?
+                ))
+            })
+            .await?
+        }
+        RoleOperation::AgyHook { .. }
+        | RoleOperation::McpTool { .. }
+        | RoleOperation::WaitForManagerNotice
+        | RoleOperation::ClaimManagerNotice => {
             bail!("Unexpected native role operation")
         }
         RoleOperation::McpToolsListed | RoleOperation::AgyToolsListed { .. } => {
@@ -831,6 +904,23 @@ mod tests {
         let store = Store::open(&paths.database).unwrap();
         let app = Application::new(paths, store, std::env::current_exe().unwrap()).unwrap();
         (root, app)
+    }
+
+    #[test]
+    fn manager_notices_are_private_bridge_operations() -> Result<()> {
+        use crate::providers::agy_role_tools::{attended_operation, reserved_operation};
+
+        for operation in [
+            RoleOperation::WaitForManagerNotice,
+            RoleOperation::ClaimManagerNotice,
+        ] {
+            let wire = serde_json::to_value(operation)?;
+            let name = wire["kind"].as_str().unwrap();
+            let args = serde_json::json!({});
+            assert!(reserved_operation(name, &args).is_err());
+            assert!(attended_operation("manager", name, &args).is_err());
+        }
+        Ok(())
     }
 
     #[tokio::test]

@@ -13,6 +13,7 @@ pub mod domain;
 pub mod export;
 pub mod import;
 pub mod knowledge;
+mod ledger;
 pub mod model_catalog;
 pub mod operations;
 pub mod permissions;

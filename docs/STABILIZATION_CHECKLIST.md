@@ -1,6 +1,38 @@
 # Recovery stabilization acceptance checklist
 
-## Current local package — October 14
+## Native Taskdeck acceptance
+
+Use a disposable project and instance. Record the app build, CLI versions,
+workspace and observed outcome for each case. These are checks to perform.
+The [build receipt](BUILDING.md#requirements-and-verification) and historical
+results below do not establish that the installed app passed them.
+
+- Start the service and choose **Add project**. Confirm the board opens,
+  automatic start stays off, and no agent starts. Save a draft, quit Taskdeck,
+  confirm service shutdown and reopen. Check that the draft survives.
+- Choose **New task** in the same project. Try Single agent in a separate
+  workspace and TRIP with a saved team. Confirm **Add to To do** explains
+  required checks and waits for authorization before paid preparation.
+- With an eligible TRIP team, queue two **Original folder** tasks. Enable
+  automatic start. Hold the first in review and check that the second waits
+  for completion. Check that an unexpected project edit pauses the handoff.
+- Open a running task and choose **Watch**. On a supported Manager, ask a
+  question, steer a turn and choose **Return control**. Confirm outstanding
+  permissions and plan approvals still require a decision. After a disconnect,
+  inspect the session before retrying and check for duplicate input.
+- Review the task, changes and checks. For a separate workspace, confirm that
+  acceptance leaves the original untouched. Exercise **Apply to project**,
+  **Undo** and [interrupted delivery](TASKDECK_LEDGER_DELIVERY.md#applying-a-result).
+  Confirm direct edits are already in the original folder.
+
+See the [native release walkthrough](NEXT_MILESTONE_PLAN.md#native-release-walkthrough)
+and [Manager input limits](TASKDECK_MANAGER.md) for the remaining cases.
+Record unavailable provider paths separately.
+
+## Archived browser checkpoint — October 14, 2026
+
+All sections below describe the retired dashboard at that checkpoint.
+Their actions, tests and counts apply only to that build.
 
 Source through `17e6be4` is packaged. Implementation and refactor review gates
 passed; final evidence/documentation verification approved the checkpoint. This checklist
@@ -16,7 +48,7 @@ does not declare publication, personal acceptance or native-provider qualificati
 | Responsive layout and controls | No page overflow or covered board controls at 1440px, 900px, 390px and 1440px with 200% root text. Approvals reachable; role-edit fields usable at 407px/193px; narrow task dialog opens full screen and closes with X. |
 | Cleanup | Disposable service drained with no active or unknown workers; final process inventory found no LLMRelay or AgenticJira application process. |
 
-## Evidence boundaries
+### Evidence boundaries
 
 DOM tests use mocked transport. HTTP recovery tests use authenticated routes
 with synthetic exited-session rows, which do not establish process quiescence.
@@ -37,7 +69,7 @@ The browser run used native dark appearance and root text scaling. Light
 appearance and actual browser page zoom were not tested. The older partial
 21-check run hit a cmux timeout; the current 32-check run completed successfully.
 
-## Optional hands-on native acceptance
+### Optional hands-on native acceptance
 
 Use a task you choose to inspect Having trouble?, Pause now, explicit hold release
 and the continuation offered by its current state. Confirm stop before release,

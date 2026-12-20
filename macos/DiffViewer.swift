@@ -272,7 +272,7 @@ struct DiffViewer: View {
                 }
             }
         }
-        .sheet(item: $anchor) { DiffNote(path: path, anchor: $0, usedBytes: usedBytes, submit: onComment) }
+        .sheet(item: $anchor) { DiffNote(path: path, anchor: $0, usedBytes: usedBytes, submit: onComment).desktopDialog() }
     }
 
     private struct Query: Equatable {
@@ -299,8 +299,8 @@ struct DiffViewer: View {
                 Text("Split").tag(true)
             }.pickerStyle(.segmented).labelsHidden().frame(width: 140)
             Button { searching = true } label: { Image(systemName: "magnifyingglass") }
-                .buttonStyle(.plain).keyboardShortcut("f").desktopIcon("Find in file", help: "Find in file (⌘F)")
-            TextField("Find in file", text: $search).focused($searching)
+                .buttonStyle(.plain).desktopIcon("Find in file", help: "Find in file (⌘F)")
+            TextField("Find in file", text: $search).desktopFind($searching, priority: 2)
                 .onSubmit { move(NSEvent.modifierFlags.contains(.shift) ? -1 : 1) }
             if !search.isEmpty {
                 Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }

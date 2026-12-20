@@ -2040,6 +2040,9 @@ pub fn execute_with_runtime(
     ) {
         store.require_execution_unheld("schedule execution authorization")?;
     }
+    if matches!(command, HumanCommand::RequestPlanChanges { .. }) {
+        store.require_execution_unheld("plan revision")?;
+    }
     let checked_checkout = match command {
         HumanCommand::HumanReview {
             attempt_id,
@@ -2407,6 +2410,7 @@ pub fn execute_with_runtime(
         HumanCommand::RelinkProject {
             project_id,
             path,
+            expected_head,
             expected_version,
             ..
         } => {
@@ -2418,9 +2422,15 @@ pub fn execute_with_runtime(
             if active {
                 bail!("project cannot be relinked while attempts are active")
             }
-            let repository = crate::workspace::inspect(path)?;
+            let repository = crate::workspace::inspect_for_registration(path)?;
             if repository.identity != identity {
                 bail!("relinked folder is a different physical repository")
+            }
+            if let Some(expected) = expected_head {
+                if repository.head != *expected {
+                    bail!("The commit changed. Review the project folder again before relinking.")
+                }
+                crate::workspace::require_no_gitlinks(&repository.root, &[&repository.head])?;
             }
             transaction.execute("UPDATE projects SET repository_path=?1,base_revision=?2,version=version+1,updated_at=?3 WHERE id=?4",
                 params![repository.root.to_string_lossy(), repository.head, now, project_id])?;
@@ -2472,6 +2482,7 @@ pub fn execute_with_runtime(
             // is kept as a draft whose Ready decision explains why.
             let baseline_problem = *ready
                 && crate::trip::start_baseline_problem(&transaction, project_id, true)?.is_some();
+            let mut missing_role = None;
             let state = if baseline_problem {
                 transaction.execute(
                     "UPDATE tasks SET lifecycle='backlog',attention='needs_input',ready_at=NULL WHERE id=?1",
@@ -2479,15 +2490,14 @@ pub fn execute_with_runtime(
                 )?;
                 "start_baseline_stale"
             } else if *ready {
-                match runtime
-                    .ok_or_else(|| {
-                        anyhow!("Ready admission requires the service capability runtime")
-                    })
-                    .and_then(|runtime| {
-                        crate::trip::require_task_profiles_activated(&transaction, &id, runtime)
-                    }) {
-                    Ok(()) => "ready",
-                    Err(_) => {
+                match runtime.map(|runtime| {
+                    crate::trip::first_task_profile_issue(&transaction, &id, runtime)
+                }) {
+                    Some(Ok(None)) => "ready",
+                    issue => {
+                        if let Some(Ok(Some((role, _)))) = issue {
+                            missing_role = Some(role);
+                        }
                         transaction.execute(
                             "UPDATE tasks SET lifecycle='backlog',attention='needs_input',ready_at=NULL WHERE id=?1",
                             params![id],
@@ -2498,7 +2508,50 @@ pub fn execute_with_runtime(
             } else {
                 lifecycle
             };
-            result(operation_id, "task", id, Some(1), state)
+            let mut created = result(operation_id, "task", id, Some(1), state);
+            if let Some(role) = missing_role {
+                created.detail["missing_role"] = role.into();
+            }
+            created
+        }
+        // A manual move never rewrites task content, agent settings or priority.
+        // Any other edit follows normal admission invalidation below.
+        HumanCommand::UpdateTask {
+            task_id,
+            expected_version,
+            title,
+            description,
+            acceptance_criteria,
+            priority,
+            manual_order,
+            role_overrides,
+            ..
+        } if role_overrides.is_null()
+            && transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks
+                 WHERE id=?1 AND version=?2 AND lifecycle='ready' AND archived_at IS NULL
+                   AND title=?3 AND description=?4 AND acceptance_criteria_json=?5
+                   AND priority=?6 AND manual_order<>?7)",
+                params![
+                    task_id,
+                    expected_version,
+                    title,
+                    description,
+                    serde_json::to_string(acceptance_criteria)?,
+                    priority,
+                    manual_order
+                ],
+                |row| row.get::<_, bool>(0),
+            )? =>
+        {
+            change_queue_intent(
+                &transaction,
+                operation_id,
+                task_id,
+                *expected_version,
+                Some(*manual_order),
+                &now,
+            )?
         }
         HumanCommand::UpdateTask {
             task_id,
@@ -2557,24 +2610,22 @@ pub fn execute_with_runtime(
                         params![uuid::Uuid::new_v4().to_string(),task_id,role,revision,serde_json::to_string(&config)?,now])?;
                 }
             }
-            let state = if task_family(&transaction, task_id)?
-                == crate::domain::WorkflowFamily::SingleAgent
-            {
-                if was_ready
-                    && invalidate_single_agent_ready(
-                        &transaction,
-                        task_id,
-                        "The task changed after Queue task; make it Ready again",
-                        &now,
-                    )?
-                {
-                    "admission_invalidated"
-                } else {
-                    "updated"
-                }
+            let state = if !was_ready {
+                "updated"
             } else {
-                let profile_pending = was_ready
-                    && runtime
+                let single = task_family(&transaction, task_id)?
+                    == crate::domain::WorkflowFamily::SingleAgent;
+                let profile_pending = if single {
+                    transaction.execute(
+                        "UPDATE task_workflow_selections SET admission_state='invalidated',
+                         admission_reason='Task changed. Review it before adding it to To do.',
+                         admitted_task_version=NULL,updated_at=?1
+                         WHERE task_id=?2 AND family='single_agent' AND admission_state='admitted'",
+                        params![now, task_id],
+                    )?;
+                    false
+                } else {
+                    runtime
                         .ok_or_else(|| {
                             anyhow!("Ready admission requires the service capability runtime")
                         })
@@ -2585,15 +2636,17 @@ pub fn execute_with_runtime(
                                 runtime,
                             )
                         })
-                        .is_err();
+                        .is_err()
+                };
+                // A draft must no longer occupy a place in the original-folder queue.
+                transaction.execute(
+                    "UPDATE tasks SET lifecycle='backlog',attention='none',ready_at=NULL WHERE id=?1",
+                    [task_id],
+                )?;
                 if profile_pending {
-                    transaction.execute(
-                        "UPDATE tasks SET lifecycle='backlog',attention='needs_input',ready_at=NULL WHERE id=?1",
-                        params![task_id],
-                    )?;
                     "profile_pending"
                 } else {
-                    "updated"
+                    "admission_invalidated"
                 }
             };
             result(
@@ -3087,30 +3140,14 @@ pub fn execute_with_runtime(
                 ) {
                     bail!("a Ready task accepts only Run next before an attempt is claimed")
                 }
-                transaction.execute(
-                    "UPDATE tasks SET attention='run_next_requested',version=version+1,updated_at=?1 WHERE id=?2 AND version=?3",
-                    params![now,task_id,expected_version],
-                )?;
-                crate::knowledge::advance_task_knowledge_version_in(
+                change_queue_intent(
                     &transaction,
+                    operation_id,
                     task_id,
                     *expected_version,
-                )?;
-                // Preparation changes control intent, not the admitted task content.
-                // Only carry forward an admission that matched before this command.
-                transaction.execute(
-                    "UPDATE task_workflow_selections SET admitted_task_version=?1,updated_at=?2
-                     WHERE task_id=?3 AND family='single_agent' AND admission_state='admitted'
-                       AND admitted_task_version=?4",
-                    params![expected_version + 1, now, task_id, expected_version],
-                )?;
-                result(
-                    operation_id,
-                    "task",
-                    task_id.clone(),
-                    Some(expected_version + 1),
-                    "run_next_requested",
-                )
+                    None,
+                    &now,
+                )?
             } else {
                 let attempt: Option<String> = transaction
                     .query_row(
@@ -3713,6 +3750,69 @@ pub fn execute_with_runtime(
                 }
             }
         }
+        HumanCommand::RequestPlanChanges {
+            project_id,
+            task_id,
+            attempt_id,
+            expected_version,
+            plan_hash,
+            feedback,
+            authorize_extra_review,
+            ..
+        } => {
+            task_version(&transaction, task_id, *expected_version)?;
+            if feedback.trim().is_empty() || feedback.len() > 4096 || feedback.contains('\0') {
+                bail!("Describe the changes in 1 to 4096 bytes of text")
+            }
+            let needs_extra = crate::trip::plan_revision_extension(
+                &transaction,
+                project_id,
+                task_id,
+                attempt_id,
+                plan_hash,
+            )?
+            .ok_or_else(|| anyhow!("This plan is no longer available for changes. Refresh the task and check the review budget."))?;
+            crate::trip::require_attempt_ready(&transaction, attempt_id, None)?;
+            if needs_extra != *authorize_extra_review {
+                bail!("Refresh the task and confirm the required review allowance")
+            }
+            if needs_extra {
+                transaction.execute(
+                    "UPDATE review_budgets SET extension_allowance=extension_allowance+1,version=version+1
+                     WHERE attempt_id=?1 AND review_kind='plan'",
+                    params![attempt_id],
+                )?;
+            }
+            let detail = serde_json::json!({
+                "project_id":project_id, "attempt_id":attempt_id, "plan_hash":plan_hash,
+                "feedback":feedback, "authorize_extra_review":authorize_extra_review,
+            });
+            crate::store::queue_plan_revision(
+                &transaction,
+                attempt_id,
+                &crate::trip::plan_revision_notice(&detail),
+                &now,
+            )?;
+            transaction.execute(
+                "UPDATE controls SET state='superseded',updated_at=?1
+                 WHERE attempt_id=?2 AND kind='transition_proposal' AND state='proposed'",
+                params![now, attempt_id],
+            )?;
+            transaction.execute(
+                "UPDATE attempts SET phase='planning',plan_hash=NULL,structured_plan_id=NULL,updated_at=?1 WHERE id=?2",
+                params![now, attempt_id],
+            )?;
+            bump_task(&transaction, task_id, *expected_version, &now)?;
+            let mut applied = result(
+                operation_id,
+                "task",
+                task_id.clone(),
+                Some(expected_version + 1),
+                "plan_changes_requested",
+            );
+            applied.detail = detail;
+            applied
+        }
         HumanCommand::ApprovePlan {
             task_id,
             attempt_id,
@@ -4177,15 +4277,18 @@ pub fn execute_with_runtime(
             }
             let attempt: String = transaction.query_row("SELECT rg.attempt_id FROM role_generations rg JOIN attempts a ON a.id=rg.attempt_id WHERE rg.id=?1 AND a.task_id=?2 AND rg.role='manager' AND rg.status='running'", params![role_generation_id,task_id], |row| row.get(0))
                 .optional()?.ok_or_else(||anyhow!("guidance targets only the current running manager generation"))?;
-            let manager_session: Option<(String, Option<String>)> = transaction
+            let manager_session: Option<(String, String, Option<String>)> = transaction
                 .query_row(
-                    "SELECT provider,capability_identity_json FROM sessions
+                    "SELECT id,provider,capability_identity_json FROM sessions
                      WHERE role_generation_id=?1 AND status='running' ORDER BY created_at DESC LIMIT 1",
                     params![role_generation_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
-            if let Some((provider, capability_identity)) = manager_session {
+            if let Some((session, provider, capability_identity)) = manager_session {
+                if crate::store::interactive_codex_manager(&transaction, &session)? {
+                    bail!("Open Watch to type directly to this Manager.")
+                }
                 crate::roles::guidance_submission(&provider, capability_identity.as_deref(), body)?;
             }
             transaction.execute("INSERT INTO guidance_messages(id,attempt_id,role_generation_id,body,state,reason,created_at) VALUES(?1,?2,?3,?4,'queued','awaiting_supported_idle_boundary',?5)",
@@ -5180,14 +5283,14 @@ fn missing_selection_observation(
         });
     match exact {
         None if receipts.iter().any(|receipt| same_role(&receipt)) => {
-            "These agent settings changed after they were last verified. Verify this profile again before starting work."
+            "The agent settings changed. Return to the task and choose Prepare and queue to check access again."
         }
-        None => "This profile has not been verified yet. Verify it before starting work.",
+        None => "This agent has not been verified yet. Open the task and choose Prepare and queue.",
         Some(receipt) if json_text(receipt, "result") != Some("success") => {
-            "The last verification of this profile did not succeed. Verify it again before starting work."
+            "The last agent check did not succeed. Open the task and choose Prepare and queue to try again."
         }
         Some(_) => {
-            "Newer agent evidence replaced the verification recorded for this profile, so it must be verified again before starting work."
+            "A newer check replaced the saved result. Open the task and choose Prepare and queue."
         }
     }
 }
@@ -5519,6 +5622,7 @@ fn desktop_running_sessions_reject_a_changed_workspace_revision() -> Result<()> 
 fn desktop_task_progress<'a>(
     task: &'a TaskDto,
     decisions: &'a [DecisionExplanation],
+    projects: &[ProjectDto],
 ) -> (Option<&'a str>, Option<&'a str>) {
     if let Some(progress) = &task.progress {
         return (
@@ -5537,6 +5641,24 @@ fn desktop_task_progress<'a>(
     let Some(decision) = decision else {
         return (None, None);
     };
+    if task.lifecycle == "backlog"
+        && decision
+            .primary_blocker
+            .as_ref()
+            .is_some_and(|blocker| blocker.code == "task.project_ready")
+        && projects.iter().any(|project| {
+            project.id == task.project_id
+                && matches!(
+                    json_text(&project.trip, "readiness"),
+                    Some("not_initialized") | None
+                )
+        })
+    {
+        return (
+            Some(crate::trip::TEAM_CHECK_REQUIRED),
+            Some("Prepare and queue"),
+        );
+    }
     let waiting = decision
         .primary_blocker
         .as_ref()
@@ -5595,7 +5717,8 @@ pub(crate) fn desktop_workspace(
         .map(|task| {
             let mut description = task.description.chars();
             let preview: String = description.by_ref().take(DESCRIPTION_CHARS).collect();
-            let (waiting, next) = desktop_task_progress(task, &snapshot.decisions);
+            let (waiting, next) =
+                desktop_task_progress(task, &snapshot.decisions, &snapshot.projects);
             json!({
                 "id": task.id,
                 "project_id": task.project_id,
@@ -5625,7 +5748,7 @@ pub(crate) fn desktop_workspace(
         })
         .collect();
     if serde_json::to_vec(&workspace)?.len() > MAX_WORKSPACE_BYTES {
-        bail!("Workspace exceeds the 8 MiB limit. Open the dashboard to browse this instance.")
+        bail!("This workspace is too large to load. Open Diagnostics and check the service data size.")
     }
     Ok(workspace)
 }
@@ -5685,12 +5808,17 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
                         let mut trip = parse(row.get(8)?);
                         trip["setup_storage"] = "application".into();
                         trip["bundled_version"] = crate::trip::PACKAGE_VERSION.into();
-                        if trip["readiness"] == "ready" && !crate::trip::matches_bundle(
-                            trip["workflow_id"].as_str(), trip["package_version"].as_str(),
-                            trip["upstream_source_hash"].as_str(), trip["overlay_hash"].as_str(),
-                        ) {
+                        if trip["readiness"] == "ready"
+                            && !crate::trip::matches_bundle(
+                                trip["workflow_id"].as_str(),
+                                trip["package_version"].as_str(),
+                                trip["upstream_source_hash"].as_str(),
+                                trip["overlay_hash"].as_str(),
+                            )
+                        {
                             trip["readiness"] = "needs_upgrade_review".into();
-                            trip["reason"] = "The bundled workflow changed. Review Project setup and check the roles again.".into();
+                            trip["reason"] =
+                                "The workflow changed. Open the task and review the team.".into();
                         }
                         trip
                     },
@@ -5701,7 +5829,7 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
     };
     let task_ids = {
         let mut statement = connection
-            .prepare("SELECT t.id FROM tasks t JOIN projects p ON p.id=t.project_id WHERE p.internal_purpose IS NULL ORDER BY t.priority DESC,t.manual_order,t.created_at")?;
+            .prepare("SELECT t.id FROM tasks t JOIN projects p ON p.id=t.project_id WHERE p.internal_purpose IS NULL ORDER BY t.priority DESC,t.manual_order,t.created_at,t.rowid")?;
         let rows = statement
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -5729,7 +5857,7 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
                     "SELECT json_object(
             'id',a.id,'phase',a.phase,'status',a.status,'base_revision',a.base_revision,
             'content_revision',{TASK_CONTENT_REVISION_SQL},
-            'plan_hash',a.plan_hash,'plan',(
+            'plan_hash',a.plan_hash,'plan_approved_at',a.plan_approved_at,'plan',(
                 SELECT json_extract(rr.metadata_json,'$.plan') FROM snapshots s
                 JOIN role_results rr ON rr.id=json_extract(s.manifest_json,'$.role_result_id')
                 WHERE s.attempt_id=a.id AND s.kind='plan' AND s.complete=1
@@ -5804,7 +5932,7 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
             }
         }
         task.role_settings = json_rows(&connection, "SELECT json_object('id',rs.id,'role',rs.role,'revision',rs.revision,'config',json(rs.config_json),'effective_generation_id',rs.effective_generation_id,'activation',(SELECT json_object('id',a.id,'source','task_override','profile_hash',a.profile_hash,'project_config_revision_id',a.project_config_revision_id,'project_configuration_hash',a.project_configuration_hash,'adapter',a.adapter_name,'adapter_hash',a.adapter_hash,'capability_id',a.capability_id,'capability_key',a.capability_key,'capability_proof_hash',a.capability_proof_hash,'activated_at',a.activated_at) FROM trip_task_profile_activations a WHERE a.settings_id=rs.id ORDER BY a.activated_at DESC LIMIT 1)) FROM role_settings rs WHERE rs.task_id=?1 ORDER BY rs.role,rs.revision", &id)?;
-        task.reviews = json_rows(&connection, "SELECT json_object('id',r.id,'kind',r.review_kind,'candidate_hash',r.candidate_hash,'delivery_state',r.delivery_state,'verdict',r.verdict,'feedback',r.feedback,'session_id',r.session_id,'role_generation_id',r.role_generation_id,'settings_revision',r.settings_revision,'ambiguity_state',r.ambiguity_state) FROM review_requests r JOIN attempts a ON a.id=r.attempt_id WHERE a.task_id=?1 ORDER BY r.created_at", &id)?;
+        task.reviews = json_rows(&connection, "SELECT json_object('id',r.id,'attempt_id',r.attempt_id,'kind',r.review_kind,'candidate_hash',r.candidate_hash,'delivery_state',r.delivery_state,'verdict',r.verdict,'feedback',r.feedback,'session_id',r.session_id,'role_generation_id',r.role_generation_id,'settings_revision',r.settings_revision,'ambiguity_state',r.ambiguity_state) FROM review_requests r JOIN attempts a ON a.id=r.attempt_id WHERE a.task_id=?1 ORDER BY r.created_at", &id)?;
         task.snapshots = json_rows(&connection, "SELECT json_object('id',s.id,'attempt_id',s.attempt_id,'kind',s.kind,'manifest_hash',s.manifest_hash,'manifest',json(s.manifest_json),'complete',s.complete,'created_at',s.created_at,'original_base',s.original_base,'candidate_head',s.candidate_head,'source_role_generation_id',s.source_role_generation_id,'source_settings_revision',s.source_settings_revision,'workspace_id',s.workspace_id,'workspace_hash',s.workspace_hash) FROM snapshots s JOIN attempts a ON a.id=s.attempt_id WHERE a.task_id=?1 ORDER BY s.created_at", &id)?;
         for snapshot in &mut task.snapshots {
             let Some(manifest) = snapshot
@@ -6048,10 +6176,10 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
     )?;
     let mut active_sessions = active_sessions;
     for session in &mut active_sessions {
-        session["terminal_input_supported"] = (!matches!(
-            session["launch"]["argv"][0].as_str(),
-            Some(crate::providers::CODEX_WRITER_BRIDGE | crate::providers::CODEX_TRIP_BRIDGE)
-        ))
+        session["terminal_input_supported"] = crate::store::terminal_input_supported(
+            &connection,
+            session["id"].as_str().context("Missing session id")?,
+        )?
         .into();
         let current = capabilities.iter().find(|capability| {
             capability.get("rowid") == session.get("current_capability_rowid")
@@ -6403,6 +6531,57 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
         &trip_lanes,
         &decisions,
     );
+    // A finished check is no longer an active control. Keep its exact binding
+    // available to the task that requested publication, without its prompts.
+    for control in controls.iter().filter(|control| {
+        control["kind"] == "main_checkout_verify"
+            && control["state"] == "finished"
+            && control["payload"]["publish_functional"] == true
+    }) {
+        let payload = &control["payload"];
+        let Some(workflow) = tasks
+            .iter_mut()
+            .find(|task| {
+                payload["task_id"] == task.id
+                    && task.lifecycle == "in_progress"
+                    && task
+                        .active_attempt
+                        .as_ref()
+                        .is_some_and(|attempt| control["attempt_id"] == attempt["id"])
+            })
+            .and_then(|task| task.workflow.as_mut())
+        else {
+            continue;
+        };
+        let mut summary = control.clone();
+        if let Some(fields) = summary["payload"].as_object_mut() {
+            fields.retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "task_id"
+                        | "actor"
+                        | "authorization"
+                        | "actor_settings"
+                        | "publish_functional"
+                        | "queued_task_version"
+                        | "claimed_task_version"
+                        | "stop_error"
+                        | "qualification_contract"
+                        | "max_turns"
+                        | "executable_version"
+                        | "probe_id"
+                        | "session_id"
+                        | "role_generation_id"
+                        | "transcript_epoch"
+                        | "capability_key"
+                        | "publication_complete"
+                        | "publication_error"
+                        | "artifact_cleanup_error"
+                )
+            });
+        }
+        workflow.completed_checkout_checks.push(summary);
+    }
     controls.retain(|control| control["state"] != "finished");
     continuation_actions.extend(migration_actions);
     for setup in &mut trip_setups {
@@ -6516,7 +6695,6 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
     )?;
     let mut attention = AttentionSources {
         projects: &projects,
-        workflow_execution: &workflow_execution,
         tasks: &tasks,
         sessions: &active_sessions,
         recovery: &recovery,
@@ -6649,7 +6827,7 @@ fn backlog_readiness_decision(
         prerequisite("task.project_ready", if project.is_ok() { DecisionEvidenceState::Satisfied } else { DecisionEvidenceState::Missing }, project.as_ref().err().map(|error| format!("{error:#}"))),
         prerequisite("task.start_baseline_current", if start_baseline.is_none() { DecisionEvidenceState::Satisfied } else { DecisionEvidenceState::Stale }, start_baseline.map(str::to_owned)),
         prerequisite("task.valid_scope", if scope.is_ok() { DecisionEvidenceState::Satisfied } else { DecisionEvidenceState::Missing }, scope.as_ref().err().map(|error| format!("{error:#}"))),
-        prerequisite("task.six_role_settings", if configured == 6 { DecisionEvidenceState::Satisfied } else { DecisionEvidenceState::Missing }, (configured != 6).then(|| format!("{configured} of six app roles have current settings. Open Agent settings and choose Use project defaults to copy the project role choices, then check their verification status."))),
+        prerequisite("task.six_role_settings", if configured == 6 { DecisionEvidenceState::Satisfied } else { DecisionEvidenceState::Missing }, (configured != 6).then(|| format!("{configured} of six team members are set. Open the task, choose a team preset and select Prepare and queue."))),
         prerequisite("task.profile_activation_and_runtime", DecisionEvidenceState::Unknown, Some("Exact project-default or task-override activation and current runtime capability are checked by Queue task".into())),
         ]
     };
@@ -7142,7 +7320,7 @@ fn permanent_resume_rejection_is_current(
     }
 }
 
-const PROVIDER_RECHECK_GUIDANCE: &str = "Open Providers and check for compatibility updates. Verify the profile with a supported CLI version, then start a new session.";
+const PROVIDER_RECHECK_GUIDANCE: &str = "Open Providers and check for compatibility updates. Then open the task to review access before starting a new session.";
 
 fn permanent_resume_rejection_route(
     category: &str,
@@ -7428,6 +7606,11 @@ pub(crate) fn report_reminder_binding(
     session_id: &str,
     guidance_id: Option<&str>,
 ) -> Result<Option<ReportReminderBinding>> {
+    // A quiet interactive Manager may be waiting for the operator. Only a
+    // current workflow obligation can prompt this bridge automatically.
+    if crate::store::interactive_codex_manager(connection, session_id)? {
+        return Ok(None);
+    }
     let row: Option<(String, String, String, String, Option<String>, String)> = connection.query_row(
         &format!(
             "SELECT g.id,a.id,g.role,s.transcript_epoch,
@@ -8670,15 +8853,15 @@ fn continuation_actions(
                         _ if probe.is_some_and(|probe| json_text(probe, "state") == Some("stale")) => format!("{}'s verification no longer matches its settings or application environment.", role_name(role)),
                         _ => format!("{}'s earlier verification could not be used.", role_name(role)),
                     };
-                    let verification_location = if json_text(admission, "task_id").is_some() {
-                        "the task's Roles tab"
+                    let recovery = if json_text(admission, "task_id").is_some() {
+                        "Open the task and review the team."
                     } else {
-                        "Project setup > Runtime verification"
+                        "Review any interrupted checks in Project settings."
                     };
                     actions.push(continuation(
                         ContinuationActionKind::PrepareCorrectedRuntime,
                         true,
-                        format!("{problem} Open {verification_location}, inspect {} recorded output, correct the cause, then use Prepare a new verification.", role.map_or("the group's".to_owned(), |role| format!("the {}'s", role.label()))),
+                        format!("{problem} {recovery} Review {} session, then choose Prepare and queue on the draft to try again.", role.map_or("the agent’s".to_owned(), |role| format!("the {}’s", role.label()))),
                         "human",
                         None,
                         admission.get("updated_at").and_then(serde_json::Value::as_str).map(str::to_owned),
@@ -9108,7 +9291,7 @@ fn continuation_actions(
                                 "Final verification always runs as a new session, and this one was already used, so it can't be resumed or run again here.",
                                 "external",
                                 "authorization_required",
-                                Some("The dashboard cannot add another final verification."),
+                                Some("No more final checks are available for this task."),
                             ),
                             ReviewerFreshRoute::AllowanceExtendable if same_profile_authority && current_capability_supported => (
                                 ContinuationActionKind::AuthorizationRequired,
@@ -9471,16 +9654,16 @@ fn continuation_actions(
                         },
                         current_binding,
                         if current_binding {
-                            "The first verification phase finished. Resume the same native session to submit its remembered result without repeating the probes."
+                            "The first check finished. Taskdeck will resume the same session for its report. If preparation stopped, choose Prepare and queue on the draft."
                         } else {
-                            "The selected agent settings or project configuration no longer match this verification. Open Runtime verification and prepare a new verification for the current selection."
+                            "The selected agent settings or project configuration no longer match this verification. Return to the draft and choose Prepare and queue to check access again."
                         },
                         "human", None,
                         session.get("updated_at").and_then(serde_json::Value::as_str).map(str::to_owned),
                         None, if current_binding { "runtime_probe_resume" } else { "authorization_required" },
                         serde_json::json!({"task_id":session.get("task_id"),"attempt_id":session.get("attempt_id"),"session_id":id,"role_generation_id":session.get("role_generation_id"),"transcript_epoch":session.get("transcript_epoch"),"runtime_admission_id":runtime_admission,"role":session.get("role")}),
                         Some(if current_binding {
-                            "This continues the retained conversation for one reporting turn; it does not repeat the probes."
+                            "The agent reports once without repeating the checks."
                         } else {
                             "Existing evidence is preserved. A new verification requires separate approval."
                         }),
@@ -9557,7 +9740,7 @@ fn continuation_actions(
                     } else if !native_session {
                         "The agent has fully exited without a resumable conversation. Its session recovery must be checked before a replacement can be authorized; waiting for exit will not resolve this."
                     } else {
-                        "The agent has fully exited, but the current profile verification does not authorize resuming it. Open agent settings to verify its current profile."
+                        "The agent has fully exited, but the current profile verification does not authorize resuming it. Review the team on the task and check provider access."
                     },
                     if resumable || quiescent { "human" } else { "service" },
                     (!quiescent).then_some("LLMRelay to confirm the session has fully exited"),
@@ -9795,8 +9978,8 @@ fn blocker_started_at(
 /// left unnamed rather than shown as internal identifiers.
 fn next_operation_label(operation: &str) -> Option<&'static str> {
     Some(match operation {
-        "inspect_project" => "Open project setup",
-        "verify_task_profile" => "Open agent settings",
+        "inspect_project" => "Open project settings",
+        "verify_task_profile" => "Review task team",
         "approve_plan" | "review_plan" => "Review plan",
         "resolve_recovery" => "Resolve issue",
         "release_provider_failure_hold" => "Release provider hold",
@@ -9932,7 +10115,6 @@ fn task_progress(
 /// the dashboard shows under the same cursor.
 struct AttentionSources<'a> {
     projects: &'a [ProjectDto],
-    workflow_execution: &'a [crate::domain::ProjectExecutionDto],
     tasks: &'a [TaskDto],
     sessions: &'a [serde_json::Value],
     recovery: &'a [serde_json::Value],
@@ -10209,24 +10391,20 @@ impl AttentionSources<'_> {
     /// project that runs TRIP work: its default family, or a live TRIP task.
     /// A started setup stays visible whatever the project runs.
     fn trip_setup_needed(&self, project: &ProjectDto) -> bool {
-        use crate::domain::WorkflowFamily;
+        // The default team is a preference, not a pending action. New and
+        // draft tasks prepare their own team. Preserve recovery for active work.
         !matches!(
             json_text(&project.trip, "readiness"),
             Some("not_initialized") | None
-        ) || self
-            .workflow_execution
-            .iter()
-            .find(|execution| execution.project_id == project.id)
-            .is_none_or(|execution| execution.default_family == WorkflowFamily::Trip)
-            || self.tasks.iter().any(|task| {
-                task.project_id == project.id
-                    && !task.archived
-                    && !matches!(task.lifecycle.as_str(), "done" | "cancelled")
-                    && task
-                        .workflow
-                        .as_ref()
-                        .is_none_or(|workflow| workflow.family == WorkflowFamily::Trip)
-            })
+        ) || self.tasks.iter().any(|task| {
+            task.project_id == project.id
+                && !task.archived
+                && !matches!(task.lifecycle.as_str(), "backlog" | "done" | "cancelled")
+                && task
+                    .workflow
+                    .as_ref()
+                    .is_none_or(|workflow| workflow.family == crate::domain::WorkflowFamily::Trip)
+        })
     }
 
     fn setup_items(&self) -> impl Iterator<Item = AttentionItem> + '_ {
@@ -10247,18 +10425,18 @@ impl AttentionSources<'_> {
                         "{} · TRIP {}",
                         project.display_name,
                         match readiness {
-                            Some("not_initialized") | None => "team setup needed",
-                            Some("setup_in_progress") => "setup is in progress",
-                            Some("needs_upgrade_review") => "setup needs your review",
-                            Some("recovery_required") => "setup needs recovery",
-                            Some(_) => "setup has a problem",
+                            Some("not_initialized") | None => "team needs a check",
+                            Some("setup_in_progress") => "checking the team",
+                            Some("needs_upgrade_review") => "review the team update",
+                            Some("recovery_required") => "agent checks interrupted",
+                            Some(_) => "check the team",
                         }
                     ),
                     reason: if matches!(readiness, Some("not_initialized") | None) {
-                        "Set up the team before queuing a TRIP ticket. Single agent tickets need only a verified writer.".to_owned()
+                        "Open the affected task to review its team and agent checks.".to_owned()
                     } else {
                         json_text(&project.trip, "reason")
-                            .unwrap_or("Open project setup to review the team.")
+                            .unwrap_or("Open a task and choose a team.")
                             .to_owned()
                     },
                     task_title: None,
@@ -10537,8 +10715,7 @@ impl AttentionSources<'_> {
                     .as_ref()
                     .and_then(|blocker| blocker.message.clone())
                     .unwrap_or_else(|| plain_decision_reason(&decision.reason_code));
-                // New agent settings that need verifying open that exact role
-                // and settings revision in the task's Agent settings.
+                // Bind the team notice to the exact task and settings revision.
                 let settings = decision
                     .next_action
                     .as_ref()
@@ -10555,7 +10732,7 @@ impl AttentionSources<'_> {
                     format!("task:{}:decision", task.id),
                     AttentionCategory::Blocked,
                     if settings.is_some() {
-                        "New agent settings need verifying".to_owned()
+                        "The team needs an access check".to_owned()
                     } else if task.lifecycle == "ready" {
                         "Queued, but can't start yet".to_owned()
                     } else {
@@ -11336,10 +11513,10 @@ pub(crate) fn plain_scheduler_reason(reason_code: &str) -> Option<String> {
             "This task is waiting for a task it depends on to be completed."
         }
         "scheduler.role_settings_missing" => {
-            "Some agent roles for this task have no settings. Open the task and configure every role."
+            "This task needs a complete team. Open the task and choose a team preset."
         }
         "scheduler.capability_authority_stale" | "scheduler.task_profile_authority_stale" => {
-            "An agent profile for this task needs verification before it can start. Open Project setup or the task's agent settings."
+            "This team needs a new access check. Review the team on the task and save the workflow to return it to Drafts."
         }
         "scheduler.manager_capacity_full" => {
             "A manager agent for this provider is busy with another task. This task starts automatically when it is free."
@@ -11403,7 +11580,7 @@ fn continuation_title(
             format!("{who} did not stop in time")
         }
         ContinuationActionKind::PrepareCorrectedRuntime => {
-            format!("{who} profile needs a new verification")
+            format!("{who} needs another access check")
         }
         ContinuationActionKind::AuthorizeImplementation => {
             "Approved plan is waiting to start".into()
@@ -11944,10 +12121,10 @@ fn validated_profile_capability(
         bail!("{reason}")
     }
     if native.policy_binding_hash != binding.effective_hash {
-        bail!("The writer contract changed since the probe. Verify the profile again before activation.")
+        bail!("The writer contract changed since the last check. Return to the draft and choose Prepare and queue.")
     }
     if native.executable.sha256.is_none() {
-        bail!("This verification predates checks for changes to the installed CLI. Verify the writer profile again before activation.")
+        bail!("The earlier check did not verify the installed CLI. Return to the draft and choose Prepare and queue.")
     }
     // Updaters can leave the verified binary intact and switch only the
     // executable symlink. Refuse stale activation before replacing a good one.
@@ -11956,7 +12133,7 @@ fn validated_profile_capability(
         && crate::providers::locate_provider_executable(profile.provider)?
             != native.executable.canonical_path
     {
-        bail!("The installed CLI changed since verification. Verify the writer profile again before activation.")
+        bail!("The installed CLI changed. Return to the draft and choose Prepare and queue to check it again.")
     }
     crate::providers::require_unchanged_artifact(
         bundles,
@@ -12183,6 +12360,8 @@ pub(crate) fn single_agent_recipe_pins(
     selection: &crate::domain::TaskWorkflowSelectionInput,
 ) -> Result<(String, String, Option<String>)> {
     if selection.family != crate::domain::WorkflowFamily::SingleAgent
+        || selection.trip_team.is_some()
+        || selection.allow_parallel
         || !selection.workspace_mode.is_isolated_worktree()
     {
         bail!("Single agent recipes create isolated-worktree drafts")
@@ -12239,6 +12418,15 @@ pub(crate) fn single_agent_recipe_pins(
         })
         .transpose()?;
     Ok((config_hash, profile.profile_hash, reviewer))
+}
+
+pub(crate) fn task_allows_parallel(connection: &Connection, task_id: &str) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_workflow_selections
+           WHERE task_id=?1 AND workspace_mode='isolated_worktree' AND allow_parallel=1)",
+        params![task_id],
+        |row| row.get(0),
+    )?)
 }
 
 pub(crate) fn task_workspace_mode(
@@ -12319,8 +12507,9 @@ pub(crate) fn task_checkout_scope(
         crate::domain::WorkflowFamily::SingleAgent => {
             let config_id = config_id
                 .context("Choose an execution configuration before authorizing the checkout")?;
-            let profile_id =
-                profile_id.context("Choose a writer profile before authorizing the checkout")?;
+            let profile_id = profile_id.context(
+                "Choose a Single agent on the task before allowing access to this folder",
+            )?;
             let profile = writer_profile_revision(connection, &project_id, &profile_id)?;
             let current = crate::provider_compatibility::ExecutionPolicy::single_agent_writer(
                 profile.provider,
@@ -12339,7 +12528,7 @@ pub(crate) fn task_checkout_scope(
             let revision: i64 = connection.query_row(
                 "SELECT MAX(revision) FROM role_settings WHERE task_id=?1 AND role='implementer'",
                 params![task_id], |row| row.get(0),
-            ).context("Choose TRIP Implementer settings before authorizing the checkout")?;
+            ).context("Choose a team on this task before allowing access to the original folder.")?;
             let (descriptor, profile) =
                 crate::trip::task_profile_descriptor(connection, task_id, "implementer", revision)?;
             let version = match profile.provider {
@@ -12436,6 +12625,51 @@ pub(crate) fn require_workspace_execution_supported(
     Ok(())
 }
 
+// Scheduling changes only. Carry forward exactly the approvals that were
+// current before this version increment, leaving the original receipt intact.
+fn change_queue_intent(
+    transaction: &Transaction<'_>,
+    operation_id: &str,
+    task_id: &str,
+    expected_version: i64,
+    manual_order: Option<i64>,
+    now: &str,
+) -> Result<OperationResult> {
+    let queued_verification = pending_checkout_verification(transaction, task_id)?
+        .filter(|(_, detail)| detail["queued_task_version"].is_i64());
+    let state = if let Some(order) = manual_order {
+        transaction.execute(
+            "UPDATE tasks SET manual_order=?1,version=version+1,updated_at=?2 WHERE id=?3 AND version=?4",
+            params![order, now, task_id, expected_version],
+        )?;
+        "updated"
+    } else {
+        transaction.execute(
+            "UPDATE tasks SET attention='run_next_requested',version=version+1,updated_at=?1 WHERE id=?2 AND version=?3",
+            params![now, task_id, expected_version],
+        )?;
+        "run_next_requested"
+    };
+    crate::knowledge::advance_task_knowledge_version_in(transaction, task_id, expected_version)?;
+    transaction.execute(
+        "UPDATE task_workflow_selections SET admitted_task_version=?1,updated_at=?2
+         WHERE task_id=?3 AND family='single_agent' AND admission_state='admitted'
+           AND admitted_task_version=?4",
+        params![expected_version + 1, now, task_id, expected_version],
+    )?;
+    let mut prepared = result(
+        operation_id,
+        "task",
+        task_id.to_owned(),
+        Some(expected_version + 1),
+        state,
+    );
+    if let Some((id, _)) = queued_verification {
+        prepared.detail = serde_json::json!({"queued_checkout_operation_id": id});
+    }
+    Ok(prepared)
+}
+
 pub(crate) fn pending_checkout_verification(
     connection: &Connection,
     task_id: &str,
@@ -12445,7 +12679,17 @@ pub(crate) fn pending_checkout_verification(
          WHERE actor_key='human_control' AND operation_kind='workflow_command'
            AND json_extract(result_json,'$.entity_id')=?1
            AND json_extract(result_json,'$.state')='main_verification_requested'
-           AND json_extract(result_json,'$.detail.deadline_at')>?2
+           AND (json_extract(result_json,'$.detail.deadline_at')>?2
+             OR (json_type(result_json,'$.detail.queued_task_version')='integer'
+                 AND json_type(result_json,'$.detail.deadline_at') IS NULL
+                 AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=?1 AND t.lifecycle='ready'
+                   AND (t.version=json_extract(receipt.result_json,'$.detail.queued_task_version')
+                     OR EXISTS(SELECT 1 FROM operation_receipts prep
+                       WHERE prep.actor_key='human_control' AND prep.operation_kind='human_command'
+                         AND json_extract(prep.result_json,'$.entity_id')=t.id
+                         AND json_extract(prep.result_json,'$.version')=t.version
+                         AND json_extract(prep.result_json,'$.state') IN ('run_next_requested','updated')
+                         AND json_extract(prep.result_json,'$.detail.queued_checkout_operation_id')=receipt.operation_id)))))
            AND NOT EXISTS(SELECT 1 FROM controls WHERE id=receipt.operation_id)
          ORDER BY created_at DESC,rowid DESC LIMIT 1",
         params![task_id,Utc::now().to_rfc3339()], |row| Ok((row.get(0)?,row.get(1)?)),
@@ -12835,7 +13079,7 @@ fn profile_revision_values(
     profile: &crate::domain::AgentProfileInput,
 ) -> Result<ProfileRevisionValues> {
     if profile.purpose != crate::domain::ProfilePurpose::WorkspaceWriter {
-        bail!("Reader and reviewer profiles have been retired. Create a writer profile instead.")
+        bail!("Reader and reviewer profiles have been retired. Choose a Single agent or a saved team on the task.")
     }
     crate::providers::require_observation_selection(&profile.model, &profile.effort)?;
     if profile.instructions_text.len() > MAX_PROFILE_INSTRUCTIONS_BYTES {
@@ -12982,7 +13226,9 @@ fn writer_profile_revision(
         || policy.content_hash() != policy_hash
         || policy.adapter_hash() != adapter_hash
     {
-        bail!("The profile purpose or policy changed. Save and admit a current profile in Project settings")
+        bail!(
+            "Agent permissions changed. Choose an agent on the task and select Prepare and queue."
+        )
     }
     Ok(BoundProfileRevision {
         purpose,
@@ -13092,6 +13338,7 @@ fn selection_hash(
     profile: (&str, &str),
     check_ids: &[String],
     workspace_mode: crate::domain::WorkspaceMode,
+    allow_parallel: bool,
     reviewer: Option<&(String, String)>,
 ) -> Result<String> {
     let mut selection = serde_json::json!({
@@ -13104,6 +13351,9 @@ fn selection_hash(
         "profile_hash": profile.1,
         "check_ids": check_ids,
     });
+    if allow_parallel {
+        selection["allow_parallel"] = true.into();
+    }
     // Omitting the default mode preserves historical selection and probe hashes.
     if workspace_mode == crate::domain::WorkspaceMode::MainCheckout {
         selection["workspace_mode"] = serde_json::to_value(workspace_mode)?;
@@ -13168,7 +13418,7 @@ fn admit_single_agent_ready(
         bail!("A Single agent task needs at least one acceptance criterion so its result can account for it")
     }
     let (Some(config_id), Some(profile_id)) = (config_id, profile_id) else {
-        bail!("Choose an execution configuration and an agent profile before Queue task")
+        bail!("Choose a Single agent on the task before queuing it.")
     };
     let preset = task_preset(transaction, task_id)?;
     let definition = ensure_preset_definition(transaction, preset, now)?;
@@ -13197,6 +13447,7 @@ fn admit_single_agent_ready(
         (&profile_id, &profile.profile_hash),
         &check_ids,
         task_workspace_mode(transaction, task_id)?,
+        task_allows_parallel(transaction, task_id)?,
         reviewer.as_ref(),
     )? != stored_hash
     {
@@ -13225,7 +13476,7 @@ fn admit_single_agent_ready(
         &config_hash,
     )?;
     if scope != admitted_scope {
-        bail!("The profile admission no longer matches this project; prepare and activate admission again")
+        bail!("The project changed. Choose Prepare and queue on the draft to check access again.")
     }
     transaction.execute(
         "UPDATE task_workflow_selections SET admission_state='admitted',admitted_task_version=?1,
@@ -13331,7 +13582,7 @@ fn single_agent_selection_problem(
         )?;
         let repository = crate::workspace::inspect(std::path::Path::new(&path))?;
         if repository.identity != identity || repository.head != base {
-            return Ok(Some("The project repository no longer matches its registered starting commit. Validate and relink it in Project settings before Queue task.".into()));
+            return Ok(Some("The project’s starting commit changed. Choose Validate and relink in Project settings before queuing the task.".into()));
         }
     }
     let preset = task_preset(connection, task_id)?;
@@ -13377,6 +13628,7 @@ fn single_agent_selection_problem(
         (&profile_id, &profile.profile_hash),
         &check_ids,
         task_workspace_mode(connection, task_id)?,
+        task_allows_parallel(connection, task_id)?,
         reviewer.as_ref(),
     )?;
     if hash != stored_hash {
@@ -13410,9 +13662,9 @@ fn single_agent_selection_problem(
     if admitted_scope.as_deref() != Some(scope.as_str()) {
         return Ok(Some(
             if require_ready {
-                "The selected agent profile is no longer admitted for this configuration"
+                "The agent’s access changed. Review the task and save the workflow to return it to Drafts."
             } else {
-                "The selected agent profile is not admitted for this execution configuration. Prepare and activate its admission in Project settings."
+                "This agent needs an access check. Choose Prepare and queue on the task."
             }.into(),
         ));
     }
@@ -13754,7 +14006,7 @@ fn single_agent_probe_inputs(
         &config_hash,
     )?;
     if scope != stored_scope {
-        bail!("The project, profile or configuration changed after this admission was prepared; prepare admission again")
+        bail!("Project or agent settings changed. Return to the draft and choose Prepare and queue again.")
     }
     let binding = bundles
         .admission_policy(
@@ -13827,6 +14079,7 @@ fn start_single_agent_probe(
         (&profile_revision_id, &profile.profile_hash),
         &[],
         crate::domain::WorkspaceMode::IsolatedWorktree,
+        false,
         None,
     )?;
     transaction.execute(
@@ -13844,7 +14097,7 @@ fn start_single_agent_probe(
         "UPDATE profile_admissions SET probe_task_id=?1,state_reason=?2,updated_at=?3 WHERE id=?4 AND state='pending'",
         params![
             task_id,
-            "A probe run is queued; its recorded evidence lets you activate this profile",
+            "The agent check is queued. Return to the draft to follow its progress.",
             now,
             admission_id
         ],
@@ -14043,7 +14296,7 @@ pub(crate) fn settle_single_agent_probe(store: &Store, attempt_id: &str) -> Resu
     transaction.execute(
         "UPDATE profile_admissions SET state_reason=?1,updated_at=?2 WHERE id=?3 AND state='pending'",
         params![
-            "Native probe evidence is recorded; activate this admission to use the profile",
+            "The agent check finished. Return to the draft to continue preparation",
             now,
             admission_id
         ],
@@ -14402,7 +14655,7 @@ pub(crate) fn task_workflow_projection(
             let (stage, stage_reason) = match (status.as_str(), phase.as_str(), result_state) {
                 ("done", _, _) if probe_admission_id.is_some() => (
                     SingleAgentStage::ProbeEvidenceRecorded,
-                    "This profile probe recorded native evidence. Nothing was accepted; activate the admission to use the profile.".to_owned(),
+                    "The agent check finished. This was a test. Return to the draft to continue preparation.".to_owned(),
                 ),
                 ("done", _, _) => (SingleAgentStage::Accepted, "You accepted this result. Integration into the repository is recorded separately.".to_owned()),
                 (_, _, Some("changes_requested")) => (SingleAgentStage::ChangesRequested, "You requested changes; a linked new run continues the work.".to_owned()),
@@ -14599,12 +14852,20 @@ pub(crate) fn task_workflow_projection(
         }
     };
     Ok(Some(TaskWorkflowDto {
+        completed_checkout_checks: Vec::new(),
+        allow_parallel: task_allows_parallel(connection, task_id)?,
         preset: task_preset(connection, task_id)?,
         reviewer_profile_revision_id: reviewer_pin(connection, task_id)?.map(|pin| pin.0),
         family: family.parse().map_err(|error: String| anyhow!(error))?,
         workspace_mode,
         checkout_scope,
         checkout_authorized,
+        queued_checkout_actor: if checkout_authorized {
+            pending_checkout_verification(connection, task_id)?
+                .and_then(|(_, detail)| detail["actor"].as_str().map(str::to_owned))
+        } else {
+            None
+        },
         checkout_authorization_reason,
         definition_id,
         execution_config_revision_id: config_id,
@@ -14970,17 +15231,17 @@ fn workflow_execution_projection(
                     let run = task_workflow_projection(connection, task_id)?
                         .and_then(|selection| selection.run);
                     admission.state_reason = Some(if lifecycle == "cancelled" {
-                        "The previous probe was cancelled. Its history is kept; choose Probe this profile to start a new explicit probe."
+                        "The last check was cancelled. Choose Prepare and queue on the draft to review a new check."
                     } else if run.as_ref().is_some_and(|run| run.stage == crate::domain::SingleAgentStage::ProbeEvidenceRecorded) {
-                        "Native probe evidence is recorded; activate this admission to use the profile."
+                        "The agent check finished. Return to the draft to continue preparation."
                     } else if run.as_ref().is_some_and(|run| run.stage == crate::domain::SingleAgentStage::Blocked) {
-                        "The probe is blocked and has not recorded admission evidence. Open its task, review the failure and choose Cancel under Controls before starting another probe."
+                        "Choose View agent check on the draft to review the problem. Choose Cancel task on the failed check before trying again."
                     } else if run.as_ref().is_some_and(|run| run.stage == crate::domain::SingleAgentStage::NeedsAction) {
-                        "The probe is waiting for your input. Open its task to respond; admission evidence has not been recorded yet."
+                        "The agent needs your input. Choose View agent check on the draft to respond."
                     } else if lifecycle == "ready" {
-                        "A probe is queued. It must record native evidence before this admission can be activated."
+                        "The agent check is queued. Taskdeck needs the result before this agent can start."
                     } else {
-                        "The probe is still open. Finish or cancel it before starting another probe; admission evidence has not been recorded."
+                        "The agent check is still open. Choose View agent check on the draft to review or cancel it."
                     }.into());
                 }
             }
@@ -15003,30 +15264,6 @@ fn workflow_execution_projection(
         });
     }
     Ok(projects)
-}
-
-/// Moves an edited Ready Single agent task back to the drafts. A Ready
-/// admission binds the exact task version it was granted for.
-fn invalidate_single_agent_ready(
-    transaction: &Transaction<'_>,
-    task_id: &str,
-    reason: &str,
-    now: &str,
-) -> Result<bool> {
-    let invalidated = transaction.execute(
-        "UPDATE task_workflow_selections SET admission_state='invalidated',admission_reason=?1,
-           admitted_task_version=NULL,updated_at=?2
-         WHERE task_id=?3 AND family='single_agent' AND admission_state='admitted'",
-        params![reason, now, task_id],
-    )?;
-    if invalidated == 1 {
-        transaction.execute(
-            "UPDATE tasks SET lifecycle='backlog',attention='needs_input',ready_at=NULL
-             WHERE id=?1 AND lifecycle='ready'",
-            params![task_id],
-        )?;
-    }
-    Ok(invalidated == 1)
 }
 
 /// Human operations of the multi-workflow feature. Each has its own receipt;
@@ -15100,6 +15337,7 @@ pub fn execute_workflow_command(
             task_id,
             expected_version,
             role,
+            publish_functional,
             ..
         } => {
             require_task_state(
@@ -15116,6 +15354,9 @@ pub fn execute_workflow_command(
                 != Some(&authorization)
             {
                 bail!("Authorize this Main checkout with Queue task before verifying its native permissions")
+            }
+            if *publish_functional && role.is_none() {
+                bail!("Automatic recording requires one explicitly selected TRIP role. Single agent checks need reviewed native evidence.")
             }
             let actor = match task_family(&transaction, task_id)? {
                 crate::domain::WorkflowFamily::SingleAgent if role.is_none() => {
@@ -15148,6 +15389,9 @@ pub fn execute_workflow_command(
             if actor != "single_agent" {
                 detail["qualification_contract"] = "functional-v2".into();
             }
+            if *publish_functional {
+                detail["publish_functional"] = true.into();
+            }
             let mut queued = result(
                 operation_id,
                 "task",
@@ -15166,6 +15410,9 @@ pub fn execute_workflow_command(
                     |row| row.get(0),
                 )?;
                 if attention == "resume_failed" {
+                    if *publish_functional {
+                        bail!("Review the failed session separately before checking this role")
+                    }
                     let status: String = transaction.query_row(
                         "SELECT status FROM attempts WHERE id=?1",
                         params![attempt],
@@ -15200,6 +15447,16 @@ pub fn execute_workflow_command(
                 }
                 transaction.execute("INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at,requested_operation_id)
                     VALUES(?1,?2,'main_checkout_verify','native_requested',?3,?4,?5,?5,?1)",params![operation_id,attempt,expected_version,queued.detail.to_string(),now])?;
+            } else {
+                // This receipt approves one unchanged queued task. Start the
+                // short verification window only inside its claim transaction.
+                require_task_state(&transaction, task_id, *expected_version, &["ready"])?;
+                queued.detail["queued_task_version"] = (*expected_version).into();
+                queued
+                    .detail
+                    .as_object_mut()
+                    .context("missing checkout verification details")?
+                    .remove("deadline_at");
             }
             queued
         }
@@ -15401,9 +15658,7 @@ pub fn execute_workflow_command(
                     |row| row.get(0),
                 )?;
                 if !current {
-                    bail!(
-                        "The activated writer changed. Refresh the profile before reverifying it."
-                    )
+                    bail!("The agent changed. Refresh the task before checking access again.")
                 }
             }
             let existing: Option<(String, String, Option<String>)> = transaction
@@ -15496,7 +15751,7 @@ pub fn execute_workflow_command(
                 &config_hash,
             )?;
             if scope != stored_scope {
-                bail!("The project, profile or configuration changed after this admission was prepared; prepare admission again")
+                bail!("Project or agent settings changed. Return to the draft and choose Prepare and queue again.")
             }
             // Only a settled probe of this admission counts. Its key covers
             // the profile, this prepared scope and the native identity the
@@ -15709,6 +15964,12 @@ pub fn execute_workflow_command(
                     crate::store::freeze_conversation_source_in(&transaction, project_id, input)
                 })
                 .transpose()?;
+            // An explicit team owns every role. Install it with the workspace
+            // selection below, without creating throwaway default revisions.
+            let role_defaults = selection
+                .and_then(|choice| choice.trip_team.as_ref())
+                .is_none()
+                .then_some(&defaults);
             let id = insert_task_rows(
                 &transaction,
                 project_id,
@@ -15717,7 +15978,7 @@ pub fn execute_workflow_command(
                 acceptance_criteria,
                 *priority,
                 &serde_json::Value::Null,
-                Some(&defaults),
+                role_defaults,
                 false,
                 &now,
             )?;
@@ -15793,6 +16054,65 @@ pub fn execute_workflow_command(
     Ok(result)
 }
 
+fn apply_trip_team(
+    transaction: &Transaction<'_>,
+    task_id: &str,
+    team: &crate::domain::TripTeamInput,
+    now: &str,
+) -> Result<()> {
+    let mut overrides = serde_json::to_value(&team.roles)?;
+    if let Some(preset) = &team.preset {
+        if uuid::Uuid::parse_str(&preset.id).is_err()
+            || preset.name.trim().is_empty()
+            || preset.name.chars().count() > 100
+            || preset.name.chars().any(char::is_control)
+            || preset.revision == 0
+        {
+            bail!("Choose a saved team revision or customize the team for this task")
+        }
+        // Display provenance only. Role launch reads role_settings.
+        overrides["_preset"] = serde_json::to_value(preset)?;
+    }
+    if team.roles.len() != 6 {
+        bail!("Choose all six roles for this TRIP team")
+    }
+    for (role, config) in &team.roles {
+        let kind = role
+            .parse::<crate::domain::RoleKind>()
+            .map_err(|error: String| anyhow!(error))?;
+        if kind.to_string() != *role
+            || config.model.trim().is_empty()
+            || config.effort.trim().is_empty()
+        {
+            bail!("Choose a model and effort for {}", kind.label())
+        }
+        let previous: Option<(i64, String)> = transaction
+            .query_row(
+                "SELECT revision,config_json FROM role_settings WHERE task_id=?1 AND role=?2 ORDER BY revision DESC LIMIT 1",
+                params![task_id, role],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let revision = if let Some((revision, raw)) = previous {
+            if serde_json::from_str::<crate::domain::RoleOverride>(&raw)? == *config {
+                continue;
+            }
+            revision + 1
+        } else {
+            1
+        };
+        transaction.execute(
+            "INSERT INTO role_settings(id,task_id,role,revision,config_json,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![uuid::Uuid::new_v4().to_string(), task_id, role, revision, serde_json::to_string(config)?, now],
+        )?;
+    }
+    transaction.execute(
+        "UPDATE tasks SET role_overrides_json=?1 WHERE id=?2",
+        params![serde_json::to_string(&overrides)?, task_id],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn set_task_workflow(
     transaction: &Transaction<'_>,
     task_id: &str,
@@ -15816,6 +16136,9 @@ pub(crate) fn set_task_workflow(
     if attempted {
         bail!("The workflow cannot change after work has started; create a new task to use a different workflow")
     }
+    if selection.allow_parallel && !selection.workspace_mode.is_isolated_worktree() {
+        bail!("Parallel tasks require a separate workspace")
+    }
     let revision = previous_revision + 1;
     match selection.family {
         crate::domain::WorkflowFamily::Trip => {
@@ -15827,23 +16150,32 @@ pub(crate) fn set_task_workflow(
             {
                 bail!("TRIP uses its own role settings; it takes no Single agent configuration, profile or checks")
             }
+            if let Some(team) = &selection.trip_team {
+                apply_trip_team(transaction, task_id, team, now)?;
+            }
             let mut selected = serde_json::json!({"family": crate::domain::WorkflowFamily::Trip});
             if selection.workspace_mode == crate::domain::WorkspaceMode::MainCheckout {
                 selected["workspace_mode"] = serde_json::to_value(selection.workspace_mode)?;
             }
+            if selection.allow_parallel {
+                selected["allow_parallel"] = true.into();
+            }
             let hash = json_hash(&selected)?;
             transaction.execute(
                 "INSERT INTO task_workflow_selections(task_id,family,definition_id,execution_config_revision_id,
-                   profile_revision_id,check_ids_json,selection_revision,selection_hash,admission_state,created_at,updated_at,workspace_mode)
-                 VALUES(?1,'trip',NULL,NULL,NULL,'[]',?2,?3,'draft',?4,?4,?5)
+                   profile_revision_id,check_ids_json,selection_revision,selection_hash,admission_state,created_at,updated_at,workspace_mode,allow_parallel)
+                 VALUES(?1,'trip',NULL,NULL,NULL,'[]',?2,?3,'draft',?4,?4,?5,?6)
                  ON CONFLICT(task_id) DO UPDATE SET family='trip',definition_id=NULL,execution_config_revision_id=NULL,
                    profile_revision_id=NULL,check_ids_json='[]',selection_revision=excluded.selection_revision,
                    selection_hash=excluded.selection_hash,admission_state='draft',admitted_task_version=NULL,
-                   admission_reason=NULL,updated_at=excluded.updated_at,workspace_mode=excluded.workspace_mode",
-                params![task_id, revision, hash, now, selection.workspace_mode.as_str()],
+                   admission_reason=NULL,updated_at=excluded.updated_at,workspace_mode=excluded.workspace_mode,allow_parallel=excluded.allow_parallel",
+                params![task_id, revision, hash, now, selection.workspace_mode.as_str(), selection.allow_parallel],
             )?;
         }
         crate::domain::WorkflowFamily::SingleAgent => {
+            if selection.trip_team.is_some() {
+                bail!("Single agent takes a writer profile, not a TRIP team")
+            }
             let definition = ensure_preset_definition(transaction, selection.preset, now)?;
             let config_id = selection
                 .execution_config_revision_id
@@ -15896,18 +16228,19 @@ pub(crate) fn set_task_workflow(
                 (profile_id, &profile.profile_hash),
                 &selection.check_ids,
                 selection.workspace_mode,
+                selection.allow_parallel,
                 reviewer.as_ref(),
             )?;
             transaction.execute(
                 "INSERT INTO task_workflow_selections(task_id,family,definition_id,execution_config_revision_id,
-                   profile_revision_id,check_ids_json,selection_revision,selection_hash,admission_state,created_at,updated_at,workspace_mode)
-                 VALUES(?1,'single_agent',?2,?3,?4,?5,?6,?7,'draft',?8,?8,?9)
+                   profile_revision_id,check_ids_json,selection_revision,selection_hash,admission_state,created_at,updated_at,workspace_mode,allow_parallel)
+                 VALUES(?1,'single_agent',?2,?3,?4,?5,?6,?7,'draft',?8,?8,?9,?10)
                  ON CONFLICT(task_id) DO UPDATE SET family='single_agent',definition_id=excluded.definition_id,
                    execution_config_revision_id=excluded.execution_config_revision_id,
                    profile_revision_id=excluded.profile_revision_id,check_ids_json=excluded.check_ids_json,
                    selection_revision=excluded.selection_revision,selection_hash=excluded.selection_hash,
                    admission_state='draft',admitted_task_version=NULL,admission_reason=NULL,
-                   updated_at=excluded.updated_at,workspace_mode=excluded.workspace_mode",
+                   updated_at=excluded.updated_at,workspace_mode=excluded.workspace_mode,allow_parallel=excluded.allow_parallel",
                 params![
                     task_id,
                     definition.0,
@@ -15917,7 +16250,8 @@ pub(crate) fn set_task_workflow(
                     revision,
                     hash,
                     now,
-                    selection.workspace_mode.as_str()
+                    selection.workspace_mode.as_str(),
+                    selection.allow_parallel
                 ],
             )?;
         }
@@ -15926,7 +16260,7 @@ pub(crate) fn set_task_workflow(
         params![selection.preset.as_str(),selection.reviewer_profile_revision_id,task_id])?;
     let changed = transaction.execute(
         "UPDATE tasks SET version=version+1,updated_at=?1,
-           attention=CASE WHEN lifecycle='ready' THEN 'needs_input' ELSE attention END,
+           attention=CASE WHEN lifecycle='ready' THEN 'none' ELSE attention END,
            ready_at=CASE WHEN lifecycle='ready' THEN NULL ELSE ready_at END,
            lifecycle=CASE WHEN lifecycle='ready' THEN 'backlog' ELSE lifecycle END
          WHERE id=?2 AND version=?3",
@@ -17465,9 +17799,7 @@ fn stage_terminal_replan(
                 runtime,
                 now,
             )
-            .context(
-                "Verify the current task role profiles before starting the linked planning attempt",
-            )?;
+            .context("Review the team on the task before starting the new planning attempt.")?;
         }
     }
     let child_profiles: String = transaction.query_row(

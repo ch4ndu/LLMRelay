@@ -2,10 +2,16 @@
 
 [Back to README](../README.md)
 
-In the Mac app, choose **Add project…** in the sidebar.
+Open **Taskdeck.app**. If the local service is offline, open **Settings**
+and choose **Set up and start** on first use or **Start service** if it is
+already installed. Starting at login is optional. See [service and recovery
+options](OPERATIONS.md#background-service-and-menu-bar).
+
+Choose **Add project** in the sidebar.
 Choose an existing Git repository with **Choose folder…** or paste its
 absolute path. The folder picker supplies the project name if it is blank.
-Review the name, path, branch and commit, then confirm **Add project**.
+Review the name, path, branch and commit. Choose **Review project…** and
+confirm **Add project**.
 Automatic start is off. Separate copies begin at the registered commit.
 Local edits stay in the original folder. If the branch moves to a new
 commit during confirmation, review the folder again.
@@ -15,129 +21,145 @@ Relinking requires the same physical repository and no active attempt.
 Revalidate the current path after committing changes to use that commit for
 new tasks.
 
-Choose **Use for future tickets** to make the selected workflow the default.
-Leaving it off preserves the sidebar’s **New ticket** default. You can start a
-ticket with a specific verified writer from **Providers → Writer profiles**. For TRIP, open the gear beside the project. Follow the steps to
-choose the Manager, review the team and verify the roles. **Finish later**
-keeps local edits. Reopen setup for the same project to resume.
-Sign in through each provider’s normal CLI.
+Select a project in the sidebar. Choose **New task** (⌘N) or **+** in
+**To do**. Describe the change and how to tell it worked. Choose the
+[workflow](#choose-your-setup-path) and [workspace](#choose-a-task-checkout)
+for this task. A project can use both workflows. Save a team in **Team
+presets** to reuse the six provider, model and effort choices. Use the
+board’s **…** menu to open **Project settings**.
+Under **Repository & defaults**, **Default workflow for new tasks** changes
+only the initial choice for future tasks.
 
-Preparing a workspace leaves the Manager paused. Cancelling the launch
-confirmation leaves that preparation in place. **Cancel preparation…** ends
-an unused preparation after the service confirms that no launch has claimed
-it. A previous team becomes ready again only if the service can verify the
-saved configuration and current project. If the app asks for review, reopen
-project setup and check the roles. For a session already started, use the
-session controls to inspect or stop it.
-The dashboard offers the same service setup through **Add project** and
-**Validate and relink**.
+Sign in through each provider’s CLI. Use [Providers](#providers-local-inspection)
+to check compatibility. **Add to To do** starts preparation for a new task.
+For an existing project draft, open **Task settings → Prepare and queue**.
+Taskdeck reuses matching results and asks before paid checks. One start or
+follow-up can make several paid requests. Keep the app open with the task
+selected during preparation.
 
-Repositories containing Git submodules are not supported. LLMRelay refuses them
-because its reviewed snapshots cannot yet represent a submodule's revision and
-uncommitted contents. Use a repository without submodules; do not remove submodule
-files merely to bypass this check. Adding a submodule during a task also prevents
-snapshot verification and acceptance.
+- Choose **Review permission** for a pending Single agent test request. If
+  it has changed, find the current request in **More → Sessions → Approvals**.
+- Choose **Open session** for a provider prompt. In a live terminal, choose
+  **Take keyboard** to answer and **Return control** when finished. Choose
+  **Return to task** in the preparation banner to continue.
+- Confirm queueing once the checks pass. A numbered position on the board
+  means the task is queued. Turn on **Automatic start** when eligible tasks
+  may run and use quota. See [running one task](WORKFLOWS.md#create-and-run-tasks)
+  to keep automatic start off.
+
+If a folder moved or its commit changed, choose **Review folder**. Confirm
+the checkout and commit before relinking. If the commit moves again, review
+it again. Check the saved instructions and role access after relinking.
+
+**Stop preparing** stops the next step. Sessions already running continue.
+After a restart, open the task, check the last request and review the remaining
+access and cost. The app checks saved results again and asks for fresh consent
+before starting more paid checks. See [recovery](OPERATIONS.md#start-here-when-something-needs-attention).
+
+Choose a repository without Git submodules. The snapshot system cannot
+represent a submodule’s revision and uncommitted contents together. Adding
+a submodule during work also prevents snapshot verification and acceptance.
 
 ## Choose your setup path
 
-LLMRelay supports two workflows. **Single agent** uses one coding agent and your
-review. **TRIP** adds planning and separate review roles. You can use Codex or
-Claude; you do not need subscriptions to both.
+- [Single agent](#single-agent-setup) uses one writer and your review.
+- [TRIP](#trip-setup) uses a team for planning, implementation and review.
 
-- For **Single agent**, go to [Single agent setup](#single-agent-setup). You do
-  not need TRIP installation, discovery or six role profiles.
-- For **TRIP**, follow the stages below. A project can support both workflows.
+A profile records an agent’s provider, model and settings. A check tests
+whether the installed CLI can use that profile with the required access.
 
-A profile is a saved provider, model and set of instructions. A setup check runs
-a small trial to confirm that the selected profile works in the required way.
-Checks can use your provider allowance. Saving settings alone does not run them.
-
-The optional [background service and menu companion](OPERATIONS.md#background-service-and-menu-bar)
-do not replace project setup or native provider trust. Background hosts use the
-account's installed provider CLIs and a fixed PATH rather than a terminal's shell
-startup environment. Complete the same exact profile checks and answer native
-folder/hook prompts through the provider's normal controls.
+The service uses the Mac account’s installed CLIs and a fixed PATH.
+It does not load your terminal’s shell startup files. Folder and hook trust
+still belong to the provider. Check the folder shown before agreeing.
 
 ## TRIP setup
 
-Choose **Projects**, open the project and choose TRIP. LLMRelay uses the
-workflow included with this release. No local skill installation is required.
+Choose a team on the task. Taskdeck uses its built-in TRIP workflow and
+leaves project-local skills, Git settings and CLI preferences alone.
 
-| Stage | What to do |
-| --- | --- |
-| Discover | Check the folder and current commit. Choose a manager. Preparing discovery leaves it paused until you start it. |
-| Project settings | Read the existing guidance, then review suggested files, documentation policy and check commands. |
-| Agents | Choose profiles for the five other roles. Check the installed CLIs before starting paid work. |
-| Review | Save the team and review which live checks are needed. Confirm only when ready to use provider allowance. |
-| Activate | Wait for all six roles to pass and the sessions to stop. Activate the saved team in LLMRelay, then verify ordinary task permissions. |
-
-Unsaved edits are retained in this browser for the same project and setup revision, including when you open session output and return or reload the same dashboard address. Saving the proposal or cancelling a correction clears its saved draft; a different setup revision does not inherit stale edits. This browser copy is not a server-side approval.
-
-Stage navigation does not approve anything or mark a check complete. The current server state determines the initial stage and available actions. Corrected configurations and interrupted setup retain their specific recovery and approval steps. Setup and runtime-admission cards rehydrate their cmux notices and controls from the current durable `cmux_surface` projection whenever the dashboard refreshes or reloads. A newer requested control revision is shown as pending before any historical actual-control value, so it never grants newly rendered local input authority. **View output** creates or focuses the selected live session's exact mode-neutral cmux surface in view-only mode; ended sessions show recorded output. **Take keyboard control** sends an explicit revision-bound acquire request to that same authenticated surface. Neither action starts another provider, resumes the setup workflow, or resumes a native conversation.
-
-After activation, **Setup verification history** retains setup evidence. It is separate from ordinary runtime permission. **Selected runtime verification** names the roles covered by the selected verification group; its proof count is not an overall project readiness count. A one-role correction does not erase proofs for other roles. Task **Agent settings** shows the current requested role configuration and its exact runtime evidence.
-
-Probe launch and resume controls explain when an active reader or Implementer in the same attempt must stop first. Sessions in another attempt do not create this UI hold. The service still checks authority and process state at dispatch. **View recorded output** on a stopped session reads retained output and never restarts it; a historical cmux failure cannot replace that output after refresh.
-
-If saving is unavailable, read the displayed prerequisite. In particular, selecting a manager is not enough: its discovery invocation must finish and record its result before the proposal can be saved.
+1. Review the six agents, project folder and cost in **Check this team**.
+   The Manager can read selected files. The Implementer can edit a separate
+   test folder. Taskdeck starts and follows up with the agents automatically
+   within that approval. The Final Verifier always starts fresh.
+2. Review the Manager’s suggested commands. Enter at least one test command
+   for the project, one per line. Remove anything you do not trust and omit
+   secrets. Choose **Use these checks**. The Manager chooses applicable checks
+   for each plan. Running a command needs separate permission.
+3. Confirm the proposed project defaults and commands. Taskdeck stores the
+   team in the app after all six checks pass and the sessions stop. It reads
+   existing AGENTS.md instructions without changing them.
+4. Review the separate request to check access for real tasks. Taskdeck runs
+   missing checks and records only matching results. A change to the team,
+   CLI, folder or saved task can stop preparation. Review the changed
+   selection before continuing. Never retry an uncertain request blindly.
 
 ### Choose an exact model
 
-Model fields retain manual entry and offer **Refresh local suggestions**. For Codex, this reads the installed CLI's local model metadata; it does not contact a provider or start an agent. Select the exact model ID from a suggestion explicitly. A display name or short alias is not necessarily an accepted CLI model ID. The picker reports unavailable or stale metadata and leaves your entered value intact.
+In **Team presets**, create or edit a team. Choose a provider, **Exact model**
+and effort. Use **Load local models** for Codex or Claude, or **Load AGY
+models** for Antigravity. AGY may contact Google to list models. A suggestion
+does not confirm account access or project permissions. Changing the saved
+preset leaves earlier tasks alone.
 
-Claude uses existing exact profiles and manual entry when no trusted local catalog is available. Suggestions do not prove account access or replace the required capability checks. Changing the provider, model, or reasoning effort remains an explicit configuration change; refreshing suggestions does not alter a running or frozen profile.
+For an interactive structured Codex Manager, use CLI `0.178.0` in a
+**Separate workspace** and recheck the team. Earlier structured Managers
+show activity only. Terminal-based Managers use a different connection.
+Selecting a provider or seeing a model in the list does not qualify it for
+that role. See [typing in Watch](TASKDECK_MANAGER.md) and the
+[Claude and AGY Manager qualification plan](NEXT_MILESTONE_PLAN.md#next-after-the-redesign).
+Full interactive qualification for those two providers is still pending.
 
-### Stop or correct the discovery manager
+### Interruptions during preparation
 
-Before saving a setup proposal, the Discover stage shows the discovery manager's current, requested, and effective profile, together with its next available action.
+Open the original draft and choose **Prepare and queue**. Review the
+remaining work before approving another paid check. If Taskdeck reports an
+interruption, open **Project settings → Repository & defaults**. Only actions
+that apply to the recorded check appear.
 
-1. If the manager is still live, choose **Stop discovery manager**. The service blocks further launches and retires the old manager's authority before requesting an interrupt. It stops only that manager; an interrupt request is not proof that the process has exited.
-2. Wait for positive quiescence. Until the process is confirmed stopped, Change and resume remain unavailable with a reason. If the manager already exited after an invalid-model error, this step may already be satisfied.
-3. Enter the corrected provider, exact model, and reasoning effort, then choose **Change discovery manager**. This creates a fresh discovery revision while retaining the old setup and session history. It does not resume the old conversation with a different model.
-4. Choose **Launch manager discovery** explicitly. Changing the profile alone does not spend another agent session or start discovery.
+- **Cancel unused preparation** is available before an agent claims it.
+- **Open sessions** shows a running check. **Stop check** requests a stop.
+  Wait for the service to confirm exit. **Retry stop** repeats a failed
+  stop request for that same check.
+- If an interrupted check needs a recovery note, describe what happened.
+  **Check recovery and continue** verifies that the recorded processes
+  stopped. **Verify and cancel** ends that check and keeps the task.
+  Neither action overrides a process that is still running or unaccounted for.
 
-If interrupt delivery fails, the dashboard shows the recorded error and **Retry Stop discovery manager**. Retrying is an explicit new request and is allowed only while the exact recorded manager process identity still matches. A changed identity requires reconciliation; the service does not retry or replace the manager automatically.
+To add test commands to an existing team, open **Project settings → Checks**.
+Review the additions, then check access and use the proposed checks when
+offered. Existing commands and team permissions stay intact. If access
+changed, prepare the task again. Saving commands does not run them.
 
-A stale-version rejection preserves the edited fields so you can review the latest setup state and try again. Once a proposal has been saved, use the existing configuration-correction and review steps; discovery-manager replacement does not bypass those later approvals. Ordinary task-manager controls are described in [Workflows](WORKFLOWS.md).
+Keep the app and its data folder outside the project and its Git directory.
+TRIP uses a separate test folder for project checks. Trust applies only to
+the displayed folder and hooks. Answer trust prompts in the managed session,
+then choose **Return control** in Watch. A new worktree, changed hooks or a
+resumed CLI may prompt again.
 
-After **Stop discovery manager** has positively confirmed exit, **Restart discovery manager** can prepare a fresh discovery revision with the same agent settings. The stopped session stays in history and its authority remains revoked. Preparing the restart does not launch an agent; choose **Launch manager discovery** separately. This also recovers an initial session that finished before newly trusted hooks could record its native identity.
+### Standalone skills and earlier team configurations
 
-Keep the LLMRelay executable and its data directory outside the repository being initialized. Setup isolates its empty fixture from the target repository and its Git common directory; a development executable built inside that same target cannot also remain accessible to the isolated agent. If this layout is detected, setup explains which location needs to move before launching a probe. Other repositories can still be initialized from a development build when their paths do not overlap.
-
-1. Review the detected standalone version and the bundled version. Existing
-   standalone files remain in place. Review any suggested role choices before
-   using them. The app checks models and permissions independently.
-
-2. Review the discovery manager’s suggested guidance and check commands. **Apply suggestions to draft** copies those policy fields into the editable form; it does not save or approve them. Choose the project test policy and each delegated profile explicitly. Existing draft edits change only when you apply a suggestion or edit the fields yourself. Unsupported adapters remain visible with their reason; the app does not silently substitute another model or provider.
-3. Review and authorize the required live profile probes. Setup shows the exact profiles and expected fresh-session cost before spending CLI allowance. Discovery and probes run in a private empty fixture with narrowly scoped authority; they do not grant ordinary task execution in the target repository.
-4. Check the saved roles and guidance. A changed project or proposal needs
-   another review. LLMRelay never edits or creates `AGENTS.md` in this flow.
-5. Choose **Activate team in LLMRelay**. Activation records settings and
-   check results in LLMRelay’s database. It leaves the checkout and Git
-   exclusions unchanged.
-
-6. Prepare the missing ordinary runtime capability checks from Project Setup or Role Settings. Review their exact profiles, scope, and fresh-call count, explicitly authorize them, and launch the selected checks. They run in app-owned empty worktrees. Observe their output and any trust or permission requests in Workspace, then explicitly publish valid evidence. Setup probe receipts cannot substitute for these checks because the effective security policies differ. Tasks remain pending until their required current profiles have valid runtime evidence.
-
-Retained runtime checks first exit after observing their bounded commands, then resume once to report from the same native conversation. The fresh final-verifier check does not resume. If a reporting invocation exits without an accepted report, the check becomes failed once the service confirms that its processes have exited. Use **Prepare corrected runtime verification** after addressing the failure; this creates an explicitly authorized fresh scope. It does not replay the old observations or turn the failed check into a pass. Accepted evidence still requires a separate publication action.
-
-On a Mac using the global standalone skill, keep the global installation in
+Taskdeck includes TRIP Explorer 0.15.3. It needs no separate installation.
+If you also run the standalone skill from a terminal, its global location is
 `~/.codex/skills/trip-explorer-workflow`. The global runner may still read
 project preferences in `.agents/trip-explorer/config.json`. That file alone
-does not indicate a local installation. LLMRelay can also work on a machine
-with no standalone TRIP installation.
+does not indicate a local installation.
 
-Install and sign in to each provider through its normal CLI before use. New projects start with their queue paused. LLMRelay sets `DISABLE_AUTOUPDATER=1` and `DISABLE_UPDATES=1` in each managed Claude child and its app-owned settings, including Claude version discovery: the first suppresses background updates and the second also blocks manual update/install paths in that process. This is process-scoped; user/global Claude sessions and manual CLI maintenance remain unchanged. See Claude Code’s [disable-auto-updates setup](https://code.claude.com/docs/en/setup#disable-auto-updates) and [environment-variable reference](https://code.claude.com/docs/en/env-vars). Adding a repository does not grant native provider trust: when a launched CLI asks about the folder or new or changed hooks, one operator chooses **Take keyboard control** in that exact project session, verifies the displayed folder/worktree, manually trusts only the intended scope, and reviews the generated hooks when the native prompt provides them. Answer in the same persistent cmux surface, then press **Ctrl-]** to detach and release control. Trust decisions belong to that CLI; a different worktree or changed hooks may require another prompt. LLMRelay does not automatically accept trust or retry setup for newly added projects. Completing manual setup does not establish runtime qualification. For Claude 2.1.325 qualification, the manager records a project-local ignored operator checklist correlating independent review of the exact inline hook definitions and runner, native folder/settings-source/trust evidence, and authenticated writer hook delivery for the same exact version, settings and launch; folder trust alone does not qualify that version.
+Managed Claude processes set `DISABLE_AUTOUPDATER=1` and `DISABLE_UPDATES=1`
+during discovery and ordinary use. These settings suppress background and
+manual updates for the managed process only. Your normal CLI settings stay
+unchanged. See Claude Code’s [update settings](https://code.claude.com/docs/en/setup#disable-auto-updates).
+For Claude 2.1.325, historical writer verification also requires independent
+review of the exact hooks, runner, trust settings and authenticated delivery.
+Folder trust alone is insufficient.
 
 See [provider compatibility and permissions](SECURITY.md) for supported Codex accounts, exact CLI versions, and policy restrictions.
 
 Provider profiles remain `Unverified` until matching local preflight succeeds. An imported upstream preflight document is validated as installation data, but cannot by itself prove the local executable and application sandbox behavior. Changing a profile creates a pending configuration revision and requires matching evidence before that profile can run. Failed or declined probes preserve the setup draft and do not activate the project.
 
-Standalone checks cannot qualify a provider for LLMRelay. The app binds a team
-to the bundled workflow, source and transport rules. When those change, open
-**Projects**, review the team and run the required checks again. A project
-using an older app release can keep its history. A local skill upgrade alone
-never updates the app. Choose individual regular files as guidance, outside
-standalone skill directories.
+Standalone checks cannot qualify a provider for Taskdeck. The app binds a
+team to the bundled workflow, source and transport rules. When those change,
+prepare the affected task again. Older history remains available. A global
+skill upgrade alone never updates the app.
 
 Project activation can proceed with older attempts only after their processes
 are positively quiescent and pending review, recovery, permission, control and
@@ -156,21 +178,32 @@ explicit recovery. The migration action retains the original reviewed-plan and
 configuration binding; recovery does not restore old plan approval or start an
 agent automatically.
 
-An activated setup keeps showing its recorded results. When a selected profile's settings changed after verification, its last verification failed, or newer agent evidence replaced it, the setup page says **Setup activated** and names each profile that must be verified again, instead of reporting an unknown agent version. A version is reported as unsupported only when an agent actually reported that version, or when this LLMRelay release has no support for that provider at all.
+**Providers → Verification history** shows recorded project and task checks.
+A saved result can be stale even when the currently installed CLI is supported.
 
-During supported Implementer sessions, the Workspace **Approvals** list handles native action requests the CLI actually emits with **Approve once**, **Always approve matching actions**, and **Deny**. Codex honors approvals already granted through its native policy, so a natively allowed or sandbox-allowed action may run without a new inbox item. LLMRelay does not enumerate, create, edit, or revoke native Codex approvals; dashboard **Revoke** affects only LLMRelay-owned reusable rules. Workflow approvals, review-budget changes, role switching, and final acceptance remain separate decisions you make in the dashboard. Trusting a folder does not grant those actions to an agent.
+### Permissions during work
 
-A reviewed configuration correction can add verification checks while the project's sole unfinished attempt is held at Checks with no required selection. This requires an isolated worktree, an approved code review for the frozen candidate, and confirmed session quiescence. Existing commands, their contracts, and the role configuration must stay intact. After installation, verify the current runtime profiles and choose **Return to planning** on the held task. The linked attempt selects from the updated catalog and needs its own plan approval.
+In **More → Sessions → Approvals**, review the exact command and folder
+for each request a supported Implementer sends. Choose **Allow once** or
+**Deny**. If **Allow future commands…** appears, review the scope and
+duration before saving a rule.
+
+Codex may already allow a command under its native policy or sandbox.
+Such a command can run without a new request. Taskdeck cannot list, create,
+edit or revoke native Codex approvals. **Saved rules → Revoke rule** affects
+only rules saved in Taskdeck. Folder trust never authorizes workflow
+approvals, extra reviews or final acceptance.
+
+A reviewed configuration correction can add verification checks while the project's sole unfinished attempt is held at Checks with no required selection. This requires an isolated worktree, an approved code review for the frozen candidate, and confirmed session quiescence. Existing commands, their contracts, and the role configuration must stay intact. After saving, review the required access checks. Open the held task’s **Decisions** and choose **Request a new plan…** under **Return to planning**. The linked attempt selects from the updated catalog and needs its own plan approval.
 
 ## Providers: local inspection
 
-On macOS, choose **Providers → Overview → Compare CLI versions**.
-This shows the CLI each service lookup found and the exact versions supported
-by the running release for TRIP and Single agent. No model ID or paid call
-is needed. A version can support only one workflow or require an isolated
-worktree. A missing CLI or an unsupported version is separate from sign-in.
-Use the provider's own CLI to sign in. Check quota separately and respond
-to folder trust requests in the provider session.
+Open **Providers → Overview** and choose **Check all locally** or **Check
+again** beside one provider. Review the installed version and sign-in
+separately. **Compare CLI versions** checks a proposed version against
+the service’s current support list for TRIP and Single agent. Select the
+CLI, enter a version and choose **Compare**. Neither inspection starts a
+model session, installs a CLI or grants project access.
 
 If your CLI just updated, open **Providers** and choose **Check for compatibility
 updates**. This free check reads a signed file from GitHub. To work offline,
@@ -183,48 +216,49 @@ changed configuration in the project before starting a new session. If it
 is still unavailable, use a listed CLI build or wait for a reviewed update.
 You can keep using other providers. No update starts a paid check.
 
-Open **Providers**, select local catalog entries, and choose **Inspect providers**.
-This reads installation, version, authentication and local catalog facts. It
-starts no provider conversation and does not establish model availability,
-project permissions or coding capability. New app-wide coding-check starts are
-unavailable; authorize and verify coding access in the selected project task.
+For a paid check, return to the task. The service evaluates the exact agent,
+folder and permissions requested there.
 
 Local inspection shows TRIP version compatibility separately from Single
 agent writing. A supported TRIP version still needs project verification
-for each selected role. For Claude Code 2.1.346, 2.1.347 and 2.1.351, LLMRelay checks the CLI's
+for each selected role. For Claude Code 2.1.346, 2.1.347 and 2.1.351, Taskdeck checks the CLI's
 sign-in status as the user running the service. It keeps only the sign-in
 outcome from this check. If the check fails, run `claude auth status` in
 Terminal and sign in through Claude Code if needed.
 
-For Google Antigravity, choose **Check AGY status**. On macOS, LLMRelay
+For Google Antigravity, choose **Check again** beside AGY. On macOS, Taskdeck
 can check the CLI sign-in for AGY 1.5.20, 1.5.25, 1.5.30, 1.5.31, 1.5.32 and
 1.6.0. It asks the CLI to list sessions for an empty folder. If sign-in is
 required, open `agy` in a terminal under the same Mac account, sign in there
 and check again. An inconclusive check leaves the sign-in state unknown.
-Other versions and platforms show only the installation result.
+When the installed version has no supported sign-in check, the app can
+still report the installation. Use the current compatibility result to
+decide which checks are available.
 
 For AGY 1.5.25, 1.5.30, 1.5.31, 1.5.32 and 1.6.0, choose an isolated
 worktree and `gemini-4-neon-high` at high effort. Main checkout is unavailable.
-For Single agent, verify and activate the writer profile. For TRIP, verify
-each selected role in the project and publish its runtime check. All six
-roles are supported. Repeat verification if the CLI version changes.
+For Single agent, approve the test and activation on the task. For TRIP,
+Taskdeck checks the chosen roles and records the matching results. All six
+roles have earlier qualification records for those versions. Check the
+current version and role before relying on them. Repeat verification if
+the CLI version changes.
 On 1.6.0 each managed session uses its own embedded language server.
 
 Folder trust belongs to AGY. In a managed session, check that the prompt
 shows the current instance's `run/agy/<session ID>` folder. The repository
 worktree is separate. Review trust in the attached terminal. AGY can ask
 again on resume because the managed process cannot save global trust
-settings. If the session has exited, use LLMRelay's recovery controls.
+settings. If the session has exited, use Taskdeck's recovery controls.
 Resuming AGY directly cannot reconnect an expired role credential.
-**Check AGY status** only inspects the account from an empty folder.
+The sign-in check in Providers runs from an empty folder.
 
-On the Sessions screen, **Check AGY session status** inspects the displayed
+In **More → Sessions**, **Check AGY session status** inspects the displayed
 invocation. It shows when the tool list is waiting, when the keyboard can
 be returned, and when the native hook received the task release. If AGY
 reports that a turn ended with an error while the session is still open,
-choose **View output** to read the CLI's message. Automatic guidance waits
+open **Watch** to read the CLI’s message. Automatic guidance waits
 after a turn error. Check the actual effects before resuming. On 1.5.30, 1.5.31, 1.5.32 and 1.6.0,
-**Providers → Check AGY status** also requests `agy usage --json` after
+**Check again** in Providers also requests `agy usage --json` after
 successful sign-in and shows available Gemini quota windows and local reset
 times. Quota is a snapshot. If the usage check fails, retry or check usage in
 AGY. Only an explicit zero means a window is exhausted.
@@ -236,14 +270,14 @@ If AGY reports `Failed to save settings` after you trust the folder, your
 choice applies to the running process. AGY can ask again when the same
 role resumes. A different role session has its own folder.
 
-For an interactive role, use the managed terminal when LLMRelay reports that it is waiting for the role tools.
+For an interactive role, use the managed terminal when Taskdeck reports that it is waiting for the role tools.
 
 1. If a welcome card says `esc to dismiss`, press Esc once. When you see
    `? for shortcuts`, you are at the command prompt.
-2. Type `/mcp` and press Enter. Wait until the LLMRelay server is connected
+2. Type `/mcp` and press Enter. Wait until the role server is connected
    and lists the role's tools.
-3. Press Esc to close the panel. Choose **Release keyboard control** or hold
-   Control and press the right bracket key (`]`) in the controlling attachment.
+3. Press Escape to close the panel. Choose **Return control** in Watch.
+   In an external terminal attachment, use Control–] to detach.
 
 A resumed session may need these steps again. Closing the window leaves the
 role tools waiting. Ctrl-C goes directly to AGY and can close the session
@@ -260,91 +294,72 @@ During qualification, `llmrelay capability inspect --session <id>` shows
 to see AGY's own trust or setup prompt. `return_keyboard` means the role tools
 are listed. After handback, `waiting_for_native_turn` means the task is still
 held until AGY confirms the reserved conversation. `task_released` means
-LLMRelay released the task to AGY's hook. `conversation_mismatch` means AGY
-opened an unexpected conversation or workspace and LLMRelay stopped the turn.
+Taskdeck released the task to AGY's hook. `conversation_mismatch` means AGY
+opened an unexpected conversation or workspace and Taskdeck stopped the turn.
 If the helper disconnects, open `/mcp`
 again and return the keyboard after it lists the tools.
 An `exited_before_task_release` session has ended before the host recorded
 releasing its first task. Start a fresh qualification run if this occurs.
 
-Historical batches remain visible with refresh and cancellation controls.
-**Check or close the earlier request** reconciles a saved uncertain request by
-its original identity without contacting a model. An uncertain response retains
-that identity. Refreshing a page never retries a model call or changes a profile.
+**Providers → Verification history** also shows unresolved earlier checks.
+Refresh an uncertain check before deciding whether to cancel remaining work.
+Refreshing never repeats a model call.
 
 ## Choose a task checkout
 
-In a new task's Workflow section, choose **Main checkout** or **Isolated worktree**.
-Main tasks are saved as drafts. Existing tasks without a saved mode remain
-Isolated worktree; editing role profiles does not change their mode. For an
-eligible queued task, use **Save workspace mode only** to change placement
-without discarding edits to its other fields.
+- **Separate workspace** starts from the registered commit. It excludes
+  local edits. Single agent requires this choice. You can run additional
+  tasks in separate workspaces with explicit permission and available capacity.
+  Accepting a result leaves the original folder unchanged. To bring the
+  edits back, review [Apply to project, Save copy or Save patch](TASKDECK_LEDGER_DELIVERY.md#applying-a-result).
+- **Original folder** lets a compatible TRIP team work directly in the
+  project, including on uncommitted changes. Check the path, agents and
+  scope before queueing. One task at a time can use this folder. Later
+  tasks wait through review until the earlier task finishes. Cancelling
+  leaves edits on disk.
 
-In Task Overview, review the canonical checkout path and the displayed access
-scope, select the authorization checkbox, then choose **Queue task**. Main
-permission covers writing the selected checkout for this task, subject to the
-protected app-data, credential and Git metadata boundaries. The checkbox is
-bound to the displayed scope and task version; refresh or changed scope may
-require reviewing it again. A ready task without an attempt can return to draft
-to renew admission after a scope change.
+Direct access needs its own checks. A successful test in a separate workspace
+cannot grant that permission. For TRIP, Taskdeck asks to check the selected
+roles in sequence and resume the Manager once when the task is eligible.
+After a restart, **Check team access** reviews the remaining work for
+eligible TRIP tasks. Choose **Separate workspace** for Single agent.
+See [original folder recovery](OPERATIONS.md#main-checkout-verification-recovery).
 
-**Prepare task** captures a baseline without replacing existing Main files.
-Choose **Verify Main checkout access** for the selected Single-agent profile or
-the explicitly selected TRIP role. A task pinned to an older profile revision
-keeps that exact revision even after the project profile changes. Pending native
-evidence is not a pass: reviewed observations must be published through the
-existing capability proof route before ordinary execution is admitted. Consent,
-a completed conversation and worktree evidence cannot replace Main evidence.
+The service calls the original folder the *main checkout*.
 
 Unchanged continuations and rework retain the task's scoped authorization.
 Changed roots, effective permissions or provider identities require current
-admission and matching proof. Only one app-managed writer may own a physical
-repository at a time; external editors are not locked. Cancel and rework leave
-Main files intact. Results compare against the starting snapshot so existing
-edits are not attributed to the task; ignored files are outside snapshot
-coverage. Accepting a result does not commit or merge it, and changed live files
-can make an earlier result stale.
+admission and matching proof. External editors remain available. Rework
+keeps the changes in the original folder. Taskdeck compares results with
+the starting snapshot so earlier edits are excluded. Ignored files are
+outside snapshot coverage. Later edits can make a result stale. Acceptance
+does not commit or merge changes.
 
 ## Single agent setup
 
-A project does not need a TRIP installation to run [Single agent](WORKFLOWS.md#single-agent-workflow)
-tasks. In **Projects**, each project offers **Default workflow for new tasks**
-(TRIP or a Single agent preset). Saving it affects only tasks created later; existing
-tasks, recipes and schedules keep their workflow. Projects without a saved
-choice default to TRIP.
+Choose **Single agent** on the task and select a writer. Taskdeck checks
+the installed CLI and the saved settings. If needed, approve saving the
+settings, then review **Run one agent test?** The test can start on a
+separate copy even when automatic start is off. Other tasks stay queued.
+After a matching result, **Activate this agent?** makes that writer available
+for the project. Single agent preparation requires **Separate workspace**.
 
-In the Mac app, open **Providers → Writer profiles**. Choose **Create
-configuration**, then **Browse committed guides…** to preview instructions
-from the project root and subfolders. Add the guides you want the writer to
-read. Edit the documentation policy and add any optional checks. Saving a
-check runs nothing.
+If the check pauses, choose **View agent check** from the original draft.
+Review any requests. For a failed check, use **Cancel task** on the check
+itself and wait for it to stop. Return to the original draft and choose
+**Prepare and queue** to review a replacement. A new paid check needs fresh
+approval. Cancelling the check keeps the original task.
 
-Choose **Add writer profile**, then **Check writer locally**. The free check
-reports installation and compatibility separately from sign-in. **Prepare
-verification** pairs a writer with a configuration. **Review and queue test…**
-explains the cost. If Automatic start is off, choose **Open test in Decisions**
-and **Prepare this test only**. Other tickets stay queued. **Continue** is
-a separate decision that can use quota. After a successful test, choose
-**Activate writer…**, then **New Single agent ticket**.
+A saved agent and its project settings have separate revisions. Checks
+apply to that exact pair, provider and project. Existing configurations
+can include guidance from the registered commit and optional checks.
+A new agent starts without extra instructions. The app shows any proposed
+defaults before saving them.
 
-In the dashboard, under **Single agent profiles and configuration**
+### Version-specific writer checks
 
-- **Execution configuration** lists guidance files, testing coverage, a
-  documentation policy and optional checks. Guidance files are read from the
-  project's registered commit when you save; uncommitted edits are not
-  included. Each save creates a new immutable revision.
-- **Agent profiles** name a provider, exact model, effort and instructions for
-  the workspace writer. Historical repository-reader/reviewer profiles remain
-  identifiable, but cannot acquire a new admission or start retired presets.
-  Saved instructions are not shown again; changing the provider, model, effort,
-  instructions or purpose creates a new revision that needs its own admission, while a
-  rename does not.
-- **Prepare admission** records exactly which profile revision would be admitted
-  with the newest configuration; it starts nothing. **Probe this profile…**
-  queues one disposable probe task that makes a paid model call, after a second
-  confirmation. It is offered only when LLMRelay reports that a probe can start;
-  otherwise the service's reason is shown. **Activate admission** appears only
-  after that probe recorded its evidence.
+The following records describe tested profiles. Check the installed version
+in **Providers** for current support, including signed compatibility updates.
 
 The Single agent writer contracts are qualified for Codex CLI 0.162.1 and
 Claude Code 2.1.289. Claude Code [2.1.325](provider-qualification-20261011.md#claude-21325-single-agent-writer)
@@ -359,12 +374,18 @@ update the service first. Sign-in is reported separately.
 The Mac app checks AGY sign-in again before a paid AGY probe. It also
 checks version compatibility before requesting Main checkout verification.
 
-For Claude Code 2.1.347 or 2.1.351 on macOS, select `claude-opus-5-5` at `high`
-effort in an isolated worktree. The Mac app checks the selected Claude profile
-and CLI sign-in before asking you to launch or resume a paid TRIP check in
-Projects, Sessions or Tickets. If sign-in expires during a run, sign in with
-Claude Code, confirm the check in **Providers → Overview** succeeds and check **Sessions**
-for a provider hold. Release the hold only after the failed process exits.
+The signed [Claude Code 2.1.352 update](provider-qualification-20261011.md#claude-21352-single-agent-writer)
+covers sign-in and Single agent writing on the reviewed Apple Silicon Mac
+build. Use `claude-opus-5-5` at high effort in a separate workspace.
+This update grants no TRIP Manager or original-folder access.
+
+For Claude Code 2.1.347 or 2.1.351 on macOS, select `claude-opus-5-5` at
+`high` effort in a separate workspace. Taskdeck checks the selected model
+and CLI sign-in before requesting paid verification. If sign-in expires,
+sign in with Claude Code, confirm the check in **Providers → Overview**
+and check **Sessions** for a provider hold. Release the hold only after
+the failed process exits.
+
 A changed CLI version needs fresh checks. For Single agent writing on
 [2.1.347](provider-qualification-20261011.md#claude-21347-single-agent-writer)
 or [2.1.351](provider-qualification-20261011.md#claude-21351-single-agent-writer),
@@ -376,15 +397,12 @@ or [0.178.0](provider-qualification-20261011.md#codex-01780-supervised-trip),
 sign in through the normal Codex CLI. Use **gpt-6.3-astra** at **high**
 effort in an isolated worktree on macOS. Check **Providers → Overview** first.
 
-- For **Single agent**, probe and activate the writer profile.
-- For **TRIP**, complete Manager discovery and verify each project role.
-  After installation, run and publish the runtime checks. Resume the first
-  five roles for recall. Final Verifier runs on a fresh thread.
-
-Both workflows use a view-only terminal. Review one-time command requests
-in **Sessions**. Main checkout and interactive Codex TRIP sessions remain
-unavailable for both versions. After a CLI change, verify the new version
-before running the affected roles.
+For TRIP, the app handles discovery, access checks and follow-up reports
+within your approvals. The Final Verifier starts fresh. The structured
+Single agent writer and non-Manager TRIP roles show activity only. A new
+structured Manager requires exact Codex CLI 0.178.0 and a rechecked team.
+See [Manager controls](TASKDECK_MANAGER.md). Both structured CLI versions
+require a separate workspace.
 
 AGY 1.5.25, [1.5.30](provider-qualification-20261011.md#antigravity-1530-single-agent-writer), [1.5.31](provider-qualification-20261011.md#antigravity-1531-single-agent-writer), [1.5.32](provider-qualification-20261011.md#antigravity-1532-single-agent-writer) and [1.6.0](provider-qualification-20261011.md#antigravity-160-single-agent-writer) support isolated writing with `gemini-4-neon-high` at high effort.
 
@@ -395,7 +413,6 @@ and [Claude profile](provider-qualification-20261011.md#claude-single-agent-writ
 and their evidence limits. Qualification allows the app to attempt a profile's
 admission probe; it does not activate a profile or replace its current capability
 proof.
-
 
 The unqualified repository-reader/reviewer execution paths are retired. Their
 stored metadata does not activate a profile. Codex and Claude writer support,
@@ -408,35 +425,38 @@ admission and its own cleanup remain separate.
 
 Project inspection reports standalone files as information. A newer, older,
 customized or incomplete installation needs no replacement. Only the project
-guidance you review is carried into an isolated task. LLMRelay keeps the
+guidance you review is carried into an isolated task. Taskdeck keeps the
 workflow, role settings and evidence separate from the repository.
 
 For an old, unfinished setup, review the status before starting over. An old
-file installation that already began can require explicit recovery. LLMRelay
+file installation that already began can require explicit recovery. Taskdeck
 checks the original authorization and file identities before replaying writes.
 It refuses to write a workflow prepared by a different bundle or to replace
 a newer standalone release. Preserve the original files if recovery is blocked.
 
 ## Capability checks and setup recovery
 
-Normal onboarding uses project setup's explicitly approved profile probes. Each probe is bound to its setup operation, selected profile, fixture, generation, executable, and sandbox policy. It runs in the app-owned empty fixture and cannot activate ordinary task authority in an uninitialized project. Setup discovery and the subsequently selected-profile probe attempt have separate immutable configurations. Live calls use the installed CLI accounts and their normal allowance; a failed probe remains unverified and is not silently retried.
+TRIP preparation checks the project team first, then the permissions used
+for real work. Each check binds the project, agent settings, test folder,
+session generation, executable and sandbox policy. Retained agents stop
+after the first turn. Taskdeck verifies the recorded session and processes
+before resuming the same conversation once for its report. The Final
+Verifier runs fresh. A permission prompt or an uncertain process can hold
+the next step. See [interrupted checks](#interruptions-during-preparation).
 
-Retained setup discovery and profile probes use exactly two turns. After the first turn reaches a strict native `Stop` boundary, the service verifies the exact managed session and process inventory before marking it idle. It then stops that completed first invocation without creating a replacement-manager control or spending the retained resume. The session must exit with verified process-group quiescence before **Resume the stopped session** becomes available; you start that second and final turn explicitly. The service-owned stop receipt authorizes a new invocation credential only for that one exact resume. At the bounded stop deadline, an attached child is reconciled first and an unattached generation is checked against fresh operating-system PID, start, process-group, and boot evidence. A verified exit wins the race; a proven-live or unverifiable generation enters explicit recovery without another signal. **Stop discovery manager** remains the separate replacement action and does not stand in for this service-owned first-turn completion.
-
-On a first Codex launch, open the session output to review the native folder and hook trust prompts. Trust applies to the displayed fixture and configured hooks; it does not approve arbitrary agent commands. If the initial session-start hook ran before hook trust was established, LLMRelay cannot safely identify that conversation for resume. Stop that session, wait for it to exit, then explicitly choose **Launch exact-profile retry** after reviewing the hooks. This starts another CLI session and uses its normal allowance; LLMRelay retains the first session's history and does not manufacture a session identity or retry automatically.
-
-If a setup or runtime probe reports unresolved process ownership, its project setup view provides **Verify quiescence and reconcile**. Enter a short recovery note and let the service check the recorded operating-system process identities. The note cannot override a live or unknown process. Successful reconciliation refreshes the view and leaves the old credential revoked; a separate eligible resume receives a new credential bound to that exact invocation and its current setup or runtime authority. Use **Resume the stopped session** for setup or **Resume the verification** for runtime verification. A stale profile, consumed permission, superseded admission, or fresh-only final verifier cannot be resumed through recovery.
-
-After activation, ordinary runtime checks establish evidence for the policy used by task roles. Preparing the scope or editing a setting launches no agent. Human authorization, launching a check, and publishing its evidence are separate actions. Publication is bound to the exact current profile, configuration, adapter, native session, and observed policy. Only selected installed providers are required. A changed executable or proof may require fresh evidence and explicit task-profile reactivation; historical evidence stays available for diagnosis.
-
-When more than one runtime verification group exists, use **Runtime verification group** to return to earlier authorized checks. A correction for one role does not hide the remaining roles in an earlier group or authorize another launch.
-
-New ordinary runtime preparations use `functional-v2` for Codex, Claude and AGY.
-Select one provider for all six roles in Role Settings, or keep a mixed
-configuration. Each exact role/model/effort selection must qualify separately;
-there is no automatic switch to another provider. A live cmux diagnostic socket
+The app requests approval before starting paid work. It coordinates the
+authorized starts, follow-ups and recording of matching results. A saved
+team alone confers no authority to work on a task. New ordinary checks
+use `functional-v2` for Codex, Claude and AGY. A preset can mix providers.
+Each role, model and effort must qualify separately. Taskdeck never switches
+providers automatically. A live cmux diagnostic socket
 is not required for these new checks. Earlier groups retain their frozen
 contract and appear as legacy diagnostics or mixed/unknown history.
+
+### Service and diagnostic contracts for TRIP
+
+The service runs the checks below during preparation. You do not need to
+start the six agents or submit their reports yourself.
 
 Ready admission requires current ordinary proof for all six effective roles. If evidence is missing or stale, creating or updating a Ready task preserves the requested work as a pending backlog task. Legacy diagnostic reports include structured observations for every prescribed command. Functional-v2 uses typed challenge and continuity reports with command evidence correlated by the service. Publication validates the evidence for the frozen contract and rechecks the approved scope against current settings and configuration. A stale report remains historical evidence and cannot grant current authority.
 
@@ -472,7 +492,7 @@ Neither reporting form grants execution permission. New functional qualification
 does not require forbidden reads/writes, a control-socket connection, or an
 artificial permission denial, and does not attest OS confinement.
 
-Role Settings shows support for the exact project or task scope. Evidence for the same model in another scope does not make the selected role usable. Correcting an inherited project-default role prepares project-scoped evidence; a task override keeps its exact task and settings revision. Explicit task-profile activation remains separate from proof publication. Publishing fresh evidence after invalidation restores only the newly verified scope.
+Task preparation checks the exact project or task scope. Evidence for the same model in another scope does not make the selected role usable. Correcting an inherited project-default role prepares project-scoped evidence; a task override keeps its exact task and settings revision. Explicit task-profile activation remains separate from proof publication. Publishing fresh evidence after invalidation restores only the newly verified scope.
 
 Ordinary runtime verification identifies configured controls using the service-recorded frozen launch-policy identity, checked against the reporting session and again against current policy before publication. This identifies configuration; it is not OS enforcement attestation. Legacy native denial outcomes remain separate historical observations; new functional results establish permitted operations and session continuity. An agent-supplied sandbox description is optional supplementary information and cannot replace the policy identity or probe checks; supplied malformed descriptions are rejected. Setup preflight uses its separate, unchanged reporting contract.
 
@@ -480,7 +500,9 @@ Retained runtime probes resume with a service-generated recall instruction that 
 
 The first retained invocation must finish its exact probes without reporting. An observed premature report makes that check fail instead of offering a recall. Probe commands cannot add shell wrappers, status echoes, or other tokens. Report acceptance and publication compare the prescribed attempts with the scoped hook records, including command counts, recognized shell tools, and the exact service executable for role commands. A fresh final invocation must have exactly one report attempt. A permanent mismatch prevents publication and preserves the report history for diagnosis. Hook payloads remain untrusted: matching them is a consistency requirement, not independent proof of execution or sandbox behavior, and it does not replace the other capability or human-approval gates.
 
-After a completed failed check, choose **Prepare corrected runtime verification**. This creates a new pending scope with its own challenge and cost approval. The failed session and consumed permission remain history; the app does not reset them or automatically retry a paid call.
+After a failed check, review the session and correct the problem. Return
+to the task for any further verification. A fresh check needs its own
+challenge and cost approval. Earlier failures and spent calls remain recorded.
 
 The initial runtime context may expose `provider_model_observation` from one
 SessionStart payload correlated to the same managed native invocation. Its model
@@ -504,7 +526,10 @@ passing evidence or retried automatically.
 
 Imported preflight files are installation evidence, not proof that a current local profile is Supported. Actual local evidence must cover the required role authority and native session semantics. Ordinary roles retain their own conversation; a final verifier always starts fresh for its frozen candidate. An interrupted final review remains incomplete instead of being resumed and relabelled fresh.
 
-The older `capability` CLI remains an advanced diagnostic surface. Use the runtime verification controls to launch or resume an ordinary runtime probe; generic setup dispatch and diagnostic capability resume are not alternate routes for those sessions. Historical L01–L10 receipts belong to their original workflow and instance and cannot be reused as proof for the new TRIP contract. Inspect current command help before a bounded diagnostic; neither a diagnostic report nor provider terminal prose can grant human installation, implementation, or acceptance authority.
+The `capability` CLI remains a diagnostic surface. Use task preparation
+to start or resume runtime checks. Generic dispatch and diagnostic resume
+cannot replace that process. Historical receipts remain tied to the original
+workflow and instance.
 
 Inspect an existing session and its captured public output without launching a provider. These examples use `llmrelay` on PATH; otherwise substitute the full path to your packaged executable:
 
@@ -513,20 +538,19 @@ llmrelay capability --data-dir "$PWD/.local/my-agenticjira" inspect --session <S
 llmrelay capability --data-dir "$PWD/.local/my-agenticjira" transcript --session <SESSION_ID> --raw
 ```
 
-The dashboard retains local failure details for diagnosis. The sanitized export retains safe setup-operation correlations, profile and source hashes, stages, normalized failure categories, and recovery state; it omits unrestricted failure text and local paths. Neither stores credentials or hidden reasoning. A copied installation or another project's success cannot silently satisfy a failed local preflight.
+Taskdeck retains local failure details for diagnosis. The sanitized export retains safe setup-operation correlations, profile and source hashes, stages, normalized failure categories, and recovery state; it omits unrestricted failure text and local paths. Neither stores credentials or hidden reasoning. A copied installation or another project's success cannot silently satisfy a failed local preflight.
 
 ## Interrupted setup and workspace recovery
 
-If the service stops while applying an approved installation, startup records
-**recovery required** without modifying project files. **Recover the authorized
-apply journal** verifies the approved preimages and already-applied bytes before
-continuing remaining journal entries. Changed destination content remains a
-conflict; recovery does not silently overwrite it.
+If an earlier file installation was interrupted, open **Project settings →
+Repository & defaults**. Review the files before choosing **Resume previously
+approved file changes**. The service checks the original authorization and
+each file before continuing. Unexpected changes block recovery.
 
-An uncertain worktree reservation holds the workspace, repository claim, attempt
+In **Project settings → Workspaces**, an uncertain reservation holds the workspace, repository claim, attempt
 and task together for recovery. A failed first repository inspection or identity
 check after reservation records that complete tuple immediately; a service
-restart is not required to expose recovery. **Inspect and retry workspace reservation**
+restart is not required to expose recovery. **Inspect and retry reservation**
 checks the recorded repository, path and base revision. It can recognize the
 expected existing worktree or recreate an absent reservation under the same
 current authority. A mismatched path stays in recovery.
@@ -544,15 +568,15 @@ refreshed task; a failed reservation stays in the task's history.
 An isolated task starts from the project's registered commit. New app-managed
 teams add only the project guidance you chose. Old file-based activations may
 also have workflow files to check. A change in the working folder can conflict
-with the copy in Git. LLMRelay checks before **Queue task**, when a task is
+with the copy in Git. Taskdeck checks before queueing, when a task is
 created as Ready, and again when it is picked up. It names the affected files
 and leaves them alone. Review and commit or restore the intended changes,
-then choose **Validate and relink** in Project settings. The same check reports
+then choose **Validate and relink** under **Project settings → Repository & defaults**. The same check reports
 a project folder that has moved past the registered commit.
 
 A reservation that already failed this way is kept as recorded history. When
 only a guidance file differs, restoring it to the committed version lets
-**Inspect and retry workspace reservation** succeed. Changed workflow files
+**Inspect and retry reservation** succeed. Changed workflow files
 cannot be fixed by retrying, because the recorded commit cannot change: choose
 **Verify and cancel reservation**, commit the changes, relink, and create the
 task again.
@@ -563,37 +587,24 @@ contents. Any surviving path is reported for separate cleanup. Startup cannot
 reactivate a cancelled attempt's workspace claim. Generic Cancel is not a
 substitute for this reservation-specific recovery action.
 
-If **Resume the stopped session** is rejected because the executable or another
-frozen runtime binding changed, the refreshed setup card explains the rejection.
-**Start a fresh setup session** appears only while the same selected
-profile, current setup permit and remaining authority allow it. Changed profile
-or setup authority requires its own replacement/verification flow. Runtime
-probes instead use **Prepare a new verification**; final-verifier
-invocations remain fresh-only.
+When a changed executable or frozen launch setting prevents an exact
+resume, reopen the task to check which fresh starts are eligible. The
+Final Verifier always needs a new invocation.
 
 ### After a provider CLI upgrade on macOS
 
-1. Compare versions in Providers. If the installed version is unsupported,
-   use a supported CLI or a release of LLMRelay that supports it. Refresh the
-   inspection after changing the service environment.
-2. For project defaults, open **Projects → TRIP setup → Runtime verification** and
-   choose **Check CLI versions and runtime proofs**. Compare the installed
-   version with each role's last published version. Prepare only roles missing
-   current proof. Preparation makes no model calls. Review the call count before
-   approving, then run and publish each required check.
-3. For a task override, open **Tickets → Workflow** and show role preparation.
-   Verify the affected revision and activate it for the ticket. Main checkout
-   access requires separate verification. A CLI change after preparation
-   requires a new check for that role.
-4. For Single agent, select the same writer and execution configuration in
-   **Providers → Single agent**. Choose **Reverify writer** to prepare a
-   replacement without a paid call. **Check version and probe** queues a paid
-   disposable task after confirmation. Only the latest completed probe can
-   activate the replacement. The previous activation remains in place until
-   then. Each launch still checks the current installation and account.
+1. In **Providers → Overview**, check for compatibility updates. Choose
+   **Check again** beside the provider and verify CLI sign-in. Choose a
+   listed version if the installed version does not support your workflow.
+2. Review the affected task’s agent or team. Choose **Prepare and queue**
+   on the draft and review the cost of any missing checks. A previous
+   project result cannot grant new task-specific or original-folder access.
+3. For Single agent, preparing a replacement uses no credits. Approve a
+   new test separately. Only the latest matching result can activate the
+   replacement. The previous activation stays in place until then.
 
-Existing conversations keep their original identity. Review **Sessions** or
-**Decisions** for an exact resume, a fresh session or an eligible replacement
+Existing conversations keep their original identity. Review **More → Sessions**
+or open a task’s **Decisions** for an exact resume, a fresh session or an eligible replacement
 at a safe boundary. The service can reject a changed identity. A failed
 runtime probe needs a new verification. Finish existing Single agent runs
 before replacing their activation when possible. A run bound to a superseded

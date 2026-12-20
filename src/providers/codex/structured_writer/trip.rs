@@ -216,7 +216,7 @@ pub(super) fn trip_policy(
         Channel::Worker(role) | Channel::Probe(role, _) | Channel::Setup(role, _) => role,
         Channel::Writer => bail!("Expected a TRIP role"),
     };
-    let policy = json!({
+    let mut policy = json!({
         "qualification_contract":"functional-v2",
         "transport":TRIP_TRANSPORT,
         "role":channel.actor(),
@@ -236,6 +236,11 @@ pub(super) fn trip_policy(
         "protected_checkout":"linked_worktree_source_and_git_common_dir",
         "server_arguments":args
     });
+    if role == RoleKind::Manager
+        && release.version() == crate::providers::codex::CATALOG_BRIDGE_VERSION
+    {
+        policy["manager_terminal"] = json!(MANAGER_TERMINAL);
+    }
     if denials.is_empty() {
         return Ok((args, policy));
     }

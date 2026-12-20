@@ -23,6 +23,9 @@ use crate::{
 };
 
 pub(crate) mod evidence;
+mod manager_terminal;
+use manager_terminal::ManagerTerminal;
+pub(crate) const MANAGER_TERMINAL: &str = "codex_tui_v1";
 #[cfg(all(test, target_os = "macos"))]
 mod tests;
 pub(crate) mod trip;
@@ -203,6 +206,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Server<W, R> {
         }
     }
 
+    #[cfg(all(test, target_os = "macos"))]
     async fn start(
         &mut self,
         version: &str,
@@ -211,13 +215,31 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Server<W, R> {
         ephemeral: bool,
         channel: Channel,
     ) -> Result<String> {
-        let home = PathBuf::from(std::env::var_os("HOME").context("No home")?).join(".codex");
-        self.initialize(version.trim_start_matches("codex-cli "), &home)
+        let (launch, _) = self
+            .connect(version, resume, cwd, ephemeral, channel)
             .await?;
-        self.open_thread(resume, cwd, ephemeral, channel).await
+        Ok(field(&launch["thread"], "id")?.to_owned())
     }
 
-    async fn initialize(&mut self, release: &str, home: &Path) -> Result<()> {
+    async fn connect(
+        &mut self,
+        version: &str,
+        resume: Option<&str>,
+        cwd: &Path,
+        ephemeral: bool,
+        channel: Channel,
+    ) -> Result<(Value, Value)> {
+        let home = PathBuf::from(std::env::var_os("HOME").context("No home")?).join(".codex");
+        let init = self
+            .initialize(version.trim_start_matches("codex-cli "), &home)
+            .await?;
+        Ok((
+            self.open_thread(resume, cwd, ephemeral, channel).await?,
+            init,
+        ))
+    }
+
+    async fn initialize(&mut self, release: &str, home: &Path) -> Result<Value> {
         let mut init = rpc::initialize("init");
         init["params"]["capabilities"]["experimentalApi"] = true.into();
         let result = self.request(init).await?;
@@ -231,7 +253,8 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Server<W, R> {
             "Unexpected Codex installation or home"
         );
         self.send(&json!({"method":"initialized","params":{}}))
-            .await
+            .await?;
+        Ok(result)
     }
 
     async fn open_thread(
@@ -240,7 +263,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Server<W, R> {
         cwd: &Path,
         ephemeral: bool,
         channel: Channel,
-    ) -> Result<String> {
+    ) -> Result<Value> {
         let mut params = json!({"model":MODEL,"modelProvider":"openai","cwd":cwd,"approvalPolicy":"never","approvalsReviewer":"user"});
         let method = if let Some(id) = resume {
             uuid::Uuid::parse_str(id)?;
@@ -267,7 +290,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Server<W, R> {
             ready["thread"]["id"] == id && ready["thread"]["status"]["type"] == "idle",
             "Codex did not confirm an idle thread"
         );
-        Ok(id.to_owned())
+        Ok(result)
     }
 }
 
@@ -703,16 +726,29 @@ impl Role {
         }
     }
 
-    async fn drive(&self, server: &mut Server, turn: &str) -> Result<bool> {
+    async fn drive(
+        &self,
+        server: &mut Server,
+        turn: &str,
+        mut terminal: Option<&mut ManagerTerminal>,
+        manager_notice: Option<&str>,
+    ) -> Result<bool> {
         let mut active = BTreeMap::<String, Value>::new();
         let mut seen = BTreeSet::new();
         let mut requests = BTreeSet::new();
         let mut started = false;
         let mut reported = false;
         let mut manager_handoff = false;
+        let mut awaiting_reply = false;
         let mut profile_write = None;
         loop {
-            let frame = server.frame().await?;
+            let frame = match terminal.as_deref_mut() {
+                Some(ui) => {
+                    ui.next_frame(server, turn, started && !reported && !manager_handoff)
+                        .await?
+                }
+                None => server.frame().await?,
+            };
             let p = &frame["params"];
             let method = field(&frame, "method")?;
             if let Some(id) = frame.get("id") {
@@ -738,6 +774,9 @@ impl Role {
                     p["tool"].as_str(),
                     Some("llmrelay_report" | "report" | "report_functional")
                 ) && response["success"] == true;
+                if reported && terminal.is_some() {
+                    awaiting_reply = manager_terminal::asks_for_reply(&p["arguments"])?;
+                }
                 active
                     .get_mut(call)
                     .context("Codex tool is no longer active")?["success"] =
@@ -755,7 +794,16 @@ impl Role {
                         "Unexpected Codex turn"
                     );
                     started = true;
-                    self.event("UserPromptSubmit", turn, json!({})).await?;
+                    // Only this exact provider-confirmed turn can establish
+                    // submission. Never persist ordinary terminal text here.
+                    let fields = match manager_notice {
+                        Some(text) => json!({"prompt":text}),
+                        None => json!({}),
+                    };
+                    self.event("UserPromptSubmit", turn, fields).await?;
+                    if let Some(ui) = terminal.as_deref_mut() {
+                        ui.turn(turn, true).await?;
+                    }
                 }
                 "turn/completed" => {
                     ensure!(
@@ -777,7 +825,10 @@ impl Role {
                         stop["safe_idle_boundary"] == true,
                         "Codex stopped with unresolved work"
                     );
-                    return Ok(reported || manager_handoff);
+                    if let Some(ui) = terminal.as_deref_mut() {
+                        ui.turn(turn, false).await?;
+                    }
+                    return Ok(manager_handoff || (reported && !awaiting_reply));
                 }
                 "item/started" | "item/completed" => {
                     ensure!(
@@ -791,8 +842,19 @@ impl Role {
                         "commandExecution" => "exec_command",
                         "fileChange" => "apply_patch",
                         "dynamicToolCall" => field(item, "tool")?,
-                        "agentMessage" | "userMessage" | "reasoning" | "plan"
-                        | "contextCompaction" => continue,
+                        "agentMessage" => {
+                            if let Some(ui) = terminal.as_deref_mut() {
+                                ui.assistant(method, turn, p).await?;
+                            }
+                            continue;
+                        }
+                        "userMessage" => {
+                            if let Some(ui) = terminal.as_deref_mut() {
+                                ui.echo(method, turn, p).await?;
+                            }
+                            continue;
+                        }
+                        "reasoning" | "plan" | "contextCompaction" => continue,
                         _ => bail!("Unsupported Codex item type"),
                     };
                     if method == "item/started" {
@@ -889,7 +951,9 @@ impl Role {
                         }
                         self.event("PreToolUse", turn, payload).await?;
                         active.insert(id.to_owned(), item.clone());
-                        println!("Codex started {tool}");
+                        if terminal.is_none() {
+                            println!("Codex started {tool}");
+                        }
                     } else {
                         let previous = active
                             .remove(id)
@@ -909,14 +973,24 @@ impl Role {
                             }
                         }
                         self.event("PostToolUse", turn, payload).await?;
-                        println!("Codex finished {tool} ({})", item["status"]);
+                        if terminal.is_none() {
+                            println!("Codex finished {tool} ({})", item["status"]);
+                        }
                     }
                 }
                 "item/fileChange/patchUpdated" => {
                     validate_patch_update(p, &self.thread, turn, &active)?;
                 }
-                "item/agentMessage/delta"
-                | "item/reasoning/summaryTextDelta"
+                "item/agentMessage/delta" => {
+                    if let Some(ui) = terminal.as_deref_mut() {
+                        ensure!(
+                            started && p["threadId"] == self.thread && p["turnId"] == turn,
+                            "Unexpected Manager message scope"
+                        );
+                        ui.assistant(method, turn, p).await?;
+                    }
+                }
+                "item/reasoning/summaryTextDelta"
                 | "item/reasoning/summaryPartAdded"
                 | "item/reasoning/textDelta"
                 | "item/commandExecution/outputDelta"
@@ -1140,21 +1214,70 @@ async fn run_channel(
         input: child.stdin.take().context("Codex input")?,
         output: BufReader::new(child.stdout.take().context("Codex output")?),
     };
-    role.thread = timeout(
+    let (launch, init) = timeout(
         Duration::from_secs(60),
-        server.start(version, resume, &role.cwd, false, role.channel),
+        server.connect(version, resume, &role.cwd, false, role.channel),
     )
     .await??;
+    role.thread = field(&launch["thread"], "id")?.to_owned();
+    let mut terminal = if version == super::CATALOG_BRIDGE_VERSION
+        && role.channel == Channel::Worker(crate::domain::RoleKind::Manager)
+    {
+        let parent = role
+            .socket
+            .parent()
+            .context("Missing Manager socket directory")?;
+        Some(
+            timeout(
+                Duration::from_secs(30),
+                ManagerTerminal::open(executable, parent, launch, init),
+            )
+            .await
+            .context("Codex Manager terminal did not open in time")?
+            .context("Could not open the Codex Manager terminal")?,
+        )
+    } else {
+        None
+    };
     role.event("SessionStart", "", json!({})).await?;
-    let response = timeout(
-        Duration::from_secs(60),
-        server.request(json!({"id":"turn","method":"turn/start",
-        "params":{"threadId":role.thread,"input":[{"type":"text","text":prompt}],"effort":"high",
-        "clientUserMessageId":uuid::Uuid::new_v4()}})),
-    )
-    .await??;
-    let turn = field(&response["turn"], "id")?;
-    let reported = role.drive(&mut server, turn).await?;
+    let mut request = manager_terminal::TurnRequest::initial(&role.thread, prompt);
+    let mut previous = None::<String>;
+    let (turn, reported) = loop {
+        let response = timeout(
+            Duration::from_secs(60),
+            server.request_in_scope(
+                json!({"id":uuid::Uuid::new_v4(),"method":"turn/start","params":request.params}),
+                previous.as_deref().map(|turn| (role.thread.as_str(), turn)),
+            ),
+        )
+        .await??;
+        let turn = field(&response["turn"], "id")?.to_owned();
+        if let (Some(ui), Some(id)) = (&mut terminal, &request.terminal_id) {
+            ui.acknowledge(id, &turn).await?;
+        }
+        let reported = role
+            .drive(
+                &mut server,
+                &turn,
+                terminal.as_mut(),
+                request.notice.as_deref(),
+            )
+            .await?;
+        if reported || terminal.is_none() {
+            break (turn, reported);
+        }
+        // The operator can answer a question here. The service can supply
+        // a new workflow obligation only after a separate, current claim.
+        request = terminal
+            .as_mut()
+            .context("Missing Manager terminal")?
+            .next_prompt(&mut server, &turn, &role)
+            .await?;
+        previous = Some(turn);
+    };
+    if let Some(ui) = terminal {
+        ui.close().await;
+    }
     if role.channel != Channel::Writer {
         drop(server);
         let status = timeout(Duration::from_secs(15), child.wait()).await??;
@@ -1183,7 +1306,7 @@ async fn run_channel(
             }
             result=server.frame()=>{
                 let event = result?;
-                ensure!(passive(&event) || turn_notice(&event, &role.thread, turn),
+                ensure!(passive(&event) || turn_notice(&event, &role.thread, &turn),
                     "Unexpected work after the completed turn ({})", event_label(&event));
             }
             _=&mut deadline=>{

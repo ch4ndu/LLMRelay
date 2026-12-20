@@ -3,7 +3,8 @@ use serde::{Deserialize, Serialize};
 pub const GENERATION: u32 = 1;
 pub const HTTP_HEADER: &str = "x-llmrelay-protocol";
 pub const MAX_DECLARATION_BYTES: usize = 512;
-pub const GUIDANCE: &str = "Reload the dashboard or use a CLI built for this service version. Do not restart the service automatically.";
+pub const GUIDANCE: &str =
+    "Use the matching Taskdeck app and service versions. Check for an update before restarting.";
 /// Browser operations added after generation 1 are typed and refused unless
 /// the request declares the feature, so an older dashboard keeps its behavior.
 pub const HISTORY_VIEW_FEATURE: &str = "history_view_v1";

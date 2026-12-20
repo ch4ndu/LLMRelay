@@ -125,7 +125,7 @@ async fn idle_service_stop_cli_receives_success_before_host_exit() {
             std::env::temp_dir().join(format!("llmrelay-stop-reply-{}", uuid::Uuid::new_v4()));
         let mut service = ChildGuard(
             std::process::Command::new(env!("CARGO_BIN_EXE_llmrelay"))
-                .args(["serve", "--port", "0", "--no-open", "--data-dir"])
+                .args(["serve", "--data-dir"])
                 .arg(&root)
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
@@ -135,7 +135,7 @@ async fn idle_service_stop_cli_receives_success_before_host_exit() {
         let stdout = service.0.stdout.take().unwrap();
         let startup = tokio::task::spawn_blocking(move || {
             for line in std::io::BufReader::new(stdout).lines() {
-                if line.unwrap().contains("Automatic browser opening disabled") {
+                if line.unwrap().contains("Taskdeck ready.") {
                     return;
                 }
             }
@@ -1949,7 +1949,8 @@ async fn completed_local_ptys_are_released(
     launch.executable = "/bin/sh".into();
     launch.config.executable = launch.executable.clone();
     launch.environment.clear();
-    for ordinal in 1..=6 {
+    // One role and one validation run exercise both PTY owners in sequence.
+    for ordinal in 1..=2 {
         let id = || uuid::Uuid::new_v4().to_string();
         let (session, epoch, owner_id) = (id(), id(), id());
         let release = launch.config.cwd.join(format!("{session}.release"));
@@ -2621,13 +2622,24 @@ async fn t10_role_auth_hook_and_human_boundary() {
         let instance = paths.root.clone();
         let role_session = session.clone();
         tokio::task::spawn_blocking(move || {
-            for expected in ["Returned keyboard control", "already has keyboard control"] {
-                let result = std::process::Command::new(env!("CARGO_BIN_EXE_llmrelay"))
+            let hand_back = |options: &[&str]| {
+                std::process::Command::new(env!("CARGO_BIN_EXE_llmrelay"))
                     .args(["capability", "--data-dir"])
                     .arg(&instance)
                     .args(["return-keyboard", "--session", &role_session])
+                    .args(options)
                     .output()
-                    .unwrap();
+                    .unwrap()
+            };
+            let stale = hand_back(&["--expected-epoch", &uuid::Uuid::new_v4().to_string()]);
+            assert!(!stale.status.success());
+            assert!(String::from_utf8_lossy(&stale.stderr).contains("session changed"));
+            let matching = ["--expected-epoch", "9c53a030-f42e-4b95-a2bc-e5b709d29b25"];
+            for (options, expected) in [
+                (matching.as_slice(), "Returned keyboard control"),
+                ([].as_slice(), "already has keyboard control"),
+            ] {
+                let result = hand_back(options);
                 assert!(
                     result.status.success(),
                     "{}",

@@ -4,32 +4,10 @@
 
 ## Choose a workflow
 
-On your Mac, select a project and choose **New ticket**. Use **Finish later**
-to keep incomplete edits on this Mac. Open **Inbox → Private · On this Mac**
-and choose your project to resume a draft. **Save to project** saves a ticket
-without starting work. **Queue ticket** makes it eligible to start. If automatic
-start is on, the service can pick it up immediately and use your account quota.
-
-Open a ticket from **Board**. A run is one attempt to complete it. A session
-connects one agent to that run. Open a waiting request from **Inbox** to reach
-the matching session. Use **Browse → Decisions** to review work and **History**
-to inspect earlier activity. Approving a plan,
-authorizing implementation and accepting the result are separate decisions.
-**Conversations** can supply a source-linked draft. **Automation** manages
-knowledge, recipes and schedules. Use **Diagnostics** to inspect recovery
-options. For lost responses, see [request recovery](OPERATIONS.md#background-service-and-menu-bar).
-
-In **History → Usage and comparisons**, the dates include the entire first
-and last day in the time zone shown. Totals cover all tickets in the selected
-project. A ticket filter narrows the visible matches on each page of search
-or evidence. Check additional pages if needed.
-
-**Automation** shows the next two scheduled times in your local zone.
-Daily schedules repeat every 24 hours and weekly schedules every seven days.
-The local hour can change when daylight saving time begins or ends.
-
-The detailed dashboard instructions below also apply to the service behind the Mac app.
-Control names and page locations can differ.
+[Add a Git project](PROJECT_SETUP.md) or select one in the sidebar. Choose
+**New task** (⌘N) and describe what should change. Each task can use a
+different workflow and workspace. A saved team supplies the six TRIP roles.
+Editing a preset leaves existing tasks and active sessions alone.
 
 | Workflow | What you do | What the app adds |
 | --- | --- | --- |
@@ -38,60 +16,70 @@ Control names and page locations can differ.
 
 For a first small task, start with [Single agent](#single-agent-workflow).
 For the full planning and review process, use [TRIP](#required-trip-workflow).
-A project can offer both. Neither workflow requires you to use both providers.
+A single provider can fill all the roles it supports.
 The unqualified **Repository research** and **Build and review** Single agent presets
 are retired. Their historical records remain readable. This does not remove the
 Explorer or reviewer roles in the separate TRIP workflow.
 
-**Ready** means queued. **Your review** means the app is waiting for your decision.
-**Done** means you accepted the result; it does not mean the changes were merged
-or released. See the [README walkthrough](../README.md#create-a-useful-first-task)
-for a first task. The sections below include detailed behavior for troubleshooting.
+### Read the board
+
+| Column | What to look for |
+| --- | --- |
+| **To do** | Drafts and queued tasks. A number such as **#2 in queue** means the task is queued. Check **Automatic start** and any waits on the task. |
+| **In progress** | Work underway, including tasks waiting on a plan, permission or answer. Open the card for the next action. |
+| **Review** | A result is ready for your decision. Review the changes and checks, then accept or request changes. |
+| **Done** | Accepted and cancelled tasks. Check the outcome. Acceptance does not commit, merge or release changes. |
+
+Open a card in any column for the [full task page](#task-page-and-watch).
+To find unfinished edits saved only on this Mac, open **All projects → Drafts**
+or the **…** menu on the project board. See the
+[README walkthrough](../README.md#create-a-useful-first-task) for an example.
+
+The service calls a queued task `ready`. A queued verification starts its
+five-minute window when the service reserves that task. Changes to the
+authorized scope require another review.
+
+**More** in the sidebar opens [Conversations](#conversations-and-source-linked-tasks),
+[History](#workflow-and-provider-comparisons), [Automation](#recipes-and-reusable-project-profiles),
+Sessions and [Diagnostics](OPERATIONS.md#background-service-and-menu-bar).
 
 ## Provider-independent TRIP roles
 
-Manager, Explorer, Plan Reviewer, Implementer, Code Reviewer and Final Verifier
-can each use Codex, Claude, or Antigravity. Antigravity 1.5.25, 1.5.30, 1.5.31, 1.5.32 or 1.6.0 on macOS
-requires a published functional check for each selected role in the project’s
-isolated worktree configuration. Each role
-keeps its own session and review authority; using one provider does not merge
-roles or remove the fresh Final Verifier, selected checks or final acceptance.
-No fallback to a different provider is implied by failure or unavailable capacity.
-The exact selected profiles require current qualification and explicit activation.
+The Manager coordinates an Explorer, Plan Reviewer, Implementer, Code
+Reviewer and fresh Final Verifier. One provider can fill multiple roles.
+Each role keeps its own session and authority. A team can mix Codex, Claude
+and Antigravity when the exact CLI, model, effort and workspace have passed
+the required checks. Taskdeck never substitutes a provider when a check
+fails or capacity runs out.
+
+Earlier Antigravity checks cover 1.5.25, 1.5.30, 1.5.31, 1.5.32 and 1.6.0
+on macOS in a separate workspace. Check **Providers** and prepare the
+selected team for current access. A past role check alone cannot establish
+[interactive Manager support](TASKDECK_MANAGER.md).
+
 See [functional qualification](PROJECT_SETUP.md#capability-checks-and-setup-recovery)
 and its [security boundary](SECURITY.md#functional-qualification-and-local-authority).
 
 ## Required TRIP workflow
 
-**Needs your attention** groups what is waiting for you: approvals, decisions,
-manual actions, setup problems, work that cannot continue yet, and results
-ready for your review. Each entry names the task and, where one is involved,
-the affected role, explains the reason in plain words, and has one button that
-opens the exact place to act (for example **Review plan**, **Review request**,
-**Answer question**, **Open agent output** or **Resolve issue**). These entries
-are derived from service-owned state, not terminal output. An explanation shared
-by several entries is shown once while distinct permission requests and
-recovery records remain separate. Entries that open the same exact place for
-the same action are shown as one item, with the others listed under it and
-their own reasons kept; entries without a current destination are never merged.
-Setup and instance restore holds remain
-visible alongside task work, including unresolved records of a replaced
-attempt. Automatic waits such as a full queue or a busy agent slot are shown on
-the task rather than here. Navigation does not approve or resume anything; use
-the action in the opened panel.
+Open **All projects → Needs you** for tasks and service issues that need
+a decision. Select a task to see why it is waiting. Open **Review plan**,
+**Review file access**, **Review checks** or **Review result** when offered.
+Check **More → Sessions → Approvals** for individual permission requests.
+Opening a panel grants no permission and resumes no work.
 
-Task details and Needs your attention show backend-owned decision explanations:
-the reason work cannot progress, the responsible owner, prerequisite evidence,
-and the current control policy. Missing, stale and unobserved evidence remain
-distinct. An explanation is a snapshot; every action rechecks its exact binding
-and current authority before changing work. The dashboard's restart preview is
-an explicit read, separate from normal state refresh. See
-[restoration and recovery](OPERATIONS.md#stop-and-recover) for batch limits,
-capacity delays and exact recovery-record selection.
+The service groups entries that lead to the same action. Separate requests
+and unresolved recovery records can still appear for earlier attempts.
+Automatic waits, such as a busy agent, appear on the task. Each action
+rechecks the latest recorded state. If an item changes, refresh before
+trying again. See [restoration and recovery](OPERATIONS.md#stop-and-recover)
+for restart previews, capacity delays and recovery records.
 
-LLMRelay bundles TRIP Explorer 0.15.3 from the local source commit
+### How Taskdeck runs TRIP
+
+Taskdeck bundles TRIP Explorer 0.15.3 from the local source commit
 `01f14352da164d508a10432fbacfd18a49b76a3f`. The source manifest pins the
-templates and optional helpers by content. A separate LLMRelay overlay
+templates and optional helpers by content. A separate Taskdeck overlay
 controls role launch, context, build ownership, reviews and approval gates.
 Standalone workflow tools have no authority to launch or approve managed tasks.
 
@@ -102,40 +90,75 @@ A project-local installation is informational. Team setup reads approved
 project guidance and leaves standalone files alone. Older file-based
 activations and attempt history keep their original identities.
 
-Registering a Git repository creates a project record. Running ordinary tasks additionally requires a compatible, initialized project. The app's host manager remains the engineering owner; the five delegated roles are Explorer, plan reviewer, implementer/fixer, code reviewer, and fresh final verifier. Explorer runs only when the workflow's recorded conditions require it. Existing `final_reviewer` identifiers remain a storage compatibility detail.
+Registering a Git repository creates a project record. Taskdeck prepares the selected workflow when you add a task to To do. Explorer runs only when the workflow's recorded conditions require it. Existing `final_reviewer` identifiers remain a storage compatibility detail.
 
 ## Create and run tasks
 
-Choose **New task** and provide:
+1. Choose **New task**, pick a project and describe the change and the result
+   you expect. Choose **Single agent** or a **TRIP** team for this task.
+2. Choose **Separate workspace** for a copy of the registered commit. A TRIP
+   team can use **Original folder** for direct edits if every agent supports it.
+   Review the saved folder if the commit changed.
+3. **Save draft** keeps your edits for later. **Add to To do** starts
+   [preparation](PROJECT_SETUP.md#choose-your-setup-path). Keep the app running
+   and the task selected. Taskdeck checks the chosen settings, asks before
+   using quota and runs the approved checks without separate role launches.
+4. Review access and confirm queueing. New projects have **Automatic start**
+   off. Turn it on for the project when eligible tasks may use quota.
+   To leave it off, open an eligible queued task in a separate workspace.
+   Choose **Task settings → Run just this task → Prepare this task only**,
+   then **Decisions → Continue** to run it.
 
-1. Project, title, description, priority, and one acceptance criterion per line.
-2. Review the inherited host-manager and delegated-role profiles. Make an explicit task override only when needed; changed profiles require matching preflight before dispatch.
-3. **Save draft** to keep it in Backlog, or **Create and queue task** to make it eligible for dispatch. A valid saved draft can later be opened and moved with **Queue task**.
+For TRIP in the original folder, review the additional role checks and
+Manager handoff. After a restart, open the same task and review the remaining
+checks before continuing. For a Single agent draft set to the original folder,
+choose **Change workspace → Separate workspace** before queueing. This keeps the description
+and agent. Older direct-access runs still require
+[manual review of native evidence](OPERATIONS.md#main-checkout-verification-recovery).
 
-**Queued** means the task can start when an agent slot is free and the project queue is running. The service stores this state as `ready`.
+The service checks the repository and approved guidance at queue time and
+pickup. A folder or commit change can stop both. Review the registered folder
+in **Project settings** before trying again. Separate workspaces exclude
+uncommitted changes. Original-folder edits are already on disk.
 
-A new task's workspace always starts from the project's registered commit. Before a task becomes Ready, and again when it is picked up, LLMRelay checks that such a workspace would receive the activated workflow files and approved guidance files unchanged. If they were changed without being committed, for example by running setup again, Queue task and pickup stop and list the affected files; **Create and queue task** keeps the task as a draft. Nothing is overwritten. Commit or restore the changes, then choose **Validate and relink** in Project settings so new tasks start from the current commit. The same check reports a project folder that has moved to a newer commit.
+A failed save preserves your edits on this Mac. If the original project
+is unavailable, select it again before continuing. A saved draft can wait
+for a missing agent or access check. Open **Task settings** and choose
+**Prepare and queue** when ready.
 
-Failed saves keep the form and its role selections in local browser storage. New tasks use the selected project when available. A restored draft with a missing or unavailable project shows an explicit project choice, rather than displaying a different repository while retaining a stale ID. An uninitialized registered project can hold draft tasks; making them Ready requires initialization and valid effective profiles. Disabled actions explain what is missing and link to setup where applicable.
+Tasks using the original folder wait in queue order, even while the first
+task is awaiting your decision. With **Automatic start** on, the next
+eligible task can start when the folder is free. Choose **Open earlier task**
+to see what is holding the queue. Concurrent work requires separate
+workspaces and available capacity. Select **Allow this task to run alongside
+another task** for the additional task.
 
-Each physical repository can have only one active coding task. Different repositories may progress concurrently within the displayed process limits. Within one task, the approved structured plan must declare the exact ownership of parallel implementer lanes. The service waits for the manager to admit those reviewed lanes with current source and shared-file hashes; it does not fall back to a default writer while admission is pending. The service captures missing-file, file, and directory identities at admission and rechecks them before initial dispatch; managers do not need hash utilities or broader shell permissions. Admitted lanes run through the same profile, permission, process-capacity, dependency, and ownership gates as other work. All writers must yield before integration, review, or checks, and there is one build owner. A lane's role generation remains independent of another lane's generation. Coupled work uses one writer.
+### Service rules for parallel work and review
+
+Within one task, the approved structured plan must declare the exact ownership of parallel implementer lanes. The service waits for the manager to admit those reviewed lanes with current source and shared-file hashes; it does not fall back to a default writer while admission is pending. The service captures missing-file, file, and directory identities at admission and rechecks them before initial dispatch; managers do not need hash utilities or broader shell permissions. Admitted lanes run through the same profile, permission, process-capacity, dependency, and ownership gates as other work. All writers must yield before integration, review, or checks, and there is one build owner. A lane's role generation remains independent of another lane's generation. Coupled work uses one writer.
 
 Same-provider concurrency is limited to two occupied invocations, and no more than one of them may be a persistent manager so a worker or reviewer slot remains available. An unused launch permit is released and audited when preflight fails before session reservation; startup also releases abandoned unused permits. Pending launch reservations and idle, stopping, or unknown sessions still occupy capacity; a task whose manager cannot be admitted remains visibly queued for capacity while eligible work on another provider can continue.
 
-The normal lifecycle is:
+A typical TRIP task follows this sequence.
 
 ```text
-Project initialization → Backlog → Ready → Planning / conditional Explorer
-→ Plan review → Human plan approval and implementation authorization
+Draft → Agent checks → To do → Planning / conditional Explorer
+→ Plan review → Your plan approval and implementation authorization
 → Implementation → Integration → Code review → TRIP verification → Fresh final review
-→ Manager handoff → Human accept or fresh rework lineage → Done
+→ Manager handoff → Your acceptance or rework → Done
 ```
 
-Agent terminal prose is visible output. Only authenticated structured role results, stable review requests, verified check records, and explicit human decisions change workflow state. Plan and code review begin with two calls each; explicit extensions can raise either total to at most five. Final verification starts with one fresh invocation. A second fresh invocation requires the dedicated repair cycle, retained code-review approval, and refreshed manager conformance. Retries, role switches, and recovery do not reset consumed allowances. A structural NEEDS_REWORK result leaves the task incomplete.
+Agent terminal prose is visible output. Only authenticated structured role results, stable review requests, verified check records, and your explicit decisions change workflow state. Plan and code review begin with two calls each; explicit extensions can raise either total to at most five. Final verification starts with one fresh invocation. A second fresh invocation requires the dedicated repair cycle, retained code-review approval, and refreshed manager conformance. Retries, role switches, and recovery do not reset consumed allowances. A structural NEEDS_REWORK result leaves the task incomplete.
 
-The final-repair recheck is a separate one-shot accounting lane. It is never an extension or reset of the ordinary five-call allowance. When the first final review requests changes, the transaction that applies that verdict also records the recheck receipt and opens the repair round. The receipt binds the final request and its authenticated structured result, the one finished code approval of the same candidate, the approved plan and configuration, and the approving code reviewer's generation, session, settings revision and profile. The coordinator and a manual verdict apply the same rule. A missing or ambiguous approval, a changed reviewer profile, an existing receipt or an earlier repair round rejects the verdict without changing anything. The repaired candidate then receives exactly one code recheck under that retained reviewer, whether the ordinary count is below or at five. The recheck never adopts a newer code-reviewer profile. A newer activation, a changed reviewer binding or stale capability evidence holds the task for input without reserving a request or spending either count. In the repair round a missing or mismatched receipt holds the same way; it never falls back to the ordinary allowance. Delivery or ambiguous delivery spends that recheck and leaves the ordinary count unchanged; a failure proven before delivery retries the same request. Only an explicit approval continues to verification, refreshed manager conformance, and the second final verification. Any other verdict, malformed output, a reviewer that exits without an accepted result, or failure after delivery closes the recheck without a replacement and leaves the task incomplete. For history recorded before receipts existed, where an ordinary code review was used on the repaired candidate instead, the TRIP human action `authorize_final_repair_recheck` opens this lane once. It requires the exact task version, attempt, prior code approval, final change request, rejected review, and retained reviewer that the service derives from history, and an ordinary code count of exactly six allowed and six spent, as the removed exception left it. It keeps every earlier verdict and the ordinary count as recorded and returns only that attempt to implementation.
+The final-repair recheck is a separate one-shot accounting lane. It is never an extension or reset of the ordinary five-call allowance. When the first final review requests changes, the transaction that applies that verdict also records the recheck receipt and opens the repair round. The receipt binds the final request and its authenticated structured result, the one finished code approval of the same candidate, the approved plan and configuration, and the approving code reviewer's generation, session, settings revision and profile. The coordinator and a manual verdict apply the same rule. A missing or ambiguous approval, a changed reviewer profile, an existing receipt or an earlier repair round rejects the verdict without changing anything. The repaired candidate then receives exactly one code recheck under that retained reviewer, whether the ordinary count is below or at five. The recheck never adopts a newer code-reviewer profile. A newer activation, a changed reviewer binding or stale capability evidence holds the task for input without reserving a request or spending either count. In the repair round a missing or mismatched receipt holds the same way; it never falls back to the ordinary allowance. Delivery or ambiguous delivery spends that recheck and leaves the ordinary count unchanged; a failure proven before delivery retries the same request. Only an explicit approval continues to verification, refreshed manager conformance, and the second final verification. Any other verdict, malformed output, a reviewer that exits without an accepted result, or failure after delivery closes the recheck without a replacement and leaves the task incomplete. For history recorded before receipts existed, where an ordinary code review was used on the repaired candidate instead, the TRIP service action `authorize_final_repair_recheck` opens this lane once. It requires the exact task version, attempt, prior code approval, final change request, rejected review, and retained reviewer that the service derives from history, and an ordinary code count of exactly six allowed and six spent, as the removed exception left it. It keeps every earlier verdict and the ordinary count as recorded and returns only that attempt to implementation.
 
-The first turn of a retained setup discovery or profile probe completes at a strict provider `Stop` boundary. The coordinator accepts that boundary only for the exact current generation, credential, transcript epoch, native session, process identity, and invocation, with no pending permission, input lease, delivery, control, or recovery, and only after the supervisor verifies the managed process inventory is idle. The service then requests a one-shot completion interrupt while preserving the retained session for one later human-triggered resume. This action neither spends the resume nor creates the replacement control used by **Stop discovery manager**; no second turn is started automatically. At the durable deadline, the exact stop adjudicator observes the attached child exit before deciding and runs before the global multi-session reconciliation sweep. An attached exit or restart-time PID/start/process-group/boot proof of quiescence is persisted as the winning outcome; a proven-live or unverifiable exact generation enters explicit recovery without another signal. After the retained reporting turn is spent, the same session cannot be resumed a third time.
+For retained team checks, the coordinator waits for a native stop on the
+exact generation, credential, transcript, session and invocation. Pending
+input, permissions, unresolved delivery or recovery can hold this step.
+Once the process inventory is idle, the coordinator requests one stop and
+waits for confirmed exit. A live or uncertain process enters recovery.
+Approved preparation can resume that same session once to collect its
+report. The stop itself spends no follow-up and cannot authorize a third turn.
 
 Ordinary reviewers receive evidence tied to their current review request: the frozen manifest, structured plan and approval receipts, lane yields, integration records, and applicable verification evidence. Missing or stale evidence remains explicitly unavailable. Reviewers inspect workspace content read-only against the manifest; a recorded hash alone is not proof of the file contents. Selected checks that await code approval remain pending. The standalone formatting restrictions for submitting a role report do not prohibit separately authorized ordinary review inspection, and do not expand setup or runtime-probe authority.
 
@@ -143,32 +166,25 @@ The exact approved structured plan determines ownership mode. A default single w
 
 ## Single agent workflow
 
-Besides TRIP, LLMRelay bundles a **Single agent** workflow: one admitted agent
-profile writes the whole task in its own worktree, with no manager, Explorer,
-review rounds, plan approval or TRIP installation. Choose the workflow for a new
-task under **Workflow** in the New task form; the project's default for new
-tasks is preselected. A draft or Ready task that has never started can change
-its workflow on its **Roles** tab. Changing a Ready task's choice moves it back
-to the drafts, and **Queue task** checks it again. Tasks with work already
-started keep their workflow; use a new task to switch. Existing tasks and
-tasks without a choice are TRIP. Recipes and schedules preserve their own exact
-workflow and preset revisions; they create drafts and do not start agents.
+In **Single agent**, one writer handles the whole task. Choose the agent
+and **Separate workspace** in **New task**. You can change the workflow of a draft or
+a queued task that has never started. A change returns the task to Drafts.
+Choose **Prepare and queue** to check it again. Once work starts, create a new
+task to switch workflows. Recipes and schedules keep their own revisions.
 
-A Single agent task names an execution configuration revision, one agent
-profile revision and, optionally, checks from that configuration. Project
-settings hold these under **Single agent profiles and configuration** (see
-[Project setup](PROJECT_SETUP.md#single-agent-setup)). A profile can be used
-only after its admission for the chosen configuration is activated.
+Taskdeck checks the writer against the selected project configuration
+and asks before testing or activating a new combination. Optional checks
+come from that configuration. If a check pauses, choose **View agent check**
+from the draft. See [Single agent setup](PROJECT_SETUP.md#single-agent-setup).
 
 The run moves through **Agent work**, **Result** (the agent submitted a
-structured result and LLMRelay waits for its processes to stop before capturing
+structured result and Taskdeck waits for its processes to stop before capturing
 the worktree), **Checks** (only when checks were selected) and **Your review**.
-The board, the task header and the run panel show the same stage and
-explanation from the service. Each selected check is required and runs only
-after you authorize its exact command with **Allow once**, **Allow for this
-run** or **Deny**; a failed check runs again only after a newer authorization.
+Each selected check is required. Review the exact command before choosing
+**Allow one check** or **Allow for this run**. **Deny** blocks that check.
+A failed check requires a new authorization to run again.
 The result panel shows the agent's summary and per-criterion evidence, labelled
-as the agent's own report. **Accept result** completes the task only when the
+as the agent's own report. **Mark done** completes the task only when the
 service offers it for that exact result and captured candidate; if the result
 changes approved instruction files, accepting also accepts those changes. An
 agent exit, its report text or passing checks never complete the task.
@@ -176,15 +192,33 @@ In the Mac app, choose **View changes** to compare the saved result. A line
 comment stays in a draft until you send feedback. Saving a ticket note records
 it in the ticket history without asking the writer to do more work.
 
-For a separate copy, acceptance keeps the result in LLMRelay and leaves your
-original folder untouched. Open **View accepted changes** to review it again.
+### Deliver an accepted result in either workflow
+
+For a separate workspace, acceptance keeps the result in Taskdeck and leaves
+your original folder untouched. Open the completed task’s **Changes** tab.
+Choose **View accepted changes** to compare files. **Apply to project**
+offers to update a clean original checkout when the result is eligible.
+Inspect the entire file list before confirming. **Undo** is available only
+while the checkout and applied files still match. See
+[delivery limits and recovery](TASKDECK_LEDGER_DELIVERY.md#applying-a-result).
+
+Choose **Save copy…** outside your projects and Taskdeck data to get a new
+folder with the saved project under `Files` and a `Changes.json` record of the
+starting commit and removals. When the original Git history is unavailable,
+the record lists unverified absences separately and leaves the comparison
+and removal list unset. The copy includes binary files, executable
+permissions and safe relative links. It excludes Git history. If a link or
+permission cannot be preserved safely, the app stops before publishing the copy.
+
 **Save patch…** writes the full text change, including setup files added since
-the starting commit, to a new file outside your projects and LLMRelay data.
+the starting commit, to a new file outside your projects and Taskdeck data.
 Use your Git app to apply the patch to a clean copy of that commit. If the
 change includes binary files, links, unsupported permission changes or exceeds
-the size limits, LLMRelay explains the problem and saves nothing. For an
+the size limits, Taskdeck explains the problem and saves nothing. For an
 original-folder run, the changes are already in that folder. Record integration
 on a dependent ticket only after merging the changes yourself.
+
+### Single agent follow-up
 
 **Request changes** needs your feedback and starts a linked new run with a fresh
 conversation; the earlier result stays recorded and check authorizations do
@@ -199,7 +233,7 @@ Single agent is available for supported Codex and Claude writers and for AGY
 1.5.25, 1.5.30, 1.5.31, 1.5.32 or 1.6.0 on macOS with `gemini-4-neon-high`, high effort, and an isolated worktree.
 The [native verification record](provider-qualification-20261011.md) documents
 provider checks and ordinary task execution, including a controlled Claude
-restart and dashboard acceptance. Your own profile must still pass its admission
+restart and acceptance in Taskdeck. Your own profile must still pass its admission
 check before activation; a result from another installation does not activate it.
 Follow [Single agent setup](PROJECT_SETUP.md#single-agent-setup).
 
@@ -217,106 +251,116 @@ TRIP Explorer and reviewers are separate from these retired presets. Existing
 processes still require truthful stop/recovery settlement before cleanup; a
 retired task label is not proof that a process stopped.
 
-## Stop or change the task manager
+## Manager controls
 
-Open the task's workflow controls to see its requested and effective manager
-profile, current session, and pending stop or change. **Stop manager** holds new
-dispatch before requesting an interrupt of that manager. Running workers and
-their history are preserved. **Pause now** and **Cancel** remain separate
-actions that stop all task work. A requested interrupt is not a completed stop;
-the service waits for a verified process-group exit and shows failures that need
-attention.
+Choose the Manager as part of a TRIP team before work starts. Select a
+saved preset, **Current team** when available, or **Customize for this
+task**. Changes to a preset leave existing tasks and active sessions alone.
 
-To replace the manager, save the exact provider, model, and reasoning effort in
-Role Settings. Complete the explicit capability verification and activation
-steps if that revision lacks current evidence. Then choose **Change manager at
-safe boundary**, or **Interrupt and change manager** when you want to interrupt
-the current turn. The safe option waits for a verified native idle boundary or
-an already verified exit. It does not infer idle from a quiet terminal. Both
-paths retire the old authority and require verified exit before launching the
-captured replacement; later settings edits remain future requests.
+Open the task and choose **Decisions** for pause and cancellation.
+**Pause now** and **Cancel task** affect the whole task. Wait for
+confirmed process exit before assuming the folder is free. If a previous
+Manager-only stop left a hold, **Continue manager** releases that hold when
+eligible. It leaves other holds in place. Releasing a hold can lead to paid
+work and does not by itself confirm the session resumed.
 
-A stopped manager's hold survives service restart. **Continue manager** releases
-that manager-specific hold when its prerequisites are met; it does not clear
-unrelated holds or itself prove that a session resumed. Missing or stale
-replacement evidence keeps the change from proceeding and is shown with the
-next required action. Failed changes do not trigger automatic paid retries.
+Existing stop and replacement records survive restart. They retain their
+original settings and authority. A replacement requires current evidence
+and confirmed exit of the earlier process. A quiet terminal is insufficient.
+See [interrupted checks](PROJECT_SETUP.md#interruptions-during-preparation)
+for project preparation issues.
 
-Manager replacement is supported before the first completed plan using the
-actual task inputs and current workspace. It does not invent a completed plan.
-When the task awaits your final acceptance, role edits apply only to future
-configuration: they cannot restart the manager or rerun final review. Completed
-tasks remain read-only. Setup discovery has its own
-[manager correction flow](PROJECT_SETUP.md), separate from task controls.
+## Task page and Watch
 
-## Dashboard workspace
+Select a card while work is running or after it finishes. The same page
+shows the request and its current status.
 
-The Workspace page lists what is waiting for you, Active and Completed tasks, and service-owned sessions, and opens live output in cmux. A task's details open as a dialog, full screen on narrow windows, with **Overview** (summary, why it is waiting, the next decision and controls), **Changes**, **Checks**, **Roles** (the workflow choice, every agent setting and verification control, and implementation lanes) and **Activity** (agent output, reports and history). The dialog remembers its tab, and the page behind it keeps its section, filters and scroll position. In one service boot, each task owns one cmux workspace and each current role-session binding owns one active, mode-neutral surface in that workspace. **View output** creates or focuses the exact surface in view-only mode and never changes an existing input lease. **Take control** sends a revision-bound acquire to that same authenticated attachment connection so you can answer an agent prompt; **Release control** or **Ctrl-]** releases it and lets automation continue without stopping the agent. Closing the output view never stops work. There are no separate dashboard watch and control routes. Reopening a valid route focuses its existing cmux surface. An unknown result requires authenticated discard after any live child ends. A validated loss with a live attachment first waits for `Retire`, connection-secret/lease cleanup, and durable `ended` recording (or the positive expiry of the matching bounded lease); only a later explicit View can reserve a fresh view-only surface with retained output replayed. An ended or failed attachment leaves its old pane historical and the next View creates a fresh view-only surface in the same task workspace. Workspace, Project Setup, and runtime-admission cards derive their refreshed surface state from the durable projection, showing a control-revision gap as pending before historical actual state. **View recorded output** (or **Read recorded output** while a session runs) reads one exact invocation's saved output page by page in the browser, through its final retained frame; search, download and the complete saved copy always cover all output saved for that invocation. It can also open that saved output in a separate read-only cmux pane; if LLMRelay cannot confirm whether such a pane opened, it says so and opens another only when you choose to. Reading saved output never launches an agent, sends input or takes keyboard control, and works without cmux. No cmux action restarts a provider, resumes workflow work, or resumes a native conversation. Each application transcript is a bounded recent-output record: its steady file is capped at 10 MiB and is compacted to approximately 6 MiB before more output is appended. The atomic compaction can temporarily use one additional approximately 6 MiB file, bounding per-session application transcript storage at approximately 16 MiB during compaction and 10 MiB otherwise. Compaction retains complete recent frames and inserts an explicit gap; an evicted replay cursor receives a recoverable gap followed by the retained tail. This application scrollback is separate from provider-native CLI history, which remains the source for exact native conversation resumption.
+- **Overview** shows the next step and checks. Open a current TRIP plan
+  or review under **Reports** to read it or choose **Save HTML…**.
+- **Changes** shows the saved files. **View changes** opens the full diff
+  in a separate window when a comparison is available.
+- **Activity** shows recent sessions and reports. Use **More → History**
+  for older records.
+- **Context** shows task instructions and the [project ledger](#project-ledger).
+- **Decisions** opens approvals, controls and recovery. **Task settings**
+  contains the workflow, dependencies and sources.
 
-The existing attachment connection holds a short, renewed input lease for you only after its exact revision-bound acquire succeeds, and serializes bytes through the exact session and process generation. Another viewer or automatic guidance delivery cannot write through the same lease concurrently. A blocked acquire, ownership loss, or stale acknowledgement remains view-only and never silently reacquires or takes over control. Detach when finished answering a prompt so automatic guidance can proceed.
+**Watch** appears when the task has live sessions. Select the Manager pane
+for questions or steering. A supported **Terminal** lets you **Take keyboard**.
+Choose **Return control** before switching tasks or leaving. **Back to task**
+returns to the task page. **Activity** is read-only. Use plan or result
+feedback if the Manager cannot take input.
+
+A rechecked structured Codex Manager on CLI 0.178.0 accepts text in its native
+terminal. Older structured sessions show activity only. See
+[Manager support](TASKDECK_MANAGER.md). Typing does not approve a plan,
+authorize a tool request or accept changes.
+
+### Session control and delivery records
+
+The existing attachment connection holds a short, renewed input lease for you only after its exact revision-bound acquire succeeds, and serializes bytes through the exact session and process generation. Another viewer or automatic guidance delivery cannot write through the same lease concurrently. A blocked acquire, ownership loss, or stale acknowledgement remains view-only and never silently reacquires or takes over control. Choose **Return control** after answering a prompt so automatic guidance can proceed.
 
 A current manager code-review transition proposal suppresses further frozen-candidate reminders while its native turn finishes. This checks the exact manager generation, source phase, task version, plan, and candidate; it does not authorize transition before verified idle or process quiescence. Stale proposals do not suppress the reminder.
 
-Manager guidance is submitted once. It remains queued while a viewer owns input or while native work is active, and is delivered automatically after matching native submit/stop evidence and known helper descendants have exited. Claude must explicitly report empty background-task and scheduled-wakeup registries; missing or nonempty registries keep guidance queued, including after denied commands. Outstanding permission requests also prevent automatic delivery. For an exact pending service-owned Manager obligation, an otherwise current native turn whose latest real Stop has incomplete tool-hook bookkeeping may receive one service-initiated SIGINT stop request, distinct from verified native idle; the service still requires current generation, credential, invocation, candidate, permission, input, guidance, control, recovery, and whole-process-quiescence fences before it can retain-resume or transition. The atomic claim and the signal path are one-shot: another interrupt entry point does not send another signal, and drain reports the request separately as already pending. Completed checks/final-Explorer evidence and a completed final handoff are also held until the exact current Manager is either at a verified idle boundary or has exited with positively recorded whole-process quiescence; evidence recorded during a live busy turn is not consumed early. The stop has no timeout-based escalation and grants no blanket permission. If the process does not exit within the durable graceful-stop deadline, it enters explicit recovery with revoked role credentials and exact process controls; the service never fabricates idle, delivery, acknowledgement, or completion. Retained resume preserves the saved native invocation and its identity. The host-restart path adds a fixed interruption notice to its separately recorded delivered text so the agent verifies in-flight effects before repeating a command; ordinary resume does not add that notice. The Manager loads current obligations and queued notices from role context. Guidance uses a framed terminal paste and a separate Enter under the same input lease. Only matching native submission evidence advances it to submitted; only the role acknowledgement advances it to acknowledged. The dashboard shows queued, written, submitted, and acknowledged states separately.
+Where **Queue guidance** is offered, Taskdeck submits the message once. The message stays queued while a viewer owns input or while native work is active, and is delivered automatically after matching native submit/stop evidence and known helper descendants have exited. Claude must explicitly report empty background-task and scheduled-wakeup registries; missing or nonempty registries keep guidance queued, including after denied commands. Outstanding permission requests also prevent automatic delivery. For an exact pending service-owned Manager obligation, an otherwise current native turn whose latest real Stop has incomplete tool-hook bookkeeping may receive one service-initiated SIGINT stop request, distinct from verified native idle; the service still requires current generation, credential, invocation, candidate, permission, input, guidance, control, recovery, and whole-process-quiescence fences before it can retain-resume or transition. The atomic claim and the signal path are one-shot: another interrupt entry point does not send another signal, and drain reports the request separately as already pending. Completed checks/final-Explorer evidence and a completed final handoff are also held until the exact current Manager is either at a verified idle boundary or has exited with positively recorded whole-process quiescence; evidence recorded during a live busy turn is not consumed early. The stop has no timeout-based escalation and grants no blanket permission. If the process does not exit within the durable graceful-stop deadline, it enters explicit recovery with revoked role credentials and exact process controls; the service never fabricates idle, delivery, acknowledgement, or completion. Retained resume preserves the saved native invocation and its identity. The host-restart path adds a fixed interruption notice to its separately recorded delivered text so the agent verifies in-flight effects before repeating a command; ordinary resume does not add that notice. The Manager loads current obligations and queued notices from role context. Guidance uses a framed terminal paste and a separate Enter under the same input lease. Only matching native submission evidence advances it to submitted; only the role acknowledgement advances it to acknowledged. Taskdeck shows queued, written, submitted, and acknowledged states separately.
 
-Queued ordinary user guidance for the current Manager offers **Edit** and **Cancel** until delivery is reserved. Both actions check the task version and message revision; edits retain the existing nonblank and encoded submission-size validation. If an edit wins before reservation, delivery defers the stale prepared text and a later ordinary evaluation can use the new revision. If reservation wins, the change is refused. Submitted or uncertain text, generated reminders, and historical generations cannot be changed through these controls. Cancelled guidance remains recorded.
+Queued ordinary user guidance for the current Manager offers **Edit guidance** and **Cancel guidance** until delivery is reserved. Both actions check the task version and message revision; edits retain the existing nonblank and encoded submission-size validation. If an edit wins before reservation, delivery defers the stale prepared text and a later ordinary evaluation can use the new revision. If reservation wins, the change is refused. Submitted or uncertain text, generated reminders, and historical generations cannot be changed through these controls. Cancelled guidance remains recorded.
 
-In **Activity**, **Add comment** saves a human note, including on completed tasks. Comments do not send agent instructions, approve work, or advance a workflow. A draft with comments is retained as task history and cannot be deleted; use Archive when available. The task timeline reads durable records across attempts, independently of the recent global activity window; **Load older** retrieves earlier pages. Events retain their actor, time, and attempt, with links when a corresponding report, check, or review is available. Events without a recorded task association are omitted rather than assigned by inference, and the view discloses that historical limitation.
+In **Decisions → Task notes**, **Save note on task** saves a note, including on completed tasks. Comments do not send agent instructions, approve work, or advance a workflow. A draft with comments is retained as task history and cannot be deleted; use Archive when available. The task timeline reads durable records across attempts, independently of the recent global activity window; **Load older** retrieves earlier pages. Events retain their actor, time, and attempt, with links when a corresponding report, check, or review is available. Events without a recorded task association are omitted rather than assigned by inference, and the view discloses that historical limitation.
 
-Guidance edits, cancellations, and comments keep an exact saved request identity while the result is uncertain, including across a reload. Refresh and inspect the task before using **Retry saved request**; it resubmits that same request. A definite refusal of a first submission permits a correction. Refusing a replay does not resolve the original request’s unknown outcome, so its saved identity remains until a confirmed result settles it. Two separately submitted identical comments remain separate notes.
+Guidance edits, cancellations, and comments keep an exact saved request identity while the result is uncertain, including across a reload. Refresh and inspect the task before retrying. A retry resubmits the same saved request. A definite refusal of a first submission permits a correction. Refusing a replay does not resolve the original request’s unknown outcome, so its saved identity remains until a confirmed result settles it. Two separately submitted identical comments remain separate notes.
 
 Ordinary authenticated role context exposes the newest activated Explorer decision
 for the exact attempt and current candidate as `current_explorer_evidence`, with
 its reporting generation and a `pending` or `quiescent` state. The full recorded
 summary and up to 256 KiB of evidence text accompany that decision. An explicit
 `evidence_truncated` flag and `evidence_total_count` identify omitted items, which
-remain available to the human in the dashboard. Roles must disclose the omission,
+remain available to you in Taskdeck. Roles must disclose the omission,
 avoid claiming complete consumption, and request the missing evidence through
-supported human guidance. Dashboard inspection belongs to the human; roles must
-not access the human-control channel. The bounded historical decision list retains
+guidance from the user. Only the user can inspect the app. Roles must
+not access the user control channel. The bounded historical decision list retains
 metadata without outcome text; older or different-candidate findings do not
 satisfy the current obligation.
 
 During planning, after the reporting Explorer generation has exited and every
-one of its sessions has positively recorded process-group quiescence, LLMRelay
+one of its sessions has positively recorded process-group quiescence, Taskdeck
 queues one findings notice per decision and current effective running Manager
 generation through the existing guidance path. A submitted current plan takes
 precedence, and an absent or exited Manager keeps its existing dispatch or resume
 path. The notice does not bypass input ownership, native readiness, permissions,
 holds or recovery. Availability, notice delivery and acknowledgement do not prove
 consumption or approval: the Manager must read the available findings, disclose
-any omitted evidence and request human guidance, and cite the relevant findings
+any omitted evidence and ask you for guidance, and cite the relevant findings
 and their consequences in a new structured `plan_ready` report without claiming
 complete consumption of evidence it has not received. Plan review,
-human approval and implementation authorization remain separate gates.
+your approval and implementation authorization remain separate gates.
 
 Projects can opt in to **Remind agents to submit reports** in project settings. The default is off. An eligible planning manager, activated Explorer, plan/code reviewer or default-lane implementer may receive a reminder after a trusted, safely ended native turn if its required structured report is still missing. Final verification, setup/probe sessions, other manager phases and non-default implementation lanes are excluded. A blocked or other admitted current report satisfies the obligation; a guidance acknowledgement does not replace a report.
 
 Each role generation has two reminder reservations for its entire lifetime, including resumed sessions. Reservations are durable and remain spent after cancellation or uncertain delivery; duplicate observations of the same accepted turn do not reserve again. Reminders use the existing guidance path and respect pauses, holds, permissions, input ownership and current report/turn identity before both paste and Enter. A definite refusal before writing cancels the reminder and restores only its unchanged idle reservation so later ordinary guidance can proceed. After a possible write, delivery remains uncertain and is never retried automatically. This feature neither fabricates native readiness nor makes failure recovery automatic.
 
-For a draft or Ready task that has never started, open **Roles → Use project defaults** to copy all six current project role choices into the task. This replaces task role choices and keeps prior setting revisions for history. It neither starts agents nor makes a draft Ready. A Ready task whose new choices lack current runtime authority returns to backlog. An uncertain save keeps its operation identity: choose **Check whether it was saved**, which reads the current state and reports whether the choices were saved or not applied; retry explicitly only if needed.
+For an unstarted task, **Task settings → Workflow** shows the saved
+selection. Use **Current team** in the workflow editor to choose the
+project’s team. **Save workflow choice** returns changed queued work to
+Drafts. Review the new settings before choosing **Prepare and queue**.
+If the save result is unclear, refresh and inspect the task before retrying.
 
-Verification, checkpoint switches and manager changes for a role wait while its
-session has exited but LLMRelay has not yet confirmed that the role's whole
-generation stopped; the affected controls explain the wait.
-
-Use **Continue**, **Run next**, **Pause after this step**, **Pause now**, **Retry**, or **Cancel** from task details. These are versioned requests. A draining control remains visible until owned process state is reconciled. **Run next** arms one coordinator action and then pauses again.
-
+Open **Decisions** for available controls such as **Continue**, **Pause now** and **Cancel task**. These are versioned requests. A draining control remains visible until owned process state is reconciled. **Run next** arms one coordinator action and then pauses again.
 
 For the admitted Claude Code 2.1.289 contract and the isolated Claude Code
 2.1.347 and 2.1.351 Managers, automatic guidance uses a
 JSON-encoded text envelope so slash commands, mentions, shell prefixes and image
 paths remain guidance text instead of native terminal actions. The original
-body remains unchanged in the dashboard and audit. Before writing, the service
+body remains unchanged in Taskdeck and audit. Before writing, the service
 records the exact submitted form and its digest with the session, transcript
 epoch and resume invocation; the encoded form must fit the existing input limit.
 A matching native submission advances only that delivery, and acknowledgment
 requires the same current invocation. A recorded submitted form is immutable.
 Older deliveries without an encoded snapshot still match their original raw
 body; uncertain deliveries are never transformed and resent. Unsupported Claude
-bindings fail before writing; Codex retains its existing raw-paste behavior.
+bindings fail before writing; only the terminal-based Codex adapter uses paste for queued messages.
 
-When an agent asks a question or reports that it is blocked, the task waits for you. **Answer question** appears only when the service has matched the question to the manager session that asked it, and your reply goes to exactly that session; a wait that is not a question has no reply form. If the same agent then sends a newer, usable report, for example a finished plan, LLMRelay releases the wait by itself exactly once and continues from that report; you do not also need to choose **Continue**. The wait stays in place while a permission request, keyboard control, an unconfirmed guidance delivery, a recovery, a pending control, or another unread blocked report still needs you. Only an agent's newest report can hold its task: older questions it has already moved past are retired once and recorded, so **Retry** or **Continue** never brings an answered question back, and a report made while the task waited stays available afterwards instead of being treated as stale.
+When an agent asks a question or reports that it is blocked, the task waits for you. Where supported, **Send reply** targets the exact Manager session that asked the question. In an interactive structured Codex session, type your reply in Watch. Other waits have no reply form. If the same agent then sends a newer, usable report, for example a finished plan, Taskdeck releases the wait by itself exactly once and continues from that report; you do not also need to choose **Continue**. The wait stays in place while a permission request, keyboard control, an unconfirmed guidance delivery, a recovery, a pending control, or another unread blocked report still needs you. Only an agent's newest report can hold its task: older questions it has already moved past are retired once and recorded, so **Retry** or **Continue** never brings an answered question back, and a report made while the task waited stays available afterwards instead of being treated as stale.
 
 A supported, attributable provider failure places a durable hold on automatic work for the affected
 role and lane. Claude may report subscription allowance rejection as `rate_limit`;
@@ -333,9 +377,9 @@ a hold does not start an agent, send input or establish that a session is idle;
 automatic work that was already authorized may become eligible at a later step.
 If the release response is uncertain, refresh and check the current state before
 retrying. An accepted newer turn supersedes that session's older holds, and an
-explicit human role replacement retires the replaced role's holds. Stop and tool
+explicitly approved role replacement retires the replaced role's holds. Stop and tool
 activity alone do not clear them. Failure attribution and identifiers appear in
-**Technical details**. The cooldown is LLMRelay's own restriction, not a claimed
+**Technical details**. The cooldown is Taskdeck's own restriction, not a claimed
 provider reset time.
 
 The attention inbox also records observations that may need investigation. These
@@ -367,41 +411,64 @@ published plan or candidate from that role resets it; visibility still follows
 the current blocking reason. Matching existing notices are combined, while
 independent permission and recovery reasons remain visible. Older sessions named
 by an open observation are included beyond the usual newest-200 list and can also
-appear in Workspace's past sessions.
+appear in past sessions under **More → Sessions**.
 
-A Codex manager turn sometimes ends without a completion hook for every tool it started. LLMRelay then treats the turn as finished only after the service has checked, for the manager's exact current session, credential, invocation and hooks, that nothing else is pending (permission, keyboard control, uncertain guidance, control, switch, restart, recovery, capture or check) and the process inventory shows the manager idle. A completion hook that arrives late for a tool from that turn counts as bookkeeping; any new work keeps the turn busy. Elapsed time or a quiet terminal is never used. Queued guidance, such as your answer, is delivered only after that boundary, and it counts as submitted only when the manager's own prompt-submit event carries exactly its text.
+A Codex manager turn sometimes ends without a completion hook for every tool it started. Taskdeck then treats the turn as finished only after the service has checked, for the manager's exact current session, credential, invocation and hooks, that nothing else is pending (permission, keyboard control, uncertain guidance, control, switch, restart, recovery, capture or check) and the process inventory shows the manager idle. A completion hook that arrives late for a tool from that turn counts as bookkeeping; any new work keeps the turn busy. Elapsed time or a quiet terminal is never used. Queued guidance, such as your answer, is delivered only after that boundary, and it counts as submitted only when the manager's own prompt-submit event carries exactly its text.
 
-Each task card in Tasks and in Workspace, and the task's header, shows the same next step as the Workspace inbox, for example **Review plan**, **Review request**, **Answer question**, **Open agent output**, **Open agent settings** or **Resolve issue**, and opens the same exact item. When a task has more than one waiting item, the card shows how many more there are and the task header lists each of them with its own button. If an item changed before it could open, nothing is opened or run and the latest state is requested. An item with no current page to open offers **Refresh**.
+### When progress stops
 
-On a Ready task, **Prepare task** creates its workspace and pauses before any
-agent starts. The paused task offers **Open task**; choose **Continue** in its
-controls to start its work. This does not change project pickup; if pickup is
-paused, other tasks stay queued. **Resume project queue** is the separate action that
-lets queued tasks start automatically.
+Open **Overview** for the waiting reason, who can act and the last
+recorded step. Reports, decisions, deliveries, reviews, recovery and phase
+changes count as steps. Terminal output alone does not advance a task.
 
-The task's Overview explains why it is waiting, who it is waiting on (you, LLMRelay, a named agent role or another task), when the wait began and when the last workflow step was recorded. Reports, decisions, deliveries, reviews, recoveries and phase changes count as steps; an agent that is only running, or is producing output without reporting anything, is shown as such and never counts as progress.
+If automatic progress repeatedly fails, review the task or open **More →
+Diagnostics** for service issues. The service records each distinct failure
+once while it retries. The issue clears after the step succeeds.
 
-If one workflow step fails on every try, Workspace shows **Automatic progress is paused**. When the failure belongs to one task, the item names the task and opens it; otherwise **Open service details** opens the Service details page, which lists the recorded failure. The raw error is under **Technical details**. LLMRelay keeps retrying and records each distinct failure once, not on every retry; the item clears by itself when the step succeeds.
+A task’s saved settings and the effective settings of a running session can
+differ. Taskdeck records the task, attempt, role, generation, configuration
+revision and immutable launch settings. Verification belongs to that exact
+scope. A new provider or model never silently changes a live generation.
+Previously recorded replacements require the correct evidence, checkpoint,
+handoff and proof that the old generation stopped. For read-only roles the
+service also checks that no review, permission, delivery, recovery or other
+conflicting work still depends on earlier settings. A spent review stays
+spent and cannot approve a different revision.
 
-Role settings retain requested revisions separately from the effective generation and running session. Codex Implementer shows its backend-owned current `Unverified` validation requirement on both the requested row and edit selection before a capability row exists; historical capability rows keep their recorded status. Each active-session record identifies its task, attempt, role, generation, configuration revision, and immutable launch settings. A task-specific profile requires explicit activation against the current reviewed project configuration and exact capability evidence. Missing replacement evidence leaves the current role active and exposes the runtime-check path. A provider/model switch also requires a complete checkpoint and typed handoff. Once replacement eligibility is established, LLMRelay revokes the old credential before interrupting the old process, verifies process-group quiescence, and only then makes the captured settings revision dispatchable. A later settings edit remains requested for a future invocation and does not alter the captured replacement.
+### Review a plan
 
-The Explorer and the reviewers never write, and each exploration or review starts a new session, so an activated settings change for one of them applies at the next session boundary without a switch. That boundary requires every earlier session of the role to have exited with a verified quiet process group, the task to be at that role's step, and nothing that could still use the old settings: no review of its kind in flight, and no pending switch, permission request, keyboard control, uncertain guidance, control, restart hold, recovery, capture, running check or other writer or reviewer. The service then rechecks the activation, settings revision, adapter, capability evidence and the ready workspace's reviewed policy files, updates the attempt's settings and workspace policy together, and records the change; the next review request and its launch are bound to the new settings revision. Until then the task shows that the new settings are waiting, and no review is launched with the replaced settings. If the new settings need their profile verified again, the task shows **Open agent settings**, which opens that role on the task's **Roles** tab without changing anything. An earlier review that went to replaced settings stays spent and never counts as approval. An activation made for a different project configuration does not apply to an attempt, which keeps the configuration it was reviewed with.
+In **Decisions**, choose **Open full plan** to read the plan. If it changes,
+**Show the current plan** replaces the earlier text. If the decision ends,
+the unchanged plan can remain visible for reference. Reading grants no
+approval. **Request plan changes** sends feedback to the Manager.
+Taskdeck shows any additional paid review before confirmation. The revised
+plan needs an enabled project check and independent review.
 
-The plan and final acceptance panels are human-only. **Open plan** in the Workspace attention item or beside the plan preview shows the complete plan in a larger read-only window above the task. Plan approval and implementation authorization identify the task and explain which whole-plan decision is waiting. **Open approved plan** shows the plan for implementation authorization; **Allow file changes** is unavailable if its request names a different plan than the one displayed. Escape closes only the plan window and returns focus to the control or decision panel that opened it. If the plan changes while open, the earlier text is withdrawn and **Show the current plan** reopens the new one. If the decision ends while the plan itself stays unchanged, the window removes the decision label and explains that the plan is now shown only as context. Reading never approves. Requesting rework records feedback in a new attempt lineage. Plan approval carries only when task scope and the complete role configuration are unchanged.
+**Approve plan** and **Allow file changes** are separate decisions.
+Taskdeck rechecks that the permission request matches the approved plan.
+Requesting rework records feedback in a linked attempt. Approval can carry
+over only when task scope and the complete team configuration are unchanged.
 
-When a plan selects no required verification check, the dashboard warns before plan approval. If that plan reaches Checks with an approved code review, open the task, enter feedback under **Return to planning**, and choose **Request rework**. If the project needs a new check, configure it in Project Setup first. The linked attempt starts from the reviewed files and needs a fresh plan, check selection, reviews, and human approvals.
-
-A terminal review ends the attempt incomplete: an ordinary code or final `needs_rework`, or a closed final-repair recheck. Such an attempt can continue only through an explicit replan (see [Operations](OPERATIONS.md#replan-after-a-terminal-review)). The replan stages a new planning attempt whose workspace starts from the exact rejected candidate. That candidate is only the new attempt's source; it never becomes an accepted snapshot. The new attempt carries no plan, plan approval, checks, conformance or verdicts, and starts with fresh default review allowances. The old attempt's requests, results, allowances, recheck receipt and snapshots stay as recorded. Its workspace is created only after every role generation of the old attempt is terminal, every launched session has exited with proven process-group quiescence, and nothing else still owns it. An exited session does not release a role generation that is still stopping or held for recovery.
+If an earlier plan reached Checks with an approved code review and no
+required check, add a command under **Project settings → Checks** if
+needed. Explain the missing check and choose **Request a new plan…** in
+Decisions. The linked attempt starts from the reviewed files and requires
+a new plan, check selection, reviews and your approval.
 
 ## TRIP verification
 
-Project verification commands belong to the initialized TRIP configuration. A task's reviewed plan selects the applicable checks, their acceptance coverage, relevant inputs, working directories, timeouts, and invalidation rules. There is no second mandatory checklist to configure in LLMRelay. An empty project matrix is allowed during setup, but missing applicable evidence prevents a task from being declared verified.
+TRIP preparation asks you to review at least one project check before
+saving a new team. If an existing project has no commands, add one under
+**Project settings → Checks** before queueing the task. The reviewed plan
+selects the relevant checks, acceptance criteria, inputs, working directories,
+timeouts and invalidation rules. If the plan omits an applicable check,
+ask the Manager to revise it before approving.
 
-The verification view shows inherited commands, the task's selected matrix, approval state, and current or stale evidence. Editing project commands creates a configuration revision. Historical configured suites and receipts remain available as migration inputs; their presence never grants permission to run them under a new plan.
+Open **Decisions → Checks** to inspect commands, selections, permissions and current or stale evidence. Editing project commands creates a configuration revision. Historical configured suites and receipts remain available as migration inputs; their presence never grants permission to run them under a new plan.
 
-A check executes only after its actual command and scope are approved. Its permission controls offer **Allow one check**, **Always approve matching actions**, and **Deny**. A reusable rule is available only when the structured executable and arguments can be represented safely; its preview explains the executable family, argument coverage, and scope. Shell syntax and unsupported wrapper forms require exact approval. Rules can be revoked, and a matching rule never selects a new check or bypasses the reviewed command, current candidate, working directory, or input-freshness requirements.
+A check executes only after its actual command and scope are approved. Choose **Allow one check** or **Deny**. For eligible commands, review **Allow future checks in this project** before choosing **Create project rule**. A reusable rule is available only when the structured executable and arguments can be represented safely; its preview explains the executable family, argument coverage, and scope. Shell syntax and unsupported wrapper forms require exact approval. Rules can be revoked, and a matching rule never selects a new check or bypasses the reviewed command, current candidate, working directory, or input-freshness requirements.
 
-Service-run check grants are separate from native agent grants. An approval made for a sandboxed Codex or Claude action does not authorize LLMRelay to execute that command itself. The service holds the one build slot, checks writer quiescence and the frozen candidate, and records command, inputs, configuration, elapsed time, and result. Unaffected evidence can be reused; changed inputs invalidate the relevant checks. A passing build or review alone cannot satisfy the manager's request-verification gate.
+Service-run check grants are separate from native agent grants. An approval made for a sandboxed Codex or Claude action does not authorize Taskdeck to execute that command itself. The service holds the one build slot, checks writer quiescence and the frozen candidate, and records command, inputs, configuration, elapsed time, and result. Unaffected evidence can be reused; changed inputs invalidate the relevant checks. A passing build or review alone cannot satisfy the manager's request-verification gate.
 
 During implementation, ordinary implementer role context includes the current
 manager's latest `needs_input` repair feedback when it names the same approved
@@ -416,9 +483,11 @@ generation, an unconsumed report, and verified process quiescence. Reports with
 a different plan are rejected; legacy reports without a plan binding retain
 the timestamp freshness check. Publication consumes the exact eligible report.
 
-## Human gates and continuation authority
+<a id="human-gates-and-continuation-authority"></a>
 
-Open a task's **Changes** tab to add or remove dependencies while it is still a
+## Your decisions and continuation authority
+
+Open **Task settings → Dependencies** to add or remove dependencies while it is still a
 draft or Ready and has never started. Removing a dependency means the task can
 proceed without waiting for that task's accepted changes. Dependencies are fixed
 after an attempt starts; archived drafts must be restored before editing them.
@@ -426,22 +495,20 @@ after an attempt starts; archived drafts must be restored before editing them.
 Unused drafts offer **Delete draft** in task details. Review the confirmation
 before deleting; deletion removes the draft and its settings permanently while
 retaining the command audit. If other tasks depend on it, remove those links in
-their Changes tabs first. Drafts with saved verification or scheduling history
+their Dependencies tabs first. Drafts with saved verification or scheduling history
 retain that history and explain why deletion is unavailable; use **Archive**
 when available to hide them without deleting history.
 
 Plan approval and implementation authorization are separate decisions. After
-approving a plan, use **Authorize implementation of this exact plan** when
+approving a plan, use **Allow file changes** when
 shown; generic Continue cannot grant that authorization. The request binds the
 current task version and approved plan identity.
 
-An active attempt requiring workflow migration exposes **Migrate this active
-attempt to the current workflow** after its current configuration and quiescence
+An active attempt requiring workflow migration exposes **Move to current workflow** after its current configuration and quiescence
 checks. A second rescue-Explorer call exposes its own bounded authorization
 with a required justification. Neither action can be replaced by generic Retry.
 
-Resume preserves the exact native conversation. **Start fresh accounted
-session** creates new work only under the current role-specific authority:
+Resume preserves the exact native conversation. **Start a fresh session** creates new work only under the current role-specific authority:
 manager/implementer dispatch, an activated Explorer decision, or a current review
 request with remaining allowance. A final verifier always starts fresh.
 Ambiguous or observed review delivery remains spent; a replacement cannot reset
@@ -455,8 +522,7 @@ evidence and no longer blocks current controls; direct requests against the old
 authority still reject.
 
 Imported `in_progress` or `implemented` tasks without managed attempt history
-retain their original metadata but enter backlog with input required. **Start a
-fresh managed attempt** normalizes eligible older imports before normal Ready
+retain their original metadata but enter backlog with input required. **Prepare imported task** normalizes eligible older imports before normal Ready
 admission. It does not fabricate a completed plan, workspace, review or acceptance.
 
 A changed provider compatibility contract invalidates the affected evidence.
@@ -467,23 +533,27 @@ contract candidate alone is not a qualified role profile.
 
 ## Recipes and reusable project profiles
 
-Select a project, then open **Task templates** and choose its workflow. For TRIP,
-save a profile set containing the six role configurations, then a recipe with
-task content, acceptance criteria, priority, an exact profile revision and
-required checks. For Single agent, select the execution
-configuration, writer profile and required checks. Saved configurations are not capability
-proofs; ordinary task-specific activation and Ready admission still apply. Templates
-are literal editable text, with no executable substitution language.
+Choose **More → Automation → Recipes → New recipe**. Enter the task text,
+acceptance criteria and priority. A recipe saves literal text, with no
+executable substitutions.
 
-**Create draft** creates an ordinary backlog task and opens its detail view. Inspect
-and edit it before making it Ready. Its provenance retains the exact recipe/profile
-revision. TRIP recipe checks constrain the Manager's later selection without
-impersonating that selection. Single agent recipes pin the definition, execution
-configuration, primary and reviewer profile revisions and selected check IDs;
-they copy no check authorization or acceptance authority. Revisions of recipes and profile sets
-do not silently change existing tasks or schedules.
+- For **TRIP**, choose the current project team, a saved preset or a team
+  already saved for recipes. If needed, confirm saving a copy in this
+  project. Saving starts no agents. Choose which checks the Manager must
+  include in the plan.
+- For **Single agent**, choose a checked agent, the matching project
+  settings and any required checks. If a pairing is missing, first prepare
+  a Single agent task with those choices in a separate workspace.
 
-Schedules create drafts only; they never start agents or authorize checks.
+**Create draft** opens an ordinary draft for review. It retains the exact
+recipe, team or agent settings and checks. Later edits leave that draft and
+existing schedules unchanged. Queueing still requires current access.
+Recipes never grant command permission or result acceptance.
+
+**Schedules** shows the next two scheduled times in your local zone.
+Daily schedules repeat every 24 hours and weekly schedules every seven days.
+The local hour can change when daylight saving time begins or ends.
+Schedules create drafts only. They never start agents or authorize checks.
 Former automatic execution schedules remain paused with revoked authority and
 historical mode/grant references. They are not converted into active draft
 schedules. Create a new supported recipe/schedule when needed. See
@@ -492,39 +562,44 @@ and recovery behavior. Comparison evidence retains historical recipe revisions,
 occurrences and grants through recorded attempt lineage; held or missed
 occurrences do not create fictional runs or usage.
 
-If project reactivation supersedes a recipe's configuration pin, re-save its profile
-set and recipe using the active configuration and explicitly select current checks.
+If the project settings change, edit the recipe. Choose a current team
+and review the checks before saving it again.
 Copy any needed draft edits, archive the stale draft, and create a new draft. An
 archived recipe can be replaced by a new recipe. Never-started backlog drafts may be
 archived from task detail and listed in History. Restore
 returns them to backlog; it does not repair stale pins or make them Ready.
 
-A plan/code reviewer stopped before a native session identity was recorded cannot be exact-resumed. A resume inspection can record current prepared runtime identity without reserving or launching a provider. Once the stopped session, unchanged profile, current frozen review, supported runtime proof, and remaining review allowance all match, the dashboard offers an explicit fresh accounted replacement. Missing proof or an existing native identity does not use this startup-replacement route. The original delivered call remains spent; final verification and other roles are excluded. A later inspection may append the missing runtime observation to rejection history without rewriting the original rejection.
+A plan/code reviewer stopped before a native session identity was recorded cannot be exact-resumed. A resume inspection can record current prepared runtime identity without reserving or launching a provider. Once the stopped session, unchanged profile, current frozen review, supported runtime proof, and remaining review allowance all match, Taskdeck offers an explicit fresh accounted replacement. Missing proof or an existing native identity does not use this startup-replacement route. The original delivered call remains spent; final verification and other roles are excluded. A later inspection may append the missing runtime observation to rejection history without rewriting the original rejection.
 
 ## Accepted turns, superseded reports and permission waits
 
 A trusted accepted resumed turn can supersede its own prior unconsumed blocked or needs-input report only under exact session, generation, configuration, epoch and invocation fences. Supersession preserves the report and correlated audit; it does not fabricate workflow consumption. Releasing a matching resume-failed hold, advancing the task version and retiring invalidated transition proposals occur in one transaction. Independent committed controls and still-current blockers remain binding. Merely starting a process or sending input cannot perform this reconciliation.
 
-Permission decisions, response delivery, native resolution, role report submission, verification and human acceptance remain separate. A native notification or failed turn does not consume a review call or imply a role verdict. See [operations](OPERATIONS.md#permission-notices-and-appearance) and the [signal matrix](PERMISSION_SIGNAL_MATRIX.md).
+Permission decisions, response delivery, native resolution, role report submission, verification and your acceptance remain separate. A native notification or failed turn does not consume a review call or imply a role verdict. See [operations](OPERATIONS.md#permission-notices-and-appearance) and the [signal matrix](PERMISSION_SIGNAL_MATRIX.md).
 
 ## Workflow and provider comparisons
 
-In **History → Observed usage and comparisons**, choose task or run outcomes,
+In **More → History → Usage and comparisons**, the dates include the entire
+first and last day in the time zone shown. Totals cover all tasks in the
+selected project. A task filter narrows visible matches on each page of
+search or evidence. Check additional pages if needed.
+
+Choose task or run outcomes,
 apply filters, and inspect the evidence behind a group or metric. Task/run
 creation dates define separate UTC cohorts; the retained session-usage view has
 its own cohort. Exact workflow/provider/model filters match one contributing run
 and execution together. A selected task still retains its full mixed or
 incomplete attribution, including earlier attempts and archived tasks.
 
-Human acceptance, provider verdicts, repair authorizations, proven repair starts
+Your acceptance, provider verdicts, repair authorizations, proven repair starts
 and infrastructure recovery are separate facts. Selected checks use each run's
 recorded matrix, with accepted Single agent receipts pinned to acceptance.
 Earlier reruns remain inspectable without increasing the selected denominator.
 Missing evidence stays unavailable; these observations do not rank providers or
 grant execution, approval or acceptance authority.
 
-The evidence panel opens exact historical attempts. **Open task (current context)**
-opens the current task separately. Editing filters does not relabel applied
+Choose **Inspect evidence** for historical attempts. **Open task** opens
+the current task separately. Editing filters does not relabel applied
 results. If saved state changes, choose **Apply again** before further evidence
 reads or pagination. See [comparison scope and limits](OPERATIONS.md#workflow-and-provider-comparisons).
 
@@ -533,14 +608,13 @@ reads or pagination. See [comparison scope and limits](OPERATIONS.md#workflow-an
 Codex usage is presentation-only evidence from uniquely attributed admitted-version
 response records. Counts belong to the accepted managed turn and original
 invocation; replay does not reassign them. Session and task totals remain partial
-observations, independently of the dashboard's bounded session list. Missing,
+observations, independently of Taskdeck's bounded session list. Missing,
 conflicting or unsafe evidence is unavailable, never a fabricated zero.
 
 The existing cycle observes usage without spending a workflow action. Usage
 success or failure cannot grant execution, approval, model-selection or readiness
 authority, or create/release a provider hold. Native delivery and provider accuracy
 remain separate acceptance boundaries. See [operation](OPERATIONS.md#codex-observed-usage).
-
 
 ### Explicit provider-error recovery
 
@@ -555,21 +629,57 @@ for unsupported signals and reconnect behavior.
 
 ## Conversations and source-linked tasks
 
-Choose a project and open **Conversations**. Select an admitted profile, or choose a saved execution configuration and explicitly Save profile, Prepare, Run probe, inspect the evidence, then Activate. A probe starts a provider; navigation and profile selection do not. Recorded admission is revalidated at execution. The experimental model and policy scope remains described in [Security](SECURITY.md#experimental-structured-conversations).
+Choose a project and open **More → Conversations → New conversation**.
+Conversations use a separate read-only Codex profile. Sign in through Codex.
+If there is no active profile, open **Profile setup**. Choose saved project
+settings, then **Save conversation profile…**, **Prepare this profile…**
+and **Review and test profile…**. The test starts a provider and can use
+quota. Inspect its evidence before choosing **Activate reviewed evidence…**.
+If project settings are missing, prepare a Single agent task first.
+See [conversation permissions](SECURITY.md#experimental-structured-conversations).
 
-Send a first message, follow up while idle, steer the active turn, or use **Interrupt turn**. **Disconnect idle session** releases capacity only after confirmed process exit; **Resume conversation** requires a valid binding and admission. Recovery items in Attention open the exact conversation. Denied native requests remain history, without an Allow action. Textual questions can be answered in a follow-up. History is a bounded recorded projection, not a full native transcript.
+Send a first message, follow up while idle, steer the active turn, or use **Interrupt turn**. **Disconnect idle session** releases capacity only after confirmed process exit; **Resume conversation** requires a valid binding and admission. Recovery items under **All projects → Needs you** open the affected conversation. Denied native requests remain history, without an Allow action. Textual questions can be answered in a follow-up. History is a bounded recorded projection, not a full native transcript.
 
-Select up to 16 eligible recorded messages and 24 KiB of text, then choose **Create task from conversation**. Review the title, description, criteria and Single agent or TRIP selection in the existing task form. An empty selection saves the conversation link without excerpts. Promoted TRIP tasks use project role defaults. Save creates a draft and opens the returned task; **Queue task** is a separate explicit action with the normal setup checks. Capacity can delay an admitted Ready task; disconnecting a conversation may let queued work start when pickup is enabled.
+Under **Create task from conversation**, choose up to 16 recorded messages
+and 24 KiB of text. An empty selection saves the conversation link without
+excerpts. Choose **Review in Tasks…**, review the task and choose its
+workflow. Promoted TRIP tasks use project role defaults. The saved draft
+still needs preparation and queueing. Disconnecting an idle conversation
+can free capacity for eligible queued tasks.
 
-The task’s Conversation source section shows the frozen excerpts, coverage and attribution, and links to the source conversation. The server validates selection identities and hashes and stores the bundle atomically with the task. Both workflow contexts receive the same bundle as untrusted reference material. Editing task text does not alter its evidence. Unknown create outcomes retain the original request for exact reconciliation.
+The task’s Conversation source section shows the frozen excerpts, coverage and attribution, and links to the source conversation. The server validates selection identities and hashes and stores the bundle atomically with the task. Both workflows treat excerpts as untrusted reference material. The fresh Final Verifier excludes them. Editing task text does not alter its evidence. Unknown create outcomes retain the original request for exact reconciliation.
+
+## Project ledger
+
+Select a project and open **Project ledger**, or choose **Context** on a
+task. Search earlier reports, checks, decisions and approved notes. Choose
+**Open task** to inspect the source, **Add correction** to preserve an
+amendment or **Use in new task** to cite an entry. Confirm older findings
+against the current files.
+
+TRIP and Single agent receive recent and cited excerpts. Ordinary TRIP
+agents can request more entries. The fresh Final Verifier receives neither
+ledger history nor approved notes or conversation excerpts. Put requirements
+in the task or approved plan. Taskdeck does not import private CLI histories
+into this ledger. See [shared project history](TASKDECK_LEDGER_DELIVERY.md#shared-project-history).
 
 ## Project knowledge with explicit provenance
 
-Knowledge is scoped to a project. Create a direct note or choose **Save as knowledge** on a supported report, finding, historical source or confirmed conversation message. Write the statement and save a draft, then approve the named revision explicitly. Direct notes are labeled user assertions. Source references identify the original record or committed file; opening an unavailable source never substitutes a newer record.
+Open **More → Automation → Project knowledge** to create a project note.
+In a conversation, **Save as knowledge** can draft a note from a confirmed
+message. Save a draft and choose **Approve this version** to make it
+available for selection. A direct note records your assertion. A source
+reference points to the original record or committed file. If that source
+is unavailable, the service never substitutes a newer one.
 
 Editing creates an immutable draft revision while the current approval remains effective. Replacement approval names the previous approved revision. Archive excludes the entry from future selection and retains its history. Revalidation records a new scoped source observation; it neither changes the statement nor approves it.
 
-For tasks, save the draft, select exact approved revisions, preview and confirm the attachment, then use the existing Queue task action. A failed attachment leaves the draft available for correction. Attempt admission freezes the selected block atomically with the attempt. Rework inherits exact selectors; changed or unavailable evidence can hold continuation. Task detail offers **Save next-run knowledge only** and **Save and continue rework** with current parent/result/version checks. Automatic review settlement remains recorded while a knowledge hold prevents child creation or allowance consumption. Material knowledge changes invalidate TRIP plan-approval carry; freshness-only acknowledgement can preserve otherwise eligible carry.
+For a project draft, open **More → Automation → Task notes**, select the
+approved revisions and preview the attachment. Choose **Save task notes…**.
+Return to the task to **Prepare and queue**. **Decisions → Task notes**
+stores comments separately from these attachments.
+
+A failed attachment leaves the draft available for correction. Attempt admission freezes the selected block atomically with the attempt. Rework inherits exact selectors; changed or unavailable evidence can hold continuation. For rework, Automation offers **Save notes for next run** and **Save and continue rework** with current parent/result/version checks. Automatic review settlement remains recorded while a knowledge hold prevents child creation or allowance consumption. Material knowledge changes invalidate TRIP plan-approval carry; freshness-only acknowledgement can preserve otherwise eligible carry.
 
 Conversation Start, Submit and Steer each require their own explicit selection and preview. Confirmation binds the original operation and input. Resume alone adds no knowledge. The displayed user message stays separate from its attachment; an uncertain operation retains its original identity and is not automatically resent.
 

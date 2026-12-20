@@ -366,7 +366,8 @@ pub fn is_ancestor(repository: &RepositoryInfo, ancestor: &str, descendant: &str
 pub fn tree_entry(repository: &RepositoryInfo, commit: &str, path: &str) -> Result<Option<String>> {
     validate_git_ref(commit)?;
     validate_git_path(Path::new(path))?;
-    let output = workspace_git_command(&repository.root)?
+    let output = read_only_git_command(&repository.root)?
+        .env("GIT_LITERAL_PATHSPECS", "1")
         .args(["ls-tree", commit, "--", path])
         .output()?;
     if !output.status.success() {
@@ -478,7 +479,7 @@ fn read_committed_files(
     }
     read_git_batch(
         root,
-        workspace_git_command(root)?,
+        read_only_git_command(root)?,
         paths.iter().map(|path| format!("{revision}:{path}")),
         max_output_bytes,
         None,

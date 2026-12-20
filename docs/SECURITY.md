@@ -2,45 +2,55 @@
 
 [Back to README](../README.md)
 
-This guide describes the implemented native CLI permission boundaries. Setup and ordinary runtime proof remain separate; see [project setup](PROJECT_SETUP.md).
+Taskdeck checks the selected agents and their access for the task. A local
+sign-in check alone cannot confirm either. See [preparing a task](PROJECT_SETUP.md).
 
 ## Local drafts on this Mac
 
-Unfinished ticket, setup and check-suite forms can contain private project
-text. The Mac app saves them in a private folder under
+Task drafts and older saved forms can contain private project text. The Mac app saves them in a private folder under
 `~/Library/Application Support/LLMRelayMenu/<instance key>/forms.json`.
 This file is separate from the service database and saved requests. Local
 drafts use file permissions for protection. Keep credentials out of these
 forms. Saving a form grants no permission and starts no agent.
 
 A confirmed save removes the matching local draft. If the service response
-is missing, check the request status before creating another ticket.
+is missing, check the request status before creating another task.
 Switching to an empty workspace leaves the original drafts in place.
 
 ## What you are allowing
 
-LLMRelay supervises coding tools that run on your own machine. To do that, it
+Taskdeck supervises coding tools that run on your own machine. To do that, it
 needs access to the selected repository, separate working copies for tasks,
 its saved task records, and the agent processes it starts. This lets it show
-progress, save results and stop or resume work. It is not just a chat window.
+progress, save results and stop or resume work.
 
 | Decision | What it allows |
 | --- | --- |
-| Trust a folder in Codex or Claude | Lets that provider use the folder under its own trust rules. Review any hook prompts too. |
+| Save a team preset | Saves provider, model and effort choices on this Mac. You still choose a team and work location for each TRIP task. |
+| Trust a folder in a provider CLI | Lets that provider use the folder under its own trust rules. Review any hook prompts too. |
+| Take keyboard | Gives you control of one live terminal. Choose **Return control** when finished. |
 | Approve a command | Allows the displayed action within its stated scope. A reusable rule covers matching actions. |
 | Approve a TRIP plan | Accepts the proposed approach. Implementation authorization is a separate step. |
-| Allow work in the Main checkout | Lets the selected writer work in your actual checkout, subject to protected paths. |
-| Accept a result | Records that the delivered work meets your task. It does not merge or publish it. |
+| Allow work in the original folder | Lets the selected writer work in your actual checkout, subject to protected paths. |
+| Accept a result | Records your decision. Edits in the original folder are already in place. |
+| Apply to project | Copies an eligible, accepted result from a separate workspace into the original folder after confirmation. No commit or push is made. |
 
 Use only repositories and commands you are comfortable giving a coding agent.
 The app does not require blanket administrator access. Approval for one project
 is not permission for unrelated folders or the app's private controls. Provider
 account or organization restrictions still apply.
 
-Setup checks confirm that a particular configuration can perform its required
-work and report back. They are not a guarantee that every possible forbidden
-action is blocked. The dashboard is local; Codex and Claude still send requests
-to their providers under your account's terms.
+Taskdeck runs locally. Each CLI can send project information to its provider
+under your account's terms. Sign in through the provider's own CLI. When
+Taskdeck prepares a task, the checks cover the selected configuration and
+its ability to work and report back. They cannot prove that every forbidden
+action is blocked.
+
+The [project ledger](TASKDECK_LEDGER_DELIVERY.md#shared-project-history)
+shares selected reports, checks, decisions and approved notes within one
+project. Keep sensitive data out of reports. This feature does not read
+private provider histories or terminal captures. The Final Verifier receives
+no ledger excerpts.
 
 The rest of this guide is technical reference for exact restrictions, supported
 versions and recovery decisions.
@@ -52,7 +62,7 @@ unmodified Antigravity runtime through supported interfaces, including ACP,
 headless CLI delegation and custom MCP tools. This covers the intended design
 for a Single agent task or any of the six TRIP roles. Each user signs in with
 their own CLI. AGY runs the delegated task and chooses its tool actions.
-LLMRelay can coordinate roles, request human approvals and collect their reports.
+Taskdeck coordinates roles, asks for approval and collects their reports.
 Using personal credentials outside AGY, modifying or bypassing its runtime,
 using it as a raw inference backend, and pooling or reselling entitlements
 across users are prohibited. [Antigravity terms, §6](https://antigravity.google/terms/)
@@ -67,12 +77,15 @@ a third-party main model also brings that model's terms into scope.
 
 AGY loads user-installed hooks in interactive sessions. The reader and writer checks used the existing hooks and normal CLI account. Global hook removal is not a prerequisite.
 
-The current app offers a prompt-free installation and sign-in check. See the
+**Providers → Overview** checks the installed CLI and, where supported,
+sign-in and quota. Support depends on the installed version and the requested
+role. The interactive Manager has [additional requirements](TASKDECK_MANAGER.md).
+See the
 [macOS role qualification results](provider-qualification-20261011.md#december-5-2026-antigravity-workflow-roles)
 for the execution restrictions.
 
 History search, exact historical source reads and usage comparisons require an
-authenticated browser and the `history_insights_v1` feature declaration. Every
+authenticated native client and the `history_insights_v1` feature declaration. Every
 read preserves the ordinary-project visibility boundary. Historical sources use
 exact persisted ownership and a closed public-field allowlist; report metadata
 outside the text-valued plan is excluded. These endpoints do not execute work,
@@ -82,7 +95,7 @@ for the display and pagination limits.
 ## Native companion authority
 
 The macOS app invokes its bundled CLI with fixed arguments and
-an explicit canonical instance directory. Workspace reads, desktop attention, browser opening
+an explicit canonical instance directory. Workspace reads, desktop attention
 and cmux pairing require the `native_companion_v1` control capability and a
 same-user human peer whose retained macOS audit-token generation is revalidated
 at dispatch. Managed agent processes and their descendants cannot use that
@@ -119,14 +132,7 @@ conversation reconciliation records its own ID alongside the original request.
 When the service confirms safe separation, the app can retain the original
 request and receipt in a private `retained-<id>.json` file in the same folder.
 
-Browser opening issues a single-use, 60-second pending credential and, on macOS,
-hands the URL to Launch Services in-process (`LSOpenCFURLRef`) without putting
-the bootstrap secret on the command line or in a temporary file. A new pending
-credential preserves existing browser sessions.
-
-The background service does not print credentials, and the browser immediately
-removes sign-in and navigation metadata from the fragment, including failed
-exchanges.
+The Mac app uses native service requests. The service exposes no TCP listener, page renderer, bootstrap token or browser sign-in endpoint.
 Notification activation revalidates the immutable episode against current
 service state and the saved target fingerprint. It grants navigation only.
 
@@ -147,7 +153,7 @@ credential and human-control restrictions remain enforced by their existing
 provider/app paths; a passing functional check is not evidence that every forbidden
 operation was attempted and denied. No artificial denied operation is required.
 
-LLMRelay needs local access to its state, the selected repository, its worktrees,
+Taskdeck needs local access to its state, the selected repository, its worktrees,
 provider executables, and managed child processes to supervise the CLI workflow,
 record results and reconcile stop/resume. Main checkout consent permits the
 selected writer to work in that checkout subject to protected paths. It does not
@@ -167,31 +173,7 @@ otherwise unchanged ordinary resume binding.
 
 ## Recovery and decision authority
 
-Each service data directory uses its own browser-session cookie name, derived
-from its canonical instance path, paired with a 32-byte per-session API token
-returned by `POST /api/bootstrap` and sent via `X-LLMRelay-Session` (plus a
-companion non-HttpOnly `llmrelay_sid_*` cookie holding only an opaque pair tag,
-never a secret or credential, so same-origin tabs always match the browser's
-active `HttpOnly` cookie with its paired token). Because browser cookies do not
-distinguish loopback ports, operational `/api/*`, `/api/protocol`, and
-`/api/health` routes require the exact issued `(cookie, X-LLMRelay-Session)`
-pair rather than cookie-only authentication; the frontend stores the paired
-record atomically in origin-scoped `localStorage` and leaves it untouched on
-`401` so a delayed refusal in one tab cannot erase a fresh sign-in in another
-tab. Host and exact `(scheme, host, port)` Origin validation,
-duplicate/non-UTF-8 header rejection, `HttpOnly`, `SameSite=Strict`,
-cookie-path restrictions, and `Cache-Control: no-store` /
-`X-Content-Type-Options: nosniff` / `Referrer-Policy: no-referrer` API headers
-remain required.
-
-Dashboard state waits use the same paired browser session, Host and Origin
-checks as ordinary state reads. Their service-identity/revision cursor is presentation
-metadata, not approval or execution authority. Responses use the existing
-redacted state projection. Waits are capped at 64; backing database reads retain
-their capacity slot after cancellation until the read finishes. Shutdown closes
-wait responses with a retryable failure rather than granting continued authority.
-Every mutation still validates its own exact identity and revision independently
-of the dashboard's snapshot or attention navigation.
+Taskdeck sends each desktop request to the instance identified by the selected data directory. The service checks the local peer identity, boot identity, permitted request path, protocol features and operation-specific conditions before executing it. Opening a card, reading a report or viewing the ledger grants no additional authority.
 
 Decision explanations and restart previews convey no launch or recovery authority.
 Recovery mutations require the exact displayed record and matching task, attempt,
@@ -212,7 +194,10 @@ authority, including when no process is attached to the current service boot.
 
 ## Supported Codex installation
 
-The v1 Codex path additionally requires exact `codex-cli 0.162.1`, the ordinary native CLI signed in through file-backed personal ChatGPT Free/Plus/Pro credentials, no parent `CODEX_HOME`, no cloud-config bundle cache beneath `~/.codex`, and no `/etc/codex/managed_config.toml` or `/etc/codex/requirements.toml`. On macOS the native managed preferences `config_toml_base64` and `requirements_toml_base64` under `com.openai.codex` must also be absent. LLMRelay reports an actionable preflight error for an unsupported form; it does not modify provider configuration, credentials, organization policy, or native approvals to make the check pass.
+For a new interactive Manager, see the [structured Codex requirements](TASKDECK_MANAGER.md).
+The restrictions below describe the legacy v1 path.
+
+The v1 Codex path additionally requires exact `codex-cli 0.162.1`, the ordinary native CLI signed in through file-backed personal ChatGPT Free/Plus/Pro credentials, no parent `CODEX_HOME`, no cloud-config bundle cache beneath `~/.codex`, and no `/etc/codex/managed_config.toml` or `/etc/codex/requirements.toml`. On macOS the native managed preferences `config_toml_base64` and `requirements_toml_base64` under `com.openai.codex` must also be absent. Taskdeck reports an actionable preflight error for an unsupported form; it does not modify provider configuration, credentials, organization policy, or native approvals to make the check pass.
 
 Codex implementer sessions restrict the inherited system temporary-directory
 grants to read-only access. The assigned worktree remains writable, including
@@ -240,7 +225,7 @@ support the same v5 writer restrictions. Each version has a separate
 six-role TRIP contract on macOS. Managed launches use the CLI's default permission mode, a restricted tool
 list, the native sandbox, the worktree path check and the plugin and MCP
 restrictions described above. The five read-only roles deny workspace writes.
-The Implementer can write inside the task worktree. LLMRelay requires separate
+The Implementer can write inside the task worktree. Taskdeck requires separate
 runtime evidence for each role. For both versions, [automatic guidance](WORKFLOWS.md)
 requires the exact retained Manager contract from the embedded TRIP pack.
 
@@ -260,12 +245,12 @@ review and fresh and resumed native qualification.
 Other versions require a reviewed compatibility update. Matching the bundle
 makes a profile eligible for verification; it does
 not mark the profile Supported or reuse evidence from another executable,
-model, effort, role, or policy. Run the selected profile's setup and runtime
-verification before assigning it work. Claude's `default` permission mode is
-displayed as Manual for managed role sessions. Implementers retain human
-permission ownership. For a read-only Claude role, the Approval inbox permits
-**Approve once** only for one direct `role report`, `role context --index`, or
-`role context --page <cursor>` invocation of that session's configured LLMRelay
+model, effort, role, or policy. Open the draft's **Task settings** and choose
+**Prepare and queue** to review the required checks. Claude's `default` permission mode is
+displayed as Manual for managed role sessions. You decide whether to grant
+permission for an Implementer’s requests. For a read-only Claude role, you can choose
+**Allow once** only for one direct `role report`, `role context --index`, or
+`role context --page <cursor>` invocation of that session's configured `llmrelay`
 executable. An ordinary Claude 2.1.347 or 2.1.351 Manager can also request one-time
 approval for `role select-checks --json` during planning and
 `role submit-conformance --json` during checks. The latter must name the
@@ -281,7 +266,7 @@ matched or prompted. Observation print sessions retain `dontAsk` with tools deni
 
 Managed Claude sessions require the native sandbox, fail closed when it is
 unavailable, disable unsandboxed command bypass, and allow only the canonical
-LLMRelay `role.sock` Unix socket. Read-only launches sandbox-deny writes to the
+Taskdeck `role.sock` Unix socket. Read-only launches sandbox-deny writes to the
 workspace and protected roots, retain native mutation-tool and protected-read
 denials, and grant only their existing role commands. When the hook bridge runs,
 it denies other permission requests from these roles. If the hook
@@ -304,38 +289,40 @@ the same macOS user.
 
 ## Action permissions
 
-cmux supplies the agent's terminal; LLMRelay still owns workflow approvals.
+Use **Watch** to interact with a supported session. Taskdeck keeps workflow
+approvals separate from anything typed in the terminal. An external cmux
+attachment is optional.
 
 | Request | Where to respond |
 | --- | --- |
-| Native CLI folder or hook trust, or an interactive question | The session's cmux terminal, while you own keyboard control |
-| Supported native command/tool permission request | LLMRelay's Approval inbox |
-| Plan approval, implementation authorization, setup/install approval, or final acceptance | The corresponding LLMRelay dashboard action |
+| Native CLI folder or hook trust, or an interactive question | The exact session in **Watch** after **Take keyboard** |
+| Supported native command/tool permission request | **Review permission** when offered, or **More → Sessions → Approvals** |
+| Plan approval, implementation authorization, team checks, or final acceptance | The corresponding Taskdeck action |
 
-Typing an answer in a terminal does not approve an inbox request or a workflow
-gate. Taking keyboard control is also separate from granting an agent permission
-to run a command. Native Codex approvals already in effect can still apply as
-described below; opening cmux does not give the agent unrestricted access.
+Check the session and folder before typing. Choose **Return control** when
+finished. A terminal answer does not decide a request in **Approvals** or
+approve a workflow step. Native Codex approvals already in effect can still
+apply as described below. Opening cmux grants no additional access.
 
 Agents should issue direct executable commands and use supported output capture instead of adding shell wrappers or redirection solely to save logs. This keeps eligible actions matchable against existing human-approved rules. Only the service and provider determine whether an approval applies; an agent cannot declare its own permission. A pending request holds the affected action, while independent eligible work may continue within repository locks, lane ownership, provider capacity, and the single build slot. A waiting process still occupies its actual resources; permission waits do not authorize bypassing those limits.
 
-The Approval inbox identifies the project, task, role, native session, requested action, available access details, age, and status. **Approve once** applies to that single native request. **Always approve matching actions** opens a scope preview without submitting or saving anything. When the backend supplies a valid Project preview, **Project** is the recommended default and covers current and later verified engine-owned worktrees of that registered project; **Session** remains selectable for the exact native role session and worktree and is the fallback when only that preview is available. The human must explicitly confirm before LLMRelay creates a reusable rule. **Deny** remains available, and no suggestion grants blanket agent access. Any provider- or app-originated permission suggestion must preserve these same human choices; this policy does not introduce an app integration.
+The **Approvals** tab identifies the project, task, role, native session, requested action, available access details, age, and status. **Allow once** applies to that single native request. **Allow future commands** opens a scope preview without submitting or saving anything. When the backend supplies a valid Project preview, **Project** is the recommended default and covers current and later verified engine-owned worktrees of that registered project; **Session** remains selectable for the exact native role session and worktree and is the fallback when only that preview is available. Taskdeck asks for your confirmation before creating a reusable rule. **Deny** remains available, and no suggestion grants blanket agent access. Any provider- or app-originated permission suggestion must preserve these same choices.
 
 A reusable command-family rule identifies one stable, verified absolute or project-relative executable and covers all current and future arguments. Changed filenames, counts, flags, targets, and configuration values therefore do not require tiny new grants when the same executable family remains faithful. The preview shows the executable family, all-arguments coverage, provider and role, complete validated configuration binding, and either the registered Project boundary or exact Session worktree/native identity. The same generic matcher remains in place for every provider; there are no command-specific families. Compounds, redirects, substitutions, shell or interpreter wrappers, different executables, unsafe paths, and ambiguous input cannot inherit a reusable rule. A completely represented action outside the matcher may still receive exact one-time human review. Bare PATH names and shell builtins whose executable identity cannot be verified remain exact-once, deny, or faithful native-fallback decisions; denial never triggers automatic rewriting or rerouting. Saved rules remain bound to the complete validated configuration disclosed in the preview.
 
 The scope dialog also accepts a sample command for a read-only coverage preview. The service checks the recorded request revision, current session and worktree, executable family, and selected lifetime, and explains eligible, ineligible, or unavailable results. Saved-rule diagnostics describe current matching conditions separately from the request’s recorded decision. Previewing never runs the command, creates an approval, consumes a rule use, or changes the request. A compatible executable family does not override an exact denial. Service-owned check explanations keep family compatibility separate from effective authorization, candidate freshness, and selection state. Native provider approvals remain outside this preview’s authority.
 
-Inspect saved rules in **Reusable permission rules** and choose **Revoke** to stop their future matching decisions. Revocation cannot undo an already dispatched command and does not revoke native Codex approvals. Requests are bound to the current role generation, native session, and live hook connection; stale or restarted requests cannot replay an allow. Workspace writers can receive action grants. Read-only Claude roles can receive only the exact one-time command permissions described above. Their workflow authority remains read-only, with the hook-unavailable native-prompt residual and sandbox limits stated above. For Codex, every role uses a strict named profile that denies the exact canonical sibling `control.sock` and sets `network.enabled=true` only so Codex retains an enforcing limited proxy. The complete proxy override has no allowed domains, allows only the exact canonical `role.sock`, and explicitly disables local binding, upstream proxies, SOCKS5 and SOCKS5 UDP, credential brokerage, non-loopback proxy exposure, and arbitrary Unix sockets. `features.exec_permission_approvals` and `features.request_permissions_tool` are pinned off, so the under-development additive-permission path is not admitted. An approval or inherited native allow can skip an inbox interaction, but it cannot discard the local-command sandbox; arbitrary approved writes outside the Implementer worktree are not supported.
+Inspect **Saved rules** in **Approvals** and choose **Revoke rule** to stop their future matching decisions. Revocation cannot undo an already dispatched command and does not revoke native Codex approvals. Requests are bound to the current role generation, native session, and live hook connection; stale or restarted requests cannot replay an allow. Workspace writers can receive action grants. Read-only Claude roles can receive only the exact one-time command permissions described above. Their workflow authority remains read-only, with the hook-unavailable native-prompt residual and sandbox limits stated above. For Codex, every role uses a strict named profile that denies the exact canonical sibling `control.sock` and sets `network.enabled=true` only so Codex retains an enforcing limited proxy. The complete proxy override has no allowed domains, allows only the exact canonical `role.sock`, and explicitly disables local binding, upstream proxies, SOCKS5 and SOCKS5 UDP, credential brokerage, non-loopback proxy exposure, and arbitrary Unix sockets. `features.exec_permission_approvals` and `features.request_permissions_tool` are pinned off, so the under-development additive-permission path is not admitted. An approval or inherited native allow can skip an inbox interaction, but it cannot discard the local-command sandbox; arbitrary approved writes outside the Implementer worktree are not supported.
 
-Codex Implementer is currently **eligible and validation-required**, not fixed Unsupported. LLMRelay pins `--strict-config`, `--ask-for-approval on-request`, `approvals_reviewer="user"`, the denied-read floor, the complete restricted-proxy configuration with an empty domain allowlist and one identity-bound role socket, and both additive-permission features false. Native approvals are honored; only new requests Codex actually emits can reach the inbox. Under the legacy diagnostic contract, a `Supported` proof additionally requires an actual completed decision whose response was delivered for the exact session and generation, alongside the existing worktree-write, protected-path-denial, native-history, quiescence, provenance, and typed-checkpoint contracts. Those legacy observations do not qualify functional-v2. New functional proof requires the permitted write, authenticated report, native continuity and correlated evidence described above; it does not require an artificial denial or a permission request that the provider never emits. For actual permission delivery, pending, reserved, unknown, stale, or other-generation requests do not count. The app neither claims that every action produces an inbox request nor introduces an API-key fallback.
+The legacy Codex Implementer requires validation. This adapter pins `--strict-config`, `--ask-for-approval on-request`, `approvals_reviewer="user"`, the denied-read floor, the complete restricted-proxy configuration with an empty domain allowlist and one identity-bound role socket, and both additive-permission features false. Native approvals are honored; only new requests Codex actually emits can reach **Approvals**. Under the legacy diagnostic contract, a `Supported` proof additionally requires an actual completed decision whose response was delivered for the exact session and generation, alongside the existing worktree-write, protected-path-denial, native-history, quiescence, provenance, and typed-checkpoint contracts. Those legacy observations do not qualify functional-v2. New functional proof requires the permitted write, authenticated report, native continuity and correlated evidence described above; it does not require an artificial denial or a permission request that the provider never emits. For actual permission delivery, pending, reserved, unknown, stale, or other-generation requests do not count. The app neither claims that every action produces a permission request nor introduces an API-key fallback.
 
-The Codex 0.162.1 adapter has a deliberately narrow local compatibility envelope. It structurally parses bounded `/etc/codex/config.toml`, `~/.codex/config.toml`, and every working-directory ancestor `.codex/config.toml`; it rejects malformed, unreadable, wrong-typed, profile-selected, managed, conditional project-MCP, shared-app-server, parent-`CODEX_HOME`, and unsupported credential-store forms. A boolean `features.memories` preference may remain enabled in local configuration; LLMRelay retains `--disable memories` on each fresh and resumed child launch and validates that flag in its launch identity. Non-boolean values still fail validation, and the other excluded features, including `external_agent_memory_import`, must remain disabled. The adapter does not rewrite the global preference or delete memory files; this feature-level restriction is not a claim that native Codex performs zero memory-related writes. Every discovered unconditional local MCP name is disabled inside one serialized inline-table value passed with the plain `mcp_servers` override key. Server names remain table keys inside that value, so Codex’s dotted-path argument parser cannot reinterpret periods or quotes in their names. The adapter requires file-backed `auth_mode=chatgpt` credentials with a known personal Free/Plus/Pro ID-token classification and a usable access-token expiry outside the native five-minute refresh window plus a ten-minute margin. It rejects API-key-in-file, keyring/external-provider, missing, malformed, expired, managed, workspace, and unknown forms. It reads this bounded metadata only in memory and does not copy, refresh, log, persist, or pass tokens or account identifiers.
+The Codex 0.162.1 adapter has a deliberately narrow local compatibility envelope. It structurally parses bounded `/etc/codex/config.toml`, `~/.codex/config.toml`, and every working-directory ancestor `.codex/config.toml`; it rejects malformed, unreadable, wrong-typed, profile-selected, managed, conditional project-MCP, shared-app-server, parent-`CODEX_HOME`, and unsupported credential-store forms. A boolean `features.memories` preference may remain enabled in local configuration; Taskdeck retains `--disable memories` on each fresh and resumed child launch and validates that flag in its launch identity. Non-boolean values still fail validation, and the other excluded features, including `external_agent_memory_import`, must remain disabled. The adapter does not rewrite the global preference or delete memory files; this feature-level restriction is not a claim that native Codex performs zero memory-related writes. Every discovered unconditional local MCP name is disabled inside one serialized inline-table value passed with the plain `mcp_servers` override key. Server names remain table keys inside that value, so Codex’s dotted-path argument parser cannot reinterpret periods or quotes in their names. The adapter requires file-backed `auth_mode=chatgpt` credentials with a known personal Free/Plus/Pro ID-token classification and a usable access-token expiry outside the native five-minute refresh window plus a ten-minute margin. It rejects API-key-in-file, keyring/external-provider, missing, malformed, expired, managed, workspace, and unknown forms. It reads this bounded metadata only in memory and does not copy, refresh, log, persist, or pass tokens or account identifiers.
 
-This is `personal_ineligible_observed_prelaunch`, not universal cloud attestation. `~/.codex/cloud-config-bundle-cache.json` must be absent at preparation, proof publication before receipt replay, and both resume paths; LLMRelay never deletes or parses it. Local configured MCP servers are disabled at those gates, but native credential refresh or external account/configuration changes after preflight can introduce cloud policy before the next gate, and a native cache write failure can leave no cache even after cloud policy was returned. This residual is disclosed rather than hidden behind a broad `external_tools: disabled` claim. Native organization controls are not bypassed or reimplemented.
+This is `personal_ineligible_observed_prelaunch`, not universal cloud attestation. `~/.codex/cloud-config-bundle-cache.json` must be absent at preparation, proof publication before receipt replay, and both resume paths; Taskdeck never deletes or parses it. Local configured MCP servers are disabled at those gates, but native credential refresh or external account/configuration changes after preflight can introduce cloud policy before the next gate, and a native cache write failure can leave no cache even after cloud policy was returned. This residual is disclosed rather than hidden behind a broad `external_tools: disabled` claim. Native organization controls are not bypassed or reimplemented.
 
 The expandable decision audit retains the original decision, actor, time, and matching rule separately from response reservation and delivery. A response is marked delivered only after the authenticated local socket write and flush succeed; this does not prove that the native command ran. Failed or interrupted delivery remains unknown and cannot replay an allow. Malformed input on a configured PermissionRequest hook produces a bounded deny response.
 
-Select a request's project/task heading to open its exact requesting session. Use that session's explicit keyboard-control action before answering a native trust or fallback prompt in cmux. Unsupported, incomplete, or incorrectly targeted requests explain why an app grant is unavailable. A failed hook alone is not evidence that every native action was denied; actual provider behavior must be established by the matching capability check.
+Choose **Open requesting session** when available. Take keyboard control in its terminal before answering a native trust or fallback prompt. Unsupported, incomplete, or incorrectly targeted requests explain why an app grant is unavailable. A failed hook alone is not evidence that every native action was denied; actual provider behavior must be established by the matching capability check.
 
 ## CLI upgrades and qualification
 
@@ -343,10 +330,10 @@ The source review uses upstream tag `rust-v0.160.0` (`a956835`), including the h
 
 Codex 0.162.1 launches and resumes with `--no-daemon`, with daemon auto-start and enterprise MCP authorization disabled. Preflight rejects `~/.codex/environments.toml` without reading or changing it: configured executor environments are outside the local adapter contract. These checks complement the cleared child environment and observation checks that require the shared app-server control socket to be absent. Like the other local configuration checks, the file-absence observation is prelaunch evidence, not protection against external configuration changes after launch.
 
-Interactive launches use standalone `--no-daemon` execution and do not attach to a shared app-server; a shared control socket may be present. Observation exec still requires its absence. The updated local MCP coverage identity invalidates historical TRIP and Single agent proofs; it does not establish live standalone coexistence or native enforcement.
+The legacy Codex terminal adapter uses standalone `--no-daemon` execution and does not attach to a shared app server. A shared control socket may be present. Observation exec still requires its absence. The updated local MCP coverage identity invalidates historical TRIP and Single agent proofs; it does not establish live standalone coexistence or native enforcement.
 
 The structured Codex adapter for [0.177.4](provider-qualification-20261011.md#codex-01774-supervised-trip)
-and [0.178.0](provider-qualification-20261011.md#codex-01780-supervised-trip) uses a dedicated local app server over standard input and output. LLMRelay
+and [0.178.0](provider-qualification-20261011.md#codex-01780-supervised-trip) uses a dedicated local app server over standard input and output. Taskdeck
 keeps the role credential in the bridge. The CLI uses the existing personal
 ChatGPT sign-in and can load the user's regular global `~/.codex/AGENTS.md`.
 The adapter binds its digest to profile evidence, disables native hooks and
@@ -360,13 +347,25 @@ launch and resume to the CLI fingerprint and exact reported release.
 The package check does not authenticate the helper binaries.
 
 TRIP uses role-specific tools over private pipes. Setup and runtime probes
-have separate tool restrictions. LLMRelay checks the bridge process, role,
+have separate tool restrictions. Taskdeck checks the bridge process, role,
 session and invocation before accepting events. The service compares the
 Git index with the attempt base at candidate capture and records the result
 for the Manager and reviewers. This leaves the protected Git directory
 outside the role sandbox.
 
-The interactive TRIP adapter accepts exact Codex CLI 0.162.1. Older and future versions are not
+For an ordinary TRIP Manager on exact `codex-cli 0.178.0`, a rechecked
+team can use the [native terminal in Watch](TASKDECK_MANAGER.md). The
+`--remote` client connects to a private Unix socket in a temporary home.
+The adapter authenticates the client process and binds it to the managed
+thread. It accepts one plain-text input at a time. Steering must name the
+current turn. The adapter rebuilds each request without client-provided
+permissions, tool results, model overrides or file context. Keyboard bytes
+never go to the app server’s standard input. The original bridge remains
+the sole app-server client and retains role tools and permission handling.
+The terminal ends at handoff. Earlier structured Managers remain read-only
+in Watch. A sign-in check or an older role result cannot establish this path.
+
+The legacy terminal-based TRIP adapter accepts exact Codex CLI 0.162.1. Older and future versions are not
 implicitly supported. Updating adapter compatibility does not mark a role or
 profile Supported: current role-bound native observations and a matching
 capability proof are still required. Proofs from an older executable or policy
@@ -412,22 +411,25 @@ are restricted to fixture constructors and cannot launch provider processes.
 Single agent writer policies are separate compiled contracts with their own
 identity; they never reuse TRIP Implementer proof, and the existing TRIP
 compatibility manifests are unchanged. A Single agent receives native permission
-grants only from your decisions in **Approvals**, and only while its run is bound
+grants only from your decisions in **More → Sessions → Approvals**, and only while its run is bound
 to the compiled writer policy; it cannot select or remove checks or accept its
 own result. These writer modes are unqualified until exact native evidence is
 accepted.
 
 ## App-wide provider checks
 
-**Providers** now performs local installation, version, authentication and catalog
-inspection only. It neither starts a model session nor grants project coding
+**Providers** shows local installation, version, sign-in and model information
+and offers compatibility updates. It neither starts a model session nor grants project coding
 permission. New legacy app-wide coding-check starts are refused. Historical
 batches retain observation, reconciliation, cancellation and settlement; their
 old evidence does not qualify a selected task checkout.
 
 ## Trusted task checkouts
 
-A task selects Main checkout or Isolated worktree. Main authorization binds the
+**Original folder** (Main checkout) requires a compatible TRIP team.
+The Mac app requires **Separate workspace** (Isolated worktree) for Single
+agent tasks. Earlier direct-access records retain their original constraints.
+Main authorization binds the
 canonical checkout, physical repository identity, mode and effective writer
 policy to that task. Existing records default to Isolated worktree. Placement,
 task authorization and native capability evidence are separate decisions.
@@ -465,16 +467,20 @@ policy before ordinary Main execution is admitted.
 
 ## Local transport compatibility gate
 
-Protocol generation and feature declarations supplement authentication. Browser
-Host/Origin/session checks precede protocol validation, and validation precedes
-operational request extraction and dispatch. Bootstrap and static assets remain
-available without negotiation; descriptor discovery still requires authentication.
+Protocol generation and feature declarations supplement authentication.
+Taskdeck uses private local sockets. An incompatible request is refused before
+the service dispatches the operation.
 The control socket admits the OS peer and checks managed-process ancestry before
 reading Hello. A compatible declaration cannot elevate a role process to human
 authority or replace exact attachment bindings and input leases. The separate
 role-agent socket keeps its existing contract.
 
 ## Recipe and schedule authority
+
+A team preset stores provider, model and effort choices on this Mac.
+Choosing a team in a recipe can save a project-specific copy after
+confirmation. Neither operation starts an agent or transfers proof, tool
+permissions or project access.
 
 Recipe/profile mutations use authenticated human commands with optimistic revisions
 and operation receipts. Saving a profile performs structural validation, not native
@@ -529,7 +535,7 @@ Conversation promotion grants no execution or tool authority. The server resolve
 
 ## Knowledge reference boundaries
 
-The additive `project_knowledge_v1` browser capability exposes authenticated, project-scoped knowledge reads, lifecycle commands and preview. The host derives the human-control actor; clients cannot supply approval actors. Typed source selectors and server-computed complete-source hashes bind provenance. Committed repository reads reject path escape, symlinks, submodules and nonregular entries, and refuse over-limit sources rather than treating truncated previews as complete evidence. Filesystem freshness is a scoped observation, not a database-atomic claim about external files.
+The additive `project_knowledge_v1` client capability exposes authenticated, project-scoped knowledge reads, lifecycle commands and preview. The host derives the human-control actor; clients cannot supply approval actors. Typed source selectors and server-computed complete-source hashes bind provenance. Committed repository reads reject path escape, symlinks, submodules and nonregular entries, and refuse over-limit sources rather than treating truncated previews as complete evidence. Filesystem freshness is a scoped observation, not a database-atomic claim about external files.
 
 Knowledge content is untrusted reference data. It cannot grant tool permissions, change AGENTS guidance, approve workflow plans or authorize execution. Selection is explicit per task or conversation input; there is no automatic injection, cross-project retrieval or provider-memory integration. Reservation recomputes preview facts and freezes original bytes transactionally. Later lifecycle changes cannot rewrite those bytes or authorize replay of uncertain delivery.
 

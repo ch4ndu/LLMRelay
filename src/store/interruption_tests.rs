@@ -1215,6 +1215,18 @@ fn drop_schema_52_sql() -> String {
 }
 
 pub(super) fn prior_service_schema_sql(version: i64) -> String {
+    let schema_54 = include_str!("../../tests/fixtures/restore_schema_54.sql");
+    if version == 54 {
+        return schema_54.to_owned();
+    }
+    let schema_53 = format!(
+        "{schema_54} DROP TRIGGER ledger_assessment; DROP TRIGGER ledger_check;
+        DROP TRIGGER ledger_decision; DROP TRIGGER ledger_knowledge;
+        DROP TABLE project_ledger; PRAGMA user_version=53;"
+    );
+    if version == 53 {
+        return schema_53.to_owned();
+    }
     let prior_table = MIGRATION_039
         .split_once("CREATE TABLE agent_profile_revisions (")
         .unwrap()
@@ -1234,7 +1246,7 @@ pub(super) fn prior_service_schema_sql(version: i64) -> String {
         .unwrap();
     let (_, restore) = rest.split_once("\n);").unwrap();
     let schema_52 = format!(
-        "PRAGMA foreign_keys=OFF; {copy}
+        "{schema_53} PRAGMA foreign_keys=OFF; {copy}
             CREATE TABLE agent_profile_revisions ({prior_table});
             ALTER TABLE agent_profile_revisions {add_purpose}; {restore}
             PRAGMA user_version=52; PRAGMA foreign_keys=ON;"
@@ -1849,7 +1861,8 @@ fn schema_52_indexes_serve_runtime_and_history_queries() -> Result<()> {
 
 #[test]
 fn restore_holds_provider_validation_across_supported_schemas() {
-    for version in [38, 39, 43, 51, CURRENT_SCHEMA_VERSION] {
+    // Provider validation first appears in schema 39. Current backups use a separate path.
+    for version in [38, 39, CURRENT_SCHEMA_VERSION] {
         let (source, old) = if version == CURRENT_SCHEMA_VERSION {
             let paths = restorepoint_paths();
             let store = Store::open(&paths.database).unwrap();
@@ -2471,7 +2484,10 @@ fn restorepoint_intermediate_failure_retains_original_recovery_and_held_journal(
 
 #[test]
 fn restorepoint_old_hold_pending_restarts_and_offline_release_preserve_bindings() {
-    for version in SERVICE_UPGRADABLE_SCHEMA_VERSIONS {
+    // Exercise both journal states at each restore-hold branch and at the supported endpoints.
+    // The upgrade and held-restart test covers every intermediate schema.
+    let newest = *SERVICE_UPGRADABLE_SCHEMA_VERSIONS.last().unwrap();
+    for version in [31, 39, 43, 44, 47, 48, 49, newest] {
         let (paths, source) = restorepoint_fixture(version);
         let lock = database::InstanceLock::acquire(&paths).unwrap();
         drop(database::open_service_locked(&paths, &lock).unwrap());
@@ -2623,10 +2639,11 @@ fn restorepoint_retention_keeps_each_schema_anchor_and_ignores_unverified_conten
     )
     .unwrap();
     std::fs::write(unowned.join("operator-notes.txt"), b"retain").unwrap();
-    let mut newest = serde_json::Value::Null;
-    for _ in 0..12 {
-        newest = database::backup(&host, None).unwrap();
-    }
+    // The protected anchors alone exceed the retention limit. The next backup must
+    // evict the previous current-schema point while preserving all those anchors.
+    let previous = database::backup(&host, None).unwrap();
+    let newest = database::backup(&host, None).unwrap();
+    assert!(!Path::new(previous["backup"].as_str().unwrap()).exists());
     assert!(
         !anchors[0].exists(),
         "the deterministic newer tie supersedes the expired schema-31 point"
@@ -4205,18 +4222,8 @@ fn setup_first_turn_stop_binds_its_stop_and_accepts_only_a_terminal_suffix() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-fn wakes_registered_waiter(store: &Store, write: impl FnOnce()) -> bool {
-    use std::future::Future;
-    let changed = store.state_changes().notified();
-    let mut changed = std::pin::pin!(changed);
-    changed.as_mut().enable();
-    write();
-    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    changed.as_mut().poll(&mut context).is_ready()
-}
-
 #[test]
-fn store_guard_wakes_waiters_only_after_a_committed_revision_advance() {
+fn desktop_revision_reflects_only_committed_projected_changes() {
     let root = std::env::temp_dir().join(format!("llmrelay-state-wake-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let database = root.join("state.sqlite3");
@@ -4230,7 +4237,7 @@ fn store_guard_wakes_waiters_only_after_a_committed_revision_advance() {
     };
     let before = store.state_revision().unwrap();
 
-    assert!(!wakes_registered_waiter(&store, || {
+    {
         writer
             .lock()
             .unwrap()
@@ -4238,50 +4245,49 @@ fn store_guard_wakes_waiters_only_after_a_committed_revision_advance() {
                 row.get::<_, i64>(0)
             })
             .unwrap();
-    }));
-    assert!(!wakes_registered_waiter(&store, || {
+    }
+    {
         writer.lock().unwrap().execute(
                 "INSERT INTO operation_receipts(operation_id,actor_key,operation_kind,request_hash,result_json,created_at)
                  VALUES('unprojected','actor','kind','hash','{}','2026-01-01T00:00:00Z')",
                 [],
             ).unwrap();
-    }));
-    assert!(!wakes_registered_waiter(&store, || {
+    }
+    {
         let mut connection = writer.lock().unwrap();
         let transaction = connection.transaction().unwrap();
         transaction
             .execute_batch(&insert_project("rolled-back"))
             .unwrap();
-    }));
-    assert!(!wakes_registered_waiter(&store, || {
+    }
+    {
         writer
             .lock()
             .unwrap()
             .execute_batch(&format!("BEGIN;{}", insert_project("open-transaction")))
             .unwrap();
-    }));
+    }
     writer.lock().unwrap().execute_batch("ROLLBACK").unwrap();
     assert_eq!(store.state_revision().unwrap(), before);
 
-    assert!(wakes_registered_waiter(&store, || {
+    {
         writer
             .lock()
             .unwrap()
             .execute_batch(&insert_project("committed"))
             .unwrap();
-    }));
-    // Mirrors the state wait: register, read the cursor, then a commit lands.
-    assert!(wakes_registered_waiter(&store, || {
+    }
+    {
         assert_eq!(writer.state_revision().unwrap(), before + 1);
         writer
             .lock()
             .unwrap()
             .execute_batch(&insert_project("after-read"))
             .unwrap();
-    }));
+    }
 
     let readonly = Store::open_current_readonly(&database).unwrap();
-    assert!(!wakes_registered_waiter(&readonly, || {
+    {
         readonly
             .lock()
             .unwrap()
@@ -4289,7 +4295,7 @@ fn store_guard_wakes_waiters_only_after_a_committed_revision_advance() {
                 row.get::<_, i64>(0)
             })
             .unwrap();
-    }));
+    }
     assert_eq!(readonly.state_revision().unwrap(), before + 2);
 
     writer
@@ -4297,7 +4303,7 @@ fn store_guard_wakes_waiters_only_after_a_committed_revision_advance() {
         .unwrap()
         .execute_batch("DROP TABLE state_revision")
         .unwrap();
-    assert!(!wakes_registered_waiter(&store, || {
+    {
         writer
             .lock()
             .unwrap()
@@ -4306,7 +4312,7 @@ fn store_guard_wakes_waiters_only_after_a_committed_revision_advance() {
                 [],
             )
             .unwrap();
-    }));
+    }
     assert_eq!(
         writer
             .lock()

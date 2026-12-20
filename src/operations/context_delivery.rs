@@ -337,6 +337,10 @@ impl Application {
             |row| row.get(0),
         )?;
         let ordinary_task = setup_contract.is_none() && !isolated_validation;
+        // Keep the approved plan, check results and required receipts. Exclude
+        // other agents' commentary before building the paged context index.
+        let independent_review =
+            ordinary_task && context.role == crate::domain::RoleKind::FinalReviewer;
         let task:String=connection.query_row("SELECT json_object('id',id,'project_id',project_id,'title',title,'description',description,'acceptance_criteria',json(acceptance_criteria_json),'priority',priority,'lifecycle',lifecycle,'attention',attention,'version',version) FROM tasks WHERE id=?1",params![context.task_id],|row|row.get(0))?;
         let attempt:String=connection.query_row("SELECT json_object('id',id,'phase',phase,'status',status,'base_revision',base_revision,'plan_hash',plan_hash,'candidate_hash',candidate_hash,'accepted_snapshot_id',accepted_snapshot_id,'parent_attempt_id',parent_attempt_id,'scope_hash',scope_hash,'configuration_hash',configuration_hash,'workflow_version',workflow_version,'workflow_hash',workflow_hash) FROM attempts WHERE id=?1",params![context.attempt_id],|row|row.get(0))?;
         let mut attempt: serde_json::Value = serde_json::from_str(&attempt)?;
@@ -406,7 +410,9 @@ impl Application {
         } else {
             None
         };
-        let feedback = {
+        let feedback = if independent_review {
+            Vec::new()
+        } else {
             let mut statement = connection.prepare(
                 "SELECT json_object('request_id',r.id,'kind',r.review_kind,'verdict',r.verdict,
                    'feedback',r.feedback,'candidate_hash',r.candidate_hash,'result',json((
@@ -632,7 +638,7 @@ impl Application {
             } else {
                 (None, None, None, Vec::new())
             };
-        let current_explorer_evidence = if ordinary_task {
+        let current_explorer_evidence = if ordinary_task && !independent_review {
             let current: Option<(
                 String,
                 String,
@@ -1178,7 +1184,7 @@ impl Application {
             } else {
                 None
             };
-        let task_source_reference = if ordinary_task {
+        let task_source_reference = if ordinary_task && !independent_review {
             crate::store::task_source_reference_in(
                 &connection,
                 &context.project_id,
@@ -1314,8 +1320,19 @@ impl Application {
         if serde_json::to_vec(&value)?.len() > 1024 * 1024 {
             bail!("task-scoped role context exceeds the 1 MiB response bound; shorten task context or guidance before retrying")
         }
-        {
+        if !independent_review {
             let connection = self.store.lock()?;
+            if ordinary_task {
+                if let Some(ledger) = crate::ledger::role_projection(
+                    &connection,
+                    &context.project_id,
+                    &context.task_id,
+                    &context.attempt_id,
+                    true,
+                )? {
+                    value["project_ledger"] = ledger;
+                }
+            }
             crate::knowledge::attach_frozen_task_knowledge_in(
                 &connection,
                 &context.attempt_id,
@@ -1386,13 +1403,31 @@ impl Application {
             context.session_id,
             context.role_generation_id,
             context.transcript_epoch,
-            context.credential_id
+            context.credential_id,
+            context.project_id,
+            context.lane_id,
+            context.role,
+            context.configuration_revision
         ]))?;
         let scope = &scope[..32];
         if let Some(cursor) = &cursor {
             if cursor.scope != scope || cursor.revision != revision[..32] {
                 bail!("role context cursor is stale or belongs to another invocation; restart with role context --index")
             }
+        }
+        if let Some(cursor) = cursor
+            .as_ref()
+            .filter(|c| c.section == RoleContextSection::Ledger)
+        {
+            let result = {
+                let connection = self.store.lock()?;
+                crate::ledger::role_search(&connection, &context.project_id, &projection, cursor)?
+            };
+            if !role_context_output_fits(&result)? {
+                bail!("Ledger result exceeds the role output bound. Open the source task for details.")
+            }
+            self.require_ordinary_context_delivery(context)?;
+            return Ok(result);
         }
         let sections = projection
             .as_object()

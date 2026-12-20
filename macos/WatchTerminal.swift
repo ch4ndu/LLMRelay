@@ -1,0 +1,531 @@
+import AppKit
+import Darwin
+import SwiftUI
+
+struct WatchBinding: Equatable {
+    let identity: DesktopIdentity
+    let binding: J
+    let interactive: Bool
+    let manager: Bool
+    var sessionID: String { binding["session_id"].text }
+    var epoch: String { binding["transcript_epoch"].text }
+
+    init?(identity: DesktopIdentity?, directory: String?, session: J) {
+        let process = session["process_identity"]
+        guard let identity, !identity.incarnation.isEmpty,
+              let directory, directory.hasPrefix("/"), desktopDigest(directory) == identity.instanceKey,
+              [session.id, session["role_generation_id"].text, session["transcript_epoch"].text]
+                .allSatisfy({ UUID(uuidString: $0) != nil }),
+              (process["pid"].number ?? 0) > 0, (process["process_group_id"].number ?? 0) > 0,
+              ["native_start_marker", "observed_started_at"].allSatisfy({ (1...512).contains(process[$0].text.utf8.count) })
+        else { return nil }
+        self.identity = identity
+        binding = ["session_id": session["id"], "role_generation_id": session["role_generation_id"],
+                   "transcript_epoch": session["transcript_epoch"], "process": process]
+        interactive = session["terminal_input_supported"].flag
+        manager = session["role"] == "manager"
+    }
+}
+
+// One serial connection per visible run. A failed exchange closes the socket;
+// a keypress with an uncertain outcome must never be retried.
+private final class WatchSocket: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "app.taskdeck.terminal", qos: .userInitiated)
+    private var fd: Int32 = -1
+    private var closed = false
+
+    deinit { if fd >= 0 { Darwin.close(fd) } }
+
+    func close() {
+        queue.async { self.disconnect() }
+    }
+
+    private func disconnect() {
+        closed = true
+        if fd >= 0 { Darwin.close(fd); fd = -1 }
+    }
+
+    func submit(_ commands: [J], complete: @escaping @MainActor @Sendable (Result<J, Error>) -> Void) {
+        queue.async {
+            do {
+                guard !self.closed else { throw DesktopError.unavailable }
+                var result = J.null
+                for command in commands {
+                    let reply = try self.exchange(command)
+                    guard reply["ok"].flag else { throw DesktopError.stale }
+                    result = reply["result"]
+                    if command["kind"] == "attachment_detach" {
+                        guard result["detached"].flag, result["provider_stopped"] == false else { throw DesktopError.invalid }
+                    }
+                }
+                let response = result
+                DispatchQueue.main.async { complete(.success(response)) }
+            } catch {
+                self.disconnect()
+                DispatchQueue.main.async { complete(.failure(error)) }
+            }
+        }
+    }
+
+    func connect(_ identity: DesktopIdentity, complete: @escaping @MainActor @Sendable (Bool) -> Void) {
+        queue.async {
+            do {
+                guard !self.closed, self.fd == -1 else { throw DesktopError.unavailable }
+                try self.openSocket(identity.instanceKey)
+                let hello = try self.exchange(["kind": "hello", "generation": 1, "client_kind": "attachment",
+                                               "required_features": ["control_requests_v1", "attachment_v1"]])
+                let info = hello["descriptor"]
+                guard hello["ok"].flag, info["generation"] == 1, !info["instance_id"].text.isEmpty,
+                      !info["server_version"].text.isEmpty,
+                      info["supported_features"].items.contains("attachment_v1"),
+                      hello["instance_key"].text == identity.instanceKey,
+                      hello["incarnation"].text == identity.incarnation else { throw DesktopError.changed }
+                DispatchQueue.main.async { complete(true) }
+            } catch {
+                self.disconnect()
+                DispatchQueue.main.async { complete(false) }
+            }
+        }
+    }
+
+    private func openSocket(_ key: String) throws {
+        // Mirrors short_socket_directory in config.rs. The digest comes from
+        // the canonical service directory, never a path supplied by an agent.
+        let directory = "/private/tmp/agenticjira-\(key.prefix(20))"
+        let path = directory + "/control.sock"
+        var info = stat()
+        guard lstat(directory, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
+              info.st_mode & 0o077 == 0, info.st_uid == geteuid(),
+              lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFSOCK,
+              info.st_mode & 0o077 == 0, info.st_uid == geteuid() else { throw DesktopError.unavailable }
+        fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        var enabled: Int32 = 1
+        var timeout = timeval(tv_sec: 5, tv_usec: 0)
+        let timeSize = socklen_t(MemoryLayout<timeval>.size)
+        guard fd >= 0, fcntl(fd, F_SETFD, FD_CLOEXEC) != -1,
+              setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size)) == 0,
+              setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, timeSize) == 0,
+              setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, timeSize) == 0 else { throw DesktopError.unavailable }
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        let bytes = path.utf8CString
+        guard bytes.count <= MemoryLayout.size(ofValue: address.sun_path) else { throw DesktopError.invalid }
+        withUnsafeMutableBytes(of: &address.sun_path) { target in
+            bytes.withUnsafeBytes { target.copyBytes(from: $0) }
+        }
+        let connected = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        var user: uid_t = 0, group: gid_t = 0
+        guard connected == 0, getpeereid(fd, &user, &group) == 0, user == geteuid() else { throw DesktopError.unavailable }
+    }
+
+    private func exchange(_ value: J) throws -> J {
+        var data = try JSONEncoder().encode(value)
+        data.append(10)
+        try data.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { throw DesktopError.invalid }
+            var start = 0
+            while start < bytes.count {
+                let sent = Darwin.send(fd, base.advanced(by: start), bytes.count - start, 0)
+                if sent < 0 && errno == EINTR { continue }
+                guard sent > 0 else { throw DesktopError.unavailable }
+                start += sent
+            }
+        }
+        var response = Data()
+        var bytes = [UInt8](repeating: 0, count: 16384)
+        while response.count < 2 * 1024 * 1024 {
+            let n = Darwin.recv(fd, &bytes, bytes.count, 0)
+            if n < 0 && errno == EINTR { continue }
+            guard n > 0 else { throw DesktopError.unavailable }
+            response.append(contentsOf: bytes.prefix(n))
+            if response.last == 10 { return try JSONDecoder().decode(J.self, from: response) }
+        }
+        throw DesktopError.tooLarge
+    }
+}
+
+struct WatchOutput {
+    private(set) var screen = TerminalScreen()
+    private(set) var sequence: Int64 = 0
+
+    mutating func resize(_ size: (columns: Int, rows: Int)) {
+        screen.resize(columns: size.columns, rows: size.rows)
+    }
+
+    mutating func receive(_ page: J, epoch: String) throws {
+        guard page["next_epoch"].text == epoch, case .array(let frames) = page["frames"],
+              case .bool(let more) = page["has_more"], let next = page["next_sequence"].number, next >= sequence,
+              !more || next > sequence else { throw DesktopError.invalid }
+        var last = sequence
+        var gap = false
+        var chunks: [Data?] = []
+        for frame in frames {
+            if frame["gap"].flag { gap = true; chunks.append(nil); continue }
+            guard frame["epoch"].text == epoch, let n = frame["sequence"].number, n > last,
+                  frame["encoding"] == "base64", let bytes = Data(base64Encoded: frame["data"].text)
+            else { throw DesktopError.invalid }
+            last = n
+            chunks.append(bytes)
+        }
+        guard next == last || (gap && last == sequence) else { throw DesktopError.invalid }
+        for chunk in chunks {
+            if let chunk { screen.feed(chunk) } else { screen.gap() }
+        }
+        sequence = next
+    }
+}
+
+@MainActor
+final class WatchTerminal: ObservableObject {
+    enum Mode { case opening, watching, occupied, taking, typing, returning, failed }
+    @Published private(set) var mode = Mode.opening
+    @Published private(set) var notice = ""
+    @Published private(set) var revision = 0
+    let run: WatchBinding
+    private weak var model: DesktopModel?
+    private let keyboardProblem: @MainActor (WatchBinding, DesktopModel) async -> String?
+    private var wire: WatchSocket?
+    private var output = WatchOutput()
+    private var size = (columns: 120, rows: 32)
+    private var nextRenewal = 0.0
+    private var sending = 0
+    private let owner = UUID().uuidString
+    var screen: TerminalScreen { output.screen }
+    var canTake: Bool { run.interactive && (mode == .watching || mode == .occupied) && model?.terminalOwner == "" }
+
+    init(_ run: WatchBinding, model: DesktopModel,
+         keyboardProblem: @escaping @MainActor (WatchBinding, DesktopModel) async -> String?) {
+        self.run = run
+        self.model = model
+        self.keyboardProblem = keyboardProblem
+    }
+
+    private func attach(_ control: Bool) -> J {
+        ["kind": "attach", "session_id": .string(run.sessionID), "owner_id": .string("taskdeck-\(owner)"),
+         "seconds": 30, "view_only": .bool(!control), "takeover": false, "expected_binding": run.binding]
+    }
+
+    func start() {
+        guard wire == nil, model?.identity == run.identity else { return }
+        let client = WatchSocket()
+        wire = client
+        notice = ""
+        mode = .opening
+        client.connect(run.identity) { [weak self] ready in
+            guard let self, self.wire === client else { return }
+            guard ready else {
+                self.fail("Can’t reach this session. Refresh and check that the service is up to date.")
+                return
+            }
+            self.send([self.attach(false)]) { response in
+                guard response["mode"] == "watch" else { throw DesktopError.invalid }
+                self.mode = .watching
+                self.poll()
+            }
+        }
+    }
+
+    func stop() {
+        wire?.close()
+        wire = nil
+        if model?.terminalOwner == owner { model?.terminalOwner = "" }
+        sending = 0
+    }
+
+    private func fail(_ text: String) {
+        stop()
+        mode = .failed
+        notice = text
+    }
+
+    private func send(_ commands: [J], success: @escaping (J) throws -> Void) {
+        guard let client = wire else { return }
+        client.submit(commands) { [weak self] response in
+            guard let self, self.wire === client else { return }
+            do { try success(response.get()) }
+            catch {
+                if self.mode == .returning {
+                    self.fail("Couldn’t confirm the handback. Check the session before trying again.")
+                } else if self.sending > 0 {
+                    self.fail("Disconnected. Some typing may have reached the agent. Check the prompt before typing again.")
+                } else {
+                    self.fail("Session disconnected. Check its status, then reconnect to watch.")
+                }
+            }
+        }
+    }
+
+    private func poll() {
+        guard let client = wire else { return }
+        if mode == .typing && ProcessInfo.processInfo.systemUptime >= nextRenewal {
+            nextRenewal = ProcessInfo.processInfo.systemUptime + 10
+            send([["kind": "attachment_renew", "seconds": 30]]) { reply in
+                guard reply["mode"] == "owner" else { throw DesktopError.stale }
+            }
+        }
+        send([["kind": "attachment_transcript", "after_epoch": .string(run.epoch),
+               "after_sequence": .int(output.sequence), "limit_bytes": 65536]]) { page in
+            try self.output.receive(page, epoch: self.run.epoch)
+            if !page["frames"].items.isEmpty { self.revision &+= 1 }
+            let delay = page["has_more"].flag ? 0 : self.mode == .typing ? 50 : 300
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delay)) { [weak self] in
+                guard let self, self.wire === client else { return }
+                self.poll()
+            }
+        }
+    }
+
+    func take() {
+        guard canTake, let client = wire, let model, !model.readOnly, model.identity == run.identity, model.page == .sessions,
+              !model.busy, model.confirmation == nil else { return }
+        model.terminalOwner = owner
+        mode = .taking
+        notice = ""
+        Task {
+            let problem = await keyboardProblem(run, model)
+            guard wire === client, model.terminalOwner == owner else { return }
+            guard problem == nil, !model.readOnly, model.identity == run.identity, model.page == .sessions,
+                  !model.busy, model.confirmation == nil else {
+                model.terminalOwner = ""
+                notice = problem ?? "The session changed. Check again before taking the keyboard."
+                mode = .watching
+                return
+            }
+            requestKeyboard(model)
+        }
+    }
+
+    private func requestKeyboard(_ model: DesktopModel) {
+        send([["kind": "attachment_detach", "return_keyboard": false], attach(true)]) { reply in
+            if reply["mode"] == "owner", reply["takeover"] == false {
+                self.nextRenewal = ProcessInfo.processInfo.systemUptime + 10
+                self.mode = .typing
+                self.resize(self.size, force: true)
+            } else {
+                guard reply["mode"] == "view_only" || reply["mode"] == "watch" else { throw DesktopError.invalid }
+                self.mode = .occupied
+                self.notice = reply["mode"] == "view_only"
+                    ? "Another terminal has the keyboard. Release it there, then try again."
+                    : "This agent only shares activity."
+                if model.terminalOwner == self.owner { model.terminalOwner = "" }
+            }
+        }
+    }
+
+    func handBack() {
+        guard mode == .typing, model?.terminalOwner == owner else { return }
+        mode = .returning
+        send([["kind": "attachment_detach", "return_keyboard": true]]) { _ in
+            self.stop()
+            self.start()
+            self.model?.refresh()
+        }
+    }
+
+    func resize(_ dimensions: (columns: Int, rows: Int), force: Bool = false) {
+        let value = (columns: max(20, min(360, dimensions.columns)), rows: max(10, min(120, dimensions.rows)))
+        guard force || size != value else { return }
+        size = value
+        guard mode == .typing && model?.terminalOwner == owner else { return }
+        send([["kind": "attachment_resize", "cols": .int(Int64(size.columns)), "rows": .int(Int64(size.rows))]]) { reply in
+            guard reply["cols"].number == Int64(value.columns), reply["rows"].number == Int64(value.rows)
+            else { throw DesktopError.invalid }
+            self.output.resize(value)
+            self.revision &+= 1
+        }
+    }
+
+    func type(_ input: String) {
+        guard mode == .typing, model?.terminalOwner == owner, model?.identity == run.identity,
+              model?.readOnly == false, model?.page == .sessions, !input.isEmpty else { return }
+        let bytes = Data(input.utf8)
+        guard bytes.count <= 65536 else { notice = "Paste less than 64 KB at a time."; return }
+        guard sending + bytes.count <= 128 * 1024 else { notice = "Input is busy. Wait for the prompt and check your text."; return }
+        sending += bytes.count
+        send([["kind": "attachment_send_input", "data_base64": .string(bytes.base64EncodedString())]]) { reply in
+            guard reply["written"].number == Int64(bytes.count) else { throw DesktopError.uncertain }
+            self.sending -= bytes.count
+        }
+    }
+
+    func paste(_ string: String) {
+        guard !string.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) && ![9,10,13].contains($0.value) })
+        else { notice = "Paste plain text without control characters."; return }
+        if screen.bracketedPaste { type("\u{1b}[200~" + string + "\u{1b}[201~") }
+        else if string.contains(where: \.isNewline) { notice = "Paste one line at a time here. Press Return to send it." }
+        else { type(string) }
+    }
+}
+
+@MainActor
+struct WatchTerminalView: NSViewRepresentable {
+    @ObservedObject var terminal: WatchTerminal
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = TerminalScroll()
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        let text = TerminalText(frame: .zero)
+        text.font = TerminalText.fontRegular
+        text.isEditable = false
+        text.isSelectable = true
+        text.isRichText = false
+        text.isAutomaticLinkDetectionEnabled = false
+        text.drawsBackground = false
+        text.isVerticallyResizable = true
+        text.isHorizontallyResizable = true
+        text.autoresizingMask = [.width, .height]
+        text.textContainer?.widthTracksTextView = false
+        text.textContainer?.containerSize = NSSize(width: 100_000, height: 10_000_000)
+        text.textContainer?.lineFragmentPadding = 0
+        text.textContainerInset = NSSize(width: 10, height: 8)
+        text.maxSize = NSSize(width: 100_000, height: 10_000_000)
+        text.terminal = terminal
+        scroll.documentView = text
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        guard let text = scroll.documentView as? TerminalText else { return }
+        text.terminal = terminal
+        text.update(terminal)
+    }
+
+    static func dismantleNSView(_ nsView: NSScrollView, coordinator: ()) {
+        (nsView.documentView as? TerminalText)?.terminal = nil
+    }
+}
+
+private final class TerminalScroll: NSScrollView {
+    private var last = NSSize.zero
+    private var deferred: DispatchWorkItem?
+
+    override func layout() {
+        super.layout()
+        let size = contentSize
+        guard size != last, size.width > 20, size.height > 20 else { return }
+        last = size
+        deferred?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let text = self?.documentView as? TerminalText else { return }
+            let font = TerminalText.fontRegular
+            let height = text.layoutManager?.defaultLineHeight(for: font) ?? 16
+            let width = ("M" as NSString).size(withAttributes: [.font: font]).width
+            text.terminal?.resize((Int((size.width - 20) / width), Int((size.height - 16) / height)))
+        }
+        deferred = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(90), execute: work)
+    }
+}
+
+private final class TerminalText: NSTextView {
+    static let fontRegular = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+    private static let fontBold = NSFont.monospacedSystemFont(ofSize: 12, weight: .bold)
+    private static let palette = [
+        0x373d47, 0xe66b6b, 0x8bddaf, 0xe9c876, 0x7baeed, 0xc397e6, 0x77d4d1, 0xced2da,
+        0x888f9b, 0xff9292, 0x9eefb7, 0xffd580, 0x9acfff, 0xdbb8ff, 0x95f2ed, 0xffffff
+    ]
+    weak var terminal: WatchTerminal?
+    private var revision = -1
+    private var typing = false
+
+    private func color(_ index: Int) -> NSColor {
+        let rgb: Int
+        if index < 16 { rgb = Self.palette[index] }
+        else if index < 232 {
+            let value = index - 16, levels = [0, 95, 135, 175, 215, 255]
+            rgb = levels[value / 36] * 65536 + levels[(value / 6) % 6] * 256 + levels[value % 6]
+        } else if index < 256 { rgb = (8 + (index - 232) * 10) * 65793 }
+        else { rgb = index - 256 }
+        return NSColor(srgbRed: CGFloat((rgb >> 16) & 255) / 255, green: CGFloat((rgb >> 8) & 255) / 255,
+                       blue: CGFloat(rgb & 255) / 255, alpha: 1)
+    }
+
+    func update(_ source: WatchTerminal) {
+        let owner = source.mode == .typing
+        guard revision != source.revision || typing != owner else { return }
+        let focus = owner && !typing
+        let follow = focus || revision < 0 || (visibleRect.maxY + 20 >= bounds.maxY && selectedRange().length == 0)
+        revision = source.revision
+        typing = owner
+        let selection = selectedRange()
+        let position = visibleRect.origin
+        let rendered = NSMutableAttributedString()
+        source.screen.render(cursor: owner) { text, style in
+            let fg = style.foreground.map(color) ?? NSColor(white: 0.86, alpha: 1)
+            let bg = style.background.map(color) ?? NSColor(white: 0.07, alpha: 1)
+            rendered.append(NSAttributedString(string: text, attributes: [
+                .font: style.bold ? Self.fontBold : Self.fontRegular,
+                .foregroundColor: style.inverse ? bg : fg, .backgroundColor: style.inverse ? fg : bg,
+                .ligature: 0
+            ]))
+        }
+        textStorage?.setAttributedString(rendered)
+        if selection.length > 0 && NSMaxRange(selection) <= rendered.length { setSelectedRange(selection) }
+        if follow {
+            if let container = textContainer { layoutManager?.ensureLayout(for: container) }
+            scroll(NSPoint(x: 0, y: max(0, bounds.height - visibleRect.height)))
+        } else { scroll(position) }
+        if focus && window?.isKeyWindow == true { window?.makeFirstResponder(self) }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if terminal?.run.manager == true, terminal?.canTake == true { terminal?.take() }
+        super.mouseDown(with: event)
+    }
+
+    private var focused: Bool {
+        typing && window?.isKeyWindow == true && window?.firstResponder === self
+    }
+
+    override func paste(_ sender: Any?) {
+        guard focused, let string = NSPasteboard.general.string(forType: .string) else { return }
+        terminal?.paste(string)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if focused, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+           event.charactersIgnoringModifiers == "v" {
+            paste(nil)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard focused, let terminal, !event.modifierFlags.contains(.command) else {
+            super.keyDown(with: event)
+            return
+        }
+        let arrow = terminal.screen.applicationCursor ? "\u{1b}O" : "\u{1b}["
+        let input: String
+        switch event.keyCode {
+        case 36, 76: input = "\r"
+        case 48: input = event.modifierFlags.contains(.shift) ? "\u{1b}[Z" : "\t"
+        case 51: input = "\u{7f}"
+        case 53: input = "\u{1b}"
+        case 115: input = arrow + "H"
+        case 116: input = "\u{1b}[5~"
+        case 117: input = "\u{1b}[3~"
+        case 119: input = arrow + "F"
+        case 121: input = "\u{1b}[6~"
+        case 123: input = event.modifierFlags.contains(.option) ? "\u{1b}b" : arrow + "D"
+        case 124: input = event.modifierFlags.contains(.option) ? "\u{1b}f" : arrow + "C"
+        case 125: input = arrow + "B"
+        case 126: input = arrow + "A"
+        default:
+            if event.modifierFlags.contains(.control),
+               let value = event.charactersIgnoringModifiers?.uppercased().utf8.first, (64...95).contains(value) {
+                input = String(Unicode.Scalar(value - 64))
+            } else { input = event.characters ?? "" }
+        }
+        terminal.type(input)
+    }
+}

@@ -1,17 +1,7 @@
 import SwiftUI
 
-enum TicketLane: CaseIterable {
+enum TicketLane {
     case draft, queued, running, attention, done
-
-    var title: String {
-        switch self {
-        case .draft: return "Drafts"
-        case .queued: return "Queued"
-        case .running: return "In progress"
-        case .attention: return "Needs attention"
-        case .done: return "Done"
-        }
-    }
 
     var symbol: String {
         switch self {
@@ -33,7 +23,7 @@ enum TicketLane: CaseIterable {
     }
 }
 
-let teamSetupHint = "Finish team setup to queue this ticket."
+let teamSetupHint = "Ready to check the team."
 
 func unfinishedTeamSetup(task: J, project: J, decision: J) -> Bool {
     guard !project.id.isEmpty, task["project_id"].text == project.id, task["lifecycle"] == "backlog",
@@ -50,9 +40,11 @@ func unfinishedTeamSetup(task: J, project: J, decision: J) -> Bool {
 // decisions, in service precedence order, and a notice may have no ticket.
 struct WorkspaceIndex {
     let tickets: [WorkspaceTicket]
+    let access: [String: TeamAccess]
     let notices: [J]
-    let projectCounts: [String: Int]
-    let runningSessions: Int
+    let byProject: [String: [WorkspaceTicket]]
+    let attentionCounts: [String: Int]
+    let runningProjects: Set<String>
     let restoreHeld: Bool
 
     init(_ state: J) {
@@ -73,9 +65,14 @@ struct WorkspaceIndex {
             let automatic = ["queued_capacity", "run_next_requested", "pause_requested"]
             return target["kind"] != "task" || !automatic.contains { item.id == "task:\(target["task_id"].text):\($0)" }
         }, by: { $0["target"]["task_id"].text })
-        let rows = state["tasks"].items.filter { !$0["archived"].flag }
+        // Keep the provider’s disposable test out of the user's queue. Its
+        // permission requests remain visible in notices and session controls.
+        let probes = state.agentCheckTaskIDs
+        let rows = state["tasks"].items.filter { !$0["archived"].flag && !probes.contains($0.id) }
         let ids = Set(rows.map(\.id))
         notices = items.filter { !ids.contains($0["target"]["task_id"].text) }
+        let access = projects.mapValues { TeamAccess(state: state, project: $0) }
+        self.access = access
         tickets = rows.map { task in
             let attemptID = task["active_attempt"].id
             let related = (attempts[attemptID] ?? []).filter {
@@ -83,10 +80,15 @@ struct WorkspaceIndex {
             }
             return WorkspaceTicket(task: task, project: projects[task["project_id"].text] ?? .null,
                                    sessions: related, action: actions[task.id]?.first ?? .null,
-                                   draftDecision: draftDecisions[task.id]?.first ?? .null)
+                                   draftDecision: draftDecisions[task.id]?.first ?? .null, access: access[task["project_id"].text])
         }
-        projectCounts = rows.reduce(into: [:]) { $0[$1["project_id"].text, default: 0] += 1 }
-        runningSessions = sessions.filter { $0["status"] == "running" }.count
+        byProject = Dictionary(grouping: tickets, by: { $0.project.id })
+        runningProjects = Set(tickets.filter { $0.liveCount > 0 }.map { $0.project.id })
+        let attention = tickets.filter { $0.lane == .attention }.map { $0.project.id }
+            + notices.map { $0["target"]["project_id"].text }
+        var counts = attention.reduce(into: [String: Int]()) { $0[$1, default: 0] += 1 }
+        counts[""] = attention.count
+        attentionCounts = counts
     }
 }
 
@@ -101,6 +103,14 @@ struct WorkspaceTicket: Identifiable {
     var statusColor: Color { status == "Your review" ? .purple : lane.color }
     var statusSymbol: String { status == "Your review" ? "eye" : lane.symbol }
     var workflow: String { task["workflow"]["family"] == "single_agent" ? "Single agent" : "TRIP" }
+    var liveCount: Int { sessions.filter { $0["status"] == "running" }.count }
+    var originalFolder: Bool { task["workspace_mode"] == "main_checkout" || task["workflow"]["workspace_mode"] == "main_checkout" }
+    var location: String { originalFolder ? "Original folder" : "Separate workspace" }
+    var teamLabel: String {
+        let name = task["role_overrides"]["_preset"]["name"].text
+        return workflow + " · " + (name.isEmpty ? provider : name)
+    }
+
     var timestamp: String {
         guard let date = lastActivity else { return "" }
         return Calendar.current.isDateInToday(date)
@@ -110,7 +120,7 @@ struct WorkspaceTicket: Identifiable {
 
     func matches(_ query: String) -> Bool {
         query.isEmpty || [task["title"].text, task["description"].text, id,
-                          project["display_name"].text, status, workflow, provider]
+                          project["display_name"].text, status, teamLabel, provider, location]
             .contains { $0.localizedCaseInsensitiveContains(query) }
     }
 
@@ -146,18 +156,18 @@ struct WorkspaceTicket: Identifiable {
         }
     }
 
-    init(task: J, project: J, sessions: [J], action: J, draftDecision: J = .null) {
+    init(task: J, project: J, sessions: [J], action: J, draftDecision: J = .null, access: TeamAccess? = nil) {
         self.task = task
         self.project = project
         self.sessions = sessions
-        (lane, status) = Self.classify(task, project, action, sessions, draftDecision)
+        (lane, status) = Self.classify(task, project, action, sessions, draftDecision, access)
         let progress = task["progress"]
         let times = [progress["last_meaningful_at"], progress["waiting_since"],
                      task["active_attempt"]["human_acceptance_at"]] + sessions.map { $0["updated_at"] }
         lastActivity = times.compactMap(\.timestampDate).max()
     }
 
-    private static func classify(_ task: J, _ project: J, _ item: J, _ sessions: [J], _ draftDecision: J) -> (TicketLane, String) {
+    private static func classify(_ task: J, _ project: J, _ item: J, _ sessions: [J], _ draftDecision: J, _ access: TeamAccess?) -> (TicketLane, String) {
         let lifecycle = task["lifecycle"].text
         let phase = task["active_attempt"]["phase"].text
         let attention = task["attention"].text
@@ -192,6 +202,9 @@ struct WorkspaceTicket: Identifiable {
         default: break
         }
         if lifecycle == "backlog" {
+            if let access, access.applies(to: task, project: project) {
+                return (.draft, "Draft · " + access.forTicket(task, project: project).hint)
+            }
             let blocked = unfinishedTeamSetup(task: task, project: project, decision: draftDecision)
             return (.draft, blocked ? "Draft · " + teamSetupHint : "Draft")
         }

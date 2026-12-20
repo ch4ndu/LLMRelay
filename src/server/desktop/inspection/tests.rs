@@ -49,6 +49,7 @@ fn project_inspection_uses_the_registered_commit_and_never_runs_a_filter() -> Re
     let project = workspace::inspect(&repo)?;
     let current = inspect(&repo)?;
     assert_eq!(current["dirty"], false);
+    assert_eq!(current["supports_expected_head"], true);
     assert_eq!(current["commit"], project.head);
     assert_eq!(current["branch"], json!(project.branch));
     assert_eq!(current["identity"], project.identity);
@@ -73,7 +74,26 @@ fn project_inspection_uses_the_registered_commit_and_never_runs_a_filter() -> Re
         rusqlite::params![repo.to_str(), project.identity, project.head],
     )?;
     fs::write(repo.join("AGENTS.md"), b"newer commit")?;
+    // An invalid replacement must not hide the registered UTF-8 source.
+    fs::write(repo.join("main.rs"), [0xff])?;
     git(&repo, &["commit", "-qam", "Advance after registration"])?;
+    let registered_head = || {
+        read(
+            &app.store,
+            Request::Head {
+                path: repo.to_string_lossy().into(),
+            },
+        )
+    };
+    let advanced = registered_head()?;
+    assert_eq!(advanced["identity"], current["identity"]);
+    assert_ne!(advanced["commit"], current["commit"]);
+    assert_eq!(advanced["commit"], workspace::head(&repo)?);
+    assert!(advanced.get("dirty").is_none());
+    let moved = root.join("moved");
+    fs::rename(&repo, &moved)?;
+    assert_eq!(registered_head()?["problem"], "unreadable");
+    fs::rename(&moved, &repo)?;
     git(&repo, &["replace", &project.head, "HEAD"])?;
     git(
         &repo,
@@ -100,6 +120,23 @@ fn project_inspection_uses_the_registered_commit_and_never_runs_a_filter() -> Re
         })
     };
     let preview = |path| read(&app.store, serde_json::from_value(request(path))?);
+    let note = |path: &str, commit: &str| {
+        read(
+            &app.store,
+            Request::NoteFile {
+                project_id: "project".into(),
+                base_revision: commit.into(),
+                path: path.into(),
+            },
+        )
+    };
+    let source = note("main.rs", &project.head)?;
+    assert_eq!(source["available"], true);
+    assert!(source.get("content").is_none());
+    assert!(note("main.rs", &workspace::head(&repo)?).is_err());
+    for path in ["link.md", "large.txt", ".gitattributes", "../main.rs"] {
+        assert!(note(path, &project.head).is_err());
+    }
     let list = preview(None)?;
     let paths = list["paths"].as_array().context("Missing guides")?;
     assert_eq!(paths[0], "AGENTS.md");

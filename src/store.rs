@@ -22,12 +22,11 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
-use tokio::sync::Notify;
 
 mod conversation;
+mod manager_notice;
 
 pub(crate) use conversation::{
     conversation_attention_in, freeze_conversation_source_in, task_source_reference_in,
@@ -2840,6 +2839,8 @@ const MIGRATION_050: &str = include_str!("../migrations/050_retire_unqualified_e
 const MIGRATION_051: &str = include_str!("../migrations/051_trip_integration_dispatch.sql");
 const MIGRATION_053: &str = include_str!("../migrations/053_agy_writer_profile.sql");
 const MIGRATION_052: &str = include_str!("../migrations/052_audit_indexes_and_triggers.sql");
+const MIGRATION_055: &str = include_str!("../migrations/055_task_workspace_reservations.sql");
+const MIGRATION_054: &str = include_str!("../migrations/054_project_ledger.sql");
 
 #[derive(Clone, Copy)]
 enum ExecutionBoundaryKind {
@@ -3651,7 +3652,6 @@ pub struct Store {
     #[cfg(test)]
     pub(crate) agy_writer_fixture_version: Option<String>,
     pub(crate) connection: Arc<Mutex<Connection>>,
-    state_changes: Arc<Notify>,
     root_preparation: Arc<Mutex<()>>,
     pub(crate) compatibility_bundles: Arc<crate::provider_compatibility::BundleSet>,
     codex_usage_cache: Arc<Mutex<BTreeMap<String, (CodexUsageCandidate, CapacityFileIdentity)>>>,
@@ -3659,62 +3659,6 @@ pub struct Store {
     // preparation cannot reconstruct a spent occurrence's monotonic origin.
     pub(crate) schedule_preparation_clocks:
         Option<Arc<Mutex<std::collections::HashMap<String, crate::operations::ScheduleClock>>>>,
-}
-
-/// Exclusive access to the state connection. Releasing it wakes state waiters
-/// only when the committed revision advanced while it was held.
-pub(crate) struct StoreGuard<'a> {
-    connection: MutexGuard<'a, Connection>,
-    state_changes: &'a Notify,
-    total_changes_at_acquire: u64,
-    revision_at_acquire: Option<i64>,
-}
-
-impl<'a> StoreGuard<'a> {
-    fn acquire(connection: MutexGuard<'a, Connection>, state_changes: &'a Notify) -> Self {
-        Self {
-            total_changes_at_acquire: connection.total_changes(),
-            revision_at_acquire: read_state_revision(&connection).ok(),
-            connection,
-            state_changes,
-        }
-    }
-}
-
-impl Deref for StoreGuard<'_> {
-    type Target = Connection;
-
-    fn deref(&self) -> &Connection {
-        &self.connection
-    }
-}
-
-impl DerefMut for StoreGuard<'_> {
-    fn deref_mut(&mut self) -> &mut Connection {
-        &mut self.connection
-    }
-}
-
-impl Drop for StoreGuard<'_> {
-    fn drop(&mut self) {
-        // total_changes also counts rolled-back work, so only a re-read committed
-        // revision proves there is newer state. Missed wakes are reconciled by the
-        // dashboard's watchdog read, never by failing the already committed write.
-        if self.connection.total_changes() == self.total_changes_at_acquire
-            || !self.connection.is_autocommit()
-        {
-            return;
-        }
-        let Some(acquired) = self.revision_at_acquire else {
-            tracing::warn!("state revision was unreadable when the store lock was acquired");
-            return;
-        };
-        match read_state_revision(&self.connection) {
-            Ok(released) if released > acquired => self.state_changes.notify_waiters(),
-            Ok(_) => {}
-            Err(error) => tracing::warn!(error = %error, "state revision observation failed"),
-        }
-    }
 }
 
 impl Store {
@@ -3866,7 +3810,6 @@ impl Store {
             #[cfg(test)]
             agy_writer_fixture_version: None,
             connection: Arc::new(Mutex::new(connection)),
-            state_changes: Arc::new(Notify::new()),
             compatibility_bundles: Arc::new(crate::provider_compatibility::BundleSet::embedded()),
             codex_usage_cache: Arc::new(Mutex::new(BTreeMap::new())),
             schedule_preparation_clocks: None,
@@ -3995,20 +3938,13 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn lock(&self) -> Result<StoreGuard<'_>> {
-        let connection = self
-            .connection
+    pub(crate) fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.connection
             .lock()
-            .map_err(|_| anyhow!("state database lock poisoned"))?;
-        Ok(StoreGuard::acquire(connection, &self.state_changes))
+            .map_err(|_| anyhow!("state database lock poisoned"))
     }
 
-    /// Woken after a commit through any clone of this store advances the state
-    /// revision. Wakes are lossy hints; the durable revision stays authoritative.
-    pub(crate) fn state_changes(&self) -> &Notify {
-        &self.state_changes
-    }
-
+    #[cfg(test)]
     pub(crate) fn state_revision(&self) -> Result<i64> {
         let connection = self.lock()?;
         read_state_revision(&connection).context("read committed state revision")
@@ -7452,7 +7388,7 @@ impl Store {
                 )?;
                 Ok(ToolScope::Workflow)
             }
-            _ => bail!("This AGY session has no current setup or runtime permission for the requested role. Check its profile in Project Setup."),
+            _ => bail!("Antigravity no longer has access for this role. Open the task to review agent checks."),
         }
     }
 
@@ -10890,7 +10826,7 @@ impl Store {
             state: "pending".to_owned(),
             message: match action {
                 CmuxKeyboardControlAction::Acquire => {
-                    "Keyboard control is pending on the existing authenticated cmux attachment; no lease secret was returned to the browser."
+                    "Keyboard control is pending in the connected cmux pane."
                 }
                 CmuxKeyboardControlAction::Release => {
                     "Release is pending on the existing authenticated cmux attachment; it will return to view-only without stopping the provider."
@@ -14148,6 +14084,14 @@ impl Store {
             bail!("input lease requires a running session")
         }
         if purpose == InputLeasePurpose::AutomatedGuidance {
+            let bridge: bool = transaction.query_row(
+                "SELECT json_extract(launch_config_json, '$.argv[0]') IS ?2 FROM sessions WHERE id=?1",
+                params![session_id, crate::providers::CODEX_TRIP_BRIDGE],
+                |row| row.get(0),
+            )?;
+            if bridge {
+                bail!("Open Watch to type directly to this Manager.")
+            }
             require_session_failure_stop_released(&transaction, session_id)?;
             require_no_session_provider_failure_hold(&transaction, session_id)?;
         }
@@ -14571,19 +14515,45 @@ pub(crate) fn require_codex_trip_peer(
     Ok(())
 }
 
-// The bridges drive Codex over private pipes. The attached terminal
-// can display progress, but cannot forward keystrokes to the provider.
+// A structured session accepts keystrokes only if its reserved policy binds
+// the native TUI. A marker-free session may predate the interactive bridge.
 pub(crate) fn terminal_input_supported(connection: &Connection, session_id: &str) -> Result<bool> {
+    use crate::providers::codex::{
+        structured_writer::{MANAGER_TERMINAL, MODEL, TRIP_TRANSPORT},
+        CATALOG_BRIDGE_VERSION,
+    };
     Ok(connection.query_row(
-        "SELECT COALESCE(json_extract(launch_config_json, '$.argv[0]') NOT IN (?2, ?3),1) FROM sessions WHERE id=?1",
-        params![session_id, crate::providers::CODEX_WRITER_BRIDGE, crate::providers::CODEX_TRIP_BRIDGE],
+        "SELECT CASE json_extract(launch_config_json, '$.argv[0]')
+            WHEN ?2 THEN 0
+            WHEN ?3 THEN validation_cell IS NULL AND executable_version IS ?4
+                AND json_extract(launch_config_json,'$.executable_version') IS ?4
+                AND json_extract(launch_config_json,'$.provider') IS 'codex'
+                AND json_extract(launch_config_json,'$.role') IS 'manager'
+                AND json_extract(launch_config_json,'$.model') IS ?5
+                AND json_extract(launch_config_json,'$.effort') IS 'high'
+                AND json_extract(launch_config_json,'$.security_policy.transport') IS ?6
+                AND json_extract(launch_config_json,'$.security_policy.manager_terminal') IS ?7
+                AND json_extract(launch_config_json,'$.security_policy.denied_read_floor.additional_denied_roots') IS '[]'
+            ELSE 1 END FROM sessions WHERE id=?1",
+        params![session_id, crate::providers::CODEX_WRITER_BRIDGE, crate::providers::CODEX_TRIP_BRIDGE,
+                CATALOG_BRIDGE_VERSION, MODEL, TRIP_TRANSPORT, MANAGER_TERMINAL],
         |row| row.get(0),
     )?)
 }
 
+pub(crate) fn interactive_codex_manager(connection: &Connection, session_id: &str) -> Result<bool> {
+    let structured: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND provider='codex'
+           AND json_extract(launch_config_json,'$.argv[0]') IS ?2)",
+        params![session_id, crate::providers::CODEX_TRIP_BRIDGE],
+        |row| row.get(0),
+    )?;
+    Ok(structured && terminal_input_supported(connection, session_id)?)
+}
+
 fn require_terminal_input(connection: &Connection, session_id: &str) -> Result<()> {
     if !terminal_input_supported(connection, session_id)? {
-        bail!("This Codex session is view only. Review permission requests in LLMRelay.")
+        bail!("This Codex session is view only. Review permission requests in Taskdeck.")
     }
     Ok(())
 }
@@ -15252,6 +15222,15 @@ impl Store {
             |row| row.get(0),
         )?;
         if ordinary_task {
+            if let Some(ledger) = crate::ledger::role_projection(
+                &connection,
+                &context.project_id,
+                &context.task_id,
+                &context.attempt_id,
+                false,
+            )? {
+                value["project_ledger"] = ledger;
+            }
             if context.provider == Provider::Claude
                 && connection.query_row(
                     "SELECT EXISTS(SELECT 1 FROM task_workflow_selections s
@@ -16185,7 +16164,7 @@ fn existing_schedule_reservation_in(
     Ok(true)
 }
 
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 53;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 55;
 
 /// Reads the durable state cursor. It is committed state only when the
 /// connection is in autocommit mode.
@@ -16197,8 +16176,8 @@ pub(crate) fn read_state_revision(connection: &Connection) -> rusqlite::Result<i
 
 /// The prior schemas an existing database may be migrated from at service
 /// start. Every other non-current version is left unchanged and refused.
-pub(crate) const SERVICE_UPGRADABLE_SCHEMA_VERSIONS: [i64; 22] = [
-    31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52,
+pub(crate) const SERVICE_UPGRADABLE_SCHEMA_VERSIONS: [i64; 24] = [
+    31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54,
 ];
 
 pub(crate) fn require_maintenance_schema(connection: &Connection) -> Result<i64> {
@@ -16899,6 +16878,22 @@ fn migrate(connection: &mut Connection) -> Result<()> {
         })();
         restore_foreign_key_enforcement(connection)?;
         migrated?;
+    }
+    if version <= 53 {
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute_batch(MIGRATION_054)?;
+        transaction.pragma_update(None, "user_version", 54)?;
+        transaction
+            .commit()
+            .context("commit project ledger migration")?;
+    }
+    if version <= 54 {
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute_batch(MIGRATION_055)?;
+        transaction.pragma_update(None, "user_version", 55)?;
+        transaction
+            .commit()
+            .context("commit task workspace reservations")?;
     }
     Ok(())
 }
@@ -20324,6 +20319,32 @@ pub(crate) fn record_plan_rejection(
     feedback: &str,
     now: &str,
 ) -> Result<()> {
+    let body = plan_rejection_notice(review_request_id, rejected_plan_hash, verdict, feedback);
+    queue_plan_revision(transaction, attempt_id, &body, now)
+}
+
+pub(crate) fn plan_rejection_notice(
+    review_request_id: &str,
+    rejected_plan_hash: &str,
+    verdict: &str,
+    feedback: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "instruction":"Produce a revised plan and report plan_ready. The report metadata must include the exact rejected_plan_review_request_id below.",
+        "required_metadata":{"rejected_plan_review_request_id":review_request_id},
+        "rejected_plan_review_request_id":review_request_id,
+        "rejected_plan_hash":rejected_plan_hash,
+        "verdict":verdict,
+        "feedback":feedback,
+    })
+}
+
+pub(crate) fn queue_plan_revision(
+    transaction: &rusqlite::Transaction<'_>,
+    attempt_id: &str,
+    notice: &serde_json::Value,
+    now: &str,
+) -> Result<()> {
     let manager_generation: String = transaction
         .query_row(
             "SELECT rg.id FROM role_generations rg
@@ -20347,15 +20368,7 @@ pub(crate) fn record_plan_rejection(
              WHERE attempt_id=?2 AND role='manager')",
         params![now, attempt_id],
     )?;
-    let body = serde_json::json!({
-        "instruction":"Produce a revised plan and report plan_ready. The report metadata must include the exact rejected_plan_review_request_id below.",
-        "required_metadata":{"rejected_plan_review_request_id":review_request_id},
-        "rejected_plan_review_request_id":review_request_id,
-        "rejected_plan_hash":rejected_plan_hash,
-        "verdict":verdict,
-        "feedback":feedback,
-    })
-    .to_string();
+    let body = notice.to_string();
     transaction.execute(
         "INSERT INTO guidance_messages(id,attempt_id,role_generation_id,body,state,reason,created_at)
          SELECT ?1,?2,?3,?4,'queued','engine_plan_rejection_notice',?5
@@ -21123,7 +21136,8 @@ pub(crate) fn cancel_queued_candidate_notice(
 ) -> Result<()> {
     let cancelled = connection.execute(
         "UPDATE guidance_messages SET state='cancelled',reason='candidate_invalidated_before_delivery'
-         WHERE attempt_id=?1 AND body=?2 AND state='queued' AND written_at IS NULL",
+         WHERE attempt_id=?1 AND state='queued' AND written_at IS NULL
+           AND (body=?2 OR (reason='engine_manager_notice' AND instr(body,?2 || ' Current candidate ')=1))",
         params![attempt_id, crate::coordinator::CANDIDATE_FROZEN_NOTICE],
     )?;
     if cancelled != 0 {
@@ -22529,6 +22543,39 @@ fn codex_trip_bridge_binds_hooks_and_role_requests_to_the_registered_root() -> R
         bind(version, &incomplete)?;
         assert!(check("explorer", &peer, None).is_err());
     }
+    let mut interactive = launch.clone();
+    interactive["role"] = json!("manager");
+    interactive["executable_version"] = json!(NEXT);
+    interactive["security_policy"]["denied_read_floor"] = json!({"additional_denied_roots":[]});
+    bind(NEXT, &interactive)?;
+    assert!(!terminal_input_supported(&db, "s")?);
+    interactive["security_policy"]["manager_terminal"] =
+        json!(crate::providers::codex::structured_writer::MANAGER_TERMINAL);
+    bind(NEXT, &interactive)?;
+    assert!(terminal_input_supported(&db, "s")?);
+    db.execute(
+        "UPDATE sessions SET validation_cell='trip_runtime_probe'",
+        [],
+    )?;
+    assert!(!terminal_input_supported(&db, "s")?);
+    for (key, value) in [
+        ("role", "explorer"),
+        ("provider", "claude"),
+        ("model", "other"),
+        ("effort", "low"),
+        ("executable_version", VERSION),
+    ] {
+        let mut changed = interactive.clone();
+        changed[key] = json!(value);
+        bind(NEXT, &changed)?;
+        assert!(!terminal_input_supported(&db, "s")?);
+    }
+    bind(VERSION, &interactive)?;
+    assert!(!terminal_input_supported(&db, "s")?);
+    interactive["security_policy"]["denied_read_floor"]["additional_denied_roots"] =
+        json!(["/project"]);
+    bind(NEXT, &interactive)?;
+    assert!(!terminal_input_supported(&db, "s")?);
     launch["argv"][0] = CODEX_WRITER_BRIDGE.into();
     bind(VERSION, &launch)?;
     assert!(!terminal_input_supported(&db, "s")?);

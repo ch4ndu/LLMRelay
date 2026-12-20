@@ -1,21 +1,37 @@
-# LLMRelay — independent architecture and product plan
+# Taskdeck architecture and product history
 
 ## Start with the current user guide
 
-This file preserves architecture decisions and dated implementation history.
-Descriptions of “current” versions, unfinished tests and TRIP-only setup in older
-sections refer to their original checkpoints.
+Taskdeck is a native SwiftUI and AppKit macOS app. A local Rust service owns
+the queue, provider sessions and SQLite state. The app connects over private
+sockets. Existing scripts and packages still use the `llmrelay` executable.
 
-Today, LLMRelay supports **TRIP and Single agent**. Single agent does not need
-TRIP installation. Both Codex and Claude have writer verification records, and
-TRIP tasks have reached acceptance using either provider alone. This does not
-mean every recovery scenario is verified or that workflows always finish
-without intervention.
+Open a Git project, then choose **New task** on the board. Each task selects
+**Single agent** or **TRIP** and its own workspace. A saved team supplies
+reusable choices. Taskdeck bundles TRIP Explorer 0.15.3 from source commit
+`01f1435`. Registering a project opens the board without a setup wizard.
+The app runs independently of any project or global TRIP skill.
 
-For instructions, read the [README](README.md). For current completion status
-and limits, read the [roadmap](docs/NEXT_MILESTONE_PLAN.md). Detailed historical
-provider evidence is in the [verification record](docs/provider-qualification-20261011.md).
+- **Original folder** is available to compatible TRIP teams. Tasks using
+  the same original folder wait their turn. Single agent uses a separate
+  workspace. Only a separate workspace offers opt-in parallel execution.
+- A task opens to its full details throughout its lifetime. **Watch** shows
+  live sessions. [Manager input](docs/TASKDECK_MANAGER.md) depends on the
+  provider and session. Terminal input leaves explicit approvals in place.
+- The [project ledger](docs/TASKDECK_LEDGER_DELIVERY.md) shares findings
+  across tasks while keeping the Final Verifier independent. Accepting a
+  separate result and applying it to the project are distinct decisions.
 
+Start with the [README](README.md) and [workflows](docs/WORKFLOWS.md).
+The [roadmap](docs/NEXT_MILESTONE_PLAN.md) tracks remaining verification
+and the [provider record](docs/provider-qualification-20261011.md) preserves
+the evidence for specific builds.
+
+## Historical decisions and evidence
+
+Everything below describes earlier checkpoints. References to a browser,
+project installation, “current” versions, required steps or approvals apply
+only to the original work. Use the guides above for the native app.
 
 ## Required TRIP Explorer host — approved September 15, 2026
 
@@ -80,7 +96,7 @@ initialized or migrated during disposable validation.
 
 Research and architecture revision date: September 13, 2026. Latest additions: implementation stack, consolidated delivery, Sol/high implementer, expanded bounded verification authority, and the consolidated first-review repair. The user selected an LLMRelay-owned workflow engine and CLI/PTY hosting, Codex and Claude Code for every configurable role, safe mid-task role switching, concurrency across repositories only, new linked contexts for human-requested rework, and writing to disk whenever needed. This is the product contract. The earlier frozen implementation plan revision 2, SHA-256 `e41d2d779b7a94d0eac1b99a03c1924759f2f6924105eb57e130b71c4f965873`, is a historical baseline; the required TRIP Explorer host integration is governed by approved revision 3 above. The source now contains the integrated backend, dashboard, tests, packaging, and review repairs. Current build, causal, package, and disposable native full-chain evidence is recorded for r56; fresh engineering Fable/medium final verification and the explicitly unobserved visual and installation paths remain open.
 
-## Current implementation decisions
+## Historical implementation decisions
 
 - Delivery is **one consolidated v1**, using **Rust + React/TypeScript + SQLite**. Internal dependency ordering does not reduce the agreed product scope or create separate milestone approval gates.
 - For this engineering task, the code implementer and fixer are **gpt-5.6-sol / high**, explicitly replacing the invoked workflow's Terra/xhigh default. Fable/medium remains plan reviewer and final verifier; Sol/xhigh remains independent code reviewer. This task-scoped override does not silently change configurable product role defaults or the global skill installation.
@@ -97,7 +113,7 @@ Research and architecture revision date: September 13, 2026. Latest additions: i
 6. Carry prior plan approval into human-requested rework only through an explicit Request changes form choice and after checking plan/scope/criteria/policy compatibility. Changed scope requires renewed review and approval.
 7. CLI version drift marks new launch/resume capability **Unverified** until revalidated. Existing processes continue under their recorded version. Revalidation requiring inference is explicit; settings edits never trigger paid probes silently.
 
-## Start here when continuing engineering verification
+## Earlier engineering verification handoff
 
 The intended project directory is `/Users/murali/Private/GitHub/AgenticJira`. This document captures the product contract, historical architecture, and current verification boundary. Use `.local/trip-explorer/llmrelay_trip_v090/manager-status-current.md` for the active handoff; the header of the older `context.md` is stale.
 
@@ -777,7 +793,7 @@ Strict priority draining also remains unverified. Having a priority field, a dis
 
 Issue reports should be checked against the chosen revision. For example, issue #132 reports false-success cron logging, but the inspected current runner contains a settled-session failure check addressing that report's central case. It would be inaccurate to list the report as a confirmed current defect without testing. Missing session evidence still needs explicit handling in our integration. [Issue report](https://github.com/hristo2612/jinn/issues/132), [current runner](https://github.com/hristo2612/jinn/blob/62f026aa6cb740c807ac74c350a356538ba6eea8/packages/jinn/src/cron/runner.ts#L200-L242).
 
-## Current planning boundary and evidence
+## Earlier planning boundary and evidence
 
 Completed in the original exploration: located the previous implementation; traced its board projection; compared five open-source projects; inspected pinned Jinn sources and the installed TRIP console contract; recorded product scope, scheduling, lifecycle, workspace routing, visibility, intervention, review/rework, archive behavior, visual concept, and verification scenarios. Historical source/runtime limitations remain attached to those findings.
 
@@ -791,7 +807,7 @@ Completed in the diagnostics refinement: made correlated lifecycle/error logging
 
 Request verification for this refinement: the selected ownership, all-role configuration and safe changes, across-repository parallel execution, and linked rework decisions are represented in the architecture, dashboard contract, stages, and eventual verification scenarios. CLI-only execution, normal write-as-needed persistence, rich controls, context restoration, priority pickup, multi-project routing, human acceptance, archive/restore, and no embedded diff viewer remain intact. Unsettled implementation choices are listed separately from these selected behaviors.
 
-## Current implementation boundary
+## Earlier implementation boundary
 
 The product was renamed from AgenticJira to **LLMRelay** on September 15, 2026. The primary executable and package are `llmrelay`; the legacy `agenticjira` executable remains included. The existing default data directory, database/log names, browser-storage keys, environment variables, socket and hook identifiers, and persisted security identities remain unchanged for compatibility. No data move or reset is part of this rename. Historical pre-r56 receipts below remain bound to their named candidates and are not fresh native proof for later executable or hook changes; the current r56 identity and evidence are stated separately.
 

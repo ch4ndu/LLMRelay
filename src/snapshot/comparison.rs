@@ -3,6 +3,7 @@
 use super::{SnapshotEntry, SnapshotManifest};
 use crate::{store::Store, workspace};
 use anyhow::{ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use nix::{dir::Dir, fcntl::OFlag, sys::stat::Mode};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,7 @@ use std::path::Path;
 
 const TEXT_LIMIT: u64 = 512 * 1024;
 
+pub(crate) mod delivery;
 mod patch;
 #[cfg(test)]
 mod tests;
@@ -23,6 +25,8 @@ mod tests;
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
     task_id: String,
     attempt_id: String,
     snapshot_id: String,
@@ -32,7 +36,7 @@ pub(crate) struct Request {
 
 // Single agent keeps its candidate on acceptance. TRIP freezes a separate
 // accepted snapshot and older TRIP attempts have no workflow_run_bindings row.
-// ?5 requires the additional acceptance and isolation checks for patch export.
+// ?5 requires the additional acceptance and isolation checks for both exports.
 const CURRENT: &str = "
     SELECT s.manifest_json, p.repository_identity, a.base_revision,
            b.id, b.manifest_hash, b.manifest_json,
@@ -50,6 +54,7 @@ const CURRENT: &str = "
        AND b.attempt_id IN (SELECT id FROM attempts WHERE task_id=t.id)
     WHERE t.id=?1 AND a.id=?2 AND s.id=?3 AND s.manifest_hash=?4 AND s.complete=1
       AND s.manifest_hash=a.candidate_hash AND s.original_base=a.base_revision
+      AND (?6 IS NULL OR p.id=?6)
       AND (?5=0 OR (
           t.lifecycle='done' AND a.status='done' AND a.human_acceptance_at IS NOT NULL
           AND a.accepted_snapshot_id=s.id AND w.base_revision=a.base_revision
@@ -92,12 +97,17 @@ fn manifest(id: &str, raw: &str, hash: &str, repository: &str) -> Result<Snapsho
 pub(crate) enum View {
     Comparison,
     AcceptedPatch,
+    AcceptedFiles,
 }
 
 pub(crate) fn read(store: &Store, artifacts: &Path, request: Request, view: View) -> Result<Value> {
-    let export = view == View::AcceptedPatch;
+    let export = view != View::Comparison;
     ensure!(
-        !export || request.index.is_none(),
+        request.project_id.is_some() == (view == View::AcceptedFiles),
+        "Invalid project binding"
+    );
+    ensure!(
+        view != View::AcceptedPatch || request.index.is_none(),
         "Cannot export a partial result"
     );
     let args = params![
@@ -105,7 +115,8 @@ pub(crate) fn read(store: &Store, artifacts: &Path, request: Request, view: View
         request.attempt_id,
         request.snapshot_id,
         request.candidate_hash,
-        export
+        export,
+        request.project_id
     ];
     let (raw, repository, base, original, policy) =
         store.lock()?.query_row(CURRENT, args, |row| {
@@ -154,7 +165,13 @@ pub(crate) fn read(store: &Store, artifacts: &Path, request: Request, view: View
         }
         Ok(())
     };
-    if let Some((id, hash, raw)) = original {
+    if view == View::AcceptedFiles {
+        ensure!(
+            original.is_none() && candidate.baseline_snapshot_id.is_none(),
+            "Not isolated"
+        );
+        accepted_files(artifacts, &candidate, &request, &mut response)?;
+    } else if let Some((id, hash, raw)) = original {
         ensure!(
             candidate.baseline_snapshot_id.as_deref() == Some(id.as_str()),
             "Incorrect baseline"
@@ -165,15 +182,15 @@ pub(crate) fn read(store: &Store, artifacts: &Path, request: Request, view: View
         ensure!(candidate.baseline_snapshot_id.is_none(), "Missing baseline");
         isolated_changes(&candidate, request.index, super::SNAPSHOT_LIMIT, visit)?;
     }
-    if export {
+    if view == View::AcceptedPatch {
         response
             .as_object_mut()
             .context("Missing request")?
             .remove("index");
         patch.finish(&mut response);
-    } else if request.index.is_some() {
+    } else if view == View::Comparison && request.index.is_some() {
         ensure!(response.get("file").is_some(), "No such change");
-    } else {
+    } else if view == View::Comparison {
         response["files"] = Value::Array(files);
     }
     // The store lock is released during filesystem and Git reads.
@@ -189,6 +206,61 @@ pub(crate) fn read(store: &Store, artifacts: &Path, request: Request, view: View
         "Candidate changed"
     );
     Ok(response)
+}
+
+// A full saved copy can exceed the desktop envelope. A page fits one maximum
+// (10 MiB) file or multiple smaller files, with room for base64 and metadata.
+// Only the hash-bound inventory supplies paths. Never traverse a caller's path.
+fn accepted_files(
+    artifacts: &Path,
+    candidate: &SnapshotManifest,
+    request: &Request,
+    response: &mut Value,
+) -> Result<()> {
+    let start = request.index.context("Missing starting index")?;
+    ensure!(
+        (start == 0 || start < candidate.entries.len())
+            && candidate.total_bytes <= super::SNAPSHOT_LIMIT,
+        "Invalid saved copy bounds"
+    );
+    let mut entries = Vec::new();
+    let mut bytes = 0;
+    let mut metadata = 0;
+    for entry in &candidate.entries[start..] {
+        ensure!(entry.bytes <= super::FILE_LIMIT, "Invalid saved file size");
+        bytes += entry.bytes;
+        metadata += serde_json::to_vec(entry)?.len() + 16;
+        if bytes > super::FILE_LIMIT || metadata > 512 * 1024 {
+            ensure!(!entries.is_empty(), "Saved path is too long");
+            break;
+        }
+        let mut value = serde_json::to_value(entry)?;
+        if entry.deleted {
+            ensure!(
+                entry.kind == "deleted" && valid_saved_path(&entry.path),
+                "Invalid deletion"
+            );
+        } else {
+            let data = saved_bytes(artifacts, &request.snapshot_id, entry)?;
+            if entry.kind == "symlink" {
+                let link = Path::new(std::str::from_utf8(&data)?);
+                ensure!(
+                    !link.is_absolute()
+                        && !link
+                            .components()
+                            .any(|c| c == std::path::Component::ParentDir),
+                    "Invalid saved link"
+                );
+            } else {
+                value["data"] = Value::String(STANDARD.encode(data));
+            }
+        }
+        entries.push(value);
+    }
+    response["entries"] = Value::Array(entries);
+    response["entry_count"] = json!(candidate.entries.len());
+    response["total_bytes"] = json!(candidate.total_bytes);
+    Ok(())
 }
 
 // Keep every Git difference. Only additions that match the original preparation
@@ -500,8 +572,23 @@ fn isolated_changes(
     Ok(())
 }
 
+// Capture reserves metadata only in the snapshot root. Nested files or
+// directories with the same name belong to the project.
+fn valid_saved_path(path: &str) -> bool {
+    path.split('/').enumerate().all(|(index, part)| {
+        !matches!(part, "" | "." | "..")
+            && !part.contains('\0')
+            && !part.eq_ignore_ascii_case(".git")
+            && (index != 0 || part != super::METADATA_DIR)
+    })
+}
+
 // Walk by directory descriptor so a replaced ancestor cannot redirect a read.
 fn saved_bytes(artifacts: &Path, id: &str, entry: &SnapshotEntry) -> Result<Vec<u8>> {
+    ensure!(
+        uuid::Uuid::parse_str(id)?.to_string() == id && valid_saved_path(&entry.path),
+        "Invalid saved path"
+    );
     let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
     let directory = flags | OFlag::O_DIRECTORY;
     let mode = Mode::empty();
@@ -509,16 +596,8 @@ fn saved_bytes(artifacts: &Path, id: &str, entry: &SnapshotEntry) -> Result<Vec<
     let mut parts = entry.path.split('/');
     let name = parts.next_back().context("Missing filename")?;
     for part in ["snapshots", id].into_iter().chain(parts) {
-        ensure!(
-            !matches!(part, "" | "." | ".." | super::METADATA_DIR),
-            "Invalid saved directory"
-        );
         parent = Dir::openat(Some(parent.as_raw_fd()), part, directory, mode)?;
     }
-    ensure!(
-        !matches!(name, "" | "." | ".." | super::METADATA_DIR),
-        "Invalid saved filename"
-    );
     let fd = Some(parent.as_raw_fd());
     if entry.kind == "symlink" {
         let link = nix::fcntl::readlinkat(fd, name)?;
@@ -540,7 +619,7 @@ fn saved_bytes(artifacts: &Path, id: &str, entry: &SnapshotEntry) -> Result<Vec<
         "Saved file changed"
     );
     let mut data = Vec::new();
-    file.take(TEXT_LIMIT + 1).read_to_end(&mut data)?;
+    file.take(super::FILE_LIMIT + 1).read_to_end(&mut data)?;
     ensure!(
         data.len() as u64 == entry.bytes && Some(hex::encode(Sha256::digest(&data))) == entry.hash,
         "Snapshot hash mismatch"

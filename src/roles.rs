@@ -1048,12 +1048,13 @@ impl RoleService {
             let connection = self.store.lock()?;
             crate::store::is_report_reminder(&connection, guidance_id)?
         };
-        let engine_generated = report_reminder
-            || matches!(
-                reason.as_deref(),
-                Some("engine_plan_rejection_notice")
-                    | Some("engine_plan_rejection_notice_blocked_hold")
-            );
+        let manager_notice = matches!(
+            reason.as_deref(),
+            Some("engine_manager_notice")
+                | Some("engine_plan_rejection_notice")
+                | Some("engine_plan_rejection_notice_blocked_hold")
+        );
+        let engine_generated = report_reminder || manager_notice;
         if engine_generated
             && matches!(
                 attention.as_str(),
@@ -1087,6 +1088,23 @@ impl RoleService {
         };
         if let Some(held) = held {
             return Ok(held_queued(&held));
+        }
+        let notify_bridge = {
+            let connection = self.store.lock()?;
+            manager_notice && crate::store::interactive_codex_manager(&connection, &session)?
+        };
+        if notify_bridge {
+            // The structured bridge and its display are long-lived children.
+            // Wake the authenticated idle bridge without pasting into the TUI.
+            // The claim rechecks the obligation, Stop and input ownership.
+            if self.store.active_input_lease_owner(&session)?.is_none() {
+                self.supervisor.notify_manager_notice(&session)?;
+            }
+            return Ok(serde_json::json!({
+                "action":"guidance_queued","guidance_id":guidance_id,
+                "attempt_id":attempt,"session_id":session,"state":"queued",
+                "reason":"awaiting_manager_turn","engine_generated":true
+            }));
         }
         if !self.supervisor.native_idle_ready(&session)? {
             return Ok(
@@ -1255,15 +1273,37 @@ impl RoleService {
     pub fn deliver_next_for_session(&self, session_id: &str) -> Result<Option<serde_json::Value>> {
         let guidance: Option<String> = {
             let connection = self.store.lock()?;
-            connection.query_row(
-                "SELECT g.id FROM guidance_messages g JOIN sessions s ON s.role_generation_id=g.role_generation_id
-                 JOIN attempts a ON a.id=g.attempt_id JOIN tasks t ON t.id=a.task_id
-                 WHERE s.id=?1 AND s.readiness_state='idle_candidate' AND g.state='queued'
-                 ORDER BY CASE WHEN g.reason IN ('engine_plan_rejection_notice','engine_plan_rejection_notice_blocked_hold')
-                   AND t.attention IN ('paused','pause_requested','needs_recovery') THEN 1 ELSE 0 END,
-                   g.created_at LIMIT 1",
-                params![session_id],|row|row.get(0),
-            ).optional()?
+            if crate::store::interactive_codex_manager(&connection, session_id)? {
+                let attempt: String = connection.query_row(
+                    "SELECT rg.attempt_id FROM sessions s JOIN role_generations rg
+                     ON rg.id=s.role_generation_id WHERE s.id=?1",
+                    [session_id],
+                    |row| row.get(0),
+                )?;
+                let Some(body) = crate::coordinator::current_manager_notice(&connection, &attempt)?
+                else {
+                    return Ok(None);
+                };
+                connection.query_row(
+                    "SELECT g.id FROM guidance_messages g JOIN sessions s
+                       ON s.role_generation_id=g.role_generation_id
+                     WHERE s.id=?1 AND s.status='running' AND s.readiness_state='idle_candidate'
+                       AND g.state='queued' AND g.body=?2
+                       AND g.reason IN ('engine_manager_notice','engine_plan_rejection_notice','engine_plan_rejection_notice_blocked_hold')
+                     ORDER BY g.created_at LIMIT 1",
+                    params![session_id,body], |row| row.get(0),
+                ).optional()?
+            } else {
+                connection.query_row(
+                    "SELECT g.id FROM guidance_messages g JOIN sessions s ON s.role_generation_id=g.role_generation_id
+                     JOIN attempts a ON a.id=g.attempt_id JOIN tasks t ON t.id=a.task_id
+                     WHERE s.id=?1 AND s.readiness_state='idle_candidate' AND g.state='queued'
+                     ORDER BY CASE WHEN g.reason IN ('engine_plan_rejection_notice','engine_plan_rejection_notice_blocked_hold')
+                       AND t.attention IN ('paused','pause_requested','needs_recovery') THEN 1 ELSE 0 END,
+                       g.created_at LIMIT 1",
+                    params![session_id],|row|row.get(0),
+                ).optional()?
+            }
         };
         guidance.map(|id| self.deliver_guidance(&id)).transpose()
     }

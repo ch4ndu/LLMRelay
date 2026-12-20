@@ -1,204 +1,172 @@
 import SwiftUI
 
 @MainActor
-struct Inbox: View {
+struct AllProjects: View {
     @ObservedObject var model: DesktopModel
-    @State private var search = ""
-    @FocusState private var searching: Bool
 
-    private var draftProjects: [J] {
-        let counts = model.ticketDraftCounts
-        return model.state["projects"].items.filter {
-            counts[$0.id] != nil && (model.workspaceProjectID.isEmpty || model.workspaceProjectID == $0.id)
-        }
-    }
+    @FocusState private var searching: Bool
+    private var index: WorkspaceIndex { model.workspaceIndex }
+    private var query: String { model.ticketFilters.globalSearch.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
-        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let projects = model.state["projects"].items
         let revision = model.state["revision"].text
-        let tickets = model.workspaceTickets.filter { $0.matches(query) }
-        let notices = model.workspaceIndex.notices.filter { item in
-            let project = item["target"]["project_id"].text
-            return (project.isEmpty || model.workspaceProjectID.isEmpty || project == model.workspaceProjectID)
-                && (query.isEmpty || [item["title"].text, item["reason"].text, item["task_title"].text]
-                    .contains { $0.localizedCaseInsensitiveContains(query) })
-        }
-        let selected = model.workspaceTickets.first { $0.id == model.taskID }
-        let showSelection = tickets.contains { $0.id == model.taskID }
-        HSplitView {
-            VStack(spacing: 0) {
-                header
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(spacing: 0) {
-                            if !notices.isEmpty {
-                                groupTitle("Workspace notices", notices.count)
-                                ForEach(notices, id: \.id) { item in
-                                    InboxNotice(model: model, item: item, revision: revision)
-                                }
-                            }
-                            ForEach([TicketLane.attention, .running, .queued, .draft, .done], id: \.self) { lane in
-                                let rows = tickets.filter { $0.lane == lane }
-                                if !rows.isEmpty {
-                                    groupTitle(lane == .running ? "Running" : lane.title, rows.count)
-                                    ForEach(rows) { row in
-                                        Button {
-                                            model.openOverview(.inbox, revision: revision, project: row.project.id, task: row.id)
-                                        } label: {
-                                            InboxRow(row: row, selected: selected?.id == row.id)
-                                        }
-                                        .buttonStyle(.plain)
-                                        .accessibilityAddTraits(selected?.id == row.id ? .isSelected : [])
-                                    }
-                                }
-                            }
-                            if query.isEmpty && !draftProjects.isEmpty {
-                                let counts = model.ticketDraftCounts
-                                groupTitle("Private · On this Mac", draftProjects.reduce(0) { $0 + (counts[$1.id] ?? 0) })
-                                ForEach(draftProjects, id: \.id) { project in
-                                    Button {
-                                        model.openOverview(.tickets, revision: revision, project: project.id)
-                                    } label: {
-                                        Label("View drafts in \(project["display_name"].text)", systemImage: "square.and.pencil")
-                                    }
-                                    .buttonStyle(.link)
-                                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10)
-                                }
-                            } else if tickets.isEmpty && notices.isEmpty {
-                                Text(query.isEmpty ? "No tickets or notices here." : "No matches. Clear search to see all items.")
-                                    .foregroundColor(.secondary).padding(.vertical, 22)
-                            }
-                        }.padding(.horizontal, 10).padding(.bottom, 16)
+        let drafts = model.ticketDraftCounts
+        let draftCount = drafts.values.reduce(0, +)
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(projects.isEmpty ? "Open your first project" : "All projects")
+                            .font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+                        Text(projects.isEmpty ? "Choose a local Git folder. You can check the branch and current edits before adding it." :
+                            "Each project has its own queue.").foregroundColor(.secondary)
                     }
-                    .onAppear { if let selected { proxy.scrollTo(selected.id, anchor: .center) } }
-                    .onChange(of: model.workspaceProjectID) { _ in search = "" }
+                    Spacer()
+                    if !projects.isEmpty {
+                        TextField("Find across projects", text: $model.ticketFilters.globalSearch)
+                            .textFieldStyle(.roundedBorder).desktopFind($searching)
+                            .frame(maxWidth: 190)
+                        if !model.ticketFilters.globalSearch.isEmpty {
+                            Button("Clear") { model.ticketFilters.globalSearch = "" }.desktopAction(.navigation)
+                        }
+                    }
+                    Button { model.addProject() } label: { Label("Add project", systemImage: "plus") }
+                        .desktopAction(projects.isEmpty ? .primary : .secondary)
+                        .disabled(model.addProjectRequest != nil)
                 }
-            }
-            .frame(minWidth: 230, idealWidth: 296, maxWidth: 322, maxHeight: .infinity)
-            .background(Color(nsColor: .windowBackgroundColor))
-            ZStack {
-                if let selected {
-                    InboxDetail(model: model, ticket: selected).id(selected.id)
-                        .opacity(showSelection ? 1 : 0)
-                        .disabled(!showSelection).accessibilityHidden(!showSelection)
-                }
-                if !showSelection {
-                    placeholder(query: query, hasRows: !tickets.isEmpty || !notices.isEmpty)
-                }
-            }
-            .frame(minWidth: 506, maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(nsColor: .controlBackgroundColor))
-        }
-        .onChange(of: model.workspaceSearchRequested) { requested in
-            if requested { searching = true; model.workspaceSearchRequested = false }
-        }
-    }
-
-    private var header: some View {
-        VStack(spacing: 10) {
-            HStack {
-                Text("Inbox").font(.title2.bold())
-                Spacer()
-            }.frame(height: 30)
-            HStack(spacing: 7) {
-                Image(systemName: "magnifyingglass")
-                TextField("Search tickets", text: $search)
-                    .textFieldStyle(.plain).focused($searching).foregroundColor(.primary)
-                if search.isEmpty {
-                    Text("⌘F").font(.caption)
+                if !query.isEmpty {
+                    searchResults(revision)
+                } else if projects.isEmpty {
+                    HStack(alignment: .top, spacing: 14) {
+                        step("folder", "Open a project", "Use an existing folder.")
+                        step("pencil", "Describe a task", "Choose one agent or a team.")
+                        step("checkmark.circle", "Review the result", "Check the changes and decide.")
+                    }.padding(.top, 12)
                 } else {
-                    Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.plain).desktopIcon("Clear search")
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 295), spacing: 14)], spacing: 14) {
+                        ForEach(projects, id: \.id) { project in
+                            projectCard(project)
+                        }
+                    }
                 }
-            }
-            .foregroundColor(.secondary).padding(8)
-            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(searching ? Color.accentColor : Color.secondary.opacity(0.16)))
-            if !model.workspaceProjectID.isEmpty {
-                Button { model.filterWorkspace("") } label: {
-                    Label("All projects", systemImage: "chevron.backward")
-                }.buttonStyle(.link).frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }.padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 6)
+                if query.isEmpty && (!projects.isEmpty || !index.notices.isEmpty) {
+                    taskGroup(.attention, title: "Needs you", extra: index.notices.count, revision: revision)
+                    ForEach(index.notices, id: \.id) { item in
+                        ProjectNotice(model: model, item: item, revision: revision)
+                    }
+                    taskGroup(.running, title: "In progress", revision: revision)
+                    taskGroup(.draft, title: "Drafts", extra: draftCount, revision: revision)
+                    ForEach(projects, id: \.id) { project in
+                        if let count = drafts[project.id], count > 0 {
+                            Button {
+                                model.openOverview(.tickets, revision: revision, project: project.id)
+                            } label: {
+                                Label("\(project["display_name"].text) · On this Mac (\(count))", systemImage: "square.and.pencil")
+                            }.desktopAction(.navigation)
+                        }
+                    }
+                }
+            }.padding(28)
+        }.background(Color(nsColor: .textBackgroundColor))
     }
 
-    private func groupTitle(_ label: String, _ count: Int) -> some View {
+    private func step(_ symbol: String, _ title: String, _ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Image(systemName: symbol).foregroundColor(.accentColor).font(.title)
+            Text(title).font(.headline)
+            Text(text).foregroundColor(.secondary)
+        }.taskPanel()
+    }
+
+    private func projectCard(_ project: J) -> some View {
+        let tickets = index.byProject[project.id] ?? []
+        let active = tickets.filter { $0.lane == .running || ($0.lane == .attention && !$0.task["active_attempt"].id.isEmpty) }.count
+        let queued = tickets.filter { $0.task["lifecycle"] == "ready" }.count
+        let path = project["repository_path"].text
+        return Button { model.filterWorkspace(project.id) } label: {
+            VStack(alignment: .leading, spacing: 15) {
+                HStack(spacing: 14) {
+                    ProjectBadge(project: project).scaleEffect(1.5).padding(5)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(verbatim: project["display_name"].text).font(.title3.bold())
+                        Text(verbatim: (path as NSString).abbreviatingWithTildeInPath)
+                            .foregroundColor(.secondary).help(path)
+                    }.lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Image(systemName: "chevron.right").foregroundColor(.secondary)
+                }
+                Divider()
+                HStack(spacing: 6) {
+                    Circle().fill(active > 0 ? Color.accentColor : Color.secondary).frame(width: 7, height: 7)
+                    Text("\(active) active · \(queued) queued")
+                    if project["queue_paused"].flag && queued > 0 {
+                        Text("· Auto start off").foregroundColor(.secondary)
+                    }
+                }.font(.callout)
+            }.taskPanel().contentShape(Rectangle())
+        }.buttonStyle(.plain).help("Open board for " + project["display_name"].text)
+    }
+
+    @ViewBuilder private func searchResults(_ revision: String) -> some View {
+        let projects = model.state["projects"].items.filter {
+            $0["display_name"].text.localizedCaseInsensitiveContains(query) ||
+                $0["repository_path"].text.localizedCaseInsensitiveContains(query)
+        }
+        let tasks = index.tickets.filter { $0.matches(query) }
+        let notices = index.notices.filter {
+            $0["title"].text.localizedCaseInsensitiveContains(query) || $0["reason"].text.localizedCaseInsensitiveContains(query)
+        }
+        if projects.isEmpty && tasks.isEmpty && notices.isEmpty {
+            Text("No results. Try another search.").foregroundColor(.secondary).taskPanel()
+        }
+        ForEach(projects, id: \.id) { project in projectCard(project) }
+        ForEach(notices, id: \.id) { item in ProjectNotice(model: model, item: item, revision: revision) }
+        taskRows(tasks, revision: revision)
+    }
+
+    @ViewBuilder private func taskGroup(_ lane: TicketLane, title: String, extra: Int = 0, revision: String) -> some View {
+        let rows = index.tickets.filter { $0.lane == lane }
         HStack {
-            Text(label)
-            Spacer()
-            Text("\(count)").monospacedDigit()
+            Image(systemName: lane.symbol).foregroundColor(lane.color)
+            Text(title).font(.title3.bold())
+            Text("\(rows.count + extra)").font(.caption.bold()).foregroundColor(.secondary)
+        }.padding(.top, 16)
+        if rows.isEmpty && extra == 0 {
+            Text("Nothing here yet").foregroundColor(.secondary).taskPanel()
         }
-        .font(.callout.weight(.semibold)).foregroundColor(.secondary)
-        .padding(.horizontal, 10).padding(.top, 15).padding(.bottom, 7)
+        taskRows(rows, revision: revision)
     }
 
-    private func placeholder(query: String, hasRows: Bool) -> some View {
-        VStack(spacing: 14) {
-            if model.state.isNull || model.readOnly {
-                Text("Inbox is offline").font(.title2.bold())
-                Text("Check the service in Overview, then refresh to see current tickets.")
-            } else if !query.isEmpty {
-                Image(systemName: "magnifyingglass").font(.largeTitle)
-                Text(hasRows ? "Choose a search result" : "No matches").font(.title2.bold())
-                Button("Clear search") { search = "" }
-            } else if model.state["projects"].items.isEmpty {
-                Image(systemName: "folder.badge.plus").font(.system(size: 40)).foregroundColor(.accentColor)
-                Text("Add your first project").font(.title.bold())
-                Text("Choose a local Git repository to get started.").foregroundColor(.secondary)
-                Button("Add project…") { model.addProject() }.desktopAction(.primary)
-                Button("Review providers") { model.openProviders(.overview) }.desktopAction(.navigation)
-            } else if !hasRows && !draftProjects.isEmpty {
-                Image(systemName: "square.and.pencil").font(.largeTitle).foregroundColor(.secondary)
-                Text("You have drafts on this Mac").font(.title2.bold())
-                Text("Resume a draft and save it to the project to see it in Inbox.")
-                if draftProjects.count == 1, let project = draftProjects.first {
-                    Button("View local drafts") {
-                        model.openOverview(.tickets, revision: model.state["revision"].text, project: project.id)
-                    }.desktopAction(.primary)
-                } else {
-                    Text("Choose a project under Private on the left.")
-                }
-            } else {
-                Image(systemName: "tray").font(.largeTitle).foregroundColor(.secondary)
-                Text(hasRows ? "Select an item to review" : "No tickets here yet").font(.title2.bold())
-                if !hasRows {
-                    Text("Choose New ticket in the sidebar to describe the work.").foregroundColor(.secondary)
-                }
-            }
-        }.padding(20)
+    private func taskRows(_ rows: [WorkspaceTicket], revision: String) -> some View {
+        ForEach(rows) { ticket in
+            Button {
+                model.openBoardTicket(ticket, revision: revision)
+            } label: {
+                HStack(spacing: 14) {
+                    Text(verbatim: ticket.project["display_name"].text).lineLimit(1)
+                        .frame(maxWidth: 140, alignment: .leading).foregroundColor(.secondary)
+                    Text(verbatim: ticket.task["title"].text).fontWeight(.semibold).lineLimit(2)
+                    Spacer()
+                    Text(verbatim: ticket.status).font(.callout.weight(.medium))
+                        .foregroundColor(ticket.statusColor).lineLimit(2).frame(maxWidth: 190, alignment: .trailing)
+                    Image(systemName: "chevron.right").foregroundColor(.secondary)
+                }.taskPanel().contentShape(Rectangle())
+            }.buttonStyle(.plain).help(ticket.id)
+        }
     }
 }
 
-private struct InboxRow: View {
-    let row: WorkspaceTicket
-    let selected: Bool
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 6) {
-                ProjectBadge(project: row.project)
-                Text(verbatim: row.project["display_name"].text).lineLimit(1)
-                Spacer(minLength: 4)
-                Text(verbatim: row.timestamp).font(.caption.monospacedDigit()).fixedSize()
-            }.foregroundColor(.secondary).font(.callout)
-            Text(verbatim: row.task["title"].text)
-                .font(.system(size: 14, weight: .semibold)).lineLimit(2).multilineTextAlignment(.leading)
-            HStack(spacing: 5) {
-                Image(systemName: row.statusSymbol)
-                Text(verbatim: row.status).lineLimit(2)
-            }
-            .font(.callout.weight(.medium)).foregroundColor(row.statusColor)
-        }
-        .padding(11).frame(maxWidth: .infinity, alignment: .leading)
-        .background(selected ? Color.accentColor.opacity(0.1) : .clear, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(selected ? Color.accentColor.opacity(0.32) : .clear))
-        .overlay(alignment: .bottom) { if !selected { Divider().padding(.horizontal, 10) } }
-        .contentShape(Rectangle())
+extension View {
+    func taskPanel() -> some View {
+        padding(16).frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 11))
+            .overlay(RoundedRectangle(cornerRadius: 11).stroke(Color.secondary.opacity(0.18)))
     }
 }
 
 @MainActor
-private struct InboxNotice: View {
+struct ProjectNotice: View {
     @ObservedObject var model: DesktopModel
     let item: J
     let revision: String
@@ -226,18 +194,18 @@ private struct InboxNotice: View {
         let target = item["target"]
         let setup = currentSetup
         let sessions = setupSessions(setup)
+        let run = model.preparation.flatMap { setup != nil && $0.projectID == target["project_id"].text ? $0 : nil }
         let preparing = setup?["state"] == "discovery" && sessions.isEmpty
-        let paused = preparing && setup?["can_cancel_preparation"] == true && setup?["discovery_attempt_id"].text.isEmpty == false
-        let action = preparing ? (paused ? "Review and start…" : "Review setup") : item["action"]["label"].text
+        let action = target["kind"] == "project_setup" ? "Project settings" : item["action"]["label"].text
         VStack(alignment: .leading, spacing: 6) {
-            if preparing {
+            if let run {
+                Text(verbatim: run.title).font(.headline)
+                Text("Preparing this task’s team")
+            } else if preparing || target["kind"] == "project_setup" {
                 let project = model.state["projects"].items.first { $0["id"] == target["project_id"] }
                 Text(verbatim: project?["display_name"].text ?? "").font(.headline)
-                Text(paused ? "Setup is paused. The manager hasn’t started." : "Review setup before continuing.")
-                if paused {
-                    Text("Starting lets the manager read this project and use account quota. You can also cancel preparation.")
-                        .font(.callout)
-                }
+                Text(preparing ? "Agent checks are paused. Open the task to continue, or cancel the checks in Project settings."
+                               : "Check the agent sessions or return to the task for the next step.")
             } else {
                 Text(verbatim: item["title"].text).font(.headline)
                 Text(verbatim: item["reason"].text).font(.callout).textSelection(.enabled)
@@ -251,7 +219,11 @@ private struct InboxNotice: View {
                     }.desktopAction(.navigation)
                 }
             }
-            if !target.isNull {
+            if let run {
+                Button("Open task") {
+                    model.openOverview(.inbox, revision: revision, project: run.projectID, task: run.taskID)
+                }.desktopAction(.navigation)
+            } else if !target.isNull {
                 Button(action) {
                     guard revision == model.state["revision"].text else {
                         model.showError(DesktopError.stale.localizedDescription)
@@ -263,14 +235,12 @@ private struct InboxNotice: View {
             ForEach(item["held_tasks"].items, id: \.heldTaskID) { held in
                 let task = model.state["tasks"].items.first { $0.id == held.heldTaskID }
                 Button(task?["title"].text ?? held.heldTaskID) {
-                    var target = held
-                    target["kind"] = "task"
-                    model.navigate(.tickets, target: target)
+                    model.openOverview(.inbox, revision: revision, project: target["project_id"].text, task: held.heldTaskID)
                 }
             }
-            if !item["details"].text.isEmpty || (preparing && !paused) {
+            if !item["details"].text.isEmpty || (target["kind"] == "project_setup" && !item["reason"].text.isEmpty) {
                 DisclosureGroup("Details") {
-                    if preparing && !paused { Text(verbatim: item["reason"].text).textSelection(.enabled) }
+                    if target["kind"] == "project_setup" { Text(verbatim: item["reason"].text).textSelection(.enabled) }
                     Text(verbatim: item["details"].text).font(.caption.monospaced()).textSelection(.enabled)
                 }
             }

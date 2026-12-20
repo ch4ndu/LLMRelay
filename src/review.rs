@@ -134,6 +134,68 @@ pub(crate) fn bind_checkout_delta(
     crate::store::json_hash(manifest)
 }
 
+// Queued work can inherit an accepted result or the starting files of a cancelled
+// task. Rework keeps the baseline of the original attempt.
+fn verify_original_handoff(
+    connection: &Connection,
+    task: &str,
+    path: &str,
+    identity: &serde_json::Value,
+    current: &SnapshotManifest,
+) -> Result<()> {
+    let predecessor = connection
+        .query_row(
+            "SELECT a.id,w.path,w.policy_json,s.manifest_json,s.manifest_hash
+             FROM tasks waiting JOIN tasks previous ON previous.project_id=waiting.project_id
+             JOIN attempts a ON a.task_id=previous.id
+             JOIN workspaces w ON w.attempt_id=a.id
+             JOIN claims c ON c.attempt_id=a.id
+             LEFT JOIN snapshots s ON s.complete=1 AND (
+                (c.state='complete' AND s.id=a.accepted_snapshot_id AND s.attempt_id=a.id
+                 AND s.manifest_hash=a.candidate_hash)
+                OR (c.state='cancelled' AND s.kind='baseline'
+                    AND s.id=json_extract(w.policy_json,'$.baseline_snapshot_id')
+                    AND EXISTS (SELECT 1 FROM attempts origin
+                                WHERE origin.id=s.attempt_id AND origin.task_id=previous.id)))
+             WHERE waiting.id=?1 AND previous.id!=waiting.id
+               AND ((c.state='complete' AND a.status='done' AND a.human_acceptance_at>=waiting.ready_at)
+                    OR (c.state='cancelled' AND c.updated_at>=waiting.ready_at))
+               AND json_extract(w.policy_json,'$.workspace_mode')='main_checkout'
+             ORDER BY CASE WHEN c.state='cancelled' THEN c.updated_at ELSE a.human_acceptance_at END DESC,
+                      a.rowid DESC LIMIT 1",
+            [task],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((attempt, location, policy, manifest, hash)) = predecessor else {
+        return Ok(());
+    };
+    let (Some(manifest), Some(hash)) = (manifest, hash) else {
+        bail!("The previous result is unavailable. Review the original folder and queue this task again.")
+    };
+    let expected: SnapshotManifest = serde_json::from_str(&manifest)?;
+    let policy: serde_json::Value = serde_json::from_str(&policy)?;
+    if location != path
+        || &policy["checkout_identity"] != identity
+        || hash != hex::encode(Sha256::digest(serde_json::to_vec(&expected)?))
+        || expected.repository_identity != current.repository_identity
+        || expected.candidate_head != current.candidate_head
+        || expected.entries != current.entries
+        || connection.query_row(ACTIVE_WRITER_SQL, [&attempt], |row| row.get::<_, bool>(0))?
+    {
+        bail!("The original folder changed. Review the files and restore the last accepted or starting files before retrying, or cancel and queue a new task.")
+    }
+    Ok(())
+}
+
 impl ReviewService {
     pub fn new(store: Store, artifacts: PathBuf) -> Self {
         Self {
@@ -250,6 +312,7 @@ impl ReviewService {
         {
             bail!("Workspace or writer ownership changed while the starting snapshot was captured")
         }
+        verify_original_handoff(&transaction, &task_id, &path, &checkout_identity, &first)?;
         let mut updated_policy = policy;
         updated_policy["checkout_identity"] = checkout_identity;
         if let Some(existing) = updated_policy["baseline_snapshot_id"].as_str() {

@@ -1,4 +1,5 @@
 use super::bounded_inspection;
+use crate::model_catalog::{ModelCatalogEntry, ModelCatalogResponse, MAX_MODELS};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
@@ -166,14 +167,110 @@ fn inspection_path() -> anyhow::Result<std::ffi::OsString> {
     )?)
 }
 
+fn inspection_command(executable: &Path) -> Option<Command> {
+    let mut command = Command::new(executable);
+    command
+        .env_clear()
+        .env("HOME", std::env::var_os("HOME")?)
+        .env("PATH", inspection_path().ok()?)
+        .env("CMUX_ANTIGRAVITY_HOOKS_DISABLED", "1")
+        .current_dir("/");
+    Some(command)
+}
+
+// A model list can contact AGY. Keep it separate from passive local catalog checks.
+pub(crate) fn models(bundles: &crate::provider_compatibility::BundleSet) -> ModelCatalogResponse {
+    let unavailable = |reason| ModelCatalogResponse::unavailable("agy", reason);
+    let failure = "Couldn’t load models. Check sign-in with agy login --status and try again, or enter an exact model ID.";
+    let provider = crate::domain::Provider::Agy;
+    let Ok(executable) = super::locate_provider_executable(provider) else {
+        return unavailable("Couldn’t find AGY. Check the installation in Providers.");
+    };
+    let Some(mut command) = inspection_command(&executable) else {
+        return unavailable(failure);
+    };
+    let Ok(version) = inspect_version(&mut command) else {
+        return unavailable("Couldn’t check the AGY version. Check the installation in Providers.");
+    };
+    let profile = super::provider_fingerprint(provider, &executable).and_then(|executable| {
+        let installation = super::ProviderInstallation {
+            provider,
+            executable,
+            executable_version: version,
+        };
+        super::checked_profile(bundles, &installation, "diagnostics")
+    });
+    if !profile.is_ok_and(|v| {
+        Diagnostics::for_version(&v) != Diagnostics::VersionOnly && supports_interactive(&v)
+    }) {
+        return unavailable("Model lookup is unavailable for this AGY installation. Check compatibility in Providers.");
+    }
+    let Some(mut command) = inspection_command(&executable) else {
+        return unavailable(failure);
+    };
+    let Ok((status, bytes)) = bounded_inspection(
+        command.arg("models"),
+        "list AGY models",
+        Duration::from_secs(8),
+    ) else {
+        return unavailable(failure);
+    };
+    if !status.success() {
+        return unavailable(failure);
+    }
+    let Some(models) = model_entries(&bytes) else {
+        return unavailable(failure);
+    };
+    ModelCatalogResponse {
+        provider: "agy".into(),
+        state: "available",
+        advisory_only: true,
+        fetched_at: Some(chrono::Utc::now().to_rfc3339()),
+        stale: None,
+        models,
+        reason: None,
+    }
+}
+
+// AGY prints one ID per line, optionally followed by a tab and a display label.
+// Only project recognized public model IDs, never labels or diagnostics.
+fn model_entries(bytes: &[u8]) -> Option<Vec<ModelCatalogEntry>> {
+    let mut entries: Vec<ModelCatalogEntry> = Vec::new();
+    for line in std::str::from_utf8(bytes).ok()?.lines() {
+        if line.is_empty() || line == "Fetching available models..." {
+            continue;
+        }
+        let slug = line.split('\t').next()?;
+        super::require_provider_word("model", slug).ok()?;
+        let (family, variant) = slug.split_once('-')?;
+        if !variant.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+            || !variant
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+        {
+            return None;
+        }
+        if !matches!(family, "gemini" | "gemma" | "claude" | "gpt")
+            || entries.iter().any(|entry| entry.slug == slug)
+        {
+            continue;
+        }
+        if entries.len() == MAX_MODELS {
+            return None;
+        }
+        entries.push(ModelCatalogEntry {
+            slug: slug.to_owned(),
+            display_name: None,
+            visibility: None,
+            efforts: Vec::new(),
+        });
+    }
+    (!entries.is_empty()).then_some(entries)
+}
+
 fn inspect_usage(executable: &Path) -> Option<Vec<QuotaWindow>> {
     let (status, bytes) = bounded_inspection(
-        Command::new(executable)
-            .env_clear()
-            .env("HOME", std::env::var_os("HOME")?)
-            .env("PATH", inspection_path().ok()?)
-            .current_dir("/")
-            .args(["usage", "--json"]),
+        inspection_command(executable)?.args(["usage", "--json"]),
         "inspect AGY quota",
         Duration::from_secs(4),
     )
@@ -231,12 +328,7 @@ fn inspect_with(
     )
 }
 
-fn inspect_with_profiles(
-    bundles: &crate::provider_compatibility::BundleSet,
-    mut command: Command,
-    account: impl FnOnce(&str) -> anyhow::Result<SignIn>,
-    usage: impl FnOnce() -> Option<Vec<QuotaWindow>>,
-) -> Installation {
+fn inspect_version(command: &mut Command) -> Result<String, Installation> {
     let result = bounded_inspection(
         command.current_dir("/").arg("--version"),
         "inspect AGY version",
@@ -244,11 +336,11 @@ fn inspect_with_profiles(
     );
     let bytes = match result {
         Ok((status, bytes)) if status.success() => bytes,
-        Err(error) if missing_executable(&error) => return Installation::Unavailable,
-        _ => return Installation::InspectionFailed,
+        Err(error) if missing_executable(&error) => return Err(Installation::Unavailable),
+        _ => return Err(Installation::InspectionFailed),
     };
     let Ok(output) = std::str::from_utf8(&bytes) else {
-        return Installation::InspectionFailed;
+        return Err(Installation::InspectionFailed);
     };
     let version = output.trim();
     if version.len() > 96
@@ -257,8 +349,22 @@ fn inspect_with_profiles(
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b".-+".contains(&c))
     {
-        return Installation::InspectionFailed;
+        return Err(Installation::InspectionFailed);
     }
+    Ok(version.to_owned())
+}
+
+fn inspect_with_profiles(
+    bundles: &crate::provider_compatibility::BundleSet,
+    mut command: Command,
+    account: impl FnOnce(&str) -> anyhow::Result<SignIn>,
+    usage: impl FnOnce() -> Option<Vec<QuotaWindow>>,
+) -> Installation {
+    let version = match inspect_version(&mut command) {
+        Ok(version) => version,
+        Err(failure) => return failure,
+    };
+    let version = version.as_str();
     let provider = crate::domain::Provider::Agy;
     let executable = super::provider_fingerprint(provider, Path::new(command.get_program())).ok();
     let profile_for = |scope: &str| {
@@ -610,6 +716,49 @@ pub(crate) fn single_agent_native(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_models_return_only_distinct_public_ids_in_cli_order() {
+        let output = b"Fetching available models...\r\n\
+            gemini-4-neon-medium\tGemini 4 Neon (Medium)\r\n\
+            gemini-4-neon-high\tsensitive account text\n\
+            gemini-4-neon-medium\n\
+            claude-opus-5-5\n\
+            gpt-oss-120b\n\
+            gemma-4\n";
+        assert_eq!(
+            json!(model_entries(output).unwrap()),
+            json!([
+                {"slug":"gemini-4-neon-medium","efforts":[]},
+                {"slug":"gemini-4-neon-high","efforts":[]},
+                {"slug":"claude-opus-5-5","efforts":[]},
+                {"slug":"gpt-oss-120b","efforts":[]},
+                {"slug":"gemma-4","efforts":[]}
+            ])
+        );
+    }
+
+    #[test]
+    fn agy_models_reject_errors_secrets_and_unbounded_lists() {
+        for output in [
+            "Fetching available models...\n",
+            "Error: Please sign in to view available models.",
+            "gemini-4-neon-high\nuser@example.com",
+            "sk-private-key",
+            "--model",
+            "gemini-4/../../other",
+            "gemini-4 with extra text",
+            "gemini-4\u{1b}[0m",
+        ] {
+            assert!(model_entries(output.as_bytes()).is_none());
+        }
+        assert!(model_entries(b"gemini-4\xff").is_none());
+        assert!(model_entries(format!("gemini-{}", "x".repeat(122)).as_bytes()).is_none());
+        let mut output: String = (0..MAX_MODELS).map(|i| format!("gemini-{i}\n")).collect();
+        assert_eq!(model_entries(output.as_bytes()).unwrap().len(), MAX_MODELS);
+        output.push_str("gemini-extra");
+        assert!(model_entries(output.as_bytes()).is_none());
+    }
 
     #[test]
     fn agy_quota_distinguishes_missing_usage_from_exhaustion() {

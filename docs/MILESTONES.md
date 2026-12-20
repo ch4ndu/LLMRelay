@@ -1,4 +1,43 @@
-# LLMRelay milestones
+# Taskdeck milestones
+
+## Task preparation from the board
+
+The [first-task flow](PROJECT_SETUP.md#choose-your-setup-path) starts from
+**New task**. Each task selects its workflow, agent or saved team and working
+folder. Taskdeck coordinates the approved checks from that task. Recover
+an interrupted check in **Project settings → Repository & defaults**.
+**Providers** shows local status, usage and verification history.
+
+The [Manager terminal](TASKDECK_MANAGER.md) release checks include a
+rechecked team using structured Codex CLI 0.178.0. Verify that plain-text
+questions and active steering stay on the same thread, the original bridge
+keeps tool and permission authority, and input ends at handoff. Older
+structured Manager sessions remain activity-only.
+
+For compatible TRIP teams, the [original-folder checks](OPERATIONS.md#main-checkout-verification-recovery)
+can record exact passing results after consent. New Single agent tasks
+require **Separate workspace**. Acceptance checks for this milestone
+include interrupted preparation, changed settings, ambiguous reports, cleanup
+failures and restart with fresh consent. Plan approval, file access, command
+permission and result acceptance remain separate decisions.
+
+## Next after the redesign — Claude and AGY Managers
+
+The next milestone is to qualify **Claude Code** and **Google Antigravity
+(AGY Neon)** as interactive TRIP Managers on the redesigned Mac app.
+Start with Claude Code 2.1.352 and AGY 1.6.1, the versions observed on
+December 19. Confirm the installed versions again before starting.
+
+- [ ] Qualify Claude Code as Manager on a disposable project.
+- [ ] Qualify AGY Neon as Manager on a disposable project, including folder
+  trust and recovery when its tools are unavailable.
+- [ ] For each provider, verify a saved mixed team from the board through
+  Watch, a resumed conversation, review and the next queued task. Record
+  the exact versions and independently review the evidence before enabling
+  the role. Follow the [qualification plan](NEXT_MILESTONE_PLAN.md#next-after-the-redesign).
+- [ ] Revisit the [shared memory plan](TASKDECK_SHARED_MEMORY_PLAN.html)
+  with a handoff between two providers. Keep the existing project ledger
+  and explicit knowledge attachments available.
 
 ## macOS service startup
 
@@ -15,7 +54,7 @@ and troubleshooting steps. A real logout and login remains a manual check.
 workspace in `e85055a`. [Review a saved result](OPERATIONS.md#review-a-saved-result)
 before accepting it or requesting rework.
 
-- [x] Open **View changes** from Inbox and the review screen for both Single
+- [x] Open **View changes** from a task and the review screen for both Single
   agent and TRIP. Use a separate, resizable macOS window with full-screen
   support. Keep the main window usable and the comparison tied to its ticket.
 - [x] List changed files and let users jump between files and changes. Show
@@ -38,6 +77,12 @@ before accepting it or requesting rework.
 
 Line comments now feed a single rework request. The [T3 Code comparison](T3_CODE_COMPARISON.md)
 records the design references and other ideas considered.
+
+## Historical checkpoints
+
+Earlier milestones below describe the controls and qualification contracts
+at their recorded dates. For current task and recovery actions, follow
+[the task guide](WORKFLOWS.md) and [operations](OPERATIONS.md).
 
 ## Active qualification update — October 15, 2026
 

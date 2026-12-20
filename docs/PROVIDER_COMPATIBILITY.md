@@ -2,10 +2,25 @@
 
 The [public repository](https://github.com/ch4ndu/LLMRelay-Compatibility)
 distributes one signed data file per release. Each entry maps an exact CLI
-build and feature to a profile shipped in LLMRelay. Protocol, launcher and
+build and feature to a profile shipped in Taskdeck. Protocol, launcher and
 permission changes outside those profiles still need an app release. A new
 catalog cannot sign a user in, grant folder trust or carry project verification
 to a changed executable.
+
+## Check an installed CLI
+
+In Taskdeck, open **Providers** and choose **Check for compatibility updates**.
+For an offline update, choose **Import signed update…** and select the signed
+JSON file. Sign in through the provider’s own CLI. In **New task**, check the
+selected agent or team and workspace again before authorizing any paid checks.
+
+Support is specific to the feature. A successful sign-in check or Single agent
+writer check cannot qualify a TRIP Manager. New structured Codex Managers need
+`codex-cli 0.178.0` and a rechecked team for [interactive Watch](TASKDECK_MANAGER.md).
+[Claude Code and AGY Neon Manager qualification](NEXT_MILESTONE_PLAN.md#next-after-the-redesign)
+is still pending for the redesigned workflow.
+
+The remaining steps are for maintainers publishing a catalog.
 
 ## Signing keys
 
@@ -36,19 +51,23 @@ remove a compromised key from older installations.
 
 ## Prepare and review
 
-Run from this repository using a reviewed release build of LLMRelay. Pass
+Run from this repository using a reviewed release build of Taskdeck. Pass
 `--host PATH` before the command to select a different release executable.
 For **every command** after the first release, add
 `--previous PATH` with the latest signed asset. The previous file must pass
 signature validation even if it expired. Only a fresh release may grant access.
 
-This example compares two trusted Claude builds on an Apple Silicon Mac.
+Set `PREVIOUS` to the path of the latest signed file. Use the same file
+through publication. This example compares a new Claude build with its
+embedded baseline on an Apple Silicon Mac. Choose a candidate whose scopes
+are absent from the previous catalog. Omitting `--previous` is only for
+creating the first release.
 
 ```sh
-python3 scripts/provider-compatibility.py prepare --provider claude \
+python3 scripts/provider-compatibility.py prepare --previous "$PREVIOUS" --provider claude \
   --baseline ~/.local/share/claude/versions/2.1.351 --candidate ~/.local/bin/claude \
   --scope writer --scope diagnostics --out .local/catalog.json
-python3 scripts/provider-compatibility.py review .local/catalog.json
+python3 scripts/provider-compatibility.py review .local/catalog.json --previous "$PREVIOUS"
 ```
 
 Preparation runs the local version and help commands, reports changed flags
@@ -108,14 +127,14 @@ and sufficiency.
 
 Set `APPROVED` to the exact payload SHA-256 from the independent decision.
 The signer uses the [DSSE envelope](https://github.com/ch4ndu/LLMRelay-Compatibility/blob/master/SIGNING.md).
-LLMRelay verifies the resulting file before the upload.
+Taskdeck verifies the resulting file before the upload.
 
 ```sh
 python3 scripts/provider-compatibility.py sign .local/catalog.json \
-  --slot publishing-1 --review .local/review.json --approve "$APPROVED" \
+  --previous "$PREVIOUS" --slot publishing-1 --review .local/review.json --approve "$APPROVED" \
   --out .local/compatibility.signed.json
 python3 scripts/provider-compatibility.py publish .local/compatibility.signed.json \
-  --review .local/review.json --approve "$APPROVED"
+  --previous "$PREVIOUS" --review .local/review.json --approve "$APPROVED"
 ```
 
 Publish uses your GitHub CLI account to create a draft, attach the verified

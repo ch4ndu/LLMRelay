@@ -4,7 +4,7 @@ use crate::domain::{
     DecisionOwnership, DecisionPrerequisite, DecisionSubject, OperationResult, DECISION_SCHEMA_V1,
 };
 use crate::store::Store;
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -158,7 +158,7 @@ fn load_ready_tasks(connection: &Connection) -> Result<Vec<ReadyTask>> {
          FROM tasks t JOIN projects p ON p.id=t.project_id
          LEFT JOIN scheduler_projects sp ON sp.project_id=p.id
          WHERE t.lifecycle='ready' AND t.archived_at IS NULL
-         ORDER BY COALESCE(sp.last_claimed_at,''),t.priority DESC,t.manual_order,t.created_at",
+         ORDER BY COALESCE(sp.last_claimed_at,''),t.priority DESC,t.manual_order,t.created_at,t.rowid",
     )?;
     let tasks = statement
         .query_map([], |row| {
@@ -178,6 +178,31 @@ fn load_ready_tasks(connection: &Connection) -> Result<Vec<ReadyTask>> {
     Ok(tasks)
 }
 
+// A failed prerequisite at the front of the original-folder queue must not
+// let a later task jump ahead, even on a subsequent scheduler tick or restart.
+fn original_queue_predecessor(
+    connection: &Connection,
+    task: &ReadyTask,
+) -> Result<Option<(String, String)>> {
+    if crate::workflow::task_workspace_mode(connection, &task.task_id)?
+        != crate::domain::WorkspaceMode::MainCheckout
+    {
+        return Ok(None);
+    }
+    let first: (String,String) = connection.query_row(
+        "SELECT t.id,t.title FROM tasks t
+         JOIN task_workflow_selections s ON s.task_id=t.id
+         WHERE t.project_id=?1 AND s.workspace_mode='main_checkout' AND t.archived_at IS NULL
+           AND (t.lifecycle='ready' OR (t.lifecycle='backlog' AND t.attention='needs_input'
+                AND EXISTS (SELECT 1 FROM operation_receipts r WHERE r.actor_key='human_control'
+                    AND r.operation_kind='human_command' AND json_extract(r.result_json,'$.entity_id')=t.id
+                    AND json_type(r.result_json,'$.detail.checkout_authorization')='object')))
+         ORDER BY t.priority DESC,t.manual_order,t.created_at,t.rowid LIMIT 1",
+        params![task.project_id], |row| Ok((row.get(0)?,row.get(1)?))
+    )?;
+    Ok((first.0 != task.task_id).then_some(first))
+}
+
 fn evaluate_ready_task(
     connection: &Connection,
     runtime: Option<&RuntimeAdmission>,
@@ -192,6 +217,22 @@ fn evaluate_ready_task(
         compatibility_bundles: runtime.compatibility_bundles.clone(),
     });
     let mut prerequisites = Vec::new();
+    if let Some((id, title)) = original_queue_predecessor(connection, &task)? {
+        return Ok(blocked_scheduler_evaluation(
+            &task,
+            "scheduler.original_queue_wait",
+            DecisionEvidenceState::Pending,
+            DecisionOwner::Service,
+            serde_json::json!({"task_id":id}),
+            Some(format!(
+                "Waiting for “{title}” to finish in the original folder."
+            )),
+            prerequisites,
+            SchedulerMutation::None,
+            None,
+            Vec::new(),
+        ));
+    }
     if let Err(error) = crate::knowledge::task_knowledge_confirmation_in(connection, &task.task_id)
     {
         return Ok(blocked_scheduler_evaluation(
@@ -302,6 +343,25 @@ fn evaluate_ready_task(
         }),
         None,
     ));
+    let delivery_pending:bool=connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operation_receipts WHERE actor_key=?1 AND operation_kind='taskdeck_delivery_pending')",
+        params![task.repository_identity], |row| row.get(0))?;
+    if delivery_pending {
+        return Ok(blocked_scheduler_evaluation(
+            &task,
+            "scheduler.delivery_pending",
+            DecisionEvidenceState::Pending,
+            DecisionOwner::Human,
+            serde_json::json!({"project_id":task.project_id}),
+            Some(
+                "Finish applying or undoing the previous result before starting this task.".into(),
+            ),
+            prerequisites,
+            SchedulerMutation::None,
+            None,
+            Vec::new(),
+        ));
+    }
     let conversation_reserved: bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM conversation_reservations WHERE repository_identity=?1 AND state!='released')",[&task.repository_identity],|row|row.get(0))?;
     if conversation_reserved {
         return Ok(blocked_scheduler_evaluation(&task,"scheduler.conversation_repository_reserved",DecisionEvidenceState::Pending,DecisionOwner::Service,
@@ -314,8 +374,11 @@ fn evaluate_ready_task(
              FROM claims claim JOIN tasks owner ON owner.id=claim.task_id
              WHERE claim.repository_identity=?1
                AND claim.state IN ('reserved','launching','running','unknown','stopping')
+               AND (?2=0 OR claim.state!='running' OR claim.task_id=?3 OR NOT EXISTS (
+                   SELECT 1 FROM workspaces w WHERE w.attempt_id=claim.attempt_id
+                   AND w.repository_identity=claim.repository_identity AND w.state='ready'))
              ORDER BY claim.created_at,claim.id LIMIT 1",
-            params![task.repository_identity],
+            params![task.repository_identity, crate::workflow::task_allows_parallel(connection,&task.task_id)?, task.task_id],
             |row| {
                 Ok((
                     row.get(0)?,
@@ -1116,6 +1179,7 @@ impl Scheduler {
         };
         let ReadyTask {
             task_id,
+            task_version,
             project_id,
             repository_identity,
             repository_path,
@@ -1130,7 +1194,23 @@ impl Scheduler {
         let claim_id = uuid::Uuid::new_v4().to_string();
         let mut workspace_policy =
             crate::workflow::workspace_policy_for_task(&transaction, &task_id)?;
-        let verification = crate::workflow::pending_checkout_verification(&transaction, &task_id)?;
+        let mut verification =
+            crate::workflow::pending_checkout_verification(&transaction, &task_id)?;
+        if let Some((_, detail)) = &mut verification {
+            if detail["queued_task_version"].is_i64() {
+                if detail["publish_functional"] == true {
+                    // Reordering can advance the ready task's version without
+                    // replacing its exact, previously approved folder check.
+                    detail["claimed_task_version"] = task_version
+                        .checked_add(1)
+                        .context("Task version exhausted")?
+                        .into();
+                }
+                detail["deadline_at"] = (chrono::Utc::now() + chrono::Duration::seconds(300))
+                    .to_rfc3339()
+                    .into();
+            }
+        }
         if let Some((_, ref detail)) = verification {
             if detail["authorization"] != workspace_policy["checkout_authorization"] {
                 bail!("The checkout changed after verification was requested; authorize it again before retrying")
@@ -1197,16 +1277,18 @@ impl Scheduler {
             &task_id,
             &attempt_id,
         )?;
-        transaction.execute("INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at) VALUES(?1,?2,?3,?4,'reserved',?5,?5)",
-            params![claim_id,task_id,attempt_id,repository_identity,now])?;
+        transaction.execute("INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at)
+            VALUES(?1,?2,?3,?4,?5,?5,?6,'reserved',?7,?7)", params![workspace_id,attempt_id,repository_identity,workspace_path.to_string_lossy(),base_revision,
+                workspace_policy.to_string(),now])?;
+        let separate = crate::workflow::task_allows_parallel(&transaction, &task_id)?;
+        transaction.execute("INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at,separate_workspace)
+            VALUES(?1,?2,?3,?4,'reserved',?5,?5,?6)",
+            params![claim_id,task_id,attempt_id,repository_identity,now,separate.then_some(&workspace_id)])?;
         if let Some((operation_id, detail)) = verification {
             transaction.execute("INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at,requested_operation_id)
                 VALUES(?1,?2,'main_checkout_verify','native_requested',1,?3,?4,?4,?1)",
                 params![operation_id,attempt_id,detail.to_string(),now])?;
         }
-        transaction.execute("INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at)
-            VALUES(?1,?2,?3,?4,?5,?5,?6,'reserved',?7,?7)", params![workspace_id,attempt_id,repository_identity,workspace_path.to_string_lossy(),base_revision,
-                workspace_policy.to_string(),now])?;
         transaction.execute("INSERT INTO scheduler_projects(project_id,last_claimed_at) VALUES(?1,?2) ON CONFLICT(project_id) DO UPDATE SET last_claimed_at=excluded.last_claimed_at", params![project_id,now])?;
         transaction.execute("UPDATE tasks SET lifecycle='in_progress',attention='none',version=version+1,updated_at=?1 WHERE id=?2", params![now,task_id])?;
         crate::workflow::record_workspace_dispatch_intent(

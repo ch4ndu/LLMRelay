@@ -16,7 +16,7 @@ for directory in (dist.parent, dist):
     if directory.is_symlink():
         raise SystemExit(f'Package output path must not be a symlink: {directory}')
     directory.mkdir(exist_ok=True)
-stage = dist / f'llmrelay-{version}-macos'
+stage = dist / f'Taskdeck-{version}-macos'
 archive = dist / f'{stage.name}.zip'
 ownership = dist / f'.{stage.name}.owned.json'
 publication = dist / f'.{stage.name}.publishing.json'
@@ -132,7 +132,7 @@ def prepare_package(work, bundle):
     for name in ('README.md', 'RESEARCH_AND_PLAN.md', 'THIRD_PARTY_NOTICES.md'):
         shutil.copy2(root / name, share / name)
     shutil.copytree(root / 'docs', share / 'docs')
-    shutil.copytree(bundle, candidate / 'LLMRelay.app')
+    shutil.copytree(bundle, candidate / 'Taskdeck.app')
     files = inventory(candidate)
     zip_path = work / archive.name
     subprocess.run(['/usr/bin/ditto', '-c', '-k', '--sequesterRsrc', '--keepParent',

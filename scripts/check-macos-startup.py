@@ -75,6 +75,17 @@ def exercise(binary, instance):
         try:
             require(boot not in boots, "Start reused a previous boot")
             boots.add(boot)
+            record = json.loads((instance / "run/instance.json").read_text())
+            require(record["boot_id"] == boot, "Instance record refers to another boot")
+            require(record["address"] == "unix://" + str(sockets / "control.sock"),
+                    "The service advertised a different control endpoint")
+            require((sockets / "control.sock").is_socket() and (sockets / "role.sock").is_socket(),
+                    "One or both private sockets are missing")
+            listeners = subprocess.run(
+                ["/usr/sbin/lsof", "-nP", "-a", "-p", str(record["pid"]), "-iTCP", "-sTCP:LISTEN"],
+                capture_output=True, timeout=10)
+            require(listeners.returncode == 1 and not listeners.stdout and not listeners.stderr,
+                    "Could not confirm that the native service has no TCP listener")
             require(service("workspace")["incarnation"] == boot, "Workspace boot mismatch")
         finally:
             current = status(running=True)

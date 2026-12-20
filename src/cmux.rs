@@ -275,7 +275,7 @@ fn open_attachment_with_binding(
         state: "opened".to_owned(),
         mode: route.mode,
         message: format!(
-            "{} Dashboard approvals and workflow gates remain dashboard-owned. The ephemeral attachment command is not registered for cmux auto-restore; LLMRelay recreates terminal access from the current session binding.",
+            "{} Review approvals in Taskdeck. The ephemeral attachment command is not registered for cmux auto-restore; LLMRelay recreates terminal access from the current session binding.",
             attachment_opened_message(route.mode),
         ),
         retry_available: true,
@@ -1734,13 +1734,13 @@ fn prepare_history_pane(
         })?;
     if !history_pager_available() {
         return Err(NotDelivered::new(
-            format!("The secure pager {HISTORY_PAGER} is unavailable, so no cmux pane was created. Read the output in the dashboard instead."),
+            format!("The secure pager {HISTORY_PAGER} is unavailable, so no cmux pane was created. Read the output in Taskdeck instead."),
             false,
         ));
     }
     if !app.automatic_cmux_routing_permitted() {
         return Err(NotDelivered::new(
-            "Automatic cmux access needs a current foreground ancestry proof or explicit service pair-cmux pairing, plus independent endpoint access. No pane was created; read the output in the dashboard instead.",
+            "Automatic cmux access needs a current foreground ancestry proof or explicit service pair-cmux pairing, plus independent endpoint access. No pane was created; read the output in Taskdeck instead.",
             false,
         ));
     }
@@ -1755,7 +1755,7 @@ fn prepare_history_pane(
     })?;
     let cwd = app.paths.root.to_str().map(str::to_owned).ok_or_else(|| {
         NotDelivered::new(
-            "The LLMRelay data directory is not valid UTF-8, so no cmux pane was created. Read the output in the dashboard instead.",
+            "The LLMRelay data directory is not valid UTF-8, so no cmux pane was created. Read the output in Taskdeck instead.",
             false,
         )
     })?;
@@ -1769,7 +1769,7 @@ pub(crate) fn history_export_for_view(app: &Application, view_id: &str) -> Resul
     let view = app.store.history_pane_view(view_id)?;
     if view.service_boot_id != app.service_boot_id() {
         return Err(anyhow!(
-            "This history pane belongs to an earlier LLMRelay start. Open the history pane again from the dashboard."
+            "This history pane belongs to an earlier Taskdeck start. Reopen the pane from History in Taskdeck."
         ));
     }
     if !matches!(
@@ -1779,7 +1779,7 @@ pub(crate) fn history_export_for_view(app: &Application, view_id: &str) -> Resul
             | HistoryPaneViewState::Unknown
     ) {
         return Err(anyhow!(
-            "This history pane is no longer current. Open the history pane again from the dashboard."
+            "This history pane is no longer current. Reopen the pane from History in Taskdeck."
         ));
     }
     let export_hash = view

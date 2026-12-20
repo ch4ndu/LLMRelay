@@ -1,6 +1,6 @@
-# LLMRelay Project Instructions
+# Taskdeck Project Instructions
 
-LLMRelay is a local Rust workflow host with a React/TypeScript dashboard and SQLite state.
+Taskdeck is a native SwiftUI and AppKit macOS app with a local Rust workflow host and SQLite state.
 Read the current implementation and only the guides relevant to the task.
 
 ## Contract Routing
@@ -22,3 +22,8 @@ Read the current implementation and only the guides relevant to the task.
 All engineering tasks follow [Engineering workflow](docs/ENGINEERING_WORKFLOW.md)
 and the applicable [Coding standards](docs/CODING_STANDARDS.md).
 Completion requires verifying the actual requested behavior, separately from build success.
+
+Keep test coverage moderate. Run failures and related cases during repairs.
+Use `./scripts/verify.sh --quick` for routine cross-cutting checks. Reserve
+the full `./scripts/verify.sh` for a stable release candidate or changes
+that need the full suite. Reuse a matching receipt when packaging.

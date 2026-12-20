@@ -1816,9 +1816,7 @@ pub(crate) fn prepare_role_launch_with_policies(
                 bail!("The AGY role candidate requires macOS");
             }
             if runtime_probe_policy.is_some() {
-                bail!(
-                    "AGY requires functional role verification in Project Setup for this project."
-                );
+                bail!("Open the task and choose Prepare and queue to check Antigravity access.");
             }
             let environment = vec![
                 (

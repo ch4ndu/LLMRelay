@@ -67,9 +67,6 @@ pub enum ControlRequest {
         instance_key: String,
         request: DesktopRequest,
     },
-    OpenDashboard {
-        activation: Option<crate::domain::DesktopActivation>,
-    },
     PairCmux,
     RestartPreview,
     Stop {
@@ -571,7 +568,7 @@ fn decode_workspace_response(line: &[u8]) -> Result<ControlResponse> {
         serde_json::from_slice(line).context("decode workspace response")?;
     // Earlier native_companion_v1 services reject unknown request kinds and close the socket.
     if !response.ok && response.error.as_deref() == Some("malformed control request") {
-        bail!("This service does not support the native workspace. Open the dashboard until the service is updated.")
+        bail!("This service does not support the native workspace. Stop the old service when idle, then choose Update service in Taskdeck.")
     }
     Ok(response)
 }
@@ -619,7 +616,6 @@ impl ConnectionState {
             ControlRequest::AttentionSnapshot
                 | ControlRequest::DesktopWorkspace
                 | ControlRequest::Desktop { .. }
-                | ControlRequest::OpenDashboard { .. }
                 | ControlRequest::PairCmux
                 | ControlRequest::StopInstalled { .. }
         ) && (negotiated.client_kind != ClientKind::HumanCli
@@ -1182,10 +1178,13 @@ async fn serve_connection(
                 let mut descriptor = protocol::Descriptor::new(instance_id.to_owned(), kind);
                 descriptor.supported_features = declaration.supported_features().to_vec();
                 let mut response = serde_json::json!({"ok":true,"descriptor":descriptor});
-                if declaration
-                    .required_features
-                    .iter()
-                    .any(|f| f == protocol::DESKTOP_FEATURE)
+                // Watch verifies the selected service before requesting a PTY.
+                // Its connection still has only the attachment command set.
+                if kind == ClientKind::Attachment
+                    || declaration
+                        .required_features
+                        .iter()
+                        .any(|f| f == protocol::DESKTOP_FEATURE)
                 {
                     response["instance_key"] = app.paths.root_key().into();
                     response["incarnation"] = app.service_boot_id().into();
@@ -1402,34 +1401,6 @@ fn dispatch(
             )?;
             connection.native_peer(app)?;
             ControlResponse::success(app.pair_cmux(proof)?)
-        }
-        ControlRequest::OpenDashboard { activation } => {
-            connection.native_peer(app)?;
-            let resolved = activation
-                .as_ref()
-                .map(|value| app.desktop_target(value))
-                .transpose()?;
-            let clean = instance["address"]
-                .as_str()
-                .context("Current dashboard address is unavailable")?;
-            let token = app.bootstrap.issue()?;
-            connection.native_peer(app)?;
-            use crate::domain::DesktopTarget;
-            let current = matches!(&resolved, Some(DesktopTarget::Current { .. }));
-            let stale = matches!(&resolved, Some(DesktopTarget::Stale { .. }));
-            let url = crate::auth::dashboard_bootstrap_url(
-                clean,
-                &token,
-                activation.as_ref().filter(|_| current),
-                stale,
-            )?;
-            crate::auth::open_browser_blocking(&url).context(
-                "The browser could not be opened; use Open dashboard again for a fresh login",
-            )?;
-            ControlResponse::success(
-                serde_json::json!({"instance_key":app.paths.root_key(),"opened":true,"url":clean,
-                "message":if stale { "That attention episode changed. Opened the dashboard without selecting a replacement." } else { "Opened the dashboard." }}),
-            )
         }
         ControlRequest::RestartPreview => ControlResponse::success(app.restart_preview()?),
         ControlRequest::StopInstalled { binding } => {
@@ -2187,7 +2158,6 @@ fn blocking_control_request(request: &ControlRequest) -> bool {
         | ControlRequest::Desktop { .. }
         | ControlRequest::AttentionSnapshot
         | ControlRequest::DesktopWorkspace
-        | ControlRequest::OpenDashboard { .. }
         | ControlRequest::PairCmux
         | ControlRequest::RestartPreview
         | ControlRequest::Stop { .. }
@@ -2582,7 +2552,7 @@ mod tests {
         }));
         assert!(attention
             .iter()
-            .any(|item| item["task_id"].is_null() && item["action"] == "Open project setup"));
+            .any(|item| item["task_id"].is_null() && item["action"] == "Open project settings"));
         let entries = notification["entries"].as_array().unwrap();
         assert!(entries.iter().any(|entry| {
             entry["attention_id"] == "attempt:attempt:awaiting_plan_approval"
@@ -2636,9 +2606,9 @@ mod tests {
         let setup = draft()?;
         assert_eq!(
             setup["waiting"],
-            "project is not initialized for TRIP Explorer"
+            "This team needs a check before the task can start."
         );
-        assert_eq!(setup["next"], "Open project setup");
+        assert_eq!(setup["next"], "Prepare and queue");
 
         app.store.lock()?.execute(
             "INSERT INTO trip_project_state(project_id,readiness,reason,detected_installation,
@@ -2655,7 +2625,7 @@ mod tests {
         assert!(missing_roles["waiting"]
             .as_str()
             .unwrap()
-            .contains("0 of six app roles have current settings"));
+            .contains("0 of six team members are set. Open the task, choose a team preset and select Prepare and queue."));
         assert!(missing_roles["next"].is_null());
 
         app.store.lock()?.execute_batch(
@@ -3898,7 +3868,9 @@ mod tests {
 
     #[tokio::test]
     async fn response_bound_preserves_exact_frames_and_poisons_oversized_reads() {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        // This is a deadlock guard for three maximum-size frames in a debug
+        // build. Each individual write still enforces the production deadline.
+        tokio::time::timeout(CONTROL_WRITE_DEADLINE * 3, async {
             let (server, client) = UnixStream::pair().unwrap();
             let (server_reader, mut server_writer) = server.into_split();
             let (client_reader, client_writer) = client.into_split();
@@ -4224,7 +4196,10 @@ mod tests {
             .read_until(b'\n', &mut descriptor)
             .await
             .unwrap();
-        assert!(serde_json::from_slice::<serde_json::Value>(&descriptor).unwrap()["ok"] == true);
+        let hello: serde_json::Value = serde_json::from_slice(&descriptor).unwrap();
+        assert_eq!(hello["ok"], true);
+        assert_eq!(hello["instance_key"], app.paths.root_key());
+        assert_eq!(hello["incarnation"], app.service_boot_id());
         for _ in 0..3 {
             client_writer
                 .write_all(b"{\"kind\":\"stop\",\"drain\":false}\n")

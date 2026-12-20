@@ -1,5 +1,9 @@
 # Permission and provider signal matrix
 
+> Historical comparison for the provider versions below. For the current
+> Taskdeck app, see [permissions](SECURITY.md), [Watch and terminal
+> prompts](TASKDECK_MANAGER.md) and [provider updates](PROVIDER_COMPATIBILITY.md).
+
 LLMRelay owns task state, permission decisions and workflow review. Provider hooks describe observed native activity; a notification, response write or open process is not task acceptance. This matrix distinguishes supported signals from prompts that remain visible only in agent output.
 
 Reference snapshot: [Jinn](https://github.com/hristo2612/jinn/tree/62f026aa6cb740c807ac74c350a356538ba6eea8), commit `62f026aa6cb740c807ac74c350a356538ba6eea8`. The comparison used its Codex/Claude interactive runners, Claude permission prompt handler, rollout reader and prompt-handler tests. The inspected Jinn runners include terminal prompt handling and automatic safety-prompt approval. LLMRelay intentionally retains explicit human decisions and supported structured signals instead.

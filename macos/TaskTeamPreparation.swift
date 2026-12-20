@@ -1,0 +1,444 @@
+import Foundation
+
+@MainActor
+func nextTeamPreparation(_ scope: PreparationScope, model: DesktopModel) async throws -> PreparationStep {
+    let step = teamPreparationStep(scope)
+    guard case .send(let command) = step else { return step }
+    let request = command.body
+    let checkingTeam = request["action"].oneOf("begin_setup", "change_setup_manager", "revise_setup_draft", "authorize_setup_probes")
+    let resuming = request["kind"] == "role_resume"
+    guard checkingTeam || resuming || request["kind"] == "trip_setup_dispatch" else { return step }
+
+    let session = resuming ? scope.state["active_sessions"].items.first { $0["id"] == request["session_id"] } : nil
+    let roles = checkingTeam ? setupRoles : [session?["role"].text ?? request["role"].text]
+    let expected = session?["launch"]["executable_version"].text ?? ""
+    let profiles = roles.compactMap { scope.roles[$0]?.config }
+    guard let manager = scope.roles["manager"], profiles.count == roles.count, !resuming || !expected.isEmpty else {
+        return .blocked("The session changed. Refresh and check the team before continuing.")
+    }
+    let preview = try await RuntimeInspection.inspect(profiles + [manager.config], model: model)
+    try Task.checkCancellation()
+    let local = RuntimeInspection(preview: preview, bindings: [], revision: scope.state["revision"])
+    if let issue = managerTerminalIssue(local.installation(manager.config)) { return .blocked(issue) }
+    if !profiles.contains(manager.config), let issue = local.issue(manager.config) {
+        return .blocked("Manager · " + issue)
+    }
+    for (role, profile) in zip(roles, profiles) {
+        if let issue = local.issue(profile, expectedVersion: expected) {
+            return .blocked(role.roleTitle + " · " + issue)
+        }
+        if scope.main, let check = preview["checks"].items.first(where: { TicketRole($0).config == profile }),
+           let issue = try mainCheckoutIssue(local.installation(profile), check: check, single: false) {
+            return .blocked(role.roleTitle + " · " + issue)
+        }
+    }
+    if let agy = profiles.first(where: { $0["provider"] == "agy" }) {
+        let status = try await model.read("/api/providers/agy/installation")
+        try Task.checkCancellation()
+        if let issue = agyProbeIssue(local.installation(agy), status: status) { return .blocked(issue) }
+    }
+    return step
+}
+
+func teamPreparationStep(_ scope: PreparationScope) -> PreparationStep {
+    let project = scope.project, trip = project["trip"]
+    guard !project.id.isEmpty, project["version"].number != nil, scope.task["project_id"] == project["id"],
+          scope.task["lifecycle"] == "backlog", scope.task["workflow"]["family"] != "single_agent",
+          setupRoles.allSatisfy({ scope.roles[$0]?.complete == true }), let manager = scope.roles["manager"] else {
+        return .blocked("Choose a saved task with a complete team.")
+    }
+    let current = trip["setup_operation_id"]
+    let setups = scope.state["trip_setups"].items.filter {
+        $0["project_id"] == project["id"] && (current.isNull
+            ? !["aborted", "superseded"].contains($0["state"].text) : $0["setup_operation_id"] == current)
+    }
+    let activated = scope.replies.first { $0.key.hasPrefix("team-activate-") }
+    if let activated {
+        let result = activated.value["result"]
+        guard let selected = setups.first, setups.count == 1, selected["state"] == "activated",
+              activated.key == "team-activate-" + current.text + "-" + selected["proposal_hash"].text,
+              result["entity_id"] == project["id"], result["version"] == project["version"],
+              result["detail"]["config_revision_id"] == trip["active_config_revision_id"] else {
+            return .blocked("The project settings changed after saving the team. Refresh and review the task.")
+        }
+    }
+    if let result = ["team-revise", "team-restart", "team-retire", "team-begin"].compactMap({ scope.replies[$0]?["result"] }).first {
+        let detail = result["detail"]
+        guard let setup = setups.first, setups.count == 1, current.present, current == result["entity_id"],
+              activated != nil || result["version"] == project["version"],
+              ["discovery_attempt_id", "validation_task_id", "supersedes_setup_operation_id", "proposal_hash"]
+                .allSatisfy({ detail[$0].isNull || setup[$0] == detail[$0] }),
+              detail["source_setup_operation_id"].isNull || setup["supersedes_setup_operation_id"] == detail["source_setup_operation_id"]
+        else { return .blocked("The project changed while preparing the team. Refresh and review the task.") }
+    }
+    if setups.count == 1, let setup = setups.first, setup["state"] == "activated",
+       setup["setup_operation_id"] == current, !current.text.isEmpty, trip["readiness"] == "ready" {
+        if case .array(let checks) = scope.state["trip_checks"], !checks.contains(where: {
+            $0["project_id"] == project["id"] && $0["config_revision_id"] == trip["active_config_revision_id"] &&
+                ($0["enabled"] == true || $0["enabled"] == 1)
+        }) {
+            return .blocked("TRIP needs a command to verify your result. Add one in Project settings → Checks, then return to this task.")
+        }
+        // The runtime checks bind this task's choices, even if the project defaults differ.
+        return .ready
+    }
+    guard trip["setup_storage"] == "application", !trip["bundled_version"].text.isEmpty else {
+        return .blocked("Update the Taskdeck service to use the built-in workflow.")
+    }
+    if setups.isEmpty && current.isNull {
+        guard trip["active_config_revision_id"].isNull,
+              trip["readiness"].oneOf("not_initialized", "needs_upgrade_review", "invalid") else {
+            return .blocked("Taskdeck couldn’t match the saved project settings. Refresh the project and check Diagnostics.")
+        }
+        if !trip.inspectedForTeam {
+            return .send(PreparationCommand("team-inspect", "Checking the project folder", [
+                "kind": "trip", "action": "inspect_project", "project_id": project["id"]
+            ]))
+        }
+        return .send(PreparationCommand("team-begin", "Preparing a separate test folder", [
+            "kind": "trip", "action": "begin_setup", "project_id": project["id"],
+            "expected_project_version": project["version"], "host_manager": manager.config
+        ]) { response in
+            let result = response["result"], detail = result["detail"]
+            return detail.has("setup_operation_id", "discovery_attempt_id", "validation_task_id") &&
+                detail["setup_operation_id"] == result["entity_id"] && detail["project_id"] == project["id"] &&
+                result["version"] == project["version"]
+        })
+    }
+    guard setups.count == 1, let setup = setups.first, setup.has("setup_operation_id", "validation_task_id") else {
+        return .blocked("Taskdeck couldn’t identify the pending team. Refresh the project and check Diagnostics.")
+    }
+    return TeamPreparation(scope: scope, setup: setup).next()
+}
+
+private struct TeamPreparation {
+    let scope: PreparationScope
+    let setup: J
+
+    private var project: J { scope.project }
+    private var setupID: String { setup["setup_operation_id"].text }
+    private var sessions: [J] { setup["sessions"].items }
+    private var draftID: String { "team-draft-" + setupID }
+    private var authorizeID: String { "team-authorize-" + setupID + "-" + setup["proposal_hash"].text }
+    private var roster: String {
+        setupRoles.compactMap { role in scope.roles[role].map { role.roleTitle + " · " + $0.summary } }.joined(separator: "\n")
+    }
+    private var checkGrant: PreparationGrant {
+        PreparationGrant("team-checks-" + setupID, "Check this team",
+            "Allow up to six starts and five follow-ups for this team. Each can use quota and make several paid requests. Matching checks can be reused.\n\n" +
+            "The Manager can read selected project files. Only the Implementer can edit the separate test folder. Project files stay unchanged. Saving the team needs your approval.\n\n" +
+            project["repository_path"].text + "\n\n" + roster)
+    }
+    private func recovery(_ reason: String) -> PreparationStep {
+        .blocked(reason + " Open Project settings to review the interruption.")
+    }
+
+    private func restoreWorkspace(_ manager: TicketRole, probe: Bool) -> PreparationStep {
+        let attempt = probe ? "probe_attempt_id" : "discovery_attempt_id"
+        let status = setup[probe ? "probe_status" : "discovery_status"]
+        let key = "team-folder-" + setup[attempt].text
+        guard setup[attempt].present, status["attempt_id"] == setup[attempt],
+              status["workspace_state"].oneOf("reserved", "recovery_required"),
+              !sessions.contains(where: { $0["attempt_id"] == setup[attempt] }), scope.replies[key] == nil,
+              !probe || (setup.canCheckTeam && setupRoles.allSatisfy({ TicketRole(setup.selection($0)["profile"]) == scope.roles[$0] }))
+        else { return recovery("Taskdeck couldn’t match the interrupted test folder to this task.") }
+        let request: J = probe
+            ? ["kind": "trip", "action": "authorize_setup_probes", "setup_operation_id": setup["setup_operation_id"],
+               "proposal_hash": setup["proposal_hash"]]
+            : ["kind": "trip", "action": "begin_setup", "project_id": project["id"],
+               "expected_project_version": project["version"], "host_manager": manager.config]
+        let grant = PreparationGrant(key, "Restore the test folder",
+            "Check and repair the separate test folder for this task. Project files stay unchanged. This step won’t start an agent.\n\n" +
+            project["repository_path"].text + "\n\n" + roster)
+        return .send(PreparationCommand(key, "Restoring the test folder", request, grant: grant) { response in
+            let result = response["result"], detail = result["detail"]
+            return result["entity_id"] == setup["setup_operation_id"] && detail[attempt] == setup[attempt] &&
+                detail["validation_task_id"] == setup["validation_task_id"] && detail["workspace_reused"].flag
+        })
+    }
+
+    private func restart(_ manager: TicketRole, hold: Bool) -> PreparationStep {
+        let control = setup["manager_control"], selection = setup.selection("manager")
+        guard setup["discovery_attempt_id"].present, setup["proposal"].isNull,
+              control["quiescent"].flag, control["next_action"]["action"] == "change",
+              selection.matchesSetupProfile(selection["profile"]), scope.replies["team-restart"] == nil
+        else { return recovery("Taskdeck couldn’t confirm that the previous Manager stopped.") }
+        let grant = PreparationGrant("restart-" + setupID, "Restart the project check",
+            "End the previous check and prepare a fresh test folder for this task. The old session can’t be resumed. Starting an agent needs separate approval.\n\n" +
+            project["repository_path"].text + "\n\nManager · " + manager.summary)
+        if hold {
+            guard control["hold"].isNull, scope.replies["team-retire"] == nil else {
+                return recovery("Taskdeck couldn’t confirm the previous check ended.")
+            }
+            return .send(PreparationCommand("team-retire", "Ending the interrupted check", [
+                "kind": "trip", "action": "stop_setup_manager", "setup_operation_id": setup["setup_operation_id"],
+                "expected_project_version": project["version"]
+            ], grant: grant) { response in
+                let result = response["result"]
+                return result["entity_id"] == setup["setup_operation_id"] && result["version"].follows(project["version"]) &&
+                    result["state"].oneOf("manager_quiescent", "manager_stop_held") && result["detail"]["control_id"].present
+            })
+        }
+        if let retired = scope.replies["team-retire"]?["result"]["detail"]["control_id"], retired != control["hold"]["id"] {
+            return recovery("The previous check changed while stopping.")
+        }
+        return .send(PreparationCommand("team-restart", "Preparing a fresh test folder", [
+            "kind": "trip", "action": "change_setup_manager", "setup_operation_id": setup["setup_operation_id"],
+            "expected_project_version": project["version"], "host_manager": manager.config
+        ], grant: grant) { response in
+            let result = response["result"], detail = result["detail"]
+            return result["entity_id"].present && result["entity_id"] != setup["setup_operation_id"] &&
+                result["version"].follows(project["version"]) && detail["project_id"] == project["id"] &&
+                detail["source_setup_operation_id"] == setup["setup_operation_id"] &&
+                detail["validation_task_id"] == setup["validation_task_id"] &&
+                detail["prior_discovery_attempt_id"] == setup["discovery_attempt_id"] &&
+                detail["discovery_attempt_id"].present && detail["discovery_attempt_id"] != setup["discovery_attempt_id"] &&
+                detail["requested_manager_profile"] == manager.config && detail["fresh_launch_required"].flag &&
+                detail["resume_allowed"] == false
+        })
+    }
+
+    private func revise(_ proposal: J, retry: Bool = false) -> PreparationStep {
+        let draft = setup["state"] == "draft"
+        let commands = teamCommands(proposal["verification"]).joined(separator: "\n")
+        let effect = retry ? "A team check ended without a verified result. Prepare a new check with the same settings." :
+            "Replace pending settings with this task’s team and checks. Existing tasks stay unchanged."
+        let grant = PreparationGrant("revise-" + setupID, retry ? "Prepare another check" : "Prepare this task’s team",
+            effect + " Starting agents and saving the team require separate approval.\n\n" +
+            project["repository_path"].text + "\n\n" + roster + "\n\n" + commands)
+        return .send(PreparationCommand(draft ? draftID : "team-revise", "Updating the team for review", [
+            "kind": "trip", "action": draft ? "save_setup_draft" : "revise_setup_draft",
+            "setup_operation_id": setup["setup_operation_id"], "expected_project_version": project["version"],
+            "proposal": proposal
+        ], grant: grant) { response in
+            let result = response["result"], detail = result["detail"]
+            guard detail["proposal_hash"].present, result["version"] == project["version"] else { return false }
+            if draft { return result["entity_id"] == setup["setup_operation_id"] }
+            return result["entity_id"].present && result["entity_id"] != setup["setup_operation_id"] &&
+                detail["supersedes_setup_operation_id"] == setup["setup_operation_id"]
+        })
+    }
+
+    func next() -> PreparationStep {
+        guard setup["recoveries"].items.isEmpty else { return recovery("An earlier check needs attention.") }
+        if let active = sessions.first(where: { !["exited", "launch_failed"].contains($0["status"].text) }) {
+            guard ["launch_reserved", "running", "interrupt_requested"].contains(active["status"].text) else {
+                return recovery("Taskdeck couldn’t confirm that the previous check stopped.")
+            }
+            let action = active["provider"] == "agy" ? "Open Sessions to review any folder trust request." :
+                "Open Sessions to see progress or respond to a request."
+            return .wait("Checking \(active["role"].text.roleTitle)… " + action)
+        }
+        guard let manager = scope.roles["manager"] else { return .blocked("Choose a team for this task.") }
+        let sameManager = setup.selection("manager").matchesSetupProfile(manager.config)
+        let discovering = setup["state"] == "discovery"
+        let control = setup["manager_control"]
+        let probe = setup["probe_attempt_id"].present
+        let workspace = setup[probe ? "probe_status" : "discovery_status"]["workspace_state"]
+        if setup["state"] == "workspace_recovery_required" ||
+            (setup["state"].oneOf("discovery", "probing") && workspace.oneOf("reserved", "recovery_required")) {
+            guard sameManager, control["hold"].isNull else { return recovery("Use the task that started this check.") }
+            return restoreWorkspace(manager, probe: probe)
+        }
+        guard setup["error"].text.isEmpty else { return recovery("An earlier check needs attention.") }
+        if discovering && (!control["hold"].isNull || !sameManager) {
+            guard control["next_action"]["action"] == "change" else {
+                return recovery("Another task reserved this test folder. Continue from that task or cancel unused preparation.")
+            }
+            return restart(manager, hold: false)
+        }
+        guard control["hold"].isNull else { return recovery("The previous check hasn’t stopped yet.") }
+        if discovering {
+            guard setup["proposal"].isNull else { return recovery("Another team proposal is already in progress.") }
+            if setup.receipt("manager").isNull {
+                if let prior = sessions.last(where: { $0["attempt_id"] == setup["discovery_attempt_id"] && $0["role"] == "manager" }),
+                   prior["status"] == "launch_failed" || prior["resume_count"] == 1 || !prior["launch_error"].text.isEmpty {
+                    return restart(manager, hold: true)
+                }
+                return check("manager", discovery: true)
+            }
+            guard setup["manager_control"]["quiescent"].flag else { return .wait("Waiting for the Manager to finish…") }
+            if scope.checks == nil {
+                let suggestions = setup.receipt("manager")["evidence"]["setup_proposal_summary"]["verification"]
+                var seen = Set<String>()
+                return .chooseChecks(teamCommands(suggestions).filter { seen.insert($0).inserted })
+            }
+        } else if !setup["state"].oneOf("draft", "probing", "preflight_complete", "activated") {
+            return recovery("The previous project setup needs review.")
+        }
+        let saved = setup["proposal"]
+        if !discovering && (saved["workflow_storage"] != "application" || !saved["canonical_migration"].isNull || !setup.canCheckTeam) {
+            return .blocked("The saved team couldn’t be verified. Refresh the project and check Diagnostics.")
+        }
+        if setup["state"] == "draft" && !sameManager {
+            return .blocked("Finish the pending team from the task that created it. Then choose this team on your task.")
+        }
+        let checks = scope.checks ?? teamCommands(saved["verification"])
+        if scope.checks == nil && checks.isEmpty { return .chooseChecks([]) }
+        if let issue = teamCheckIssue(checks) { return .blocked(issue) }
+        guard let proposal = taskTeamProposal(project: project, setup: setup, roles: scope.roles, checks: checks) else {
+            return recovery("Taskdeck couldn’t confirm the team settings or read the project instructions.")
+        }
+        if discovering {
+            return .send(PreparationCommand(draftID, "Preparing team settings", [
+                "kind": "trip", "action": "save_setup_draft", "setup_operation_id": setup["setup_operation_id"],
+                "expected_project_version": project["version"], "proposal": proposal
+            ]))
+        }
+        if let hash = scope.replies[draftID]?["result"]["detail"]["proposal_hash"], hash != setup["proposal_hash"] {
+            return .blocked("The saved settings changed during these checks. Refresh and review this task.")
+        }
+        let savedSettings = J.object(saved.fields.filter { $0.key != "canonical_migration" })
+        if savedSettings != proposal || setup["state"] == "activated" {
+            guard scope.replies[draftID] == nil, scope.replies["team-revise"] == nil,
+                  scope.checks == nil || saved["verification"] == proposal["verification"] || teamCommands(saved["verification"]).isEmpty
+            else { return .blocked("The saved checks changed. Refresh and review this task.") }
+            return revise(proposal)
+        }
+        return probes()
+    }
+
+    private func probes() -> PreparationStep {
+        if setup["state"] == "draft" {
+            return .send(PreparationCommand(authorizeID, "Checking which results can be reused", [
+                "kind": "trip", "action": "authorize_setup_probes", "setup_operation_id": setup["setup_operation_id"],
+                "proposal_hash": setup["proposal_hash"]
+            ], grant: checkGrant) { response in
+                let detail = response["result"]["detail"], roles = detail["affected_proof_roles"].items.map(\.text)
+                if response["result"]["state"] == "preflight_complete" {
+                    return detail["probe_attempt_id"].isNull && roles.isEmpty && detail["reused_exact_proofs"] == 6
+                }
+                return !detail["probe_attempt_id"].text.isEmpty && !roles.isEmpty && Set(roles).count == roles.count &&
+                    roles.allSatisfy(setupRoles.contains) && detail["role_bound_probe_count"].number == Int64(roles.count)
+            })
+        }
+        let attempt = setup["probe_attempt_id"]
+        let authorization = scope.replies[authorizeID]?["result"]["detail"]
+        if let authorization, authorization["probe_attempt_id"] != attempt {
+            return recovery("The team checks changed during preparation.")
+        }
+        let missing = setupRoles.filter { setup.receipt($0).isNull }
+        let issued = setup["probe_status"]["issued_permits"].number
+        if setup["state"] == "probing" && attempt.present && !missing.isEmpty {
+            let failed = sessions.filter {
+                $0["attempt_id"] == attempt && missing.contains($0["role"].text) &&
+                    ($0["role"] == "final_verifier" || $0["resume_count"] == 1 ||
+                        $0["status"] == "launch_failed" || !$0["launch_error"].text.isEmpty)
+            }
+            if !failed.isEmpty {
+                guard failed.allSatisfy({ session in
+                    let live = scope.state.row("active_sessions", session.id)
+                    return live["status"] == "exited" && live["setup_operation_id"] == setup["setup_operation_id"] &&
+                        live["attempt_id"] == attempt && live["task_id"] == setup["validation_task_id"] &&
+                        live["generation"] == session["generation"] && live["role"] == session["role"] &&
+                        (live["process_group_quiescent"] == true || live["process_group_quiescent"] == 1)
+                }) else { return recovery("Taskdeck couldn’t confirm that the previous check stopped.") }
+                guard scope.replies["team-revise"] == nil else {
+                    return .blocked("A team check failed again. Review Sessions before preparing the task again.")
+                }
+                return revise(setup["proposal"], retry: true)
+            }
+        }
+        if missing.isEmpty && (issued == 0 || (setup["state"] == "preflight_complete" && attempt.isNull)) {
+            return activate()
+        }
+        guard setup["state"] == "probing", !attempt.text.isEmpty, let issued, issued > 0 else {
+            return recovery("The saved results don’t cover this team.")
+        }
+        // A result with matching settings can still be stale after a CLI update.
+        // Only the service's authorization identifies which old proofs need replacing.
+        var remaining = missing
+        if let authorization {
+            let requested = authorization["affected_proof_roles"].items.map(\.text)
+            remaining = requested.filter { role in
+                let receipt = setup.receipt(role)
+                return receipt.isNull || !scope.state["active_sessions"].items.contains {
+                    $0["setup_operation_id"] == setup["setup_operation_id"] && $0["attempt_id"] == attempt &&
+                        $0["role"].text == role && $0["role_generation_id"] == receipt["generation_id"]
+                }
+            }
+        }
+        guard Int64(remaining.count) == issued, Set(missing).isSubset(of: remaining), let role = remaining.first else {
+            return recovery("Taskdeck couldn’t match the remaining checks to this team.")
+        }
+        return check(role, discovery: false)
+    }
+
+    private func check(_ role: String, discovery: Bool) -> PreparationStep {
+        let attempt = setup[discovery ? "discovery_attempt_id" : "probe_attempt_id"]
+        let status = setup[discovery ? "discovery_status" : "probe_status"]
+        let selected = setup.selection(role), profile = selected["profile"]
+        guard !attempt.text.isEmpty, status["attempt_id"] == attempt, status["workspace_state"] == "ready",
+              (status["issued_permits"].number ?? 0) > 0 else { return recovery("The test folder isn’t ready.") }
+        let session = sessions.last { $0["attempt_id"] == attempt && $0["role"].text == role } ?? .null
+        if discovery && setup["manager_control"]["next_action"]["action"].text != (session.isNull ? "launch" : "change") {
+            return recovery("The Manager’s session needs review.")
+        }
+        let compatible = selected["compatibility"]
+        guard session.isNull ? compatible.allowsFreshCheck : compatible.allowsCheckResume else {
+            return .blocked("Review \(role.roleTitle) in Providers before continuing. " + compatible["message"].text)
+        }
+        let grant = !discovery && role == "manager"
+            ? PreparationGrant("team-manager-recheck-" + attempt.text, "Check the Manager again",
+                               "The previous result expired. One start and one follow-up in a separate test folder can make several paid requests.\n\n" +
+                               project["repository_path"].text + "\n" + profile["model"].text + " · " + profile["effort"].text)
+            : checkGrant
+        if session.isNull {
+            let operation = "team-start-" + attempt.text + "-" + role
+            return .send(PreparationCommand(operation, "Checking \(role.roleTitle)", [
+                "kind": "trip_setup_dispatch", "attempt_id": attempt, "role": .string(role)
+            ], operation: true, grant: grant) { response in
+                let result = response["result"]
+                return result["task_id"] == setup["validation_task_id"] && TicketRole(result["launch"]) == scope.roles[role]
+            })
+        }
+        return resume(role, attempt: attempt, session: session, discovery: discovery, grant: grant)
+    }
+
+    private func resume(_ role: String, attempt: J, session: J, discovery: Bool, grant: PreparationGrant) -> PreparationStep {
+        guard role != "final_verifier", session["status"] == "exited", session["launch_error"].text.isEmpty,
+              session["has_native_session"].flag, session["resume_count"] == 0,
+              !setup["continuation_actions"].items.contains(where: {
+                  $0["binding"]["session_id"] == session["id"] && $0["kind"] != "exact_resume"
+              }) else { return recovery("\(role.roleTitle) stopped without a matching report.") }
+        guard let live = scope.state["active_sessions"].items.first(where: { $0["id"] == session["id"] }),
+              live["setup_operation_id"] == setup["setup_operation_id"], live["attempt_id"] == attempt,
+              live["task_id"] == setup["validation_task_id"], live["role"].text == role,
+              live["validation_cell"].text == (discovery ? "trip_setup_discovery" : "trip_setup_probe"),
+              ["generation", "status", "resume_count", "provider"].allSatisfy({ live[$0] == session[$0] }),
+              live.has("id", "transcript_epoch", "role_generation_id"), !live["launch"]["executable_version"].text.isEmpty,
+              TicketRole(live["launch"]) == scope.roles[role],
+              live["has_newer_generation"] == 0 || live["has_newer_generation"] == false,
+              live["process_group_quiescent"] == 1 || live["process_group_quiescent"] == true else {
+            return recovery("Taskdeck couldn’t verify the stopped \(role.roleTitle) session.")
+        }
+        let operation = "team-resume-" + session.id + "-" + live["transcript_epoch"].text
+        return .send(PreparationCommand(operation, "Collecting the \(role.roleTitle) report", [
+            "kind": "role_resume", "session_id": session["id"], "expected_epoch": live["transcript_epoch"], "prompt": ""
+        ], operation: true, grant: grant) { response in
+            let result = response["result"]
+            return result["status"] == "running_resumed_unverified" && result["attempt_id"] == attempt &&
+                result["task_id"] == live["task_id"] && result["role_generation_id"] == live["role_generation_id"] &&
+                result["launch"]["role"].text == role && TicketRole(result["launch"]) == scope.roles[role]
+        })
+    }
+
+    private func activate() -> PreparationStep {
+        let id = "team-activate-" + setupID + "-" + setup["proposal_hash"].text
+        let instructions = setup["proposal"]["guidance"].items.isEmpty ? "" : " Read AGENTS.md for project instructions."
+        let checks = teamCommands(setup["proposal"]["verification"]).joined(separator: "\n")
+        let grant = PreparationGrant(id, "Save this team for the project",
+            "Use these agents as the project defaults in Taskdeck. You can choose another team for each task. No project files or Git settings will change.\n\n" +
+            project["repository_path"].text + "\n\n" + roster + "\n\nModerate test coverage." + instructions +
+            " Explain when documentation needs no update. External terminal automation is off.\n\n" +
+            "Save these checks. Running them needs separate approval.\n" + checks)
+        return .send(PreparationCommand(id, "Saving the team in Taskdeck", [
+            "kind": "trip", "action": "adopt_installation", "project_id": project["id"],
+            "expected_project_version": project["version"], "configuration": setup["proposal"]
+        ], grant: grant) { response in
+            let result = response["result"]
+            return result["entity_id"] == project["id"] && result["version"].follows(project["version"]) &&
+                result["detail"]["config_revision_id"].present
+        })
+    }
+}

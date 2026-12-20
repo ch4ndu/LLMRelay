@@ -9,8 +9,6 @@ root = pathlib.Path(sys.argv[1]).resolve()
 mode = sys.argv[2]
 if mode not in ('prepare', 'compile', 'receipt', 'validate'):
     raise SystemExit('Expected prepare, compile, receipt, or validate')
-if any(name in os.environ for name in ('AGENTICJIRA_FRONTEND_DIST', 'AGENTICJIRA_ALLOW_FOUNDATION')):
-    raise SystemExit('Normal distribution verification requires the standard dashboard. Unset AGENTICJIRA_FRONTEND_DIST and AGENTICJIRA_ALLOW_FOUNDATION.')
 if platform.system() != 'Darwin': raise SystemExit('Native bundle checks require macOS')
 receipt_path = root / '.local/native-menu/verification.json'
 started_path = receipt_path.with_name('verification-inputs.json')
@@ -24,7 +22,7 @@ def digest(path):
 
 def inputs():
     files = []
-    for folder in ('src', 'tests', 'migrations', 'resources', 'frontend/src', 'frontend/dist', 'macos', 'scripts', 'docs', '.cargo'):
+    for folder in ('src', 'tests', 'migrations', 'resources', 'macos', 'scripts', 'docs', '.cargo'):
         directory = root / folder
         for path in directory.rglob('*'):
             if folder == 'scripts' and (
@@ -33,7 +31,7 @@ def inputs():
                 continue
             if path.is_file() or path.is_symlink():
                 files.append(path)
-    for name in ('Cargo.toml', 'Cargo.lock', 'build.rs', 'rust-toolchain.toml', 'README.md', 'RESEARCH_AND_PLAN.md', 'THIRD_PARTY_NOTICES.md', 'frontend/package.json', 'frontend/deno.json', 'frontend/deno.lock', 'frontend/index.html', 'frontend/vite.config.ts', 'frontend/tsconfig.json'):
+    for name in ('Cargo.toml', 'Cargo.lock', 'build.rs', 'rust-toolchain.toml', 'README.md', 'RESEARCH_AND_PLAN.md', 'THIRD_PARTY_NOTICES.md'):
         if (root / name).exists(): files.append(root / name)
     return {str(path.relative_to(root)): digest(path) for path in sorted(set(files))}
 
@@ -53,15 +51,13 @@ source = inputs()
 build_config = {'architecture': platform.machine(), 'swift_target': f'{platform.machine()}-apple-macosx12.0',
     'tools': {'rustc': tool_identity(os.environ.get('RUSTC') or 'rustc', ['--version', '--verbose']),
         'cargo': tool_identity('cargo', ['--version', '--verbose']),
-        'deno': tool_identity('deno', ['--version'], root / 'frontend'),
         'swiftc': tool_identity(swiftc, ['--version'])},
     'environment_hashes': {name: hashlib.sha256(os.environ.get(name, '').encode()).hexdigest()
         for name in ('SDKROOT', 'DEVELOPER_DIR', 'MACOSX_DEPLOYMENT_TARGET', 'RUSTUP_TOOLCHAIN', 'RUSTC', 'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_TARGET_DIR', 'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER')}}
 release_hashes = {} if mode == 'prepare' else {name: digest(root / 'target/release' / name) for name in ('llmrelay', 'agenticjira')}
 candidate = hashlib.sha256(json.dumps([source, build_config, release_hashes], sort_keys=True).encode()).hexdigest()
-bundle = root / '.local/native-menu' / candidate / 'LLMRelay.app'
-products = [bundle / 'Contents/MacOS/LLMRelayMenu', bundle / 'Contents/MacOS/llmrelay', bundle / 'Contents/Info.plist', root / 'target/release/llmrelay', root / 'target/release/agenticjira']
-stable_source = {name: value for name, value in source.items() if not name.startswith('frontend/dist/')}
+bundle = root / '.local/native-menu' / candidate / 'Taskdeck.app'
+products = [bundle / 'Contents/MacOS/Taskdeck', bundle / 'Contents/MacOS/llmrelay', bundle / 'Contents/Info.plist', root / 'target/release/llmrelay', root / 'target/release/agenticjira']
 for path in (bundle.parent, bundle, bundle / 'Contents', bundle / 'Contents/MacOS'):
     if path.is_symlink(): raise SystemExit('Native bundle output path must not be a symlink')
 
@@ -74,16 +70,17 @@ def checked_verification_start():
     started = json.loads(started_path.read_text())
     if started.get('root') != str(root) or not valid_timestamp(started.get('started_at')):
         raise SystemExit('Verification start is absent, foreign, or invalid; rerun verify.sh')
-    if started.get('source') != stable_source or started.get('build_configuration') != build_config:
+    if started.get('source') != source or started.get('build_configuration') != build_config:
         raise SystemExit('Source or build configuration changed during verification; rerun verify.sh')
 
 def inspect_bundle():
     actual = {path.relative_to(bundle).as_posix() for path in bundle.rglob('*') if not path.is_dir()}
-    if actual != {'Contents/MacOS/LLMRelayMenu', 'Contents/MacOS/llmrelay', 'Contents/Info.plist'}: raise SystemExit('Unexpected bundle content')
+    if actual != {'Contents/MacOS/Taskdeck', 'Contents/MacOS/llmrelay', 'Contents/Info.plist'}: raise SystemExit('Unexpected bundle content')
     for path in bundle.rglob('*'):
         if path.is_symlink(): raise SystemExit('Bundle symlink refused')
     info = plistlib.loads((bundle / 'Contents/Info.plist').read_bytes())
-    if (info.get('CFBundleExecutable') != 'LLMRelayMenu' or info.get('CFBundleIdentifier') != 'com.llmrelay.menu'
+    if (info.get('CFBundleName') != 'Taskdeck' or info.get('CFBundleDisplayName') != 'Taskdeck'
+            or info.get('CFBundleExecutable') != 'Taskdeck' or info.get('CFBundleIdentifier') != 'com.llmrelay.menu'
             or info.get('CFBundlePackageType') != 'APPL' or info.get('LSMinimumSystemVersion') != '12.0'
             or info.get('LSUIElement') is not False or info.get('LSBackgroundOnly', False) is not False):
         raise SystemExit('Native bundle contract mismatch')
@@ -94,26 +91,20 @@ def inspect_bundle():
 if mode == 'prepare':
     if started_path.is_symlink(): raise SystemExit('Verification start record must not be a symlink')
     started_path.write_text(json.dumps({'root': str(root), 'started_at': time.time(),
-        'source': stable_source, 'build_configuration': build_config}, sort_keys=True))
+        'source': source, 'build_configuration': build_config}, sort_keys=True))
 elif mode == 'compile':
     checked_verification_start()
+    with tempfile.TemporaryDirectory(dir=receipt_path.parent, prefix='terminal-') as output:
+        check = str(pathlib.Path(output) / 'check-terminal')
+        subprocess.run(['/usr/bin/xcrun', 'swiftc', '-swift-version', '5', '-target', build_config['swift_target'],
+            'macos/TerminalScreen.swift', 'scripts/check-macos-terminal.swift', '-o', check], check=True)
+        subprocess.run([check], check=True)
     directory = bundle / 'Contents/MacOS'
     if bundle.exists(): inspect_bundle()
     directory.mkdir(parents=True, exist_ok=True)
     subprocess.run(['/usr/bin/xcrun', 'swiftc', '-swift-version', '5', '-parse-as-library', '-target', build_config['swift_target'],
         '-O', '-framework', 'AppKit', '-framework', 'SwiftUI', '-framework', 'UserNotifications', '-framework', 'CryptoKit',
-        str(root / 'macos/LLMRelayMenu.swift'), str(root / 'macos/Workspace.swift'),
-        str(root / 'macos/NativeClient.swift'), str(root / 'macos/DesktopShell.swift'),
-        str(root / 'macos/WorkspaceTickets.swift'), str(root / 'macos/Inbox.swift'),
-        str(root / 'macos/InboxDetail.swift'), str(root / 'macos/ProjectBoard.swift'),
-        str(root / 'macos/RunTimeline.swift'),
-        str(root / 'macos/ChangesWindow.swift'), str(root / 'macos/DiffViewer.swift'),
-        str(root / 'macos/ProviderUpgrade.swift'), str(root / 'macos/ProjectInspection.swift'),
-        str(root / 'macos/Tickets.swift'), str(root / 'macos/Decisions.swift'),
-        str(root / 'macos/Sessions.swift'), str(root / 'macos/Conversations.swift'),
-        str(root / 'macos/Projects.swift'), str(root / 'macos/Providers.swift'),
-        str(root / 'macos/History.swift'), str(root / 'macos/Automation.swift'),
-        str(root / 'macos/Diagnostics.swift'), '-o', str(products[0])], check=True)
+        *map(str, sorted((root / 'macos').glob('*.swift'))), '-o', str(products[0])], check=True)
     shutil.copy2(root / 'target/release/llmrelay', products[1])
     shutil.copy2(root / 'macos/Info.plist', products[2])
     inspect_bundle()

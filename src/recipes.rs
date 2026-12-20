@@ -1343,6 +1343,8 @@ fn single_agent_selection(
         [revision_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?,row.get(8)?,row.get(9)?,row.get(10)?)))?;
     let selection = crate::domain::TaskWorkflowSelectionInput {
         family: crate::domain::WorkflowFamily::SingleAgent,
+        trip_team: None,
+        allow_parallel: false,
         preset: preset.parse().map_err(|error: String| anyhow!(error))?,
         workspace_mode: Default::default(),
         execution_config_revision_id: Some(config),

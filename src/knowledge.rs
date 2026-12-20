@@ -154,9 +154,35 @@ fn database_source_text_in(
     Ok(text)
 }
 
+/// Check the same immutable file used at save time without returning its contents.
+pub(crate) fn check_note_file(
+    store: &Store,
+    project: &str,
+    commit: &str,
+    path: &str,
+) -> Result<()> {
+    validate_selector(&KnowledgeSourceSelector::Repository {
+        commit: commit.into(),
+        path: path.into(),
+    })?;
+    let scope = {
+        let connection = store.lock()?;
+        project_scope_in(&connection, project)?
+    };
+    if scope.registered_revision != commit {
+        bail!("The project revision changed")
+    }
+    repository_text(&scope, commit, path)?;
+    let connection = store.lock()?;
+    if project_scope_in(&connection, project)? != scope {
+        bail!("The project changed during the file check")
+    }
+    Ok(())
+}
+
 fn repository_text(scope: &KnowledgeRepositoryScope, commit: &str, path: &str) -> Result<String> {
     let root = Path::new(&scope.repository_path);
-    let repository = crate::workspace::inspect(root)?;
+    let repository = crate::workspace::inspect_for_registration(root)?;
     if repository.identity != scope.repository_identity || repository.root != root.canonicalize()? {
         bail!("The registered repository identity changed; review project registration")
     }

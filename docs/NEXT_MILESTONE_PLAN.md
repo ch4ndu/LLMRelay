@@ -1,17 +1,71 @@
-# LLMRelay roadmap and next task
+# Taskdeck roadmap and next task
+
+## Native release walkthrough
+
+- Upgrade an idle copy of an existing instance. Check task links, draft recovery,
+  approvals, the local ledger and service shutdown. The service uses private sockets.
+- Import a repository and save a team preset. With a TRIP team qualified
+  for **Original folder**, queue two tasks and pause automatic start. Start
+  again, review the first, and check that the next waits until completion.
+  Exercise an unexpected edit before the handoff. With an incompatible team
+  or Single agent, confirm that **Use separate workspace** keeps the draft.
+- Verify a separate workspace can run alongside the original. Test
+  [Apply, Undo and interrupted delivery](TASKDECK_LEDGER_DELIVERY.md).
+- Exercise the [Manager transport](TASKDECK_MANAGER.md) with each qualified
+  provider. Verify keyboard handback, approvals, a resumed role and a fresh
+  verifier. Recheck a structured Codex team on CLI 0.178.0. Exercise text
+  questions between turns, steering during a turn and terminal closure at
+  handoff. Check that tool and permission requests stay with the original
+  bridge and that older structured sessions remain activity-only.
+- Before reclaiming development storage, inventory live worktrees, running
+  services, release receipts and unfinished evidence. Keep local drafts, active
+  checkouts, recovery records and installed binaries. Old browser drafts remain
+  in the previous browser profile.
+
 
 ## Native usability verification
 
 Keep these checks in the release walkthrough for the December 17 audit.
 
-- Register a disposable project with standalone TRIP files. Leave setup,
-  reopen it and cancel an unused preparation. Confirm the project stays intact.
-- Draft a Single agent ticket before setup. Visit Writer profiles, return,
-  reopen the draft and check that only an explicit action queues it.
+- Import a disposable project with standalone TRIP files. Confirm the board
+  opens directly. Choose a team preset on a task and stop preparation.
+  Check interrupted preparation in **Project settings → Repository & defaults**.
+- Create a Single agent draft in the same project. Visit **Providers** and
+  return. Confirm only explicit preparation can start a paid test. Exercise
+  **View agent check**, cancellation and a separately authorized retry.
+  Use **Review permission** for a matching request and **Open session** for
+  a terminal prompt. Change the request or replace the session before
+  opening it and confirm Taskdeck refuses the stale selection.
+- Save a team for a recipe, edit the preset and verify the recipe still
+  points to the original team. Confirm draft schedules start no agents.
 - Trace a waiting permission, an unavailable terminal, review of a saved
   change and recovery after an uncertain response. Keep approvals separate.
 - Check History scope and local dates across a clock change. Confirm that a
   schedule preview preserves the service’s elapsed cadence.
+
+## Next after the redesign
+
+Qualify [Claude Code and AGY Neon as TRIP Managers](MILESTONES.md#next-after-the-redesign--claude-and-agy-managers)
+before taking up other follow-ups. Track the two results separately.
+
+1. Check the installed CLI, the signed compatibility catalog and the exact
+   Manager profile. Keep sign-in in the normal CLI. Show when the user is
+   signed in but the installed version still needs Manager verification.
+2. Use a disposable project and a saved team with a different provider as
+   Implementer. Start from **New task**. Exercise fresh and resumed sessions,
+   AGY folder trust and tool availability, and recovery from an interruption.
+3. Open the running task in **Watch**. Ask a question, redirect active work,
+   return keyboard control and confirm the same conversation continues.
+   Verify automatic handoffs after Explorer, requested plan changes, a revised
+   candidate and final review. Preserve approval and permission boundaries.
+4. Review the saved result and diff. Confirm another original-folder task
+   waits for completion before starting. Independently review the evidence
+   for each version and enable only the Manager profiles that passed.
+   Sign-in, a writer check or a standalone CLI review cannot clear this role.
+
+Revisit the [shared project memory plan](TASKDECK_SHARED_MEMORY_PLAN.html)
+at this checkpoint. Its first proof can use already qualified roles without
+enabling either new Manager profile.
 
 ## Pending native workspace work
 
@@ -29,12 +83,17 @@ with Opus 5.5 at high effort. Projects need fresh checks for this version.
 
 Codex 0.178.0 passed independent review for [isolated writing](provider-qualification-20261011.md#codex-01780-structured-writer)
 and [six TRIP roles](provider-qualification-20261011.md#codex-01780-supervised-trip)
-on macOS. The 0.177.4 contracts remain available. Use the complete package
+on macOS. These earlier checks do not cover interactive Manager input.
+New structured Codex Managers require 0.178.0 and a rechecked team.
+Existing 0.177.4 Manager sessions show activity only. Use the complete package
 for [local upgrade checks](BUILDING.md#check-a-codex-candidate-locally).
 After upgrading the installed CLI, verify the affected project profiles
 and check the native app with the new installation.
 
 ## Active qualification update — October 15, 2026
+
+The dated records below preserve earlier releases and their evidence.
+For current steps, use the [native walkthrough](#native-release-walkthrough).
 
 Provider-independent functional-v2 qualification is implemented through backend
 admission, Main resume/publication, web transport and dashboard projections.
