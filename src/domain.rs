@@ -5318,6 +5318,10 @@ pub struct TaskActivityPage {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum KnowledgeSourceSelector {
+    Lesson {
+        entry_id: String,
+        fingerprint: String,
+    },
     Historical {
         source: HistoricalSourceKey,
     },
@@ -5454,6 +5458,8 @@ pub enum KnowledgeFreshness {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KnowledgeSourceObservation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lesson_available: Option<bool>,
     pub identity_hash: String,
     pub original_content_hash: String,
     pub observed_content_hash: Option<String>,
@@ -5599,6 +5605,8 @@ pub struct KnowledgeManifest {
 #[serde(deny_unknown_fields)]
 pub struct KnowledgeSearch {
     pub query: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guides_only: bool,
     pub include_drafts: bool,
     pub include_archived: bool,
     pub after_entry_id: Option<String>,

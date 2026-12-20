@@ -85,7 +85,7 @@ footer{padding:23px 0 46px;color:var(--soft);font-size:.81rem}
  <span>Product &amp; engineering plan &nbsp; / &nbsp; 19 December 2026</span>
 </div>
 <header>
- <div class="label">After the native redesign &nbsp; / &nbsp; Proposed</div>
+ <div class="label">Product design &nbsp; / &nbsp; Local implementation</div>
  <h1>Shared project memory</h1>
  <p>When Claude solves a problem, the next Codex or Antigravity task should start with that lesson, its source and a reason to trust it. The person creating the task should only have to describe the work.</p>
  <div class="flow" aria-label="How a lesson travels">
@@ -176,6 +176,8 @@ footer{padding:23px 0 46px;color:var(--soft);font-size:.81rem}
 <section id="delivery">
  <div class="label">04 &nbsp; / &nbsp; Delivery plan</div>
  <h2>Prove one handoff first.</h2>
+ <p><strong>Implementation update · 20 December 2026.</strong> The local implementation includes task delivery history, project memory controls, comparisons and explicitly approved guides. Recurring groups use up to 20 recent candidates. Search older lessons separately. The host checks for possible repeated hints before counting support for a guide. No separate reflection call is enabled.</p>
+ <p>Local tests cover both workflow directions with controlled inputs, withdrawal, migration and exact guide attachment. Live provider switches, real-world match quality, Mac interaction and release checks remain separate. The original design and exit criteria follow.</p>
  <p>Start with an ordinary task in a disposable project. Reuse the native app, existing local service, SQLite and provider sessions. The first release requires no memory server, embedding service or separate paid reflection call. Extra context still consumes some provider tokens.</p>
  <div class="step"><span class="num">A</span><div><h3>Prove capture and recall across workflows</h3>
   <p>Support one narrow lesson type tied to files and a check. Version the optional report format for both workflows. Older reports continue to work. Process the same submission only once. Store a source link, concise text and enough revision information to check applicability.</p>
@@ -207,7 +209,7 @@ footer{padding:23px 0 46px;color:var(--soft);font-size:.81rem}
 <section id="proof">
  <div class="label">05 &nbsp; / &nbsp; Release checks</div>
  <h2>How we will know it works</h2>
- <p class="lead">These are proposed checks for the next milestone. No product checks were run for this report.</p>
+ <p class="lead">The following release checks require separate qualification. Local tests use controlled inputs.</p>
  <table>
   <thead><tr><th scope="col">Exercise</th><th scope="col">Required observation</th></tr></thead>
   <tbody>
@@ -235,8 +237,8 @@ footer{padding:23px 0 46px;color:var(--soft);font-size:.81rem}
 </section>
 <section id="sources">
  <div class="label">07 &nbsp; / &nbsp; References</div>
- <h2>Where to resume</h2>
- <p>AgentPane already records project history and corrections. Today, agents can receive recent and cited history, and ordinary TRIP roles can search further. Approved knowledge has its own attachment and revision rules. The first change is to select a useful, evidence-backed lesson automatically.</p>
+ <h2>Original planning context</h2>
+ <p>The original proposal built on project history, corrections, scoped search and approved knowledge. The first change introduced automatic selection of evidence-backed lessons. See the delivery plan for current implementation status.</p>
  <div class="refs">
   <div><strong>Product contracts</strong> &nbsp; <a href="TASKDECK_LEDGER_DELIVERY.md">Project ledger and accepted changes</a> · <a href="WORKFLOWS.md#project-knowledge-with-explicit-provenance">Approved knowledge</a> · <a href="NEXT_MILESTONE_PLAN.md#next-after-the-redesign">Manager qualification</a></div>
   <div><strong>Capture and storage</strong> &nbsp; <a href="../src/domain.rs">Report contracts</a> · <a href="../migrations/054_project_ledger.sql">Ledger schema</a> · <a href="../src/ledger/entries.sql">Historical projection</a> · <a href="../src/knowledge.rs">Knowledge revisions</a></div>
@@ -245,7 +247,7 @@ footer{padding:23px 0 46px;color:var(--soft);font-size:.81rem}
  </div>
  <p class="sub" style="margin-top:18px">The report is self-contained. Source links use the surrounding checkout. Hermes links open external references.</p>
 </section>
-<footer class="row"><span>AgentPane &nbsp; / &nbsp; Shared project memory &nbsp; / &nbsp; Planning only</span><a href="#top">Back to top ↑</a></footer>
+<footer class="row"><span>AgentPane &nbsp; / &nbsp; Shared project memory &nbsp; / &nbsp; Design history and release checks</span><a href="#top">Back to top ↑</a></footer>
 </main>
 </div>
 </div>

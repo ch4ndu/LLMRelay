@@ -1271,7 +1271,14 @@ fn drop_schema_52_sql() -> String {
 }
 
 pub(super) fn prior_service_schema_sql(version: i64) -> String {
-    let schema_55 = include_str!("../../tests/fixtures/restore_schema_55.sql");
+    let schema_56 = include_str!("../../tests/fixtures/restore_schema_56.sql");
+    if version == 56 {
+        return schema_56.to_owned();
+    }
+    let schema_55 = format!(
+        "{schema_56} {}",
+        include_str!("../../tests/fixtures/restore_schema_55.sql")
+    );
     if version == 55 {
         return schema_55.to_owned();
     }
@@ -4436,4 +4443,79 @@ fn unavailable_inventory_attributes_later_control_failure_to_its_selected_row() 
     drop(app);
     drop(store);
     std::fs::remove_dir_all(paths.root).unwrap();
+}
+
+#[test]
+fn schema_57_failure_rolls_back_and_future_version_is_refused() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    migrate(&mut db)?;
+    db.execute_batch(&prior_service_schema_sql(56))?;
+    db.execute_batch("CREATE TABLE lesson_proofs(conflict TEXT);")?;
+    let failure = migrate(&mut db).expect_err("conflicting proof table");
+    assert!(failure.to_string().contains("lesson_proofs"));
+    assert_eq!(require_maintenance_schema(&db)?, 56);
+    db.execute_batch("DROP TABLE lesson_proofs;")?;
+    migrate(&mut db)?;
+    require_current_schema(&db)?;
+    db.pragma_update(None, "user_version", 58)?;
+    assert!(migrate(&mut db).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+        58
+    );
+    Ok(())
+}
+
+#[test]
+fn memory_restore_preserves_disabled_withdrawal_and_replay_under_hold() -> Result<()> {
+    use crate::ledger::{change_memory, lesson_withdrawn, memory_enabled, MemoryCommand};
+
+    let (source, prior) = restorepoint_fixture(56);
+    drop(prior);
+    let store = Store::open_service(&source.database)?;
+    let entry: String = store.lock()?.query_row(
+        "INSERT INTO lesson_proposals(project_id,entry_id,result_id,version,observation,path,content_key,
+             check_id,selected_revision,transcript_epoch)
+         SELECT project_id,id,source_id,1,'The service starts early.','server.rs','saved','startup',1,'e'
+         FROM project_ledger WHERE kind='assessment' AND source_id='sixth-result' RETURNING entry_id",
+        [],
+        |r| r.get(0),
+    )?;
+    let command = |revision: i64, change: serde_json::Value| {
+        serde_json::from_value::<MemoryCommand>(serde_json::json!({
+            "project_id":"p","operation_id":uuid::Uuid::new_v4().to_string(),
+            "revision":revision,"change":change
+        }))
+    };
+    let off = command(
+        0,
+        serde_json::json!({"action":"set_enabled","enabled":false}),
+    )?;
+    change_memory(&store, &off)?;
+    let clear = command(1, serde_json::json!({"action":"clear"}))?;
+    let saved = change_memory(&store, &clear)?;
+    drop(store);
+    let backup = database::backup(&source, None)?;
+    let snapshot = std::path::PathBuf::from(backup["backup"].as_str().context("backup path")?);
+    let target = restorepoint_paths();
+    database::restore(&target, &snapshot)?;
+    let restored = Store::open_service(&target.database)?;
+    assert!(restored.restore_hold()?.is_some());
+    {
+        let db = restored.lock()?;
+        assert!(!memory_enabled(&db, "p")?);
+        assert!(lesson_withdrawn(&db, "p", &entry)?);
+    }
+    assert_eq!(change_memory(&restored, &clear)?, saved);
+    let on = command(
+        2,
+        serde_json::json!({"action":"set_enabled","enabled":true}),
+    )?;
+    let error = change_memory(&restored, &on).expect_err("restore hold must refuse new writes");
+    assert!(error.to_string().contains("database recovery"));
+    drop(restored);
+    std::fs::remove_dir_all(restorepoint_root(&source))?;
+    std::fs::remove_dir_all(source.root)?;
+    std::fs::remove_dir_all(target.root)?;
+    Ok(())
 }

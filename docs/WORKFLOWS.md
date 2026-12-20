@@ -665,7 +665,25 @@ ledger history nor approved notes or conversation excerpts. Put requirements
 in the task or approved plan. AgentPane does not import private CLI histories
 into this ledger. See [shared project history](TASKDECK_LEDGER_DELIVERY.md#shared-project-history).
 
+In **Context → Lesson delivery history**, check which role received a hint
+and why it matched. Use **Project ledger → Lessons** to verify evidence,
+compare results or withdraw a finding. See [Manage project memory](TASKDECK_LEDGER_DELIVERY.md#manage-project-memory).
+
 ## Project knowledge with explicit provenance
+
+Choose **Draft project note** on an eligible lesson, or select lessons
+and choose **Compare → Draft guide**. Check each source and write your own
+statement. A guide needs eligible support from at least two tasks. Document
+when to use it, prerequisites, steps, checks and when to stop. Save the
+draft and choose **Approve this version**. In **Task notes**, turn on
+**Guides only**, search and review the version, then select it, preview
+the attachment and save. Check any omitted items in the preview. Task
+notes share an 8 KiB allowance including source details.
+
+A guide remains advisory. It grants no permissions and installs no skills.
+A preexisting note in the guide category without a linked lesson remains
+an ordinary note. Removing all lesson links or changing the category
+removes a new version from guide search once approved.
 
 Open **More → Automation → Project knowledge** to create a project note.
 In a conversation, **Save as knowledge** can draft a note from a confirmed

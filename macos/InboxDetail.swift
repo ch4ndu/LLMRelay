@@ -197,6 +197,11 @@ private struct TaskPage: View {
                     TaskQueueControls(model: model)
                 }
                 nextActions
+                if task["lifecycle"] == "done" {
+                    Button("View lessons from this task") {
+                        model.openLessons(projectID: ticket.project.id, taskID: ticket.id)
+                    }.desktopAction(.navigation)
+                }
                 if ticket.liveCount > 0 {
                     Button("Watch \(ticket.liveCount) live sessions") { open(.sessions) }.desktopAction(.navigation)
                 }

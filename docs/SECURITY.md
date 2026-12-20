@@ -52,6 +52,17 @@ project. Keep sensitive data out of reports. This feature does not read
 private provider histories or terminal captures. The Final Verifier receives
 no ledger excerpts.
 
+Automatic memory is project-scoped and enabled by default. Eligible task
+roles may receive short observations across providers. The service keeps
+delivery records locally. A confirmed write cannot establish what the
+provider retained or whether a model followed the hint. Only the authenticated
+desktop can manage memory. **Stop using** and **Clear learned lessons**
+withhold matching observations and linked assessments from future role
+searches and citation resolution. The original reports, existing frozen
+inputs, separately authored notes and earlier deliveries remain. These
+controls cannot erase provider history, retract an in-flight response or
+filter identical wording that someone entered independently.
+
 The rest of this guide is technical reference for exact restrictions, supported
 versions and recovery decisions.
 

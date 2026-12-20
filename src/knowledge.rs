@@ -49,6 +49,18 @@ fn project_scope_in(connection: &Connection, project: &str) -> Result<KnowledgeR
 
 fn validate_selector(selector: &KnowledgeSourceSelector) -> Result<()> {
     match selector {
+        KnowledgeSourceSelector::Lesson {
+            entry_id,
+            fingerprint,
+        } => {
+            if entry_id.len() != 32
+                || !entry_id.bytes().all(|b| b.is_ascii_hexdigit())
+                || fingerprint.len() != 64
+                || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                bail!("Open Lessons and select the exact source again")
+            }
+        }
         KnowledgeSourceSelector::Historical { source } => {
             bounded(&source.id, 128, "Source ID")?;
             bounded(&source.task_id, 128, "Task ID")?;
@@ -114,12 +126,49 @@ fn validate_selector(selector: &KnowledgeSourceSelector) -> Result<()> {
     Ok(())
 }
 
+fn lesson_in(
+    connection: &Connection,
+    project: &str,
+    entry_id: &str,
+    fingerprint: &str,
+) -> Result<crate::ledger::EligibleLesson> {
+    crate::ledger::eligible_lesson(connection, project, entry_id, fingerprint)?
+        .context("Lesson unavailable. Open Lessons and review the source again.")
+}
+
+#[derive(Default)]
+struct LessonSupport {
+    linked: bool,
+    tasks: BTreeSet<String>,
+}
+
+impl LessonSupport {
+    fn observe(&mut self, lesson: crate::ledger::EligibleLesson) -> String {
+        self.linked = true;
+        if lesson.exposure == crate::ledger::Exposure::None {
+            self.tasks.insert(lesson.task_id);
+        }
+        lesson.observation
+    }
+
+    fn validate(&self, category: &str) -> Result<()> {
+        if self.linked && category.trim().eq_ignore_ascii_case("guide") && self.tasks.len() < 2 {
+            bail!("Select lessons from at least two accepted tasks without possible prior exposure to the same lesson.")
+        }
+        Ok(())
+    }
+}
+
 fn database_source_text_in(
     connection: &Connection,
     project: &str,
     selector: &KnowledgeSourceSelector,
 ) -> Result<String> {
     let text = match selector {
+        KnowledgeSourceSelector::Lesson {
+            entry_id,
+            fingerprint,
+        } => lesson_in(connection, project, entry_id, fingerprint)?.observation,
         KnowledgeSourceSelector::Historical { source } => {
             crate::workflow::knowledge_historical_text_in(connection, project, source)?
         }
@@ -381,6 +430,7 @@ fn initial_observation(revision: &KnowledgeRevision, checked_at: &str) -> Knowle
             .map(|source| {
                 let assertion = matches!(source.selector, KnowledgeSourceSelector::UserAssertion);
                 KnowledgeSourceObservation {
+                    lesson_available: None,
                     identity_hash: source.identity_hash.clone(),
                     original_content_hash: source.content_hash.clone(),
                     observed_content_hash: (!assertion).then(|| source.content_hash.clone()),
@@ -534,6 +584,7 @@ impl Store {
                     _ => bail!("Editing a draft requires its exact entry ID and version"),
                 };
                 let mut sources = Vec::new();
+                let mut support = LessonSupport::default();
                 for selector in &body.sources {
                     let source = if matches!(selector, KnowledgeSourceSelector::Repository { .. }) {
                         let selector_hash = json_hash(selector)?;
@@ -545,12 +596,20 @@ impl Store {
                             bail!("Project registration changed during source observation; refresh")
                         }
                         source.clone()
+                    } else if let KnowledgeSourceSelector::Lesson {
+                        entry_id,
+                        fingerprint,
+                    } = selector
+                    {
+                        let lesson = lesson_in(&tx, &request.project_id, entry_id, fingerprint)?;
+                        source_fact(selector, &support.observe(lesson), None)?
                     } else {
                         let text = database_source_text_in(&tx, &request.project_id, selector)?;
                         source_fact(selector, &text, None)?
                     };
                     sources.push(source);
                 }
+                support.validate(&body.category)?;
                 let mut revision = KnowledgeRevision {
                     id: uuid::Uuid::new_v4().to_string(),
                     entry_id: entry_id.clone(),
@@ -594,7 +653,22 @@ impl Store {
                 {
                     bail!("Approve only the newest draft and explicitly name the approved revision it replaces")
                 }
-                knowledge_revision_in(&tx, &request.project_id, entry_id, revision_id)?;
+                let revision =
+                    knowledge_revision_in(&tx, &request.project_id, entry_id, revision_id)?;
+                let mut support = LessonSupport::default();
+                for source in &revision.sources {
+                    if let KnowledgeSourceSelector::Lesson {
+                        entry_id,
+                        fingerprint,
+                    } = &source.selector
+                    {
+                        let lesson = lesson_in(&tx, &request.project_id, entry_id, fingerprint)?;
+                        if hash_text(&support.observe(lesson)) != source.content_hash {
+                            bail!("The lesson changed. Review the draft again.")
+                        }
+                    }
+                }
+                support.validate(&revision.category)?;
                 tx.execute("UPDATE knowledge_entries SET approved_revision_id=?1,latest_draft_id=NULL,version=version+1 WHERE id=?2", params![revision_id, entry_id])?;
                 (
                     entry_id.clone(),
@@ -666,16 +740,23 @@ impl Store {
                     r.id,json_extract(r.body_json,'$.title') FROM knowledge_entries e
              JOIN knowledge_revisions r ON r.id=CASE WHEN ?2 THEN COALESCE(e.latest_draft_id,e.approved_revision_id) ELSE e.approved_revision_id END
              WHERE e.project_id=?1 AND (?3 OR e.archived_at IS NULL) AND e.id>COALESCE(?4,'')
+               AND (NOT ?7 OR (
+                 lower(trim(json_extract(r.body_json,'$.category'),?8))='guide'
+                 AND EXISTS (SELECT 1 FROM json_each(r.body_json,'$.sources') s
+                             WHERE json_extract(s.value,'$.selector.kind')='lesson')))
                AND instr(lower(json_extract(r.body_json,'$.title')||char(10)||json_extract(r.body_json,'$.statement')||char(10)||json_extract(r.body_json,'$.tags')),lower(?5))>0
              ORDER BY e.id LIMIT ?6")?;
         let rows = statement.query_map(
             params![
                 project,
-                search.include_drafts,
-                search.include_archived,
+                search.include_drafts && !search.guides_only,
+                search.include_archived && !search.guides_only,
                 search.after_entry_id,
                 search.query,
-                search.limit as i64
+                search.limit as i64,
+                search.guides_only,
+                // SQLite trim defaults to spaces. Match Rust str::trim for guide categories.
+                " \t\n\r\x0b\x0c\u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}"
             ],
             |row| {
                 Ok(KnowledgeSearchHit {
@@ -705,6 +786,13 @@ fn current_observation_in(
     let mut observation = observation_in(connection, &revision.id)?;
     let scope = project_scope_in(connection, project)?;
     for (source, fact) in revision.sources.iter().zip(&mut observation.sources) {
+        if let KnowledgeSourceSelector::Lesson { entry_id, .. } = &source.selector {
+            if crate::ledger::lesson_withdrawn(connection, project, entry_id)? {
+                fact.state = KnowledgeFreshness::SourceUnavailable;
+                fact.observed_content_hash = None;
+                fact.reason = "Lesson withdrawn or corrected. Review the saved statement.".into();
+            }
+        }
         if source
             .repository_scope
             .as_ref()
@@ -734,6 +822,7 @@ fn observe_source_in(
 ) -> KnowledgeSourceObservation {
     if matches!(source.selector, KnowledgeSourceSelector::UserAssertion) {
         return KnowledgeSourceObservation {
+            lesson_available: None,
             identity_hash: source.identity_hash.clone(),
             original_content_hash: source.content_hash.clone(),
             observed_content_hash: None,
@@ -781,6 +870,7 @@ fn observed_fact(
         }
         Err(_) => {
             let reason = match source.selector {
+                KnowledgeSourceSelector::Lesson { .. } => "Exact lesson unavailable",
                 KnowledgeSourceSelector::Historical { .. } => "Exact historical source unavailable or over 64 KiB",
                 KnowledgeSourceSelector::Conversation { .. } => "Exact confirmed conversation selection unavailable, changed or over its bound",
                 KnowledgeSourceSelector::Finding { .. } => "Exact finding parent, field or index unavailable or over its bound",
@@ -791,6 +881,7 @@ fn observed_fact(
         }
     };
     KnowledgeSourceObservation {
+        lesson_available: None,
         identity_hash: source.identity_hash.clone(),
         original_content_hash: source.content_hash.clone(),
         observed_content_hash,
@@ -809,7 +900,30 @@ impl Store {
     ) -> Result<KnowledgeObservation> {
         let connection = self.lock()?;
         let revision = knowledge_revision_in(&connection, project, entry, revision)?;
-        current_observation_in(&connection, project, &revision)
+        let mut observation = current_observation_in(&connection, project, &revision)?;
+        // Live availability belongs to the editor, outside the approved preview fingerprint.
+        for (source, fact) in revision.sources.iter().zip(&mut observation.sources) {
+            let KnowledgeSourceSelector::Lesson {
+                entry_id,
+                fingerprint,
+            } = &source.selector
+            else {
+                continue;
+            };
+            let lesson =
+                crate::ledger::eligible_lesson(&connection, project, entry_id, fingerprint)?;
+            fact.lesson_available = Some(lesson.is_some());
+            if let Some(lesson) = lesson {
+                fact.reason.push_str(&format!(
+                    ". File {}. Check {}.",
+                    lesson.path, lesson.check_id
+                ));
+            } else if fact.state != KnowledgeFreshness::SourceUnavailable {
+                fact.reason
+                    .push_str(". Lesson currently unavailable. Review the saved statement.");
+            }
+        }
+        Ok(observation)
     }
 
     pub fn knowledge_revalidate(
@@ -1360,6 +1474,7 @@ pub(crate) fn knowledge_preview_in(
             .map(|source| {
                 serde_json::json!({
                     "kind": match source.selector {
+                        KnowledgeSourceSelector::Lesson { .. } => "lesson",
                         KnowledgeSourceSelector::Historical { .. } => "historical",
                         KnowledgeSourceSelector::Conversation { .. } => "conversation",
                         KnowledgeSourceSelector::Finding { .. } => "finding",
@@ -2830,18 +2945,298 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn schedule_confirmation_derives_exact_task_digest_and_rejects_changed_warning() -> Result<()> {
-        let store = store()?;
-        let entry = draft(
-            &store,
-            "draft",
-            body("Approved statement", vec![comment()]),
-            None,
+    fn guide_body(store: &Store) -> Result<KnowledgeDraftBody> {
+        let db = store.lock()?;
+        db.execute_batch(
+            "INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+               VALUES('alpha','p','Startup','done','now','now'),('beta','p','Service','done','now','now');
+             INSERT INTO task_workflow_selections(task_id,family,selection_revision,selection_hash,admission_state,created_at,updated_at,workspace_mode)
+               SELECT id,'trip',1,'hash','draft','now','now','main_checkout' FROM tasks WHERE lifecycle='done';
+             INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at,
+               accepted_snapshot_id,candidate_hash,human_acceptance_at)
+               SELECT id,id,id,'done','base',1,'done','now','now',id,'candidate','now' FROM tasks WHERE lifecycle='done';
+             INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at)
+               SELECT id,id,'repo-p','/unavailable','base','base',json_object('workspace_mode','main_checkout',
+                 'baseline_snapshot_id','base-'||id),'ready','now','now' FROM attempts;
+             INSERT INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,complete,created_at,original_base,workspace_id)
+               SELECT 'base-'||id,id,'baseline','base','original','{}',1,'now','base',id FROM attempts
+               UNION ALL SELECT id,id,'accepted','base','candidate','{}',1,'now','base',id FROM attempts;
+             INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at)
+               SELECT id,id,'code_reviewer','claude',1,1,'finished',id,'now','now' FROM attempts;
+             INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,executable_version,transcript_epoch,created_at,updated_at)
+               SELECT id,id,'claude','finished','{}','1','epoch','now','now' FROM attempts;
+             INSERT INTO role_results(id,operation_id,session_id,role_generation_id,outcome,summary,evidence_json,metadata_json,created_at)
+               SELECT id,id,id,id,'approved','Reviewed startup','[]','{}','now' FROM attempts;
+             INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,exit_code,created_at,
+               check_id,selected_check_revision,freshness_state)
+               SELECT id,id,'candidate','check','[]','.','finished',0,'now','startup',1,'current' FROM attempts;",
         )?;
-        let approved = approve(&store, "approve", &entry)?;
-        let selection = preview_request(&store, &approved)?.selection;
-        let connection = store.lock()?;
+        for (task, observation) in [
+            (
+                "alpha",
+                "The service process starts before the readiness endpoint responds.",
+            ),
+            (
+                "beta",
+                "The service process waits for the readiness endpoint.",
+            ),
+        ] {
+            let key = json_hash(&(
+                "server.rs",
+                observation.trim_end_matches('.').to_lowercase(),
+            ))?;
+            db.execute(
+                "INSERT INTO lesson_proposals(project_id,entry_id,result_id,version,observation,path,content_key,check_id,selected_revision,transcript_epoch)
+                 SELECT project_id,id,source_id,1,?2,'server.rs',?3,'startup',1,'epoch' FROM project_ledger
+                 WHERE source_id=?1 AND kind='assessment'",
+                params![task, observation, key],
+            )?;
+        }
+        db.execute(
+            "INSERT INTO lesson_evidence(project_id,entry_id,snapshot_id,candidate_hash,run_id,binding_id,freeze_id,file_json,accepted_at)
+             SELECT project_id,entry_id,result_id,'candidate',result_id,'review','freeze',
+                json_object('hash',?1,'size',5,'mode',420),'now' FROM lesson_proposals",
+            [hash_text("ready")],
+        )?;
+        drop(db);
+        let mut guide = body("Check readiness before connecting.", vec![]);
+        guide.category = "  GuIdE\t".into();
+        for task in ["alpha", "beta"] {
+            let query =
+                serde_json::from_value(serde_json::json!({"project_id":"p","task_id":task}))?;
+            let item = &crate::ledger::lessons(store, query)?["items"][0];
+            assert_eq!(item["availability"], "available");
+            guide
+                .sources
+                .push(serde_json::from_value(serde_json::json!({
+                    "kind":"lesson","entry_id":item["entry_id"],"fingerprint":item["fingerprint"]
+                }))?);
+        }
+        guide.sources.push(comment());
+        Ok(guide)
+    }
+
+    #[test]
+    fn lesson_guide_rechecks_support_and_preserves_ordinary_notes() -> Result<()> {
+        let store = store()?;
+        let guide = guide_body(&store)?;
+        let mut note = guide.clone();
+        note.sources.remove(1);
+        assert!(draft(&store, "short", note.clone(), None)
+            .unwrap_err()
+            .to_string()
+            .contains("two accepted tasks"));
+        note.category = "note".into();
+        let entry = draft(&store, "note", note.clone(), None)?;
+        let entry = approve(&store, "approve-note", &entry)?;
+        let note_request = preview_request(&store, &entry)?;
+        let note_preview = store.knowledge_preview(&note_request)?;
+        assert_eq!(note_preview.included_count, 1);
+        assert!(!note_preview.block.contains("The service process"));
+        note.category = "guide".into();
+        assert!(draft(&store, "edit", note.clone(), Some(&entry)).is_err());
+        note.sources.remove(0);
+        let legacy = draft(&store, "legacy", note, Some(&entry))?;
+        let legacy = approve(&store, "legacy-approved", &legacy)?;
+        assert!(store.knowledge_preview(&note_request).is_err());
+        let legacy_request = preview_request(&store, &legacy)?;
+        let legacy_preview = store.knowledge_preview(&legacy_request)?;
+        let entry = draft(&store, "guide", guide.clone(), None)?;
+        let search = KnowledgeSearch {
+            guides_only: true,
+            include_drafts: true,
+            limit: 1,
+            ..Default::default()
+        };
+        assert!(store.knowledge_search("p", &search)?.is_empty());
+        let approved = approve(&store, "approved", &entry)?;
+        assert_eq!(
+            store.knowledge_search("p", &search)?[0].entry.id,
+            approved.id
+        );
+        let revision = approved
+            .approved_revision_id
+            .as_deref()
+            .context("revision")?;
+        let read = store.knowledge_source("p", &approved.id, revision, 0)?;
+        assert_eq!(
+            read.text,
+            "The service process starts before the readiness endpoint responds."
+        );
+        assert_eq!(
+            serde_json::to_value(read.source.selector)?,
+            serde_json::to_value(&guide.sources[0])?
+        );
+        let mut wrong = guide.clone();
+        if let KnowledgeSourceSelector::Lesson { fingerprint, .. } = &mut wrong.sources[0] {
+            *fingerprint = hash_text("Reviewed startup");
+        }
+        assert!(draft(&store, "wrong", wrong, None)
+            .unwrap_err()
+            .to_string()
+            .contains("Lesson unavailable"));
+        let pending = draft(&store, "pending", guide.clone(), None)?;
+        store.lock()?.execute_batch(
+            "INSERT INTO lesson_selections(attempt_id,project_id,workspace_id,memory_revision,references_json)
+               SELECT 'beta','p','beta','revision',json_array(json_object('entry_id',entry_id,
+                 'revision',content_key,'apply_id',NULL,'root_id',json_array(1,2)))
+               FROM lesson_proposals WHERE result_id='beta';
+             INSERT INTO lesson_receipts(id,request_id,project_id,task_id,attempt_id,role_generation_id,session_id,
+               transcript_epoch,role,provider,references_json,projection_revision,response_digest,reserved_at)
+               SELECT 'echo','request','p','beta','beta','beta','beta','epoch','code_reviewer','claude',
+                 references_json,'revision','digest','now' FROM lesson_selections WHERE attempt_id='beta';",
+        )?;
+        assert!(approve(&store, "echo", &pending)
+            .unwrap_err()
+            .to_string()
+            .contains("two accepted tasks"));
+        let source = serde_json::to_value(&guide.sources[0])?;
+        assert!(draft(&store, "echo-save", guide, None).is_err());
+        change_memory(
+            &store,
+            0,
+            serde_json::json!({"action":"stop","targets":[{
+                "entry_id":source["entry_id"],"fingerprint":source["fingerprint"]
+            }]}),
+        )?;
+        assert!(store
+            .knowledge_source("p", &approved.id, revision, 0)
+            .is_err());
+        let stopped = store.knowledge_freshness("p", &approved.id, revision)?;
+        assert_eq!(stopped.state, KnowledgeFreshness::SourceUnavailable);
+        change_memory(&store, 1, serde_json::json!({"action":"clear"}))?;
+        let cleared = store.knowledge_freshness("p", &approved.id, revision)?;
+        assert_ne!(cleared.fingerprint, stopped.fingerprint);
+        assert!(approve(&store, "withdrawn", &pending)
+            .unwrap_err()
+            .to_string()
+            .contains("Lesson unavailable"));
+        assert_eq!(
+            legacy_preview.fingerprint,
+            store.knowledge_preview(&legacy_request)?.fingerprint
+        );
+        Ok(())
+    }
+
+    fn change_memory(store: &Store, revision: i64, change: serde_json::Value) -> Result<()> {
+        let command = serde_json::from_value(serde_json::json!({
+            "project_id":"p","operation_id":uuid::Uuid::new_v4().to_string(),
+            "revision":revision,"change":change
+        }))?;
+        crate::ledger::change_memory(store, &command)?;
+        Ok(())
+    }
+
+    #[test]
+    fn lesson_guide_withdrawal_invalidates_new_uses_and_preserves_frozen_input() -> Result<()> {
+        let store = store()?;
+        let guide = guide_body(&store)?;
+        let draft_entry = draft(&store, "draft", guide.clone(), None)?;
+        let entry = approve(&store, "approve", &draft_entry)?;
+        let request = preview_request(&store, &entry)?;
+        let selection = &request.selection[0];
+        let revision = &selection.revision_id;
+        change_memory(
+            &store,
+            0,
+            serde_json::json!({"action":"set_enabled","enabled":false}),
+        )?;
+        let mut db = store.lock()?;
+        seed_schedule(&db)?;
+        let pinned =
+            schedule_knowledge_preview_in(&db, "p", "schedule", 1, request.selection.clone())?;
+        let confirmed =
+            schedule_task_knowledge_confirmation_in(&db, "p", "schedule", "t", &pinned)?;
+        db.execute(
+            "UPDATE tasks SET knowledge_selection_json=?1 WHERE id='t'",
+            [serde_json::to_string(&confirmed)?],
+        )?;
+        db.execute_batch(
+            "INSERT INTO operation_receipts(operation_id,actor_key,operation_kind,request_hash,result_json,created_at)
+             VALUES('other-apply','repo-p','taskdeck_delivery_pending','hash',json_object('action','apply'),'now');",
+        )?;
+        let queued = task_knowledge_confirmation_in(&db, "t")?.context("queued")?;
+        let tx = db.transaction()?;
+        tx.execute("INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
+                    VALUES('parent','t','context','planning','base',1,'held','now','now')", [])?;
+        freeze_task_knowledge_in(&tx, &queued, "parent")?;
+        tx.commit()?;
+        assert!(pinned.block.contains(&guide.statement));
+        assert!(!pinned.block.contains("The service process"));
+        let rework = |db: &Connection| {
+            continuation_knowledge_in(db, "t", "parent", "rework", "binding", None)
+        };
+        rework(&db)?;
+        schedule_task_knowledge_confirmation_in(&db, "p", "schedule", "t", &pinned)?;
+        drop(db);
+        for (sql, index) in [
+            ("DELETE FROM operation_receipts WHERE operation_id='other-apply';
+              UPDATE tasks SET archived_at='now' WHERE id='alpha';", 0),
+            ("INSERT INTO operation_receipts(operation_id,actor_key,operation_kind,request_hash,result_json,created_at)
+              VALUES('undo','repo-p','taskdeck_delivery','hash',
+                json_object('state','undone','target',json_object('snapshot_id','beta')),'now');", 1),
+        ] {
+            store.lock()?.execute_batch(sql)?;
+            let current = store.knowledge_freshness("p", &entry.id, revision)?;
+            assert_eq!(current.fingerprint, selection.observation_fingerprint);
+            assert_eq!(current.sources[index].lesson_available, Some(false));
+            assert!(current.sources[index].reason.contains("currently unavailable"));
+            assert!(store.knowledge_source("p", &entry.id, revision, index).is_err());
+            assert_eq!(store.knowledge_preview(&confirmed.request)?.fingerprint, confirmed.preview_fingerprint);
+            let copy = body("Review readiness.", vec![guide.sources[index].clone()]);
+            assert!(draft(&store, "copy", copy, None).is_err());
+        }
+        change_memory(&store, 1, serde_json::json!({"action":"clear"}))?;
+        let db = store.lock()?;
+        assert!(task_knowledge_projection_in(&db, "t")?["admission_hold"].is_string());
+        for error in [
+            task_knowledge_confirmation_in(&db, "t").unwrap_err(),
+            rework(&db).unwrap_err(),
+            schedule_task_knowledge_confirmation_in(&db, "p", "schedule", "t", &pinned)
+                .unwrap_err(),
+        ] {
+            assert!(
+                error.to_string().contains("Source observation changed"),
+                "{error}"
+            );
+        }
+        let mut context = serde_json::json!({"task":{}});
+        attach_frozen_task_knowledge_in(&db, "parent", &mut context)?;
+        assert_eq!(context["task"]["knowledge"], pinned.block);
+        invalidate_restored_observations_in(&db, "restore-guide")?;
+        drop(db);
+        let mut refreshed = preview_request(&store, &entry)?;
+        refreshed.selection[0].acknowledged_warning = true;
+        assert!(store
+            .knowledge_preview(&refreshed)
+            .unwrap_err()
+            .to_string()
+            .contains("restore"));
+        store.knowledge_revalidate(
+            &user(),
+            "p",
+            "recheck",
+            &entry.id,
+            revision,
+            entry.version,
+            &refreshed.selection[0].observation_fingerprint,
+        )?;
+        let mut refreshed = preview_request(&store, &entry)?;
+        assert!(store
+            .knowledge_preview(&refreshed)
+            .unwrap_err()
+            .to_string()
+            .contains("acknowledge"));
+        refreshed.selection[0].acknowledged_warning = true;
+        let preview = store.knowledge_preview(&refreshed)?;
+        assert_eq!(
+            preview.items[0].freshness,
+            KnowledgeFreshness::SourceUnavailable
+        );
+        Ok(())
+    }
+
+    fn seed_schedule(connection: &Connection) -> Result<()> {
         connection.execute_batch(
             "INSERT INTO trip_config_revisions(id,project_id,revision,state,config_json,adapters_json,
                 preflight_json,verification_json,source_hash,overlay_hash,configuration_hash,created_at)
@@ -2866,6 +3261,22 @@ mod tests {
              VALUES('t','p','revision','profile','[]','config','config','workflow','hash',
                 'schedule','2030-01-01T09:00:00Z','now');",
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn schedule_confirmation_derives_exact_task_digest_and_rejects_changed_warning() -> Result<()> {
+        let store = store()?;
+        let entry = draft(
+            &store,
+            "draft",
+            body("Approved statement", vec![comment()]),
+            None,
+        )?;
+        let approved = approve(&store, "approve", &entry)?;
+        let selection = preview_request(&store, &approved)?.selection;
+        let connection = store.lock()?;
+        seed_schedule(&connection)?;
         let pinned =
             schedule_knowledge_preview_in(&connection, "p", "schedule", 1, selection.clone())?;
         let confirmation =

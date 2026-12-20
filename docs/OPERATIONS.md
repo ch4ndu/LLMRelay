@@ -880,8 +880,8 @@ reuse old qualification evidence to bypass these checks.
 
 These recovery steps apply to AgentPane instances and their own restore points.
 The database commands inspect or maintain the instance selected by `--data-dir`
-without migrating it. Inspect, check and manual backup require current schema 56. Verify
-and restore accept schema 56 and the supported prior schemas 31–55, requiring the
+without migrating it. Inspect, check and manual backup require current schema 57. Verify
+and restore accept schema 57 and the supported prior schemas 31–56, requiring the
 manifest version to match the actual SQLite version. Unknown versions are refused.
 
 Service start holds the exclusive instance lock, reconciles an interrupted
@@ -897,7 +897,15 @@ suppress matching observations, attempt selections and delivery receipts.
 Existing ledger entries remain unchanged. Earlier reports supply no automatic
 observations.
 
-Supported schemas 31–55 then upgrade to 56 through the existing migration
+Schema 57 adds per-project memory controls, withdrawals, replay records,
+file evidence verification and match reasons. Existing selections start
+at generation zero. Earlier receipts can lack reasons. Restoring a backup
+also restores its memory setting and withdrawals. Changes made after that
+backup are absent. Check **Projects → Repository & defaults** and
+**Project ledger → Lessons** before authorizing further work. Revalidate
+knowledge sources before attaching restored notes to new tasks.
+
+Supported schemas 31–56 then upgrade to 57 through the existing migration
 transactions. Each failed migration rolls back its own transaction; earlier
 successful steps may remain committed. The failure identifies the verified
 restore point and offline recovery command. Startup never automatically restores
@@ -1027,7 +1035,7 @@ permission rules and automatic resume authority are invalidated. AgentPane
 may be available for inspection and safe recovery, but execution remains fenced.
 Restoring an older snapshot first installs its original schema and commits this
 hold. A later service start makes a new verified snapshot and attempts the
-supported forward upgrade while retaining the hold. This build serves schema 56.
+supported forward upgrade while retaining the hold. This build serves schema 57.
 A persistent migration defect still requires a corrected build or operator
 repair. Restoring the data does not promise that a failing migration will succeed
 or launch a compatible older executable.

@@ -259,6 +259,32 @@ fn post_json(
         "/api/ledger/read" => Ok(read_result(
             crate::ledger::read(&app.store, typed(body)?), StatusCode::CONFLICT,
         )),
+        "/api/ledger/lessons" | "/api/ledger/memory" => {
+            require_feature(features, protocol::DESKTOP_FEATURE)?;
+            let bytes = serde_json::to_vec(&body).map_err(|_| invalid_request())?;
+            if bytes.len() > 32 * 1024 {
+                return Err(error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Shorten the search or select fewer lessons. The limit is 32 KiB.",
+                ));
+            }
+            if path == "/api/ledger/lessons" {
+                let query = typed(body)?;
+                return crate::ledger::lessons(&app.store, query)
+                    .map(|value| Json(value).into_response())
+                    .map_err(|_| {
+                        error(
+                            StatusCode::CONFLICT,
+                            "Lessons are unavailable or have changed. Refresh the project and try again.",
+                        )
+                    });
+            }
+            let command: crate::ledger::MemoryCommand = typed(body)?;
+            if uuid::Uuid::parse_str(&command.operation_id).is_err() {
+                return Err(invalid_request());
+            }
+            Ok(memory_change(&app.store, &command))
+        }
         "/api/ledger/correction" => Ok(read_result(
             crate::ledger::correct(&app.store, &typed(body)?), StatusCode::UNPROCESSABLE_ENTITY,
         )),
@@ -304,6 +330,32 @@ fn post_json(
             knowledge(&app.store, path, body)
         }
         _ => Err(unsupported()),
+    }
+}
+
+fn memory_change(store: &Store, command: &crate::ledger::MemoryCommand) -> Response {
+    match crate::ledger::change_memory(store, command) {
+        Ok(result) => Json(result).into_response(),
+        Err(cause) => {
+            // A database or saved receipt failure can prevent us from confirming a prior write.
+            let unknown = store.connection.is_poisoned()
+                || cause.is::<serde_json::Error>()
+                || cause
+                    .downcast_ref::<rusqlite::Error>()
+                    .is_some_and(|error| !matches!(error, rusqlite::Error::QueryReturnedNoRows));
+            let message = if unknown {
+                "Refresh Lessons and check the outcome before retrying this memory change."
+            } else {
+                "AgentPane refused the memory change. Refresh Lessons and check the project and selection."
+            };
+            super::checked_operation_error_response(
+                StatusCode::CONFLICT,
+                &command.operation_id,
+                unknown,
+                false,
+                message,
+            )
+        }
     }
 }
 

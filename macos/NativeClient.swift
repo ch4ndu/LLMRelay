@@ -202,6 +202,18 @@ struct DesktopRequest: Codable, Equatable {
     let path: String
     let body: J?
 
+    var changesLessons: Bool { path == "/api/ledger/memory" || path == "/api/ledger/correction" }
+    var scopedProject: String? {
+        guard let body else { return nil }
+        switch (path, kind) {
+        case ("/api/knowledge/command", "mutate"), ("/api/command", "set_task_knowledge"),
+             ("/api/command", "prepare_next_run_knowledge"):
+            return body["request"]["project_id"].text
+        default:
+            return changesLessons || path == "/api/knowledge/command" ? body["project_id"].text : nil
+        }
+    }
+
     var kind: String { body?["kind"].text ?? "" }
     // Allow the bounded version, account and usage checks to finish in sequence.
     var commandTimeout: TimeInterval {
@@ -253,7 +265,8 @@ struct DesktopRequest: Codable, Equatable {
             }
             return parts.count == 7 && route.hasPrefix("/api/providers/agy/sessions/") && parts.last == "startup"
         }
-        if ["/api/permission-coverage", "/api/delivery/preview", "/api/ledger/read", "/api/knowledge/read", "/api/knowledge/preview", "/api/snapshot-diff",
+        if ["/api/permission-coverage", "/api/delivery/preview", "/api/ledger/read", "/api/ledger/lessons",
+            "/api/knowledge/read", "/api/knowledge/preview", "/api/snapshot-diff",
             "/api/accepted-patch", "/api/accepted-files", "/api/project-inspection"].contains(path) { return true }
         guard path == "/api/operation" else { return false }
         if isConversation {
@@ -266,7 +279,7 @@ struct DesktopRequest: Codable, Equatable {
 
     func validateMutation() throws {
         if isCompatibilityChange { return }
-        guard let body, !kind.isEmpty, !isRead, !body.containsCredentials,
+        guard let body, !kind.isEmpty || path == "/api/ledger/memory", !isRead, !body.containsCredentials,
               (!operationID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && operationID.utf8.count <= 128)
                 || (path == "/api/operation" && body["kind"].oneOf("provider_validation_cancel", "snapshot_freeze"))
         else { throw DesktopError.unsupported }
@@ -282,6 +295,9 @@ struct DesktopRequest: Codable, Equatable {
                   body["target"].has("project_id", "task_id", "attempt_id", "snapshot_id", "candidate_hash"),
                   body["target"]["index"].isNull, body["action"].oneOf("apply", "undo", "keep"),
                   body["preview"].text.utf8.count == 64 else { throw DesktopError.invalid }
+        case "/api/ledger/memory":
+            guard body.fields.count == 4, body["project_id"].present, UUID(uuidString: operationID) != nil,
+                  body["revision"].nonnegative, body["change"].validMemoryChange else { throw DesktopError.invalid }
         case "/api/ledger/correction":
             guard kind == "ledger_correction", UUID(uuidString: operationID) != nil,
                   body.has("project_id", "entry_id", "text"), body["text"].text.utf8.count <= 1024
@@ -324,6 +340,10 @@ struct DesktopRequest: Codable, Equatable {
                            "method": body == nil ? "GET" : "POST", "body": body ?? .null]
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes, .sortedKeys]
+        if let body, path == "/api/ledger/lessons" || path == "/api/ledger/memory" {
+            guard try encoder.encode(body).count <= 32 * 1024 else { throw DesktopError.tooLarge }
+            if path == "/api/ledger/lessons", !body.validLessonQuery { throw DesktopError.invalid }
+        }
         let data = try encoder.encode(envelope)
         // Reserve space for the CLI's control envelope.
         guard data.count <= 1024 * 1024 - 4096 else { throw DesktopError.tooLarge }
@@ -353,6 +373,123 @@ private extension J {
             }
         default: return false
         }
+    }
+}
+
+extension J {
+    var lessonIdentity: J { ["entry_id": self["entry_id"], "fingerprint": self["fingerprint"]] }
+}
+
+private extension J {
+    var lessonEntryID: Bool {
+        text.utf8.count == 32 && text.allSatisfy { $0.isASCII && $0.isHexDigit }
+    }
+
+    var validLessonIdentity: Bool {
+        fields.count == 2 && self["entry_id"].lessonEntryID && self["fingerprint"].isDigest
+    }
+
+    var validLessonSelection: Bool {
+        (1...16).contains(items.count) && items.allSatisfy(\.validLessonIdentity)
+            && Set(items.map { $0["entry_id"].text }).count == items.count
+    }
+
+    var validMemoryChange: Bool {
+        switch self["action"].text {
+        case "clear": return fields.count == 1
+        case "set_enabled": return fields.count == 2 && self["enabled"].isBool
+        case "stop": return fields.count == 2 && self["targets"].validLessonSelection
+        case "verify": return fields.count == 2 && self["target"].validLessonIdentity
+        default: return false
+        }
+    }
+
+    var validLessonCursor: Bool {
+        fields.count == 4 && has("at", "id") && self["revision"].nonnegative && self["sequence"].nonnegative
+    }
+
+    var validLessonQuery: Bool {
+        let task = self["task_id"], entry = self["entry_id"], before = self["before"]
+        guard self["project_id"].present, task.isNull || task.present, entry.isNull || entry.lessonEntryID,
+              before.isNull || before.validLessonCursor else { return false }
+        let parameters = Set(fields.keys).subtracting(["project_id", "view", "task_id"])
+        switch fields["view"]?.text ?? "lessons" {
+        case "settings": return task.isNull && parameters.isEmpty
+        case "context": return task.present && parameters.isSubset(of: ["before"])
+        case "compare": return task.isNull && parameters == ["entries"] && self["entries"].validLessonSelection
+        case "explain": return task.present && entry.present && parameters == ["entry_id"]
+        case "lessons", "recurring":
+            if entry.present { return self["view"] != "recurring" && parameters == ["entry_id"] }
+            return parameters.isSubset(of: ["query", "path", "before", "entry_id"])
+                && (self["path"].isNull || self["path"].present)
+                && (self["query"].isNull || self["query"].isString && self["query"].text.utf8.count <= 256)
+        default: return false
+        }
+    }
+
+    var lessonDetail: Bool {
+        lessonIdentity.validLessonIdentity && has("task_id", "attempt_id", "role", "provider", "observation",
+            "path", "check_id", "run_id", "snapshot_id", "accepted_at") && nullableStrings("check_name")
+            && self["availability"].oneOf("available", "awaiting_delivery", "awaiting_proof")
+    }
+
+    var comparedLesson: Bool {
+        lessonDetail && self["availability"] == "available" && self["exposure"].oneOf("none", "confirmed", "uncertain")
+    }
+
+    var lessonReceipt: Bool {
+        guard has("id", "attempt_id", "session_id", "role_generation_id", "transcript_epoch", "role", "provider", "reserved_at"),
+              fields["served_at"] == .null || self["served_at"].present,
+              self["items"].isArray, (1...3).contains(self["items"].items.count) else { return false }
+        return self["items"].items.allSatisfy { item in
+            if item["availability"] == "unavailable" { return item.fields.count == 1 }
+            return item.lessonDetail && item["revision"].isDigest
+                && (item.fields["reason"] == .null || item["reason"].oneOf("path", "terms"))
+        }
+    }
+
+    func matchesLessons(_ request: J) -> Bool {
+        let controls = self["controls"], next = self["next"], rows = self["items"].items
+        guard matches(request, "project_id"), fields["task_id"] == request["task_id"],
+              controls["enabled"].isBool, controls["revision"].nonnegative, controls["sequence"].nonnegative,
+              self["items"].isArray, fields["next"] != nil,
+              next.isNull || (next.validLessonCursor && next.matches(controls, "revision", "sequence")),
+              request["before"].isNull || request["before"].matches(controls, "revision", "sequence")
+        else { return false }
+        if request["entry_id"].present {
+            guard next.isNull else { return false }
+            if self["unavailable"].flag { return rows.isEmpty && self["match"].isNull }
+            guard rows.count == 1, rows[0].lessonDetail, rows[0].matches(request, "entry_id") else { return false }
+            if request["view"] == "explain" {
+                return self["match"].oneOf("served", "selected_unconfirmed", "no_selection", "unknown")
+            }
+        }
+        if request["view"] == "compare" {
+            return next.isNull && rows.allSatisfy(\.comparedLesson)
+                && rows.map(\.lessonIdentity) == request["entries"].items
+        }
+        guard rows.count <= 10 else { return false }
+        switch request["view"].text {
+        case "settings": return rows.isEmpty && next.isNull
+        case "context": return rows.allSatisfy(\.lessonReceipt)
+        case "recurring":
+            guard self["window"] == 20 else { return false }
+            return rows.allSatisfy { group in
+                let sources = group["sources"].items
+                guard (2...20).contains(sources.count), sources.first?["entry_id"] == group["entry_id"],
+                      sources.allSatisfy(\.comparedLesson),
+                      sources.contains(where: { $0.matchesLessonFilter(request) }) else { return false }
+                let tasks = Set(sources.map { $0["task_id"].text })
+                let support = Set(sources.filter { $0["exposure"] == "none" }.map { $0["task_id"].text })
+                return tasks.count >= 2 && group["tasks"].number == Int64(tasks.count)
+                    && group["support"].number == Int64(support.count)
+            }
+        default: return rows.allSatisfy { $0.lessonDetail && $0.matchesLessonFilter(request) }
+        }
+    }
+
+    func matchesLessonFilter(_ request: J) -> Bool {
+        (request["task_id"].isNull || matches(request, "task_id")) && (request["path"].isNull || matches(request, "path"))
     }
 }
 
@@ -395,11 +532,19 @@ struct NativeClient: Sendable {
             }
             if request.isRead {
                 if status == 404 || !body["protocol_error"].isNull { throw DesktopError.unsupported }
+                if request.path == "/api/ledger/lessons", status == 409 { throw DesktopError.stale }
                 throw DesktopError.refused(terminal: false)
             }
             let id = body["operation_id"]
             let exact = id.present && id.text == request.operationID
             let preflight = [400, 401, 403, 413, 415, 422].contains(status) && body.fields["operation_id"] == nil
+            if request.path == "/api/ledger/memory" {
+                if status == 409, !body["protocol_error"].isNull, body.fields["operation_id"] == nil,
+                   body.fields["outcome_unknown"] == nil {
+                    throw DesktopError.unsupported
+                }
+                guard preflight || (status == 409 && exact) else { throw DesktopError.uncertain }
+            }
             let knowledge = request.path == "/api/knowledge/command" && status == 409 && body.fields["operation_id"] == nil
             guard body["error"].present, !request.isConversation,
                   ((body["outcome_unknown"] == false && (exact || knowledge))
@@ -525,6 +670,9 @@ private extension DesktopRequest {
                 value["preview"].text.utf8.count == 64 && value["files"].isArray &&
                 (1...256).contains(value["files"].items.count) &&
                 value["files"].items.allSatisfy { $0.has("path") && $0["status"].oneOf("added", "modified", "deleted") }
+        case "/api/ledger/lessons":
+            guard let body else { return false }
+            return value.matchesLessons(body)
         case "/api/ledger/read":
             guard let body, value.matches(body, "project_id", "task_id"),
                   value["entries"].isArray, value["entries"].items.count <= 24,
@@ -638,6 +786,12 @@ private extension DesktopRequest {
             valid = result.matches(body, "operation_id", "target", "action", "preview") &&
                 (result["state"] == "kept" || (body["action"] != "keep" &&
                     (result["state"] == "interrupted" || (body["action"] == "apply" ? result["state"] == "applied" : result["state"] == "undone"))))
+        case "/api/ledger/memory":
+            let change = body["change"]
+            valid = response.fields.count == 1 && result.fields.count == 5 && result["state"] == "memory_saved"
+                && result.matches(body, "operation_id", "project_id")
+                && result["revision"].follows(body["revision"]) && result["enabled"].isBool
+                && (change["action"] != "set_enabled" || result["enabled"] == change["enabled"])
         case "/api/ledger/correction":
             valid = result["state"] == "correction_saved" && result["id"].present &&
                 result.matches(body, "operation_id", "project_id", "entry_id")
@@ -1322,6 +1476,7 @@ extension DesktopRequest {
             default: return .inspect
             }
         case "/api/delivery/command": return kind == "checkout_delivery" ? .resend : .inspect
+        case "/api/ledger/memory": return .resend
         case "/api/ledger/correction": return kind == "ledger_correction" ? .resend : .inspect
         case "/api/knowledge/command": return body["kind"].oneOf("mutate", "revalidate") ? .resend : .inspect
         case "/api/operation":
@@ -2269,6 +2424,21 @@ struct TicketFilters {
     var highPriority = false
 }
 
+struct LessonDestination: Equatable, Identifiable {
+    let id = UUID()
+    let projectID: String
+    let taskID: String?
+    let source: J?
+    let receiptRevision: String?
+}
+
+struct LessonDraftRequest: Equatable, Identifiable {
+    let id = UUID()
+    let projectID: String
+    let sources: [J]
+    let guide: Bool
+}
+
 private struct DesktopReturn {
     let filters: TicketFilters
     let identity: DesktopIdentity?
@@ -2303,6 +2473,10 @@ final class DesktopModel: ObservableObject {
         }
     }
     @Published var ledgerCitation: LedgerCitation?
+    @Published private(set) var lessonGeneration = UUID()
+    private var latestLessonControls: J = .null
+    @Published private(set) var lessonDestination: LessonDestination?
+    @Published private(set) var lessonDraft: LessonDraftRequest?
     @Published var pendingTaskSeed: NewTaskSeed?
     var taskSettingsDestination: (id: String, version: J, destination: TaskSettingsDestination)?
     @Published var creatingTicket = false
@@ -2352,6 +2526,7 @@ final class DesktopModel: ObservableObject {
     @Published private(set) var page = DesktopPage.overview {
         didSet {
             if oldValue != page {
+                clearLessonNavigation()
                 clearReceipt()
                 if oldValue == .tickets {
                     choosingTaskProject = false
@@ -2407,6 +2582,18 @@ final class DesktopModel: ObservableObject {
     @Published var projectID = "" {
         didSet {
             guard projectID != oldValue else { return }
+            clearLessonNavigation()
+            ledgerCitation = nil
+            if pending?.request?.scopedProject != nil { checkedRequest = nil }
+            if let confirmation, confirmation.binding.project != projectID {
+                switch confirmation.action {
+                case .send(let request, _, _, _, _) where request.scopedProject != nil:
+                    self.confirmation = nil
+                case .recover(let saved) where saved.request?.scopedProject != nil:
+                    self.confirmation = nil
+                default: break
+                }
+            }
             clearReceipt()
             clearTarget()
             if task["project_id"].text != projectID { taskID = "" }
@@ -2416,6 +2603,7 @@ final class DesktopModel: ObservableObject {
     @Published var taskID = "" {
         didSet {
             guard taskID != oldValue else { return }
+            clearLessonNavigation()
             clearReceipt()
             clearTarget()
             sessionID = ""
@@ -2450,6 +2638,11 @@ final class DesktopModel: ObservableObject {
             if let block = pending.ticketRetryBlock(in: state) { return block }
         }
         guard let pending, pending.recovery == .resend, let request = pending.request else { return nil }
+        if let scope = request.scopedProject {
+            guard pending.projectID == projectID, scope == projectID, !project.isNull else {
+                return "Select the original project to review this request."
+            }
+        }
         if let id = pending.formID {
             guard formsAvailable, let form = originals[id], form.intent == pending.id,
                   form.scope.identity == pending.identity, form.matches(request) else {
@@ -2750,6 +2943,8 @@ final class DesktopModel: ObservableObject {
     }
 
     private func invalidateConnection() {
+        clearLessonNavigation()
+        ledgerCitation = nil
         preparation?.cancel()
         preparation = nil
         queuedFolderChecks.removeAll()
@@ -3025,15 +3220,99 @@ final class DesktopModel: ObservableObject {
     func read(_ path: String, body: J? = nil) async throws -> J {
         guard let client, !state.isNull, !readOnly else { throw DesktopError.unavailable }
         let origin = binding
+        let scoped = ["/api/ledger/lessons", "/api/ledger/read", "/api/knowledge/read", "/api/knowledge/preview"].contains(path)
+        let selection = lessonGeneration
+        if scoped, project.isNull || body?["project_id"].text != projectID { throw DesktopError.stale }
         do {
             let value = try await client.read(path, body: body)
-            guard origin == binding else { throw CancellationError() }
+            guard origin == binding, !scoped || selection == lessonGeneration, !Task.isCancelled else { throw CancellationError() }
+            if path == "/api/ledger/lessons" {
+                let controls = value["controls"]
+                for key in ["revision", "sequence"] {
+                    guard let current = controls[key].number, current >= (latestLessonControls[key].number ?? 0)
+                    else { throw DesktopError.stale }
+                }
+                latestLessonControls = controls
+            }
             return value
         } catch {
-            guard origin == binding, !Task.isCancelled else { throw CancellationError() }
+            guard origin == binding, !scoped || selection == lessonGeneration, !Task.isCancelled else { throw CancellationError() }
             if case DesktopError.changed = error { readFailed(.changed) }
             throw error
         }
+    }
+
+    private func clearLessonNavigation() {
+        latestLessonControls = .null
+        lessonGeneration = UUID()
+        lessonDestination = nil
+        lessonDraft = nil
+    }
+
+    func openLessons(projectID: String, taskID: String? = nil, source: J? = nil, receiptRevision: String? = nil) {
+        guard self.projectID == projectID, !project.isNull,
+              taskID.map({ state.row("tasks", $0)["project_id"].text == projectID }) ?? true,
+              source?.lessonIdentity.validLessonIdentity ?? true,
+              receiptRevision.map({ source != nil && J.string($0).isDigest }) ?? true
+        else { showError(DesktopError.stale.localizedDescription); return }
+        if page == .ledger, !canDiscardEdits() { return }
+        guard select(.ledger, project: projectID, task: self.taskID, session: "") else { return }
+        lessonDestination = LessonDestination(projectID: projectID, taskID: taskID,
+                                              source: source?.lessonIdentity, receiptRevision: receiptRevision)
+    }
+
+    func takeLessonDestination(projectID: String) -> LessonDestination? {
+        guard page == .ledger, self.projectID == projectID, lessonDestination?.projectID == projectID else { return nil }
+        defer { lessonDestination = nil }
+        return lessonDestination
+    }
+
+    func openLessonTask(projectID: String, taskID: String, tab: TaskTab = .overview) {
+        guard self.projectID == projectID, !project.isNull, state.row("tasks", taskID)["project_id"].text == projectID
+        else { showError(DesktopError.stale.localizedDescription); return }
+        if page == .inbox, self.taskID == taskID, ticketFilters.taskTab != tab, !canDiscardEdits() { return }
+        guard select(.inbox, project: projectID, task: taskID, session: "") else { return }
+        ticketFilters.taskTab = tab
+    }
+
+    func openLessonDraft(projectID: String, sources: [J], guide: Bool) {
+        let identities = sources.map(\.lessonIdentity)
+        guard self.projectID == projectID, !project.isNull, page == .ledger || page == .inbox,
+              J.array(identities).validLessonSelection, !guide || identities.count >= 2
+        else { showError(DesktopError.stale.localizedDescription); return }
+        guard select(.automation, project: projectID, task: taskID, session: "") else { return }
+        lessonDraft = LessonDraftRequest(projectID: projectID, sources: identities, guide: guide)
+    }
+
+    func cancelLessonDraft(_ request: LessonDraftRequest) {
+        if lessonDraft == request { lessonDraft = nil }
+    }
+
+    func consumeLessonDraft(_ request: LessonDraftRequest) async throws -> [J] {
+        guard page == .automation, projectID == request.projectID, lessonDraft == request else { throw DesktopError.stale }
+        let response = try await read("/api/ledger/lessons", body: [
+            "project_id": .string(request.projectID), "view": "compare", "entries": .array(request.sources)
+        ])
+        guard lessonDraft == request else { throw CancellationError() }
+        let sources = response["items"].items
+        if request.guide {
+            let support = Set(sources.filter { $0["exposure"] == "none" }.map { $0["task_id"].text })
+            guard support.count >= 2 else { throw DesktopError.stale }
+        }
+        lessonDraft = nil
+        return sources
+    }
+
+    func submitMemory(projectID: String, revision: J, change: J, confirm: String, detail: String,
+                      onSuccess: ((J) -> Void)? = nil) {
+        guard revision.nonnegative, revision == latestLessonControls["revision"], self.projectID == projectID else {
+            showError(DesktopError.stale.localizedDescription)
+            return
+        }
+        let body: J = ["project_id": .string(projectID), "operation_id": .string(UUID().uuidString),
+                       "revision": revision, "change": change]
+        let heading = "\(project["display_name"].text) · \(project["repository_path"].text)"
+        submit("/api/ledger/memory", body: body, confirm: confirm, detail: "\(heading)\n\n\(detail)", onSuccess: onSuccess)
     }
 
     func acceptedPatch(_ target: ChangeTarget) async throws -> J {
@@ -3498,8 +3777,8 @@ final class DesktopModel: ObservableObject {
                   let target = ChangeTarget(context), target.deliveryRequest == body["target"],
                   target.isCurrent(self) else { throw DesktopError.stale }
         }
-        if request.path == "/api/ledger/correction" {
-            guard !project.isNull, body["project_id"].text == projectID else { throw DesktopError.stale }
+        if let scope = request.scopedProject {
+            guard !project.isNull, scope == projectID else { throw DesktopError.stale }
         }
         if request.isConversation {
             let op = body["operation"]
@@ -3689,6 +3968,17 @@ final class DesktopModel: ObservableObject {
         performReview(review)
     }
 
+    private func citationAvailable(in form: DesktopForm) async throws -> Bool {
+        let citation = form.fields["ledgerReference"]
+        guard !citation.isNull else { return true }
+        guard citation["project_id"].text == form.scope.projectID else { return false }
+        let ledger = try await read("/api/ledger/read", body: [
+            "project_id": citation["project_id"], "task_id": .null, "entry_id": citation["id"]
+        ])
+        guard let entry = ledger["entries"].items.first else { return false }
+        return entry["withheld"] != true && entry["citation_unavailable"] != true && entry["superseded_by"].isNull
+    }
+
     private func performReview(_ review: DesktopConfirmation) {
         if let run = preparation, run.requestID == review.id, !run.current(self) {
             run.block("The selected task changed. Review it before continuing.")
@@ -3735,6 +4025,10 @@ final class DesktopModel: ObservableObject {
                     try self.validateCheckpoint(request, in: current)
                     try self.validateCancellation(request, in: current)
                     if let form {
+                        guard try await self.citationAvailable(in: form) else {
+                            self.showError("This ledger entry is no longer available to cite. Choose Remove reference in the task draft and save again.")
+                            return
+                        }
                         guard self.originals[form.id] == form, self.formStatus(form) == .saved,
                               current.row("projects", self.projectID) == self.project,
                               current.row("tasks", form.scope.taskID) == self.state.row("tasks", form.scope.taskID) else {
@@ -3779,6 +4073,13 @@ final class DesktopModel: ObservableObject {
                         try self.validateCancellation(request, in: current)
                         if let id = saved.formID {
                             guard let form = self.originals[id], form.intent == saved.id else { throw DesktopError.stale }
+                            guard try await self.citationAvailable(in: form) else {
+                                self.checkedRequest = nil
+                                self.showError("This ledger entry is no longer available to cite. Nothing was resent. The original request may have created the task. Check the board before creating a replacement.")
+                                return
+                            }
+                            guard self.binding == review.binding, self.pending == saved, self.canRecover,
+                                  self.originals[id] == form, !Task.isCancelled else { throw DesktopError.stale }
                             try self.journal.verifyForm(form)
                         }
                         self.checkedRequest = nil
@@ -3968,6 +4269,13 @@ final class DesktopModel: ObservableObject {
 
     private func deliver(_ request: DesktopRequest, saved: SavedMutation, client: NativeClient,
                          review: DesktopConfirmation, validate: ((J) -> Bool)?, success: ((J) -> Void)?) async throws {
+        defer {
+            // A lost reply can also mean the withdrawal committed.
+            if request.changesLessons, saved.identity == identity, saved.projectID == projectID {
+                clearLessonNavigation()
+                if ledgerCitation?.projectID == projectID { ledgerCitation = nil }
+            }
+        }
         let recovery: DesktopRecovery?
         if case .recover = review.action { recovery = saved.recovery } else { recovery = nil }
         let response: J
@@ -3995,6 +4303,10 @@ final class DesktopModel: ObservableObject {
             }
         } catch {
             try Task.checkCancellation()
+            if case DesktopError.unsupported = error, request.path == "/api/ledger/memory", recovery == nil {
+                try await release(saved, resolution: .refused)
+                throw error
+            }
             if case DesktopError.refused(let terminal) = error, terminal || (recovery == nil && !request.isConversation) {
                 try await release(saved, resolution: .refused)
                 throw error

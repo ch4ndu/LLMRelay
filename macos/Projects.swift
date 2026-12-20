@@ -790,9 +790,119 @@ private struct RepositorySettings: View {
                     original["settings"]["role_report_reminders"] = .bool(reminders)
                 }
             }.disabled(changed || !validSettings || reminders == project["settings"]["role_report_reminders"].flag || context.mutationIssue != nil)
+            Divider()
+            ProjectMemorySettings(context: context)
         }
         .protectEdits(context.model, name: "repository settings", when:
             path != original["repository_path"].text || reminders != original["settings"]["role_report_reminders"].flag)
+    }
+}
+
+@MainActor
+private struct ProjectMemorySettings: View {
+    let context: ProjectContext
+    private enum LoadState {
+        case loading
+        case failed(String)
+        case ready(UUID, J)
+    }
+
+    @State private var state = LoadState.loading
+    @State private var retry = UUID()
+    @State private var clearedRevision: J = .null
+
+    private var model: DesktopModel { context.model }
+    private var projectID: String { context.project.id }
+
+    var body: some View {
+        let generation = model.lessonGeneration
+        let key = [projectID, generation.uuidString, context.state["revision"].text,
+                   String(model.readOnly), retry.uuidString]
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Project memory").font(.headline).accessibilityAddTraits(.isHeader)
+            if model.readOnly {
+                Text("Reconnect and refresh this project to check Automatic memory.")
+            } else {
+                switch state {
+                case .ready(let loaded, let controls) where loaded == generation:
+                    actions(controls, generation: loaded)
+                case .failed(let reason):
+                    Text(verbatim: "Couldn’t load memory settings. " + reason)
+                    Button("Retry") { retry = UUID() }
+                        .accessibilityLabel("Retry loading project memory settings")
+                case .loading, .ready:
+                    ProgressView("Loading memory settings…").controlSize(.small)
+                }
+            }
+        }
+        .task(id: key) {
+            state = .loading
+            guard !model.readOnly else { return }
+            let result: LoadState
+            do {
+                let reply = try await model.read("/api/ledger/lessons", body: [
+                    "project_id": .string(projectID), "view": "settings"
+                ])
+                result = .ready(generation, reply["controls"])
+            } catch {
+                result = .failed((error as? DesktopError ?? .stale).localizedDescription)
+            }
+            guard !Task.isCancelled, generation == model.lessonGeneration, model.projectID == projectID else { return }
+            state = result
+        }
+    }
+
+    @ViewBuilder private func actions(_ controls: J, generation: UUID) -> some View {
+        let enabled = controls["enabled"].flag
+        let revision = controls["revision"]
+        let name = context.project["display_name"].text
+        Toggle("Automatic memory", isOn: Binding(get: { enabled }, set: { value in
+            guard generation == model.lessonGeneration, context.ready() else { return }
+            let detail = value
+                ? "Resume collecting and checking lessons for this project. New attempts can use eligible saved lessons. Previously selected hints stay inactive. Withdrawn lessons stay withdrawn."
+                : "Stop collecting lessons, checking pending lessons and sending automatic hints for this project. Saved lessons remain available to manage. Explicit notes and citations still work. Hints already sent or in transit cannot be recalled."
+            model.submitMemory(projectID: projectID, revision: revision,
+                               change: ["action": "set_enabled", "enabled": .bool(value)],
+                               confirm: value ? "Turn on automatic memory" : "Turn off automatic memory",
+                               detail: detail)
+        }))
+        .toggleStyle(.switch)
+        .accessibilityLabel(Text("Automatic memory for \(name)"))
+        .accessibilityHint("Review the change before saving.")
+        .disabled(context.mutationIssue != nil)
+        Text(enabled
+             ? "AgentPane saves lessons and suggests relevant hints for this project. Turn off to pause both and keep saved lessons."
+             : "Automatic learning and hints are off for this project. You can still manage or clear saved lessons and use approved notes.")
+            .font(.callout).foregroundColor(.secondary)
+        Button("Manage lessons") {
+            guard generation == model.lessonGeneration, context.verifySelection() else { return }
+            model.openLessons(projectID: projectID)
+        }
+        .desktopAction(.navigation)
+        .accessibilityLabel(Text("Manage lessons for \(name)"))
+        .disabled(model.busy || model.confirmation != nil)
+        Text("Clearing withdraws lessons and blocks identical repeats on the same path. It keeps history and approved notes. Automatic memory stays \(enabled ? "on" : "off").")
+            .font(.callout).foregroundColor(.secondary)
+        Button("Clear learned lessons…", role: .destructive) {
+            guard generation == model.lessonGeneration, context.ready() else { return }
+            model.submitMemory(projectID: projectID, revision: revision, change: ["action": "clear"],
+                               confirm: "Clear learned lessons", detail: """
+                Withdraw all lessons in this project, including pending and archived items. Agents lose access to linked reports through search and citations. Identical repeats on the same path stay blocked. Automatic memory stays \(enabled ? "on" : "off"). New lessons can qualify when it is on.
+
+                Approved notes remain saved. Linked sources become unavailable. Review linked notes again before use. Queued tasks and rework may pause. Affected schedules need new authorization. Independent notes and frozen attempts stay unchanged.
+
+                Task history and delivery records remain. This does not securely erase data or recall anything sent to providers or already in transit.
+                """) { reply in
+                clearedRevision = reply["result"]["revision"]
+            }
+        }
+        .desktopAction(.destructive)
+        .accessibilityLabel(Text("Clear learned lessons for \(name)"))
+        .accessibilityHint("Review what will be withdrawn before confirming.")
+        .disabled(context.mutationIssue != nil)
+        if clearedRevision == revision {
+            Label("Previous lessons withdrawn.", systemImage: "checkmark.circle")
+        }
     }
 }
 

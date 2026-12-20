@@ -22642,7 +22642,7 @@ fn scheduled_intake_bounds_missed_fires_and_deduplicates() {
     restore_schema_47_schedule_storage(&fixture);
     assert!(Store::open_current_readonly(&fixture.database).is_err());
     let upgraded = Store::open(&fixture.database).unwrap();
-    fixture.assert_scalar("PRAGMA user_version", 56_i64);
+    fixture.assert_scalar("PRAGMA user_version", 57_i64);
     fixture.assert_scalar(
         "SELECT json_array(schedule_id,scheduled_for_utc,recipe_revision_id,outcome,task_id,
          reason,missed_first_utc,missed_last_utc,missed_count,created_at) FROM recipe_schedule_fires",
@@ -48220,12 +48220,148 @@ fn integrate_lesson_fixture(
     .unwrap();
 }
 
+const READINESS_OBSERVATION: &str = "The service process waits for the readiness endpoint.";
+
+fn approved_marker_guide(fixture: &Fixture, project: &str) -> agentpane::domain::KnowledgeEntry {
+    // Pair the workflow's accepted result with an earlier main-checkout observation.
+    fixture.execute(
+        "INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+         VALUES('prior',?1,'Check readiness','done','2026-01-01','2026-01-01')",
+        [project],
+    );
+    fixture.execute_batch(
+        "INSERT INTO task_workflow_selections(task_id,family,selection_revision,selection_hash,admission_state,created_at,updated_at,workspace_mode)
+           VALUES('prior','trip',1,'hash','draft','now','now','main_checkout');
+         INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at,
+           accepted_snapshot_id,candidate_hash,human_acceptance_at)
+           VALUES('prior','prior','prior','done','base',1,'done','now','now','prior','candidate','2026-01-01');
+         INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at)
+           SELECT 'prior','prior',repository_identity,repository_path,'base','base',
+             json_object('workspace_mode','main_checkout','baseline_snapshot_id','original'),'ready','now','now'
+           FROM projects WHERE id=(SELECT project_id FROM tasks WHERE id='prior');
+         INSERT INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,complete,created_at,original_base,workspace_id)
+           VALUES('original','prior','baseline','base','original','{}',1,'now','base','prior'),
+                 ('prior','prior','accepted','base','candidate','{}',1,'now','base','prior');
+         INSERT INTO check_runs(id,attempt_id,candidate_hash,executable,arguments_json,cwd,status,exit_code,created_at,
+           check_id,selected_check_revision,freshness_state)
+           VALUES('prior','prior','candidate','check','[]','.','finished',0,'now','ready',1,'current');",
+    );
+    seed_session(
+        fixture,
+        "prior",
+        "code_reviewer",
+        "prior",
+        "prior",
+        "finished",
+    );
+    fixture.execute_batch(
+        "INSERT INTO role_results(id,operation_id,session_id,role_generation_id,outcome,summary,evidence_json,metadata_json,created_at)
+         VALUES('prior','prior','prior','prior','approved','Reviewed readiness','[]','{}','now');",
+    );
+    let key = agentpane::store::json_hash(&(
+        "server.rs",
+        READINESS_OBSERVATION.trim_end_matches('.').to_lowercase(),
+    ))
+    .unwrap();
+    fixture.execute(
+        "INSERT INTO lesson_proposals(project_id,entry_id,result_id,version,observation,path,content_key,check_id,selected_revision,transcript_epoch)
+         SELECT project_id,id,source_id,1,?1,'server.rs',?2,'ready',1,'e' FROM project_ledger
+         WHERE source_id='prior' AND kind='assessment'",
+        params![READINESS_OBSERVATION, key],
+    );
+    fixture.execute(
+        "INSERT INTO lesson_evidence(project_id,entry_id,snapshot_id,candidate_hash,run_id,binding_id,freeze_id,file_json,accepted_at)
+         SELECT project_id,entry_id,'prior','candidate','prior','review','freeze',
+            json_object('hash',?1,'size',5,'mode',33188),'2026-01-01' FROM lesson_proposals WHERE result_id='prior'",
+        [sha256(b"ready")],
+    );
+
+    // Use the immutable ledger fingerprint, independent of the receiving attempt.
+    let db = fixture.connection();
+    let mut statement = db
+        .prepare(
+            "SELECT p.entry_id,json_array(p.project_id,p.entry_id,p.result_id,p.version,p.observation,
+           p.path,p.check_id,p.selected_revision,e.snapshot_id,e.candidate_hash,e.run_id)
+         FROM lesson_proposals p JOIN lesson_evidence e USING(project_id,entry_id)
+         WHERE p.project_id=?1 ORDER BY p.entry_id",
+        )
+        .unwrap();
+    let sources = statement
+        .query_map([project], |row| {
+            let entry: String = row.get(0)?;
+            let identity: String = row.get(1)?;
+            Ok(serde_json::json!({
+                "kind":"lesson","entry_id":entry,"fingerprint":sha256(identity.as_bytes())
+            }))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(sources.len(), 2);
+    approve_knowledge_body(
+        fixture,
+        project,
+        serde_json::json!({"title":"Verify completion","category":"guide","tags":["guide"],
+            "statement":"Wait for readiness before checking the completion marker.","sources":sources}),
+    )
+}
+
+fn attach_marker_guide(
+    fixture: &Fixture,
+    task: &str,
+    guide: &agentpane::domain::KnowledgeEntry,
+) -> (i64, String) {
+    let request = task_knowledge_request(
+        fixture,
+        &guide.project_id,
+        task,
+        vec![task_knowledge_selection(fixture, guide)],
+        None,
+    );
+    let preview = fixture.store.knowledge_preview(&request).unwrap();
+    assert_eq!(preview.included_count, 1);
+    let block: serde_json::Value = serde_json::from_str(&preview.block).unwrap();
+    let entry = &block["entries"][0];
+    assert_eq!(entry["entry_id"], guide.id);
+    assert_eq!(
+        entry["revision_id"].as_str(),
+        guide.approved_revision_id.as_deref()
+    );
+    assert_eq!(
+        entry["statement"],
+        "Wait for readiness before checking the completion marker."
+    );
+    let sources = entry["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 2);
+    for source in sources {
+        assert_eq!(source["kind"], "lesson");
+    }
+    assert!(!preview.block.contains(RESULT_OBSERVATION));
+    assert!(!preview.block.contains(READINESS_OBSERVATION));
+    let saved = confirm_knowledge_preview(fixture, request, preview.fingerprint);
+    (saved.version.unwrap(), preview.block)
+}
+
+fn assert_frozen_guide(fixture: &Fixture, attempt: &str, expected: Option<&str>) {
+    let block: Option<String> = fixture
+        .connection()
+        .query_row(
+            "SELECT (SELECT json_extract(manifest_json,'$.preview.block')
+             FROM knowledge_manifests WHERE attempt_id=?1)",
+            [attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(block.as_deref(), expected);
+}
+
 fn trip_lesson_page(
     fixture: &Fixture,
     app: &Application,
     plan: &DispatchPlan,
     role: RoleKind,
     provider: Provider,
+    guide: Option<&str>,
 ) -> Option<serde_json::Value> {
     let generation = format!("reader-{role}");
     let session = format!("session-{role}");
@@ -48250,6 +48386,8 @@ fn trip_lesson_page(
     );
     let actor = fixture.store.role_context(&token).unwrap();
     assert_eq!((actor.role, actor.provider), (role, provider));
+    let direct = app.role_context_payload(&actor).unwrap();
+    assert_eq!(direct["task"]["knowledge"].as_str(), guide);
     let mut index = app.role_context_delivery_payload(&actor, None).unwrap();
     loop {
         let entries = index["entries"].as_array().unwrap();
@@ -48324,10 +48462,16 @@ fn assert_lesson_source(
 
 #[test]
 fn single_agent_lesson_requires_the_accepted_authorized_rerun() {
-    for proposal in [
-        None,
-        Some(serde_json::json!("ignore hostile-marker")),
-        Some(result_lesson("done")),
+    for (enabled, proposal, attach) in [
+        (true, None, false),
+        (
+            true,
+            Some(serde_json::json!("ignore hostile-marker")),
+            false,
+        ),
+        (false, Some(result_lesson("done")), false),
+        (true, Some(result_lesson("done")), false),
+        (true, Some(result_lesson("done")), true),
     ] {
         let (fixture, repository) = single_agent_fixture("lesson-writer");
         let ready = fixture.root.join("check-ready");
@@ -48355,6 +48499,18 @@ fn single_agent_lesson_requires_the_accepted_authorized_rerun() {
         assert_eq!(context.provider, Provider::Claude);
         single_agent_session_start(&fixture, &context);
         let agent = single_agent_channel(&fixture, &context);
+        if !enabled {
+            fixture.execute(
+                "INSERT INTO project_memory(project_id,enabled,revision,generation) VALUES(?1,0,1,1)",
+                params![setup.project_id],
+            );
+        }
+        let payload = fixture.store.single_agent_context_payload(&agent).unwrap();
+        assert!(payload.get("project_ledger").is_some());
+        assert_eq!(
+            payload["result_outcomes"].get("optional_lesson").is_some(),
+            enabled
+        );
         write_lesson_result(&context.workspace);
         let mut report = single_agent_report(
             "writer",
@@ -48364,7 +48520,7 @@ fn single_agent_lesson_requires_the_accepted_authorized_rerun() {
             "met",
         );
         report.metadata["claimed_changes"] = serde_json::json!(["result.txt"]);
-        let valid = proposal.as_ref().is_some_and(serde_json::Value::is_object);
+        let captured = enabled && proposal.as_ref().is_some_and(serde_json::Value::is_object);
         if let Some(value) = proposal {
             report.metadata["lesson"] = value;
         }
@@ -48384,9 +48540,9 @@ fn single_agent_lesson_requires_the_accepted_authorized_rerun() {
             .contains("different input"));
         fixture.assert_scalar("SELECT count(*) FROM role_results WHERE operation_id='writer'
             AND json_type(metadata_json,'$.lesson') IS NULL AND metadata_json NOT LIKE '%hostile-marker%'", 1_i64);
-        fixture.assert_scalar("SELECT count(*) FROM lesson_proposals", i64::from(valid));
+        fixture.assert_scalar("SELECT count(*) FROM lesson_proposals", i64::from(captured));
         exit_single_agent(&fixture, &context);
-        if !valid {
+        if !captured {
             continue;
         }
 
@@ -48445,11 +48601,24 @@ fn single_agent_lesson_requires_the_accepted_authorized_rerun() {
             &context.workspace,
         );
         seed_synthetic_installed_project(&fixture, &setup.project_id, &repository, Provider::Codex);
+        let guide = approved_marker_guide(&fixture, &setup.project_id);
         let related = create_task(&fixture, &setup.project_id, "Inspect result.txt", 1);
+        let preview = attach.then(|| attach_marker_guide(&fixture, &related, &guide).1);
         let plan = claim(&fixture, instance_paths(&fixture).artifacts);
         assert_eq!(plan.task_id, related);
-        let manager =
-            trip_lesson_page(&fixture, &app, &plan, RoleKind::Manager, Provider::Codex).unwrap();
+        assert_frozen_guide(&fixture, &plan.attempt_id, preview.as_deref());
+        if attach {
+            archive_task_knowledge(&fixture, &guide);
+        }
+        let page = |role, provider| {
+            let expected = if role == RoleKind::FinalReviewer {
+                None
+            } else {
+                preview.as_deref()
+            };
+            trip_lesson_page(&fixture, &app, &plan, role, provider, expected)
+        };
+        let manager = page(RoleKind::Manager, Provider::Codex).unwrap();
         assert_lesson_source(
             &fixture,
             &plan.attempt_id,
@@ -48457,17 +48626,19 @@ fn single_agent_lesson_requires_the_accepted_authorized_rerun() {
             "single_agent",
             "claude",
         );
-        let explorer =
-            trip_lesson_page(&fixture, &app, &plan, RoleKind::Explorer, Provider::Agy).unwrap();
+        fixture.execute_batch(
+            "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+             VALUES('other','Other','/other','other','base','2026-01-01','2026-01-01');
+             INSERT INTO project_memory(project_id,enabled,revision,generation) VALUES('other',0,1,1);",
+        );
+        let explorer = page(RoleKind::Explorer, Provider::Agy).unwrap();
         assert_eq!(explorer, manager);
-        assert!(trip_lesson_page(
-            &fixture,
-            &app,
-            &plan,
-            RoleKind::FinalReviewer,
-            Provider::Codex
-        )
-        .is_none());
+        assert!(page(RoleKind::FinalReviewer, Provider::Codex).is_none());
+        fixture.execute(
+            "INSERT INTO project_memory(project_id,enabled,revision,generation) VALUES(?1,1,2,2)",
+            params![setup.project_id],
+        );
+        assert!(page(RoleKind::CodeReviewer, Provider::Codex).is_none());
         fixture.assert_scalar("SELECT count(*) FROM lesson_receipts", 0_i64);
     }
 }
@@ -48520,7 +48691,7 @@ fn run_lesson_check(fixture: &Fixture, paths: &InstancePaths, attempt: &str) -> 
 
 #[test]
 fn trip_lesson_binds_only_the_reviewed_freeze_even_after_same_byte_repair() {
-    for repair in [false, true] {
+    for (repair, attach) in [(false, false), (false, true), (true, false)] {
         let mut fixture = Fixture::new("lesson-code-review");
         fixture.root = fixture.root.canonicalize().unwrap();
         let paths = instance_paths(&fixture);
@@ -48667,6 +48838,7 @@ fn trip_lesson_binds_only_the_reviewed_freeze_even_after_same_byte_repair() {
                 &run,
                 Some(&freeze),
             );
+            let entry: String = fixture.scalar("SELECT entry_id FROM lesson_evidence");
             integrate_lesson_fixture(
                 &fixture,
                 &plan.repository_path,
@@ -48674,6 +48846,17 @@ fn trip_lesson_binds_only_the_reviewed_freeze_even_after_same_byte_repair() {
                 &task,
                 &plan.workspace_path,
             );
+            let guide = approved_marker_guide(&fixture, &plan.project_id);
+            if !attach {
+                // Model a schema 56 acceptance that missed the physical proof deadline.
+                fixture.execute(
+                    "INSERT OR REPLACE INTO lesson_evidence(project_id,entry_id,snapshot_id,candidate_hash,
+                        run_id,binding_id,freeze_id,file_json,accepted_at)
+                     SELECT project_id,entry_id,snapshot_id,candidate_hash,run_id,binding_id,freeze_id,NULL,
+                        accepted_at FROM lesson_evidence WHERE entry_id=?1",
+                    [&entry],
+                );
+            }
             qualify_synthetic_writer(&mut fixture);
             let setup = admit_writer(
                 &fixture,
@@ -48684,17 +48867,27 @@ fn trip_lesson_binds_only_the_reviewed_freeze_even_after_same_byte_repair() {
             );
             let related = workflow_command(&fixture, serde_json::json!({
                 "kind":"create_task","operation_id":"inspect-result","project_id":setup.project_id,
-                "title":"Inspect result.txt","description":"Inspect the completion marker",
+                "title":"Inspect result.txt","description":format!("Inspect the completion marker [Project ledger {entry}]"),
                 "acceptance_criteria":["The marker is present"],"priority":0,
                 "selection":{"family":"single_agent","execution_config_revision_id":setup.config_id,
                     "profile_revision_id":setup.profile_revision_id,"check_ids":[]}
             })).unwrap();
-            make_ready(&fixture, &related.entity_id, related.version.unwrap()).unwrap();
+            let (version, preview) = if attach {
+                let (version, block) = attach_marker_guide(&fixture, &related.entity_id, &guide);
+                (version, Some(block))
+            } else {
+                (related.version.unwrap(), None)
+            };
+            make_ready(&fixture, &related.entity_id, version).unwrap();
             let (writer, _) = running_single_agent(&fixture, &related.entity_id);
+            assert_frozen_guide(&fixture, &writer.attempt_id, preview.as_deref());
             let authenticated = single_agent_channel(&fixture, &writer);
-            let direct = single_agent_application(&fixture)
-                .single_agent_context_payload(&authenticated)
-                .unwrap();
+            let app = single_agent_application(&fixture);
+            let context = || app.single_agent_context_payload(&authenticated).unwrap();
+            let direct = context();
+            assert_eq!(direct["task"]["knowledge"].as_str(), preview.as_deref());
+            assert_eq!(direct["project_ledger"]["cited"]["task_id"], task);
+            assert_eq!(direct["lessons"][0]["reference"], entry);
             assert_lesson_source(
                 &fixture,
                 &writer.attempt_id,
@@ -48702,6 +48895,36 @@ fn trip_lesson_binds_only_the_reviewed_freeze_even_after_same_byte_repair() {
                 "code_reviewer",
                 "codex",
             );
+            assert_eq!(context()["lessons"], direct["lessons"]);
+            fixture.assert_scalar(
+                "SELECT count(*) FROM lesson_evidence WHERE file_json IS NULL",
+                i64::from(!attach),
+            );
+            fixture.assert_scalar("SELECT count(*) FROM lesson_proofs", 0_i64);
+
+            fixture.execute_batch(
+                "BEGIN;
+                 INSERT INTO project_ledger(project_id,sequence,kind,source_id,task_id,attempt_id,
+                    created_at,correction,supersedes)
+                 SELECT l.project_id,(SELECT max(sequence)+1 FROM project_ledger WHERE project_id=l.project_id),
+                    'correction','marker-correction',l.task_id,l.attempt_id,l.created_at,
+                    'Check readiness separately.',l.id
+                 FROM project_ledger l JOIN lesson_proposals p ON p.entry_id=l.id WHERE p.path='result.txt';
+                 INSERT INTO lesson_suppressions(project_id,content_key,correction_id)
+                 SELECT p.project_id,p.content_key,l.id FROM lesson_proposals p
+                 JOIN project_ledger l ON l.supersedes=p.entry_id;
+                 COMMIT;",
+            );
+            let corrected = context();
+            assert_eq!(corrected["task"]["knowledge"].as_str(), preview.as_deref());
+            assert!(corrected.get("lessons").is_none());
+            assert_eq!(
+                corrected["project_ledger"]["cited"],
+                serde_json::json!({"id":entry,"withheld":true})
+            );
+            let latest = &corrected["project_ledger"]["latest_correction"];
+            assert_eq!(latest["supersedes"], entry);
+            assert_eq!(latest["text"], "Check readiness separately.");
             fixture.assert_scalar("SELECT count(*) FROM lesson_receipts", 0_i64);
         }
     }
@@ -54180,7 +54403,7 @@ fn state_revision_migration_registers_schema_29_and_readonly_open_refuses_schema
         .contains("unsupported database schema version 28"));
 
     let migrated = Store::open(&fixture.database).unwrap();
-    fixture.assert_scalar("PRAGMA user_version", 56_i64);
+    fixture.assert_scalar("PRAGMA user_version", 57_i64);
     let migrated_triggers = connection
         .prepare(
             "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'state_revision_%' ORDER BY name",
@@ -54222,7 +54445,7 @@ fn recipe_migration_upgrades_genuine_schema_29_and_readonly_refuses_it() {
         .unwrap();
     assert!(Store::open_current_readonly(&fixture.database).is_err());
     let upgraded = Store::open(&fixture.database).unwrap();
-    fixture.assert_scalar("PRAGMA user_version", 56_i64);
+    fixture.assert_scalar("PRAGMA user_version", 57_i64);
     assert_eq!(workflow::state(&upgraded).unwrap().schema, 8);
     fixture.assert_scalar::<i64>(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='recipe_schedule_fires'",
@@ -62991,7 +63214,7 @@ fn final_repair_recheck_reviewer_exit_without_result_closes_through_the_coordina
 #[test]
 fn final_repair_recheck_migration_keeps_the_historical_sixth_ordinary_review() {
     let fixture = final_repair_recheck_fixture("final-repair-recheck-migration");
-    fixture.assert_scalar("PRAGMA user_version", 56_i64);
+    fixture.assert_scalar("PRAGMA user_version", 57_i64);
     let ledger = fixture.scalar::<String>(FINAL_REPAIR_LEDGER);
     restore_schema_47_schedule_storage(&fixture);
     fixture.execute_batch(&format!(
@@ -63000,7 +63223,7 @@ fn final_repair_recheck_migration_keeps_the_historical_sixth_ordinary_review() {
     restore_schema_30_recipe_tables(&fixture);
     assert!(Store::open_current_readonly(&fixture.database).is_err());
     let upgraded = Store::open(&fixture.database).unwrap();
-    fixture.assert_scalar("PRAGMA user_version", 56_i64);
+    fixture.assert_scalar("PRAGMA user_version", 57_i64);
     fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM final_repair_rechecks", 0);
     assert_eq!(fixture.scalar::<String>(FINAL_REPAIR_LEDGER), ledger);
     fixture.assert_scalar::<String>(FINAL_REPAIR_CODE_BUDGET, "6:6".into());
@@ -63780,6 +64003,9 @@ const MIGRATION_031_SQL: &str = include_str!("../migrations/031_final_repair_rec
 
 fn drop_schema_52_objects(connection: &Connection) {
     connection
+        .execute_batch(include_str!("fixtures/restore_schema_56.sql"))
+        .unwrap();
+    connection
         .execute_batch(include_str!("fixtures/restore_schema_55.sql"))
         .unwrap();
     connection
@@ -64151,7 +64377,7 @@ fn normal_final_repair_migration_keeps_every_receipt_and_rolls_back_whole() {
     fixture.assert_scalar("PRAGMA user_version", 31_i64);
 
     let upgraded = Store::open(&fixture.database).unwrap();
-    fixture.assert_scalar("PRAGMA user_version", 56_i64);
+    fixture.assert_scalar("PRAGMA user_version", 57_i64);
     assert_eq!(fixture.scalar::<String>(SCHEMA_31_RECEIPT_ROWS), rows);
     assert_eq!(fixture.scalar::<String>(FINAL_REPAIR_LEDGER), ledger);
     fixture.assert_scalar::<String>(
@@ -70635,15 +70861,28 @@ fn approved_task_knowledge(
     project: &str,
     statement: &str,
 ) -> agentpane::domain::KnowledgeEntry {
+    approve_knowledge_body(
+        fixture,
+        project,
+        serde_json::json!({"title":"Task reference","statement":statement,
+            "category":"decision","tags":[],"sources":[{"kind":"user_assertion"}]}),
+    )
+}
+
+fn approve_knowledge_body(
+    fixture: &Fixture,
+    project: &str,
+    body: serde_json::Value,
+) -> agentpane::domain::KnowledgeEntry {
     use agentpane::domain::{KnowledgeMutationRequest, KnowledgeUserActor};
     let actor = KnowledgeUserActor {
         user_id: "fixture-human".into(),
     };
     let draft: KnowledgeMutationRequest = serde_json::from_value(serde_json::json!({
         "operation_id":uuid::Uuid::new_v4().to_string(),"project_id":project,
-        "mutation":{"kind":"draft","entry_id":null,"expected_version":null,
-            "body":{"title":"Task reference","statement":statement,"category":"decision","tags":[],"sources":[{"kind":"user_assertion"}]}}
-    })).unwrap();
+        "mutation":{"kind":"draft","entry_id":null,"expected_version":null,"body":body}
+    }))
+    .unwrap();
     let entry = fixture.store.knowledge_mutate(&actor, &draft).unwrap();
     let approve = serde_json::from_value(serde_json::json!({
         "operation_id":uuid::Uuid::new_v4().to_string(),"project_id":project,
@@ -70711,12 +70950,20 @@ fn confirm_task_knowledge(
     request: agentpane::domain::KnowledgePreviewRequest,
 ) -> OperationResult {
     let preview = fixture.store.knowledge_preview(&request).unwrap();
+    confirm_knowledge_preview(fixture, request, preview.fingerprint)
+}
+
+fn confirm_knowledge_preview(
+    fixture: &Fixture,
+    request: agentpane::domain::KnowledgePreviewRequest,
+    preview_fingerprint: String,
+) -> OperationResult {
     workflow::execute(
         &fixture.store,
         &HumanCommand::SetTaskKnowledge {
             operation_id: uuid::Uuid::new_v4().to_string(),
             request,
-            preview_fingerprint: preview.fingerprint,
+            preview_fingerprint,
         },
     )
     .unwrap()

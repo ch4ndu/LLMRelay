@@ -66,6 +66,8 @@ Search **Project ledger** for a file, agent or earlier task. Open the source, **
 
 Agents receive cited findings and may get up to three observations from accepted work when a related task has matching files. The Final Verifier starts fresh, so include every requirement in the task or approved plan. Check that earlier findings still match today’s files. See [shared project history](docs/TASKDECK_LEDGER_DELIVERY.md#shared-project-history) and [Project notes](docs/WORKFLOWS.md#project-knowledge-with-explicit-provenance).
 
+Open a task’s **Context → Lesson delivery history** to see which hints AgentPane sent. In **Project ledger → Lessons**, compare sources, correct a finding, stop using it or draft a guide from multiple tasks. Manage automatic memory in **Projects → Repository & defaults**. [Learn how withdrawal and project guides work](docs/TASKDECK_LEDGER_DELIVERY.md#manage-project-memory).
+
 ## After updating a provider CLI
 
 Open **Providers → Check for compatibility updates**. This downloads a signed file from the [provider compatibility repository](https://github.com/ch4ndu/LLMRelay-Compatibility/releases) without using model credits. You can enable daily checks or use **Import signed update…** with `compatibility.signed.json` offline. Inspect the provider again and start a new session if its files changed.

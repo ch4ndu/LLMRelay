@@ -448,7 +448,7 @@ async fn send_response(
     connection_nonce: &str,
     waiting: bool,
     mut response: RoleResponse,
-    attribution: Option<(ExecutionContext, crate::ledger::LessonResponse)>,
+    mut attribution: Option<ContextDelivery>,
 ) -> Result<()> {
     let mut frame = match serde_json::to_vec(&response) {
         Ok(encoded) => encoded,
@@ -467,7 +467,13 @@ async fn send_response(
     };
     // Hash the complete frame, including the delimiter consumed by read_line.
     frame.push(b'\n');
-    let receipt = if let Some((context, lesson)) = attribution.filter(|_| {
+    let reservation = attribution.as_mut().and_then(|delivery| {
+        delivery
+            .lesson
+            .take()
+            .map(|lesson| (delivery.context.clone(), delivery.stamp, lesson))
+    });
+    let receipt = if let Some((context, stamp, lesson)) = reservation.filter(|_| {
         response.ok
             && (response.result["section"] == "lessons" || response.result.get("lessons").is_some())
     }) {
@@ -479,6 +485,14 @@ async fn send_response(
         let reserve = response_store(app, move |store| {
             if std::time::Instant::now() >= deadline {
                 return Ok(None);
+            }
+            {
+                let Ok(db) = store.connection.try_lock() else {
+                    return Ok(None);
+                };
+                if crate::ledger::memory_stamp(&db, history_scope(&context).0)? != stamp {
+                    return Ok(None);
+                }
             }
             Ok(
                 crate::ledger::reserve_lesson_response(store, &context, &lesson, &frame, deadline)?
@@ -517,8 +531,30 @@ async fn send_response(
     } else {
         None
     };
+    // A committed reservation already checked the connection change counter in
+    // its transaction. A failed reservation gives no authority to send history.
+    if receipt.is_none() && response.ok {
+        if let Some(delivery) = attribution {
+            let application = app.clone();
+            frame = response_store(app, move |store| {
+                delivery.admit(&application, store, response, frame)
+            })
+            .await?;
+        }
+    }
+    write_admitted(app, writer, connection_nonce, waiting, &frame, receipt).await
+}
+
+async fn write_admitted(
+    app: &Application,
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    connection_nonce: &str,
+    waiting: bool,
+    frame: &[u8],
+    receipt: Option<crate::ledger::LessonReceipt>,
+) -> Result<()> {
     let write_result = async {
-        writer.write_all(&frame).await?;
+        writer.write_all(frame).await?;
         writer.flush().await
     }
     .await;
@@ -686,7 +722,89 @@ async fn dispatch_single_agent(
 
 struct DispatchResult {
     result: serde_json::Value,
-    attribution: Option<(ExecutionContext, crate::ledger::LessonResponse)>,
+    attribution: Option<ContextDelivery>,
+}
+
+struct ContextDelivery {
+    context: ExecutionContext,
+    stamp: crate::ledger::MemoryStamp,
+    lesson: Option<crate::ledger::LessonResponse>,
+    page: Option<(RoleOperation, serde_json::Value)>,
+}
+
+fn history_scope(context: &ExecutionContext) -> (&str, &str, &str, bool) {
+    match context {
+        ExecutionContext::Trip(c) => (&c.project_id, &c.task_id, &c.attempt_id, true),
+        ExecutionContext::SingleAgent(c) => (&c.project_id, &c.task_id, &c.attempt_id, false),
+    }
+}
+
+fn refresh_history(
+    db: &rusqlite::Connection,
+    context: &ExecutionContext,
+    base: &mut serde_json::Value,
+) -> Result<()> {
+    let (project, task, attempt, paged) = history_scope(context);
+    base["project_ledger"] = crate::ledger::role_projection(db, project, task, attempt, paged)?
+        .context("Project history is unavailable for this role")?;
+    if !crate::ledger::memory_enabled(db, project)? {
+        let key = if paged { "commands" } else { "result_outcomes" };
+        if let Some(commands) = base.get_mut(key).and_then(serde_json::Value::as_object_mut) {
+            commands.remove("optional_lesson");
+        }
+    }
+    Ok(())
+}
+
+impl ContextDelivery {
+    fn admit(
+        self,
+        app: &Application,
+        store: &crate::store::Store,
+        mut response: RoleResponse,
+        frame: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        let project = history_scope(&self.context).0;
+        let (operation, mut base) = match self.page {
+            Some((operation, projection)) => (Some(operation), projection),
+            None => (None, response.result),
+        };
+        let stamp = {
+            let db = store.lock()?;
+            let current = crate::ledger::memory_stamp(&db, project)?;
+            if current == self.stamp {
+                return Ok(frame);
+            }
+            refresh_history(&db, &self.context, &mut base)?;
+            current
+        };
+        // Retry once without optional hints. A changed citation can invalidate
+        // a page cursor even when the requested section itself is unchanged.
+        let rebuilt = match operation {
+            Some(operation) => app
+                .finish_context(&self.context, &operation, &mut base, None)
+                .map(|(page, _)| page),
+            None => Ok(base),
+        };
+        if let Ok(result) = rebuilt {
+            response.result = result;
+            let mut bytes = serde_json::to_vec(&response)?;
+            bytes.push(b'\n');
+            let db = store.lock()?;
+            if bytes.len() <= RESPONSE_FRAME_BYTES
+                && crate::ledger::memory_stamp(&db, project)? == stamp
+            {
+                return Ok(bytes);
+            }
+        }
+        let mut bytes = serde_json::to_vec(&RoleResponse {
+            ok: false,
+            result: serde_json::Value::Null,
+            error: Some("role context is stale; restart context retrieval".into()),
+        })?;
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
 }
 
 impl DispatchResult {
@@ -705,13 +823,24 @@ async fn dispatch_context(
     connection_nonce: &str,
 ) -> Result<DispatchResult> {
     let application = app.clone();
-    let (base, context, operation, projection_changes) = response_store(app, move |store| {
-        // A connection-local guard for this response only. Cursor revisions remain content based.
-        let projection_changes = store.lock()?.total_changes();
-        let base = application.context_base(&context, &operation)?;
-        Ok((base, context, operation, projection_changes))
-    })
-    .await?;
+    let (mut base, context, operation, projection_changes, stamp) =
+        response_store(app, move |store| {
+            // Both context builders lock internally. If the connection changed
+            // across that read, repeat the history projection under the stamp lock.
+            let projection_changes = store.lock()?.total_changes();
+            let mut base = application.context_base(&context, &operation)?;
+            let stamp = if base.get("project_ledger").is_some() {
+                let db = store.lock()?;
+                if db.total_changes() != projection_changes {
+                    refresh_history(&db, &context, &mut base)?;
+                }
+                Some(crate::ledger::memory_stamp(&db, history_scope(&context).0)?)
+            } else {
+                None
+            };
+            Ok((base, context, operation, projection_changes, stamp))
+        })
+        .await?;
     let recall = if base.get("project_ledger").is_some() && operation.wants_lessons()? {
         let actor = context.clone();
         let deadline = crate::ledger::lesson_deadline();
@@ -728,8 +857,9 @@ async fn dispatch_context(
     let application = app.clone();
     let request_id = connection_nonce.to_owned();
     response_store(app, move |_| {
-        let (result, selection) = application.finish_context(&context, &operation, base, recall)?;
-        let attribution = if let Some(selection) = selection {
+        let (result, selection) =
+            application.finish_context(&context, &operation, &mut base, recall)?;
+        let lesson = if let Some(selection) = selection {
             let projection_revision = match operation {
                 RoleOperation::Context => crate::store::json_hash(&result)?,
                 _ => result["revision"]
@@ -737,21 +867,23 @@ async fn dispatch_context(
                     .context("missing lesson page revision")?
                     .to_owned(),
             };
-            Some((
-                context,
-                crate::ledger::LessonResponse {
-                    request_id,
-                    projection_revision,
-                    projection_changes,
-                    selection,
-                },
-            ))
+            Some(crate::ledger::LessonResponse {
+                request_id,
+                projection_revision,
+                projection_changes,
+                selection,
+            })
         } else {
             None
         };
         Ok(DispatchResult {
             result,
-            attribution,
+            attribution: stamp.map(|stamp| ContextDelivery {
+                context,
+                stamp,
+                lesson,
+                page: (!matches!(operation, RoleOperation::Context)).then_some((operation, base)),
+            }),
         })
     })
     .await
@@ -1129,6 +1261,25 @@ mod tests {
         (root, app)
     }
 
+    async fn context_frame(
+        app: &Application,
+        nonce: &str,
+        result: serde_json::Value,
+        delivery: ContextDelivery,
+    ) -> Result<RoleResponse> {
+        let (server, client) = UnixStream::pair()?;
+        let (_, mut writer) = server.into_split();
+        let response = RoleResponse {
+            ok: true,
+            result,
+            error: None,
+        };
+        send_response(app, &mut writer, nonce, false, response, Some(delivery)).await?;
+        let mut line = String::new();
+        BufReader::new(client).read_line(&mut line).await?;
+        Ok(serde_json::from_str(&line)?)
+    }
+
     #[tokio::test]
     async fn lesson_receipt_tracks_the_flushed_frame_and_leaves_failed_delivery_unknown(
     ) -> Result<()> {
@@ -1146,7 +1297,7 @@ mod tests {
             session_id: "s".into(),
             credential_id: "c".into(),
             transcript_epoch: "epoch".into(),
-            role: RoleKind::Manager,
+            role: RoleKind::CodeReviewer,
             provider: Provider::Codex,
             configuration_revision: 1,
             lane_id: "default".into(),
@@ -1164,7 +1315,7 @@ mod tests {
                  INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at)
                  VALUES('w','a','repo','/unavailable','base','base','{}','ready','now','now');
                  INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at)
-                 VALUES('g','a','manager','codex',1,1,'running','auth','now','now');
+                 VALUES('g','a','code_reviewer','codex',1,1,'running','auth','now','now');
                  INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,executable_version,transcript_epoch,created_at,updated_at)
                  VALUES('s','g','codex','running','{}','1','epoch','now','now');
                  INSERT INTO role_credentials(id,role_generation_id,token_hash,permissions_json,created_at)
@@ -1208,7 +1359,7 @@ mod tests {
         let (index, index_selection) = app.finish_context(
             &context,
             &RoleOperation::ContextIndex,
-            base.clone(),
+            &mut base,
             Some(recall.clone()),
         )?;
         assert!(index_selection.is_none());
@@ -1221,7 +1372,7 @@ mod tests {
             let (mut current, _) = app.finish_context(
                 &context,
                 &RoleOperation::ContextIndex,
-                base.clone(),
+                &mut base,
                 initially_present.then(|| recall.clone()),
             )?;
             assert_eq!(current["next"], index["next"]);
@@ -1246,7 +1397,7 @@ mod tests {
                 (current, _) = app.finish_context(
                     &context,
                     &request,
-                    base.clone(),
+                    &mut base,
                     (!initially_present).then(|| recall.clone()),
                 )?;
             }
@@ -1278,7 +1429,7 @@ mod tests {
                 let (part, attribution) = app.finish_context(
                     &context,
                     &request,
-                    base.clone(),
+                    &mut base,
                     available.then(|| recall.clone()),
                 )?;
                 assert!(attribution.is_none());
@@ -1297,10 +1448,10 @@ mod tests {
             ),
         };
         assert!(!search.wants_lessons()?);
-        let (history, _) = app.finish_context(&context, &search, base.clone(), None)?;
+        let (history, _) = app.finish_context(&context, &search, &mut base, None)?;
         assert_eq!(history["section"], "ledger");
         assert_eq!(
-            app.finish_context(&context, &search, base.clone(), Some(recall.clone()))?
+            app.finish_context(&context, &search, &mut base, Some(recall.clone()))?
                 .0,
             history
         );
@@ -1315,7 +1466,7 @@ mod tests {
             cursor: entry["first"].as_str().unwrap().to_owned(),
         };
         let (result, selection) =
-            app.finish_context(&context, &operation, base.clone(), Some(recall.clone()))?;
+            app.finish_context(&context, &operation, &mut base, Some(recall.clone()))?;
         assert_ne!(result["revision"], index["revision"]);
         assert_eq!(
             RoleContextCursor::parse(entry["first"].as_str().unwrap())?.revision,
@@ -1324,7 +1475,7 @@ mod tests {
         let mut revised = recall.clone();
         revised.hints[0]["observation"] = json!("The observation changed.");
         assert!(app
-            .finish_context(&context, &operation, base.clone(), Some(revised))
+            .finish_context(&context, &operation, &mut base, Some(revised))
             .unwrap_err()
             .to_string()
             .contains("stale"));
@@ -1336,28 +1487,31 @@ mod tests {
         };
         for request in [&operation, &required, &search, &continuation] {
             assert!(app
-                .finish_context(&context, request, changed.clone(), Some(recall.clone()))
+                .finish_context(&context, request, &mut changed, Some(recall.clone()))
                 .unwrap_err()
                 .to_string()
                 .contains("stale"));
         }
         assert!(app
-            .finish_context(&context, &operation, base.clone(), None)
+            .finish_context(&context, &operation, &mut base, None)
             .unwrap_err()
             .to_string()
             .contains("stale"));
         let selection = selection.unwrap();
         let revision = result["revision"].as_str().unwrap().to_owned();
         let attribution = |request: &str| {
-            Some((
-                context.clone(),
-                LessonResponse {
+            let db = app.store.lock().unwrap();
+            Some(ContextDelivery {
+                context: context.clone(),
+                stamp: crate::ledger::memory_stamp(&db, "p").unwrap(),
+                page: None,
+                lesson: Some(LessonResponse {
                     request_id: request.into(),
                     projection_revision: revision.clone(),
-                    projection_changes: app.store.lock().unwrap().total_changes(),
+                    projection_changes: db.total_changes(),
                     selection: selection.clone(),
-                },
-            ))
+                }),
+            })
         };
         let page = RoleResponse {
             ok: true,
@@ -1384,7 +1538,7 @@ mod tests {
             serde_json::from_str(received.result["chunk"].as_str().unwrap())?;
         let receipt: String = app.store.lock()?.query_row(
             "SELECT json_array(project_id,task_id,attempt_id,role_generation_id,session_id,transcript_epoch,
-                role,provider,json(references_json),projection_revision,response_digest)
+                role,provider,json(references_json),projection_revision,response_digest,json(reasons_json))
              FROM lesson_receipts WHERE request_id='served' AND served_at IS NOT NULL",
             [], |r| r.get(0))?;
         let hint = &content[0];
@@ -1393,10 +1547,10 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&receipt)?,
             json!([
-                "p","t","a","g","s","epoch","manager","codex",
+                "p","t","a","g","s","epoch","code_reviewer","codex",
                 [{"entry_id":hint["reference"],"revision":hint["revision"],"apply_id":null,
                   "root_id":selection.references[0].root_id}],
-                received.result["revision"],hex::encode(Sha256::digest(&frame))
+                received.result["revision"],hex::encode(Sha256::digest(&frame)),["path"]
             ])
         );
 
@@ -1418,7 +1572,7 @@ mod tests {
         let (result, direct_selection) = app.finish_context(
             &context,
             &RoleOperation::Context,
-            base.clone(),
+            &mut base.clone(),
             Some(recall),
         )?;
         assert_eq!(direct_selection.as_ref(), Some(&selection));
@@ -1453,15 +1607,15 @@ mod tests {
             "SELECT response_digest FROM lesson_receipts WHERE request_id='direct-ok' AND served_at IS NOT NULL",
             [], |row| row.get(0))?;
         assert_eq!(direct_digest, hex::encode(Sha256::digest(&direct_frame)));
-        let (actor, mut stale) = attribution("direct").unwrap();
-        stale.selection.memory_revision = "superseded".into();
+        let mut stale = attribution("direct").unwrap();
+        stale.lesson.as_mut().unwrap().selection.memory_revision = "superseded".into();
         send_response(
             &app,
             &mut writer,
             "direct",
             false,
-            direct,
-            Some((actor, stale)),
+            direct.clone(),
+            Some(stale),
         )
         .await?;
         drop(writer);
@@ -1479,7 +1633,7 @@ mod tests {
             &mut writer,
             "failed",
             false,
-            page,
+            page.clone(),
             attribution("failed"),
         )
         .await
@@ -1487,6 +1641,7 @@ mod tests {
         assert!(error.is::<std::io::Error>());
         let (server, client) = UnixStream::pair()?;
         let (_, mut writer) = server.into_split();
+        let scope = index["scope"].as_str().context("index scope")?.to_owned();
         let index = RoleResponse {
             ok: true,
             error: None,
@@ -1514,6 +1669,203 @@ mod tests {
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
         )?;
         assert_eq!(counts, (3, 1));
+
+        let change = |revision: i64, change: serde_json::Value| {
+            crate::ledger::change_memory(
+                &app.store,
+                &serde_json::from_value(json!({
+                    "project_id":"p", "operation_id":uuid::Uuid::new_v4().to_string(),
+                    "revision":revision, "change":change
+                }))?,
+            )
+        };
+        let entry = &selection.references[0].entry_id;
+        let history = crate::ledger::lessons(
+            &app.store,
+            serde_json::from_value(json!({"project_id":"p","task_id":"t","view":"context"}))?,
+        )?;
+        let served = history["items"]
+            .as_array()
+            .context("receipt history")?
+            .iter()
+            .find(|row| row["served_at"].is_string())
+            .context("confirmed receipt")?;
+        let source = &served["items"][0];
+        assert_eq!(served["session_id"], "s");
+        assert_eq!(source["entry_id"], entry.as_str());
+        assert_eq!(source["reason"], "path");
+        assert_eq!(source["revision"], hint["revision"]);
+
+        let mut guided = base.clone();
+        {
+            let db = app.store.lock()?;
+            refresh_history(&db, &context, &mut guided)?;
+        }
+        guided["commands"] = json!({"report":"required"});
+        let required_revision = crate::store::json_hash(&guided)?;
+        let lookup = RoleOperation::ContextPage {
+            cursor: format!("v1:ledger:0:{}:{scope}:{entry}", &required_revision[..32]),
+        };
+        let (visible, _) = app.finish_context(&context, &lookup, &mut guided, None)?;
+        assert_eq!(visible["entry"]["text"], "Reviewed readiness");
+        let mut before_search = attribution("switch-search").unwrap();
+        before_search.lesson = None;
+        before_search.page = Some((lookup, guided.clone()));
+        let mut before_direct = attribution("switch-direct").unwrap();
+        before_direct.lesson = None;
+        let mut direct_projection = guided.clone();
+        direct_projection["commands"]["optional_lesson"] = json!(crate::domain::CODE_REVIEW_LESSON);
+
+        let report = json!({"report":"required".repeat(600)});
+        let commands = |enabled: bool| -> Result<_> {
+            let mut projection = guided.clone();
+            projection["commands"] = report.clone();
+            let (mut index, _) = app.finish_context(
+                &context,
+                &RoleOperation::ContextIndex,
+                &mut projection,
+                None,
+            )?;
+            assert!(serde_json::to_vec(&index)?.len() < 4096);
+            assert_eq!(
+                index
+                    .as_object_mut()
+                    .context("index")?
+                    .remove("optional_lesson"),
+                enabled.then(|| json!(crate::domain::CODE_REVIEW_LESSON))
+            );
+            let entry = index["entries"]
+                .as_array()
+                .context("index entries")?
+                .iter()
+                .find(|entry| entry["name"] == "commands")
+                .context("commands entry")?;
+            assert_eq!(entry["pages"], 2);
+            let first = RoleOperation::ContextPage {
+                cursor: entry["first"].as_str().context("commands cursor")?.into(),
+            };
+            let (page, _) = app.finish_context(&context, &first, &mut projection, None)?;
+            let mut delivery = attribution("commands").context("delivery")?;
+            delivery.lesson = None;
+            delivery.page = Some((first, projection));
+            Ok((index, page, delivery))
+        };
+        let (enabled_index, enabled_page, before_off) = commands(true)?;
+
+        // Admission wins this race. The later toggle cannot retract the frame.
+        let pending = attribution("in-flight").unwrap().lesson.unwrap();
+        let receipt = crate::ledger::reserve_lesson_response(
+            &app.store,
+            &context,
+            &pending,
+            &frame,
+            crate::ledger::lesson_deadline(),
+        )?
+        .context("in-flight reservation")?;
+        let before_toggle = attribution("toggle").unwrap();
+        change(0, json!({"action":"set_enabled","enabled":false}))?;
+        let (disabled_index, disabled_page, before_on) = commands(false)?;
+        assert_eq!(enabled_index, disabled_index);
+        assert_eq!(enabled_page, disabled_page);
+        let admitted =
+            context_frame(&app, "commands-off", enabled_page.clone(), before_off).await?;
+        assert!(admitted.ok);
+        assert_eq!(admitted.result, disabled_page);
+        let required =
+            context_frame(&app, "switch-direct", direct_projection, before_direct).await?;
+        assert!(required.ok);
+        assert_eq!(required.result["commands"], json!({"report":"required"}));
+        let searched = context_frame(&app, "switch-search", visible.clone(), before_search).await?;
+        assert!(searched.ok);
+        assert_eq!(searched.result, visible);
+        let (server, client) = UnixStream::pair()?;
+        let (_, mut writer) = server.into_split();
+        write_admitted(&app, &mut writer, "in-flight", false, &frame, Some(receipt)).await?;
+        let mut delivered = Vec::new();
+        BufReader::new(client)
+            .read_until(b'\n', &mut delivered)
+            .await?;
+        assert_eq!(delivered, frame);
+        change(1, json!({"action":"set_enabled","enabled":true}))?;
+        let (restored_index, restored_page, _) = commands(true)?;
+        assert_eq!(disabled_index, restored_index);
+        let admitted = context_frame(&app, "commands-on", disabled_page, before_on).await?;
+        assert!(admitted.ok);
+        assert_eq!(admitted.result, restored_page);
+        let continuation = RoleOperation::ContextPage {
+            cursor: admitted.result["next"]
+                .as_str()
+                .context("commands continuation")?
+                .into(),
+        };
+        guided["commands"] = report.clone();
+        let (last, _) = app.finish_context(&context, &continuation, &mut guided, None)?;
+        let reconstructed = enabled_page["chunk"]
+            .as_str()
+            .context("first chunk")?
+            .to_owned()
+            + last["chunk"].as_str().context("last chunk")?;
+        assert_eq!(reconstructed, serde_json::to_string(&report)?);
+        let rejected = context_frame(&app, "toggle", page.result, before_toggle).await?;
+        assert!(!rejected.ok);
+        assert!(crate::ledger::recall_lessons(
+            &app.store,
+            &context,
+            crate::ledger::lesson_deadline()
+        )
+        .is_none());
+
+        let mut cited = direct.result;
+        {
+            let db = app.store.lock()?;
+            db.execute(
+                "UPDATE tasks SET description=?1 WHERE id='t'",
+                [format!("[Project ledger {entry}]")],
+            )?;
+            refresh_history(&db, &context, &mut cited)?;
+        }
+        assert_eq!(
+            cited["project_ledger"]["cited"]["text"],
+            "Reviewed readiness"
+        );
+        let mut search_base = base.clone();
+        search_base["project_ledger"] = cited["project_ledger"].clone();
+        let revision = crate::store::json_hash(&search_base)?;
+        let lookup = RoleOperation::ContextPage {
+            cursor: format!("v1:ledger:0:{}:{scope}:{entry}", &revision[..32]),
+        };
+        let (found, _) = app.finish_context(&context, &lookup, &mut search_base, None)?;
+        assert_eq!(found["entry"]["text"], "Reviewed readiness");
+        let mut search_delivery = attribution("search").unwrap();
+        search_delivery.lesson = None;
+        search_delivery.page = Some((lookup, search_base));
+        let stale = attribution("withdrawn").unwrap();
+        change(
+            2,
+            json!({"action":"stop","targets":[{"entry_id":entry,"fingerprint":source["fingerprint"]}]}),
+        )?;
+        let fallback = context_frame(&app, "withdrawn", cited, stale).await?;
+        assert!(fallback.ok);
+        assert_eq!(fallback.result["task"], base["task"]);
+        assert_eq!(
+            fallback.result["project_ledger"]["cited"],
+            json!({"id":entry,"withheld":true})
+        );
+        assert!(fallback.result.get("lessons").is_none());
+        let history = context_frame(&app, "search", found, search_delivery).await?;
+        assert!(!history.ok);
+        assert!(history.result.is_null());
+        let revision = crate::store::json_hash(&fallback.result)?;
+        let retry = RoleOperation::ContextPage {
+            cursor: format!("v1:ledger:0:{}:{scope}:{entry}", &revision[..32]),
+        };
+        let mut refreshed = fallback.result;
+        let (hidden, _) = app.finish_context(&context, &retry, &mut refreshed, None)?;
+        assert!(hidden["entry"].is_null());
+        let counts: (i64, i64) = app.store.lock()?.query_row(
+            "SELECT count(*),sum(request_id='in-flight' AND served_at IS NOT NULL) FROM lesson_receipts",
+            [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        assert_eq!(counts, (4, 1));
         drop(app);
         std::fs::remove_dir_all(root)?;
         Ok(())

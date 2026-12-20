@@ -55,7 +55,9 @@ Choose **Use in new task** to cite a specific entry. Both workflows include
 the latest correction with that entry. Single agent receives context directly.
 Ordinary TRIP roles can request context pages and search the ledger. The
 service checks scope, invocation and revision. A stale cursor requires a
-fresh context index. An exact entry ID retrieves that entry.
+fresh context index. Only eligible entries resolve by ID. For a corrected
+lesson, the original body is withheld and its visible correction can appear
+separately.
 
 The Final Verifier receives the task, approved plan, candidate, checks
 and required review and conformance receipts. Its context excludes ledger
@@ -64,6 +66,53 @@ knowledge notes and conversation excerpts. Include every requirement in
 the task or approved plan. Setup and qualification use their own contracts.
 Old records can lack branch names and evidence. A matching starting commit
 alone cannot prove that a historical observation still holds.
+
+## Manage project memory
+
+Open **Context → Lesson delivery history** on a receiving task. A confirmed
+receipt means AgentPane wrote and flushed the response. An unconfirmed
+reservation leaves delivery unknown. Opening an index alone creates no
+delivery. Earlier receipts may lack a match reason. Open the source to
+check the file and supporting check. A completed task’s **Overview** also
+links to lessons from that task.
+
+In **Project ledger → Lessons**, search observations, file paths or source
+task IDs. Use **Next page** to continue. Choose a receiving task and
+**Explain** to see the recorded selection or delivery. A missing record
+cannot tell you why an agent missed something. If evidence is pending,
+**Verify evidence** checks the saved change before making the lesson
+available for a note or comparison.
+
+- **Compare same file** finds related observations even when the wording
+  differs. Select up to 16 lessons across pages and choose **Compare**.
+  **Recurring** groups matching normalized text on the same path from
+  distinct tasks among up to 20 recent candidates. Older lessons may be
+  missing from this view. Inspect the sources before treating a difference
+  as a conflict.
+- **Draft guide** requires two eligible tasks without recorded or uncertain
+  exposure to the same lesson. A task that may have repeated a hint does
+  not count toward that threshold. Different wording can still support
+  the same procedure. [Review and attach a guide](WORKFLOWS.md#project-knowledge-with-explicit-provenance).
+- **Stop using** withdraws the lesson and exact normalized duplicates on
+  that path, including later submissions. Select disputed items together
+  and use **Stop using selection** to withdraw the whole set in one action.
+  **Add correction** also records your explanation. Original reports
+  remain in human history. Future agent searches and old citations withhold
+  matching assessments.
+
+Under **Projects → Repository & defaults → Project memory**, turn off
+**Automatic memory** to stop capture and recall. You can still manage
+saved lessons. Reports made while off remain ordinary history. Re-enabling
+allows new attempts to select hints again. **Clear learned lessons**
+withdraws earlier lessons and pending proposals across this project.
+The same claims stay withdrawn. Different lessons can qualify when enabled.
+
+Withdrawal preserves separately written notes and frozen task inputs.
+If a linked source is withdrawn, review and acknowledge the changed source
+before reusing an approved note. Queued tasks can require a fresh preview,
+rework may need new task notes and schedules may need renewed authorization.
+Archiving a source task or undoing a change can hide the source without
+invalidating the approved statement. Clearing cannot erase prior deliveries.
 
 ## Applying a result
 

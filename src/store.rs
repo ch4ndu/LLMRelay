@@ -2839,6 +2839,7 @@ const MIGRATION_050: &str = include_str!("../migrations/050_retire_unqualified_e
 const MIGRATION_051: &str = include_str!("../migrations/051_trip_integration_dispatch.sql");
 const MIGRATION_053: &str = include_str!("../migrations/053_agy_writer_profile.sql");
 const MIGRATION_052: &str = include_str!("../migrations/052_audit_indexes_and_triggers.sql");
+const MIGRATION_057: &str = include_str!("../migrations/057_project_memory_controls.sql");
 const MIGRATION_056: &str = include_str!("../migrations/056_project_lessons.sql");
 const MIGRATION_055: &str = include_str!("../migrations/055_task_workspace_reservations.sql");
 const MIGRATION_054: &str = include_str!("../migrations/054_project_ledger.sql");
@@ -15298,7 +15299,10 @@ impl Store {
             &context.attempt_id,
             &mut value,
         )?;
-        if value.get("project_ledger").is_some() && !selected_checks.is_empty() {
+        if value.get("project_ledger").is_some()
+            && !selected_checks.is_empty()
+            && crate::ledger::memory_enabled(&connection, &context.project_id)?
+        {
             value["result_outcomes"]["optional_lesson"] = crate::domain::SINGLE_AGENT_LESSON.into();
             if serde_json::to_vec(&value)?.len() > crate::task_cli::context_payload_limit()? {
                 if let Some(outcomes) = value["result_outcomes"].as_object_mut() {
@@ -16219,7 +16223,7 @@ fn existing_schedule_reservation_in(
     Ok(true)
 }
 
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 56;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 57;
 
 /// Reads the durable state cursor. It is committed state only when the
 /// connection is in autocommit mode.
@@ -16231,9 +16235,9 @@ pub(crate) fn read_state_revision(connection: &Connection) -> rusqlite::Result<i
 
 /// The prior schemas an existing database may be migrated from at service
 /// start. Every other non-current version is left unchanged and refused.
-pub(crate) const SERVICE_UPGRADABLE_SCHEMA_VERSIONS: [i64; 25] = [
+pub(crate) const SERVICE_UPGRADABLE_SCHEMA_VERSIONS: [i64; 26] = [
     31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54,
-    55,
+    55, 56,
 ];
 
 pub(crate) fn require_maintenance_schema(connection: &Connection) -> Result<i64> {
@@ -16956,6 +16960,14 @@ fn migrate(connection: &mut Connection) -> Result<()> {
         transaction.execute_batch(MIGRATION_056)?;
         transaction.pragma_update(None, "user_version", 56)?;
         transaction.commit().context("commit project lessons")?;
+    }
+    if version <= 56 {
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute_batch(MIGRATION_057)?;
+        transaction.pragma_update(None, "user_version", 57)?;
+        transaction
+            .commit()
+            .context("commit project memory controls")?;
     }
     Ok(())
 }

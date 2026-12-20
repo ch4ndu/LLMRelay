@@ -19,11 +19,13 @@ struct AutomationView: View {
 private struct AutomationScope {
     let model: DesktopModel
     let identity: DesktopIdentity?
+    let lessonGeneration: UUID
     let state, project, task: J
 
     init(_ model: DesktopModel) {
         self.model = model
         identity = model.identity
+        lessonGeneration = model.lessonGeneration
         state = model.state
         project = model.project
         task = model.task
@@ -31,6 +33,7 @@ private struct AutomationScope {
 
     var current: Bool {
         model.page == .automation && model.identity == identity && model.projectID == project.id
+            && model.lessonGeneration == lessonGeneration
             && model.taskID == task.id && model.state["revision"] == state["revision"]
             && model.project == project && model.task == task
     }
@@ -87,6 +90,9 @@ private struct AutomationWorkspace: View {
             return
         }
         guard editing == nil || scope.model.canDiscardEdits() else { return }
+        if next != "Project knowledge", let request = scope.model.lessonDraft {
+            scope.model.cancelLessonDraft(request)
+        }
         editing = nil
         section = next
     }
@@ -132,6 +138,8 @@ private struct AutomationWorkspace: View {
                 }
             }
         }.padding(16)
+        .onAppear { showLessonDraft() }
+        .onChange(of: scope.model.lessonDraft?.id) { _ in showLessonDraft() }
         .protectEdits(scope.model, name: "project note", when: note?.dirty == true)
         .alert("Discard edits in \(section)?", isPresented: Binding(
             get: { destination != nil }, set: { if !$0 { destination = nil } }
@@ -145,6 +153,16 @@ private struct AutomationWorkspace: View {
         } message: { _ in
             Text("Only this editor will close. Your note will stay open in Project knowledge.")
         }
+    }
+
+    private func showLessonDraft() {
+        guard let request = scope.model.lessonDraft, request.projectID == scope.project.id else { return }
+        guard note == nil, editing == nil else {
+            scope.model.cancelLessonDraft(request)
+            scope.model.showError("Finish the open editor, then select the lessons again.")
+            return
+        }
+        section = "Project knowledge"
     }
 }
 
@@ -173,6 +191,7 @@ private extension J {
 
 private extension String {
     var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
+    var isGuideCategory: Bool { trimmed.utf8.allSatisfy { $0 < 128 } && trimmed.lowercased() == "guide" }
     func fits(_ bytes: Int) -> Bool { !trimmed.isEmpty && !contains("\0") && utf8.count <= bytes }
 }
 
@@ -208,7 +227,8 @@ private struct AutomationRead<Content: View>: View {
     @State private var retry = 0
 
     var body: some View {
-        let request: J = [scope.state["revision"], scope.project["id"], scope.task["id"], key, .int(Int64(retry))]
+        let request: J = [scope.state["revision"], scope.project["id"], scope.task["id"],
+                          .string(scope.lessonGeneration.uuidString), key, .int(Int64(retry))]
         VStack(alignment: .leading, spacing: 8) {
             if completed != request {
                 ProgressView("Loading…").controlSize(.small)
@@ -252,13 +272,15 @@ private struct NoteSearch: View {
     @State private var query = ""
     @State private var drafts = true
     @State private var archived = false
+    @State private var guidesOnly = false
     @State private var cursors: [J] = []
     @State private var searchText = ""
     @State private var refresh = 0
 
     private var filter: J {
         ["query": .string(searchText), "include_drafts": .bool(!approvedOnly && drafts),
-         "include_archived": .bool(!approvedOnly && archived), "after_entry_id": cursors.last ?? .null, "limit": 50]
+         "include_archived": .bool(!approvedOnly && archived), "guides_only": .bool(guidesOnly),
+         "after_entry_id": cursors.last ?? .null, "limit": 50]
     }
 
     var body: some View {
@@ -267,7 +289,9 @@ private struct NoteSearch: View {
                 TextField("Search title, statement or tags", text: $query).desktopFind()
                     .onSubmit { if query.utf8.count <= 512 { search() } }
                 Button("Search", action: search).disabled(query.utf8.count > 512)
-                if !approvedOnly {
+                if approvedOnly {
+                    Toggle("Guides only", isOn: $guidesOnly).onChange(of: guidesOnly) { _ in search() }
+                } else {
                     Toggle("Drafts", isOn: $drafts).onChange(of: drafts) { _ in cursors = [] }
                     Toggle("Archived", isOn: $archived).onChange(of: archived) { _ in cursors = [] }
                 }
@@ -276,7 +300,9 @@ private struct NoteSearch: View {
                 Text("Limit the search to 512 bytes.")
             } else if query == searchText {
                 AutomationRead(scope: scope, key: [filter, .int(Int64(refresh))], load: page) { hits in
-                    if hits.items.isEmpty { Text("No matching notes.") }
+                    if hits.items.isEmpty {
+                        Text(guidesOnly ? "No matching approved guides. Try another search or turn off Guides only." : "No matching notes.")
+                    }
                     ForEach(hits.items, id: \.idForSearch) { hit in
                         HStack {
                             Text(verbatim: hit["title"].text).lineLimit(2)
@@ -324,6 +350,7 @@ private extension J {
     var idForSearch: String { self["entry"].id }
     var sourceName: String {
         switch self["kind"].text {
+        case "lesson": return "Project lesson"
         case "user_assertion": return "Your statement"
         case "repository": return "Committed file · \(self["path"].text)"
         case "historical": return self["source"]["kind"] == "task" ? "Task" : self["source"]["kind"].words.capitalized
@@ -336,6 +363,7 @@ private extension J {
     var selectorLabel: String {
         let source = self["source"], parent = self["parent"]
         switch self["kind"].text {
+        case "lesson": return "Lesson \(self["entry_id"].text)\nFingerprint \(self["fingerprint"].text)"
         case "user_assertion": return "Your statement"
         case "repository": return "Committed file \(self["path"].text) · \(self["commit"].text)"
         case "historical":
@@ -377,6 +405,9 @@ private struct ProjectNotes: View {
     @State private var entry: J = .null
     @State private var revision: J = .null
     @State private var refresh = 0
+    @State private var review: LessonReview?
+    @State private var failedRequest: UUID?
+    @State private var retry = 0
 
     var body: some View {
         Text("Project knowledge").font(.title2.bold())
@@ -385,18 +416,63 @@ private struct ProjectNotes: View {
             let fields = Binding(get: { draft ?? opened }, set: { updated in
                 if draft?.id == opened.id { draft = updated }
             })
-            NoteDraft(scope: scope, draft: fields, cancel: {
+            NoteDraft(scope: scope, draft: fields, review: $review, cancel: {
                 guard let original = draft, original.id == opened.id else { return }
+                review = nil
                 draft = nil
                 open(original.entry, original.revisionID)
-            }) { saved in
-                guard draft?.id == opened.id else { return }
+            }) { saved, submitted in
+                guard var current = draft, current.id == opened.id else { return }
                 guard validEntry(saved, project: scope.project), saved["latest_draft_id"].identifier else {
                     scope.model.showError("The reply did not identify the saved note. Refresh and check before trying again.")
                     return
                 }
+                if current.fields != submitted {
+                    current.entry = saved
+                    current.revisionID = saved["latest_draft_id"]
+                    current.original = submitted
+                    draft = current
+                    return
+                }
+                review = nil
                 draft = nil
                 open(saved, saved["latest_draft_id"])
+            }
+            .id(opened.id)
+        } else if let request = scope.model.lessonDraft, request.projectID == scope.project.id {
+            VStack(alignment: .leading, spacing: 10) {
+                if failedRequest == request.id {
+                    Text("Couldn’t verify all selected lessons. Retry or return to Lessons to review the selection.")
+                    Button("Retry") { failedRequest = nil; retry += 1 }
+                } else {
+                    ProgressView("Checking lesson sources…")
+                }
+                Button("Cancel") { scope.model.cancelLessonDraft(request) }.keyboardShortcut(.cancelAction)
+            }
+            .task(id: J.array([.string(request.id.uuidString), scope.state["revision"], .int(Int64(retry))])) {
+                guard scope.current, draft == nil, failedRequest != request.id else { return }
+                do {
+                    let rows = try await scope.model.consumeLessonDraft(request)
+                    guard !Task.isCancelled, draft == nil, scope.model.lessonDraft == nil else { return }
+                    guard scope.current else {
+                        scope.model.showError("The workspace changed. Select the lessons again.")
+                        return
+                    }
+                    var edit = ProjectNoteEdit(["project": scope.project])
+                    edit.fields.selectors = rows.map {
+                        ["kind": "lesson", "entry_id": $0["entry_id"], "fingerprint": $0["fingerprint"]]
+                    }
+                    if request.guide {
+                        edit.fields.category = "guide"
+                        edit.fields.tags = "guide"
+                        edit.fields.statement = ProjectNoteEdit.template
+                    }
+                    review = LessonReview(scope: scope, rows: rows)
+                    draft = edit
+                } catch {
+                    guard !Task.isCancelled, scope.current, scope.model.lessonDraft == request else { return }
+                    failedRequest = request.id
+                }
             }
         } else {
             AutomationScroll {
@@ -407,6 +483,8 @@ private struct ProjectNotes: View {
                                mode: .manage(open: open, edit: { draft = ProjectNoteEdit($0) }))
                 } else {
                     Button("New note") { draft = ProjectNoteEdit(["project": scope.project]) }.desktopAction(.primary)
+                    Text("To draft a guide, open Project ledger → Lessons and compare lessons from two or more tasks.")
+                        .font(.callout).foregroundColor(.secondary)
                     NoteSearch(scope: scope, approvedOnly: false) { open($0, $1) }
                 }
             }
@@ -430,9 +508,10 @@ private struct NoteDetail: View {
         case choose((J) -> Void)
     }
     let mode: Mode
+    @State private var reload = 0
 
     var body: some View {
-        AutomationRead(scope: scope, key: [entryID, revisionID, .int(Int64(refresh))], load: load) { detail in
+        AutomationRead(scope: scope, key: [entryID, revisionID, .int(Int64(refresh)), .int(Int64(reload))], load: load) { detail in
             let entry = detail["entry"], revision = detail["revision"], observation = detail["observation"]
             VStack(alignment: .leading, spacing: 10) {
                 Text(verbatim: revision["title"].text).font(.headline)
@@ -444,7 +523,14 @@ private struct NoteDetail: View {
                     noteText("Entry \(entry.id) · version \(entry["version"].digits)\nRevision \(revisionID.text)\nContent \(revision["content_hash"].text)").font(.caption)
                 }
                 freshness(observation)
-                sources(revision)
+                if revision["sources"].items.contains(where: { $0["selector"]["kind"] == "lesson" }) {
+                    Button("Refresh lesson availability") { reload += 1 }
+                    if revision["category"].text.isGuideCategory {
+                        Text("Guide · Review the steps and supporting checks. Attaching a guide grants no permissions.")
+                            .font(.callout)
+                    }
+                }
+                sources(revision, observation: observation)
                 switch mode {
                 case .choose(let select):
                     if entry["archived_at"].isNull && entry["approved_revision_id"] == revisionID {
@@ -478,8 +564,12 @@ private struct NoteDetail: View {
               revision["title"].text.fits(256), revision["statement"].text.fits(8192), revision["category"].text.fits(64),
               revision["tags"].list, revision["tags"].items.allSatisfy({ $0.text.fits(64) }),
               (1...16).contains(sources.count), sources.allSatisfy({
-                  $0["identity_hash"].digest && $0["content_hash"].digest &&
-                      ["historical", "conversation", "finding", "repository", "user_assertion"].contains($0["selector"]["kind"].text)
+                  let selector = $0["selector"]
+                  guard $0["identity_hash"].digest, $0["content_hash"].digest else { return false }
+                  if selector["kind"] == "lesson" {
+                      return selector["entry_id"].identifier && selector["fingerprint"].digest
+                  }
+                  return ["historical", "conversation", "finding", "repository", "user_assertion"].contains(selector["kind"].text)
               }), observation["revision_id"] == revisionID, observation["state"].freshness,
               observation["checked_at"].identifier, observation["fingerprint"].digest, facts.list
         else { throw DesktopError.invalid }
@@ -506,32 +596,48 @@ private struct NoteDetail: View {
             Text("The service omitted details for \(observation["sources_omitted"].digits) sources due to size.")
         }
         ForEach(observation["sources"].items, id: \.sourceID) { fact in
-            switch fact["state"].text {
-            case "user_assertion": Text("You supplied this information. There’s no outside source to check.")
-            case "verified": Text("The source matches the saved version. Review the note for accuracy.")
-            case "needs_revalidation": Text("Check this source again before using the note.")
-            default: Text("This source is unavailable. Review the details before using the note.")
+            let unavailable = fact["lesson_available"] == false
+            if unavailable {
+                Label {
+                    noteText(fact["reason"].text)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle")
+                }
+            } else {
+                switch fact["state"].text {
+                case "user_assertion": Text("You supplied this information. There’s no outside source to check.")
+                case "verified": Text("The source matches the saved version. Review the note for accuracy.")
+                case "needs_revalidation": Text("Check this source again before using the note.")
+                default: Text("This source is unavailable. Review the details before using the note.")
+                }
             }
-            DisclosureGroup("Source check details") {
-                noteText(fact["reason"].text)
-                if fact["observed_content_hash"].digest {
-                    noteText(fact["observed_content_hash"].text).font(.caption.monospaced())
+            if !unavailable || fact["observed_content_hash"].digest {
+                DisclosureGroup("Source check details") {
+                    if !unavailable { noteText(fact["reason"].text) }
+                    if fact["observed_content_hash"].digest {
+                        noteText(fact["observed_content_hash"].text).font(.caption.monospaced())
+                    }
                 }
             }
         }
     }
 
-    private func sources(_ revision: J) -> some View {
+    private func sources(_ revision: J, observation: J) -> some View {
         let sources = revision["sources"].items
         return ForEach(sources.indices, id: \.self) { index in
             let source = sources[index]
             GroupBox {
                 VStack(alignment: .leading, spacing: 6) {
+                    if source["selector"]["kind"] == "lesson" {
+                        Text("Source \(index + 1)").font(.headline)
+                    }
                     provenance(source)
-                    if source["selector"]["kind"] != "user_assertion" {
+                    if observation["sources"].items.contains(where: { $0.sourceID == source.sourceID && $0["lesson_available"] == false }) {
+                        Text("Lesson unavailable").foregroundColor(.secondary)
+                    } else if source["selector"]["kind"] != "user_assertion" {
                         ExactSource(scope: scope, request: ["kind": "source", "entry_id": entryID,
                             "revision_id": revisionID, "index": .int(Int64(index))], source: source)
-                            .id([entryID.text, revisionID.text, source.sourceID])
+                            .id([entryID.text, revisionID.text, source.sourceID, scope.lessonGeneration.uuidString])
                     }
                 }
             }
@@ -553,12 +659,13 @@ private struct NoteDetail: View {
             DesktopHelp("Source checks", "Checks apply to this version only. If the sources change, review the new result before selecting the note again.")
         }
         if entry["latest_draft_id"] == revisionID {
+            let unavailable = observation["sources"].items.contains { $0["lesson_available"] == false }
             let previous = entry["approved_revision_id"]
             let action = previous.isNull ? "Approve this version" : "Replace approved version"
             let effect = previous.isNull
                 ? "Approval lets you attach this version to tasks or conversations. Nothing is sent now."
                 : "Future selections use this version. Existing attachments stay the same. Nothing is sent now."
-            Text(effect)
+            Text(unavailable ? "Approval requires every linked lesson. Check the sources again or edit the draft." : effect)
             Button(action + "…") {
                 let mutation: J = ["kind": "approve", "entry_id": entryID, "expected_version": entry["version"],
                                    "revision_id": revisionID, "replaces_revision_id": previous]
@@ -566,7 +673,7 @@ private struct NoteDetail: View {
                 let review = "\(effect)\(replacing)\n\(target)\n\(observation["state"].words)\n\n\(revision["statement"].text)\n\n"
                     + revision["sources"].items.map { $0["selector"].selectorLabel }.joined(separator: "\n")
                 scope.mutateNote(mutation, action, review) { open($0, revisionID) }
-            }.desktopAction(.primary)
+            }.desktopAction(.primary).disabled(unavailable)
         }
         Divider()
         let effect = "All versions leave future selections. Existing attachments and history stay."
@@ -660,7 +767,7 @@ private struct ExactSource: View {
     @State private var showing = false
 
     var body: some View {
-        Button(showing ? "Close source" : "View original source") { showing.toggle() }
+        Button(showing ? "Close source" : (source["selector"]["kind"] == "lesson" ? "Review lesson" : "View original source")) { showing.toggle() }
             .accessibilityLabel("\(showing ? "Close" : "Open") \(source["selector"].sourceName)")
         if showing {
             AutomationRead(scope: scope, key: request, load: {
@@ -676,9 +783,54 @@ private struct ExactSource: View {
     }
 }
 
+@MainActor
+private struct LessonReview {
+    let generation: UUID
+    let revision: J
+    let rows: [J]
+
+    init(scope: AutomationScope, rows: [J]) {
+        generation = scope.lessonGeneration
+        revision = scope.state["revision"]
+        self.rows = rows
+    }
+
+    var support: Int {
+        Set(rows.filter { $0["exposure"] == "none" }.map { $0["task_id"].text }).count
+    }
+
+    func reference(_ row: J, sourceNumber: Int) -> some View {
+        let check = row["check_name"].text.isEmpty ? row["check_id"].text : row["check_name"].text
+        return GroupBox {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Source \(sourceNumber)").font(.headline)
+                noteText(row["observation"].text)
+                noteText("\(row["path"].text) · \(check)")
+                noteText("Task \(row["task_id"].text) · \(row["accepted_at"].localTime)").font(.caption)
+                switch row["exposure"].text {
+                case "none": Text("No delivery of a matching hint recorded.")
+                case "confirmed": Text("This task received a matching hint. This source does not count toward guide support.")
+                default: Text("Delivery of a matching hint is uncertain. This source does not count toward guide support.")
+                }
+            }
+        }
+    }
+}
+
 // Keep only the open edit in this project’s workspace. Changing tabs may rebuild the editor.
 private struct ProjectNoteEdit {
     let id = UUID()
+    static let template = """
+    When to use
+
+    Prerequisites
+
+    Steps
+
+    Supporting checks
+
+    When to stop
+    """
 
     struct Fields: Equatable {
         var title, statement, category, tags: String
@@ -687,8 +839,9 @@ private struct ProjectNoteEdit {
         var path = ""
     }
 
-    let project, entry, revisionID: J
-    let original: Fields
+    let project: J
+    var entry, revisionID: J
+    var original: Fields
     var fields: Fields
     var dirty: Bool { fields != original }
 
@@ -708,21 +861,39 @@ private struct ProjectNoteEdit {
 private struct NoteDraft: View {
     let scope: AutomationScope
     @Binding var draft: ProjectNoteEdit
+    @Binding var review: LessonReview?
     let cancel: () -> Void
-    let saved: (J) -> Void
+    let saved: (J, ProjectNoteEdit.Fields) -> Void
 
     @State private var fileIssue = ""
     @State private var pendingFile: String?
+    @State private var reload = 0
+    @State private var failed: J = .null
     private var fields: ProjectNoteEdit.Fields { draft.fields }
+    private var lessons: [J] { fields.selectors.filter { $0["kind"] == "lesson" }.map(\.lessonIdentity) }
+    private var guide: Bool { !lessons.isEmpty && fields.category.isGuideCategory }
+    private var reviewKey: J {
+        [.string(scope.lessonGeneration.uuidString), scope.state["revision"], .array(lessons), .int(Int64(reload))]
+    }
+    private var currentReview: LessonReview? {
+        guard let review, review.generation == scope.lessonGeneration, review.revision == scope.state["revision"],
+              review.rows.map(\.lessonIdentity) == lessons else { return nil }
+        return review
+    }
     private var tagList: [String] { fields.tags.components(separatedBy: ",").map(\.trimmed).filter { !$0.isEmpty } }
     private var issue: String? {
         if pendingFile != nil { return "Checking the committed file…" }
         guard ["id", "repository_path", "repository_identity", "base_revision"].allSatisfy({
             draft.project[$0] == scope.project[$0]
         }) else { return "The project folder or revision changed. Copy your edits and reopen the note." }
+        if !lessons.isEmpty && currentReview == nil { return "Verify the linked lessons before saving." }
+        if guide && (currentReview?.support ?? 0) < 2 {
+            return "A guide needs two tasks without known or uncertain exposure. Choose another category to save an ordinary note."
+        }
         if fields.title.trimmed.isEmpty { return "Add a title." }
         if !fields.title.fits(256) { return "Use a title of up to 256 bytes without null characters." }
         if fields.statement.trimmed.isEmpty { return "Write a statement." }
+        if guide && fields.statement.trimmed == ProjectNoteEdit.template { return "Write the procedure before saving." }
         if !fields.statement.fits(8192) { return "Use a statement of up to 8,192 bytes without null characters." }
         if !fields.category.fits(64) { return "Enter a category of up to 64 bytes without null characters." }
         if tagList.count > 16 { return "Use up to 16 tags." }
@@ -736,19 +907,28 @@ private struct NoteDraft: View {
 
     var body: some View {
         AutomationScroll {
-            Text(draft.entry.isNull ? "New note" : "New draft of this note").font(.headline)
+            Text(guide ? "Guide draft" : (draft.entry.isNull ? "New note" : "New draft of this note")).font(.headline)
             Text("Save a draft, review its sources, then approve it. Only the version you attach is shared with an agent.")
             VStack(alignment: .leading, spacing: 8) {
                 TextField("Note title", text: $draft.fields.title)
-                noteEditor("Statement", $draft.fields.statement)
+                noteEditor(guide ? "Procedure" : "Statement", $draft.fields.statement)
+                    .frame(minHeight: guide ? 200 : 88)
+                if guide && fields.statement.trimmed.isEmpty {
+                    Button("Insert guide template") { draft.fields.statement = ProjectNoteEdit.template }
+                }
                 DisclosureGroup("Category and tags") {
                     TextField("Category", text: $draft.fields.category)
                     TextField("Tags separated by commas", text: $draft.fields.tags)
                 }
             }
+            if !lessons.isEmpty {
+                lessonReview
+            } else if fields.category.isGuideCategory {
+                Text("Without linked lessons this is an ordinary note. It won’t appear under Guides only.")
+            }
             HStack {
                 Text("Where did this come from?").font(.headline)
-                DesktopHelp("Note limits", "Use 1–16 sources from project history, reports, findings, confirmed messages, committed files or your own statement. UTF-8 limits are 256 bytes for the title, 8,192 for the statement, 64 for the category and 64 per tag. Use up to 16 tags. The whole request must fit in 32 KiB.")
+                DesktopHelp("Note limits", "Use 1–16 sources from lessons, project history, reports, findings, confirmed messages, committed files or your own statement. UTF-8 limits are 256 bytes for the title, 8,192 for the statement, 64 for the category and 64 per tag. Use up to 16 tags. The whole request must fit in 32 KiB.")
             }
             ForEach(fields.selectors.indices, id: \.self) { index in
                 let selector = fields.selectors[index]
@@ -789,7 +969,48 @@ private struct NoteDraft: View {
             }.desktopAction(draft.dirty ? .destructive : .secondary).keyboardShortcut(.cancelAction)
             Spacer()
             if draft.dirty { Text("Unsaved note").foregroundColor(.secondary) }
-            Button("Save note draft…", action: save).desktopAction(.primary).disabled(issue != nil)
+            Button("Save note draft…", action: save).desktopAction(.primary).keyboardShortcut("s").disabled(issue != nil)
+        }
+    }
+
+    private var lessonReview: some View {
+        let key = reviewKey
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("Lesson references").font(.headline)
+            Text("Write your own statement. Only the approved text and source references go into the attachment.")
+                .font(.callout)
+            if let current = currentReview {
+                if guide {
+                    Text("\(current.support) supporting tasks · Check that these lessons support one procedure.")
+                }
+                ForEach(fields.selectors.indices, id: \.self) { index in
+                    let selector = fields.selectors[index]
+                    if selector["kind"] == "lesson", let row = current.rows.first(where: { $0.lessonIdentity == selector.lessonIdentity }) {
+                        current.reference(row, sourceNumber: index + 1)
+                    }
+                }
+                Button("Refresh lessons") { review = nil; reload += 1 }
+            } else if failed == key {
+                Text("One or more lessons are unavailable or could not be checked. Your edits are still here.")
+                Button("Retry lesson check") { reload += 1 }
+            } else {
+                ProgressView("Checking lessons…")
+            }
+        }
+        .task(id: key) {
+            guard currentReview == nil, scope.current else { return }
+            review = nil
+            failed = .null
+            do {
+                let response = try await scope.model.read("/api/ledger/lessons", body: [
+                    "project_id": scope.project["id"], "view": "compare", "entries": .array(lessons)
+                ])
+                guard !Task.isCancelled, scope.current, key == reviewKey else { return }
+                review = LessonReview(scope: scope, rows: response["items"].items)
+            } catch {
+                guard !Task.isCancelled, scope.current, key == reviewKey else { return }
+                failed = key
+            }
         }
     }
 
@@ -872,7 +1093,8 @@ private struct NoteDraft: View {
         let detail = "Save a draft for review. The approved version stays the same.\n\(target)\n"
             + "\(fields.title) · \(fields.category) · \(tagList.joined(separator: ", "))\n\(fields.statement)\n\n"
             + fields.selectors.map(\.selectorLabel).joined(separator: "\n")
-        scope.mutateNote(mutation, "Save note draft", detail, success: saved)
+        let submitted = fields
+        scope.mutateNote(mutation, "Save note draft", detail) { saved($0, submitted) }
     }
 }
 
@@ -1277,7 +1499,8 @@ private struct TaskSelection: View {
     }
 
     private var previewKey: J {
-        [scope.state["revision"], target.request(selection), target.review, target.preparation["version"]]
+        [.string(scope.lessonGeneration.uuidString), scope.state["revision"], target.request(selection),
+         target.review, target.preparation["version"]]
     }
 
     private var canPreview: Bool {
@@ -1289,6 +1512,8 @@ private struct TaskSelection: View {
     var body: some View {
         noteText(target.summary)
         Text("Select approved notes in order. If a source changed, review the version and select it again. Preview an empty selection to remove all notes.")
+        Text("The attachment has 8 KiB for text and source details. If a guide won’t fit, select a shorter version or remove other notes.")
+            .font(.callout).foregroundColor(.secondary)
         if reviewing.isNull {
             NoteSearch(scope: scope, approvedOnly: true) { entry, revision in
                 submitted = .null

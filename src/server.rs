@@ -2483,6 +2483,119 @@ pub(crate) mod web_operation_tests {
     }
 
     #[tokio::test]
+    async fn desktop_memory_scopes_context_and_recovers_a_lost_reply() -> Result<()> {
+        use serde_json::{json, Value};
+
+        let (context, replay, refused, settings, uncertain) = tokio::task::spawn_blocking(
+            || -> Result<_> {
+                let (root, app, _, _) = server_test_application();
+                app.store.lock()?.execute_batch(
+                    r#"INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+                       VALUES('other','Other','/tmp/other','other','base','now','now');
+                       INSERT INTO lesson_selections(attempt_id,project_id,workspace_id,memory_revision,references_json)
+                       VALUES('attempt','project','workspace','revision','[]');
+                       INSERT INTO lesson_receipts(id,request_id,project_id,task_id,attempt_id,role_generation_id,
+                         session_id,transcript_epoch,role,provider,references_json,projection_revision,response_digest,reserved_at)
+                       VALUES('receipt','request','project','task','attempt','generation','session','epoch','manager','codex',
+                         '[{"entry_id":"gone","revision":"private","root_id":[1,2]}]','revision','digest','now');"#,
+                )?;
+                let send = |features: &[String], path: &str, body: Value| {
+                    desktop::dispatch(
+                        &app,
+                        features,
+                        control::DesktopRequest {
+                            incarnation: app.service_boot_id().into(),
+                            method: "POST".into(),
+                            path: path.into(),
+                            body,
+                        },
+                    )
+                };
+                let read = "/api/ledger/lessons";
+                let write = "/api/ledger/memory";
+                let native = [protocol::DESKTOP_FEATURE.to_owned()];
+                let query = json!({"project_id":"project","task_id":"task","view":"context"});
+                let change = json!({
+                    "project_id":"project","revision":0,
+                    "operation_id":"00000000-0000-4000-8000-000000000001",
+                    "change":{"action":"set_enabled","enabled":false}
+                });
+                for (path, body) in [(read, query.clone()), (write, change.clone())] {
+                    assert_eq!(send(&[], path, body).status(), StatusCode::CONFLICT);
+                }
+                let context = send(&native, read, query);
+                assert_eq!(context.status(), StatusCode::OK);
+                let foreign = json!({"project_id":"other","task_id":"task","view":"context"});
+                assert_eq!(send(&native, read, foreign).status(), StatusCode::CONFLICT);
+                let large = json!({"project_id":"project","query":"x".repeat(32 * 1024)});
+                assert_eq!(
+                    send(&native, read, large).status(),
+                    StatusCode::PAYLOAD_TOO_LARGE
+                );
+                let mut malformed = change.clone();
+                malformed["change"]["extra"] = true.into();
+                assert_eq!(
+                    send(&native, write, malformed).status(),
+                    StatusCode::UNPROCESSABLE_ENTITY
+                );
+
+                // Discard the first response as if the connection closed after commit.
+                assert_eq!(send(&native, write, change.clone()).status(), StatusCode::OK);
+                let replay = send(&native, write, change.clone());
+                assert_eq!(replay.status(), StatusCode::OK);
+                let mut changed = change.clone();
+                changed["project_id"] = "other".into();
+                let refused = send(&native, write, changed);
+                assert_eq!(refused.status(), StatusCode::CONFLICT);
+                let settings = send(
+                    &native,
+                    read,
+                    json!({"project_id":"other","view":"settings"}),
+                );
+                assert_eq!(settings.status(), StatusCode::OK);
+                app.store
+                    .lock()?
+                    .execute("UPDATE memory_operations SET result_json='invalid'", [])?;
+                let uncertain = send(&native, write, change);
+                assert_eq!(uncertain.status(), StatusCode::CONFLICT);
+                drop(app);
+                std::fs::remove_dir_all(root)?;
+                Ok((context, replay, refused, settings, uncertain))
+            },
+        )
+        .await??;
+        let context = knowledge_response_json(context).await;
+        assert_eq!(context["project_id"], "project");
+        assert_eq!(context["task_id"], "task");
+        assert_eq!(context["controls"]["revision"], 0);
+        let receipt = &context["items"][0];
+        assert_eq!(receipt["id"], "receipt");
+        assert_eq!(receipt["served_at"], Value::Null);
+        assert_eq!(receipt["items"], json!([{"availability":"unavailable"}]));
+        assert!(!context.to_string().contains("root_id"));
+        let replay = knowledge_response_json(replay).await;
+        let result = &replay["result"];
+        assert_eq!(
+            result["operation_id"],
+            "00000000-0000-4000-8000-000000000001"
+        );
+        assert_eq!(result["project_id"], "project");
+        assert_eq!(result["state"], "memory_saved");
+        assert_eq!(result["revision"], 1);
+        assert_eq!(result["enabled"], false);
+        let refused = knowledge_response_json(refused).await;
+        assert_eq!(refused["operation_id"], result["operation_id"]);
+        assert_eq!(refused["outcome_unknown"], false);
+        let settings = knowledge_response_json(settings).await;
+        assert_eq!(settings["controls"]["revision"], 0);
+        assert_eq!(settings["controls"]["enabled"], true);
+        let uncertain = knowledge_response_json(uncertain).await;
+        assert_eq!(uncertain["operation_id"], result["operation_id"]);
+        assert_eq!(uncertain["outcome_unknown"], true);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn desktop_routes_decode_targets_and_reject_raw_controls() -> Result<()> {
         use serde_json::{json, Value};
         let (target, content) = tokio::task::spawn_blocking(|| -> Result<_> {

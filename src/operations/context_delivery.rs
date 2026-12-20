@@ -70,7 +70,12 @@ fn attach_lessons(
             .iter()
             .zip(&recall.selection.references)
             .any(|(hint, reference)| {
-                hint["reference"] != reference.entry_id || hint["revision"] != reference.revision
+                hint["reference"] != reference.entry_id
+                    || hint["revision"] != reference.revision
+                    || !matches!(
+                        hint["reason"].as_str(),
+                        Some("Same file path" | "Shared task terms")
+                    )
             })
     {
         return Ok(None);
@@ -145,7 +150,7 @@ fn role_context_index_ranges(
     entries: &[serde_json::Value],
     revision: &str,
     scope: &str,
-    reserve_lessons: bool,
+    first_page_reserve: usize,
 ) -> Result<Vec<std::ops::Range<usize>>> {
     let mut pages = 1;
     // Total-page digit growth can change how many whole entries fit.
@@ -168,11 +173,7 @@ fn role_context_index_ranges(
                 serde_json::json!(&entries[start..end]),
             );
             // Required entries must stay on the same pages even when recall is unavailable.
-            let reserved = if reserve_lessons && page == 0 {
-                LESSON_INDEX_BYTES
-            } else {
-                0
-            };
+            let reserved = if page == 0 { first_page_reserve } else { 0 };
             if serde_json::to_vec(&candidate)?.len() + 1 + reserved > ROLE_CONTEXT_OUTPUT_BYTES {
                 if end - 1 == start {
                     bail!("a role context index entry exceeds the output bound")
@@ -385,13 +386,15 @@ impl Application {
         context: &ExecutionContext,
         operation: &RoleOperation,
     ) -> Result<Value> {
-        let base = self.context_base(context, operation)?;
+        let mut base = self.context_base(context, operation)?;
         let recall = if base.get("project_ledger").is_some() && operation.wants_lessons()? {
             ledger::recall_lessons(&self.store, context, ledger::lesson_deadline())
         } else {
             None
         };
-        Ok(self.finish_context(context, operation, base, recall)?.0)
+        Ok(self
+            .finish_context(context, operation, &mut base, recall)?
+            .0)
     }
 
     pub(crate) fn context_base(
@@ -404,7 +407,7 @@ impl Application {
                 self.store.single_agent_context_payload(actor)
             }
             (ExecutionContext::Trip(actor), RoleOperation::Context) => {
-                self.trip_context_base(actor)
+                self.trip_context_base(actor, true)
             }
             (
                 ExecutionContext::Trip(actor),
@@ -414,7 +417,7 @@ impl Application {
                     crate::task_cli::RoleContextCursor::parse(cursor)?;
                 }
                 self.require_ordinary_context_delivery(actor)?;
-                self.trip_context_base(actor)
+                self.trip_context_base(actor, false)
             }
             _ => bail!("unsupported context operation for this role"),
         }
@@ -424,23 +427,22 @@ impl Application {
         &self,
         context: &ExecutionContext,
         operation: &RoleOperation,
-        mut projection: Value,
+        projection: &mut Value,
         recall: Option<LessonRecall>,
     ) -> Result<(Value, Option<LessonSelection>)> {
-        // Required cursors remain valid when optional recall times out between requests.
         let required_revision = if matches!(operation, RoleOperation::Context) {
             None
         } else {
-            Some(json_hash(&projection)?)
+            Some(json_hash(projection)?)
         };
         let selection = attach_lessons(
-            &mut projection,
+            projection,
             recall,
             matches!(context, ExecutionContext::Trip(_)),
             crate::task_cli::context_payload_limit()?,
         )?;
         let Some(required_revision) = required_revision else {
-            return Ok((projection, selection));
+            return Ok((projection.take(), selection));
         };
         let ExecutionContext::Trip(actor) = context else {
             bail!("Single agent context cannot be paged")
@@ -450,12 +452,16 @@ impl Application {
             RoleOperation::ContextIndex => None,
             _ => bail!("unsupported context operation"),
         };
-        let page = self.context_page(actor, cursor, projection, required_revision)?;
+        let page = self.context_page(actor, cursor, projection, required_revision);
+        if let Some(sections) = projection.as_object_mut() {
+            sections.remove("lessons");
+        }
+        let page = page?;
         let attribution = selection.filter(|_| page["section"] == "lessons");
         Ok((page, attribution))
     }
 
-    fn trip_context_base(&self, context: &crate::domain::RoleContext) -> Result<serde_json::Value> {
+    fn trip_context_base(&self, context: &RoleContext, direct: bool) -> Result<Value> {
         use rusqlite::params;
         let connection = self.store.lock()?;
         // Runtime recall contexts fail closed before any ordinary task policy or
@@ -1504,11 +1510,13 @@ impl Application {
                 &context.attempt_id,
                 &mut value,
             )?;
-        }
-        if context.role == crate::domain::RoleKind::CodeReviewer
-            && value.get("project_ledger").is_some()
-        {
-            attach_code_review_guidance(&mut value)?;
+            if direct
+                && context.role == crate::domain::RoleKind::CodeReviewer
+                && value.get("project_ledger").is_some()
+                && ledger::memory_enabled(&connection, &context.project_id)?
+            {
+                attach_code_review_guidance(&mut value)?;
+            }
         }
         Ok(value)
     }
@@ -1562,7 +1570,7 @@ impl Application {
         &self,
         context: &RoleContext,
         cursor: Option<&str>,
-        projection: Value,
+        projection: &Value,
         required_revision: String,
     ) -> Result<serde_json::Value> {
         use crate::task_cli::{RoleContextCursor, RoleContextSection};
@@ -1571,12 +1579,11 @@ impl Application {
         let section = cursor
             .as_ref()
             .map_or(RoleContextSection::Index, |cursor| cursor.section);
-        // Only the lesson cursor and its receipt depend on the entire direct projection.
         let revision = if section == RoleContextSection::Lessons {
             if projection.get("lessons").is_none() {
                 bail!("role context cursor is stale; restart with role context --index")
             }
-            json_hash(&projection)?
+            json_hash(projection)?
         } else {
             required_revision
         };
@@ -1604,7 +1611,7 @@ impl Application {
         {
             let result = {
                 let connection = self.store.lock()?;
-                crate::ledger::role_search(&connection, &context.project_id, &projection, cursor)?
+                crate::ledger::role_search(&connection, &context.project_id, projection, cursor)?
             };
             if !role_context_output_fits(&result)? {
                 bail!("Ledger result exceeds the role output bound. Open the source task for details.")
@@ -1637,30 +1644,40 @@ impl Application {
                 }
             }
             entries.sort_by(|left, right| left["name"].as_str().cmp(&right["name"].as_str()));
-            let ranges = role_context_index_ranges(
-                &entries,
-                &revision,
-                scope,
-                sections.contains_key("project_ledger"),
-            )?;
+            let ordinary = sections.contains_key("project_ledger");
+            let reviewer = ordinary && context.role == crate::domain::RoleKind::CodeReviewer;
+            let mut reserve = if ordinary { LESSON_INDEX_BYTES } else { 0 };
+            // Reserve the same space while off so index boundaries never move.
+            if reviewer {
+                reserve += ",\"optional_lesson\":".len()
+                    + serde_json::to_vec(crate::domain::CODE_REVIEW_LESSON)?.len();
+            }
+            let ranges = role_context_index_ranges(&entries, &revision, scope, reserve)?;
             let range = ranges
                 .get(page)
                 .context("role context index page is out of range")?;
             let mut visible = entries[range.clone()].to_vec();
             if let Some(lessons) = sections.get("lessons").filter(|_| page == 0) {
-                let optional = entry("lessons", lessons, &json_hash(&projection)?)?;
+                let optional = entry("lessons", lessons, &json_hash(projection)?)?;
                 if serde_json::to_vec(&optional)?.len() < LESSON_INDEX_BYTES {
                     visible.push(optional);
                 }
             }
-            role_context_envelope(
+            let mut index = role_context_envelope(
                 "index",
                 &revision,
                 scope,
                 page,
                 ranges.len(),
                 Value::Array(visible),
-            )
+            );
+            if reviewer && page == 0 {
+                let db = self.store.lock()?;
+                if ledger::memory_enabled(&db, &context.project_id)? {
+                    index["optional_lesson"] = crate::domain::CODE_REVIEW_LESSON.into();
+                }
+            }
+            index
         } else {
             let name: String = serde_json::from_value(serde_json::to_value(section)?)?;
             let value = sections
@@ -1746,8 +1763,8 @@ mod tests {
                 references,
             },
             hints: vec![
-                json!({"reference":"first","revision":"v1","observation":"A file changed."}),
-                json!({"reference":"second","revision":"v1","observation":"A second file changed."}),
+                json!({"reference":"first","revision":"v1","reason":"Same file path","observation":"A file changed."}),
+                json!({"reference":"second","revision":"v1","reason":"Shared task terms","observation":"A second file changed."}),
             ],
         };
         let required = json!({"task":{"knowledge":"keep"},"project_ledger":{"cited":"keep"}});
@@ -1765,7 +1782,7 @@ mod tests {
         );
         assert_eq!(tight, required);
 
-        recall.hints[1]["observation"] = "\\".repeat(945).into();
+        recall.hints[1]["observation"] = "\\".repeat(914).into();
         assert!(serde_json::to_vec(&recall.hints)?.len() <= 2048);
         let mut paged = required.clone();
         super::attach_lessons(&mut paged, Some(recall.clone()), true, 1024 * 1024)?;
@@ -1784,7 +1801,9 @@ mod tests {
             "name":format!("section_{index:02}"),"bytes":999999,"pages":999999,
             "digest":"ef".repeat(16),"first":role_context_cursor("current_explorer_evidence",999999,&revision,&scope)
         })).collect::<Vec<_>>();
-        let ranges = role_context_index_ranges(&entries, &revision, &scope, true).unwrap();
+        let ranges =
+            role_context_index_ranges(&entries, &revision, &scope, super::LESSON_INDEX_BYTES)
+                .unwrap();
         assert!(ranges.len() > 1);
         let mut reconstructed = Vec::new();
         for (page, range) in ranges.iter().enumerate() {
@@ -1803,12 +1822,15 @@ mod tests {
         }
         assert_eq!(reconstructed, entries);
         let oversized = vec![serde_json::json!({"name":"x".repeat(4096)})];
-        assert!(
-            role_context_index_ranges(&oversized, &revision, &scope, true)
-                .unwrap_err()
-                .to_string()
-                .contains("entry exceeds")
-        );
+        assert!(role_context_index_ranges(
+            &oversized,
+            &revision,
+            &scope,
+            super::LESSON_INDEX_BYTES
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("entry exceeds"));
 
         let content =
             serde_json::to_string(&serde_json::json!({"text":"é中😀\"\\\n\u{0}".repeat(6000)}))

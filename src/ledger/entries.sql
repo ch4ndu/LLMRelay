@@ -1,4 +1,4 @@
-SELECT l.id, l.sequence, l.kind, l.task_id, l.attempt_id, l.created_at,
+SELECT withdrawn.entry_id IS NOT NULL AS citation_unavailable, l.id, l.sequence, l.kind, l.task_id, l.attempt_id, l.created_at,
        l.supersedes, replacement.id AS superseded_by, l.source_id, t.title, t.archived_at,
        g.provider, g.role, a.base_revision,
        CASE WHEN json_valid(w.policy_json)
@@ -20,6 +20,7 @@ SELECT l.id, l.sequence, l.kind, l.task_id, l.attempt_id, l.created_at,
        coalesce(c.status,r.outcome) AS status,
        k.content_hash AS knowledge_hash
 FROM project_ledger l
+LEFT JOIN withdrawn_lessons withdrawn ON withdrawn.entry_id=l.id AND withdrawn.project_id=l.project_id
 LEFT JOIN project_ledger replacement ON replacement.project_id=l.project_id AND replacement.supersedes=l.id
 LEFT JOIN tasks t ON t.project_id=l.project_id AND t.id=l.task_id
 LEFT JOIN attempts a ON a.task_id=t.id AND a.id=l.attempt_id
@@ -34,6 +35,7 @@ LEFT JOIN knowledge_events ke ON l.kind='knowledge' AND ke.id=l.source_id AND ke
 LEFT JOIN knowledge_entries entry ON entry.id=ke.entry_id AND entry.project_id=l.project_id AND entry.archived_at IS NULL
 LEFT JOIN knowledge_revisions k ON k.entry_id=entry.id AND k.id=entry.approved_revision_id AND k.id=ke.revision_id
 WHERE l.project_id=:project AND l.sequence<:before
+  AND (:human OR withdrawn.entry_id IS NULL)
   AND (:task IS NULL OR l.task_id=:task)
   AND (:id IS NULL OR l.id=:id)
   AND (:kind IS NULL OR l.kind=:kind)
