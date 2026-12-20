@@ -73,6 +73,25 @@ Exercise the [separate change review window](MILESTONES.md#native-change-review-
 in the installed app. Check [provider updates](OPERATIONS.md#check-a-cli-update)
 before changing CLIs.
 
+## Task Reports and Documents
+
+Use this walkthrough when [phases A–C](MILESTONES.md#task-reports-and-documents)
+are ready for native verification.
+
+1. Open a Markdown link from a Single agent result and an HTML report from
+   a TRIP task. Find both in their respective **Reports** tabs. Confirm that
+   the TRIP plan and reviews still open from **Overview**.
+2. Read a table and a code block, find text, inspect the source and compare
+   the report with **View changes** in separate windows. Save a copy, reveal
+   it in Finder and open it externally.
+3. Submit a revised report with the same filename. Restart the app and
+   remove the disposable workspace through normal cleanup. Reopen both
+   versions from History and verify the original link still shows the
+   original content, authoring role and revision.
+4. Check a missing file, a link into another project, an escaping symlink
+   and HTML with scripts and remote resources. Verify that previews cannot
+   run code, fetch resources or change task permissions or approvals.
+
 ## Provider qualification
 
 AGY 1.5.32 and 1.6.0 passed separate [writer and six-role checks](provider-qualification-20261011.md#antigravity-1532-single-agent-writer)

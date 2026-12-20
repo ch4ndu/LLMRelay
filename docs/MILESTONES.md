@@ -48,6 +48,45 @@ and uninstall. It checks the running workspace and database identity. See
 [service recovery](OPERATIONS.md#background-service-and-menu-bar) for setup
 and troubleshooting steps. A real logout and login remains a manual check.
 
+## Task Reports and Documents
+
+**Planned for Single agent and TRIP, across providers.** Open a report from
+the task, read it alongside the changes and find the same revision again
+after the agent’s workspace is gone. Keep the existing TRIP plan and review
+shortcuts on Overview. Deliver phases A–C together.
+
+- [ ] **A · Open report links.** Recognize Markdown links and local report
+  paths in task results, agent messages, Activity, Decisions and History.
+  Open the matching document in AgentPane. Render Markdown headings, lists,
+  tables and code blocks. Explain missing or inaccessible files and offer
+  a saved copy when available.
+- [ ] **B · Read and export.** Add a **Reports** tab to both workflows.
+  Group workflow reports and generated documents separately. Preview HTML
+  and Markdown, switch to source, search with ⌘F and open a separate window
+  alongside the diff. Offer **Save As…**, **Open Externally**, **Show in
+  Finder** and **Copy Path** where applicable. Preserve **Save HTML…** for
+  built-in reports.
+- [ ] **C · Keep reports with the task.** Capture explicitly submitted
+  documents in app-managed storage before workspace cleanup. Record the
+  task, attempt, provider, role, time, original name and path, content digest
+  and applicable plan or result revision. Keep superseded versions clearly
+  labeled in History. A link to an earlier report must open that exact copy.
+  Keep project documentation in the normal change review and acceptance flow.
+  Saving a task report must never require a Git commit.
+
+**Reader safeguards.** Resolve local paths against the originating task’s
+authorized workspace. Reject paths and symlinks that escape it. Treat report
+content as untrusted. Disable scripts, automatic network requests and
+arbitrary local file access in previews. Require an explicit user action to
+open an external application or URL. Reading a report grants no permission
+and leaves approvals unchanged.
+
+**Phase D · Later enhancements.** Add PDF, image, plain text and JSON
+previews, search across reports, stable links users can copy and optional
+project memory references that respect project scope and withdrawal.
+
+See the [planned report walkthrough](NEXT_MILESTONE_PLAN.md#task-reports-and-documents).
+
 ## Native change review in a separate window
 
 **Implemented for local testing.** The new comparison window extends the native
