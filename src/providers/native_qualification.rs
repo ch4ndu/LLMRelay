@@ -1596,6 +1596,29 @@ fn structured_probe(action: &str, path: &std::path::Path) -> String {
     )
 }
 
+// Keep the ignored writer fixture, supervisor and separate bridge on the
+// same signed profile. A provisional launch selector alone is insufficient.
+fn mapped_codex_writer(paths: &InstancePaths, version: &str) -> Result<BundleSet> {
+    let source = PathBuf::from(input("CATALOG")?);
+    anyhow::ensure!(source.is_absolute(), "Use an absolute signed catalog path");
+    let provider = Provider::Codex;
+    let profile = super::codex::CATALOG_BRIDGE_VERSION;
+    let bundles = BundleSet::provisional_native_fixture_for(provider, profile)?
+        .with_catalog(crate::catalog::Catalog::open(&paths.root)?);
+    crate::catalog::request(
+        &bundles,
+        "import",
+        json!({"envelope": std::fs::read_to_string(source)?}),
+    )?;
+    let installation = super::inspect_installation(provider)?;
+    anyhow::ensure!(
+        installation.executable_version == version
+            && super::checked_profile(&bundles, &installation, "writer")? == profile,
+        "The signed catalog must match this Codex writer and package"
+    );
+    Ok(bundles)
+}
+
 async fn writer_setup(
     inputs: &Inputs,
     evidence: &mut Value,
@@ -1645,7 +1668,35 @@ async fn writer_setup(
             );
         }
     }
+    let candidate = inputs.exact_version.as_deref().filter(|v| {
+        !main
+            && !inputs.conversation
+            && inputs.purpose.is_writer()
+            && inputs.provider == Provider::Codex
+            && Some(*v) == super::codex::QUALIFICATION_VERSION
+    });
+    if let Some(version) = candidate {
+        store.compatibility_bundles = std::sync::Arc::new(mapped_codex_writer(&paths, version)?);
+    }
     let app = Application::new(paths, store, inputs.executable.clone())?;
+    if let Some(version) = candidate {
+        let policy = writer_binding(
+            &app.store.compatibility_bundles,
+            inputs.provider,
+            inputs.purpose,
+            Some(version),
+            version,
+        )?;
+        anyhow::ensure!(
+            policy.effective_hash
+                == BundleSet::candidate_writer_hash(
+                    inputs.provider,
+                    version,
+                    super::codex::CATALOG_BRIDGE_VERSION
+                )?,
+            "The supervisor must resolve the proposed writer profile"
+        );
+    }
     evidence["fixture_paths"] = json!(app.paths);
     evidence["agentpane_executable"] = json!(super::executable_fingerprint(&inputs.executable)?);
     let now = chrono::Utc::now().to_rfc3339();
@@ -3025,6 +3076,12 @@ async fn writer_turn(
         }
     }
     let bundles = match exact_version {
+        Some(version)
+            if context.provider == Provider::Codex
+                && Some(version) == super::codex::QUALIFICATION_VERSION =>
+        {
+            (*app.store.compatibility_bundles).clone()
+        }
         Some(version) if context.provider != Provider::Agy => {
             BundleSet::provisional_native_fixture_for(context.provider, version)?
         }

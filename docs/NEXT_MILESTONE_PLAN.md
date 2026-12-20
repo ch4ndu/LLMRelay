@@ -1,10 +1,28 @@
 # AgentPane roadmap and next task
 
+## Product priorities
+
+[Shared project memory](TASKDECK_SHARED_MEMORY_PLAN.html#delivery) landed
+in `673ba39` and `275bf33`.
+
+[Full access for this task](MILESTONES.md#after-shared-memory) is complete
+for prepared separate workspaces on supported Codex and Claude builds.
+The [December 20 checks](provider-qualification-20261011.md#december-20-compatibility-checks)
+cover Single agent, TRIP and a mixed team. Provider trust can still require
+input when a new folder opens. Original folder and Antigravity retain the
+usual prompts.
+
+Next is [Preserve work](MILESTONES.md#follow-up-milestones). Restore unsent
+line comments, flag outdated feedback, compare changes since the prior review
+and keep feedback editable when the writer is unavailable.
+
 ## Native release walkthrough
 
-- Start the beta with a fresh instance. Confirm that earlier installations and
-  their data stay untouched. Check task links, draft recovery, approvals, the
-  local ledger and service shutdown. The service uses private sockets.
+- Start the beta with an empty workspace. Reopen that same workspace after
+  a restart and check task links, drafts, approvals and the local ledger.
+  Verify service shutdown and recovery from a current backup. The
+  [initial beta database](MILESTONES.md#initial-beta-database) uses schema 1.
+  Older upgrade plans below are historical.
 - Import a repository and save a team preset. With a TRIP team qualified
   for **Original folder**, queue two tasks and pause automatic start. Start
   again, review the first, and check that the next waits until completion.
@@ -14,7 +32,8 @@
   [Apply, Undo and interrupted delivery](TASKDECK_LEDGER_DELIVERY.md).
 - Exercise the [Manager transport](TASKDECK_MANAGER.md) with each qualified
   provider. Verify keyboard handback, approvals, a resumed role and a fresh
-  verifier. Recheck a structured Codex team on CLI 0.178.0. Exercise text
+  verifier. Recheck a structured Codex team on the 0.178.0 profile, including
+  CLI 0.179.0 with the signed Manager entry. Exercise text
   questions between turns, steering during a turn and terminal closure at
   handoff. Check that tool and permission requests stay with the original
   bridge and that older structured sessions remain activity-only.
@@ -46,7 +65,8 @@ Keep these checks in the release walkthrough for the December 17 audit.
 ## Next after the redesign
 
 Qualify [Claude Code and AGY Neon as TRIP Managers](MILESTONES.md#next-after-the-redesign--claude-and-agy-managers)
-before taking up other follow-ups. Track the two results separately.
+independently. Verify unattended operation separately for each supported
+configuration before offering it for that team.
 
 1. Check the installed CLI, the signed compatibility catalog and the exact
    Manager profile. Keep sign-in in the normal CLI. Show when the user is
@@ -62,10 +82,6 @@ before taking up other follow-ups. Track the two results separately.
    waits for completion before starting. Independently review the evidence
    for each version and enable only the Manager profiles that passed.
    Sign-in, a writer check or a standalone CLI review cannot clear this role.
-
-Revisit the [shared project memory plan](TASKDECK_SHARED_MEMORY_PLAN.html)
-at this checkpoint. Its first proof can use already qualified roles without
-enabling either new Manager profile.
 
 ## Pending native workspace work
 
@@ -84,7 +100,9 @@ with Opus 5.5 at high effort. Projects need fresh checks for this version.
 Codex 0.178.0 passed independent review for [isolated writing](provider-qualification-20261011.md#codex-01780-structured-writer)
 and [six TRIP roles](provider-qualification-20261011.md#codex-01780-supervised-trip)
 on macOS. These earlier checks do not cover interactive Manager input.
-New structured Codex Managers require 0.178.0 and a rechecked team.
+New structured Codex Managers require the 0.178.0 profile and a rechecked
+team. A [signed mapping](PROVIDER_COMPATIBILITY.md) can select that profile
+for 0.179.0 with the updated app and service.
 Existing 0.177.4 Manager sessions show activity only. Use the complete package
 for [local upgrade checks](BUILDING.md#check-a-codex-candidate-locally).
 After upgrading the installed CLI, verify the affected project profiles

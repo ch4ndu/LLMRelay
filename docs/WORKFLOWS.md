@@ -21,6 +21,17 @@ The unqualified **Repository research** and **Build and review** Single agent pr
 are retired. Their historical records remain readable. This does not remove the
 Explorer or reviewer roles in the separate TRIP workflow.
 
+### Choose when to give permission
+
+Use the usual prompts to review each decision as it comes up. To step away,
+choose **Full access for this task** in a separate workspace. Review the exact
+commands and choose **Authorize and queue**. In TRIP, AgentPane waits for
+independent review before approving the plan and allowing the Implementer to
+start. Routine choices and reviewer-requested repairs can proceed within the
+same limits. A failed check, new access request or provider prompt can still
+stop the run. Open the card for **Decisions**, **Pause** or **Revoke access**.
+See [permissions and limits](SECURITY.md#full-access-for-this-task).
+
 ### Read the board
 
 | Column | What to look for |
@@ -304,6 +315,13 @@ A current manager code-review transition proposal suppresses further frozen-cand
 
 Where **Queue guidance** is offered, AgentPane submits the message once. The message stays queued while a viewer owns input or while native work is active, and is delivered automatically after matching native submit/stop evidence and known helper descendants have exited. Claude must explicitly report empty background-task and scheduled-wakeup registries; missing or nonempty registries keep guidance queued, including after denied commands. Outstanding permission requests also prevent automatic delivery. For an exact pending service-owned Manager obligation, an otherwise current native turn whose latest real Stop has incomplete tool-hook bookkeeping may receive one service-initiated SIGINT stop request, distinct from verified native idle; the service still requires current generation, credential, invocation, candidate, permission, input, guidance, control, recovery, and whole-process-quiescence fences before it can retain-resume or transition. The atomic claim and the signal path are one-shot: another interrupt entry point does not send another signal, and drain reports the request separately as already pending. Completed checks/final-Explorer evidence and a completed final handoff are also held until the exact current Manager is either at a verified idle boundary or has exited with positively recorded whole-process quiescence; evidence recorded during a live busy turn is not consumed early. The stop has no timeout-based escalation and grants no blanket permission. If the process does not exit within the durable graceful-stop deadline, it enters explicit recovery with revoked role credentials and exact process controls; the service never fabricates idle, delivery, acknowledgement, or completion. Retained resume preserves the saved native invocation and its identity. The host-restart path adds a fixed interruption notice to its separately recorded delivered text so the agent verifies in-flight effects before repeating a command; ordinary resume does not add that notice. The Manager loads current obligations and queued notices from role context. Guidance uses a framed terminal paste and a separate Enter under the same input lease. Only matching native submission evidence advances it to submitted; only the role acknowledgement advances it to acknowledged. AgentPane shows queued, written, submitted, and acknowledged states separately.
 
+At final handoff, Claude must exit before Review. The service checks the
+current report, the approved candidate and the idle session. A trailing
+subagent completion or idle notification is allowed. New work or an active
+keyboard lease delays shutdown. The service revokes the session credential
+when it requests the stop, then waits for the process group to exit.
+Earlier checks can still use the same live Manager.
+
 Queued ordinary user guidance for the current Manager offers **Edit guidance** and **Cancel guidance** until delivery is reserved. Both actions check the task version and message revision; edits retain the existing nonblank and encoded submission-size validation. If an edit wins before reservation, delivery defers the stale prepared text and a later ordinary evaluation can use the new revision. If reservation wins, the change is refused. Submitted or uncertain text, generated reminders, and historical generations cannot be changed through these controls. Cancelled guidance remains recorded.
 
 In **Decisions → Task notes**, **Save note on task** saves a note, including on completed tasks. Comments do not send agent instructions, approve work, or advance a workflow. A draft with comments is retained as task history and cannot be deleted; use Archive when available. The task timeline reads durable records across attempts, independently of the recent global activity window; **Load older** retrieves earlier pages. Events retain their actor, time, and attempt, with links when a corresponding report, check, or review is available. Events without a recorded task association are omitted rather than assigned by inference, and the view discloses that historical limitation.
@@ -444,8 +462,9 @@ approval. **Request plan changes** sends feedback to the Manager.
 AgentPane shows any additional paid review before confirmation. The revised
 plan needs an enabled project check and independent review.
 
-**Approve plan** and **Allow file changes** are separate decisions.
-AgentPane rechecks that the permission request matches the approved plan.
+With the usual prompts, **Approve plan** and **Allow file changes** are separate
+decisions. Full access lets AgentPane record both steps for the independently
+reviewed plan. AgentPane rechecks that the permission matches that plan.
 Requesting rework records feedback in a linked attempt. Approval can carry
 over only when task scope and the complete team configuration are unchanged.
 
@@ -499,10 +518,9 @@ their Dependencies tabs first. Drafts with saved verification or scheduling hist
 retain that history and explain why deletion is unavailable; use **Archive**
 when available to hide them without deleting history.
 
-Plan approval and implementation authorization are separate decisions. After
-approving a plan, use **Allow file changes** when
-shown; generic Continue cannot grant that authorization. The request binds the
-current task version and approved plan identity.
+With the usual prompts, choose **Allow file changes** after approving a plan.
+**Continue** cannot grant that authorization. The request binds the current
+task version and approved plan identity.
 
 An active attempt requiring workflow migration exposes **Move to current workflow** after its current configuration and quiescence
 checks. A second rescue-Explorer call exposes its own bounded authorization

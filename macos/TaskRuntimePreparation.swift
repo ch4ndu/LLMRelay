@@ -12,13 +12,13 @@ func nextRuntimePreparation(_ scope: PreparationScope, model: DesktopModel) asyn
     let admission = setup.row("runtime_admissions", command.body["admission_id"].text)
     let issue: String?
     if command.body["action"] == "authorize_runtime_admission" {
-        issue = try await RuntimeInspection.authorizationIssue(admission, model: model)
+        issue = try await RuntimeInspection.authorizationIssue(admission, model: model, fullAccess: scope.fullAccess)
     } else if command.path == "/api/operation" {
         guard let probe = admission["probes"].items.first(where: { $0["role"] == command.body["role"] })
         else { throw DesktopError.stale }
         let profile = probe["profile"]
         let preview = try await RuntimeInspection.inspect([profile], model: model)
-        let local = RuntimeInspection(preview: preview, bindings: [], revision: scope.state["revision"])
+        let local = RuntimeInspection(preview: preview, fullAccess: scope.fullAccess)
         if let reason = local.issue(profile, expectedVersion: probe["executable_version"].text) {
             issue = reason
         } else if profile["provider"] == "agy" {
@@ -154,6 +154,7 @@ private func runtimeGrant(_ scope: PreparationScope, team: [TaskRuntimeRole]) th
         lines.append("Run up to \(starts)\(reports). These checks can use quota and make paid requests. Save successful checks for reuse.")
         lines.append(checks.contains { $0.role == "implementer" }
                      ? "Only the Implementer can edit the separate test folder." : "All tests use a separate folder with read-only access.")
+        if scope.fullAccess { lines.append(taskAccessNotice(usesClaude: scope.usesClaude)) }
     }
     if !activations.isEmpty { lines.append("Apply these custom choices to this task only after verification.") }
     let listed = Set((checks + activations).map(\.role))
@@ -182,7 +183,8 @@ func taskRuntimeStep(_ scope: PreparationScope, rows: [J]) throws -> Preparation
               row["requested_revision"].number != nil, row["requested_revision"] == setting["revision"],
               TicketRole(setting["config"]) == chosen, TicketRole(row["config"]) == chosen else { throw DesktopError.stale }
         let role = TaskRuntimeRole(row: row)
-        if key == "manager", let issue = managerTerminalIssue(provider: row["config"]["provider"], version: role.version) {
+        if key == "manager", role.version.present,
+           let issue = managerTerminalIssue(provider: row["config"]["provider"], supported: row["manager_terminal_supported"]) {
             return .blocked(issue)
         }
         guard row["qualification_contract"] == "functional-v2", row["compatibility"]["status"] == "matched",

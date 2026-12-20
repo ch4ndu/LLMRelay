@@ -146,6 +146,7 @@ fn runtime_failure_attention_tracks_exact_published_replacements() {
         trip: json!({"readiness":"ready","setup_operation_id":"setup"}),
     }];
     let tasks = [TaskDto {
+        task_access: serde_json::Value::Null,
         id: "task".into(),
         project_id: "project".into(),
         knowledge: serde_json::Value::Null,
@@ -370,6 +371,7 @@ fn runtime_failure_attention_tracks_exact_published_replacements() {
 #[test]
 fn invalid_manifest_rejection_retires_only_for_newer_exact_proof() {
     let task = TaskDto {
+        task_access: serde_json::Value::Null,
         id: "task".into(),
         project_id: "project".into(),
         knowledge: serde_json::Value::Null,

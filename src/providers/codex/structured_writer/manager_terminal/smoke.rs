@@ -16,17 +16,22 @@ async fn native_manager_steer_and_follow_up() -> Result<()> {
         "Use an empty disposable home"
     );
     let (executable, version) = crate::providers::executable_and_version(Provider::Codex)?;
-    ensure!(version == "codex-cli 0.178.0");
+    let expected = std::env::var("AGENTPANE_CODEX_MANAGER_VERSION")
+        .unwrap_or_else(|_| crate::providers::codex::CATALOG_BRIDGE_VERSION.into());
+    ensure!(version == expected);
+    let number = version
+        .strip_prefix("codex-cli ")
+        .context("Unexpected CLI version")?;
     let thread = uuid::Uuid::new_v4().to_string();
     let turn = uuid::Uuid::new_v4().to_string();
     let launch = json!({
-        "thread": {"id":thread,"sessionId":thread,"cwd":home,"cliVersion":"0.178.0",
+        "thread": {"id":thread,"sessionId":thread,"cwd":home,"cliVersion":number,
             "createdAt":1,"updatedAt":1,"recencyAt":1},
         "cwd":home, "sandbox":{"type":"readOnly","networkAccess":false}
     });
-    let init = json!({"userAgent":"agentpane/0.178.0","codexHome":home,
+    let init = json!({"userAgent":format!("agentpane/{number}"),"codexHome":home,
         "platformFamily":"unix","platformOs":"macos"});
-    let mut terminal = ManagerTerminal::open(&executable, &home, launch, init).await?;
+    let mut terminal = ManagerTerminal::open(&executable, &version, &home, launch, init).await?;
     let (client, provider) = duplex(65536);
     let endpoint = |stream| {
         let (reader, input) = split(stream);

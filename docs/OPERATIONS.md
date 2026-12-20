@@ -397,11 +397,25 @@ Attaching does not launch another agent or resume an ended conversation. It stay
 
 ## Saved drafts
 
+The project board shows **Local drafts** when that project has saved forms.
+Choose **Resume** to continue a current draft. After a restart, a plain new-task
+draft can be read-only. Choose **Copy text to new draft** to reuse its title,
+request and checklist in the same project. Agent settings, checks and access
+do not transfer. The original stays available. For an unresolved save, check
+the saved request before starting another task.
+
 Use **Finish later** to keep edits on this Mac. If AgentPane cannot confirm a save, keep the form open and copy the text before leaving.
 
 ## Restart and restore
 
 Opening a project or task does not resume execution. Check the task page for the last recorded outcome.
+
+For **Full access for this task**, AgentPane rechecks the task, agents and
+workspace before restarting. A valid grant can run with project automatic
+start off. Your service’s automatic resume setting still applies. **Pause**
+keeps the grant. Open **Decisions** and choose **Continue** or **Resume agent**
+when offered. A revoked grant cannot start a background resume. If the agent
+stopped before identifying its conversation, there may be no session to resume.
 
 Guidance that was being delivered when the service stopped is marked as uncertain at the next startup and is never sent again automatically. It becomes submitted only if the agent's own prompt-submit event for the same session and invocation later matches the recorded submitted form; otherwise it stays uncertain and is shown as such. Queued guidance that had not started delivery stays queued for the next safe boundary. A session whose launch never began is recorded as proven nondelivery and may be replaced; a session that had started but whose process ownership is unknown needs recovery before anything is delivered to it.
 
@@ -598,9 +612,10 @@ Setup previews, runtime proof challenges, local workspace and service paths, and
 
 ## Choosing an AgentPane instance
 
-This first beta uses its own data folder. It leaves earlier installations and
-their data alone. If AgentPane detects a database from an earlier product in
-the folder you selected, it stops. Choose a new folder with `--data-dir`.
+This first beta uses its own data folder and leaves earlier installations
+alone. If AgentPane finds an incompatible database, choose
+[**Recovery steps → Start fresh…**](#background-service-and-menu-bar)
+when available or open an empty folder with `--data-dir`.
 
 The app and CLI select the same instance. An explicit `--data-dir` takes
 precedence over the saved selection.
@@ -878,45 +893,22 @@ reuse old qualification evidence to bypass these checks.
 
 ## Database restore points
 
-These recovery steps apply to AgentPane instances and their own restore points.
-The database commands inspect or maintain the instance selected by `--data-dir`
-without migrating it. Inspect, check and manual backup require current schema 57. Verify
-and restore accept schema 57 and the supported prior schemas 31–56, requiring the
-manifest version to match the actual SQLite version. Unknown versions are refused.
+The initial beta creates schema 1 when you start the service in an empty
+workspace. It reopens databases created by this beta. The service checks
+the instance lock and any interrupted restore before opening the database.
+It refuses incompatible files. To keep a development workspace and start
+over, use [**Recovery steps → Start fresh…**](#background-service-and-menu-bar).
+For a custom `--data-dir`, choose a separate empty folder.
 
-Service start holds the exclusive instance lock, reconciles an interrupted
-restore, and checks an older database read-only, including committed WAL state.
-Before opening it for migration, startup requires successful integrity and
-foreign-key checks, sufficient space, and a verified restore point published to
-the default backup directory. It checks migration space again after publication.
-A failed preflight or backup prevents migration. Missing and already-current
-databases do not require this extra snapshot.
+Database commands operate on the instance specified by `--data-dir`.
+Only current restore points are supported. The database in the backup must
+have AgentPane’s [application ID and schema](SECURITY.md#database-restore-confidentiality-and-authority).
+Its schema must match the version in the manifest.
 
-Schema 56 adds project observations, acceptance evidence, corrections that
-suppress matching observations, attempt selections and delivery receipts.
-Existing ledger entries remain unchanged. Earlier reports supply no automatic
-observations.
-
-Schema 57 adds per-project memory controls, withdrawals, replay records,
-file evidence verification and match reasons. Existing selections start
-at generation zero. Earlier receipts can lack reasons. Restoring a backup
-also restores its memory setting and withdrawals. Changes made after that
-backup are absent. Check **Projects → Repository & defaults** and
-**Project ledger → Lessons** before authorizing further work. Revalidate
-knowledge sources before attaching restored notes to new tasks.
-
-Supported schemas 31–56 then upgrade to 57 through the existing migration
-transactions. Each failed migration rolls back its own transaction; earlier
-successful steps may remain committed. The failure identifies the verified
-restore point and offline recovery command. Startup never automatically restores
-or retries it. Existing receipts retain their recorded values. Schema 32 records
-final-repair receipt provenance; 33 records native-resolution provenance; 34 adds
-the submitted guidance text and digest; 35 adds provider failure holds; 36 adds
-durable attention observations; 37 adds TRIP migration receipts; 38 adds
-Codex observed usage; 39 adds the Single agent workflow records, app-wide
-provider check records and read-only history pane records. Schema 39 rebuilds
-the sessions table so a session belongs to exactly one role generation or one
-provider check, keeping every existing session row and reference unchanged. Schema 40 adds task checkout mode and scoped authorization; existing tasks retain isolated-worktree mode. Schema 41 records provider failure holds observed in Codex history while preserving existing holds; schema 42 adds guidance revisions and human task comments. Schema 43 adds Single agent preset/profile purpose, discriminated recipe pins and durable review/admission records. It preserves old IDs, definition versions and command receipts, rebuilds the constrained tables transactionally and checks foreign keys before committing.
+Restoring a backup also restores its memory settings, lessons and
+withdrawals. Later changes are absent. Check **Projects → Repository &
+defaults** and **Project ledger → Lessons** before authorizing more work.
+Revalidate knowledge sources before attaching restored notes to new tasks.
 
 ```sh
 agentpane database --data-dir <ABSOLUTE_INSTANCE_PATH> inspect
@@ -928,11 +920,10 @@ agentpane database --data-dir <ABSOLUTE_INSTANCE_PATH> settle-provider-validatio
 agentpane database --data-dir <ABSOLUTE_INSTANCE_PATH> release-hold
 ```
 
-Inspection, integrity checks and sanitized export do not create or migrate a
-missing database. Backup, restore, restored provider-validation settlement and
-hold release require exclusive instance ownership: stop the service first and
-wait for drain to finish. A command refuses if the instance lock is held; it
-does not stop the service for you.
+Inspection, integrity checks and sanitized export never create a database.
+Stop the service and wait for drain to finish before manual backup,
+restore, restored provider-validation settlement or hold release. These
+operations require exclusive ownership of the instance.
 
 Backup defaults to a private sibling directory named `<instance-directory>.backups`.
 `backup --backup-dir <ABSOLUTE_DIRECTORY>` selects another private location outside
@@ -942,33 +933,20 @@ includes committed WAL data. The staged database and manifest are reread and
 verified before atomic publication. Only successfully published restore points
 are usable.
 
-For capacity checks, the database size is the larger of its main-file length and
-the logical page count times page size, including committed WAL growth. Backup
-requires twice that size; migration requires another twice that size, the live
-WAL length and 64 MiB of reserve. When both locations share a filesystem, startup
-checks the combined amount. Otherwise it checks each location separately.
-Sizing failures and insufficient space refuse the operation. These allowances
-cannot prevent another process from consuming disk space afterward.
+Before backup, AgentPane checks the destination for twice the database
+size. It uses the larger of the main-file length and the logical page count
+times the page size, including committed WAL growth. Other processes can
+still consume space after the check.
 
 Retention targets ten backups, thirty days and five GiB per source instance,
 identified by its canonical data-directory path. Instances may share a backup
 destination; each prunes only its own verified points. Restarting or restoring
 at the same path keeps that identity. Moving or copying an instance to another
 canonical path starts a separate retention group and preserves its earlier points.
-Within each group, retention always preserves the newest verified restore point
-and the newest verified point for each supported
-prior schema 31–52. These bounded schema anchors survive the ordinary limits so
-retries after a partial upgrade cannot erase the earlier recovery point. If
-protected points alone exceed a limit, they remain; later capacity checks may
-refuse another backup or upgrade. Unrecognized or unverified content, incomplete
-staging and displaced-state quarantine are not automatically removed.
-
-Older backups without a recorded source instance remain usable for verification
-and restore, including restore into another instance. They are excluded from
-automatic retention even in the default backup directory, because the location
-alone cannot prove which instance created them. Review and manually delete these
-older points when they are no longer needed; until then they remain beyond the
-ordinary retention limits.
+The newest verified restore point in each group is always kept, even
+when it exceeds the limits. Automatic cleanup skips unverified content,
+incomplete staging, displaced-state quarantine and points without a
+recorded source instance.
 
 ### Scheduled backups while the service runs
 
@@ -982,8 +960,7 @@ agentpane serve --data-dir <ABSOLUTE_INSTANCE_PATH> --backup-every-hours 24
 Optional `--backup-dir <ABSOLUTE_DIRECTORY>` requires the interval flag and uses
 the same destination ownership, privacy and overlap checks as manual backups.
 The default is the private sibling directory described above. An unsafe enabled
-destination refuses startup; correct it or omit the backup flags. Pre-migration
-restore points retain their existing default destination and startup requirements.
+destination prevents startup. Correct it or omit the backup flags.
 
 The first backup is due one interval after startup. At most one backup runs;
 the next attempt is due one interval after that attempt finishes, including a
@@ -995,9 +972,8 @@ app settings, and does not run while the service is stopped.
 The worker uses its own read-only connection and a consistent committed WAL
 snapshot. It releases that source snapshot after copying and verifies the staged
 copy before publication. Ordinary state writes can continue, although storage
-contention and WAL pressure can affect latency. The existing retention rules and
-schema anchors apply. Incomplete staging remains available for inspection and is
-not automatically pruned.
+contention and WAL pressure can affect latency. The same retention rules
+apply. Incomplete staging remains available for inspection.
 
 Inspect existing diagnostics for `backup.configuration`, `backup.started` and
 `backup.finished`. A terminal event distinguishes an unpublished failure from a
@@ -1033,17 +1009,10 @@ to overwrite it. Later replacement phases are reconciled from the journal.
 A restored instance is held for reconciliation. Old credentials, reusable
 permission rules and automatic resume authority are invalidated. AgentPane
 may be available for inspection and safe recovery, but execution remains fenced.
-Restoring an older snapshot first installs its original schema and commits this
-hold. A later service start makes a new verified snapshot and attempts the
-supported forward upgrade while retaining the hold. This build serves schema 57.
-A persistent migration defect still requires a corrected build or operator
-repair. Restoring the data does not promise that a failing migration will succeed
-or launch a compatible older executable.
 
 Resolve the reported process, claim, check and external-reference prerequisites,
 stop the host, and run `release-hold` offline. Restored provider-validation
-sessions (schema 39+) — both active sessions and exited sessions whose
-invocations are still unsettled — receive `database_restore_provider_validation`
+sessions with active or unsettled invocations receive `database_restore_provider_validation`
 recovery records and are settled offline per record via
 `agentpane database --data-dir <ABSOLUTE_INSTANCE_PATH> settle-provider-validation --record-id <RECORD_ID>`;
 settlement verifies local process quiescence (or a verified post-launch reboot),
@@ -1626,12 +1595,11 @@ epoch. Known partial sums and missing/ongoing sample counts are shown separately
 Overlapping invocation intervals are not CPU time or task elapsed time. Recovery
 waits cover only persisted recovery intervals, not all human or queue waiting.
 
-Schema 46 adds transactional execution boundaries and separate conflict facts.
-Absence-only reconciliation cannot invent an end timestamp; conflicting or
-invalid evidence is unavailable. Eligible legacy observations have a labeled
-basis; other history stays unknown. Whole-database backup/restore preserves the
-facts without manufacturing missing endpoints. Comparison evidence never grants
-process ownership, resume authority or approval.
+The service records execution boundaries and conflicting observations
+separately. A missing process alone cannot establish an end time.
+Restoring a backup preserves known measurements and leaves unavailable
+values unknown. Comparison evidence never grants process ownership,
+resume authority or approval.
 
 ## Knowledge history and recovery
 

@@ -167,6 +167,14 @@ struct ProjectBoard: View {
                               systemImage: "arrow.triangle.branch").lineLimit(1).truncationMode(.middle)
                     }
                     Text("\(queue.waiting.count) queued · \(queue.underway.count) active").fixedSize()
+                    if drafts > 0 {
+                        Button("Local drafts (\(drafts))") {
+                            model.openOverview(.tickets, revision: revision, project: project.id)
+                            if model.page == .tickets && model.projectID == project.id {
+                                model.requestedDraftList = project.id
+                            }
+                        }.buttonStyle(.link).fixedSize()
+                    }
                 }.font(.callout).foregroundColor(.secondary)
             }
             Spacer(minLength: 4)
@@ -175,7 +183,7 @@ struct ProjectBoard: View {
                 get: { !project["queue_paused"].flag },
                 set: { _ in model.toggleAutomaticStart(project: project, revision: revision) }
             )).toggleStyle(.switch).fixedSize().disabled(project.id != model.projectID || model.pending != nil)
-                .help("Eligible tasks may start and use provider quota. You’ll confirm this change first.")
+                .help("Eligible tasks may start and use provider quota. Tasks with full access can start even when this is off.")
             Menu {
                 Button(drafts > 0 ? "Local drafts (\(drafts)) and archive" : "Drafts and archive") {
                     model.openOverview(.tickets, revision: revision, project: project.id)
@@ -221,7 +229,7 @@ struct ProjectBoard: View {
                 Text(verbatim: occupant.task["title"].text + " · Original folder").fontWeight(.semibold).lineLimit(1)
                 if let next = queue.waiting.first(where: { $0.originalFolder }) {
                     let first = queue.earlierTask(for: next, decisions: model.state["decisions"].items) ?? next
-                    Text(verbatim: project["queue_paused"].flag ? "Automatic start is off. The queue will wait." :
+                    Text(verbatim: project["queue_paused"].flag ? "Automatic start is off. Original folder tasks will wait." :
                          "Waiting for this folder · " + first.task["title"].text)
                         .lineLimit(2).foregroundColor(.secondary)
                 } else {
@@ -321,6 +329,10 @@ private struct BoardCard: View {
             VStack(alignment: .leading, spacing: 6) {
                 Label(ticket.teamLabel, systemImage: ticket.workflow == "TRIP" ? "person.2" : "terminal")
                 Label(ticket.location, systemImage: ticket.originalFolder ? "folder" : "arrow.triangle.branch")
+                if ticket.task["task_access"]["state"] == "active" {
+                    Label("Full access · Manage →", systemImage: "lock.open")
+                        .foregroundColor(.accentColor)
+                }
             }.font(.callout).foregroundColor(.secondary)
             if ticket.column == .review {
                 Divider()

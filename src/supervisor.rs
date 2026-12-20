@@ -8166,6 +8166,8 @@ exec /bin/sleep 5
             .execute_batch(
                 "INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at)
                    VALUES('g-launch','a','explorer','codex',1,1,'running','authority','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+                 INSERT INTO role_credentials(id,role_generation_id,token_hash,permissions_json,created_at)
+                   VALUES('refused-credential','g-launch','refused-token-hash','[]','2026-01-01T00:00:00Z');
                  INSERT INTO sessions(id,role_generation_id,provider,status,launch_state,launch_config_json,executable_version,
                    transcript_epoch,created_at,updated_at)
                    VALUES('s-launch','g-launch','codex','launch_reserved','reserved','{}','fixture','launch-epoch',
@@ -8191,6 +8193,15 @@ exec /bin/sleep 5
         store
             .update_session_launch_failed("s-launch", refused.reason())
             .unwrap();
+        assert!(store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT revoked_at IS NOT NULL FROM role_credentials WHERE id='refused-credential'",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap());
         let refused = anyhow::Error::from(refused);
         assert!(refused
             .chain()

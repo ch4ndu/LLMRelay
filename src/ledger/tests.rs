@@ -199,41 +199,6 @@ fn cited_assessment_and_latest_correction_survive_the_recent_window() -> Result<
 }
 
 #[test]
-fn upgrade_indexes_only_published_sources_and_preserves_project_order() -> Result<()> {
-    let store = fixture()?;
-    let connection = store.lock()?;
-    connection.execute_batch(include_str!("../../tests/fixtures/restore_schema_56.sql"))?;
-    connection.execute_batch(include_str!("../../tests/fixtures/restore_schema_55.sql"))?;
-    connection.execute_batch(
-        "DROP TRIGGER ledger_assessment; DROP TRIGGER ledger_check; DROP TRIGGER ledger_knowledge; DROP TRIGGER ledger_decision;
-         DROP TABLE project_ledger;
-         INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
-          VALUES('event','approve','human','human.command.applied','task','t','{\"state\":\"plan_approved\",\"reason\":\"never share\"}','2026-12-04T11:00:00Z');
-         INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
-          VALUES('private','hook','hook','provider.hook.received','task','t','{}','2026-12-05T11:00:00Z');")?;
-    connection.execute_batch(include_str!("../../migrations/054_project_ledger.sql"))?;
-    connection.execute_batch(include_str!("../../migrations/056_project_lessons.sql"))?;
-    connection.execute_batch(include_str!(
-        "../../migrations/057_project_memory_controls.sql"
-    ))?;
-    let (items, next) = search(&connection, &query(), 1)?;
-    assert_eq!(items[0]["sequence"], 4);
-    assert_eq!(items[0]["text"], "plan_approved");
-    assert!(!items[0].to_string().contains("never share"));
-    assert_eq!(next, Some(4));
-    let (more, _) = search(
-        &connection,
-        &LedgerQuery {
-            before: next,
-            ..query()
-        },
-        ENTRY_LIMIT,
-    )?;
-    assert_eq!(more.len(), 3);
-    Ok(())
-}
-
-#[test]
 fn lesson_extraction_preserves_required_metadata_and_discards_unsafe_input() -> Result<()> {
     let store = fixture()?;
     let db = store.lock()?;
@@ -1000,50 +965,6 @@ fn memory_comparison_counts_distinct_tasks_and_excludes_possible_echoes() -> Res
     assert_eq!(groups[0]["tasks"], 2);
     assert_eq!(groups[0]["support"], 1);
     drop(db);
-    std::fs::remove_dir_all(root)?;
-    Ok(())
-}
-
-#[test]
-fn memory_populated_56_upgrade_keeps_selection_without_inventing_reasons() -> Result<()> {
-    let (store, root, context, recall) = populated_memory()?;
-    let response = LessonResponse {
-        request_id: "legacy".into(),
-        projection_revision: "revision".into(),
-        projection_changes: store.lock()?.total_changes(),
-        selection: recall.selection,
-    };
-    let frame = serde_json::to_vec(&recall.hints)?;
-    let receipt = reserve_lesson_response(&store, &context, &response, &frame, lesson_deadline())?
-        .context("reserve")?;
-    confirm_lesson_response(&store, receipt)?;
-    {
-        let db = store.lock()?;
-        db.execute_batch(include_str!("../../tests/fixtures/restore_schema_56.sql"))?;
-        db.execute_batch(include_str!(
-            "../../migrations/057_project_memory_controls.sql"
-        ))?;
-        db.pragma_update(None, "user_version", 57)?;
-    }
-    let history = lessons(
-        &store,
-        LessonQuery {
-            project_id: "p".into(),
-            view: LessonView::Context,
-            task_id: Some("later".into()),
-            ..Default::default()
-        },
-    )?;
-    let receipt = &history["items"][0];
-    assert!(receipt["served_at"].is_string());
-    assert_eq!(receipt["items"][0]["revision"], recall.hints[0]["revision"]);
-    assert!(receipt["items"][0]["reason"].is_null());
-    assert_eq!(
-        recall_lessons(&store, &context, lesson_deadline())
-            .context("legacy recall")?
-            .selection,
-        response.selection
-    );
     std::fs::remove_dir_all(root)?;
     Ok(())
 }

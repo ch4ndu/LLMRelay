@@ -50,6 +50,14 @@ private extension J {
 
 }
 
+extension J {
+    var promptMatchesCurrentRun: Bool {
+        let binding = self["native_prompt"]["dismissal"]
+        return binding.isNull || (binding.identifiesRun(self)
+            && binding["accepted_hook_event_id"] == self["native_turn"]["accepted_hook_event_id"])
+    }
+}
+
 private struct AgentSession: Identifiable {
     let session: J
     let task: J
@@ -91,15 +99,9 @@ private struct AgentSession: Identifiable {
             && (session["launch"]["actor"].isNull || session["launch"]["actor"] == session["role"])
     }
 
-    var promptMatches: Bool {
-        let binding = session["native_prompt"]["dismissal"]
-        return binding.isNull || (binding.identifiesRun(session)
-            && binding["accepted_hook_event_id"] == session["native_turn"]["accepted_hook_event_id"])
-    }
-
     func terminalFolder(_ identity: DesktopIdentity?) -> String? {
         let process = session["process_identity"]
-        guard live, promptMatches,
+        guard live, session.promptMatchesCurrentRun,
               [id, session.epoch, session["role_generation_id"].text].allSatisfy({ UUID(uuidString: $0) != nil }),
               (process["pid"].number ?? 0) > 0, (process["process_group_id"].number ?? 0) > 0,
               process.containsText("native_start_marker", "observed_started_at") else { return nil }
@@ -955,7 +957,7 @@ private struct SessionDetail: View {
     @ViewBuilder private func promptNotice(_ prompt: J) -> some View {
         let binding = prompt["dismissal"]
         let dismissed = prompt["dismissed"].flag
-        if !agent.promptMatches {
+        if !session.promptMatchesCurrentRun {
             Text("This notice belongs to a different start of the session. Don’t answer it. Choose Check again.")
         } else if dismissed {
             Text("Notice dismissed. The provider may still be waiting for an answer.")

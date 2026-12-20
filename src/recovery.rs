@@ -24,6 +24,8 @@ pub(crate) enum RestartGate {
     CurrentConfigurationMissing,
     ReviewDeliveryMissing,
     QueueHeld,
+    TaskAccessChanged,
+    ExplicitResumeRequired,
     ControlHeld,
     AttentionHeld,
     AttemptNotRunning,
@@ -47,6 +49,8 @@ impl RestartGate {
             Self::CurrentConfigurationMissing => "restart.current_configuration_missing",
             Self::ReviewDeliveryMissing => "restart.review_delivery_missing",
             Self::QueueHeld => "restart.project_queue_held",
+            Self::TaskAccessChanged => "restart.task_access_changed",
+            Self::ExplicitResumeRequired => "restart.explicit_resume_required",
             Self::ControlHeld => "restart.control_held",
             Self::AttentionHeld => "restart.human_hold",
             Self::AttemptNotRunning => "restart.attempt_not_running",
@@ -78,6 +82,8 @@ impl RestartGate {
                 "review is complete, replaced, stale, or not durably delivered"
             }
             Self::QueueHeld => "project queue does not permit resume",
+            Self::TaskAccessChanged => "Full access no longer matches this task. Review it before resuming.",
+            Self::ExplicitResumeRequired => "Full access was revoked. Resume this session individually to continue with prompts.",
             Self::ControlHeld => "a manager stop or manager change still holds this attempt",
             Self::AttentionHeld => {
                 "task is paused, input-required, terminal, or no longer parked for restoration"
@@ -101,7 +107,11 @@ impl RestartGate {
             Self::CurrentCapabilityMissing | Self::CurrentConfigurationMissing => {
                 DecisionOwner::Human
             }
-            Self::QueueHeld | Self::ControlHeld | Self::AttentionHeld => DecisionOwner::Human,
+            Self::QueueHeld
+            | Self::ControlHeld
+            | Self::AttentionHeld
+            | Self::TaskAccessChanged
+            | Self::ExplicitResumeRequired => DecisionOwner::Human,
             Self::CandidateUnavailable
             | Self::NativeBindingUnavailable
             | Self::IsolatedValidation
@@ -145,6 +155,7 @@ pub(crate) struct RestartSessionFacts {
     preparation_review_delivered: bool,
     admission_review_authorized: bool,
     queue_open: bool,
+    task_access_hold: Option<RestartGate>,
     controls_clear: bool,
     active_restored_peer: bool,
     pub(crate) task_version: i64,
@@ -170,6 +181,11 @@ pub(crate) struct RestartSessionFacts {
 }
 
 impl RestartSessionFacts {
+    pub(crate) fn task_access_gate(&self, background: bool) -> Option<RestartGate> {
+        self.task_access_hold
+            .filter(|gate| background || *gate != RestartGate::ExplicitResumeRequired)
+    }
+
     fn considered_for_preparation(&self) -> bool {
         (self.desired_running
             || matches!(self.session_status.as_str(), "launch_reserved" | "running"))
@@ -286,6 +302,9 @@ impl RestartSessionFacts {
         if !self.current_configuration {
             return Some(RestartGate::CurrentConfigurationMissing);
         }
+        if let Some(gate) = self.task_access_gate(automatic) {
+            return Some(gate);
+        }
         if !self.queue_open {
             return Some(RestartGate::QueueHeld);
         }
@@ -352,6 +371,9 @@ impl RestartSessionFacts {
         }
         if !self.current_configuration {
             return Some(RestartGate::CurrentConfigurationMissing);
+        }
+        if let Some(gate) = self.task_access_gate(false) {
+            return Some(gate);
         }
         if !self.queue_open {
             return Some(RestartGate::QueueHeld);
@@ -467,6 +489,7 @@ pub(crate) fn restart_session_facts(
                 preparation_review_delivered: row.get(21)?,
                 admission_review_authorized: row.get(22)?,
                 queue_open: row.get(23)?,
+                task_access_hold: None,
                 controls_clear: row.get(24)?,
                 active_restored_peer: row.get(25)?,
                 task_version: row.get(26)?,
@@ -495,6 +518,23 @@ pub(crate) fn restart_session_facts(
     for facts in &mut rows {
         facts.current_capability =
             crate::store::session_capability_is_current_in(connection, &facts.session_id)?;
+        if facts.candidate_state.is_some() || facts.considered_for_preparation() {
+            use crate::workflow::task_access::restart_allowed_in;
+            // A task grant replaces only the project queue check. Revocation
+            // requires a new, explicit request even for a previously queued batch.
+            if let Some(allowed) = restart_allowed_in(connection, &facts.attempt_id, true)? {
+                facts.queue_open = true;
+                if !allowed {
+                    facts.task_access_hold = Some(
+                        if restart_allowed_in(connection, &facts.attempt_id, false)? == Some(true) {
+                            RestartGate::ExplicitResumeRequired
+                        } else {
+                            RestartGate::TaskAccessChanged
+                        },
+                    );
+                }
+            }
+        }
     }
     Ok(rows)
 }
@@ -1926,6 +1966,7 @@ fn recorded_restart_decision(
     let admission_gate = facts.admission_gate(false);
     // A pending Continue preserves the fresh route but disables another request.
     let fresh_dispatch_valid = facts.session_status == "exited"
+        && facts.task_access_gate(false).is_none()
         && facts.process_group_quiescent
         && !facts.unresolved_recovery
         && facts.attempt_status == "restart_parked"
@@ -2034,7 +2075,10 @@ fn recorded_restart_decision(
             "wait_for_service",
             false,
         )
-    } else if state == "queued_capacity" && due.is_some_and(|due| due > now) {
+    } else if state == "queued_capacity"
+        && facts.task_access_hold.is_none()
+        && due.is_some_and(|due| due > now)
+    {
         (
             "restart.capacity_deferred",
             DecisionDisposition::RetryDeferred,
@@ -2049,7 +2093,7 @@ fn recorded_restart_decision(
         && facts.trip_readiness_error.is_none()
         && !native_resume_forbidden
     {
-        if state == "queued_capacity" {
+        if state == "queued_capacity" && facts.task_access_hold.is_none() {
             (
                 "restart.queued_due",
                 DecisionDisposition::Waiting,
@@ -2065,7 +2109,11 @@ fn recorded_restart_decision(
                 DecisionDisposition::Ready,
                 DecisionEvidenceState::Satisfied,
                 DecisionOwner::Human,
-                "recorded facts permit a revalidated exact-resume request",
+                if facts.task_access_hold == Some(RestartGate::ExplicitResumeRequired) {
+                    RestartGate::ExplicitResumeRequired.message()
+                } else {
+                    "recorded facts permit a revalidated exact-resume request"
+                },
                 "restart_resume",
                 true,
             )
@@ -2283,6 +2331,8 @@ fn preview_session(
                 serde_json::json!({"unresolved_recovery":facts.unresolved_recovery}),
             ),
         )
+    } else if let Some(gate) = facts.task_access_gate(false) {
+        preview_gate_outcome(gate, &facts)
     } else if explicit_approval
         && matches!(
             facts.session_status.as_str(),
@@ -2548,9 +2598,11 @@ fn preview_gate_outcome(
         {
             RestartPreviewClassification::AwaitingApproval
         }
-        RestartGate::QueueHeld | RestartGate::ControlHeld | RestartGate::AttentionHeld => {
-            RestartPreviewClassification::AwaitingApproval
-        }
+        RestartGate::QueueHeld
+        | RestartGate::ControlHeld
+        | RestartGate::AttentionHeld
+        | RestartGate::TaskAccessChanged
+        | RestartGate::ExplicitResumeRequired => RestartPreviewClassification::AwaitingApproval,
         RestartGate::CandidateUnavailable
             if matches!(
                 facts.candidate_state.as_deref(),
@@ -2639,6 +2691,7 @@ fn preview_prerequisites(
         facts.preparation_review_delivered
     };
     let human_holds_clear = facts.queue_open
+        && facts.task_access_gate(false).is_none()
         && facts.controls_clear
         && (matches!(facts.attention.as_str(), "none" | "restart_parked")
             || (facts.candidate_state.as_deref() == Some("failed")

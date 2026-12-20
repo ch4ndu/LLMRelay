@@ -7,6 +7,11 @@ and choose **Set up and start** on first use or **Start service** if it is
 already installed. Starting at login is optional. See [service and recovery
 options](OPERATIONS.md#background-service-and-menu-bar).
 
+If you used a development build, start with an empty workspace. Choose
+**Recovery steps → Start fresh…** when available, check the two folder
+paths, then choose **Create empty workspace**. The old data stays in its
+folder. Add your projects again in the new workspace.
+
 Choose **Add project** in the sidebar.
 Choose an existing Git repository with **Choose folder…** or paste its
 absolute path. The folder picker supplies the project name if it is blank.
@@ -37,6 +42,18 @@ AgentPane reuses matching results and asks before paid checks. One start or
 follow-up can make several paid requests. Keep the app open with the task
 selected during preparation.
 
+To let one task run unattended, choose **Separate workspace**, then turn on
+**Full access for this task** and choose **Save and review access…**. On a
+saved draft, choose **Review full access…**. AgentPane checks the installed
+tools before offering paid setup. A CLI can support ordinary tasks while
+still needing prompts. In that case, leave full access off or change agents.
+
+**Before stepping away with Claude**, open Claude Code in the project
+folder and review any trust request. Team checks can use a different test
+repository. Trusting that folder may still leave the project waiting.
+Only trust folders you recognize. A new workspace can require its own
+decision.
+
 - Choose **Review permission** for a pending Single agent test request. If
   it has changed, find the current request in **More → Sessions → Approvals**.
 - Choose **Open session** for a provider prompt. In a live terminal, choose
@@ -46,6 +63,9 @@ selected during preparation.
   means the task is queued. Turn on **Automatic start** when eligible tasks
   may run and use quota. See [running one task](WORKFLOWS.md#create-and-run-tasks)
   to keep automatic start off.
+- With full access, review the folder, agents and commands before choosing
+  **Authorize and queue**. This one task can start with automatic start off.
+  See [what this allows](SECURITY.md#full-access-for-this-task).
 
 If a folder moved or its commit changed, choose **Review folder**. Confirm
 the checkout and commit before relinking. If the commit moves again, review
@@ -84,7 +104,8 @@ leaves project-local skills, Git settings and CLI preferences alone.
 2. Review the Manager’s suggested commands. Enter at least one test command
    for the project, one per line. Remove anything you do not trust and omit
    secrets. Choose **Use these checks**. The Manager chooses applicable checks
-   for each plan. Running a command needs separate permission.
+   for each plan. Approve those commands individually or include them in
+   this task’s full access confirmation.
 3. Confirm the proposed project defaults and commands. AgentPane stores the
    team in the app after all six checks pass and the sessions stop. It reads
    existing AGENTS.md instructions without changing them.
@@ -101,9 +122,11 @@ models** for Antigravity. AGY may contact Google to list models. A suggestion
 does not confirm account access or project permissions. Changing the saved
 preset leaves earlier tasks alone.
 
-For an interactive structured Codex Manager, use CLI `0.178.0` in a
-**Separate workspace** and recheck the team. Earlier structured Managers
-show activity only. Terminal-based Managers use a different connection.
+For an interactive Codex Manager, choose **Separate workspace** and
+recheck the team. AgentPane includes the 0.178.0 Manager profile.
+For 0.179.0, update the app and service, then check **Providers** for a
+signed compatibility update covering your exact build and role.
+Earlier structured Managers show activity only.
 Selecting a provider or seeing a model in the list does not qualify it for
 that role. See [typing in Watch](TASKDECK_MANAGER.md) and the
 [Claude and AGY Manager qualification plan](NEXT_MILESTONE_PLAN.md#next-after-the-redesign).
@@ -221,8 +244,9 @@ folder and permissions requested there.
 
 Local inspection shows TRIP version compatibility separately from Single
 agent writing. A supported TRIP version still needs project verification
-for each selected role. For Claude Code 2.1.346, 2.1.347 and 2.1.351, AgentPane checks the CLI's
-sign-in status as the user running the service. It keeps only the sign-in
+for each selected role. AgentPane checks Claude sign-in as the user running
+the service for the 2.1.346, 2.1.347 and 2.1.351 profiles. This includes
+2.1.352 with a matching diagnostics update. It keeps only the sign-in
 outcome from this check. If the check fails, run `claude auth status` in
 Terminal and sign in through Claude Code if needed.
 
@@ -374,10 +398,11 @@ update the service first. Sign-in is reported separately.
 The Mac app checks AGY sign-in again before a paid AGY probe. It also
 checks version compatibility before requesting Main checkout verification.
 
-The signed [Claude Code 2.1.352 update](provider-qualification-20261011.md#claude-21352-single-agent-writer)
+The first signed [Claude Code 2.1.352 update](provider-qualification-20261011.md#claude-21352-single-agent-writer)
 covers sign-in and Single agent writing on the reviewed Apple Silicon Mac
 build. Use `claude-opus-5-5` at high effort in a separate workspace.
-This update grants no TRIP Manager or original-folder access.
+Each TRIP role needs a signed entry for this build and a matching project
+check. The update grants no access to the original folder.
 
 For Claude Code 2.1.347 or 2.1.351 on macOS, select `claude-opus-5-5` at
 `high` effort in a separate workspace. AgentPane checks the selected model
@@ -392,17 +417,17 @@ or [2.1.351](provider-qualification-20261011.md#claude-21351-single-agent-writer
 verify and activate the writer profile separately. Claude may ask you to
 trust the entire repository. Check both folder names before you agree.
 
-For Codex CLI [0.177.4](provider-qualification-20261011.md#codex-01774-supervised-trip)
-or [0.178.0](provider-qualification-20261011.md#codex-01780-supervised-trip),
-sign in through the normal Codex CLI. Use **gpt-6.3-astra** at **high**
-effort in an isolated worktree on macOS. Check **Providers → Overview** first.
+For structured Codex, sign in through the normal CLI. Use **gpt-6.3-astra**
+at **high** effort in a separate workspace on macOS. Check **Providers →
+Overview** first. AgentPane includes [0.177.4](provider-qualification-20261011.md#codex-01774-supervised-trip)
+and [0.178.0](provider-qualification-20261011.md#codex-01780-supervised-trip).
+For 0.179.0, the [signed update](PROVIDER_COMPATIBILITY.md) must match the
+CLI and both helpers from the complete package for writing or TRIP.
 
 For TRIP, the app handles discovery, access checks and follow-up reports
 within your approvals. The Final Verifier starts fresh. The structured
-Single agent writer and non-Manager TRIP roles show activity only. A new
-structured Manager requires exact Codex CLI 0.178.0 and a rechecked team.
-See [Manager controls](TASKDECK_MANAGER.md). Both structured CLI versions
-require a separate workspace.
+Single agent writer and non-Manager TRIP roles show activity only. See
+[Manager controls](TASKDECK_MANAGER.md) for interactive Watch requirements.
 
 AGY 1.5.25, [1.5.30](provider-qualification-20261011.md#antigravity-1530-single-agent-writer), [1.5.31](provider-qualification-20261011.md#antigravity-1531-single-agent-writer), [1.5.32](provider-qualification-20261011.md#antigravity-1532-single-agent-writer) and [1.6.0](provider-qualification-20261011.md#antigravity-160-single-agent-writer) support isolated writing with `gemini-4-neon-high` at high effort.
 

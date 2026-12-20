@@ -9,7 +9,7 @@ func nextCheckoutPreparation(_ scope: PreparationScope, model: DesktopModel) asy
     let preview = try await RuntimeInspection.inspect(profiles, model: model)
     try Task.checkCancellation()
     if let agy = profiles.first(where: { $0["provider"] == "agy" }) {
-        let local = RuntimeInspection(preview: preview, bindings: [], revision: scope.state["revision"])
+        let local = RuntimeInspection(preview: preview, fullAccess: false)
         let status = try await model.read("/api/providers/agy/installation")
         try Task.checkCancellation()
         if let issue = agyProbeIssue(local.installation(agy), status: status) { return .blocked(issue) }

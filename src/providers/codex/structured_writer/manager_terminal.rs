@@ -96,6 +96,7 @@ fn authenticate(_: &UnixStream, _: u32) -> Result<()> {
 impl ManagerTerminal {
     pub(super) async fn open(
         executable: &Path,
+        version: &str,
         parent: &Path,
         launch: Value,
         mut init: Value,
@@ -150,7 +151,7 @@ impl ManagerTerminal {
             seen: BTreeMap::new(),
             pending: None,
         };
-        terminal.handshake().await?;
+        terminal.handshake(version).await?;
         Ok(terminal)
     }
 
@@ -180,14 +181,13 @@ impl ManagerTerminal {
         Ok(true)
     }
 
-    async fn handshake(&mut self) -> Result<()> {
+    async fn handshake(&mut self, version: &str) -> Result<()> {
         let hello = receive(&mut self.socket).await?;
         let client = &hello["params"]["clientInfo"];
         ensure!(
             hello["method"] == "initialize"
                 && client["name"] == "codex-tui"
-                && client["version"]
-                    == super::super::CATALOG_BRIDGE_VERSION.trim_start_matches("codex-cli ")
+                && client["version"] == version.trim_start_matches("codex-cli ")
                 && self.metadata(&hello).await?,
             "Incompatible Manager terminal"
         );

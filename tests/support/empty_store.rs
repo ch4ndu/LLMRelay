@@ -15,7 +15,7 @@ pub(super) fn open(path: &Path) -> anyhow::Result<Store> {
     });
     fs::File::create_new(path)?.write_all(bytes)?;
 
-    // Migration 044 assigns a unique restore identity to each new database.
+    // Each database needs its own restore identity, even when copied from the seed.
     let updated = rusqlite::Connection::open(path)?.execute(
         "UPDATE conversation_runtime SET restore_epoch=lower(hex(randomblob(16))) WHERE singleton=1",
         [],

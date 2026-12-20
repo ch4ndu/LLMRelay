@@ -14,11 +14,19 @@ For an offline update, choose **Import signed update…** and select the signed
 JSON file. Sign in through the provider’s own CLI. In **New task**, check the
 selected agent or team and workspace again before authorizing any paid checks.
 
-Support is specific to the feature. A successful sign-in check or Single agent
-writer check cannot qualify a TRIP Manager. New structured Codex Managers need
-`codex-cli 0.178.0` and a rechecked team for [interactive Watch](TASKDECK_MANAGER.md).
-[Claude Code and AGY Neon Manager qualification](NEXT_MILESTONE_PLAN.md#next-after-the-redesign)
-is still pending for the redesigned workflow.
+Support is specific to the feature. Check sign-in, Single agent writing and
+each TRIP role separately.
+
+- AgentPane includes the Codex 0.178.0 profile for [interactive Watch](TASKDECK_MANAGER.md).
+  To use Codex 0.179.0 in Watch, update the app and service. The signed
+  catalog must map your exact build and Manager role to that profile. Recheck
+  the team before starting a new session. Earlier app versions still require
+  0.178.0 for the interactive structured Manager.
+- The first Claude Code 2.1.352 update covered sign-in and Single agent on
+  Apple Silicon. TRIP requires its own entries mapping each selected role to
+  the 2.1.351 profile. Update the app and service for automatic Manager
+  shutdown at final handoff. Older services can retain an idle Claude session
+  at Review. See the [interactive Manager checks for Claude and AGY](NEXT_MILESTONE_PLAN.md#next-after-the-redesign).
 
 The remaining steps are for maintainers publishing a catalog.
 
@@ -61,6 +69,11 @@ For **every command** after the first release, add
 `--previous PATH` with the latest signed asset. The previous file must pass
 signature validation even if it expired. Only a fresh release may grant access.
 
+Use a signed mapping when the new executable works with an existing
+profile. Leave the embedded selectors unchanged. The service rejects a
+mapping that replaces a built-in contract. For a new protocol or permission
+contract, qualify the changed adapter and ship it in the app first.
+
 Set `PREVIOUS` to the path of the latest signed file. Use the same file
 through publication. This example compares a new Claude build with its
 embedded baseline on an Apple Silicon Mac. Choose a candidate whose scopes
@@ -81,9 +94,11 @@ For the Claude writer fixture, pass `--candidate ~/.local/bin/claude` and
 the exact `--version` to `scripts/claude_writer.py`. Match the reported hash
 to the catalog before authorizing a paid run. Terminal wrappers such as
 cmux shims can forward the right version while reporting different bytes.
-For Codex structured profiles, check the full package with
-`scripts/check-codex-upgrade.py`. Verify each claimed feature in its actual
-mode, including retained sessions where applicable. A successful sign-in
+For Codex, [compare the full packages](BUILDING.md#check-a-codex-candidate-locally).
+Each writer and TRIP entry records the SHA-256 digests of the CLI,
+`codex-code-mode-host` and `codex-exec-server` on the target architecture.
+Verify each claimed feature in its actual mode, including retained sessions
+where applicable. A successful sign-in
 check covers diagnostics alone. The scripts never request a model turn
 during catalog preparation, signing or upload.
 

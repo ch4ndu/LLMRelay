@@ -7,6 +7,7 @@ use crate::{
         BrowserLaunchReservation, Store,
     },
     supervisor::Supervisor,
+    workflow::task_access,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
@@ -156,6 +157,10 @@ struct SelectedCheckBinding {
 #[derive(Clone)]
 enum SelectedCheckAuthority {
     Exact(String),
+    TaskAccess {
+        grant_id: String,
+        single_agent: bool,
+    },
     Family {
         id: String,
         revision: i64,
@@ -164,6 +169,52 @@ enum SelectedCheckAuthority {
     /// A `workflow_check_authorizations` row of a Single agent run.
     SingleAgent(String),
 }
+
+impl SelectedCheckBinding {
+    /// Resolve the exact command again so a later denial, a replaced selection
+    /// or a revoked task grant wins even during candidate verification.
+    fn require_task_access(
+        &self,
+        connection: &rusqlite::Connection,
+        attempt: &str,
+        grant_id: &str,
+        single_agent: bool,
+    ) -> Result<()> {
+        let current = if single_agent {
+            let identity = single_agent_check_identity(connection, attempt, &self.check_id)?
+                .ok_or_else(|| anyhow!("The task's check selection changed before launch"))?;
+            identity.command_hash == self.exact_command_hash
+                && identity.scope_hash == self.scope_hash
+                && matches!(
+                    single_agent_check_authorization(connection, attempt, &self.check_id, &identity)?,
+                    SingleAgentCheckAuthorization::TaskAccess(id) if id == grant_id
+                )
+        } else {
+            matches!(
+                trip_selected_authority_on(connection, attempt, &self.check_id, Some(self))?,
+                Some(SelectedCheckAuthority::TaskAccess { grant_id: id, .. }) if id == grant_id
+            )
+        };
+        if !current {
+            bail!("Task access or the selected check changed. Review the task before continuing.")
+        }
+        Ok(())
+    }
+}
+
+/// Only checks that relied on the grant stop with it.
+fn task_check_stopped(connection: &rusqlite::Connection, attempt: &str, run: &str) -> Result<bool> {
+    let grant: Option<String> = connection.query_row(
+        "SELECT json_extract(evidence_json,'$.task_access_grant_id') FROM check_runs
+         WHERE id=?1 AND attempt_id=?2 AND json_type(evidence_json,'$.task_access_grant_id') IS NOT NULL",
+        params![run,attempt], |row| row.get(0),
+    ).optional()?;
+    let Some(grant) = grant else { return Ok(false) };
+    Ok(task_access::grant_id_in(connection, attempt)?.as_ref() != Some(&grant))
+}
+
+const TASK_CHECK_STOP: &str =
+    "Full access paused, ended or changed. Review the task before running this check again.";
 
 struct SelectedCommand<'a> {
     workspace: &'a str,
@@ -340,6 +391,7 @@ pub(crate) fn single_agent_check_identity(
 
 pub(crate) enum SingleAgentCheckAuthorization {
     Authorized(String),
+    TaskAccess(String),
     Denied,
     Missing,
 }
@@ -374,7 +426,11 @@ pub(crate) fn single_agent_check_authorization(
         Some((id, _, lifetime, consumed)) if lifetime == "run" || consumed.is_none() => {
             SingleAgentCheckAuthorization::Authorized(id)
         }
-        _ => SingleAgentCheckAuthorization::Missing,
+        Some(_) => SingleAgentCheckAuthorization::Missing,
+        None => task_access::grant_id_in(connection, attempt)?.map_or(
+            SingleAgentCheckAuthorization::Missing,
+            SingleAgentCheckAuthorization::TaskAccess,
+        ),
     })
 }
 
@@ -788,8 +844,19 @@ impl CheckService {
                 single_agent_check_authorization(&connection, attempt, check_id, &identity)?;
             (identity, authorization)
         };
-        let SingleAgentCheckAuthorization::Authorized(authorization_id) = authorization else {
-            bail!("the selected check is not authorized for this exact command and candidate")
+        let authority = match authorization {
+            SingleAgentCheckAuthorization::Authorized(id) => {
+                SelectedCheckAuthority::SingleAgent(id)
+            }
+            SingleAgentCheckAuthorization::TaskAccess(grant_id) => {
+                SelectedCheckAuthority::TaskAccess {
+                    grant_id,
+                    single_agent: true,
+                }
+            }
+            SingleAgentCheckAuthorization::Missing | SingleAgentCheckAuthorization::Denied => {
+                bail!("the selected check is not authorized for this exact command and candidate")
+            }
         };
         let schedule_limit =
             self.capture_schedule_limit(attempt, identity.timeout_seconds as u64)?;
@@ -814,7 +881,7 @@ impl CheckService {
                 selected_revision: identity.selected_revision,
                 inputs_hash,
                 acceptance_coverage: identity.acceptance,
-                authority: SelectedCheckAuthority::SingleAgent(authorization_id),
+                authority,
                 exact_command_hash: identity.command_hash,
                 scope_hash: identity.scope_hash,
             }),
@@ -1430,6 +1497,7 @@ impl CheckService {
             |limit| limit.command_deadline.min(limit.monotonic_deadline),
         );
         let mut stopped_reason = None;
+        let mut task_stopped = false;
         let mut next_inventory = execution_started;
         let mut recorded = HashMap::new();
         let execution = (|| -> Result<_> {
@@ -1440,6 +1508,10 @@ impl CheckService {
                     let observed = inventory()?;
                     observe_descendants(pgid, &mut known, &observed);
                     self.record_new_members(&id, &known, &observed, &mut recorded)?;
+                    if task_check_stopped(&*self.store.lock()?, &attempt, &id)? {
+                        task_stopped = true;
+                        break Ok((child.try_wait()?, false));
+                    }
                     next_inventory = Instant::now() + Duration::from_millis(100);
                 }
                 if let Some(limit) = &schedule_limit {
@@ -1598,6 +1670,8 @@ impl CheckService {
             }
             let candidate_validation = if recovery_required {
                 Err(anyhow!("check cleanup has not established quiescence"))
+            } else if task_stopped {
+                Err(anyhow!(TASK_CHECK_STOP))
             } else if stopped_reason.is_some() {
                 Err(anyhow!(
                     "Scheduled check stopped before candidate freshness could be established"
@@ -1616,6 +1690,9 @@ impl CheckService {
                 "output_truncated":stdout_output.truncated||stderr_output.truncated,
             });
             let exit_code = status.and_then(|status| status.code());
+            if task_stopped {
+                evidence["task_access_stop_reason"] = TASK_CHECK_STOP.into();
+            }
             let persisted = if timed_out
                 || stopped_reason.is_some()
                 || recovery_required
@@ -1661,6 +1738,10 @@ impl CheckService {
         let mut connection = self.store.lock()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut exit_code = if recovery_required { None } else { exit_code };
+        if task_check_stopped(&tx, attempt, id)? {
+            evidence["task_access_stop_reason"] = TASK_CHECK_STOP.into();
+            exit_code = None;
+        }
         if let Some(limit) = schedule_limit {
             if let Err(error) = self.require_schedule_check_in(&tx, limit, false) {
                 evidence["schedule_stop_reason"] = format!("{error:#}").into();
@@ -1736,8 +1817,19 @@ impl CheckService {
                 bail!("Scheduled check has no captured original execution bound")
             }
         }
-        let single_agent = selected
-            .is_some_and(|value| matches!(value.authority, SelectedCheckAuthority::SingleAgent(_)));
+        if !task_access::can_advance_in(&tx, attempt)? {
+            bail!(TASK_CHECK_STOP)
+        }
+        let single_agent = selected.is_some_and(|value| {
+            matches!(
+                value.authority,
+                SelectedCheckAuthority::SingleAgent(_)
+                    | SelectedCheckAuthority::TaskAccess {
+                        single_agent: true,
+                        ..
+                    }
+            )
+        });
         let phase = if single_agent {
             "awaiting_checks"
         } else {
@@ -1800,6 +1892,25 @@ impl CheckService {
                 }
             }
             match &selected.authority {
+                SelectedCheckAuthority::TaskAccess {
+                    grant_id,
+                    single_agent,
+                } => {
+                    selected.require_task_access(&tx, attempt, grant_id, *single_agent)?;
+                    tx.execute(
+                        "UPDATE check_runs SET evidence_json=json_set(evidence_json,'$.task_access_grant_id',?1) WHERE id=?2",
+                        params![grant_id, id],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
+                         VALUES(?1,?2,'service','task_access.check_reserved','attempt',?3,?4,?5)",
+                        params![uuid::Uuid::new_v4().to_string(),id,attempt,serde_json::json!({
+                            "grant_id":grant_id,"check_run_id":id,"check_id":selected.check_id,
+                            "candidate_hash":row.1,"selected_revision":selected.selected_revision,
+                            "exact_command_hash":selected.exact_command_hash,"scope_hash":selected.scope_hash
+                        }).to_string(),Utc::now().to_rfc3339()],
+                    )?;
+                }
                 SelectedCheckAuthority::SingleAgent(authorization_id) => {
                     let changed = tx.execute(
                         "UPDATE workflow_check_authorizations SET consumed_at=CASE WHEN lifetime='once' THEN ?1 ELSE consumed_at END
@@ -1908,6 +2019,9 @@ impl CheckService {
         }
         if let Some(request) = browser_receipt {
             let selected_authority = selected.map(|selected| match &selected.authority {
+                SelectedCheckAuthority::TaskAccess { grant_id, .. } => serde_json::json!({
+                    "kind":"task_access", "grant_id":grant_id,
+                }),
                 SelectedCheckAuthority::Exact(id) => serde_json::json!({
                     "kind":"exact",
                     "authorization_id":id,
@@ -1994,11 +2108,40 @@ impl CheckService {
         selected: Option<&SelectedCheckBinding>,
     ) -> Result<(Child, i32, String)> {
         let boot_identity = crate::supervisor::system_boot_identity()?;
-        let connection = self.store.lock()?;
+        let mut connection = self.store.lock()?;
         if let Some(limit) = schedule_limit {
             limit.require_runtime()?;
         }
-        let changed = connection.execute(
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(binding) = selected {
+            let attempt: String = tx.query_row(
+                "SELECT attempt_id FROM check_runs WHERE id=?1 AND check_id=?2",
+                params![id, binding.check_id],
+                |row| row.get(0),
+            )?;
+            if !task_access::can_advance_in(&tx, &attempt)? {
+                bail!(TASK_CHECK_STOP)
+            }
+            if let SelectedCheckAuthority::TaskAccess {
+                grant_id,
+                single_agent,
+            } = &binding.authority
+            {
+                binding.require_task_access(&tx, &attempt, grant_id, *single_agent)?;
+                if *single_agent {
+                    // Single agent acceptance and history both verify the exact
+                    // authorization at reservation. Bind it to this run only.
+                    tx.execute(
+                        "INSERT INTO workflow_check_authorizations(id,attempt_id,check_id,selected_revision,
+                           exact_command_hash,scope_hash,decision,lifetime,created_at,consumed_at)
+                         SELECT id,attempt_id,check_id,selected_check_revision,?1,?2,'authorized','once',created_at,?3
+                         FROM check_runs WHERE id=?4",
+                        params![binding.exact_command_hash,binding.scope_hash,Utc::now().to_rfc3339(),id],
+                    )?;
+                }
+            }
+        }
+        let changed = tx.execute(
             "UPDATE check_runs SET launch_state='spawning',launch_boot_identity=?1,
                 evidence_json=json_set(evidence_json,'$.capture_incomplete',json('true'))
              WHERE id=?2 AND status='launch_reserved' AND launch_state='reserved'",
@@ -2007,6 +2150,7 @@ impl CheckService {
         if changed != 1 {
             bail!("check lost its pre-spawn reservation")
         }
+        tx.commit()?;
         // A crash or write failure after spawn must leave output ownership
         // unresolved until positive EOF evidence has been saved.
         if let Some(limit) = schedule_limit {
@@ -2885,6 +3029,15 @@ pub(crate) fn selected_authorized_on(
     attempt: &str,
     check_id: &str,
 ) -> Result<bool> {
+    Ok(trip_selected_authority_on(connection, attempt, check_id, None)?.is_some())
+}
+
+fn trip_selected_authority_on(
+    connection: &rusqlite::Connection,
+    attempt: &str,
+    check_id: &str,
+    expected: Option<&SelectedCheckBinding>,
+) -> Result<Option<SelectedCheckAuthority>> {
     let row: Option<(i64,String,Option<String>,Option<String>,Option<String>,String)> = connection.query_row(
             "SELECT a.selected_checks_revision,c.command_kind,c.executable,c.arguments_json,c.shell_command,c.cwd
              FROM attempts a JOIN trip_selected_checks s ON s.attempt_id=a.id AND s.revision=a.selected_checks_revision
@@ -2893,7 +3046,7 @@ pub(crate) fn selected_authorized_on(
             params![attempt,check_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?))
         ).optional()?;
     let Some((revision, kind, executable, arguments, shell, cwd)) = row else {
-        return Ok(false);
+        return Ok(None);
     };
     let candidate: String = connection.query_row(
         "SELECT candidate_hash FROM attempts WHERE id=?1",
@@ -2906,7 +3059,12 @@ pub(crate) fn selected_authorized_on(
     let scope_hash = crate::store::json_hash(
         &serde_json::json!({"attempt_id":attempt,"candidate_hash":candidate,"check_id":check_id,"selected_revision":revision,"cwd":cwd}),
     )?;
-    Ok(selected_check_authority(
+    if expected.is_some_and(|binding| {
+        binding.exact_command_hash != command_hash || binding.scope_hash != scope_hash
+    }) {
+        return Ok(None);
+    }
+    selected_check_authority(
         connection,
         attempt,
         check_id,
@@ -2916,8 +3074,7 @@ pub(crate) fn selected_authorized_on(
         &kind,
         executable.as_deref(),
         &cwd,
-    )?
-    .is_some())
+    )
 }
 
 fn selected_check_authority(
@@ -2958,6 +3115,11 @@ fn selected_check_authority(
         {
             return Ok(Some(SelectedCheckAuthority::Exact(id.clone())));
         }
+    } else if let Some(grant_id) = task_access::grant_id_in(connection, attempt)? {
+        return Ok(Some(SelectedCheckAuthority::TaskAccess {
+            grant_id,
+            single_agent: false,
+        }));
     }
     let family = match crate::permissions::service_check_family(
         connection, attempt, kind, executable, cwd,
@@ -3537,6 +3699,85 @@ mod tests {
             store.original_schedule_deadline("occurrence").unwrap(),
             origin + Duration::from_secs(30)
         );
+    }
+
+    #[test]
+    fn task_access_cannot_spawn_a_check_after_selection_is_removed() {
+        let (root, _cleanup) = temp_root("stale-task-check");
+        let (store, service) = seeded_service(&root, "task-check");
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE check_runs SET launch_state='reserved',check_id='removed'",
+                [],
+            )
+            .unwrap();
+        let marker = root.join("spawned");
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "touch \"$1\"", "check"]).arg(&marker);
+        for single_agent in [false, true] {
+            let binding = SelectedCheckBinding {
+                schedule_limit: None,
+                check_id: "removed".into(),
+                selected_revision: 1,
+                inputs_hash: "inputs".into(),
+                acceptance_coverage: "[]".into(),
+                authority: SelectedCheckAuthority::TaskAccess {
+                    grant_id: "grant".into(),
+                    single_agent,
+                },
+                exact_command_hash: "command".into(),
+                scope_hash: "scope".into(),
+            };
+            let error = service
+                .spawn_reserved_check("task-check", "causal", &mut command, None, Some(&binding))
+                .unwrap_err();
+            assert!(error.to_string().contains("changed"), "{error:#}");
+        }
+        assert!(!marker.exists());
+        let launch_state: String = store
+            .lock()
+            .unwrap()
+            .query_row("SELECT launch_state FROM check_runs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(launch_state, "reserved");
+    }
+
+    #[test]
+    fn task_access_does_not_accept_a_late_success_after_revocation() {
+        let (root, _cleanup) = temp_root("revoked-check");
+        let (store, service) = seeded_service(&root, "revoked-check");
+        store.lock().unwrap().execute_batch(
+            "INSERT INTO task_access_grants(id,task_id,ready_version,reserved_attempt,attempt_id,folder,scope_hash,state,created_at)
+             VALUES('grant','t',1,'a','a','folder','scope','revoked','now');
+             UPDATE check_runs SET status='running',launch_state='started',
+                evidence_json=json_object('task_access_grant_id','grant');",
+        ).unwrap();
+        let mut evidence = serde_json::json!({});
+        let result = service
+            .persist_completion(
+                "revoked-check",
+                "a",
+                Some(0),
+                false,
+                &mut evidence,
+                Duration::from_secs(1),
+                None,
+            )
+            .unwrap();
+        assert_eq!(result, None);
+        assert_eq!(evidence["task_access_stop_reason"], TASK_CHECK_STOP);
+        let current: bool = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT freshness_state='current' OR exit_code IS NOT NULL FROM check_runs",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!current);
     }
 
     #[test]

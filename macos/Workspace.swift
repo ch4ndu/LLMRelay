@@ -110,14 +110,14 @@ struct InstallationFailure: LocalizedError {
         let hold = "Unresolved instance recovery has no exact process owner; resolve it before removing the installation"
         recoveryDiagnostic = message.contains(hold) ? hold : nil
         let prefix = "agentpane: unsupported database schema version "
-        let parts = message.dropFirst(prefix.count).components(separatedBy: "; maintenance supports only schemas ")
-        incompatibleVersion = message.hasPrefix(prefix) && parts.count == 2 ? Int(parts[0]) : nil
+        let number = message.dropFirst(prefix.count).prefix { $0 != ";" }
+        incompatibleVersion = message.hasPrefix(prefix) ? Int(number) : nil
         if recoveryDiagnostic != nil {
             title = "Recovery is blocking installation"
             detail = "An unfinished recovery record has no confirmed owner. Open Recovery steps to check this folder offline or start fresh in another folder."
-        } else if let version = incompatibleVersion {
-            title = "This database needs a different version of AgentPane"
-            detail = "This folder uses database version \(version). Open it with a version of AgentPane that supports it. Recovery steps explains when you can start fresh in a separate folder."
+        } else if incompatibleVersion != nil {
+            title = "This workspace is incompatible"
+            detail = "Open Recovery steps and choose Start fresh to use a new folder. Your existing data stays where it is."
         } else {
             title = "Couldn’t install the service"
             detail = "Check the diagnostics folder, refresh status and try again. Your project folders stay in place."
@@ -302,7 +302,7 @@ final class WorkspaceModel: ObservableObject {
         if stopUnconfirmed && status?.online != true { return "Stop unconfirmed" }
         if installing { return "Installing service…" }
         if starting { return "Starting service…" }
-        if incompatibleDatabase { return "Different app version required" }
+        if incompatibleDatabase { return "Incompatible workspace" }
         if justInstalled && status?.canStart == true && status?.desired_running == false { return "Installed · Ready to start" }
         return status?.label ?? (problem == nil ? "Connecting" : "Unavailable")
     }

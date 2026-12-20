@@ -1220,7 +1220,7 @@ async fn run_channel(
     )
     .await??;
     role.thread = field(&launch["thread"], "id")?.to_owned();
-    let mut terminal = if version == super::CATALOG_BRIDGE_VERSION
+    let mut terminal = if release.version() == super::CATALOG_BRIDGE_VERSION
         && role.channel == Channel::Worker(crate::domain::RoleKind::Manager)
     {
         let parent = role
@@ -1230,7 +1230,7 @@ async fn run_channel(
         Some(
             timeout(
                 Duration::from_secs(30),
-                ManagerTerminal::open(executable, parent, launch, init),
+                ManagerTerminal::open(executable, version, parent, launch, init),
             )
             .await
             .context("Codex Manager terminal did not open in time")?

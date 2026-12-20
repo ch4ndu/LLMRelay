@@ -117,6 +117,10 @@ func desktopWords(_ code: String) -> String {
     switch code {
     case "awaiting_human_review", "awaiting_human", "workflow.awaiting_human_review": return "awaiting your review"
     case "workflow.awaiting_human_plan_approval": return "awaiting plan approval"
+    case "workflow.task_plan_approval": return "approving the independently reviewed plan"
+    case "workflow.task_implementation_authorization": return "allowing file changes for this task"
+    case "workflow.task_access_stale", "scheduler.task_access_stale": return "full access changed. Revoke access and review the task."
+    case "task_access_pause_requested": return "pausing after full access changed"
     case "workflow.awaiting_human_implementation_authorization": return "awaiting permission to change files"
     case "restart.awaiting_human_authority", "restart.human_hold": return "restart requires your approval"
     case "restart.human_and_queue_holds": return "restart approval and queue status"
@@ -931,6 +935,11 @@ private extension DesktopRequest {
         let advanced = version.follows(command["expected_version"])
         let task = type == "task" && entity == command["task_id"]
         switch command["kind"].text {
+        case "authorize_task_access":
+            return task && advanced && state == "ready" && detail["task_access"] == true &&
+                detail["scope_hash"] == command["scope_hash"] && detail["grant_id"] == command["operation_id"]
+        case "revoke_task_access":
+            return task && advanced && state == "task_access_revoked" && detail["grant_id"] == command["grant_id"]
         case "control":
             guard task, advanced else { return false }
             switch command["action"].text {
@@ -2387,7 +2396,7 @@ struct DesktopActivation: Equatable {
 private struct DesktopBinding: Equatable {
     let generation: UUID
     let freshness: UUID
-    let revision: String
+    var revision: String
     let page: DesktopPage
     let project, task, session: String
     let target: J
@@ -2398,8 +2407,13 @@ struct DesktopConfirmation: Identifiable {
     let title: String
     let detail: String
     var technicalDetail: String = ""
-    fileprivate let binding: DesktopBinding
+    fileprivate var binding: DesktopBinding
     fileprivate let action: Action
+
+    var authorizesTaskAccess: Bool {
+        guard case .send(let request, _, _, _, _) = action else { return false }
+        return request.kind == "authorize_task_access"
+    }
 
     fileprivate enum Action {
         case send(DesktopRequest, SavedMutation, DesktopForm?, ((J) -> Bool)?, ((J) -> Void)?)
@@ -2452,7 +2466,7 @@ private struct DesktopReturn {
 final class DesktopModel: ObservableObject {
     @Published var preparation: TaskPreparation?
     @Published var queuedFolderChecks: [String: TaskPreparation] = [:]
-    var preparingCreation: (DesktopIdentity, String, String)?
+    var preparingCreation: (DesktopIdentity, String, String, Bool)?
     @Published var folderReview: TicketFolderReview?
     @Published var pendingTeamRole: (project: String, role: String, configuration: J)?
     @Published var reviewNotes: [[String]: [ReviewNote]] = [:]
@@ -2478,6 +2492,7 @@ final class DesktopModel: ObservableObject {
     @Published private(set) var lessonDestination: LessonDestination?
     @Published private(set) var lessonDraft: LessonDraftRequest?
     @Published var pendingTaskSeed: NewTaskSeed?
+    var requestedDraftList: String?
     var taskSettingsDestination: (id: String, version: J, destination: TaskSettingsDestination)?
     @Published var creatingTicket = false
     @Published var choosingTaskProject = false
@@ -2530,6 +2545,7 @@ final class DesktopModel: ObservableObject {
                 clearReceipt()
                 if oldValue == .tickets {
                     choosingTaskProject = false
+                    requestedDraftList = nil
                     ledgerCitation = nil
                     ticketDestination = nil
                 }
@@ -2738,6 +2754,26 @@ final class DesktopModel: ObservableObject {
         if form.scope != formScope(form.scope.kind, taskID: form.scope.taskID) { return .stale }
         if dirtyForms.contains(form.id) { return .saving }
         return current.fields.isNull ? .unsaved : .saved
+    }
+
+    func canCopyTaskText(_ form: DesktopForm) -> Bool {
+        guard form.scope.kind == .ticket, form.scope.taskID.isEmpty, form.intent == nil,
+              form.fields["edit"] == "create", form.fields["source"].isNull,
+              form.fields["ledgerReference"].isNull, form.scope.repository == project["repository_identity"].text,
+              form.scope.path == project["repository_path"].text, formStatus(form) == .stale else { return false }
+        return forms(.ticket).contains(form) && ["title", "description", "criteria"].contains { form.fields[$0].present }
+    }
+
+    func verifyTaskTextCopy(_ form: DesktopForm) -> Bool {
+        guard !readOnly, !busy, confirmation == nil, pending == nil, formsAvailable,
+              promotion.isNull, ledgerCitation == nil, pendingTaskSeed == nil,
+              flushForms(), canCopyTaskText(form) else { return false }
+        do {
+            try journal.verifyForm(form)
+            return true
+        } catch {
+            return false
+        }
     }
 
     func resumeForm(_ form: DesktopForm) -> J? {
@@ -2991,6 +3027,7 @@ final class DesktopModel: ObservableObject {
         pendingTeamRole = nil
         ledgerCitation = nil
         pendingTaskSeed = nil
+        requestedDraftList = nil
         taskSettingsDestination = nil
         reviewNotes.removeAll()
         ticketDestination = nil
@@ -3155,6 +3192,13 @@ final class DesktopModel: ObservableObject {
         let changed = snapshot["revision"] != state["revision"]
         let session = state.row("active_sessions", sessionID)
         let staleTarget = !target.isNull && (!snapshot.offers(target, attentionID: targetAttentionID) || !snapshot.resolves(target))
+        // Preserve the open sheet and its scroll position only when a newer
+        // snapshot leaves the exact access decision unchanged.
+        var retainedReview: DesktopConfirmation?
+        if changed, !staleTarget, var review = confirmation, canRefreshAccessReview(review, in: snapshot) {
+            review.binding.revision = snapshot["revision"].text
+            retainedReview = review
+        }
         draftIdentity = nil
         problem = nil
         state = snapshot
@@ -3203,7 +3247,9 @@ final class DesktopModel: ObservableObject {
                 showError("The item you opened changed. Review the current list before continuing.")
             }
         }
-        if let confirmation, case .discardDraft = confirmation.action {
+        if let retainedReview, retainedReview.id == confirmation?.id, retainedReview.binding == binding {
+            confirmation = retainedReview
+        } else if let confirmation, case .discardDraft = confirmation.action {
             self.confirmation = nil
         } else if let confirmation, confirmation.binding != binding {
             self.confirmation = nil
@@ -3652,6 +3698,7 @@ final class DesktopModel: ObservableObject {
     }
 
     func submitForm(_ form: DesktopForm, path: String, body: J, confirm: String, detail: String,
+                    saveForAccessReview: Bool = false,
                     validate: ((J) -> Bool)? = nil, onSuccess: ((J) -> Void)? = nil) {
         if form.scope.kind == .ticket && form.scope.taskID.isEmpty,
            forms(.ticket).contains(where: { $0.scope.taskID.isEmpty && $0.intent != nil }) {
@@ -3672,7 +3719,19 @@ final class DesktopModel: ObservableObject {
             showError("Check the saved draft, its project and any previous request before submitting.")
             return
         }
-        stage(path, body: body, confirm: confirm, detail: detail, form: current, validate: validate, onSuccess: onSuccess)
+        // Save the draft on the user's click. Only the service's saved task
+        // can supply the scope for the subsequent, separate access decision.
+        if saveForAccessReview {
+            guard current.scope.kind == .ticket, current.scope.taskID.isEmpty,
+                  let draft = DesktopRequest(path: path, body: body).ticketCommand,
+                  draft["kind"] == "create_task",
+                  path == "/api/command" ? draft["ready"] == false : draft["ready"].isNull else {
+                showError(DesktopError.stale.localizedDescription)
+                return
+            }
+        }
+        stage(path, body: body, confirm: confirm, detail: detail, form: current, validate: validate,
+              approvedStep: saveForAccessReview, onSuccess: onSuccess)
     }
 
     func submitHistoryPane(_ body: J, generation: String, confirm: String, detail: String, onSuccess: @escaping (J) -> Void) {
@@ -3725,7 +3784,7 @@ final class DesktopModel: ObservableObject {
             let review = DesktopConfirmation(title: confirm, detail: detail, technicalDetail: technicalDetail, binding: binding,
                                              action: .send(request, saved, form, validate, onSuccess))
             preparationRun?.requestID = review.id
-            if let run = preparationRun, approvedStep, run === preparation {
+            if approvedStep && (form != nil || (preparationRun != nil && preparationRun === preparation)) {
                 performReview(review)
             } else {
                 confirmation = review
@@ -3767,10 +3826,59 @@ final class DesktopModel: ObservableObject {
               canCancelPreparation(setups[0]), setups[0].matches(body, "discovery_attempt_id") else { throw DesktopError.stale }
     }
 
+    // The service revision covers all projects. Keep the original journal
+    // record and all selection checks, including the specific grant or scope.
+    private func canRefreshAccessReview(_ review: DesktopConfirmation, in snapshot: J) -> Bool {
+        guard review.binding == binding, case .send(let request, let saved, nil, _, _) = review.action,
+              request.path == "/api/command", let body = request.body,
+              body["kind"].oneOf("authorize_task_access", "revoke_task_access", "control"),
+              saved.identity == identity, snapshot["incarnation"].text == saved.identity.incarnation,
+              let previous = Int64(binding.revision), let latest = Int64(snapshot["revision"].text), latest >= previous,
+              saved.projectID == projectID, saved.taskID == taskID, !taskID.isEmpty,
+              body["task_id"].text == taskID, body["expected_version"] == task["version"] else { return false }
+        let current = snapshot.row("tasks", taskID)
+        let owner = snapshot.row("projects", projectID)
+        let access = current["task_access"]
+        guard current["project_id"].text == projectID, !current["archived"].flag,
+              current["version"] == task["version"], current["title"] == task["title"],
+              current["lifecycle"] == task["lifecycle"], current["active_attempt"]["id"] == task["active_attempt"]["id"],
+              access == task["task_access"], owner["display_name"] == project["display_name"],
+              owner["repository_identity"] == project["repository_identity"] else { return false }
+        if request.kind == "authorize_task_access" {
+            return preparation?.requestID == review.id && preparation?.fullAccess == true &&
+                current == task && owner == project && access["state"] == "available" &&
+                body["scope_hash"] == access["scope_hash"] &&
+                TicketQueueState(task: current, project: owner, decisions: snapshot["decisions"].items).canQueue
+        }
+        guard access["state"].oneOf("active", "blocked"), access["grant_id"].present else { return false }
+        if request.kind == "revoke_task_access" { return body["grant_id"] == access["grant_id"] }
+        let context = DecisionContext(self, page: page)
+        return body["action"] == "pause_now" && body["payload"] == .object([:]) && context.live &&
+            context.allows("pause_now") && snapshot["decisions"].items.contains(context.decision)
+    }
+
+    private func validateTaskAccess(_ request: DesktopRequest, in snapshot: J) throws {
+        guard let body = request.body, body["kind"].oneOf("authorize_task_access", "revoke_task_access") else { return }
+        let current = snapshot.row("tasks", taskID)
+        let access = current["task_access"]
+        guard request.path == "/api/command", body["task_id"].text == taskID,
+              current["project_id"].text == projectID, current["version"] == body["expected_version"],
+              access == task["task_access"], !current["archived"].flag else { throw DesktopError.stale }
+        if request.kind == "authorize_task_access" {
+            guard current["lifecycle"] == "backlog", current["active_attempt"].isNull,
+                  current["workspace_mode"] == "isolated_worktree", access["state"] == "available",
+                  body["scope_hash"].isDigest, body["scope_hash"] == access["scope_hash"] else { throw DesktopError.stale }
+        } else {
+            guard access["state"].oneOf("active", "blocked"), body["grant_id"].present,
+                  body["grant_id"] == access["grant_id"] else { throw DesktopError.stale }
+        }
+    }
+
     private func validateSelection(_ request: DesktopRequest) throws {
         guard let body = request.body else { throw DesktopError.invalid }
         try validateCancellation(request, in: state)
         try validateCheckpoint(request, in: state)
+        try validateTaskAccess(request, in: state)
         if request.path == "/api/delivery/command" {
             let context = DecisionContext(self, page: page)
             guard context.current, context.acceptedResult, !context.main,
@@ -4017,13 +4125,15 @@ final class DesktopModel: ObservableObject {
                         }
                         throw error
                     }
-                    guard self.binding == review.binding, current["revision"].text == saved.revision,
+                    let sameRevision = current["revision"].text == saved.revision && self.binding.revision == saved.revision
+                    guard self.binding == review.binding, sameRevision || self.canRefreshAccessReview(review, in: current),
                           self.target.isNull || (current.offers(self.target, attentionID: self.targetAttentionID)
                               && current.resolves(self.target)) else {
                         throw DesktopError.stale
                     }
                     try self.validateCheckpoint(request, in: current)
                     try self.validateCancellation(request, in: current)
+                    try self.validateTaskAccess(request, in: current)
                     if let form {
                         guard try await self.citationAvailable(in: form) else {
                             self.showError("This ledger entry is no longer available to cite. Choose Remove reference in the task draft and save again.")
@@ -4332,6 +4442,10 @@ final class DesktopModel: ObservableObject {
                 message = "The reservation changed or still needs recovery. Review the latest record in Diagnostics."
             } else if request.kind == "trip" && result["state"] == "aborted" {
                 receipt("Preparation cancelled. Your project folder was kept.")
+            } else if request.kind == "revoke_task_access" {
+                receipt(task["lifecycle"] == "ready"
+                    ? "Full access revoked. This task is back in Drafts."
+                    : "Full access revoked. Check the task’s status before continuing.")
             }
             if review.binding == binding { success?(response) }
             if request.kind == "create_task" && result["state"] == "backlog" && preparingCreation == nil {

@@ -86,12 +86,12 @@ def require_reviewed_baseline(version):
 
 def check_macos_package(binary, version):
     # A standalone CLI can generate schemas but fail when a turn starts.
-    # Only enforce the sibling layout verified for these macOS releases.
-    if sys.platform != "darwin" or version not in ("codex-cli 0.177.4", "codex-cli 0.178.0"):
+    # Both the structured baseline and the candidate need the catalog's helpers.
+    if sys.platform != "darwin":
         return
     for name in ("codex-code-mode-host", "codex-exec-server"):
         helper = binary.with_name(name)
-        if not helper.is_file() or not os.access(helper, os.X_OK):
+        if helper.is_symlink() or not helper.is_file() or not os.access(helper, os.X_OK):
             raise SystemExit(
                 f"Incomplete macOS package for {version}. Missing or non-executable helper {helper}. "
                 "Use bin/codex from the complete matching macOS package and keep its helpers alongside it."
@@ -156,8 +156,8 @@ def run_tests(name, env, *options):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", type=Path, required=True, help="Reviewed structured writer CLI")
-    parser.add_argument("--candidate", type=Path, required=True, help="Uninstalled candidate CLI")
-    parser.add_argument("--version", required=True, help="Expected candidate version, e.g. 0.178.0")
+    parser.add_argument("--candidate", type=Path, required=True, help="Candidate CLI from the full package")
+    parser.add_argument("--version", required=True, help="Expected candidate version, e.g. 0.179.0")
     args = parser.parse_args()
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", args.version):
         parser.error("Use a stable X.Y.Z version.")

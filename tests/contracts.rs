@@ -397,32 +397,31 @@ fn m4a_assert_recovery_refusal_preserves_files(
 }
 
 #[test]
-fn m4a_readonly_commands_neither_create_nor_migrate() {
+fn m4a_readonly_and_restore_leave_incompatible_database_untouched() {
     let paths = m4a_paths("readonly");
     assert!(!paths.database.exists());
     let missing = database::inspect(&paths).unwrap_err().to_string();
     assert!(missing.contains("read-only") || missing.contains("unable to open"));
     assert!(!paths.database.exists());
 
-    let legacy = Connection::open(&paths.database).unwrap();
-    legacy.pragma_update(None, "journal_mode", "WAL").unwrap();
-    legacy.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
-    legacy
-        .execute_batch(
-            "CREATE TABLE live_marker(value TEXT NOT NULL);
-             INSERT INTO live_marker(value) VALUES('checkpointed');
-             PRAGMA user_version=29;
-             PRAGMA wal_checkpoint(TRUNCATE);
-             BEGIN IMMEDIATE;
-             UPDATE live_marker SET value='committed-in-wal';
-             PRAGMA user_version=15;
-             COMMIT;",
-        )
-        .unwrap();
+    drop(Store::open(&paths.database).unwrap());
+    let live = Connection::open(&paths.database).unwrap();
+    live.pragma_update(None, "journal_mode", "WAL").unwrap();
+    live.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+    live.execute_batch(
+        "CREATE TABLE live_marker(value TEXT NOT NULL);
+         INSERT INTO live_marker(value) VALUES('checkpointed');
+         PRAGMA wal_checkpoint(TRUNCATE);
+         BEGIN IMMEDIATE;
+         UPDATE live_marker SET value='committed-in-wal';
+         PRAGMA user_version=2;
+         COMMIT;",
+    )
+    .unwrap();
     let main_bytes = std::fs::read(&paths.database).unwrap();
     assert_eq!(
         u32::from_be_bytes(main_bytes[60..64].try_into().unwrap()),
-        29
+        1
     );
     assert!(
         std::fs::metadata(format!("{}-wal", paths.database.display()))
@@ -431,19 +430,17 @@ fn m4a_readonly_commands_neither_create_nor_migrate() {
             > 0
     );
     let unsupported = database::check(&paths).unwrap_err().to_string();
-    assert!(unsupported.contains("unsupported database schema version 15"));
+    assert!(unsupported.contains("unsupported database schema version 2"));
     assert_eq!(
-        legacy
-            .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+        live.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        15
+        2
     );
     assert_eq!(
-        legacy
-            .query_row("SELECT value FROM live_marker", [], |row| {
-                row.get::<_, String>(0)
-            })
-            .unwrap(),
+        live.query_row("SELECT value FROM live_marker", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap(),
         "committed-in-wal"
     );
 
@@ -465,8 +462,7 @@ fn m4a_readonly_commands_neither_create_nor_migrate() {
 
     let refusal = database::restore(&paths, &backup).unwrap_err().to_string();
 
-    assert!(refusal.contains("unsupported database schema version 15"));
-    assert!(refusal.contains("restore will not migrate or replace"));
+    assert!(refusal.contains("unsupported database schema version 2"));
     assert!(!paths.state.join("database-restore-journal.json").exists());
     assert!(!paths.state.join("database-quarantine").exists());
     for (index, path) in live_family.iter().enumerate() {
@@ -478,17 +474,15 @@ fn m4a_readonly_commands_neither_create_nor_migrate() {
         }
     }
     assert_eq!(
-        legacy
-            .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+        live.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        15
+        2
     );
     assert_eq!(
-        legacy
-            .query_row("SELECT value FROM live_marker", [], |row| {
-                row.get::<_, String>(0)
-            })
-            .unwrap(),
+        live.query_row("SELECT value FROM live_marker", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap(),
         "committed-in-wal"
     );
 }
@@ -18575,7 +18569,7 @@ fn trip_initial_migration_refuses_prior_final_repair_authority_without_blocking_
         );
         fixture.execute("UPDATE role_generations SET status='exited'", []);
         let ledger: String = fixture.scalar(FINAL_REPAIR_LEDGER);
-        let receipts: Option<String> = fixture.scalar(SCHEMA_31_RECEIPT_ROWS);
+        let receipts: Option<String> = fixture.scalar(FINAL_REPAIR_RECEIPT_ROWS);
         let before: String = fixture.scalar("SELECT json_array(a.workflow_version,a.legacy_migration_required,a.status,a.phase,a.plan_hash,a.plan_approved_at,
             a.candidate_hash,a.final_repair_round,a.selected_checks_revision,a.manager_conformance_revision,t.version,w.state,w.policy_json)
             FROM attempts a JOIN tasks t ON t.id=a.task_id JOIN workspaces w ON w.attempt_id=a.id WHERE a.id='a'");
@@ -18683,7 +18677,7 @@ fn trip_initial_migration_refuses_prior_final_repair_authority_without_blocking_
             );
         }
         fixture.assert_scalar::<String>(FINAL_REPAIR_LEDGER, ledger);
-        fixture.assert_scalar::<Option<String>>(SCHEMA_31_RECEIPT_ROWS, receipts);
+        fixture.assert_scalar::<Option<String>>(FINAL_REPAIR_RECEIPT_ROWS, receipts);
         fixture.assert_scalar::<String>(FINAL_REPAIR_CODE_BUDGET, "6:6".into());
     }
 }
@@ -20624,7 +20618,7 @@ fn integration_dispatch_reconciles_the_exact_started_writer_after_reopen() {
 }
 
 #[test]
-fn integration_dispatch_holds_historical_requests_and_unstarted_reservations() {
+fn integration_dispatch_holds_unattributed_requests_and_unstarted_reservations() {
     exercise_reviewed_parallel_lane_integration(IntegrationDispatchCase::Uncertain);
 }
 
@@ -21270,10 +21264,10 @@ fn exercise_reviewed_parallel_lane_integration(dispatch_case: IntegrationDispatc
         }
         IntegrationDispatchCase::Uncertain => {
             drop(parallel_app);
-            drop_schema_52_objects(&parallel.connection());
-            parallel.execute_batch(
-                "DROP TABLE trip_integration_dispatch;
-                 PRAGMA user_version=50;",
+            // An unattributed request must not be linked to a different writer.
+            parallel.execute(
+                "DELETE FROM trip_integration_dispatch WHERE request_id=?1",
+                params![request],
             );
             let restarted = reopen();
             let process_hash = agentpane::store::json_hash(&historical_process).unwrap();
@@ -22635,19 +22629,7 @@ fn scheduled_intake_bounds_missed_fires_and_deduplicates() {
         fire,
         ("task_created".into(), 5, "2026-09-25T09:00:00Z".into())
     );
-    let history = fixture.scalar::<String>(
-        "SELECT json_array(schedule_id,scheduled_for_utc,recipe_revision_id,outcome,task_id,
-         reason,missed_first_utc,missed_last_utc,missed_count,created_at) FROM recipe_schedule_fires",
-    );
-    restore_schema_47_schedule_storage(&fixture);
-    assert!(Store::open_current_readonly(&fixture.database).is_err());
-    let upgraded = Store::open(&fixture.database).unwrap();
-    fixture.assert_scalar("PRAGMA user_version", 57_i64);
-    fixture.assert_scalar(
-        "SELECT json_array(schedule_id,scheduled_for_utc,recipe_revision_id,outcome,task_id,
-         reason,missed_first_utc,missed_last_utc,missed_count,created_at) FROM recipe_schedule_fires",
-        history,
-    );
+    let reopened = Store::open_current_readonly(&fixture.database).unwrap();
     fixture.assert_scalar("SELECT COUNT(*) FROM recipe_schedules WHERE mode='create_draft' AND active_authorization_id IS NULL", 1_i64);
     fixture.assert_scalar("SELECT COUNT(*) FROM recipe_schedule_authorizations", 0_i64);
     fixture.assert_scalar("SELECT COUNT(*) FROM recipe_schedule_fires WHERE authorization_id IS NULL AND allowance_reserved=0 AND invocations_spent=0 AND length(id)>0", 1_i64);
@@ -22656,7 +22638,7 @@ fn scheduled_intake_bounds_missed_fires_and_deduplicates() {
         0_i64,
     );
     assert_eq!(
-        workflow::state(&upgraded).unwrap().recipe_schedules[0]["mode"],
+        workflow::state(&reopened).unwrap().recipe_schedules[0]["mode"],
         "create_draft"
     );
     assert_eq!(
@@ -22664,7 +22646,7 @@ fn scheduled_intake_bounds_missed_fires_and_deduplicates() {
             .unwrap(),
         0
     );
-    drop(upgraded);
+    drop(reopened);
     let drain_result = app.begin_drain();
     assert!(!app.dispatch_enabled());
     assert!(app.restart_preview().unwrap().snapshot.draining);
@@ -37799,6 +37781,91 @@ fn trusted_implementer_hooks_fixture(
 }
 
 #[test]
+fn task_access_rechecks_the_grant_before_answering_a_writer_request() -> anyhow::Result<()> {
+    use agentpane::permissions::{
+        begin_actor_request, consume_actor_response, mark_response_delivered, BridgeStart,
+        PermissionActor,
+    };
+    let (fixture, repository) = task_access_fixture("task-access-writer");
+    let setup = admitted_single_agent_project(&fixture, &repository);
+    let (task, _) = single_agent_task(&fixture, &setup);
+    let app = single_agent_application(&fixture);
+    app.execute_human_command(&task_access_command(&fixture, &task, "grant-writer"))?;
+    let (context, _) = running_single_agent(&fixture, &task);
+    // The synthetic launcher stands in for a legacy CLI. Exercise the
+    // structured writer's session profile and hook order at the bridge.
+    fixture.execute(
+        "UPDATE sessions SET executable_version='codex-cli 0.178.0' WHERE id=?1",
+        params![context.session_id],
+    );
+    let native = single_agent_session_start(&fixture, &context);
+    assert!(workflow::state(&fixture.store)?.decisions.iter().any(|d| {
+        d.subject.task_id.as_deref() == Some(task.as_str())
+            && d.control_policy
+                .allowed_controls
+                .iter()
+                .any(|a| a == "pause_now")
+    }));
+    let channel = single_agent_channel(&fixture, &context);
+    let actor = PermissionActor::single_agent(&fixture.store, &channel)?;
+    let begin = |nonce: &str| -> anyhow::Result<String> {
+        let envelope = HookEnvelope {
+            provider: context.provider,
+            payload: serde_json::json!({
+                "transport":"codex_app_server_v4", "hook_event_name":"PermissionRequest",
+                "session_id":native, "cwd":context.workspace, "turn_id":"turn", "tool_use_id":nonce,
+                "hook_invocation_nonce":nonce, "tool_name":"exec_command",
+                "tool_input":{"command":"/usr/bin/true","cwd":context.workspace}
+            }),
+        };
+        fixture.store.save_single_agent_hook_event(
+            &channel,
+            &envelope,
+            &RolePeerProvenance {
+                peer_pid: 4242,
+                peer_process_group_id: 4242,
+                peer_start_marker: "single-agent-peer".into(),
+                managed_root_pid: 4242,
+                managed_root_start_marker: "fixture".into(),
+                state: "managed_process_group_untrusted_payload".into(),
+            },
+        )?;
+        match begin_actor_request(&fixture.store, &actor, &envelope.payload, "boot", nonce)? {
+            BridgeStart::Pending { request_id } => Ok(request_id),
+            BridgeStart::Immediate(response) => panic!("expected a writer request, got {response}"),
+        }
+    };
+    let consume = |id: &str, nonce: &str| {
+        consume_actor_response(&fixture.store, id, "boot", nonce, &context.token, &actor)
+            .unwrap()
+            .map(|response| response_behavior(&response).to_owned())
+    };
+    let first = begin("first")?;
+    assert_eq!(consume(&first, "first").as_deref(), Some("allow"));
+    assert_eq!(mark_response_delivered(&fixture.store, "first")?, 1);
+    assert_eq!(consume(&first, "first").as_deref(), Some("deny"));
+
+    let pending = begin("second")?;
+    fixture.assert_scalar(
+        &format!(
+            "SELECT COUNT(*) FROM audit_events WHERE entity_id IN ('{first}','{pending}')
+             AND event_code='permission.task_access.approved'
+             AND json_extract(detail_json,'$.grant_id')='grant-writer'"
+        ),
+        2_i64,
+    );
+    app.execute_human_command(&HumanCommand::RevokeTaskAccess {
+        operation_id: "revoke-writer".into(),
+        expected_version: fixture.scalar(&format!("SELECT version FROM tasks WHERE id='{task}'")),
+        task_id: task,
+        grant_id: "grant-writer".into(),
+    })?;
+    assert_eq!(consume(&pending, "second").as_deref(), Some("deny"));
+    fixture.assert_scalar("SELECT COUNT(*) FROM permission_rules", 0_i64);
+    Ok(())
+}
+
+#[test]
 fn codex_trip_implementer_reviews_only_the_exact_structured_command() {
     use agentpane::permissions::{begin_request, BridgeStart};
     let (fixture, context, native, cwd) =
@@ -47756,6 +47823,58 @@ fn single_agent_reader_initial_resume_policy_and_reviewer_credentials_are_separa
 }
 
 #[test]
+fn task_access_single_agent_stops_at_a_checked_result() -> anyhow::Result<()> {
+    let (fixture, repository) = task_access_fixture("task-access-checked");
+    let setup = admitted_single_agent_project_with(
+        &fixture,
+        &repository,
+        serde_json::json!([{
+            "check_key":"says-done","command_kind":"exact_shell",
+            "shell_command":"grep -q DONE result.txt","cwd":".","timeout_seconds":30,
+            "original_text":"result.txt says DONE"
+        }]),
+    );
+    let check: String = fixture.scalar("SELECT id FROM execution_verification_checks");
+    let task = workflow_command(&fixture, serde_json::json!({
+        "kind":"create_task","operation_id":"checked","project_id":setup.project_id,
+        "title":"Say done","description":"Write DONE","acceptance_criteria":["The fixture says done"],
+        "priority":0, "selection":{"family":"single_agent","execution_config_revision_id":setup.config_id,
+            "profile_revision_id":setup.profile_revision_id,"check_ids":[check]}
+    }))?.entity_id;
+    let app = single_agent_application(&fixture);
+    let preview = workflow::state(&fixture.store)?
+        .tasks
+        .into_iter()
+        .find(|t| t.id == task)
+        .unwrap();
+    assert_eq!(
+        preview.task_access["checks"][0],
+        "/bin/sh -lc \"grep -q DONE result.txt\"\nFolder \".\" · 30 seconds"
+    );
+    app.execute_human_command(&task_access_command(&fixture, &task, "one-grant"))?;
+    let (context, _) = running_single_agent(&fixture, &task);
+    single_agent_session_start(&fixture, &context);
+    finish_single_agent_writer(&fixture, &app, &context, "result.txt", "DONE\n");
+    let finished = tick_until(&fixture, &app, "single_agent_check_finished");
+    assert_eq!(finished["result"]["passed"], true, "{finished}");
+    tick_until(&fixture, &app, "single_agent_checks_passed");
+    let result = single_agent_run(&fixture, &task);
+    assert_eq!(result.checks[0].latest_run_passed, Some(true));
+    assert!(result
+        .available_actions
+        .iter()
+        .any(|action| action == "accept_result"));
+    fixture.assert_scalar("SELECT state FROM task_access_grants", "expired".to_owned());
+    fixture.assert_scalar("SELECT COUNT(*) FROM workflow_result_acceptances", 0_i64);
+    fixture.assert_scalar(
+        "SELECT COUNT(*) FROM workflow_check_authorizations WHERE consumed_at IS NOT NULL",
+        1_i64,
+    );
+    assert!(!repository.join("result.txt").exists());
+    Ok(())
+}
+
+#[test]
 fn single_agent_selected_checks_run_only_under_exact_human_authorization() {
     use agentpane::domain::{
         ComparisonCheckState, ComparisonCohort, ComparisonEvidenceFact, ComparisonEvidenceMetric,
@@ -48848,7 +48967,7 @@ fn trip_lesson_binds_only_the_reviewed_freeze_even_after_same_byte_repair() {
             );
             let guide = approved_marker_guide(&fixture, &plan.project_id);
             if !attach {
-                // Model a schema 56 acceptance that missed the physical proof deadline.
+                // Model an accepted lesson without physical file evidence.
                 fixture.execute(
                     "INSERT OR REPLACE INTO lesson_evidence(project_id,entry_id,snapshot_id,candidate_hash,
                         run_id,binding_id,freeze_id,file_json,accepted_at)
@@ -53391,138 +53510,6 @@ args = ["--unicode"]
             .unwrap();
     }
 
-    let legacy_database = bootstrap.root.join("legacy-v15.sqlite3");
-    let legacy_connection = Connection::open(&legacy_database).unwrap();
-    for migration in [
-        include_str!("../migrations/001_initial.sql"),
-        include_str!("../migrations/002_application.sql"),
-        include_str!("../migrations/003_orchestration.sql"),
-        include_str!("../migrations/004_backend_completion.sql"),
-        include_str!("../migrations/005_integration_completion.sql"),
-        include_str!("../migrations/006_check_provenance.sql"),
-        include_str!("../migrations/007_review_repairs.sql"),
-        include_str!("../migrations/008_session_launch_state.sql"),
-        include_str!("../migrations/009_switch_generation_binding.sql"),
-        include_str!("../migrations/010_validation_launch_permits.sql"),
-        include_str!("../migrations/011_invocation_identity.sql"),
-        include_str!("../migrations/012_restart_restore.sql"),
-        include_str!("../migrations/013_permissions.sql"),
-        include_str!("../migrations/014_guidance_invocation_identity.sql"),
-        include_str!("../migrations/015_codex_native_policy_admission.sql"),
-    ] {
-        legacy_connection.execute_batch(migration).unwrap();
-    }
-    legacy_connection.execute_batch(
-        "INSERT INTO capabilities(id,provider,executable_version,role,mode,config_hash,status,evidence_reference,gaps_json,checked_at,proof_json)
-         VALUES('legacy-limited-codex-implementer','codex','legacy-version','implementer','interactive_pty','legacy-limited-key','limited','legacy-evidence','[\"legacy observed workspace write\"]','2026-01-02T00:00:00Z','{\"observation\":\"kept\"}');
-         INSERT INTO capabilities(id,provider,executable_version,role,mode,config_hash,status,evidence_reference,gaps_json,checked_at,proof_json)
-         VALUES('legacy-supported-codex-reviewer','codex','legacy-version','plan_reviewer','interactive_pty','legacy-reviewer-key','supported','historical-L01','[\"historical socket observations\"]','2026-01-03T00:00:00Z','{\"observation\":\"preserved\",\"denied_read_floor\":{\"version\":\"codex-denied-read-floor-v1\"}}');
-         INSERT INTO capabilities(id,provider,executable_version,role,mode,config_hash,status,evidence_reference,gaps_json,checked_at,proof_json)
-         VALUES('legacy-supported-claude-reviewer','claude','legacy-version','plan_reviewer','interactive_pty','legacy-claude-key','supported','historical-L02','[\"historical Claude observations\"]','2026-01-04T00:00:00Z','{\"observation\":\"unchanged\"}');",
-    ).unwrap();
-    legacy_connection
-        .pragma_update(None, "user_version", 15)
-        .unwrap();
-    drop(legacy_connection);
-    let migrated = Store::open(&legacy_database).unwrap();
-    let migrated_connection = Connection::open(&legacy_database).unwrap();
-    let legacy = migrated_connection
-        .query_row(
-            "SELECT status,evidence_reference,gaps_json,checked_at,proof_json
-         FROM capabilities WHERE id='legacy-limited-codex-implementer'",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                ))
-            },
-        )
-        .unwrap();
-    assert_eq!(legacy.0, "unsupported");
-    assert_eq!(legacy.1, "legacy-evidence");
-    assert_eq!(legacy.3, "2026-01-02T00:00:00Z");
-    assert_eq!(legacy.4, "{\"observation\":\"kept\"}");
-    let legacy_gaps: serde_json::Value = serde_json::from_str(&legacy.2).unwrap();
-    assert!(legacy_gaps
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|gap| { gap.as_str() == Some("legacy observed workspace write") }));
-    assert!(legacy_gaps.as_array().unwrap().iter().any(|gap| {
-        gap.as_str()
-            .is_some_and(|value| value.contains("central AgentPane approval coverage"))
-    }));
-    let legacy_reviewer = migrated_connection
-        .query_row(
-            "SELECT status,evidence_reference,gaps_json,checked_at,proof_json FROM capabilities
-         WHERE id='legacy-supported-codex-reviewer'",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                ))
-            },
-        )
-        .unwrap();
-    assert_eq!(legacy_reviewer.0, "unverified");
-    assert_eq!(legacy_reviewer.1, "historical-L01");
-    assert_eq!(legacy_reviewer.3, "2026-01-03T00:00:00Z");
-    assert_eq!(
-        legacy_reviewer.4,
-        "{\"observation\":\"preserved\",\"denied_read_floor\":{\"version\":\"codex-denied-read-floor-v1\"}}"
-    );
-    let legacy_reviewer_gaps: serde_json::Value = serde_json::from_str(&legacy_reviewer.2).unwrap();
-    assert!(legacy_reviewer_gaps
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|gap| { gap.as_str() == Some("historical socket observations") }));
-    assert!(legacy_reviewer_gaps
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|gap| { gap.as_str() == Some("historical Codex configuration predates the canonical control-socket denied-read and restricted-proxy floor; fresh native validation is required") }));
-    let legacy_claude = migrated_connection
-        .query_row(
-            "SELECT status,evidence_reference,gaps_json,checked_at,proof_json FROM capabilities
-             WHERE id='legacy-supported-claude-reviewer'",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                ))
-            },
-        )
-        .unwrap();
-    assert_eq!(legacy_claude.0, "unverified");
-    assert_eq!(legacy_claude.1, "historical-L02");
-    assert_eq!(legacy_claude.3, "2026-01-04T00:00:00Z");
-    assert_eq!(legacy_claude.4, "{\"observation\":\"unchanged\"}");
-    let legacy_claude_gaps: serde_json::Value = serde_json::from_str(&legacy_claude.2).unwrap();
-    assert!(legacy_claude_gaps
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|gap| { gap.as_str() == Some("historical Claude observations") }));
-    assert!(legacy_claude_gaps.as_array().unwrap().iter().any(|gap| {
-        gap.as_str().is_some_and(|value| {
-            value.contains(
-            "use Prepare exact runtime verification for this exact profile before launch or resume",
-        )
-        })
-    }));
     let bootstrap_capability_key = providers::capability_key(&bootstrap_launch.config).unwrap();
     assert_eq!(
         bootstrap
@@ -53573,23 +53560,12 @@ args = ["--unicode"]
             .unwrap(),
         "unverified"
     );
-    let projected = workflow::state(&migrated).unwrap();
+    let projected = workflow::state(&bootstrap.store).unwrap();
     assert_eq!(projected.schema, 8);
-    assert_eq!(projected.production_role_restrictions.len(), 1);
     assert_eq!(
-        projected.production_role_restrictions[0],
-        serde_json::json!({
-            "provider":"codex",
-            "role":"implementer",
-            "status":"unverified",
-            "reason":providers::codex::IMPLEMENTER_NATIVE_POLICY_REASON,
-        })
+        projected.production_role_restrictions,
+        prevalidation.production_role_restrictions
     );
-    assert!(projected.capabilities.iter().any(|capability| {
-        capability["provider"] == "codex"
-            && capability["role"] == "plan_reviewer"
-            && capability["status"] == "unverified"
-    }));
     assert!(projected.capabilities.iter().any(|capability| {
         capability["provider"] == "codex"
             && capability["role"] == "implementer"
@@ -53788,7 +53764,8 @@ fn mb14_stale_exit_cannot_mutate_reserved_or_running_replacement_generation() {
 }
 
 /// Tables read directly or through helper decisions by `workflow::state`.
-const STATE_PROJECTED_TABLES: [&str; 99] = [
+const STATE_PROJECTED_TABLES: [&str; 100] = [
+    "task_access_grants",
     "recipe_schedule_authorizations",
     "single_agent_admission_challenges",
     "single_agent_review_budgets",
@@ -53890,13 +53867,22 @@ const STATE_PROJECTED_TABLES: [&str; 99] = [
     "workspaces",
 ];
 
-const STATE_UNPROJECTED_TABLES: [&str; 12] = [
+const STATE_UNPROJECTED_TABLES: [&str; 20] = [
     "check_processes",
     "cmux_attachment_routes",
     "cmux_task_workspaces",
     "config_revisions",
     "final_repair_rechecks",
     "import_records",
+    // Memory changes reach the shared cursor through project_memory.
+    "lesson_evidence",
+    "lesson_proofs",
+    "lesson_proposals",
+    "lesson_receipts",
+    "lesson_selections",
+    "lesson_suppressions",
+    "lesson_withdrawals",
+    "memory_operations",
     "operation_receipts",
     "reviews",
     "trip_apply_journal",
@@ -53908,8 +53894,8 @@ const STATE_UNPROJECTED_TABLES: [&str; 12] = [
 ];
 
 // Conversation inspect has its own event-sequence cursor, separate from
-// workflow::state. Schema 44 also advances the shared revision for the explicit
-// mutations below; its update triggers include value-identical writes.
+// workflow::state. The shared revision also advances for the mutations
+// below, including value-identical updates.
 const CONVERSATION_CURSOR_TABLES: [(&str, bool, bool, bool); 9] = [
     ("task_conversation_sources", true, false, false),
     ("conversation_runtime", false, false, false),
@@ -53950,6 +53936,7 @@ const KNOWLEDGE_CURSOR_TABLES: [(&str, &str, bool, bool); 7] = [
 fn state_untracked_columns(table: &str) -> &'static [&'static str] {
     match table {
         "input_leases" => &["expires_at", "updated_at"],
+        "project_memory" => &["project_id"],
         "session_processes" => &["last_seen_at"],
         "sessions" => &["transcript_last_sequence", "updated_at"],
         // Non-null content is hidden; nullness also contributes to `unsubmitted`.
@@ -53983,10 +53970,10 @@ fn state_revision_triggers_cover_exactly_the_projection_tables() {
     let mut classified = STATE_PROJECTED_TABLES
         .iter()
         .chain(STATE_UNPROJECTED_TABLES.iter())
-        .chain(["state_revision"].iter())
+        .chain(["state_revision", "project_memory"].iter())
         .chain(CONVERSATION_CURSOR_TABLES.iter().map(|(table, ..)| table))
         .chain(KNOWLEDGE_CURSOR_TABLES.iter().map(|(table, ..)| table))
-        // Stop-target cursor and immutable identity have causal schema_49 module coverage.
+        // The schedule tests exercise stop-target cursors and immutable identity.
         // The immutable project ledger has its own per-project sequence cursor.
         .chain(["recipe_schedule_stop_targets", "project_ledger"].iter())
         .map(|table| table.to_string())
@@ -54016,18 +54003,26 @@ fn state_revision_triggers_cover_exactly_the_projection_tables() {
             DROP TRIGGER task_conversation_source_immutable_update; DROP TRIGGER task_conversation_source_immutable_delete;")
         .unwrap();
     // Knowledge immutability has causal module coverage; isolate cursor effects here.
+    connection
+        .execute_batch(
+            "DROP TRIGGER lesson_proposal_immutable; DROP TRIGGER lesson_evidence_immutable;
+            DROP TRIGGER lesson_selection_immutable; DROP TRIGGER lesson_proof_immutable;
+            DROP TRIGGER lesson_proof_retained;",
+        )
+        .unwrap();
     connection.execute_batch("DROP TRIGGER knowledge_entry_identity_update; DROP TRIGGER knowledge_revision_immutable_update; DROP TRIGGER knowledge_revision_immutable_delete; DROP TRIGGER knowledge_event_immutable_update; DROP TRIGGER knowledge_event_immutable_delete; DROP TRIGGER knowledge_observation_immutable_update; DROP TRIGGER knowledge_observation_immutable_delete; DROP TRIGGER knowledge_receipt_immutable_update; DROP TRIGGER knowledge_receipt_immutable_delete; DROP TRIGGER knowledge_manifest_immutable_update; DROP TRIGGER knowledge_manifest_immutable_delete; DROP TRIGGER knowledge_manifest_item_immutable_update; DROP TRIGGER knowledge_manifest_item_immutable_delete; ").unwrap();
-    for declaration in include_str!("../migrations/049_recipe_writer_schedules.sql")
-        .split("CREATE TRIGGER ")
-        .skip(1)
-    {
-        let name = declaration.split_whitespace().next().unwrap();
-        if !name.starts_with("state_revision_") {
-            connection
-                .execute_batch(&format!("DROP TRIGGER {name};"))
-                .unwrap();
-        }
-    }
+    // Drop schedule guards only on the disposable database used for cursor checks.
+    let schedule_guards: String = connection
+        .query_row(
+            "SELECT group_concat(printf('DROP TRIGGER \"%w\";',name), ' ')
+             FROM sqlite_schema WHERE type='trigger' AND
+             (name GLOB 'schedule_*' OR name GLOB 'sessions_schedule_*'
+              OR name GLOB 'resume_schedule_*' OR name='single_agent_repair_receipts_immutable_delete')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    connection.execute_batch(&schedule_guards).unwrap();
     // Scope columns are immutable; the cursor tracks their allowed lifecycle changes.
     let authorization_scope_columns = [
         "id",
@@ -54047,6 +54042,7 @@ fn state_revision_triggers_cover_exactly_the_projection_tables() {
     for table in STATE_PROJECTED_TABLES
         .iter()
         .chain(STATE_UNPROJECTED_TABLES.iter())
+        .chain(["project_memory"].iter())
         .chain(CONVERSATION_CURSOR_TABLES.iter().map(|(table, ..)| table))
         .chain(KNOWLEDGE_CURSOR_TABLES.iter().map(|(table, ..)| table))
     {
@@ -54066,7 +54062,10 @@ fn state_revision_triggers_cover_exactly_the_projection_tables() {
                     .find(|(name, ..)| name == table)
                     .map(|(_, _, update, delete)| (true, *update, *delete))
             })
-            .unwrap_or((projected, projected, projected));
+            .unwrap_or(match *table {
+                "project_memory" => (true, true, false),
+                _ => (projected, projected, projected),
+            });
         let columns = connection
             .prepare(&format!("PRAGMA table_info({table})"))
             .unwrap()
@@ -54315,142 +54314,6 @@ fn state_revision_ignores_liveness_progress_but_tracks_identity_and_revocation()
            VALUES('unprojected-check',1,'start',1,1,'2026-01-01T00:00:00Z');",
     );
     fixture.assert_scalar("SELECT revision FROM state_revision", before_unprojected);
-}
-
-#[test]
-fn state_revision_migration_registers_schema_29_and_readonly_open_refuses_schema_28() {
-    let fixture = Fixture::fresh("state-revision-migration");
-    let connection = fixture.connection();
-    let triggers = connection
-        .prepare(
-            "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'state_revision_%'",
-        )
-        .unwrap()
-        .query_map([], |row| row.get::<_, String>(0))
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    let mut expected_triggers = STATE_PROJECTED_TABLES
-        .iter()
-        .flat_map(|table| {
-            let table = match *table {
-                "codex_usage_observations" => "codex_usage",
-                "workflow_execution_boundaries" => "execution_boundary",
-                "workflow_execution_boundary_conflicts" => "execution_boundary_conflict",
-                table => table,
-            };
-            ["insert", "update", "delete"].map(|event| format!("state_revision_{table}_{event}"))
-        })
-        .collect::<Vec<_>>();
-    expected_triggers.extend([
-        "state_revision_recipe_schedule_stop_targets_insert".to_owned(),
-        "state_revision_recipe_schedule_stop_targets_update".to_owned(),
-    ]);
-    for (table, insert, update, delete) in CONVERSATION_CURSOR_TABLES {
-        for (event, advances) in [("insert", insert), ("update", update), ("delete", delete)] {
-            if advances {
-                expected_triggers.push(format!("state_revision_{table}_{event}"));
-            }
-        }
-    }
-    for (_, stem, update, delete) in KNOWLEDGE_CURSOR_TABLES {
-        expected_triggers.push(format!("state_revision_{stem}_insert"));
-        if update {
-            expected_triggers.push(format!("state_revision_{stem}_update"));
-        }
-        if delete {
-            expected_triggers.push(format!("state_revision_{stem}_delete"));
-        }
-    }
-    expected_triggers.sort();
-    let mut actual_triggers = triggers.clone();
-    actual_triggers.sort();
-    assert_eq!(actual_triggers, expected_triggers);
-    restore_schema_47_schedule_storage(&fixture);
-    for trigger in &triggers {
-        connection
-            .execute_batch(&format!("DROP TRIGGER IF EXISTS {trigger}"))
-            .unwrap();
-    }
-    connection
-        .execute_batch(&format!(
-            "{DROP_AFTER_SCHEMA_32}
-         DROP TABLE final_repair_rechecks;
-         DROP TABLE recipe_schedule_fires;
-         DROP TABLE task_recipe_bindings;
-         DROP TABLE recipe_schedules;
-         DROP TABLE task_recipe_revisions;
-         DROP TABLE task_recipes;
-         DROP TABLE project_profile_set_revisions;
-         DROP TABLE project_profile_sets;"
-        ))
-        .unwrap();
-    connection
-        .execute_batch(
-            "DROP TRIGGER IF EXISTS state_revision_guidance_messages_update;
-             DROP TRIGGER IF EXISTS state_revision_tasks_update;
-             DROP TABLE state_revision;
-             PRAGMA user_version=28;
-             INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
-               VALUES('v28','v28','/tmp/state-revision-v28','state-revision-v28','base','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');",
-        )
-        .unwrap();
-    let Err(refusal) = Store::open_current_readonly(&fixture.database) else {
-        panic!("read-only open accepted schema 28");
-    };
-    assert!(refusal
-        .to_string()
-        .contains("unsupported database schema version 28"));
-
-    let migrated = Store::open(&fixture.database).unwrap();
-    fixture.assert_scalar("PRAGMA user_version", 57_i64);
-    let migrated_triggers = connection
-        .prepare(
-            "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'state_revision_%' ORDER BY name",
-        )
-        .unwrap()
-        .query_map([], |row| row.get::<_, String>(0))
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    assert_eq!(migrated_triggers, expected_triggers);
-    let state = workflow::state(&migrated).unwrap();
-    assert_eq!(state.revision, "0");
-    assert!(state.projects.iter().any(|project| project.id == "v28"));
-    fixture.execute(
-        "UPDATE projects SET display_name='renamed' WHERE id='v28'",
-        [],
-    );
-    assert_eq!(workflow::state(&migrated).unwrap().revision, "1");
-}
-
-#[test]
-fn recipe_migration_upgrades_genuine_schema_29_and_readonly_refuses_it() {
-    let fixture = Fixture::fresh("m9-schema-29");
-    restore_schema_47_schedule_storage(&fixture);
-    fixture
-        .connection()
-        .execute_batch(&format!(
-            "{DROP_AFTER_SCHEMA_32}
-         DROP TABLE final_repair_rechecks;
-         DROP TABLE recipe_schedule_fires;
-         DROP TABLE task_recipe_bindings;
-         DROP TABLE recipe_schedules;
-         DROP TABLE task_recipe_revisions;
-         DROP TABLE task_recipes;
-         DROP TABLE project_profile_set_revisions;
-         DROP TABLE project_profile_sets;
-         PRAGMA user_version=29;"
-        ))
-        .unwrap();
-    assert!(Store::open_current_readonly(&fixture.database).is_err());
-    let upgraded = Store::open(&fixture.database).unwrap();
-    fixture.assert_scalar("PRAGMA user_version", 57_i64);
-    assert_eq!(workflow::state(&upgraded).unwrap().schema, 8);
-    fixture.assert_scalar::<i64>(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='recipe_schedule_fires'",
-        1,
-    );
 }
 
 #[test]
@@ -57861,6 +57724,156 @@ fn a_delayed_session_start_does_not_strand_a_balanced_current_manager_turn() {
         drop(app);
         let _ = std::fs::remove_dir_all(paths.socket_dir);
     }
+}
+
+#[test]
+fn claude_idle_handoff_waits_for_the_manager_to_exit_before_review() {
+    let fixture = Fixture::new("claude-idle-handoff").with_synthetic_claude();
+    let project = add_project_with_provider(
+        &fixture,
+        fixture.repository("repo"),
+        "handoff",
+        Provider::Claude,
+    );
+    create_task_with_roles(
+        &fixture,
+        &project,
+        "handoff-task",
+        1,
+        roles_for(Provider::Claude),
+    );
+    let plan = claim(&fixture, fixture.root.join("artifacts"));
+    authorize_ordinary_implementation(&fixture, &plan);
+    let mut paths = instance_paths(&fixture);
+    paths.role_socket = fixture.root.join("role.sock");
+    let app = Application::new_with_synthetic_compatibility_for_tests(
+        paths,
+        fixture.store.clone(),
+        std::env::current_exe().unwrap(),
+        test_hooks(&fixture),
+    )
+    .unwrap();
+    let dispatch = app.coordinator_tick().unwrap();
+    let manager = app
+        .synthetic_role_context_for_tests(dispatch["session_id"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(manager.provider, Provider::Claude);
+    let (_, candidate) = snapshot::capture(
+        &workspace::inspect(&plan.repository_path).unwrap(),
+        &plan.workspace_path,
+        &fixture.root.join("candidate"),
+    )
+    .unwrap();
+    fixture.execute(
+        "UPDATE attempts SET phase='manager_handoff',candidate_hash=?1,manager_conformance_revision=1 WHERE id=?2",
+        params![candidate, plan.attempt_id],
+    );
+    fixture.execute(
+        "INSERT INTO trip_conformance_receipts(id,attempt_id,revision,candidate_hash,config_hash,
+           acceptance_json,ownership_json,documentation_json,test_policy_json,readability_json,
+           submitted_by_generation_id,created_at)
+         VALUES('conformance',?1,1,?2,'config','[]','{}','{}','{}','{}',?3,'2026-01-01')",
+        params![plan.attempt_id, candidate, manager.role_generation_id],
+    );
+    fixture.execute(
+        "INSERT INTO review_requests(id,attempt_id,review_kind,candidate_hash,prompt_hash,
+           handoff_hash,delivery_state,verdict,created_at,updated_at)
+         VALUES('final',?1,'final',?2,'prompt','handoff','finished','approved','2026-01-01','2026-01-01')",
+        params![plan.attempt_id, candidate],
+    );
+    let native = "1de0400e-430c-432e-9852-25ecfa41726f";
+    for event in ["SessionStart", "UserPromptSubmit"] {
+        record_manager_hook(&fixture, &manager, native, event);
+    }
+    let hook = |event, extra| manager_hook_with(&fixture, &manager, native, event, extra);
+    let report = |operation| {
+        manager_report(
+            &fixture,
+            &manager,
+            operation,
+            "handoff_ready",
+            serde_json::json!({"candidate_hash":candidate,"final_review_request_id":"final"}),
+        )
+    };
+    let stop_turn = || {
+        hook(
+            "Stop",
+            serde_json::json!({"background_tasks":[],"session_crons":[]}),
+        )
+    };
+    let busy_stop = || {
+        hook("PreToolUse", serde_json::json!({"tool_use_id":"pending"}));
+        hook(
+            "Stop",
+            serde_json::json!({"background_tasks":["pending"],"session_crons":[]}),
+        );
+        fixture.assert_scalar::<String>(
+            &format!(
+                "SELECT readiness_state FROM sessions WHERE id='{}'",
+                manager.session_id
+            ),
+            "busy_unresolved_hook_work".into(),
+        );
+    };
+    let assert_waiting = || {
+        let pending = app.coordinator_tick().unwrap();
+        assert_eq!(
+            pending["for"], "manager_safe_completion_boundary",
+            "{pending}"
+        );
+    };
+
+    // A question in Watch can start another turn before keyboard handback.
+    // The earlier handoff must not close that turn when it goes idle.
+    report("first-handoff");
+    stop_turn();
+    hook("UserPromptSubmit", serde_json::json!({}));
+    busy_stop();
+    assert_waiting();
+    stop_turn();
+    assert_waiting();
+
+    hook("UserPromptSubmit", serde_json::json!({}));
+    report("handoff");
+    busy_stop();
+    assert_waiting();
+    fixture.assert_scalar::<i64>(
+        "SELECT COUNT(*) FROM audit_events WHERE event_code='manager.service_stop.claimed'",
+        0,
+    );
+    stop_turn();
+    hook("SubagentStop", serde_json::json!({}));
+    hook(
+        "Notification",
+        serde_json::json!({"notification_type":"idle_prompt"}),
+    );
+    let stop = app.coordinator_tick().unwrap();
+    assert_eq!(stop["action"], "manager_service_stop_requested", "{stop}");
+    assert_eq!(stop["session_id"], manager.session_id);
+    fixture.assert_scalar::<i64>(
+        &format!(
+            "SELECT revoked_at IS NOT NULL FROM role_credentials WHERE id='{}'",
+            manager.credential_id
+        ),
+        1,
+    );
+    assert_eq!(
+        app.coordinator_tick().unwrap()["for"],
+        "manager_service_stop_quiescence"
+    );
+    fixture.assert_scalar::<i64>(
+        "SELECT COUNT(*) FROM audit_events WHERE event_code='manager.service_stop.claimed'",
+        1,
+    );
+    fixture.assert_scalar::<i64>(
+        "SELECT consumed_at IS NULL FROM role_results WHERE operation_id='handoff'",
+        1,
+    );
+    finish_synthetic_role(&fixture, &manager);
+    assert_eq!(
+        app.coordinator_tick().unwrap()["action"],
+        "human_review_ready"
+    );
 }
 
 #[test]
@@ -63211,31 +63224,6 @@ fn final_repair_recheck_reviewer_exit_without_result_closes_through_the_coordina
     let _ = std::fs::remove_dir_all(paths.socket_dir);
 }
 
-#[test]
-fn final_repair_recheck_migration_keeps_the_historical_sixth_ordinary_review() {
-    let fixture = final_repair_recheck_fixture("final-repair-recheck-migration");
-    fixture.assert_scalar("PRAGMA user_version", 57_i64);
-    let ledger = fixture.scalar::<String>(FINAL_REPAIR_LEDGER);
-    restore_schema_47_schedule_storage(&fixture);
-    fixture.execute_batch(&format!(
-        "{DROP_AFTER_SCHEMA_32} DROP TABLE final_repair_rechecks; PRAGMA user_version=30;"
-    ));
-    restore_schema_30_recipe_tables(&fixture);
-    assert!(Store::open_current_readonly(&fixture.database).is_err());
-    let upgraded = Store::open(&fixture.database).unwrap();
-    fixture.assert_scalar("PRAGMA user_version", 57_i64);
-    fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM final_repair_rechecks", 0);
-    assert_eq!(fixture.scalar::<String>(FINAL_REPAIR_LEDGER), ledger);
-    fixture.assert_scalar::<String>(FINAL_REPAIR_CODE_BUDGET, "6:6".into());
-    authorize_final_repair_recheck(
-        &upgraded,
-        &instance_paths(&fixture),
-        "recover",
-        serde_json::json!({}),
-    )
-    .unwrap();
-}
-
 const STALE_GUIDANCE_BODY: &str = "Implementation candidate is frozen. Propose phase code_review.";
 
 /// A held attempt whose exited manager session left one guidance message
@@ -63999,289 +63987,8 @@ fn stale_restart_candidate_cancellation_refuses_live_sessions_and_pending_admiss
     assert_eq!(settled.state, "restart_candidate_cancelled");
 }
 
-const MIGRATION_031_SQL: &str = include_str!("../migrations/031_final_repair_recheck.sql");
-
-fn drop_schema_52_objects(connection: &Connection) {
-    connection
-        .execute_batch(include_str!("fixtures/restore_schema_56.sql"))
-        .unwrap();
-    connection
-        .execute_batch(include_str!("fixtures/restore_schema_55.sql"))
-        .unwrap();
-    connection
-        .execute_batch(include_str!("fixtures/restore_schema_54.sql"))
-        .unwrap();
-    connection
-        .execute_batch(
-            "DROP TRIGGER ledger_assessment; DROP TRIGGER ledger_check;
-         DROP TRIGGER ledger_decision; DROP TRIGGER ledger_knowledge;
-         DROP TABLE project_ledger;",
-        )
-        .unwrap();
-    for line in include_str!("../migrations/052_audit_indexes_and_triggers.sql").lines() {
-        let declaration = line
-            .strip_prefix("CREATE INDEX IF NOT EXISTS ")
-            .map(|rest| ("INDEX", rest))
-            .or_else(|| {
-                line.strip_prefix("CREATE TRIGGER ")
-                    .map(|rest| ("TRIGGER", rest))
-            });
-        if let Some((kind, declaration)) = declaration {
-            let name = declaration.split_whitespace().next().unwrap();
-            connection
-                .execute_batch(&format!("DROP {kind} IF EXISTS {name};"))
-                .unwrap();
-        }
-    }
-}
-
-fn restore_schema_47_schedule_storage(fixture: &Fixture) {
-    let connection = fixture.connection();
-    connection
-        .execute_batch("PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE;")
-        .unwrap();
-    drop_schema_52_objects(&connection);
-    for declaration in include_str!("../migrations/049_recipe_writer_schedules.sql")
-        .split("CREATE TRIGGER ")
-        .skip(1)
-    {
-        let name = declaration.split_whitespace().next().unwrap();
-        connection
-            .execute_batch(&format!("DROP TRIGGER IF EXISTS {name};"))
-            .unwrap();
-    }
-    connection
-        .execute_batch(
-            "DROP TABLE trip_integration_dispatch;
-             DROP TABLE recipe_schedule_stop_targets;",
-        )
-        .unwrap();
-    for table in ["sessions", "resume_invocations"] {
-        connection
-            .execute_batch(&format!(
-                "DROP INDEX IF EXISTS {table}_schedule_occurrence;
-             ALTER TABLE {table} DROP COLUMN schedule_occurrence_id;
-             ALTER TABLE {table} DROP COLUMN schedule_authorization_id;"
-            ))
-            .unwrap();
-    }
-    let historical = include_str!("../migrations/030_recipes.sql");
-    for (table, columns) in [
-        ("recipe_schedule_fires", "schedule_id,scheduled_for_utc,recipe_revision_id,outcome,task_id,reason,missed_first_utc,missed_last_utc,missed_count,created_at"),
-        ("recipe_schedules", "id,project_id,name,recipe_revision_id,cadence,anchor_utc,next_fire_utc,paused,version,archived_at,created_at,updated_at"),
-    ] {
-        let declaration = historical.split_once(&format!("CREATE TABLE {table} (")).unwrap().1
-            .split_once("\n);").unwrap().0;
-        connection.execute_batch(&format!(
-            "CREATE TEMP TABLE schedule_schema_47_rows AS SELECT {columns} FROM {table};
-             DROP TABLE {table}; CREATE TABLE {table} ({declaration}\n);
-             INSERT INTO {table} ({columns}) SELECT {columns} FROM schedule_schema_47_rows;
-             DROP TABLE schedule_schema_47_rows;"
-        )).unwrap();
-    }
-    connection
-        .execute_batch("DROP TABLE recipe_schedule_authorizations;")
-        .unwrap();
-    for (source, table, events) in [
-        (
-            historical,
-            "recipe_schedules",
-            &["insert", "update", "delete"][..],
-        ),
-        (
-            historical,
-            "recipe_schedule_fires",
-            &["insert", "update", "delete"][..],
-        ),
-        (
-            include_str!("../migrations/044_agent_conversations.sql"),
-            "sessions",
-            &["update"][..],
-        ),
-        (
-            include_str!("../migrations/029_state_revision.sql"),
-            "resume_invocations",
-            &["update"][..],
-        ),
-    ] {
-        for event in events {
-            let name = format!("CREATE TRIGGER state_revision_{table}_{event}");
-            let body = source
-                .split_once(&name)
-                .unwrap()
-                .1
-                .split_once("END;")
-                .unwrap()
-                .0;
-            connection
-                .execute_batch(&format!("{name}{body}END;"))
-                .unwrap();
-        }
-    }
-    connection
-        .execute_batch("PRAGMA user_version=47; COMMIT; PRAGMA foreign_keys=ON;")
-        .unwrap();
-}
-
-/// Drops post-32 tables and undoes the sessions owner rebuilds (including the
-/// conversation column, its index and cursor triggers). Callers retaining
-/// recipes also restore their schema-30 shape before upgrading through 049.
-const DROP_AFTER_SCHEMA_32: &str = "PRAGMA foreign_keys=OFF;
-     DROP TRIGGER IF EXISTS state_revision_tasks_update;
-     ALTER TABLE tasks DROP COLUMN knowledge_selection_json;
-     ALTER TABLE tasks DROP COLUMN knowledge_preparation_json;
-     CREATE TRIGGER state_revision_tasks_update AFTER UPDATE ON tasks
-WHEN OLD.id IS NOT NEW.id OR OLD.project_id IS NOT NEW.project_id OR OLD.title IS NOT NEW.title
-  OR OLD.description IS NOT NEW.description
-  OR OLD.acceptance_criteria_json IS NOT NEW.acceptance_criteria_json
-  OR OLD.priority IS NOT NEW.priority OR OLD.manual_order IS NOT NEW.manual_order
-  OR OLD.lifecycle IS NOT NEW.lifecycle OR OLD.attention IS NOT NEW.attention
-  OR OLD.version IS NOT NEW.version OR OLD.archived_at IS NOT NEW.archived_at
-  OR OLD.created_at IS NOT NEW.created_at OR OLD.updated_at IS NOT NEW.updated_at
-  OR OLD.role_overrides_json IS NOT NEW.role_overrides_json OR OLD.ready_at IS NOT NEW.ready_at
-  OR OLD.legacy_json IS NOT NEW.legacy_json
-BEGIN UPDATE state_revision SET revision = revision + 1; END;
-     DROP TABLE knowledge_manifest_items;
-     DROP TABLE knowledge_manifests;
-     DROP TABLE knowledge_operation_receipts;
-     DROP TABLE knowledge_observations;
-     DROP TABLE knowledge_events;
-     DROP TABLE knowledge_revisions;
-     DROP TABLE knowledge_entries;
-     DROP TABLE workflow_execution_boundary_conflicts;
-     DROP TABLE workflow_execution_boundaries;
-     DROP TRIGGER task_conversation_source_task_delete;
-     DROP TABLE task_conversation_sources;
-     DROP TRIGGER claims_conversation_admission;
-     DROP TRIGGER claims_conversation_readmission;
-     DROP TABLE conversation_events;
-     DROP TABLE conversation_requests;
-     DROP TABLE conversation_operations;
-     DROP TABLE conversation_reservations;
-     DROP TABLE conversations;
-     DROP TABLE conversation_admissions;
-     DROP TABLE conversation_profiles;
-     DROP TABLE conversation_runtime;
-     DROP TABLE single_agent_repair_receipts;
-     DROP TABLE single_agent_review_results;
-     DROP TABLE single_agent_review_deliveries;
-     DROP TABLE single_agent_review_budgets;
-     DROP TABLE single_agent_admission_challenges;
-     DROP TABLE task_comments;
-     DROP TRIGGER IF EXISTS state_revision_guidance_messages_update;
-     ALTER TABLE guidance_messages DROP COLUMN message_revision;
-     CREATE TRIGGER state_revision_guidance_messages_update AFTER UPDATE ON guidance_messages
-     WHEN OLD.id IS NOT NEW.id OR OLD.attempt_id IS NOT NEW.attempt_id
-       OR OLD.role_generation_id IS NOT NEW.role_generation_id OR OLD.body IS NOT NEW.body
-       OR OLD.state IS NOT NEW.state OR OLD.reason IS NOT NEW.reason
-       OR OLD.created_at IS NOT NEW.created_at OR OLD.acknowledged_at IS NOT NEW.acknowledged_at
-       OR OLD.written_at IS NOT NEW.written_at OR OLD.submitted_at IS NOT NEW.submitted_at
-       OR OLD.delivery_session_id IS NOT NEW.delivery_session_id
-       OR OLD.delivery_transcript_epoch IS NOT NEW.delivery_transcript_epoch
-       OR OLD.delivery_resume_invocation_id IS NOT NEW.delivery_resume_invocation_id
-     BEGIN UPDATE state_revision SET revision=revision+1; END;
-     DROP TABLE history_pane_views;
-     DROP TABLE workflow_result_acceptances; DROP TABLE workflow_result_bindings;
-     DROP TABLE workflow_check_authorizations; DROP TABLE workflow_check_selections;
-     DROP TABLE execution_bindings; DROP TABLE workflow_run_profiles;
-     DROP TABLE workflow_run_bindings; DROP TABLE task_workflow_selections;
-     DROP TABLE project_workflow_defaults; DROP TABLE profile_admissions;
-     DROP TABLE agent_profile_revisions; DROP TABLE agent_profiles;
-     DROP TABLE execution_verification_checks; DROP TABLE execution_config_revisions;
-     DROP TABLE workflow_definitions;
-     CREATE TABLE sessions_schema_38 (
-         id TEXT PRIMARY KEY, role_generation_id TEXT NOT NULL REFERENCES role_generations(id),
-         provider TEXT NOT NULL, validation_cell TEXT, status TEXT NOT NULL,
-         launch_config_json TEXT NOT NULL, executable_version TEXT NOT NULL,
-         native_session_id TEXT, native_identity_source TEXT, process_identity_json TEXT,
-         transcript_epoch TEXT NOT NULL, transcript_last_sequence INTEGER NOT NULL DEFAULT 0,
-         capture_state TEXT NOT NULL DEFAULT 'capturing', capture_error TEXT,
-         hook_trust_state TEXT NOT NULL DEFAULT 'pending_observation', exit_json TEXT,
-         created_at TEXT NOT NULL, updated_at TEXT NOT NULL, native_identity_verified_at TEXT,
-         readiness_state TEXT NOT NULL DEFAULT 'unknown', invocation_input_json TEXT,
-         workflow_version TEXT NOT NULL DEFAULT 'trip-v1', workflow_hash TEXT NOT NULL DEFAULT '',
-         prompt_hash TEXT NOT NULL DEFAULT '', launch_state TEXT NOT NULL DEFAULT 'reserved',
-         launch_error TEXT, resume_count INTEGER NOT NULL DEFAULT 0, capability_key TEXT,
-         capability_identity_json TEXT, recovery_root_pid INTEGER, recovery_process_group_id INTEGER,
-         desired_running INTEGER NOT NULL DEFAULT 0, launch_boot_identity TEXT,
-         recovery_anchor_json TEXT, initial_hook_event_boundary_rowid INTEGER NOT NULL DEFAULT 0,
-         lane_id TEXT NOT NULL DEFAULT 'default', setup_permit_id TEXT, interrupt_requested_at TEXT);
-     INSERT INTO sessions_schema_38 SELECT id,role_generation_id,provider,validation_cell,status,
-         launch_config_json,executable_version,native_session_id,native_identity_source,
-         process_identity_json,transcript_epoch,transcript_last_sequence,capture_state,capture_error,
-         hook_trust_state,exit_json,created_at,updated_at,native_identity_verified_at,readiness_state,
-         invocation_input_json,workflow_version,workflow_hash,prompt_hash,launch_state,launch_error,
-         resume_count,capability_key,capability_identity_json,recovery_root_pid,
-         recovery_process_group_id,desired_running,launch_boot_identity,recovery_anchor_json,
-         initial_hook_event_boundary_rowid,lane_id,setup_permit_id,interrupt_requested_at
-       FROM sessions;
-     DROP TABLE sessions;
-     DROP TABLE provider_observations; DROP TABLE provider_validation_invocations;
-     DROP TABLE provider_validation_batches;
-     ALTER TABLE sessions_schema_38 RENAME TO sessions;
-     PRAGMA foreign_keys=ON;
-     DROP TABLE codex_usage_observations;
-     DROP TABLE attention_observations; DROP INDEX role_results_session_generation;
-     DROP TABLE provider_failure_holds;
-     DROP TRIGGER guidance_submitted_form_paired;
-     DROP TRIGGER guidance_submitted_form_once;
-     ALTER TABLE guidance_messages DROP COLUMN submitted_digest;
-     ALTER TABLE guidance_messages DROP COLUMN submitted_text;
-     DROP TABLE permission_native_resolutions;
-     DROP TABLE permission_request_hooks; DROP TABLE role_result_supersessions;";
-
-fn restore_schema_30_recipe_tables(fixture: &Fixture) {
-    let historical = Connection::open_in_memory().unwrap();
-    historical
-        .execute_batch(include_str!("../migrations/030_recipes.sql"))
-        .unwrap();
-    let connection = fixture.connection();
-    connection
-        .execute_batch("PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE;")
-        .unwrap();
-    for table in ["task_recipe_revisions", "task_recipe_bindings"] {
-        let columns = historical
-            .prepare(&format!("SELECT * FROM {table}"))
-            .unwrap()
-            .column_names()
-            .join(",");
-        let definition: String = historical
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type='table' AND name=?1",
-                [table],
-                |row| row.get(0),
-            )
-            .unwrap();
-        // Copy only historical columns without renaming the referenced tables.
-        // Restore rows before triggers so fixture setup does not move the cursor.
-        connection
-            .execute_batch(&format!(
-                "CREATE TEMP TABLE recipe_schema_30_rows AS SELECT {columns} FROM {table};
-                 DROP TABLE {table};
-                 {definition};
-                 INSERT INTO {table} ({columns}) SELECT {columns} FROM recipe_schema_30_rows;
-                 DROP TABLE recipe_schema_30_rows;"
-            ))
-            .unwrap();
-        let mut triggers = historical
-            .prepare(
-                "SELECT sql FROM sqlite_master WHERE type='trigger' AND tbl_name=?1 ORDER BY name",
-            )
-            .unwrap();
-        for trigger in triggers
-            .query_map([table], |row| row.get::<_, String>(0))
-            .unwrap()
-        {
-            connection.execute_batch(&trigger.unwrap()).unwrap();
-        }
-    }
-    connection
-        .execute_batch("COMMIT; PRAGMA foreign_keys=ON;")
-        .unwrap();
-}
-
-/// Every column a schema-31 receipt has, quoted so that NULLs compare exactly.
-const SCHEMA_31_RECEIPT_ROWS: &str = "SELECT group_concat(
+/// Compare final repair receipts exactly, including NULLs.
+const FINAL_REPAIR_RECEIPT_ROWS: &str = "SELECT group_concat(
     quote(attempt_id)||quote(task_id)||quote(operation_id)||quote(request_hash)
     ||quote(authorized_task_version)||quote(plan_hash)||quote(configuration_hash)
     ||quote(approved_code_request_id)||quote(prior_candidate_hash)||quote(final_request_id)
@@ -64292,267 +63999,6 @@ const SCHEMA_31_RECEIPT_ROWS: &str = "SELECT group_concat(
     ||quote(review_request_id)||quote(spent_at)||quote(verdict)||quote(closed_reason)
     ||quote(created_at)||quote(updated_at),';')
     FROM (SELECT * FROM final_repair_rechecks ORDER BY attempt_id)";
-
-/// The historical final-repair fixture reshaped to the applied schema 31, with
-/// one receipt in each state. The authorized receipt of `a` has one consumed
-/// authenticated final result; every other receipt has its own attempt.
-fn schema_31_receipt_fixture(name: &str) -> Fixture {
-    let fixture = final_repair_recheck_fixture(name);
-    restore_schema_47_schedule_storage(&fixture);
-    fixture.execute_batch(&format!(
-        "{DROP_AFTER_SCHEMA_32} DROP TABLE final_repair_rechecks; {MIGRATION_031_SQL}
-         PRAGMA user_version=31;"
-    ));
-    restore_schema_30_recipe_tables(&fixture);
-    fixture.execute_batch(
-        r#"INSERT INTO role_results(id,operation_id,session_id,role_generation_id,outcome,summary,evidence_json,metadata_json,created_at,consumed_at)
-             VALUES('final-result','final-report','s-final','g-final','request_changes','repair','[]',
-               '{"review_request_id":"final-changes","review_kind":"final","candidate_hash":"approved-candidate"}',
-               '2026-01-01T00:00:02Z','2026-01-01T00:00:02Z');
-           INSERT INTO final_repair_rechecks(attempt_id,task_id,operation_id,request_hash,authorized_task_version,plan_hash,configuration_hash,
-               approved_code_request_id,prior_candidate_hash,final_request_id,rejected_code_request_id,rejected_code_result_id,
-               reviewer_generation_id,reviewer_session_id,reviewer_settings_revision,reviewer_profile_hash,detail_json,state,created_at,updated_at)
-             VALUES('a','t','op-authorized','h',7,'plan-hash','configuration','approved-code','approved-candidate','final-changes',
-               'sixth-code','sixth-result','g-reviewer','s-reviewer',1,'reviewer-profile','{"state":"authorized"}','authorized',
-               '2026-01-01T00:00:04Z','2026-01-01T00:00:04Z');"#,
-    );
-    for (state, verdict, closed) in [
-        ("reserved", None, None),
-        ("spent", None, None),
-        ("approved", Some("approved"), None),
-        ("closed", Some("needs_rework"), Some("nonapproval")),
-    ] {
-        fixture.execute_batch(&format!(
-            r#"INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
-                 VALUES('a-{state}','t','c','needs_input','base',1,'cancelled','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
-               INSERT INTO review_requests(id,attempt_id,review_kind,candidate_hash,prompt_hash,handoff_hash,delivery_state,verdict,created_at,updated_at)
-                 VALUES('sixth-{state}','a-{state}','code','repaired-{state}','p','h','finished','needs_rework','2026-01-01T00:00:03Z','2026-01-01T00:00:03Z'),
-                       ('recheck-{state}','a-{state}','code','fixed-{state}','p','h','delivered',NULL,'2026-01-02T00:00:00Z','2026-01-02T00:00:00Z');
-               INSERT INTO role_results(id,operation_id,session_id,role_generation_id,outcome,summary,evidence_json,metadata_json,created_at,consumed_at)
-                 VALUES('sixth-result-{state}','sixth-report-{state}','s-reviewer','g-reviewer','needs_rework','x','[]','{{}}',
-                   '2026-01-01T00:00:03Z','2026-01-01T00:00:03Z');
-               INSERT INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,complete,created_at)
-                 VALUES('snapshot-{state}','a-{state}','candidate','base','fixed-{state}','{{}}',1,'2026-01-02T00:00:00Z');"#
-        ));
-        fixture.execute(
-            "INSERT INTO final_repair_rechecks(attempt_id,task_id,operation_id,request_hash,authorized_task_version,plan_hash,configuration_hash,
-                 approved_code_request_id,prior_candidate_hash,final_request_id,rejected_code_request_id,rejected_code_result_id,
-                 reviewer_generation_id,reviewer_session_id,reviewer_settings_revision,reviewer_profile_hash,detail_json,state,
-                 candidate_hash,candidate_snapshot_id,review_request_id,spent_at,verdict,closed_reason,created_at,updated_at)
-             VALUES(?1,'t',?2,'h',7,'plan-hash','configuration','approved-code','approved-candidate','final-changes',?3,?4,
-                 'g-reviewer','s-reviewer',1,'reviewer-profile',?5,?6,?7,?8,?9,?10,?11,?12,
-                 '2026-01-01T00:00:04Z','2026-01-02T00:00:06Z')",
-            params![
-                format!("a-{state}"),
-                format!("op-{state}"),
-                format!("sixth-{state}"),
-                format!("sixth-result-{state}"),
-                format!(r#"{{"state":"{state}"}}"#),
-                state,
-                format!("fixed-{state}"),
-                format!("snapshot-{state}"),
-                format!("recheck-{state}"),
-                (state != "reserved").then_some("2026-01-02T00:00:05Z"),
-                verdict,
-                closed
-            ],
-        );
-    }
-    fixture
-}
-
-#[test]
-fn normal_final_repair_migration_keeps_every_receipt_and_rolls_back_whole() {
-    let fixture = schema_31_receipt_fixture("normal-final-repair-migration");
-    let rows = fixture.scalar::<String>(SCHEMA_31_RECEIPT_ROWS);
-    let ledger = fixture.scalar::<String>(FINAL_REPAIR_LEDGER);
-    let refused = Store::open_current_readonly(&fixture.database)
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(
-        refused.contains("unsupported database schema version 31"),
-        "{refused}"
-    );
-    fixture.assert_scalar("PRAGMA user_version", 31_i64);
-
-    let upgraded = Store::open(&fixture.database).unwrap();
-    fixture.assert_scalar("PRAGMA user_version", 57_i64);
-    assert_eq!(fixture.scalar::<String>(SCHEMA_31_RECEIPT_ROWS), rows);
-    assert_eq!(fixture.scalar::<String>(FINAL_REPAIR_LEDGER), ledger);
-    fixture.assert_scalar::<String>(
-        "SELECT group_concat(attempt_id||':'||provenance_kind||':'||COALESCE(final_result_id,'-'),',')
-         FROM (SELECT * FROM final_repair_rechecks ORDER BY attempt_id)",
-        "a:historical_sixth_review_recovery:final-result,\
-         a-approved:historical_sixth_review_recovery:-,\
-         a-closed:historical_sixth_review_recovery:-,\
-         a-reserved:historical_sixth_review_recovery:-,\
-         a-spent:historical_sixth_review_recovery:-"
-            .into(),
-    );
-    fixture.assert_scalar::<i64>(
-        "SELECT COUNT(*) FROM pragma_foreign_key_check('final_repair_rechecks')",
-        0,
-    );
-    drop(upgraded);
-    assert!(Store::open_current_readonly(&fixture.database).is_ok());
-
-    // The discriminator keeps normal and historical bindings apart.
-    let connection = fixture.connection();
-    let insert = "INSERT INTO final_repair_rechecks(attempt_id,task_id,provenance_kind,operation_id,request_hash,
-            authorized_task_version,plan_hash,approved_code_request_id,prior_candidate_hash,final_request_id,
-            final_result_id,rejected_code_request_id,rejected_code_result_id,reviewer_generation_id,reviewer_session_id,
-            reviewer_settings_revision,reviewer_profile_hash,detail_json,state,candidate_hash,candidate_snapshot_id,
-            review_request_id,spent_at,verdict,closed_reason,created_at,updated_at)
-        VALUES(?1,'t',?2,?1,'h',1,'plan-hash','approved-code','approved-candidate','final-changes',?3,?4,?5,
-            'g-reviewer','s-reviewer',1,'reviewer-profile','{}',?6,?7,?8,?9,?10,?11,?12,
-            '2026-01-03T00:00:00Z','2026-01-03T00:00:00Z')";
-    for (case, provenance, final_result, rejected) in [
-        (
-            "normal with a rejected review",
-            "normal_final_request_changes",
-            Some("unused-final-result"),
-            Some("unused-rejected"),
-        ),
-        (
-            "normal without its final result",
-            "normal_final_request_changes",
-            None,
-            None,
-        ),
-        (
-            "historical without its rejected review",
-            "historical_sixth_review_recovery",
-            None,
-            None,
-        ),
-        (
-            "unknown provenance",
-            "manual_repair",
-            Some("unused-final-result"),
-            None,
-        ),
-    ] {
-        let error = connection
-            .execute(
-                insert,
-                params![
-                    "check-attempt",
-                    provenance,
-                    final_result,
-                    rejected,
-                    rejected,
-                    "authorized",
-                    None::<&str>,
-                    None::<&str>,
-                    None::<&str>,
-                    None::<&str>,
-                    None::<&str>,
-                    None::<&str>
-                ],
-            )
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("CHECK constraint failed"), "{case}: {error}");
-    }
-    for (state, spent, verdict, closed) in [
-        ("authorized", None, None, None),
-        ("reserved", None, None, None),
-        ("spent", Some("2026-01-03T00:00:01Z"), None, None),
-        (
-            "approved",
-            Some("2026-01-03T00:00:01Z"),
-            Some("approved"),
-            None,
-        ),
-        (
-            "closed",
-            Some("2026-01-03T00:00:01Z"),
-            Some("needs_rework"),
-            Some("nonapproval"),
-        ),
-    ] {
-        // Each normal receipt binds its own attempt, final result and, once
-        // reserved, its recheck request and candidate snapshot.
-        connection
-            .execute_batch(&format!(
-                r#"INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
-                     VALUES('normal-{state}','t','c','needs_input','base',1,'cancelled','2026-01-03T00:00:00Z','2026-01-03T00:00:00Z');
-                   INSERT INTO role_results(id,operation_id,session_id,role_generation_id,outcome,summary,evidence_json,metadata_json,created_at,consumed_at)
-                     VALUES('normal-result-{state}','normal-report-{state}','s-final','g-final','request_changes','repair','[]','{{}}',
-                       '2026-01-03T00:00:00Z','2026-01-03T00:00:00Z');"#
-            ))
-            .unwrap();
-        if state != "authorized" {
-            connection
-                .execute_batch(&format!(
-                    r#"INSERT INTO review_requests(id,attempt_id,review_kind,candidate_hash,prompt_hash,handoff_hash,delivery_state,created_at,updated_at)
-                         VALUES('normal-{state}','normal-{state}','code','normal-{state}','p','h','delivered','2026-01-03T00:00:00Z','2026-01-03T00:00:00Z');
-                       INSERT INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,complete,created_at)
-                         VALUES('normal-{state}','normal-{state}','candidate','base','normal-{state}','{{}}',1,'2026-01-03T00:00:00Z');"#
-                ))
-                .unwrap();
-        }
-        let bound = (state != "authorized").then(|| format!("normal-{state}"));
-        connection
-            .execute(
-                insert,
-                params![
-                    format!("normal-{state}"),
-                    "normal_final_request_changes",
-                    format!("normal-result-{state}"),
-                    None::<&str>,
-                    None::<&str>,
-                    state,
-                    bound,
-                    bound,
-                    bound,
-                    spent,
-                    verdict,
-                    closed
-                ],
-            )
-            .unwrap_or_else(|error| panic!("normal {state}: {error}"));
-    }
-
-    // A receipt that breaks a foreign key or a CHECK of the rebuilt table
-    // aborts the whole migration, leaving schema 31 and every row unchanged.
-    for (name, corruption, expected) in [
-        (
-            "normal-final-repair-migration-foreign-key",
-            // Only this setup connection skips enforcement, to plant the invalid
-            // row the migration's enforcing connection must refuse.
-            "PRAGMA foreign_keys=OFF;
-             UPDATE final_repair_rechecks SET reviewer_session_id='missing-session' WHERE attempt_id='a-spent'",
-            "FOREIGN KEY constraint failed",
-        ),
-        (
-            "normal-final-repair-migration-check",
-            "PRAGMA ignore_check_constraints=ON;
-             UPDATE final_repair_rechecks SET verdict=NULL WHERE attempt_id='a-approved'",
-            "CHECK constraint failed",
-        ),
-    ] {
-        let broken = schema_31_receipt_fixture(name);
-        broken.execute_batch(corruption);
-        let rows = broken.scalar::<String>(SCHEMA_31_RECEIPT_ROWS);
-        let schema = broken.scalar::<String>(
-            "SELECT group_concat(name||':'||COALESCE(sql,''), char(10))
-             FROM (SELECT name, sql FROM sqlite_master ORDER BY name)",
-        );
-        let error = format!("{:#}", Store::open(&broken.database).err().unwrap());
-        assert!(error.contains(expected), "{name}: {error}");
-        broken.assert_scalar("PRAGMA user_version", 31_i64);
-        assert_eq!(broken.scalar::<String>(SCHEMA_31_RECEIPT_ROWS), rows);
-        assert_eq!(
-            broken.scalar::<String>(
-                "SELECT group_concat(name||':'||COALESCE(sql,''), char(10))
-                 FROM (SELECT name, sql FROM sqlite_master ORDER BY name)"
-            ),
-            schema
-        );
-    }
-}
 
 /// An attempt at final review of `approved-candidate`, which one ordinary code
 /// review approved, whose delivered final review reported `request_changes`.
@@ -67344,7 +66790,7 @@ fn terminal_replan_continues_after_a_closed_final_repair_recheck() {
     deliver_final_repair_recheck(&fixture, &reviews, &request, Some("needs_rework"));
     final_repair_recheck_verdict(&fixture, "needs_rework");
     let ledger = fixture.scalar::<String>(FINAL_REPAIR_LEDGER);
-    let receipt = fixture.scalar::<String>(SCHEMA_31_RECEIPT_ROWS);
+    let receipt = fixture.scalar::<String>(FINAL_REPAIR_RECEIPT_ROWS);
     let replan = |operation: &str, overrides: serde_json::Value| {
         let mut command = serde_json::json!({
             "kind":"replan_after_terminal_review","operation_id":operation,
@@ -67375,7 +66821,7 @@ fn terminal_replan_continues_after_a_closed_final_repair_recheck() {
         "closed"
     );
     assert_eq!(fixture.scalar::<String>(FINAL_REPAIR_LEDGER), ledger);
-    assert_eq!(fixture.scalar::<String>(SCHEMA_31_RECEIPT_ROWS), receipt);
+    assert_eq!(fixture.scalar::<String>(FINAL_REPAIR_RECEIPT_ROWS), receipt);
     fixture.assert_scalar::<String>(FINAL_REPAIR_CODE_BUDGET, "6:6".into());
     fixture.assert_scalar::<String>(
         &format!(
@@ -72692,4 +72138,400 @@ fn waiting_manager_stop_preserves_its_queued_restart_while_another_attempt_resum
     );
     assert_eq!(waiting["control_id"], "waiting-stop");
     fixture.assert_scalar(queued_a, before);
+}
+
+// Use the installed layout so the preview and scheduler resolve the same workspace.
+fn task_access_fixture(name: &str) -> (Fixture, PathBuf) {
+    let mut fixture = Fixture::new(name);
+    fixture.root = fixture.root.canonicalize().unwrap();
+    fixture.database = instance_paths(&fixture).database;
+    fixture.store = empty_store::open(&fixture.database).unwrap();
+    qualify_synthetic_writer(&mut fixture);
+    let repository = fixture.repository("task-repo");
+    (fixture, repository)
+}
+
+fn task_access_command(fixture: &Fixture, task_id: &str, operation_id: &str) -> HumanCommand {
+    let task = workflow::state(&fixture.store)
+        .unwrap()
+        .tasks
+        .into_iter()
+        .find(|task| task.id == task_id)
+        .unwrap();
+    assert_eq!(
+        task.task_access["state"], "available",
+        "{}",
+        task.task_access
+    );
+    HumanCommand::AuthorizeTaskAccess {
+        operation_id: operation_id.into(),
+        task_id: task.id,
+        expected_version: task.version,
+        scope_hash: task.task_access["scope_hash"].as_str().unwrap().into(),
+    }
+}
+
+#[test]
+fn task_access_starts_only_the_granted_task_with_automatic_start_off() -> anyhow::Result<()> {
+    let (fixture, repository) = task_access_fixture("task-access-queue");
+    let setup = admitted_single_agent_project(&fixture, &repository);
+    fixture.execute("UPDATE projects SET queue_paused=1", []);
+    let (sibling, version) = single_agent_task(&fixture, &setup);
+    make_ready(&fixture, &sibling, version)?;
+    let (withdrawn, _) = single_agent_task(&fixture, &setup);
+    let app = single_agent_application(&fixture);
+    let grant = task_access_command(&fixture, &withdrawn, "withdrawn");
+    let ready = app.execute_human_command(&grant)?;
+    app.execute_human_command(&HumanCommand::RevokeTaskAccess {
+        operation_id: "withdraw".into(),
+        task_id: withdrawn,
+        expected_version: ready.version.unwrap(),
+        grant_id: "withdrawn".into(),
+    })?;
+    app.execute_human_command(&grant)?;
+    assert!(app.scheduler.claim_next()?.is_none());
+
+    let (selected, _) = single_agent_task(&fixture, &setup);
+    let state = workflow::state(&fixture.store)?;
+    let task = state.tasks.iter().find(|task| task.id == selected).unwrap();
+    app.execute_human_command(&task_access_command(&fixture, &selected, "selected"))?;
+    let plan = app.scheduler.claim_next()?.expect("authorized task starts");
+    assert_eq!(plan.task_id, selected);
+    assert_eq!(plan.state, "ready");
+    assert!(!plan.single_step);
+    assert_eq!(
+        task.task_access["folder"],
+        plan.workspace_path.to_str().unwrap()
+    );
+    fixture.assert_scalar("SELECT queue_paused FROM projects", 1_i64);
+    assert!(app.scheduler.claim_next()?.is_none());
+    fixture.assert_scalar(
+        &format!("SELECT lifecycle FROM tasks WHERE id='{sibling}'"),
+        "ready".to_owned(),
+    );
+
+    // Simulate a restart after the reservation and before workspace publication.
+    rewind_workspace_publication(&fixture, &plan, false);
+    fixture.execute(
+        "UPDATE task_access_grants SET state='revoked' WHERE attempt_id=?1",
+        params![plan.attempt_id],
+    );
+    assert_eq!(
+        app.scheduler.reconcile_unknown()?,
+        vec![plan.attempt_id.clone()]
+    );
+    fixture.assert_scalar(
+        &format!("SELECT status FROM attempts WHERE id='{}'", plan.attempt_id),
+        "held".to_owned(),
+    );
+    Ok(())
+}
+
+#[test]
+fn task_access_changed_scope_cannot_fall_back_to_project_automatic_start() -> anyhow::Result<()> {
+    let (fixture, repository) = task_access_fixture("task-access-changed");
+    let setup = admitted_single_agent_project(&fixture, &repository);
+    let (task, _) = single_agent_task(&fixture, &setup);
+    let app = single_agent_application(&fixture);
+    let stale = task_access_command(&fixture, &task, "stale-preview");
+    fixture.execute(
+        "UPDATE tasks SET description='Changed before authorization' WHERE id=?1",
+        params![task],
+    );
+    assert!(app.execute_human_command(&stale).is_err());
+    fixture.assert_scalar("SELECT count(*) FROM task_access_grants", 0_i64);
+    app.execute_human_command(&task_access_command(&fixture, &task, "authorize"))?;
+    fixture.execute(
+        "UPDATE tasks SET description='Changed after authorization' WHERE id=?1",
+        params![task],
+    );
+    assert!(app.scheduler.claim_next()?.is_none());
+    assert!(workflow::state(&fixture.store)?
+        .decisions
+        .iter()
+        .any(|decision| {
+            decision.subject.task_id.as_deref() == Some(task.as_str())
+                && decision.reason_code == "scheduler.task_access_stale"
+                && !decision
+                    .control_policy
+                    .allowed_controls
+                    .iter()
+                    .any(|action| action == "run_next")
+        }));
+    fixture.assert_scalar(
+        &format!("SELECT COUNT(*) FROM attempts WHERE task_id='{task}'"),
+        0_i64,
+    );
+    Ok(())
+}
+
+#[test]
+fn task_access_trip_requires_review_and_rechecks_before_edits() -> anyhow::Result<()> {
+    for revoke in [false, true] {
+        let (fixture, repository) = task_access_fixture("task-access-trip");
+        let fixture = fixture.with_synthetic_claude();
+        let project = add_project(&fixture, repository, "task-access-trip");
+        fixture.execute(
+            "UPDATE projects SET queue_paused=1,settings_json=json_set(settings_json,'$.roles.manager',json(?1)) WHERE id=?2",
+            params![serde_json::to_string(&role_override(Provider::Claude))?,project],
+        );
+        let runtime = capability_runtime_for_paths(&fixture, &instance_paths(&fixture));
+        for provider in [Provider::Claude, Provider::Codex] {
+            seed_supported_capabilities_for_config_with_runtime(
+                &fixture,
+                &role_override(provider),
+                &runtime,
+            );
+        }
+        let app = single_agent_application(&fixture);
+        let task = app
+            .execute_human_command(&HumanCommand::CreateTask {
+                operation_id: "create-trip".into(),
+                project_id: project,
+                title: "Review a focused change".into(),
+                description: "Add a test".into(),
+                acceptance_criteria: vec!["The test covers the change".into()],
+                priority: 1,
+                ready: false,
+                role_overrides: serde_json::Value::Null,
+            })?
+            .entity_id;
+        app.execute_human_command(&task_access_command(&fixture, &task, "trip-access"))?;
+
+        // Keep the actual coordinator, report and review transitions. Only
+        // the CLI process and its exit are synthetic.
+        let tick = |action| tick_until(&fixture, &app, action);
+        let finish = |context: &RoleContext| {
+            let process: String = fixture.scalar(&format!(
+                "SELECT process_identity_json FROM sessions WHERE id='{}'",
+                context.session_id
+            ));
+            exit_session(
+                &fixture,
+                &context.session_id,
+                &context.transcript_epoch,
+                &process,
+            );
+        };
+        let dispatch = tick("manager_dispatched");
+        let manager =
+            app.synthetic_role_context_for_tests(dispatch["session_id"].as_str().unwrap())?;
+        assert_eq!(manager.provider, Provider::Claude);
+        assert_eq!(
+            app.role_context_payload(&manager)?["task"]["task_access"]["mode"],
+            "unattended"
+        );
+        record_manager_hook(&fixture, &manager, &manager.session_id, "SessionStart");
+        let structured = mb10_plan(&fixture, &manager, "task access");
+        manager_report(
+            &fixture,
+            &manager,
+            "plan",
+            "plan_ready",
+            serde_json::json!({"plan":"Add a focused test","structured_plan":structured}),
+        );
+        finish(&manager);
+
+        let review_plan = |verdict: &str, summary: &str| -> anyhow::Result<serde_json::Value> {
+            let review = tick("review_dispatched");
+            assert_eq!(review["kind"], "plan");
+            let reviewer =
+                app.synthetic_role_context_for_tests(review["session_id"].as_str().unwrap())?;
+            assert_eq!(reviewer.provider, Provider::Codex);
+            let hash: String = fixture.scalar(
+                "SELECT candidate_hash FROM review_requests WHERE review_kind='plan' AND delivery_state='delivered'",
+            );
+            fixture.assert_scalar(
+                "SELECT COUNT(*) FROM audit_events WHERE event_code='task_access.decision'",
+                0_i64,
+            );
+            fixture.store.save_role_result(
+                &reviewer,
+                &RoleResultReport {
+                    operation_id: format!("plan-{verdict}"),
+                    outcome: verdict.into(),
+                    summary: summary.into(),
+                    evidence: vec!["Checked the acceptance criteria.".into()],
+                    metadata: serde_json::json!({
+                        "review_request_id":review["request_id"],
+                        "review_kind":"plan",
+                        "candidate_hash":hash,
+                    }),
+                },
+            )?;
+            finish(&reviewer);
+            Ok(tick("review_applied"))
+        };
+        if !revoke {
+            let rejected = review_plan("needs_rework", "Include a failure case.")?;
+            assert_eq!(rejected["phase"], "planning");
+            fixture.assert_scalar(
+                "SELECT json_extract(detail_json,'$.plan_revision_grant_id') FROM audit_events
+                 WHERE event_code='review.result.applied'",
+                "trip-access".to_owned(),
+            );
+            assert_eq!(tick("manager_resumed")["session_id"], manager.session_id);
+            let resumed = app.synthetic_role_context_for_tests(&manager.session_id)?;
+            assert_ne!(resumed.transcript_epoch, manager.transcript_epoch);
+            manager_report(
+                &fixture,
+                &resumed,
+                "repair",
+                "plan_ready",
+                serde_json::json!({
+                    "plan":"Add tests covering success and failure.",
+                    "structured_plan":structured,
+                    "rejected_plan_review_request_id":rejected["request_id"],
+                }),
+            );
+            finish(&resumed);
+        }
+        let applied = review_plan("approved", "The plan covers the requested change.")?;
+        assert_eq!(applied["phase"], "awaiting_plan_approval");
+        assert_eq!(tick("plan_approved")["authority"], "task_access");
+        if revoke {
+            app.execute_human_command(&HumanCommand::RevokeTaskAccess {
+                operation_id: "stop-trip".into(),
+                expected_version: fixture
+                    .scalar(&format!("SELECT version FROM tasks WHERE id='{task}'")),
+                task_id: task.clone(),
+                grant_id: "trip-access".into(),
+            })?;
+            tick("pause_now");
+            fixture.assert_scalar(
+                "SELECT COUNT(*) FROM attempts
+                 WHERE phase='awaiting_implementation_authorization' AND status='held'",
+                1_i64,
+            );
+        } else {
+            assert_eq!(
+                tick("implementation_authorized")["authority"],
+                "task_access"
+            );
+        }
+        fixture.assert_scalar(
+            "SELECT implementation_authorized_at IS NOT NULL FROM trip_structured_plans
+             WHERE reviewed_at IS NOT NULL AND approved_at IS NOT NULL",
+            !revoke,
+        );
+        fixture.assert_scalar(
+            &format!("SELECT COUNT(*) FROM audit_events WHERE event_code='task_access.decision'
+                AND actor_kind='service' AND entity_id='{task}' AND json_extract(detail_json,'$.grant_id')='trip-access'
+                AND json_extract(detail_json,'$.attempt_id')='{}'", manager.attempt_id),
+            if revoke { 1_i64 } else { 2_i64 },
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn task_access_restart_honors_preferences_scope_and_revocation() -> anyhow::Result<()> {
+    let (fixture, repository) = task_access_fixture("task-access-restart");
+    let project = add_project(&fixture, repository, "task-access-restart");
+    fixture.execute(
+        "UPDATE projects SET queue_paused=1 WHERE id=?1",
+        params![project],
+    );
+    seed_supported_capabilities_for_config_with_runtime(
+        &fixture,
+        &role_override(Provider::Codex),
+        &capability_runtime_for_paths(&fixture, &instance_paths(&fixture)),
+    );
+    let app = single_agent_application(&fixture);
+    let task = app
+        .execute_human_command(&HumanCommand::CreateTask {
+            operation_id: "create".into(),
+            project_id: project,
+            title: "Continue an interrupted task".into(),
+            description: "Original scope".into(),
+            acceptance_criteria: vec!["Resume the same session".into()],
+            priority: 1,
+            ready: false,
+            role_overrides: serde_json::Value::Null,
+        })?
+        .entity_id;
+    // The entire team needs unattended support, including read-only roles.
+    let reviewer: String =
+        fixture.scalar("SELECT config_json FROM role_settings WHERE role='plan_reviewer' LIMIT 1");
+    fixture.execute(
+        "UPDATE role_settings SET config_json=json_set(config_json,'$.provider','agy') WHERE task_id=?1 AND role='plan_reviewer'",
+        params![task],
+    );
+    let blocked = workflow::state(&fixture.store)?
+        .tasks
+        .into_iter()
+        .find(|t| t.id == task)
+        .unwrap();
+    assert_eq!(blocked.task_access["state"], "unavailable");
+    assert!(blocked.task_access["reason"]
+        .as_str()
+        .unwrap()
+        .contains("trust"));
+    fixture.execute(
+        "UPDATE role_settings SET config_json=?1 WHERE task_id=?2 AND role='plan_reviewer'",
+        params![reviewer, task],
+    );
+    app.execute_human_command(&task_access_command(&fixture, &task, "grant"))?;
+    let dispatch = tick_until(&fixture, &app, "manager_dispatched");
+    let session = dispatch["session_id"].as_str().unwrap().to_owned();
+    fixture.execute(
+        "UPDATE sessions SET native_session_id='synthetic-manager' WHERE id=?1",
+        params![session],
+    );
+    let park = || -> anyhow::Result<()> {
+        let context = app.synthetic_role_context_for_tests(&session)?;
+        recovery::capture_desired_running_before_drain(&fixture.store)?;
+        let process = fixture.scalar::<String>(&format!(
+            "SELECT process_identity_json FROM sessions WHERE id='{session}'"
+        ));
+        exit_session(&fixture, &session, &context.transcript_epoch, &process);
+        let candidates = recovery::prepare_restart_candidates(&fixture.store)?;
+        assert!(
+            candidates
+                .iter()
+                .any(|c| c["session_id"] == session && c["state"] == "parked"),
+            "{candidates:?}"
+        );
+        Ok(())
+    };
+    park()?;
+    assert_ne!(app.coordinator_tick()?["action"], "auto_resume");
+    app.execute_human_command(&HumanCommand::SetAutoResume {
+        operation_id: "enable".into(),
+        expected_version: 1,
+        enabled: true,
+    })?;
+    fixture.execute(
+        "UPDATE tasks SET description='Different scope' WHERE id=?1",
+        params![task],
+    );
+    assert_ne!(app.coordinator_tick()?["action"], "auto_resume");
+    let resume = |id| app.resume_restart_sessions(id, Some(std::slice::from_ref(&session)));
+    assert_eq!(
+        resume("stale")?["outcomes"][0]["reason_code"],
+        "restart.task_access_changed"
+    );
+    fixture.execute(
+        "UPDATE tasks SET description='Original scope' WHERE id=?1",
+        params![task],
+    );
+    let resumed = tick_until(&fixture, &app, "auto_resume");
+    assert_eq!(
+        resumed["result"]["outcomes"][0]["state"], "resumed",
+        "{resumed}"
+    );
+    park()?;
+    let queued = app.resume_restart_sessions("queue", None)?;
+    assert_eq!(queued["outcomes"][0]["state"], "queued", "{queued}");
+    app.execute_human_command(&HumanCommand::RevokeTaskAccess {
+        operation_id: "revoke".into(),
+        expected_version: fixture.scalar(&format!("SELECT version FROM tasks WHERE id='{task}'")),
+        task_id: task,
+        grant_id: "grant".into(),
+    })?;
+    assert_ne!(app.coordinator_tick()?["action"], "auto_resume");
+    let manual = resume("manual")?;
+    assert_eq!(manual["outcomes"][0]["state"], "resumed", "{manual}");
+    fixture.assert_scalar("SELECT COUNT(*) FROM resume_invocations", 2_i64);
+    Ok(())
 }

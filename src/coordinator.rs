@@ -6,6 +6,7 @@ use crate::domain::{
 };
 use crate::operations::Application;
 use crate::store::ProviderFailureHeld;
+use crate::workflow::task_access;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -54,6 +55,9 @@ fn tick_steps(app: &Application) -> Result<serde_json::Value> {
     }
     if let crate::supervisor::ProcessInventory::Unavailable(cause) = inventory {
         return process_independent_control(app, cause);
+    }
+    if let Some(value) = pause_one_stale_task(&app.store)? {
+        return Ok(value);
     }
     if let Some(value) = release_one_check_obligation_hold(&app.store)? {
         return Ok(value);
@@ -200,6 +204,9 @@ fn tick_steps(app: &Application) -> Result<serde_json::Value> {
             AttemptAdvance::Planning(selection) => advance_planning(app, &attempt, selection),
             AttemptAdvance::SupersedeUnapprovedPlan { result_id } => {
                 supersede_unapproved_plan(app, &attempt, &result_id)
+            }
+            AttemptAdvance::TaskApproval(approval) => {
+                advance_task_approval(app, &attempt, approval)
             }
             AttemptAdvance::Review(selection) => advance_review(app, &attempt, selection),
             AttemptAdvance::Implementation(selection) => {
@@ -647,11 +654,17 @@ enum AttemptAdvance {
     QuiesceExplorer { session_id: String },
     ConsumeBlockedResult,
     SupersedeUnapprovedPlan { result_id: String },
+    TaskApproval(TaskApproval),
     Planning(PlanningSelection),
     Review(ReviewSelection),
     Implementation(ImplementationSelection),
     Checks(ChecksSelection),
     Handoff(HandoffSelection),
+}
+
+enum TaskApproval {
+    Plan(String),
+    Implementation(String),
 }
 
 impl AttemptAdvance {
@@ -662,6 +675,10 @@ impl AttemptAdvance {
             Self::QuiesceExplorer { .. } => "quiesce_explorer",
             Self::ConsumeBlockedResult => "consume_blocked_result",
             Self::SupersedeUnapprovedPlan { .. } => "supersede_unapproved_plan",
+            Self::TaskApproval(TaskApproval::Plan(_)) => "task_plan_approval",
+            Self::TaskApproval(TaskApproval::Implementation(_)) => {
+                "task_implementation_authorization"
+            }
             Self::Planning(_) => "planning",
             Self::Review(_) => "review",
             Self::Implementation(_) => "implementation",
@@ -673,9 +690,10 @@ impl AttemptAdvance {
     /// Only pure database transitions cannot have started an external effect.
     fn effect(&self) -> StepEffect {
         match self {
-            Self::None | Self::ConsumeBlockedResult | Self::SupersedeUnapprovedPlan { .. } => {
-                StepEffect::None
-            }
+            Self::None
+            | Self::ConsumeBlockedResult
+            | Self::SupersedeUnapprovedPlan { .. }
+            | Self::TaskApproval(_) => StepEffect::None,
             Self::DispatchExplorer { .. }
             | Self::QuiesceExplorer { .. }
             | Self::Planning(_)
@@ -893,19 +911,23 @@ fn single_agent_decisions(connection: &Connection) -> Result<Vec<DecisionExplana
     };
     let mut decisions = Vec::new();
     for attempt in attempts {
-        let mut decision = single_agent_decision(connection, &attempt)?;
-        decision.explanation.control_policy.allowed_controls =
-            crate::workflow::ordinary_control_policy(
-                connection,
-                &attempt.task_id,
-                Some(&attempt.id),
-            )?;
+        let controls = crate::workflow::ordinary_control_policy(
+            connection,
+            &attempt.task_id,
+            Some(&attempt.id),
+        )?;
+        let mut decision = single_agent_decision(connection, &attempt, &controls)?;
+        decision.explanation.control_policy.allowed_controls = controls;
         decisions.push(decision.explanation);
     }
     Ok(decisions)
 }
 
-fn single_agent_decision(connection: &Connection, attempt: &Attempt) -> Result<AttemptDecision> {
+fn single_agent_decision(
+    connection: &Connection,
+    attempt: &Attempt,
+    controls: &[String],
+) -> Result<AttemptDecision> {
     let legacy =
         serde_json::json!({"action":"waiting","attempt_id":attempt.id,"workflow":"single_agent"});
     if let Some((recovery_id, operation, effect)) =
@@ -952,6 +974,10 @@ fn single_agent_decision(connection: &Connection, attempt: &Attempt) -> Result<A
                 .any(|available| available == action)
         })
     });
+    let human_action = human_action.or_else(|| {
+        (attempt.attention == "paused" && controls.iter().any(|control| control == "continue"))
+            .then_some("continue")
+    });
     let stage_reason = run.as_ref().map(|run| run.stage_reason.clone());
     let waiting_on_person = |reason_code: &str, message: Option<String>| {
         blocked_attempt_decision(
@@ -992,12 +1018,29 @@ fn single_agent_decision(connection: &Connection, attempt: &Attempt) -> Result<A
         )
     };
     match attempt.status.as_str() {
+        "running" if attempt.attention == "pause_requested" => {
+            return Ok(waiting(
+                "workflow.task_attention_required",
+                DecisionOwner::Service,
+                "Waiting for the agent and its checks to stop.",
+            ))
+        }
         "running" => {}
         "materialization_pending" | "workspace_reserved" => {
             return Ok(waiting(
                 "workflow.single_agent.preparing_workspace",
                 DecisionOwner::Service,
                 "AgentPane is preparing the run's worktree.",
+            ))
+        }
+        "held" if attempt.attention == "paused" && human_action.is_some() => {
+            return Ok(waiting_on_person(
+                "workflow.single_agent.needs_person",
+                if human_action == Some("continue") && attempt.phase != "agent_execution" {
+                    Some("The task is paused. Choose Continue to finish processing the submitted result.".into())
+                } else {
+                    stage_reason
+                },
             ))
         }
         "needs_recovery" | "held" => {
@@ -1069,6 +1112,55 @@ fn evaluate_attempt(connection: &Connection, attempt: &Attempt) -> Result<Attemp
         }
     }
     Ok(decision)
+}
+
+fn pause_one_stale_task(store: &crate::store::Store) -> Result<Option<serde_json::Value>> {
+    let mut connection = store.lock()?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let active = {
+        let mut query = tx.prepare(
+            "SELECT g.id,a.id,t.id FROM task_access_grants g
+             JOIN attempts a ON a.id=g.attempt_id JOIN tasks t ON t.id=a.task_id
+             WHERE g.state='active' AND a.status='running'
+               AND t.attention NOT IN ('paused','pause_requested','needs_recovery','restart_parked','resume_failed')
+               AND NOT EXISTS(SELECT 1 FROM controls c WHERE c.attempt_id=a.id
+                 AND c.kind IN ('pause_now','cancel') AND c.state IN ('requested','draining'))"
+        )?;
+        let rows = query
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    for (grant, attempt, task) in active {
+        if task_access::can_advance_in(&tx, &attempt)? {
+            continue;
+        }
+        let op = uuid::Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        if !task_access::request_pause_in(&tx, &attempt, &op, &now)? {
+            continue;
+        }
+        tx.execute(
+            "UPDATE tasks SET version=version+1,updated_at=?1 WHERE id=?2",
+            params![now, task],
+        )?;
+        tx.execute(
+            "INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
+             VALUES(?1,?2,'service','task_access.scope_changed','attempt',?3,?4,?5)",
+            params![uuid::Uuid::new_v4().to_string(),op,attempt,serde_json::json!({"grant_id":grant,"task_id":task}).to_string(),now],
+        )?;
+        tx.commit()?;
+        return Ok(Some(
+            serde_json::json!({"action":"task_access_pause_requested","attempt_id":attempt}),
+        ));
+    }
+    Ok(None)
 }
 
 fn evaluate_attempt_owner(connection: &Connection, attempt: &Attempt) -> Result<AttemptDecision> {
@@ -1327,6 +1419,16 @@ fn evaluate_attempt_owner(connection: &Connection, attempt: &Attempt) -> Result<
             Vec::new(),
         ));
     }
+    if !task_access::can_advance_in(connection, &attempt.id)? {
+        return Ok(blocked_attempt_decision(
+            attempt, "workflow.task_access_stale", DecisionDisposition::Held,
+            DecisionEvidenceState::Stale, DecisionOwner::Human, serde_json::json!({}),
+            Some("Full access changed. Review the task and revoke access before continuing with prompts.".into()),
+            prerequisites,
+            serde_json::json!({"action":"held","for":"task_access","attempt_id":attempt.id}),
+            AttemptDecisionFlow::Skip, None, Vec::new(),
+        ));
+    }
     if let Err(error) = crate::trip::require_project_ready(connection, &attempt.project_id) {
         return Ok(blocked_attempt_decision(
             attempt,
@@ -1440,6 +1542,12 @@ fn evaluate_attempt_owner(connection: &Connection, attempt: &Attempt) -> Result<
                     Vec::new(),
                 ));
             };
+            if task_access::authorized_in(connection, &attempt.id)? {
+                let mut decision =
+                    ready_attempt_decision(attempt, prerequisites, "workflow.task_plan_approval");
+                decision.advance = AttemptAdvance::TaskApproval(TaskApproval::Plan(plan_hash));
+                return Ok(decision);
+            }
             let mut controls = vec!["approve_plan".into()];
             if crate::trip::plan_revision_extension(
                 connection,
@@ -1480,26 +1588,40 @@ fn evaluate_attempt_owner(connection: &Connection, attempt: &Attempt) -> Result<
                 controls,
             ))
         }
-        "awaiting_implementation_authorization" => Ok(blocked_attempt_decision(
-            attempt,
-            "workflow.awaiting_human_implementation_authorization",
-            DecisionDisposition::Waiting,
-            DecisionEvidenceState::Pending,
-            DecisionOwner::Human,
-            serde_json::json!({"plan_hash":attempt.plan_hash}),
-            None,
-            prerequisites,
-            waiting(attempt, "human_implementation_authorization"),
-            AttemptDecisionFlow::Skip,
-            Some(DecisionNextAction {
-                operation: "authorize_implementation".into(),
-                enabled: attempt.plan_hash.is_some(),
-                owner: DecisionOwner::Human,
-                binding: attempt_binding(attempt),
-                accounting_note: None,
-            }),
-            vec!["authorize_implementation".into()],
-        )),
+        "awaiting_implementation_authorization" => {
+            if let Some(hash) = &attempt.plan_hash {
+                if task_access::authorized_in(connection, &attempt.id)? {
+                    let mut decision = ready_attempt_decision(
+                        attempt,
+                        prerequisites,
+                        "workflow.task_implementation_authorization",
+                    );
+                    decision.advance =
+                        AttemptAdvance::TaskApproval(TaskApproval::Implementation(hash.clone()));
+                    return Ok(decision);
+                }
+            }
+            Ok(blocked_attempt_decision(
+                attempt,
+                "workflow.awaiting_human_implementation_authorization",
+                DecisionDisposition::Waiting,
+                DecisionEvidenceState::Pending,
+                DecisionOwner::Human,
+                serde_json::json!({"plan_hash":attempt.plan_hash}),
+                None,
+                prerequisites,
+                waiting(attempt, "human_implementation_authorization"),
+                AttemptDecisionFlow::Skip,
+                Some(DecisionNextAction {
+                    operation: "authorize_implementation".into(),
+                    enabled: attempt.plan_hash.is_some(),
+                    owner: DecisionOwner::Human,
+                    binding: attempt_binding(attempt),
+                    accounting_note: None,
+                }),
+                vec!["authorize_implementation".into()],
+            ))
+        }
         "awaiting_human_review" => Ok(blocked_attempt_decision(
             attempt,
             "workflow.awaiting_human_review",
@@ -3456,6 +3578,40 @@ fn mark_attempt_served(app: &Application, attempt: &str) -> Result<()> {
     Ok(())
 }
 
+fn advance_task_approval(
+    app: &Application,
+    attempt: &Attempt,
+    approval: TaskApproval,
+) -> Result<serde_json::Value> {
+    use crate::domain::{HumanCommand, TripHumanAction};
+    let operation_id = uuid::Uuid::new_v4().to_string();
+    let command = match approval {
+        TaskApproval::Plan(plan_hash) => HumanCommand::ApprovePlan {
+            operation_id,
+            task_id: attempt.task_id.clone(),
+            attempt_id: attempt.id.clone(),
+            expected_version: attempt.task_version,
+            plan_hash,
+        },
+        TaskApproval::Implementation(plan_hash) => HumanCommand::Trip {
+            operation_id,
+            action: TripHumanAction::AuthorizeImplementation {
+                task_id: attempt.task_id.clone(),
+                attempt_id: attempt.id.clone(),
+                expected_task_version: attempt.task_version,
+                plan_hash,
+            },
+        },
+    };
+    // Run the existing exact-plan transitions independently. Revocation can
+    // win either race, including between plan approval and permission to edit.
+    let result = crate::workflow::execute_authorized(app, &attempt.id, &command)?;
+    Ok(serde_json::json!({
+        "action":result.state,"attempt_id":attempt.id,"operation_id":result.operation_id,
+        "authority":"task_access"
+    }))
+}
+
 fn advance_planning(
     app: &Application,
     attempt: &Attempt,
@@ -4279,6 +4435,11 @@ fn consume_review_result(
             &now,
         )?;
     }
+    let plan_revision_grant = if kind == "plan" && verdict == "needs_rework" {
+        task_access::grant_id_in(&transaction, &attempt.id)?
+    } else {
+        None
+    };
     let recheck = kind == "code"
         && crate::review::settle_final_repair_recheck(&transaction, &request_id, &verdict, &now)?;
     transaction.execute("UPDATE review_requests SET delivery_state='finished',verdict=?1,feedback=?2,updated_at=?3 WHERE id=?4 AND delivery_state='delivered'",params![verdict,summary,now,request_id])?;
@@ -4343,12 +4504,12 @@ fn consume_review_result(
          END,
          updated_at=?2 WHERE id=?3",
         params![
-            verdict == "needs_rework" || (recheck && clearing),
+            (verdict == "needs_rework" && plan_revision_grant.is_none()) || (recheck && clearing),
             now,
             attempt.task_id
         ],
     )?;
-    if verdict == "needs_rework" {
+    if verdict == "needs_rework" && plan_revision_grant.is_none() {
         let reviewer = expected_role
             .parse::<RoleKind>()
             .map_or("The reviewer", RoleKind::label);
@@ -4364,7 +4525,11 @@ fn consume_review_result(
         )?;
     }
     let op = uuid::Uuid::new_v4().to_string();
-    transaction.execute("INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at) VALUES(?1,?2,'service','review.result.applied','review_request',?3,?4,?5)",params![uuid::Uuid::new_v4().to_string(),op,request_id,serde_json::json!({"kind":kind,"verdict":verdict,"metadata":serde_json::from_str::<serde_json::Value>(&metadata)?}).to_string(),now])?;
+    let mut detail = serde_json::json!({"kind":kind,"verdict":verdict,"metadata":serde_json::from_str::<serde_json::Value>(&metadata)?});
+    if let Some(grant) = plan_revision_grant {
+        detail["plan_revision_grant_id"] = grant.into();
+    }
+    transaction.execute("INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at) VALUES(?1,?2,'service','review.result.applied','review_request',?3,?4,?5)",params![uuid::Uuid::new_v4().to_string(),op,request_id,detail.to_string(),now])?;
     transaction.commit()?;
     Ok(Some(
         serde_json::json!({"action":"review_applied","kind":kind,"verdict":verdict,"request_id":request_id,"phase":phase}),
@@ -4503,10 +4668,11 @@ pub(crate) fn settle_selected_check_result(
     check_id: &str,
     result: serde_json::Value,
 ) -> Result<serde_json::Value> {
-    if result
-        .get("recovery_required")
-        .and_then(serde_json::Value::as_bool)
-        != Some(true)
+    if result["evidence"]["task_access_stop_reason"].is_null()
+        && result
+            .get("recovery_required")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
         && result.get("passed").and_then(serde_json::Value::as_bool) != Some(true)
     {
         set_attention(
@@ -5430,6 +5596,10 @@ impl WriterReport {
 }
 
 fn single_agent_step(connection: &Connection, attempt_id: &str) -> Result<SingleAgentStep> {
+    if !task_access::can_advance_in(connection, attempt_id)? {
+        // The pause control owns this attempt until the grant is resolved.
+        return Ok(SingleAgentStep::Wait);
+    }
     let task: String = connection.query_row(
         "SELECT task_id FROM attempts WHERE id=?1",
         [attempt_id],
@@ -5533,6 +5703,7 @@ fn agent_execution_step(connection: &Connection, attempt_id: &str) -> Result<Sin
         }
         Some(report) if stopped => SingleAgentStep::ReportedHold(report),
         None if stopped
+            && task_access::restart_allowed_in(connection, attempt_id, true)? != Some(false)
             && crate::workflow::single_agent_resume_target(
                 connection,
                 attempt_id,
@@ -5624,11 +5795,12 @@ fn selected_checks_step(connection: &Connection, attempt_id: &str) -> Result<Sin
                     SingleAgentStep::RunCheck { check_id }
                 }
             }
-            SingleAgentCheckAuthorization::Missing if failed_at.is_some() => SingleAgentStep::Hold {
-                reason: format!("The check {check_key} did not pass against this result. Read its output, then authorize a rerun or request changes."),
-            },
-            SingleAgentCheckAuthorization::Missing => SingleAgentStep::Hold {
+            SingleAgentCheckAuthorization::TaskAccess(_) if failed_at.is_none() => SingleAgentStep::RunCheck { check_id },
+            SingleAgentCheckAuthorization::Missing if failed_at.is_none() => SingleAgentStep::Hold {
                 reason: format!("The check {check_key} needs your authorization before it runs against this result."),
+            },
+            SingleAgentCheckAuthorization::TaskAccess(_) | SingleAgentCheckAuthorization::Missing => SingleAgentStep::Hold {
+                reason: format!("The check {check_key} did not pass against this result. Read its output, then authorize a rerun or request changes."),
             },
         });
     }
@@ -6962,6 +7134,25 @@ fn run_control(
                     serde_json::json!({"action":"interrupting_for_control","control_id":id,"attempt_id":attempt,"active":active}),
                 ));
             }
+            // Granted checks have a separate process owner. Its monitor sees
+            // the pending control and stops the command before we report idle.
+            let running_check: Option<String> = app
+                .store
+                .lock()?
+                .query_row(
+                    "SELECT id FROM check_runs WHERE attempt_id=?1
+                   AND status IN ('launch_reserved','running')
+                   AND json_type(evidence_json,'$.task_access_grant_id')='text' LIMIT 1",
+                    [attempt],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(check_id) = running_check {
+                return Ok(Some(serde_json::json!({
+                    "action":"draining_control","control_id":id,"attempt_id":attempt,
+                    "for":"check_stop","check_id":check_id,
+                })));
+            }
             if kind == "cancel" && rework.is_none() {
                 let connection = app.store.lock()?;
                 let (process_recovery, workspace_recovery): (bool, bool) = connection.query_row(
@@ -7311,10 +7502,11 @@ fn manager_completion_boundary(
 ) -> Result<ManagerCompletionBoundary> {
     // Earlier settings revisions retain their historical generation after a
     // switch. Only the newest effective Manager can finish checks or handoff.
-    let current: Option<(String, String, String, String, bool)> = connection
+    let current: Option<(String, String, String, String, bool, bool)> = connection
         .query_row(
             "SELECT s.id,rg.status,s.status,s.readiness_state,
-                    COALESCE(json_extract(s.exit_json,'$.process_group_quiescent'),0)=1
+                    COALESCE(json_extract(s.exit_json,'$.process_group_quiescent'),0)=1,
+                    s.provider='claude' AND a.phase='manager_handoff'
              FROM attempts a JOIN tasks t ON t.id=a.task_id
              JOIN role_settings rs ON rs.task_id=t.id AND rs.role='manager'
              JOIN role_generations rg ON rg.id=rs.effective_generation_id
@@ -7335,11 +7527,13 @@ fn manager_completion_boundary(
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
         .optional()?;
-    let Some((session_id, generation_status, session_status, readiness, quiescent)) = current
+    let Some((session_id, generation_status, session_status, readiness, quiescent, close_idle)) =
+        current
     else {
         return Ok(ManagerCompletionBoundary::Waiting {
             reason: "current_manager_completion_boundary",
@@ -7353,6 +7547,7 @@ fn manager_completion_boundary(
     if generation_status == "running"
         && session_status == "running"
         && readiness == "idle_candidate"
+        && !close_idle
     {
         let credential_current: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM sessions s JOIN role_credentials credential
@@ -7380,7 +7575,8 @@ fn manager_completion_boundary(
     }
     if generation_status == "running"
         && session_status == "running"
-        && readiness == "busy_unresolved_hook_work"
+        && (readiness == "busy_unresolved_hook_work"
+            || (close_idle && readiness == "idle_candidate"))
         && crate::store::eligible_manager_service_stop(connection, &attempt.id, &attempt.phase)?
             .is_some()
     {
@@ -7643,7 +7839,7 @@ fn consume_completed_handoff(
                AND session.id=(SELECT latest.id FROM sessions latest
                  WHERE latest.role_generation_id=manager.id
                  ORDER BY latest.created_at DESC,latest.rowid DESC LIMIT 1)
-               AND ((manager.status='running' AND session.status='running'
+               AND ((manager.status='running' AND session.status='running' AND session.provider!='claude'
                        AND session.readiness_state='idle_candidate'
                        AND EXISTS(SELECT 1 FROM role_credentials credential
                          WHERE credential.role_generation_id=manager.id
@@ -7735,6 +7931,9 @@ fn quiesce_manager_for_obligation(
     let Some(receipt) = receipt else {
         return Ok(None);
     };
+    if receipt.idle_handoff && !app.manager_control_native_idle_ready(&receipt.session_id)? {
+        return Ok(None);
+    }
     let outcome = app.request_manager_service_stop(&attempt.id, &attempt.phase, &receipt)?;
     if outcome == crate::supervisor::InterruptOutcome::Stale {
         return Ok(None);
@@ -8690,6 +8889,30 @@ pub(crate) fn running_attempt_store(
 }
 
 #[test]
+fn task_access_pauses_once_when_the_bound_workspace_is_missing() {
+    let (root, _, store) = running_attempt_store("stale-task-access");
+    assert!(pause_one_stale_task(&store).unwrap().is_none());
+    store.lock().unwrap().execute(
+        "INSERT INTO task_access_grants(id,task_id,ready_version,reserved_attempt,attempt_id,folder,scope_hash,state,created_at)
+         VALUES('grant','t',1,'a','a','missing','scope','active','now')",
+        [],
+    ).unwrap();
+    let pause = pause_one_stale_task(&store).unwrap().unwrap();
+    assert_eq!(pause["attempt_id"], "a");
+    assert!(pause_one_stale_task(&store).unwrap().is_none());
+    let controls: i64 = store.lock().unwrap().query_row(
+        "SELECT COUNT(*) FROM controls c JOIN audit_events e ON e.operation_id=c.requested_operation_id
+         JOIN tasks t ON t.id='t' AND t.attention='pause_requested'
+         WHERE c.attempt_id='a' AND c.kind='pause_now' AND c.state='requested'
+           AND e.event_code='task_access.scope_changed' AND json_extract(e.detail_json,'$.grant_id')='grant'",
+        [],|row|row.get(0),
+    ).unwrap();
+    assert_eq!(controls, 1);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn acknowledged_manager_notice_waits_for_idle_before_retrying() {
     let (root, _, store) = running_attempt_store("manager-notice");
     {
@@ -9375,12 +9598,16 @@ fn finish_continue_with_restart_hold(
     let eligible = version == expected_version + 1
         && !archived
         && latest_attempt
+        && task_access::restart_allowed_in(&tx, attempt, false)? != Some(false)
         && !crate::workflow::pending_continue(&tx, attempt, Some(id))?
         && crate::store::failure_stop_fence(&tx, attempt)? != Some(false)
         && (!matches!(phase.as_str(), "awaiting_review" | "review_running")
             || crate::workflow::single_agent_review_continue_allowed(&tx, attempt, Some(id))?)
         && (ordinary
             || parked
+            || (rework.is_none()
+                && !manager_control_active
+                && crate::workflow::task_pause_control_allowed(&tx, attempt, "continue")?)
             || (reserved_fresh_route
                 && rework.is_none()
                 && !manager_control_active

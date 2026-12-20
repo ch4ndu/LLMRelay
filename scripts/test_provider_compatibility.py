@@ -2,6 +2,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import runpy
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -14,6 +15,18 @@ spec.loader.exec_module(publisher)
 
 
 class Publication(unittest.TestCase):
+    @patch("sys.platform", "darwin")
+    def test_new_codex_package_requires_both_local_helpers(self):
+        check = runpy.run_path(str(Path(__file__).with_name("check-codex-upgrade.py")))["check_macos_package"]
+        with tempfile.TemporaryDirectory() as folder:
+            cli = Path(folder) / "codex"
+            cli.touch(mode=0o700)
+            for name in publisher.HELPERS:
+                with self.assertRaisesRegex(SystemExit, name):
+                    check(cli, "codex-cli 0.179.0")
+                cli.with_name(name).touch(mode=0o700)
+            check(cli, "codex-cli 0.179.0")
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)

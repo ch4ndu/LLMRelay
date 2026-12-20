@@ -22,7 +22,8 @@ pub(crate) fn verify_runtime(
             |row| row.get(0),
         )?;
         ensure!(
-            crate::providers::codex::mapped_trip_profile(&binding, version, &role.to_string()),
+            crate::providers::codex::mapped_trip_profile(&binding, version, &role.to_string())
+                .is_some(),
             "Unknown Codex probe version"
         );
     }

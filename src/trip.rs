@@ -567,6 +567,26 @@ pub(crate) fn first_task_profile_issue(
     task_id: &str,
     runtime: &CapabilityRuntime,
 ) -> Result<Option<(&'static str, anyhow::Error)>> {
+    task_profile_issue(connection, task_id, runtime, false)
+}
+
+pub(crate) fn require_unattended_profiles(
+    connection: &Connection,
+    task_id: &str,
+    runtime: &CapabilityRuntime,
+) -> Result<()> {
+    if let Some((_, error)) = task_profile_issue(connection, task_id, runtime, true)? {
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn task_profile_issue(
+    connection: &Connection,
+    task_id: &str,
+    runtime: &CapabilityRuntime,
+    unattended: bool,
+) -> Result<Option<(&'static str, anyhow::Error)>> {
     let repository: String = connection
         .query_row(
             "SELECT p.repository_path FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?1",
@@ -603,6 +623,18 @@ pub(crate) fn first_task_profile_issue(
             &runtime.executable,
             &runtime.compatibility_bundles,
         )?;
+        // Offline fixture bundles cannot launch native processes. Keep their
+        // legacy mock CLI out of the live version check.
+        if unattended
+            && !runtime.compatibility_bundles.is_synthetic()
+            && !crate::permissions::supports_task_access(
+                config.provider,
+                prepared.config.profile_version(),
+                false,
+            )
+        {
+            bail!("This {role} version needs the usual prompts. Choose a supported agent.")
+        }
         current_task_profile_authority_with_bundles(
             connection,
             task_id,
@@ -8877,6 +8909,29 @@ fn authorize_implementation(
     if attempt_workspace_binding(&tx, attempt_id)? != workspace_binding {
         bail!("attempt workspace binding changed during authorization")
     }
+    let result = authorize_implementation_in(
+        &tx,
+        operation_id,
+        task_id,
+        attempt_id,
+        expected_version,
+        plan_hash,
+        &now,
+    )?;
+    persist_trip_receipt(&tx, receipt, &result)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+pub(crate) fn authorize_implementation_in(
+    tx: &rusqlite::Transaction<'_>,
+    operation_id: &str,
+    task_id: &str,
+    attempt_id: &str,
+    expected_version: i64,
+    plan_hash: &str,
+    now: &str,
+) -> Result<OperationResult> {
     let plan_id: String = tx
         .query_row(
             "SELECT sp.id FROM trip_structured_plans sp JOIN attempts a ON a.id=sp.attempt_id
@@ -8913,8 +8968,6 @@ fn authorize_implementation(
             "attempt_id":attempt_id,"plan_hash":plan_hash,"structured_plan_id":plan_id
         }),
     );
-    persist_trip_receipt(&tx, receipt, &result)?;
-    tx.commit()?;
     Ok(result)
 }
 
@@ -14699,16 +14752,24 @@ fn task_verification_rows(connection: &Connection) -> Result<Vec<serde_json::Val
                 }
             }
             let family_authorized = authorization["family"] == true;
+            let task_authorized = latest.is_none()
+                && required
+                && enabled
+                && phase == "checks"
+                && crate::workflow::task_access::authorized_in(connection, &attempt_id)?;
             authorization["once_available"] = serde_json::json!(once);
             authorization["reusable"] = serde_json::json!(reusable);
-            authorization["authorized"] =
-                serde_json::json!(!denied && (once || reusable || family_authorized));
+            authorization["authorized"] = serde_json::json!(
+                !denied && (once || reusable || task_authorized || family_authorized)
+            );
             authorization["state"] = serde_json::json!(if denied {
                 "denied"
             } else if once {
                 "approved_once"
             } else if reusable {
                 "approved_exact"
+            } else if task_authorized {
+                "approved_for_task"
             } else if family_authorized {
                 "approved_family"
             } else {
@@ -14746,6 +14807,8 @@ fn task_verification_rows(connection: &Connection) -> Result<Vec<serde_json::Val
             "This selection is inactive or its candidate is unavailable. Family compatibility grants no authorization."
         } else if authorization["state"] == "denied" {
             "The exact denial takes precedence over any compatible executable-family rule."
+        } else if authorization["state"] == "approved_for_task" {
+            "Full access covers this check for this task. AgentPane checks the saved result and permission again before starting."
         } else if authorization["authorized"] == true {
             "Current service-check authorization is available; execution still checks candidate, selection and input freshness. Agent permissions are separate."
         } else {

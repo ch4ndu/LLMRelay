@@ -659,7 +659,7 @@ impl Layout {
     }
 
     fn stopped_owner(&self) -> Result<InstanceLock> {
-        acquire_stopped_owner(&self.paths, Store::open_current_readonly)
+        acquire_install_owner(&self.paths)
     }
 
     fn remove_generation(&self, manifest: &Manifest) -> Result<()> {
@@ -766,23 +766,14 @@ impl Layout {
     }
 }
 
-fn acquire_stopped_owner(
-    paths: &InstancePaths,
-    open_readonly: fn(&Path) -> Result<Store>,
-) -> Result<InstanceLock> {
+pub(crate) fn acquire_install_owner(paths: &InstancePaths) -> Result<InstanceLock> {
     let lock = InstanceLock::acquire(paths)?;
     if paths.database.try_exists()? {
         crate::database::validate_live_database_family(paths)?;
-        let store = open_readonly(&paths.database)?;
+        let store = Store::open_current_readonly(&paths.database)?;
         crate::recovery::verify_installed_root_quiescent(&store)?;
     }
     Ok(lock)
-}
-
-pub(crate) fn acquire_install_owner(paths: &InstancePaths) -> Result<InstanceLock> {
-    // Inspect supported prior schemas without migrating. Only Start can publish
-    // the verified restore point and then upgrade the database.
-    acquire_stopped_owner(paths, Store::open_maintenance_readonly)
 }
 
 // A switch only publishes a different default. Never open either database,
@@ -2113,12 +2104,12 @@ mod tests {
         store
             .lock()
             .unwrap()
-            .pragma_update(None, "user_version", 27)
+            .pragma_update(None, "user_version", version + 1)
             .unwrap();
         let refusal = acquire_install_owner(&paths).err().unwrap();
         assert!(refusal
             .to_string()
-            .contains("unsupported database schema version 27"));
+            .contains("unsupported database schema version 2"));
         store
             .lock()
             .unwrap()

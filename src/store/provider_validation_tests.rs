@@ -417,6 +417,8 @@ fn agy_trip_preview_allows_other_profiles_and_checks_effort_separately() {
     let reviewed = ["1.5.25", "1.5.30", "1.5.31", "1.5.32", "1.6.0"];
     assert_eq!(installation.trip_supported_versions, reviewed);
     assert_eq!(installation.writer_supported_versions, reviewed);
+    assert!(!installation.trip_task_access);
+    assert!(!installation.writer_task_access);
     assert_eq!(installation.trip_requires_worktree, Some(true));
     assert!(installation.writer_unavailable_reason.is_none());
     assert!(preview.checks[0].writer_profile_issue.is_some());
@@ -478,6 +480,16 @@ fn structured_writer_preview_separates_version_account_and_profile() {
         "codex-cli 0.178.0",
     ];
     assert_eq!(signed_in.installations[0].trip_supported_versions, versions);
+    assert!(!signed_in.installations[0].manager_terminal_supported);
+    let mut interactive = local.clone();
+    interactive
+        .installation
+        .as_mut()
+        .unwrap()
+        .executable_version = versions[2].into();
+    assert!(preview(interactive).installations[0].manager_terminal_supported);
+    assert!(signed_in.installations[0].trip_task_access);
+    assert!(signed_in.installations[0].writer_task_access);
     assert_eq!(
         signed_in.installations[0].writer_supported_versions,
         versions
@@ -561,6 +573,14 @@ fn writer_profile_preview_checks_each_selection_with_the_installed_cli() {
         assert_eq!(preview.model_calls_required, 0);
         assert_eq!(preview.installations.len(), 1);
         assert!(preview.installations[0].writer_unavailable_reason.is_none());
+        assert_eq!(
+            preview.installations[0].writer_task_access,
+            version != "2.1.325 (Claude Code)"
+        );
+        assert_eq!(
+            preview.installations[0].trip_task_access,
+            matches!(version, "2.1.347 (Claude Code)" | "2.1.351 (Claude Code)")
+        );
         assert_eq!(
             preview.installations[0].writer_requires_worktree,
             Some(true)

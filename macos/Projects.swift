@@ -1483,8 +1483,7 @@ func taskTeamProposal(project: J, setup: J, roles: [String: TicketRole], checks:
 
 struct RuntimeInspection {
     let preview: J
-    let bindings: [J]
-    let revision: J
+    let fullAccess: Bool
 
     @MainActor
     static func inspect(_ profiles: [J], model: DesktopModel) async throws -> J {
@@ -1498,7 +1497,7 @@ struct RuntimeInspection {
     }
 
     @MainActor
-    static func authorizationIssue(_ admission: J, model: DesktopModel) async throws -> String? {
+    static func authorizationIssue(_ admission: J, model: DesktopModel, fullAccess: Bool) async throws -> String? {
         let probes = admission["probes"].items
         let requested = probes.filter { ["pending_approval", "authorized"].contains($0["state"].text) }
         guard !requested.isEmpty, admission["fresh_call_count"].number == Int64(requested.count),
@@ -1509,7 +1508,7 @@ struct RuntimeInspection {
             return "The task checks changed. Refresh and reopen the task."
         }
         let preview = try await inspect(probes.map { $0["profile"] }, model: model)
-        let local = RuntimeInspection(preview: preview, bindings: [], revision: model.state["revision"])
+        let local = RuntimeInspection(preview: preview, fullAccess: fullAccess)
         for probe in probes {
             if let issue = local.issue(probe["profile"], expectedVersion: probe["executable_version"].text) {
                 return probe["role"].text.roleTitle + " · " + issue
@@ -1534,7 +1533,9 @@ struct RuntimeInspection {
         }
         guard let check else { return "No local check matched this profile." }
         do {
-            return try tripProbeIssue(installation(profile), check: check, expectedVersion: expectedVersion)
+            let cli = installation(profile)
+            if let reason = try tripProbeIssue(cli, check: check, expectedVersion: expectedVersion) { return reason }
+            return fullAccess ? taskAccessProfileIssue(cli, single: false) : nil
         } catch {
             return "The service could not confirm compatibility. Check the service version and inspect again."
         }

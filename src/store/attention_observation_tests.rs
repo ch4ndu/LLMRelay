@@ -233,16 +233,12 @@ impl ObservedSession {
     }
 
     fn new(name: &str) -> Self {
-        Self::with_store(name, empty_store::open)
-    }
-
-    fn with_store(name: &str, open: fn(&std::path::Path) -> Result<Store>) -> Self {
         let root = std::env::temp_dir().join(format!(
             "agentpane-attention-{name}-{}",
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&root).unwrap();
-        let store = open(&root.join("state.sqlite3")).unwrap();
+        let store = empty_store::open(&root.join("state.sqlite3")).unwrap();
         store.lock().unwrap().execute_batch(&format!(
                 "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
                    VALUES('p','p','/tmp/agentpane-attention','attention-fixture','base','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
@@ -2027,60 +2023,11 @@ fn codex_usage_task_projection_survives_session_window_and_rejects_overflow() {
 }
 
 #[test]
-fn provider_error_recovery_migration_preserves_holds_and_enforces_sources() {
-    let session = ObservedSession::with_store("041-upgrade", Store::open);
-    for id in ["active-hook", "released-hook", "superseded-hook"] {
-        session.hook(id, "StopFailure", "{}", 0);
-    }
+fn provider_error_recovery_enforces_sources() {
+    let session = ObservedSession::new("failure-hold-sources");
+    session.hook("active-hook", "StopFailure", "{}", 0);
     session.hook("accepted", "UserPromptSubmit", "{}", 0);
-    session.execute(
-            "INSERT INTO provider_failure_holds(id,attempt_id,role_generation_id,session_id,
-                transcript_epoch,accepted_hook_event_id,failure_hook_event_id,failure_kind,
-                attribution,created_at,expires_at,state,resolved_at,resolution_kind,resolution_ref)
-             VALUES('active','a','g','s','e','accepted','active-hook','rate_limit','prompt_id_matched',
-                    '2026-01-01T00:00:00Z','2026-01-01T00:01:00Z','active',NULL,NULL,NULL),
-                   ('released','a','g','s','e','accepted','released-hook','billing_error','arrival_order',
-                    '2026-01-01T00:00:01Z',NULL,'human_released','2026-01-01T00:00:02Z','human_release','release'),
-                   ('superseded','a','g','s','e',NULL,'superseded-hook','authentication_failed','startup_invocation',
-                    '2026-01-01T00:00:03Z',NULL,'superseded','2026-01-01T00:00:04Z','role_replacement','switch');"
-        );
-    session.execute(&super::interruption_tests::prior_service_schema_sql(40));
-    const OLD_ROWS: &str = "SELECT group_concat(quote(id)||quote(attempt_id)||quote(role_generation_id)
-            ||quote(session_id)||quote(transcript_epoch)||quote(accepted_hook_event_id)
-            ||quote(failure_hook_event_id)||quote(failure_kind)||quote(attribution)||quote(created_at)
-            ||quote(expires_at)||quote(state)||quote(resolved_at)||quote(resolution_kind)||quote(resolution_ref),';')
-            FROM (SELECT * FROM provider_failure_holds ORDER BY id)";
-    let rows: String = session.scalar(OLD_ROWS);
-    let revision = session.revision();
-    let reopened = Store::open(&session.root.join("state.sqlite3")).unwrap();
-    assert_eq!(
-        session.scalar::<i64>("PRAGMA user_version"),
-        CURRENT_SCHEMA_VERSION
-    );
-    assert_eq!(session.scalar::<String>(OLD_ROWS), rows);
-    assert_eq!(session.revision(), revision);
-    let connection = reopened.lock().unwrap();
-    assert_eq!(
-        connection
-            .query_row("PRAGMA foreign_keys", [], |row| row.get::<_, i64>(0))
-            .unwrap(),
-        1
-    );
-    assert_eq!(connection.query_row(
-            "SELECT COUNT(*) FROM provider_failure_holds WHERE source='failure_hook' AND history_observation_id IS NULL",
-            [], |row| row.get::<_, i64>(0),
-        ).unwrap(), 3);
-    assert_eq!(
-        connection
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='index'
-               AND name IN ('provider_failure_holds_attempt','provider_failure_holds_session')",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap(),
-        2
-    );
+    let connection = session.store.lock().unwrap();
     connection.execute_batch(
             "INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
              VALUES('history','history','service','provider.codex_capacity_observed','session','s','{}','2026-01-01T00:00:00Z'),
@@ -2216,7 +2163,6 @@ fn provider_error_recovery_migration_preserves_holds_and_enforces_sources() {
         )
         .unwrap();
     assert_eq!(read_state_revision(&connection).unwrap(), revision + 4);
-    assert_eq!(session.scalar::<String>(OLD_ROWS), rows);
 }
 
 #[test]

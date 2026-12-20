@@ -2,6 +2,101 @@
 
 This record covers native contract qualification begun on 2026-10-11 and the separately identified ordinary app checks below. Contract qualification, project admission and user-task acceptance are distinct gates.
 
+## December 20 compatibility checks
+
+The Apple Silicon checks used disposable projects with separate workspaces.
+Catalog sequence 2 maps Codex CLI 0.179.0 to the 0.178.0 profile and
+Claude Code 2.1.352 to 2.1.351. The payload SHA-256 is
+`dd7c9f73fe958abe40130da0d14d7195cc84e47e02222ca4ff7a753c15371f6a`.
+The initial single-provider checks used a test signature on that payload in isolated builds.
+The production service rejected that signature. The first two entries
+preserve the earlier Claude diagnostics and writer checks.
+
+Independent review approved all 14 new entries. The [published catalog 2](https://github.com/ch4ndu/LLMRelay-Compatibility/releases/tag/catalog-2)
+has signed file SHA-256
+`add1c1617543ad2ce5492696d3f7665576728b47cef405fd700fec2d8896509c`.
+The release service accepted the signed file through offline import and
+online refresh, retained it across restart and rejected a tampered file
+and a rollback to catalog 1.
+
+### Codex 0.179.0 diagnostics and writer
+
+The installation and both executable helpers matched the candidate package.
+The upgrade checker flagged the optional `isolatedDynamicTools` property
+on thread start and a clarification of `approvalId`. The bridge does not
+request the new option and still rejects native approval callbacks.
+Protocol replay, local permission checks and sign-in inspection passed.
+
+Independent review matched 21 native calls to 50 bridge events across a
+fresh and resumed `gpt-6.3-astra` high writer. Each turn recorded seven
+macOS denials for protected files and the control socket. The approved
+write succeeded, the denied file stayed absent and the same thread
+recalled the challenge after file removal. Both credentials were revoked.
+The diagnostic deliberately stopped for independent review. This evidence
+covers observed sandbox enforcement. Native hook trust remains unverified.
+
+The writer policy hash was
+`9219798b323433f3647b9feb7e63e9fe807ce26762e1261679ffb07d98e9b4cd`.
+An ordinary Single agent task also paused and resumed on the same thread
+with a new execution epoch. Its project check passed, access expired at
+Review and the original checkout stayed unchanged.
+
+### TRIP on the updated CLIs
+
+Both teams passed six setup and six runtime checks. In each stage the
+Manager, Explorer, Plan Reviewer, Implementer and Code Reviewer resumed
+their own sessions. The Final Verifier started fresh. The Codex Manager
+accepted a correction during an active turn in Watch. Its authenticated
+plan report included the corrected text. This requires the updated
+[app and service](TASKDECK_MANAGER.md) and a rechecked team.
+
+The all-Codex task reached Review in 9 minutes 24 seconds with three
+Manager resumes. All 17 setup, runtime and task sessions exited with
+confirmed process-group shutdown. Thirteen final credentials from natural
+exits had no revocation timestamp. The bridge requires a live process
+attachment and running session. Earlier credentials rotated on resume.
+
+The first all-Claude task reached Review in 7 minutes 6 seconds. Its
+Manager stayed open until the service stopped, even though the task grant
+had expired. On the updated service, a fresh Claude task (`AP-F0909C6A`)
+reused the team checks and reached Review in 448.5 seconds without further
+input after authorization. The service revoked the Manager credential,
+confirmed exit of its process group, then consumed the handoff and opened
+Review. All five task sessions exited before the service stopped.
+
+Both teams passed plan, code and fresh final reviews and the project check.
+Neither changed the original project or gave the queued task access.
+These were separate single-provider service runs. Regression tests also
+require a Claude Manager’s handoff report to belong to its latest prompt
+and a safe idle Stop. An earlier report or pending background work cannot
+close a later Watch turn.
+
+### Mixed team and native task walkthrough
+
+With production catalog 2 and a fresh version 1 database, Codex 0.179.0
+managed task `AP-6B93FA8E` with Claude 2.1.352 as Plan Reviewer. The team
+passed six setup checks and six runtime checks, with ten resumes. Claude
+needed folder trust during preparation. After authorization, three Manager
+resumes, plan review, implementation, code review, the project check and
+fresh final review completed without intervention in 393.6 seconds.
+The service denied the reviewer’s extra shell inspection, allowed its report
+once and saved no permission rule. The original checkout stayed unchanged.
+The queued task received no grant or attempt. All 17 sessions exited. Eleven
+Codex credential records for exited sessions had no revocation timestamp.
+Ten belonged to checks and one to the Manager. The service requires a live
+session attachment and rotates credentials on resume. The final read-only
+check found zero active grants and zero active sessions.
+
+The native walkthrough used an instrumented copy of the Swift UI with
+isolated preferences and the unchanged service from the local release DMG.
+It installed and started the service, refreshed the signed catalog, imported
+a disposable repository, saved and selected a preset, and ran a Codex Single
+agent task. `AP-BC26224E` reached Review about 30 seconds after authorization.
+Watch showed activity, access expired and the unified and split diffs showed
+one edited line. No result was accepted or applied. These runs preceded the
+final Claude handoff guard and UI polish. The walkthrough does not establish
+external control of the unmodified app or mixed-team keyboard interaction.
+
 ## Codex Single agent writer
 
 Independent code review on 2026-10-12 found the retained evidence sufficient for `llmrelay-codex-policy-modes` revision 3, `codex-single-agent-writer-v3`, with Codex CLI 0.162.1. The selected model was `gpt-6.1-sol` with `xhigh` effort. This evidence permits qualification of that writer contract only. Each real app profile still requires its own current admission and capability proof.

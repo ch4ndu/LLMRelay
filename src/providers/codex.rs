@@ -50,21 +50,24 @@ pub(crate) fn is_structured_version(version: &str) -> bool {
     StructuredRelease::parse(version).is_some()
 }
 
+pub(crate) fn supports_manager_terminal(profile: &str) -> bool {
+    matches!(profile, EXACT_CODEX_VERSION | CATALOG_BRIDGE_VERSION)
+}
+
 // Historical evidence must use its exact recorded adapter, independently
 // of whether a new session can be admitted today.
-pub(crate) fn mapped_trip_profile(binding: &str, version: &str, role: &str) -> bool {
+pub(crate) fn mapped_trip_profile(
+    binding: &str,
+    version: &str,
+    role: &str,
+) -> Option<&'static str> {
     use crate::provider_compatibility::AuthorityBinding;
-    let (Ok(binding), Ok(role)) = (
-        serde_json::from_str::<AuthorityBinding>(binding),
-        role.parse::<RoleKind>(),
-    ) else {
-        return false;
-    };
-    binding.provider == Provider::Codex
+    let binding: AuthorityBinding = serde_json::from_str(binding).ok()?;
+    let profile = StructuredRelease::parse(binding.profile_version.as_deref()?)?;
+    (binding.provider == Provider::Codex
         && binding.exact_version == version
-        && binding.profile_version.is_some()
-        && is_structured_version(binding.profile_version())
-        && binding.matches_compiled_profile(role)
+        && binding.matches_compiled_profile(role.parse().ok()?))
+    .then_some(profile.version())
 }
 
 pub(super) const PACKAGE_HELPERS: [&str; 2] = ["codex-code-mode-host", "codex-exec-server"];

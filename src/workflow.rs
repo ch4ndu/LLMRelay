@@ -21,6 +21,7 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 mod history_reads;
+pub(crate) mod task_access;
 
 pub(crate) use history_reads::{
     comparison_observed_usage, history_cursor, history_read_position, usage_workflow_family,
@@ -414,6 +415,39 @@ pub(crate) fn pending_continue(
         .map_err(Into::into)
 }
 
+/// The generic Continue action cannot restart a writer conversation. It may
+/// release a paused decision or check, which will pass through its normal
+/// coordinator gates again. A started writer uses the typed Resume action.
+pub(crate) fn task_pause_control_allowed(
+    connection: &Connection,
+    attempt: &str,
+    action: &str,
+) -> Result<bool> {
+    if !matches!(action, "pause_now" | "continue") {
+        return Ok(false);
+    }
+    let eligible: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_access_grants g
+         JOIN attempts a ON a.id=g.attempt_id JOIN tasks t ON t.id=a.task_id
+         WHERE a.id=?1 AND t.id=g.task_id AND g.state IN ('active','revoked')
+           AND t.lifecycle='in_progress' AND t.archived_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM controls WHERE attempt_id=a.id
+             AND kind IN ('pause_now','cancel','manager_stop','manager_change')
+             AND state NOT IN ('finished','cancelled','superseded','rejected'))
+           AND ((?2='pause_now' AND a.status='running'
+                 AND a.phase IN ('agent_execution','result_submitted','awaiting_checks'))
+             OR (?2='continue' AND a.status='held' AND a.phase IN
+                 ('result_submitted','awaiting_checks','awaiting_plan_approval',
+                  'awaiting_implementation_authorization','plan_review','code_review','final_review')
+                 AND (t.attention='paused' OR (t.attention='none' AND EXISTS(
+                    SELECT 1 FROM controls WHERE attempt_id=a.id AND kind='continue' AND state='requested'))))))",
+        params![attempt,action], |row| row.get(0),
+    )?;
+    Ok(eligible
+        && (action == "pause_now"
+            || task_access::restart_allowed_in(connection, attempt, false)? == Some(true)))
+}
+
 fn prepared_single_agent_continue_allowed(
     connection: &Connection,
     task_id: &str,
@@ -532,7 +566,10 @@ pub(crate) fn ordinary_control_policy(
     let Some((lifecycle, attention, archived)) = task else {
         return Ok(Vec::new());
     };
-    if archived {
+    if archived
+        || (lifecycle == "ready"
+            && task_access::queue_authorized_in(connection, task_id)?.is_some())
+    {
         return Ok(Vec::new());
     }
     let (status, phase, rework, manager_control_active) = if let Some(attempt_id) = attempt_id {
@@ -622,6 +659,15 @@ pub(crate) fn ordinary_control_policy(
         }
         if prepared_single_agent_continue_allowed(connection, task_id, attempt_id)? {
             controls.push("continue".to_owned());
+        }
+        if rework.is_none() && !manager_control_active {
+            for action in ["pause_now", "continue"] {
+                if !controls.iter().any(|c| c == action)
+                    && task_pause_control_allowed(connection, attempt_id, action)?
+                {
+                    controls.push(action.to_owned());
+                }
+            }
         }
         if attention == "resume_failed"
             && lifecycle == "in_progress"
@@ -1996,6 +2042,120 @@ fn park_resolved_admission(
     Ok(())
 }
 
+fn approve_plan_in(
+    transaction: &Transaction<'_>,
+    operation_id: &str,
+    task_id: &str,
+    attempt_id: &str,
+    expected_version: i64,
+    plan_hash: &str,
+    now: &str,
+) -> Result<OperationResult> {
+    task_version(transaction, task_id, expected_version)?;
+    crate::trip::require_attempt_ready(transaction, attempt_id, None)?;
+    let approved_review: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM review_requests WHERE attempt_id=?1 AND review_kind='plan' AND candidate_hash=?2 AND verdict='approved' AND delivery_state='finished')",
+                params![attempt_id, plan_hash], |row| row.get(0),
+            )?;
+    if !approved_review {
+        bail!("The independent plan reviewer must approve the plan before you can approve it")
+    }
+    let structured_plan: String = transaction
+        .query_row(
+            "SELECT id FROM trip_structured_plans WHERE attempt_id=?1 AND plan_hash=?2
+                 AND reviewed_at IS NOT NULL AND approved_at IS NULL",
+            params![attempt_id, plan_hash],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| {
+            anyhow!(
+                "You can approve only the exact structured plan that was independently reviewed"
+            )
+        })?;
+    let changed = transaction.execute(
+        "UPDATE attempts SET phase='awaiting_implementation_authorization',plan_approved_at=?1,
+                 structured_plan_id=?5,updated_at=?1
+                 WHERE id=?2 AND task_id=?3 AND phase='awaiting_plan_approval' AND plan_hash=?4
+                   AND (structured_plan_id=?5 OR structured_plan_id IS NULL)",
+        params![now, attempt_id, task_id, plan_hash, structured_plan],
+    )?;
+    if changed != 1 {
+        bail!("plan approval is stale or plan hash does not match")
+    }
+    transaction.execute(
+        "UPDATE trip_structured_plans SET approved_at=?1 WHERE id=?2 AND approved_at IS NULL",
+        params![now, structured_plan],
+    )?;
+    bump_task(transaction, task_id, expected_version, &now)?;
+    Ok(result(
+        operation_id,
+        "task",
+        task_id.to_owned(),
+        Some(expected_version + 1),
+        "plan_approved",
+    ))
+}
+
+pub(crate) fn execute_authorized(
+    app: &crate::operations::Application,
+    attempt: &str,
+    command: &HumanCommand,
+) -> Result<OperationResult> {
+    app.store.require_execution_unheld("task access")?;
+    let mut connection = app.store.lock()?;
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let grant = task_access::grant_id_in(&tx, attempt)?
+        .context("Task access changed. Refresh the task.")?;
+    let op = command.operation_id();
+    let now = Utc::now().to_rfc3339();
+    let result = match command {
+        HumanCommand::ApprovePlan {
+            task_id,
+            attempt_id,
+            expected_version,
+            plan_hash,
+            ..
+        } if attempt_id == attempt => approve_plan_in(
+            &tx,
+            op,
+            task_id,
+            attempt,
+            *expected_version,
+            plan_hash,
+            &now,
+        )?,
+        HumanCommand::Trip {
+            action:
+                crate::domain::TripHumanAction::AuthorizeImplementation {
+                    task_id,
+                    attempt_id,
+                    expected_task_version,
+                    plan_hash,
+                },
+            ..
+        } if attempt_id == attempt => {
+            crate::trip::require_attempt_ready(&tx, attempt, None)?;
+            crate::trip::authorize_implementation_in(
+                &tx,
+                op,
+                task_id,
+                attempt,
+                *expected_task_version,
+                plan_hash,
+                &now,
+            )?
+        }
+        _ => bail!("This decision needs separate approval."),
+    };
+    tx.execute("INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,new_version,detail_json,created_at)
+        VALUES(?1,?2,'service','task_access.decision','task',?3,?4,?5,?6)",
+        params![uuid::Uuid::new_v4().to_string(),op,result.entity_id,result.version,
+            serde_json::json!({"grant_id":grant,"attempt_id":attempt,"decision":command,"state":result.state}).to_string(),now])?;
+    tx.commit()?;
+    Ok(result)
+}
+
 pub fn execute(store: &Store, command: &HumanCommand) -> Result<OperationResult> {
     execute_with_runtime(store, command, None)
 }
@@ -2703,12 +2863,36 @@ pub fn execute_with_runtime(
                 "draft_deleted",
             )
         }
+        HumanCommand::RevokeTaskAccess {
+            task_id,
+            expected_version,
+            grant_id,
+            ..
+        } => task_access::revoke_in(
+            &transaction,
+            operation_id,
+            task_id,
+            *expected_version,
+            grant_id,
+            &now,
+        )?,
         HumanCommand::MakeReady {
             task_id,
             expected_version,
-            checkout_authorization,
+            ..
+        }
+        | HumanCommand::AuthorizeTaskAccess {
+            task_id,
+            expected_version,
             ..
         } => {
+            let checkout_authorization = match command {
+                HumanCommand::MakeReady {
+                    checkout_authorization,
+                    ..
+                } => checkout_authorization.as_ref(),
+                _ => None,
+            };
             require_task_state(&transaction, task_id, *expected_version, &["backlog"])?;
             let unarchived: bool = transaction.query_row(
                 "SELECT archived_at IS NULL FROM tasks WHERE id=?1",
@@ -2781,13 +2965,13 @@ pub fn execute_with_runtime(
                 if configured != 6 {
                     bail!("Ready tasks require current provider, model, and effort settings for all six app roles")
                 }
-                crate::trip::require_task_profiles_activated(
-                    &transaction,
-                    task_id,
-                    runtime.ok_or_else(|| {
-                        anyhow!("Ready admission requires the service capability runtime")
-                    })?,
-                )?;
+                let runtime =
+                    runtime.context("Ready admission requires the service capability runtime")?;
+                if matches!(command, HumanCommand::AuthorizeTaskAccess { .. }) {
+                    crate::trip::require_unattended_profiles(&transaction, task_id, runtime)?;
+                } else {
+                    crate::trip::require_task_profiles_activated(&transaction, task_id, runtime)?;
+                }
             }
             let changed = transaction.execute(
                 "UPDATE tasks SET lifecycle='ready',ready_at=?1,attention='none',version=version+1,updated_at=?1
@@ -2809,7 +2993,18 @@ pub fn execute_with_runtime(
                 Some(expected_version + 1),
                 "ready",
             );
-            if let Some(scope) = checkout_scope {
+            if let HumanCommand::AuthorizeTaskAccess { scope_hash, .. } = command {
+                task_access::authorize_in(
+                    &transaction,
+                    store,
+                    task_id,
+                    expected_version + 1,
+                    operation_id,
+                    scope_hash,
+                    &now,
+                )?;
+                ready.detail = serde_json::json!({"task_access":true,"grant_id":operation_id,"scope_hash":scope_hash});
+            } else if let Some(scope) = checkout_scope {
                 ready.detail = serde_json::json!({"checkout_authorization": scope});
             }
             ready
@@ -3140,6 +3335,9 @@ pub fn execute_with_runtime(
                 }
             }
             if lifecycle == "ready" {
+                if task_access::queue_authorized_in(&transaction, task_id)?.is_some() {
+                    bail!("This task already has its own start authorization. Revoke full access to change it.")
+                }
                 if !ordinary_control_allowed(
                     &lifecycle, &attention, None, None, None, false, action,
                 ) {
@@ -3433,6 +3631,7 @@ pub fn execute_with_runtime(
                     "continue" | "run_next" | "pause_after_role" | "pause_now" | "retry" | "cancel"
                 ) && !(action == "continue" && attention == "resume_failed")
                     && !initial_single_agent_start
+                    && !task_pause_control_allowed(&transaction, &attempt, action)?
                     && !ordinary_control_allowed(
                         &lifecycle,
                         &attention,
@@ -3824,46 +4023,15 @@ pub fn execute_with_runtime(
             expected_version,
             plan_hash,
             ..
-        } => {
-            task_version(&transaction, task_id, *expected_version)?;
-            crate::trip::require_attempt_ready(&transaction, attempt_id, None)?;
-            let approved_review: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM review_requests WHERE attempt_id=?1 AND review_kind='plan' AND candidate_hash=?2 AND verdict='approved' AND delivery_state='finished')",
-                params![attempt_id, plan_hash], |row| row.get(0),
-            )?;
-            if !approved_review {
-                bail!(
-                    "The independent plan reviewer must approve the plan before you can approve it"
-                )
-            }
-            let structured_plan: String = transaction.query_row(
-                "SELECT id FROM trip_structured_plans WHERE attempt_id=?1 AND plan_hash=?2
-                 AND reviewed_at IS NOT NULL AND approved_at IS NULL",
-                params![attempt_id, plan_hash], |row| row.get(0),
-            ).optional()?.ok_or_else(|| anyhow!("You can approve only the exact structured plan that was independently reviewed"))?;
-            let changed = transaction.execute(
-                "UPDATE attempts SET phase='awaiting_implementation_authorization',plan_approved_at=?1,
-                 structured_plan_id=?5,updated_at=?1
-                 WHERE id=?2 AND task_id=?3 AND phase='awaiting_plan_approval' AND plan_hash=?4
-                   AND (structured_plan_id=?5 OR structured_plan_id IS NULL)",
-                params![now, attempt_id, task_id, plan_hash, structured_plan],
-            )?;
-            if changed != 1 {
-                bail!("plan approval is stale or plan hash does not match")
-            }
-            transaction.execute(
-                "UPDATE trip_structured_plans SET approved_at=?1 WHERE id=?2 AND approved_at IS NULL",
-                params![now, structured_plan],
-            )?;
-            bump_task(&transaction, task_id, *expected_version, &now)?;
-            result(
-                operation_id,
-                "task",
-                task_id.clone(),
-                Some(expected_version + 1),
-                "plan_approved",
-            )
-        }
+        } => approve_plan_in(
+            &transaction,
+            operation_id,
+            task_id,
+            attempt_id,
+            *expected_version,
+            plan_hash,
+            &now,
+        )?,
         HumanCommand::ReviewVerdict {
             task_id,
             attempt_id,
@@ -5228,6 +5396,8 @@ pub fn role_preparations(
                     "config":config,
                     "capability_key":capability_key,
                     "generic_capability_supported":generic_supported,
+                    "manager_terminal_supported":role == RoleKind::Manager
+                        && (provider != crate::domain::Provider::Codex || crate::providers::codex::supports_manager_terminal(prepared.config.profile_version())),
                     "exact_runtime_authority":exact_runtime_authority,
                     "exact_runtime_reason":exact_reason,
                     "task_profile_activated":authority.as_ref().ok().is_some_and(|value|value.task_profile_activated),
@@ -5845,7 +6015,7 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
     let mut migration_actions = Vec::new();
     for id in task_ids {
         let mut task = connection.query_row(&format!("SELECT id,project_id,title,description,acceptance_criteria_json,priority,manual_order,lifecycle,attention,version,archived_at,role_overrides_json,legacy_json,EXISTS(SELECT 1 FROM permission_requests pr WHERE pr.task_id=tasks.id AND {}),(archived_at IS NULL AND (lifecycle='done' OR (lifecycle='backlog' AND ready_at IS NULL AND NOT EXISTS(SELECT 1 FROM attempts WHERE task_id=tasks.id)))) FROM tasks WHERE id=?1", crate::permissions::ACTIONABLE_REQUEST_SQL),
-            params![id], |row| Ok(TaskDto { id:row.get(0)?,project_id:row.get(1)?,knowledge:serde_json::Value::Null,workspace_mode:Default::default(),title:row.get(2)?,description:row.get(3)?,acceptance_criteria:serde_json::from_str(&row.get::<_,String>(4)?).unwrap_or_default(),priority:row.get(5)?,manual_order:row.get(6)?,lifecycle:row.get(7)?,attention:row.get(8)?,version:row.get(9)?,archived:row.get::<_,Option<String>>(10)?.is_some(),can_archive:row.get(14)?,draft_deletion:None,recipe_provenance:None,role_overrides:parse(row.get(11)?),legacy:parse(row.get(12)?),permission_waiting:row.get(13)?,dependencies:vec![],active_attempt:None,role_settings:vec![],reviews:vec![],snapshots:vec![],review_budgets:vec![],progress:None,observed_usage:None,workflow:None }))?;
+            params![id], |row| Ok(TaskDto { task_access:serde_json::Value::Null,id:row.get(0)?,project_id:row.get(1)?,knowledge:serde_json::Value::Null,workspace_mode:Default::default(),title:row.get(2)?,description:row.get(3)?,acceptance_criteria:serde_json::from_str(&row.get::<_,String>(4)?).unwrap_or_default(),priority:row.get(5)?,manual_order:row.get(6)?,lifecycle:row.get(7)?,attention:row.get(8)?,version:row.get(9)?,archived:row.get::<_,Option<String>>(10)?.is_some(),can_archive:row.get(14)?,draft_deletion:None,recipe_provenance:None,role_overrides:parse(row.get(11)?),legacy:parse(row.get(12)?),permission_waiting:row.get(13)?,dependencies:vec![],active_attempt:None,role_settings:vec![],reviews:vec![],snapshots:vec![],review_budgets:vec![],progress:None,observed_usage:None,workflow:None }))?;
         if task.lifecycle == "backlog" {
             let reason = draft_deletion_blocker(&connection, &id)?;
             task.draft_deletion = Some(crate::domain::DraftDeletion {
@@ -6521,6 +6691,7 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
     for task in &mut tasks {
         task.workspace_mode = task_workspace_mode(&connection, &task.id)?;
         task.workflow = task_workflow_projection(&connection, &task.id)?;
+        task.task_access = task_access::projection(&connection, store, task)?;
     }
     let mut continuation_actions = continuation_actions(
         &projects,
@@ -13835,6 +14006,9 @@ pub(crate) fn single_agent_resume_target_for_verification(
     }
     match mode {
         Some(SingleAgentResumeMode::Automatic) => {
+            if task_access::restart_allowed_in(connection, attempt_id, true)? == Some(false) {
+                return refuse("Task access ended or changed. Review the task before resuming.");
+            }
             if status != "running" || attention != "none" || !desired_running {
                 return refuse(
                     "Only a writer AgentPane stopped at a planned shutdown resumes on its own",
@@ -13847,7 +14021,12 @@ pub(crate) fn single_agent_resume_target_for_verification(
             }
         }
         Some(SingleAgentResumeMode::Explicit) => {
-            if status != "needs_input" || attention != "needs_input" {
+            let access = task_access::restart_allowed_in(connection, attempt_id, false)?;
+            if access == Some(false) {
+                return refuse("Task access changed. Revoke access and review this task first.");
+            }
+            let paused = status == "held" && attention == "paused" && access == Some(true);
+            if !paused && (status != "needs_input" || attention != "needs_input") {
                 return refuse("The run is not waiting for you to resume it");
             }
         }
@@ -14679,6 +14858,14 @@ pub(crate) fn task_workflow_projection(
                     SingleAgentStage::WaitingToStart,
                     "The workspace is prepared. Choose Continue to start the agent.".into(),
                 ),
+                ("held", "agent_execution", _) if task_access::restart_allowed_in(connection, &attempt_id, false)?.is_some() => (
+                    SingleAgentStage::NeedsAction,
+                    "The agent is paused. Open Decisions for resume options.".into(),
+                ),
+                ("held", "result_submitted" | "awaiting_checks", _) if task_pause_control_allowed(connection, &attempt_id, "continue")? => (
+                    SingleAgentStage::NeedsAction,
+                    "Work is paused. Choose Continue in Decisions to finish checking the result.".into(),
+                ),
                 ("needs_recovery" | "held" | "restart_parked" | "failed" | "cancelled", _, _) => {
                     (SingleAgentStage::Blocked, format!("The run is {status}; open its recovery details."))
                 }
@@ -14921,7 +15108,8 @@ fn single_agent_check_projection(
         let authorization = match crate::checks::single_agent_check_authorization(
             connection, attempt_id, &check_id, &identity,
         )? {
-            SingleAgentCheckAuthorization::Authorized(_) => "authorized",
+            SingleAgentCheckAuthorization::Authorized(_)
+            | SingleAgentCheckAuthorization::TaskAccess(_) => "authorized",
             SingleAgentCheckAuthorization::Denied => "denied",
             SingleAgentCheckAuthorization::Missing => "missing",
         };
@@ -17470,6 +17658,7 @@ fn stage_single_agent_rework(
             decision.attempt_id
         ],
     )?;
+    task_access::end_for_child_in(transaction, decision.attempt_id)?;
     crate::knowledge::freeze_task_knowledge_in(transaction, &knowledge, &child)?;
     transaction.execute(
         "INSERT INTO workflow_run_bindings(attempt_id,family,definition_id,definition_hash,definition_state,
@@ -17682,6 +17871,7 @@ fn stage_rework_lineage(
         VALUES(?1,?2,?3,?4,?5,?6,'materialization_pending',?7,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,0)",
         params![new_attempt, child.task_id, uuid::Uuid::new_v4().to_string(), phase, child.base_revision, child.scope.configuration_revision, now, child.parent_attempt_id,
             if carry { child.carried_plan_hash } else { None }, carry.then_some(now), if knowledge_changed { None } else { child.accepted_snapshot_id }, child.scope.scope_hash, child.scope.configuration_hash, crate::workflow_resources::WORKFLOW_VERSION, crate::workflow_resources::workflow_hash(), crate::trip::source_hash(), crate::trip::overlay_hash()])?;
+    task_access::end_for_child_in(transaction, child.parent_attempt_id)?;
     crate::knowledge::freeze_task_knowledge_in(transaction, &knowledge, &new_attempt)?;
     transaction.execute("INSERT INTO trip_attempt_profiles(attempt_id,role,settings_revision,activation_id,source,profile_json,profile_hash,project_config_revision_id,project_configuration_hash,adapter_name,adapter_hash,capability_id,capability_key,capability_proof_hash,bound_at)
         SELECT ?1,role,settings_revision,activation_id,source,profile_json,profile_hash,project_config_revision_id,project_configuration_hash,adapter_name,adapter_hash,capability_id,capability_key,capability_proof_hash,?2 FROM trip_attempt_profiles WHERE attempt_id=?3",

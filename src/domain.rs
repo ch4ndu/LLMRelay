@@ -329,6 +329,14 @@ pub struct ProviderInstallationDto {
     pub writer_supported_versions: Vec<String>,
     pub trip_requires_worktree: Option<bool>,
     pub writer_requires_worktree: Option<bool>,
+    #[serde(default)]
+    pub manager_terminal_supported: bool,
+    /// Whether the installed profile can honor a task grant. Ordinary account,
+    /// model, artifact and workspace checks are still required.
+    #[serde(default)]
+    pub trip_task_access: bool,
+    #[serde(default)]
+    pub writer_task_access: bool,
     pub guidance: Option<String>,
 }
 
@@ -2011,6 +2019,8 @@ pub struct ProjectDto {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TaskDto {
+    #[serde(default)]
+    pub task_access: serde_json::Value,
     pub id: String,
     pub project_id: String,
     #[serde(default)]
@@ -4549,6 +4559,18 @@ pub enum HumanCommand {
         task_id: String,
         expected_version: i64,
     },
+    AuthorizeTaskAccess {
+        operation_id: String,
+        task_id: String,
+        expected_version: i64,
+        scope_hash: String,
+    },
+    RevokeTaskAccess {
+        operation_id: String,
+        task_id: String,
+        expected_version: i64,
+        grant_id: String,
+    },
     MakeReady {
         operation_id: String,
         task_id: String,
@@ -4858,6 +4880,8 @@ impl HumanCommand {
             | Self::CreateTask { operation_id, .. }
             | Self::UpdateTask { operation_id, .. }
             | Self::DeleteDraftTask { operation_id, .. }
+            | Self::AuthorizeTaskAccess { operation_id, .. }
+            | Self::RevokeTaskAccess { operation_id, .. }
             | Self::MakeReady { operation_id, .. }
             | Self::SetQueuePaused { operation_id, .. }
             | Self::AddDependency { operation_id, .. }

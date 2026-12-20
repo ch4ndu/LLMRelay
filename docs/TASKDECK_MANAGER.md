@@ -25,14 +25,21 @@ has the keyboard, release it there first.
 
 | Session | What to expect |
 | --- | --- |
-| Structured Codex Manager on exact `codex-cli 0.178.0`, after the team is rechecked | The native Codex terminal accepts plain-text questions between turns and steering during the current turn. A new turn can use provider quota. |
+| Structured Codex Manager using the 0.178.0 profile, after the team is rechecked | The native Codex terminal accepts plain-text questions between turns and steering during the current turn. A new turn can use provider quota. |
 | A qualified terminal-based Manager | Watch connects to the supervised provider terminal. Availability depends on the exact provider version and role. |
 | Older structured Codex Manager or an earlier saved session without terminal support | **Activity** is read-only. Use plan or result feedback. Upgrading a CLI cannot convert a running session. |
 
-Interactive Manager qualification for Claude Code 2.1.352 and AGY 1.6.1
-is [planned after the redesign](NEXT_MILESTONE_PLAN.md#next-after-the-redesign).
-Signing in through the CLI and passing a writer check do not qualify a
-Manager. Check **Providers** before choosing a team.
+AgentPane includes the Codex 0.178.0 profile. For Codex 0.179.0, update
+both the app and service and choose **Providers → Check for compatibility
+updates**. The [signed update](PROVIDER_COMPATIBILITY.md) must cover the
+Manager on your exact build. Recheck the team and start a new task.
+Earlier app versions require 0.178.0 for interactive structured Managers.
+
+Claude Code 2.1.352 needs its own TRIP Manager entry. Update the app and
+service to close the Manager automatically at final handoff. On older
+versions, a Manager can remain open at Review and hold a session slot.
+Return the keyboard in Watch if the service is waiting to close the session.
+See the [separate interactive Manager checks for Claude and AGY](NEXT_MILESTONE_PLAN.md#next-after-the-redesign).
 
 The interactive Codex path is for the Manager working on a TRIP task.
 Discovery, access checks, other structured Codex roles and the Single agent

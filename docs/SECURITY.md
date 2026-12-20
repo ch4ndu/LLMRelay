@@ -17,6 +17,38 @@ A confirmed save removes the matching local draft. If the service response
 is missing, check the request status before creating another task.
 Switching to an empty workspace leaves the original drafts in place.
 
+## Full access for this task
+
+The default is to ask at each decision. On a prepared task in a separate
+workspace, **Authorize and queue** lets AgentPane start that task even when
+automatic start is off. The confirmation names the exact working folder,
+agent settings and available checks. It can spend quota on multiple turns.
+
+- The service binds the decision to one request, team, configuration, starting
+  revision, workspace and attempt. It rechecks scope before dispatch and
+  before responding to a covered command. Each allowed request gets its own
+  record. No reusable permission rule, CLI preference or preset is created.
+- AgentPane checks full access separately from ordinary CLI support before
+  offering paid setup. A changed installation can require new checks.
+  Supported Codex and Claude profiles can use their normal guarded tools.
+  Requests for extra access, provider sign-in, trust and Mac prompts still
+  require attention. Original-folder access and Antigravity use the usual
+  prompts. Preparing new agents can require separate paid checks.
+- TRIP still needs an independent plan review. The service records its
+  approval of that exact reviewed plan and permission to implement it.
+  Only the Implementer edits the workspace. Review budgets, protected paths
+  and the fresh Final Verifier still apply.
+- Project checks run on the Mac outside the agent sandbox. A check can
+  access the network or execute a script changed by an agent. For TRIP the
+  confirmation covers the enabled project checks the plan can select.
+  A denial takes precedence. Inspect failures before retrying.
+- **Pause** stops work while preserving the grant. **Revoke access** withdraws
+  authority and requests a pause on an active run. A queued task goes back to
+  Drafts. Already executed commands, file changes and quota use remain.
+  Changed settings can require a fresh review. The grant ends at result
+  review or cancellation. A sibling task or a new attempt needs its own
+  decision. Acceptance, applying changes and publishing are separate.
+
 ## What you are allowing
 
 AgentPane supervises coding tools that run on your own machine. To do that, it
@@ -253,16 +285,18 @@ repository and service database stayed inaccessible. The app does not supply
 this view. Introducing it would change the launch policy and require separate
 review and fresh and resumed native qualification.
 
-Other versions require a reviewed compatibility update. Matching the bundle
-makes a profile eligible for verification; it does
-not mark the profile Supported or reuse evidence from another executable,
-model, effort, role, or policy. Open the draft's **Task settings** and choose
+Other versions require a reviewed compatibility update. For example, Claude
+Code 2.1.352 needs a signed entry for each feature using the 2.1.351 profile.
+The first update covered only diagnostics and the Single agent writer.
+Each TRIP role requires separate coverage. Matching a profile makes it
+eligible for verification. The service still requires evidence for the exact
+executable, model, effort, role and policy. Open the draft's **Task settings** and choose
 **Prepare and queue** to review the required checks. Claude's `default` permission mode is
 displayed as Manual for managed role sessions. You decide whether to grant
 permission for an Implementer’s requests. For a read-only Claude role, you can choose
 **Allow once** only for one direct `role report`, `role context --index`, or
 `role context --page <cursor>` invocation of that session's configured `agentpane`
-executable. An ordinary Claude 2.1.347 or 2.1.351 Manager can also request one-time
+executable. An ordinary Claude Manager using the 2.1.347 or 2.1.351 profile can also request one-time
 approval for `role select-checks --json` during planning and
 `role submit-conformance --json` during checks. The latter must name the
 current candidate and active project configuration. The service still
@@ -351,11 +385,13 @@ The adapter binds its digest to profile evidence, disables native hooks and
 subagents, and refuses unexpected instruction sources. Only the Single
 agent writer and the TRIP Implementer may edit the isolated worktree. The
 other five TRIP roles run read-only. Ordinary writer sessions can request
-one-time command review. Approved commands remain in that sandbox. Neither
-release can use saved approval rules or native privilege escalation.
-The service checks that both package helpers are executable. It binds
-launch and resume to the CLI fingerprint and exact reported release.
-The package check does not authenticate the helper binaries.
+one-time command review. Approved commands remain in that sandbox. The
+adapter disallows saved approval rules and native privilege escalation.
+The service binds launch and resume to the CLI fingerprint and exact
+reported release. Checking for executable helpers alone cannot establish
+their origin. For a [signed mapping](PROVIDER_COMPATIBILITY.md) such as
+0.179.0 to 0.178.0, the writer and each TRIP role also require matching
+SHA-256 digests for the CLI, `codex-code-mode-host` and `codex-exec-server`.
 
 TRIP uses role-specific tools over private pipes. Setup and runtime probes
 have separate tool restrictions. AgentPane checks the bridge process, role,
@@ -364,9 +400,12 @@ Git index with the attempt base at candidate capture and records the result
 for the Manager and reviewers. This leaves the protected Git directory
 outside the role sandbox.
 
-For an ordinary TRIP Manager on exact `codex-cli 0.178.0`, a rechecked
-team can use the [native terminal in Watch](TASKDECK_MANAGER.md). The
-`--remote` client connects to a private Unix socket in a temporary home.
+For an ordinary TRIP Manager, the service uses the resolved 0.178.0
+profile to select the [native terminal in Watch](TASKDECK_MANAGER.md).
+A mapped build requires the updated app and service and a rechecked team.
+The terminal handshake must match the installed CLI version, even when
+the adapter comes from an earlier profile. The `--remote` client connects
+to a private Unix socket in a temporary home.
 The adapter authenticates the client process and binds it to the managed
 thread. It accepts one plain-text input at a time. Steering must name the
 current turn. The adapter rebuilds each request without client-provided
@@ -390,6 +429,11 @@ rejected during preflight; default-off settings alone are not the boundary.
 The disabled feature list participates in the capability identity. Codex 0.170.0 cannot disable realtime conversation in its native terminal. Its structured conversation release has a separate protocol and admission contract. [November CLI qualification](provider-qualification-20261011.md#november-19-2026-cli-compatibility)
 
 ## Database restore confidentiality and authority
+
+The first beta requires both AgentPane’s SQLite application ID (`APNE`) and
+schema version 1. A matching version alone cannot identify an AgentPane
+database. Startup and restore reject incompatible databases. **Start fresh…**
+creates a separate workspace and leaves the old database, drafts and backups in place.
 
 Database restore points contain sensitive application state, unlike sanitized
 diagnostic exports. Keep their private directories and quarantine under the

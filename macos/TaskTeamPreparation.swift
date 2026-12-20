@@ -18,7 +18,7 @@ func nextTeamPreparation(_ scope: PreparationScope, model: DesktopModel) async t
     }
     let preview = try await RuntimeInspection.inspect(profiles + [manager.config], model: model)
     try Task.checkCancellation()
-    let local = RuntimeInspection(preview: preview, bindings: [], revision: scope.state["revision"])
+    let local = RuntimeInspection(preview: preview, fullAccess: scope.fullAccess)
     if let issue = managerTerminalIssue(local.installation(manager.config)) { return .blocked(issue) }
     if !profiles.contains(manager.config), let issue = local.issue(manager.config) {
         return .blocked("Manager · " + issue)
@@ -127,7 +127,7 @@ private struct TeamPreparation {
         PreparationGrant("team-checks-" + setupID, "Check this team",
             "Allow up to six starts and five follow-ups for this team. Each can use quota and make several paid requests. Matching checks can be reused.\n\n" +
             "The Manager can read selected project files. Only the Implementer can edit the separate test folder. Project files stay unchanged. Saving the team needs your approval.\n\n" +
-            project["repository_path"].text + "\n\n" + roster)
+            project["repository_path"].text + "\n\n" + roster + scope.checkNotice)
     }
     private func recovery(_ reason: String) -> PreparationStep {
         .blocked(reason + " Open Project settings to review the interruption.")
@@ -381,7 +381,7 @@ private struct TeamPreparation {
         let grant = !discovery && role == "manager"
             ? PreparationGrant("team-manager-recheck-" + attempt.text, "Check the Manager again",
                                "The previous result expired. One start and one follow-up in a separate test folder can make several paid requests.\n\n" +
-                               project["repository_path"].text + "\n" + profile["model"].text + " · " + profile["effort"].text)
+                               project["repository_path"].text + "\n" + profile["model"].text + " · " + profile["effort"].text + scope.checkNotice)
             : checkGrant
         if session.isNull {
             let operation = "team-start-" + attempt.text + "-" + role

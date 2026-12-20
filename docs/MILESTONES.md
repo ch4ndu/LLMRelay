@@ -1,5 +1,122 @@
 # AgentPane milestones
 
+## Initial beta database
+
+Ship one fresh schema, version 1. Cover first launch, reopening current
+data, rejecting an incompatible database without changing it, and
+[backup and recovery](OPERATIONS.md#database-restore-points). Historical
+upgrade work and rehearsals below are outside the beta release checks.
+
+## Shared project memory
+
+The [memory delivery plan](TASKDECK_SHARED_MEMORY_PLAN.html#delivery) covers
+lesson capture, visibility and controls across providers. Phase A merged in
+`673ba39`. Phases B–D landed in `275bf33` with lesson controls, delivery
+history, recurring observations and evidence-backed project guides.
+
+## After shared memory
+
+### First priority — Full access for this task
+
+**Complete for prepared Codex and Claude teams in separate workspaces.** In **New task**, choose
+[Full access for this task](SECURITY.md#full-access-for-this-task) to let
+Single agent or TRIP work up to result review. The usual prompts remain the
+default. First-time setup, provider trust, failed checks and changes outside
+the reviewed scope can still need input. Original folder and Antigravity
+keep the usual prompts.
+
+- [x] Before launch, show the task, agents, exact working folder, file and
+  command access, network access and potential quota use in one confirmation.
+  Explain that original-folder edits take effect immediately. Check each
+  selected CLI and role for unattended support before offering paid setup.
+  If support is unknown, say so and offer a compatible choice or the usual
+  prompts.
+- [x] Check CLI sign-in and compatibility before paid preparation. Warn about
+  folder trust, startup scripts and Mac or organization approvals. Some prompts
+  appear only when a session opens. Show the current request and link to
+  **Open session** so the user can resolve it.
+- [x] Cover preparation, plan approval after independent review, file changes,
+  tools, commands, checks, handoffs, resumes and repair rounds within that
+  authorization. Let the agents resolve routine implementation choices.
+  Use supported provider controls. Preserve read-only roles, protected paths,
+  review limits and a fresh Final Verifier. Record which actions the initial
+  decision authorized. Keep **Pause** and **Revoke access** available.
+- [x] Bind access to this task, team and workspace. Recheck it on restart.
+  Stop on revocation, a change outside the grant or a mandatory external
+  prompt. Explain what happened and link to the exact action needed. End
+  access when the result is ready for the user to review or the task is
+  cancelled. Never transfer it to another task or save it in a preset,
+  recipe, project rule or global CLI setting.
+- [x] Deliver the saved result, diff and verification evidence for review.
+  Keep acceptance, applying a separate result and publishing changes under
+  the user's control.
+
+**Release check.** For every supported combination, run a disposable task
+from the initial confirmation to review with no further user input. Test
+Single agent and TRIP, including a mixed-team handoff, a repair and a resume.
+Check revocation and a blocked provider separately. Queue a second task
+in the same project and verify that it receives no access from the first.
+
+**Development verification on December 20.** Codex 0.178.0 and Claude 2.1.352 each
+completed a disposable Single agent task and its project check with one
+grant. Separate runs verified pausing and resuming a retained Codex session,
+revoking a running task and leaving ungranted siblings queued. An all-Codex
+TRIP task reached Review without intervention after independent plan, code
+and final reviews, two Manager resumes and a passing project check.
+
+In a second all-Codex run the Plan Reviewer requested a more precise
+file check. The Manager revised the plan. Only the independently approved
+revision received permission to edit. The project check, code review and
+fresh final review passed without further input. Access expired at Review
+and the original file stayed unchanged.
+
+A mixed team with a Codex Manager and Claude Code 2.1.351 Plan Reviewer
+reached Review in 8 minutes 38 seconds without input after authorization.
+The service denied the reviewer’s extra shell inspection, allowed its
+report once and saved no permission rule. The Manager resumed three times.
+The original project stayed unchanged and the sibling received no grant.
+The reverse pairing and a plan revision have contract coverage.
+
+Claude required trust for the test repository and the separate project
+before authorization. Only the disposable service used the previously
+installed 2.1.351 CLI. The [first Claude 2.1.352 compatibility update](provider-qualification-20261011.md#claude-21352-single-agent-writer)
+covered sign-in and Single agent writing. The [December 20 checks](provider-qualification-20261011.md#december-20-compatibility-checks)
+exercise TRIP on Claude 2.1.352 and Codex 0.179.0 separately and together.
+The updated mixed team reached Review after one grant in 6 minutes 34 seconds.
+The native UI walkthrough used a test copy of the Swift screens and the
+packaged service. It covered setup, a saved team, a Single agent task, Watch,
+result review and both diff layouts. External automation of the unmodified
+app requires macOS Accessibility access.
+
+### Follow-up milestones
+
+1. **Preserve work.** Restore unsent line comments after quitting, flag
+   outdated comments, compare changes since the last review and turn an
+   unavailable writer's feedback into an editable linked draft.
+2. **Manage unattended work.** Preview what can run, what will wait and
+   why. Show known usage limits, cap starts and repeated failures, and
+   summarize changes since the user left. Let users hold new builds or
+   reduce concurrency while lightweight work continues.
+3. **Show evidence for each requirement.** Link checks, screenshots and
+   recordings to the reviewed result. Flag unverified behavior, explain
+   reused or repeated checks and offer a focused regression check after a fix.
+4. **Continue across agents.** Save progress before limits, preview a
+   provider handoff with missing context or files clearly identified, and
+   offer side questions in Watch separately from steering and queued notes.
+   Revalidate access before changing providers.
+5. **Connect native tools.** Turn screenshots, selected text, logs and
+   GitHub or Linear issues into editable drafts. Add Mac Shortcuts, save
+   successful tasks as recipes, reuse them from New task and prepare a
+   pull request summary locally. Creating a draft starts no agent.
+6. **Compare approaches.** Start with alternative proposals. Offer optional
+   implementations in separate workspaces with the same criteria and a
+   preview of extra usage. Coordinate related work across repositories
+   through separately authorized tasks.
+
+Automatic task breakdown into parent and child cards and conflict detection
+between parallel tasks are outside this roadmap. Existing task dependencies
+and safeguards when applying results stay in place.
+
 ## Task preparation from the board
 
 The [first-task flow](PROJECT_SETUP.md#choose-your-setup-path) starts from
@@ -9,7 +126,8 @@ an interrupted check in **Project settings → Repository & defaults**.
 **Providers** shows local status, usage and verification history.
 
 The [Manager terminal](TASKDECK_MANAGER.md) release checks include a
-rechecked team using structured Codex CLI 0.178.0. Verify that plain-text
+rechecked team using the Codex 0.178.0 profile. On 0.179.0, install the
+matching signed update and use the updated app and service. Verify that plain-text
 questions and active steering stay on the same thread, the original bridge
 keeps tool and permission authority, and input ends at handoff. Older
 structured Manager sessions remain activity-only.
@@ -23,7 +141,7 @@ permission and result acceptance remain separate decisions.
 
 ## Next after the redesign — Claude and AGY Managers
 
-The next milestone is to qualify **Claude Code** and **Google Antigravity
+Track qualification of **Claude Code** and **Google Antigravity
 (AGY Neon)** as interactive TRIP Managers on the redesigned Mac app.
 Start with Claude Code 2.1.352 and AGY 1.6.1, the versions observed on
 December 19. Confirm the installed versions again before starting.
@@ -35,9 +153,6 @@ December 19. Confirm the installed versions again before starting.
   Watch, a resumed conversation, review and the next queued task. Record
   the exact versions and independently review the evidence before enabling
   the role. Follow the [qualification plan](NEXT_MILESTONE_PLAN.md#next-after-the-redesign).
-- [ ] Revisit the [shared memory plan](TASKDECK_SHARED_MEMORY_PLAN.html)
-  with a handoff between two providers. Keep the existing project ledger
-  and explicit knowledge attachments available.
 
 ## macOS service startup
 

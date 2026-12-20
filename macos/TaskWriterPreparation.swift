@@ -6,7 +6,7 @@ let singleAgentWorkspaceIssue = "Choose Separate workspace for Single agent. Age
 
 @MainActor
 func nextWriterPreparation(_ scope: PreparationScope, model: DesktopModel) async throws -> PreparationStep {
-    try await writerPreparation(scope) { try await inspectWriterProbe($0, model: model) }
+    try await writerPreparation(scope) { try await inspectWriterProbe($0, model: model, fullAccess: scope.fullAccess) }
 }
 
 private let writerChanged = "The agent or project settings changed. Reopen the task and check your selection."
@@ -312,7 +312,7 @@ private struct WriterTest {
                 existing = ""
             }
             let grant = PreparationGrant("test-\(key)-\(existing)", "Run one agent test?",
-                "\(details)\n\nThe agent can read and edit a separate copy. This test replaces any earlier unapproved result. It can make multiple paid requests and start immediately, even with automatic start off. Your queue settings won’t change.")
+                "\(details)\n\nThe agent can read and edit a separate copy. This test replaces any earlier unapproved result. It can make multiple paid requests and start immediately, even with automatic start off. Your queue settings won’t change." + scope.checkNotice)
             if case .control(let name, let title) = action {
                 return .send(PreparationCommand("writer-\(name)-\(probe.id)", title,
                     ["kind": "control", "task_id": probe["id"], "action": .string(name),

@@ -23,10 +23,10 @@ to check the original-folder queue, use `cargo test --locked --test contracts
 original_queue_`. Confirm that the intended tests actually ran.
 
 Use `./scripts/verify.sh --quick` for a broader development check. It covers
-project import, team selection, queue order, review and permissions, provider
+project import, team selection, queue order, task-scoped access, review and permissions, provider
 compatibility, session control, recovery, the project ledger and saved changes.
 It includes the local terminal tests and type-checks Swift on macOS. It skips
-release compilation, live service installation and the full upgrade matrix.
+release compilation, live service installation and the full Rust suite.
 It cannot issue a release receipt.
 
 ### Release verification
@@ -91,15 +91,16 @@ same name aside first. The image has no Developer ID signature or notarization.
 ## Check a Codex candidate locally
 
 Extract the complete, verified Codex package to a separate directory.
-Keep the reviewed CLI installed while comparing versions. On macOS,
-0.177.4 and 0.178.0 need both `codex-code-mode-host` and
-`codex-exec-server` beside the executable. The standalone binary can
-generate schemas even when it cannot start a managed turn. On an Apple
-Silicon Mac with Homebrew and Python 3.9 or newer, run the following.
+For both the baseline and candidate on macOS, keep `codex-code-mode-host`
+and `codex-exec-server` beside the resolved CLI. Each helper must be an
+executable file. The check rejects symlinked helpers. The standalone CLI
+can generate schemas even when it cannot start a managed turn.
+This example compares a 0.179.0 candidate with an installed 0.178.0
+baseline on an Apple Silicon Mac with Homebrew and Python 3.9 or newer.
 
 ```sh
 python3 scripts/check-codex-upgrade.py --baseline /opt/homebrew/bin/codex \
-  --candidate /path/to/codex-package/bin/codex --version 0.178.0
+  --candidate /path/to/codex-package/bin/codex --version 0.179.0
 ```
 
 The script checks exact versions, reports changed fields in app-server
@@ -110,6 +111,12 @@ It requests no model turns. Any schema change, including a description edit,
 produces a nonzero exit even when the replay and policy tests pass. Review
 the reported JSON paths before live qualification. Running this check leaves
 the supported versions unchanged.
+
+If the candidate uses an existing contract, follow the [signed catalog
+process](PROVIDER_COMPATIBILITY.md#prepare-and-review). Keep the embedded
+versions and selectors unchanged. Verify each feature against the exact
+candidate and both helpers. For interactive Watch on 0.179.0, test the
+updated app and service with the 0.178.0 Manager profile and a rechecked team.
 
 ### Build the isolated Codex qualification host
 
@@ -122,14 +129,18 @@ cargo build --locked --release --bin agentpane --features codex-qualification \
   --target-dir .local/codex-qualification
 ```
 
-The feature lets the bridge recognize the candidate during isolated testing.
-The writer fixture requires an exact
-CLI version such as `codex-cli 0.178.0` and the corresponding executable on
-its private PATH. Its provisional contract cannot activate a project. The
-separate Explorer fixture accepts the full version in
+For a candidate mapped to the current structured profile, set
+`AGENTPANE_NATIVE_QUALIFICATION_CATALOG` to the absolute path of the
+signed test catalog. Use an isolated copy with the same test public key
+for the fixture and the host. Keep that key out of production builds.
+The writer fixture imports the catalog into its disposable instance and
+checks the exact CLI version, both helpers and the expected policy hash
+before the first turn. Put the matching package on its private PATH.
+The provisional contract cannot activate a project. The separate Explorer
+fixture accepts the full version in
 `AGENTPANE_CODEX_TRIP_PAIR_VERSION`. Both live fixtures use model quota.
 
-When promoting a reviewed release, add its exact version to
+When shipping a new built-in contract, add its reviewed version to
 `STRUCTURED_VERSIONS`, clear `QUALIFICATION_VERSION` and add separate selectors for the workflows with
 reviewed evidence. Keep existing selector IDs and contract IDs stable.
 Changing an existing contract requires fresh project proof. A new sibling
@@ -171,22 +182,17 @@ deduplication, business-state preservation and targets beyond display windows.
 They use disposable files and stored hooks; they do not launch a model session
 or establish a real upstream outage.
 
-## Pre-upgrade restore-point checks
+## Fresh database and restore checks
 
-Run `cargo test --locked --lib database::tests::` and
-`cargo test --locked --lib store::interruption_tests::restorepoint_` for capacity,
-publication, retention and older-schema recovery. The existing inline fixtures
-use genuine schema differences for versions 31–36 and committed WAL data. They
-exercise backup, upgrade, restore, authority revocation and held startup, plus
-capacity, corruption, contention, manifest mismatch and interruption refusals.
-An intermediate migration failure checks that earlier recovery points survive
-retries and that the restore journal remains usable.
+The initial beta creates schema 1 from `migrations/001_initial.sql`.
+Use disposable instances for startup and recovery checks. Cover a fresh
+database, reopening current data and refusing incompatible files. Earlier
+development schemas have no upgrade path or test matrix.
 
-Use `cargo test --locked --test contracts m4a_` for the existing lock, snapshot,
-quarantine and restore-journal contracts. These checks use disposable instances;
-they do not migrate or restore the user's instance. The final Rust matrix also
-includes the library, contract and runtime suites. Native provider and unchanged
-native interface evidence remain separate from these storage checks.
+Run `cargo test --locked --lib database::tests::` for backup and storage
+checks and `cargo test --locked --lib store::interruption_tests::restorepoint_new_current_`
+for startup and locking. Use `cargo test --locked --test contracts m4a_`
+for snapshot verification, quarantine and interrupted restore.
 
 ## Package contents
 

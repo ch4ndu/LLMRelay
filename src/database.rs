@@ -3,8 +3,7 @@ use crate::domain::{
     DecisionEvidenceState, DecisionOwner, DecisionPrerequisite, RestartCandidateResult,
 };
 use crate::store::{
-    require_current_schema, require_maintenance_schema, Store, CURRENT_SCHEMA_VERSION,
-    SERVICE_UPGRADABLE_SCHEMA_VERSIONS, STATE_DATABASE_BUSY_TIMEOUT,
+    require_current_schema, Store, CURRENT_SCHEMA_VERSION, STATE_DATABASE_BUSY_TIMEOUT,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Utc};
@@ -35,14 +34,13 @@ const HOLD_ID: &str = "database-restore-hold";
 const MAX_BACKUPS: usize = 10;
 const MAX_BACKUP_AGE_DAYS: i64 = 30;
 const MAX_BACKUP_BYTES: u64 = 5 * 1024 * 1024 * 1024;
-const MIGRATION_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
 const ONLINE_COPY_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 #[cfg(test)]
 thread_local! {
-    pub(crate) static TEST_INTERRUPT_BACKUP_BEFORE_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_INTERRUPT_BACKUP_BEFORE_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEST_BACKUP_PUBLICATION_FAILURE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
-    pub(crate) static TEST_AVAILABLE_CAPACITY: std::cell::RefCell<std::collections::VecDeque<u64>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    static TEST_NO_CAPACITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[derive(Debug, Default)]
@@ -218,11 +216,10 @@ struct BackupManifest {
     sqlite_schema_version: i64,
     integrity_check: String,
     foreign_key_violations: u64,
-    // Absent in pre-retention-domain manifests; such points are never pruned automatically.
+    // Backups without a source identity are never pruned automatically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_instance: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    conversation_restore_epoch: Option<String>,
+    conversation_restore_epoch: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -269,6 +266,7 @@ enum DisplacedInventory {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct RestoreJournal {
     schema: u32,
+    application_id: i64,
     operation_id: String,
     backup_manifest_sha256: String,
     backup_database_sha256: String,
@@ -328,52 +326,7 @@ pub fn check(paths: &InstancePaths) -> Result<serde_json::Value> {
 pub(crate) fn open_service_locked(paths: &InstancePaths, lock: &InstanceLock) -> Result<Store> {
     validate_lock_file(&lock.file, &paths.lock_file)?;
     validate_live_database_family(paths)?;
-    if !paths.database.exists() {
-        return Store::open_service(&paths.database);
-    }
-    let source = Store::open_maintenance_readonly(&paths.database)
-        .context("inspect service database before upgrade")?;
-    let connection = source.lock()?;
-    let transaction = connection
-        .unchecked_transaction()
-        .context("begin pre-upgrade source read")?;
-    let version = require_maintenance_schema(&transaction)?;
-    if version == CURRENT_SCHEMA_VERSION {
-        drop(transaction);
-        drop(connection);
-        drop(source);
-        return Store::open_service(&paths.database);
-    }
-    let (integrity, foreign_keys) =
-        sqlite_checks(&transaction).context("check source database before upgrade")?;
-    if integrity != "ok" || foreign_keys != 0 {
-        bail!("source database cannot be upgraded: integrity={integrity}, foreign_key_violations={foreign_keys}")
-    }
-    let destination = backup_root(paths, None)?;
-    validate_backup_destination(paths, &destination)?;
-    let source_instance = backup_source_instance(paths)?;
-    let (backup_budget, migration_budget) = source_storage_budgets(paths, &transaction)?;
-    require_upgrade_capacity(&destination, &paths.state, backup_budget, migration_budget)?;
-    create_private_directory(&destination)?;
-    let copied = copy_backup_locked(&destination, &transaction, None)
-        .context("copy pre-upgrade restore point")?;
-    drop(transaction);
-    drop(connection);
-    drop(source);
-    let snapshot = finalize_backup(&destination, copied, &source_instance, None)
-        .and_then(PublishedBackup::require_complete)
-        .context("publish verified pre-upgrade restore point")?;
-    let backup = snapshot["backup"]
-        .as_str()
-        .context("published backup path missing")?;
-    // No writable source open is permitted until publication and this second space check.
-    require_capacity(&paths.state, migration_budget)
-        .with_context(|| format!("migration capacity after verified restore point {backup}"))?;
-    Store::open_service(&paths.database).with_context(|| {
-        format!(
-            "database upgrade from schema {version} failed; verified restore point: {backup}; offline recovery uses `agentpane database --data-dir <instance> restore <backup>` with this point"
-        )
-    })
+    Store::open_service(&paths.database)
 }
 
 pub fn backup(paths: &InstancePaths, configured: Option<&Path>) -> Result<serde_json::Value> {
@@ -388,7 +341,7 @@ pub fn backup(paths: &InstancePaths, configured: Option<&Path>) -> Result<serde_
     let connection = source.lock()?;
     let transaction = connection.unchecked_transaction()?;
     require_current_schema(&transaction)?;
-    let (backup_budget, _) = source_storage_budgets(paths, &transaction)?;
+    let backup_budget = source_backup_budget(paths, &transaction)?;
     require_capacity(&destination, backup_budget).context("backup destination capacity")?;
     create_private_directory(&destination)?;
     let copied = copy_backup_locked(&destination, &transaction, None)?;
@@ -432,7 +385,7 @@ pub(crate) fn backup_online(
         hook();
     }
     control.check()?;
-    let (budget, _) = source_storage_budgets(paths, &transaction)?;
+    let budget = source_backup_budget(paths, &transaction)?;
     require_capacity(destination, budget).context("backup destination capacity")?;
     create_private_directory(destination)?;
     let copied = copy_backup_locked(destination, &transaction, Some(control))?;
@@ -527,7 +480,7 @@ fn finalize_backup(
     let manifest = (|| -> Result<BackupManifest> {
         check_control()?;
         target.pragma_update(None, "query_only", "ON")?;
-        let sqlite_schema_version = require_maintenance_schema(&target)?;
+        require_current_schema(&target)?;
         let (integrity, foreign_keys) = sqlite_checks(&target)?;
         if integrity != "ok" || foreign_keys != 0 {
             bail!(
@@ -549,20 +502,16 @@ fn finalize_backup(
             database_file: "database.sqlite3".to_owned(),
             database_bytes,
             database_sha256,
-            sqlite_schema_version,
+            sqlite_schema_version: CURRENT_SCHEMA_VERSION,
             integrity_check: integrity,
             foreign_key_violations: foreign_keys,
             source_instance: Some(source_instance.to_owned()),
-            conversation_restore_epoch: if sqlite_schema_version >= 44 {
-                // Published snapshots must remain sidecar-free for ownership classification.
-                Some(open_sqlite_for_verification(&database)?.query_row(
-                    "SELECT restore_epoch FROM conversation_runtime WHERE singleton=1",
-                    [],
-                    |row| row.get(0),
-                )?)
-            } else {
-                None
-            },
+            // Published snapshots must remain sidecar-free for ownership classification.
+            conversation_restore_epoch: open_sqlite_for_verification(&database)?.query_row(
+                "SELECT restore_epoch FROM conversation_runtime WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )?,
         };
         write_private_json(&staging.join("manifest.json"), &manifest)?;
         sync_directory(&staging)?;
@@ -638,13 +587,7 @@ pub fn verify(backup: &Path) -> Result<serde_json::Value> {
     }
     let connection = open_sqlite_for_verification(&database)?;
     connection.pragma_update(None, "query_only", "ON")?;
-    let actual_schema = require_maintenance_schema(&connection)?;
-    if actual_schema != manifest.sqlite_schema_version {
-        bail!(
-            "backup manifest schema {} does not match actual SQLite schema {actual_schema}",
-            manifest.sqlite_schema_version
-        )
-    }
+    require_current_schema(&connection)?;
     let (integrity, foreign_keys) = sqlite_checks(&connection)?;
     if integrity != "ok" || foreign_keys != 0 {
         bail!(
@@ -719,6 +662,7 @@ pub fn restore(paths: &InstancePaths, backup: &Path) -> Result<serde_json::Value
     let now = Utc::now().to_rfc3339();
     let mut journal = RestoreJournal {
         schema: JOURNAL_SCHEMA,
+        application_id: crate::store::APPLICATION_ID,
         operation_id: operation_id.clone(),
         backup_manifest_sha256: sha256_file(&manifest_path(backup)?)?,
         backup_database_sha256: manifest.database_sha256.clone(),
@@ -807,7 +751,7 @@ pub fn release_hold(paths: &InstancePaths) -> Result<serde_json::Value> {
     if journal.phase != RestorePhase::Completed {
         bail!("database restore {} is not complete", journal.operation_id)
     }
-    let store = Store::open_maintenance_writable(&paths.database)?;
+    let store = Store::open_current_writable(&paths.database)?;
     let hold = store
         .restore_hold()?
         .ok_or_else(|| anyhow!("restore journal exists but its durable hold is missing"))?;
@@ -874,12 +818,10 @@ pub(crate) fn settle_restored_provider_validation(
         bail!("database restore {} is not complete", journal.operation_id)
     }
     validate_restore_file_bindings(paths, &journal)?;
-    let store = Store::open_maintenance_writable(&paths.database)?;
+    let store = Store::open_current_writable(&paths.database)?;
     let snapshot =
         |connection: &Connection| -> Result<(String, String, String, String, String, String)> {
-            if require_maintenance_schema(connection)? < 39 {
-                bail!("this backup schema has no provider-validation sessions");
-            }
+            require_current_schema(connection)?;
             if matching_restore_hold_state_in(connection, &journal)?.as_deref()
                 != Some("attention_required")
             {
@@ -1071,7 +1013,7 @@ fn finish_release(paths: &InstancePaths, journal: &mut RestoreJournal) -> Result
         bail!("restore release journal is missing verified reconciliation evidence")
     }
     validate_restore_file_bindings(paths, journal)?;
-    let store = Store::open_maintenance_writable(&paths.database)?;
+    let store = Store::open_current_writable(&paths.database)?;
     let mut connection = store.lock()?;
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = Utc::now().to_rfc3339();
@@ -1101,6 +1043,15 @@ pub(crate) fn hold_active(store: &Store) -> Result<bool> {
 fn complete_replacement(paths: &InstancePaths, journal: &mut RestoreJournal) -> Result<()> {
     validate_restore_journal(paths, journal)?;
     validate_restore_file_bindings(paths, journal)?;
+    // Recovery can resume after the original process verified the backup.
+    // Check its identity before moving any more files in this workspace.
+    if matches!(
+        journal.phase,
+        RestorePhase::Displacing | RestorePhase::Installing
+    ) && journal.staged_database.try_exists()?
+    {
+        require_current_schema(&open_sqlite_for_verification(&journal.staged_database)?)?;
+    }
     if journal.phase == RestorePhase::Verified {
         journal.phase = RestorePhase::Displacing;
         journal.updated_at = Utc::now().to_rfc3339();
@@ -1163,9 +1114,17 @@ fn complete_replacement(paths: &InstancePaths, journal: &mut RestoreJournal) -> 
 
 fn establish_restore_hold(paths: &InstancePaths, journal: &RestoreJournal) -> Result<()> {
     validate_restore_file_bindings(paths, journal)?;
-    let store = Store::open_maintenance_writable(&paths.database)?;
+    let store = Store::open_current_writable(&paths.database)?;
     let mut connection = store.lock()?;
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    require_current_schema(&tx)?;
+    // An older snapshot must never reinstate unattended task access.
+    if matching_restore_hold_state_in(&tx, journal)?.is_none() {
+        tx.execute(
+            "UPDATE task_access_grants SET state='expired' WHERE state IN ('queued','active')",
+            [],
+        )?;
+    }
     let now = Utc::now().to_rfc3339();
     let mut scheduled_repair_deliveries = Vec::<String>::new();
     let detail = serde_json::json!({
@@ -1207,115 +1166,110 @@ fn establish_restore_hold(paths: &InstancePaths, journal: &RestoreJournal) -> Re
          WHERE s.status IN ('launch_reserved','launching','running','interrupt_requested','recovery_required')",
         rusqlite::params![journal.operation_id, now],
     )?;
-    if require_maintenance_schema(&tx)? >= 48 {
-        // Spent schedule fences need fresh recovery even after exit or failed launch,
-        // independently of terminal attempt state or a surviving claim.
-        tx.execute(
-            "INSERT OR IGNORE INTO recovery_records(id,session_id,attempt_id,state,process_identity_json,detail_json,created_at,updated_at)
-             SELECT ?1 || ':session:' || s.id,s.id,rg.attempt_id,'attention_required',s.process_identity_json,
-                    json_object('kind','database_restore_session','operation_id',?1,'automatic_signal',0),?2,?2
-             FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id
-             JOIN recipe_schedule_fires f ON f.id=s.schedule_occurrence_id
-               AND f.attempt_id=rg.attempt_id AND f.authorization_id=s.schedule_authorization_id
-             WHERE f.authorization_id IS NOT NULL AND f.invocations_spent>0
+    // Spent schedule fences need fresh recovery even after exit or failed launch,
+    // independently of terminal attempt state or a surviving claim.
+    tx.execute(
+        "INSERT OR IGNORE INTO recovery_records(id,session_id,attempt_id,state,process_identity_json,detail_json,created_at,updated_at)
+         SELECT ?1 || ':session:' || s.id,s.id,rg.attempt_id,'attention_required',s.process_identity_json,
+                json_object('kind','database_restore_session','operation_id',?1,'automatic_signal',0),?2,?2
+         FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id
+         JOIN recipe_schedule_fires f ON f.id=s.schedule_occurrence_id
+           AND f.attempt_id=rg.attempt_id AND f.authorization_id=s.schedule_authorization_id
+         WHERE f.authorization_id IS NOT NULL AND f.invocations_spent>0
+           AND f.outcome IN ('waiting','reserved','running','stop_requested','recovery_required')",
+        rusqlite::params![journal.operation_id, now],
+    )?;
+    let repairs = {
+        let mut statement = tx.prepare(
+            "SELECT f.id,r.child_attempt_id,r.delivery_id,r.rework_intent_id,i.state,
+                    json_object('operation_id',?1,'occurrence_id',f.id,'intent_id',i.id,
+                      'parent_attempt_id',i.parent_attempt_id,'child_attempt_id',i.new_attempt_id,
+                      'delivery_id',r.delivery_id,'snapshot_id',r.snapshot_id)
+             FROM single_agent_repair_receipts r JOIN rework_intents i ON i.id=r.rework_intent_id
+             JOIN recipe_schedule_fires f ON f.attempt_id=r.root_attempt_id
+             WHERE f.invocations_spent>0
                AND f.outcome IN ('waiting','reserved','running','stop_requested','recovery_required')",
-            rusqlite::params![journal.operation_id, now],
         )?;
-        if require_maintenance_schema(&tx)? >= 49 {
-            let repairs = {
-                let mut statement = tx.prepare(
-                    "SELECT f.id,r.child_attempt_id,r.delivery_id,r.rework_intent_id,i.state,
-                            json_object('operation_id',?1,'occurrence_id',f.id,'intent_id',i.id,
-                              'parent_attempt_id',i.parent_attempt_id,'child_attempt_id',i.new_attempt_id,
-                              'delivery_id',r.delivery_id,'snapshot_id',r.snapshot_id)
-                     FROM single_agent_repair_receipts r JOIN rework_intents i ON i.id=r.rework_intent_id
-                     JOIN recipe_schedule_fires f ON f.attempt_id=r.root_attempt_id
-                     WHERE f.invocations_spent>0
-                       AND f.outcome IN ('waiting','reserved','running','stop_requested','recovery_required')",
-                )?;
-                let rows = statement
-                    .query_map([&journal.operation_id], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, String>(3)?,
-                            row.get::<_, String>(4)?,
-                            row.get::<_, String>(5)?,
-                        ))
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                rows
-            };
-            for (occurrence, child, delivery, intent, state, preparation) in repairs {
-                if !crate::recipes::schedule_attempt_member_in(&tx, &occurrence, &child)? {
-                    continue;
-                }
-                scheduled_repair_deliveries.push(delivery);
-                let preparation =
-                    serde_json::from_str::<serde_json::Value>(&preparation)?.to_string();
-                if !matches!(
-                    state.as_str(),
-                    "reserved" | "materializing" | "recovery_required"
-                ) {
-                    continue;
-                }
-                tx.execute(
-                    "INSERT OR IGNORE INTO recovery_records(id,attempt_id,state,detail_json,created_at,updated_at)
-                     VALUES(?1||':preparation:'||?2,?3,'attention_required',
-                       json_object('kind','database_restore_preparation','operation_id',?1,
-                         'preparation',json(?4),'automatic_signal',0),?5,?5)",
-                    rusqlite::params![journal.operation_id,intent,child,preparation,now],
-                )?;
-                tx.execute(
-                    "UPDATE rework_intents SET state='recovery_required',
-                       result_json=json_set(result_json,'$.cancellation_pending',json('true'),
-                         '$.restore_preparation',json(?1)),updated_at=?2 WHERE id=?3",
-                    rusqlite::params![preparation, now, intent],
-                )?;
-            }
-            let submissions = {
-                let mut statement = tx.prepare(
-                    "SELECT s.id,rg.attempt_id,f.id FROM sessions s
-                     JOIN role_generations rg ON rg.id=s.role_generation_id
-                     JOIN recipe_schedule_fires f ON f.id=s.schedule_occurrence_id
-                       AND f.authorization_id=s.schedule_authorization_id
-                     WHERE f.invocations_spent>0
-                       AND f.outcome IN ('waiting','reserved','running','stop_requested','recovery_required')",
-                )?;
-                let rows = statement
-                    .query_map([], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                        ))
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                rows
-            };
-            for (session, attempt, occurrence) in submissions {
-                // Copied occurrence bindings cannot establish repair membership.
-                if crate::recipes::schedule_attempt_member_in(&tx, &occurrence, &attempt)? {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO recovery_records(id,session_id,attempt_id,state,
-                             process_identity_json,detail_json,created_at,updated_at)
-                         SELECT ?1||':session:'||id,id,?3,'attention_required',process_identity_json,
-                             json_object('kind','database_restore_session','operation_id',?1,'automatic_signal',0),?4,?4
-                         FROM sessions WHERE id=?2",
-                        rusqlite::params![journal.operation_id, session, attempt, now],
-                    )?;
-                }
-            }
+        let rows = statement
+            .query_map([&journal.operation_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    for (occurrence, child, delivery, intent, state, preparation) in repairs {
+        if !crate::recipes::schedule_attempt_member_in(&tx, &occurrence, &child)? {
+            continue;
+        }
+        scheduled_repair_deliveries.push(delivery);
+        let preparation = serde_json::from_str::<serde_json::Value>(&preparation)?.to_string();
+        if !matches!(
+            state.as_str(),
+            "reserved" | "materializing" | "recovery_required"
+        ) {
+            continue;
         }
         tx.execute(
-            "UPDATE sessions SET status='recovery_required',desired_running=0,updated_at=?2
-             WHERE status NOT IN ('exited','recovery_required','launch_reserved','launching','running') AND EXISTS(
-               SELECT 1 FROM recovery_records r WHERE r.id=?1 || ':session:' || sessions.id
-                 AND r.session_id=sessions.id AND r.state='attention_required')",
-            rusqlite::params![journal.operation_id, now],
+            "INSERT OR IGNORE INTO recovery_records(id,attempt_id,state,detail_json,created_at,updated_at)
+             VALUES(?1||':preparation:'||?2,?3,'attention_required',
+               json_object('kind','database_restore_preparation','operation_id',?1,
+                 'preparation',json(?4),'automatic_signal',0),?5,?5)",
+            rusqlite::params![journal.operation_id,intent,child,preparation,now],
+        )?;
+        tx.execute(
+            "UPDATE rework_intents SET state='recovery_required',
+               result_json=json_set(result_json,'$.cancellation_pending',json('true'),
+                 '$.restore_preparation',json(?1)),updated_at=?2 WHERE id=?3",
+            rusqlite::params![preparation, now, intent],
         )?;
     }
+    let submissions = {
+        let mut statement = tx.prepare(
+            "SELECT s.id,rg.attempt_id,f.id FROM sessions s
+             JOIN role_generations rg ON rg.id=s.role_generation_id
+             JOIN recipe_schedule_fires f ON f.id=s.schedule_occurrence_id
+               AND f.authorization_id=s.schedule_authorization_id
+             WHERE f.invocations_spent>0
+               AND f.outcome IN ('waiting','reserved','running','stop_requested','recovery_required')",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    for (session, attempt, occurrence) in submissions {
+        // Copied occurrence bindings cannot establish repair membership.
+        if crate::recipes::schedule_attempt_member_in(&tx, &occurrence, &attempt)? {
+            tx.execute(
+                "INSERT OR IGNORE INTO recovery_records(id,session_id,attempt_id,state,
+                     process_identity_json,detail_json,created_at,updated_at)
+                 SELECT ?1||':session:'||id,id,?3,'attention_required',process_identity_json,
+                     json_object('kind','database_restore_session','operation_id',?1,'automatic_signal',0),?4,?4
+                 FROM sessions WHERE id=?2",
+                rusqlite::params![journal.operation_id, session, attempt, now],
+            )?;
+        }
+    }
+    tx.execute(
+        "UPDATE sessions SET status='recovery_required',desired_running=0,updated_at=?2
+         WHERE status NOT IN ('exited','recovery_required','launch_reserved','launching','running') AND EXISTS(
+           SELECT 1 FROM recovery_records r WHERE r.id=?1 || ':session:' || sessions.id
+             AND r.session_id=sessions.id AND r.state='attention_required')",
+        rusqlite::params![journal.operation_id, now],
+    )?;
     tx.execute(
         "INSERT OR IGNORE INTO recovery_records(id,session_id,attempt_id,state,detail_json,created_at,updated_at)
          SELECT ?1 || ':check:' || c.id,NULL,c.attempt_id,'attention_required',
@@ -1360,22 +1314,18 @@ fn establish_restore_hold(paths: &InstancePaths, journal: &RestoreJournal) -> Re
     tx.execute("UPDATE claims SET state='unknown',updated_at=?1 WHERE state IN ('reserved','launching','running','stopping')", [&now])?;
     tx.execute("UPDATE attempts SET status='needs_recovery',updated_at=?1 WHERE id IN (SELECT attempt_id FROM recovery_records WHERE state='attention_required' AND attempt_id IS NOT NULL)", [&now])?;
     tx.execute("UPDATE tasks SET attention='needs_recovery',updated_at=?1 WHERE id IN (SELECT task_id FROM attempts WHERE status='needs_recovery')", [&now])?;
-    if require_maintenance_schema(&tx)? >= 48 {
-        if require_maintenance_schema(&tx)? >= 49 {
-            tx.execute(
-                "UPDATE recipe_schedule_stop_targets SET restore_invalidated_at=COALESCE(restore_invalidated_at,?1)",
-                [&now],
-            )?;
-        }
-        tx.execute("UPDATE recipe_schedule_authorizations SET restore_invalidated_at=COALESCE(restore_invalidated_at,?1),
-            revoked_at=COALESCE(revoked_at,?1),revoked_by=COALESCE(revoked_by,'database_restore'),
-            revocation_reason=COALESCE(revocation_reason,'Database restore invalidated prior schedule authority')", [&now])?;
-        // Preserve the historical mode and grant reference without renewing authority.
-        tx.execute("UPDATE recipe_schedules SET paused=1,next_fire_utc=NULL,version=version+1,updated_at=?1 WHERE mode IN ('run_authorized_research','run_authorized_recipe') OR active_authorization_id IS NOT NULL", [&now])?;
-        tx.execute("UPDATE recipe_schedule_fires SET outcome=CASE WHEN invocations_spent=0 THEN 'held' ELSE 'recovery_required' END,
-            reason='Database restore invalidated launch and signal authority; reconcile exact identities before recovery'
-            WHERE authorization_id IS NOT NULL AND outcome IN ('waiting','reserved','running','stop_requested','recovery_required')", [])?;
-    }
+    tx.execute(
+        "UPDATE recipe_schedule_stop_targets SET restore_invalidated_at=COALESCE(restore_invalidated_at,?1)",
+        [&now],
+    )?;
+    tx.execute("UPDATE recipe_schedule_authorizations SET restore_invalidated_at=COALESCE(restore_invalidated_at,?1),
+        revoked_at=COALESCE(revoked_at,?1),revoked_by=COALESCE(revoked_by,'database_restore'),
+        revocation_reason=COALESCE(revocation_reason,'Database restore invalidated prior schedule authority')", [&now])?;
+    // Preserve the historical mode and grant reference without renewing authority.
+    tx.execute("UPDATE recipe_schedules SET paused=1,next_fire_utc=NULL,version=version+1,updated_at=?1 WHERE mode IN ('run_authorized_research','run_authorized_recipe') OR active_authorization_id IS NOT NULL", [&now])?;
+    tx.execute("UPDATE recipe_schedule_fires SET outcome=CASE WHEN invocations_spent=0 THEN 'held' ELSE 'recovery_required' END,
+        reason='Database restore invalidated launch and signal authority; reconcile exact identities before recovery'
+        WHERE authorization_id IS NOT NULL AND outcome IN ('waiting','reserved','running','stop_requested','recovery_required')", [])?;
     tx.execute(
         "UPDATE role_credentials SET revoked_at=COALESCE(revoked_at,?1)",
         [&now],
@@ -1446,88 +1396,80 @@ fn establish_restore_hold(paths: &InstancePaths, journal: &RestoreJournal) -> Re
     tx.execute("UPDATE freeze_intents SET state='recovery_required',error='database restore requires explicit recovery',updated_at=?1 WHERE state IN ('reserved','capturing')", [&now])?;
     tx.execute("UPDATE cmux_session_surfaces SET surface_state='lost',attachment_state='ended',actual_input_state='lost',last_error='database restore invalidated prior presentation binding',updated_at=?1 WHERE surface_state IN ('opening','open','unknown')", [&now])?;
     tx.execute("UPDATE cmux_task_workspaces SET state='retired',last_error='database restore invalidated prior workspace binding',updated_at=?1 WHERE state IN ('opening','open','unknown')", [&now])?;
-    if require_maintenance_schema(&tx)? >= 39 {
-        tx.execute(
-            "INSERT OR IGNORE INTO recovery_records(id,session_id,attempt_id,state,
-                 process_identity_json,detail_json,created_at,updated_at)
-             SELECT ?1||':provider_validation:'||s.id,s.id,NULL,'attention_required',
-                 s.process_identity_json,json_object('kind','database_restore_provider_validation',
-                     'operation_id',?1,'invocation_id',i.id,'batch_id',i.batch_id,'automatic_signal',0),?2,?2
-             FROM sessions s JOIN provider_validation_invocations i ON s.provider_validation_invocation_id=i.id
-             WHERE s.status IN ('launch_reserved','launching','running','interrupt_requested','recovery_required')
-                OR i.state IN ('reserved','running','cancel_requested','delivery_unknown')",
-            rusqlite::params![journal.operation_id, now],
-        )?;
-        tx.execute(
-            "UPDATE sessions SET status='recovery_required',desired_running=0,updated_at=?1
-             WHERE provider_validation_invocation_id IS NOT NULL
-               AND status IN ('launch_reserved','launching','running','interrupt_requested')",
-            [&now],
-        )?;
-        tx.execute(
-            "UPDATE workflow_check_authorizations SET consumed_at=COALESCE(consumed_at,?1)",
-            [&now],
-        )?;
-        tx.execute("UPDATE provider_validation_invocations SET state='cancelled',failure_reason='database restore cancelled a provider check that had not started',updated_at=?1,finished_at=?1 WHERE state='pending'", [&now])?;
-        // A restored record cannot prove whether its provider call ran.
-        tx.execute("UPDATE provider_validation_invocations SET state='delivery_unknown',failure_reason='database restore cannot show whether this provider check ran; check the provider before validating again',updated_at=?1 WHERE state IN ('reserved','running','cancel_requested')", [&now])?;
-        crate::store::finish_settled_provider_batches_in(&tx, &now)?;
-        tx.execute("UPDATE history_pane_views SET state='unknown',failure_reason='database restore cannot show whether this history pane opened; check cmux before opening another history pane',updated_at=?1 WHERE state='reserved'", [&now])?;
-    }
-    if require_maintenance_schema(&tx)? >= 44 {
-        tx.execute(
-            "INSERT OR IGNORE INTO recovery_records(id,session_id,attempt_id,state,
-                 process_identity_json,detail_json,created_at,updated_at)
-             SELECT ?1||':conversation:'||s.id,s.id,NULL,'attention_required',
-                 s.process_identity_json,json_object('kind','database_restore_conversation',
-                     'operation_id',?1,'automatic_signal',0),?2,?2
-             FROM sessions s JOIN conversation_reservations r ON r.session_id=s.id
-             WHERE r.state!='released'",
-            rusqlite::params![journal.operation_id, now],
-        )?;
-        tx.execute(
-            "UPDATE conversation_runtime SET restore_epoch=lower(hex(randomblob(16))) WHERE singleton=1",
-            [],
-        )?;
-        tx.execute(
-            "UPDATE conversations SET binding_valid=0,state='history_only',updated_at=?1",
-            [&now],
-        )?;
-        tx.execute(
-            "UPDATE conversation_admissions SET state='invalidated',updated_at=?1",
-            [&now],
-        )?;
-        tx.execute(
-            "UPDATE conversation_operations SET state='unknown',updated_at=?1
-             WHERE state IN ('reserved','sending','bound')",
-            [&now],
-        )?;
-        tx.execute(
-            "UPDATE conversation_requests SET state='expired' WHERE state='denied'",
-            [],
-        )?;
-        tx.execute(
-            "UPDATE conversation_reservations SET state='unknown',updated_at=?1 WHERE state!='released'",
-            [&now],
-        )?;
-        tx.execute(
-            "UPDATE sessions SET status='recovery_required',
-             launch_error='Restored conversation history cannot authorize signalling or resuming its old native process.',
-             desired_running=0,updated_at=?1 WHERE conversation_id IS NOT NULL
-             AND status IN ('launch_reserved','launching','running','interrupt_requested','recovery_required')",
-            [&now],
-        )?;
-    }
-    if require_maintenance_schema(&tx)? >= 47 {
-        crate::knowledge::invalidate_restored_observations_in(&tx, &journal.operation_id)?;
-    }
-    if require_maintenance_schema(&tx)? >= 43 {
-        // Restoring cannot restore knowledge of external delivery or candidate
-        // bytes. Preserve every spent reservation and repair receipt.
-        tx.execute("UPDATE single_agent_review_deliveries SET state='abandoned',reason='Database restore invalidated the delivery and its external materialization; allowance remains spent',updated_at=?1 WHERE state!='abandoned' AND result_binding_id IN (SELECT id FROM workflow_result_bindings WHERE state!='accepted') AND id NOT IN (SELECT value FROM json_each(?2))",rusqlite::params![now,serde_json::to_string(&scheduled_repair_deliveries)?])?;
-        tx.execute("UPDATE workflow_result_bindings SET state='review_blocked',state_reason='Database restore requires review recovery; no new review allowance was granted',updated_at=?1 WHERE state IN ('awaiting_review','review_running','review_changes_requested') OR (state='awaiting_human' AND id IN (SELECT result_binding_id FROM single_agent_review_deliveries WHERE state='abandoned'))",[&now])?;
-        tx.execute("UPDATE attempts SET phase='review_blocked',status='needs_input',updated_at=?1 WHERE id IN (SELECT attempt_id FROM workflow_result_bindings WHERE state='review_blocked') AND status!='done' AND NOT EXISTS(SELECT 1 FROM recovery_records r WHERE r.attempt_id=attempts.id AND r.state='attention_required')",[&now])?;
-    }
+    tx.execute(
+        "INSERT OR IGNORE INTO recovery_records(id,session_id,attempt_id,state,
+             process_identity_json,detail_json,created_at,updated_at)
+         SELECT ?1||':provider_validation:'||s.id,s.id,NULL,'attention_required',
+             s.process_identity_json,json_object('kind','database_restore_provider_validation',
+                 'operation_id',?1,'invocation_id',i.id,'batch_id',i.batch_id,'automatic_signal',0),?2,?2
+         FROM sessions s JOIN provider_validation_invocations i ON s.provider_validation_invocation_id=i.id
+         WHERE s.status IN ('launch_reserved','launching','running','interrupt_requested','recovery_required')
+            OR i.state IN ('reserved','running','cancel_requested','delivery_unknown')",
+        rusqlite::params![journal.operation_id, now],
+    )?;
+    tx.execute(
+        "UPDATE sessions SET status='recovery_required',desired_running=0,updated_at=?1
+         WHERE provider_validation_invocation_id IS NOT NULL
+           AND status IN ('launch_reserved','launching','running','interrupt_requested')",
+        [&now],
+    )?;
+    tx.execute(
+        "UPDATE workflow_check_authorizations SET consumed_at=COALESCE(consumed_at,?1)",
+        [&now],
+    )?;
+    tx.execute("UPDATE provider_validation_invocations SET state='cancelled',failure_reason='database restore cancelled a provider check that had not started',updated_at=?1,finished_at=?1 WHERE state='pending'", [&now])?;
+    // A restored record cannot prove whether its provider call ran.
+    tx.execute("UPDATE provider_validation_invocations SET state='delivery_unknown',failure_reason='database restore cannot show whether this provider check ran; check the provider before validating again',updated_at=?1 WHERE state IN ('reserved','running','cancel_requested')", [&now])?;
+    crate::store::finish_settled_provider_batches_in(&tx, &now)?;
+    tx.execute("UPDATE history_pane_views SET state='unknown',failure_reason='database restore cannot show whether this history pane opened; check cmux before opening another history pane',updated_at=?1 WHERE state='reserved'", [&now])?;
+    tx.execute(
+        "INSERT OR IGNORE INTO recovery_records(id,session_id,attempt_id,state,
+             process_identity_json,detail_json,created_at,updated_at)
+         SELECT ?1||':conversation:'||s.id,s.id,NULL,'attention_required',
+             s.process_identity_json,json_object('kind','database_restore_conversation',
+                 'operation_id',?1,'automatic_signal',0),?2,?2
+         FROM sessions s JOIN conversation_reservations r ON r.session_id=s.id
+         WHERE r.state!='released'",
+        rusqlite::params![journal.operation_id, now],
+    )?;
+    tx.execute(
+        "UPDATE conversation_runtime SET restore_epoch=lower(hex(randomblob(16))) WHERE singleton=1",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE conversations SET binding_valid=0,state='history_only',updated_at=?1",
+        [&now],
+    )?;
+    tx.execute(
+        "UPDATE conversation_admissions SET state='invalidated',updated_at=?1",
+        [&now],
+    )?;
+    tx.execute(
+        "UPDATE conversation_operations SET state='unknown',updated_at=?1
+         WHERE state IN ('reserved','sending','bound')",
+        [&now],
+    )?;
+    tx.execute(
+        "UPDATE conversation_requests SET state='expired' WHERE state='denied'",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE conversation_reservations SET state='unknown',updated_at=?1 WHERE state!='released'",
+        [&now],
+    )?;
+    tx.execute(
+        "UPDATE sessions SET status='recovery_required',
+         launch_error='Restored conversation history cannot authorize signalling or resuming its old native process.',
+         desired_running=0,updated_at=?1 WHERE conversation_id IS NOT NULL
+         AND status IN ('launch_reserved','launching','running','interrupt_requested','recovery_required')",
+        [&now],
+    )?;
+    crate::knowledge::invalidate_restored_observations_in(&tx, &journal.operation_id)?;
+    // Restoring cannot restore knowledge of external delivery or candidate
+    // bytes. Preserve every spent reservation and repair receipt.
+    tx.execute("UPDATE single_agent_review_deliveries SET state='abandoned',reason='Database restore invalidated the delivery and its external materialization; allowance remains spent',updated_at=?1 WHERE state!='abandoned' AND result_binding_id IN (SELECT id FROM workflow_result_bindings WHERE state!='accepted') AND id NOT IN (SELECT value FROM json_each(?2))",rusqlite::params![now,serde_json::to_string(&scheduled_repair_deliveries)?])?;
+    tx.execute("UPDATE workflow_result_bindings SET state='review_blocked',state_reason='Database restore requires review recovery; no new review allowance was granted',updated_at=?1 WHERE state IN ('awaiting_review','review_running','review_changes_requested') OR (state='awaiting_human' AND id IN (SELECT result_binding_id FROM single_agent_review_deliveries WHERE state='abandoned'))",[&now])?;
+    tx.execute("UPDATE attempts SET phase='review_blocked',status='needs_input',updated_at=?1 WHERE id IN (SELECT attempt_id FROM workflow_result_bindings WHERE state='review_blocked') AND status!='done' AND NOT EXISTS(SELECT 1 FROM recovery_records r WHERE r.attempt_id=attempts.id AND r.state='attention_required')",[&now])?;
     tx.commit()?;
     Ok(())
 }
@@ -1585,7 +1527,7 @@ fn displaced_inventory(paths: &InstancePaths) -> Result<DisplacedInventory> {
         }
         Err(error) => return Err(error).context("read displaced database before restore"),
     };
-    require_maintenance_schema(&connection)?;
+    require_current_schema(&connection)?;
     Ok(DisplacedInventory::Available {
         evidence: capture_inventory(&connection)
             .context("capture inventory from readable displaced database")?,
@@ -1594,28 +1536,21 @@ fn displaced_inventory(paths: &InstancePaths) -> Result<DisplacedInventory> {
 }
 
 fn capture_inventory(connection: &Connection) -> Result<serde_json::Value> {
-    let unsettled_provider_sessions = if require_maintenance_schema(connection)? >= 39 {
-        "OR (s.status='exited' AND COALESCE(json_type(s.exit_json,'$.process_group_quiescent'),'')!='true'
-             AND EXISTS(SELECT 1 FROM provider_validation_invocations i
-                        WHERE i.id=s.provider_validation_invocation_id
-                          AND i.state IN ('reserved','running','cancel_requested','delivery_unknown')))"
-    } else {
-        ""
-    };
     let sessions = collect_json_rows(
         connection,
-        &format!(
-            "SELECT json_object('kind','session','id',s.id,'status',s.status,
-                'process_identity',s.process_identity_json,
-                'recovery_process_group_id',s.recovery_process_group_id,
-                'recovery_anchor',s.recovery_anchor_json,'launch_boot_identity',s.launch_boot_identity,
-                'native_session_id',s.native_session_id,
-                'recorded_processes',json((SELECT json_group_array(json_array(pid,native_start_marker,process_group_id))
-                  FROM session_processes WHERE session_id=s.id)))
-             FROM sessions s
-             WHERE s.status IN ('launch_reserved','launching','running','interrupt_requested','recovery_required')
-               {unsettled_provider_sessions}"
-        ),
+        "SELECT json_object('kind','session','id',s.id,'status',s.status,
+            'process_identity',s.process_identity_json,
+            'recovery_process_group_id',s.recovery_process_group_id,
+            'recovery_anchor',s.recovery_anchor_json,'launch_boot_identity',s.launch_boot_identity,
+            'native_session_id',s.native_session_id,
+            'recorded_processes',json((SELECT json_group_array(json_array(pid,native_start_marker,process_group_id))
+              FROM session_processes WHERE session_id=s.id)))
+         FROM sessions s
+         WHERE s.status IN ('launch_reserved','launching','running','interrupt_requested','recovery_required')
+           OR (s.status='exited' AND COALESCE(json_type(s.exit_json,'$.process_group_quiescent'),'')!='true'
+              AND EXISTS(SELECT 1 FROM provider_validation_invocations i
+                         WHERE i.id=s.provider_validation_invocation_id
+                           AND i.state IN ('reserved','running','cancel_requested','delivery_unknown')))",
     )?;
     let checks = collect_json_rows(
         connection,
@@ -1842,7 +1777,7 @@ fn open_sqlite_for_verification(path: &Path) -> Result<Connection> {
 fn verify_sqlite_file(path: &Path) -> Result<()> {
     let connection = open_sqlite_for_verification(path)?;
     connection.pragma_update(None, "query_only", "ON")?;
-    require_maintenance_schema(&connection)?;
+    require_current_schema(&connection)?;
     let (integrity, foreign_keys) = sqlite_checks(&connection)?;
     if integrity != "ok" || foreign_keys != 0 {
         bail!(
@@ -1860,8 +1795,7 @@ fn load_manifest(backup: &Path) -> Result<(PathBuf, BackupManifest, PathBuf)> {
     let manifest: BackupManifest = serde_json::from_slice(&bytes)
         .with_context(|| format!("parse backup manifest {}", manifest_path.display()))?;
     if manifest.schema != MANIFEST_SCHEMA
-        || (manifest.sqlite_schema_version != CURRENT_SCHEMA_VERSION
-            && !SERVICE_UPGRADABLE_SCHEMA_VERSIONS.contains(&manifest.sqlite_schema_version))
+        || manifest.sqlite_schema_version != CURRENT_SCHEMA_VERSION
         || manifest.database_file != "database.sqlite3"
         || manifest.integrity_check != "ok"
         || manifest.foreign_key_violations != 0
@@ -1914,7 +1848,7 @@ fn validate_backup_instance_overlap(paths: &InstancePaths, destination: &Path) -
 fn validate_backup_destination(paths: &InstancePaths, destination: &Path) -> Result<()> {
     validate_backup_instance_overlap(paths, destination)?;
     if paths.database.exists() {
-        let store = Store::open_maintenance_readonly(&paths.database)?;
+        let store = Store::open_current_readonly(&paths.database)?;
         let connection = store.lock()?;
         let mut statement = connection.prepare("SELECT repository_path FROM projects")?;
         let repositories = statement
@@ -1945,9 +1879,7 @@ fn validate_restore_source(paths: &InstancePaths, database: &Path) -> Result<()>
             Err(error) if displaced_data_is_unreadable(&error) => return Ok(()),
             Err(error) => return Err(error).context("inspect restore source repository overlap"),
         };
-        require_maintenance_schema(&connection).map_err(|error| {
-            anyhow!("{error}; restore will not migrate or replace the existing database")
-        })?;
+        require_current_schema(&connection)?;
         let mut statement = connection.prepare("SELECT repository_path FROM projects")?;
         let repositories = statement
             .query_map([], |row| row.get::<_, String>(0))?
@@ -2371,7 +2303,7 @@ fn matching_restore_hold_state(
     paths: &InstancePaths,
     journal: &RestoreJournal,
 ) -> Result<Option<String>> {
-    let store = Store::open_maintenance_readonly(&paths.database)
+    let store = Store::open_current_readonly(&paths.database)
         .context("open installed database to verify restore hold operation binding")?;
     let connection = store.lock()?;
     matching_restore_hold_state_in(&connection, journal)
@@ -2497,7 +2429,7 @@ fn read_journal(paths: &InstancePaths) -> Result<Option<RestoreJournal>> {
     };
     let journal: RestoreJournal = serde_json::from_slice(&bytes)
         .with_context(|| format!("parse restore journal {}", path.display()))?;
-    if journal.schema != JOURNAL_SCHEMA {
+    if journal.schema != JOURNAL_SCHEMA || journal.application_id != crate::store::APPLICATION_ID {
         bail!("unsupported database restore journal schema")
     }
     validate_restore_journal(paths, &journal)?;
@@ -2626,46 +2558,27 @@ fn resolve_missing(path: &Path) -> Result<PathBuf> {
     Ok(resolved)
 }
 
-fn source_storage_budgets(paths: &InstancePaths, source: &Connection) -> Result<(u64, u64)> {
+fn source_backup_budget(paths: &InstancePaths, source: &Connection) -> Result<u64> {
     let pages: i64 = source.query_row("PRAGMA page_count", [], |row| row.get(0))?;
     let page_size: i64 = source.query_row("PRAGMA page_size", [], |row| row.get(0))?;
     validate_live_database_family(paths)?;
     let main_bytes = fs::metadata(&paths.database)
         .context("read main database size for capacity preflight")?
         .len();
-    let wal = database_family(paths)[1].clone();
-    let wal_bytes = match fs::symlink_metadata(&wal) {
-        Ok(metadata) => {
-            validate_owned_regular_file(&wal, &metadata, "live WAL for capacity sizing")?;
-            metadata.len()
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(error) => return Err(error).context("read live WAL size for capacity preflight"),
-    };
-    storage_budgets(pages, page_size, main_bytes, wal_bytes)
+    backup_budget(pages, page_size, main_bytes)
 }
 
-fn storage_budgets(
-    pages: i64,
-    page_size: i64,
-    main_bytes: u64,
-    wal_bytes: u64,
-) -> Result<(u64, u64)> {
+fn backup_budget(pages: i64, page_size: i64, main_bytes: u64) -> Result<u64> {
     if pages <= 0 || page_size <= 0 {
         bail!("database capacity sizing requires positive page count and page size")
     }
     let logical_bytes = (pages as u64)
         .checked_mul(page_size as u64)
         .context("logical database size overflow")?;
-    let backup_budget = logical_bytes
+    logical_bytes
         .max(main_bytes)
         .checked_mul(2)
-        .context("backup capacity budget overflow")?;
-    let migration_budget = backup_budget
-        .checked_add(wal_bytes)
-        .and_then(|bytes| bytes.checked_add(MIGRATION_RESERVE_BYTES))
-        .context("migration capacity budget overflow")?;
-    Ok((backup_budget, migration_budget))
+        .context("backup capacity budget overflow")
 }
 
 fn existing_capacity_ancestor(path: &Path) -> Result<PathBuf> {
@@ -2677,32 +2590,10 @@ fn existing_capacity_ancestor(path: &Path) -> Result<PathBuf> {
         .context("capacity path has no existing ancestor")
 }
 
-fn require_upgrade_capacity(
-    destination: &Path,
-    state: &Path,
-    backup_budget: u64,
-    migration_budget: u64,
-) -> Result<()> {
-    let backup_device = fs::metadata(existing_capacity_ancestor(destination)?)?.dev();
-    let state_device = fs::metadata(existing_capacity_ancestor(state)?)?.dev();
-    if backup_device == state_device {
-        let combined = backup_budget
-            .checked_add(migration_budget)
-            .context("combined upgrade capacity budget overflow")?;
-        require_capacity(state, combined).context("shared filesystem backup and migration capacity")
-    } else {
-        require_capacity(destination, backup_budget)
-            .context("backup destination capacity before upgrade")?;
-        require_capacity(state, migration_budget)
-            .context("state filesystem migration capacity before backup")
-    }
-}
-
 fn available_capacity(path: &Path) -> Result<u64> {
     #[cfg(test)]
-    if let Some(available) = TEST_AVAILABLE_CAPACITY.with(|values| values.borrow_mut().pop_front())
-    {
-        return Ok(available);
+    if TEST_NO_CAPACITY.with(|armed| armed.replace(false)) {
+        return Ok(0);
     }
     let existing = existing_capacity_ancestor(path)?;
     let c_path = std::ffi::CString::new(existing.as_os_str().as_encoded_bytes())?;
@@ -2783,31 +2674,19 @@ fn prune_backups(
         let Ok(created) = DateTime::parse_from_rfc3339(&manifest.created_at) else {
             continue;
         };
-        snapshots.push((
-            path,
-            created.with_timezone(&Utc),
-            manifest.database_bytes,
-            manifest.sqlite_schema_version,
-        ));
+        snapshots.push((path, created.with_timezone(&Utc), manifest.database_bytes));
     }
     snapshots.sort_by(|left, right| (&left.1, &left.0).cmp(&(&right.1, &right.0)));
-    let mut anchors = std::collections::BTreeMap::new();
-    for (path, _, _, version) in &snapshots {
-        if SERVICE_UPGRADABLE_SCHEMA_VERSIONS.contains(version) {
-            anchors.insert(*version, path.clone());
-        }
-    }
-    let mut total = snapshots.iter().try_fold(0_u64, |sum, (_, _, size, _)| {
+    let mut total = snapshots.iter().try_fold(0_u64, |sum, (_, _, size)| {
         sum.checked_add(*size)
             .context("retention snapshot size overflow")
     })?;
     let mut count = snapshots.len();
     let mut deletion_started = false;
     let deletion = (|| -> Result<()> {
-        for (path, created, size, version) in snapshots {
+        for (path, created, size) in snapshots {
             check_control()?;
-            // Schema anchors survive the ordinary limits so intermediate upgrade retries retain recovery.
-            if path == newest || anchors.get(&version) == Some(&path) {
+            if path == newest {
                 continue;
             }
             let expired = now.signed_duration_since(created).num_days() > MAX_BACKUP_AGE_DAYS;
@@ -2995,7 +2874,7 @@ mod tests {
         let first_path = PathBuf::from(first["backup"].as_str().unwrap());
         let lock = Arc::new(InstanceLock::acquire(&paths).unwrap());
         let control = OnlineBackupControl::new(Arc::new(AtomicBool::new(false)));
-        TEST_AVAILABLE_CAPACITY.with(|values| *values.borrow_mut() = [0].into());
+        TEST_NO_CAPACITY.with(|armed| armed.set(true));
         let error = backup_online(&paths, lock.clone(), &destination, &control)
             .err()
             .unwrap();
@@ -3260,7 +3139,7 @@ mod tests {
     }
 
     #[test]
-    fn restorepoint_capacity_counts_committed_wal_growth_and_rejects_overflow() {
+    fn backup_capacity_counts_committed_wal_growth_and_rejects_overflow() {
         let root = std::env::temp_dir().join(format!("agentpane-sizing-{}", uuid::Uuid::new_v4()));
         let paths = InstancePaths::resolve(Some(root)).unwrap();
         paths.create().unwrap();
@@ -3286,63 +3165,21 @@ mod tests {
         assert!(logical > main);
         assert!(wal > 0);
         assert_eq!(
-            source_storage_budgets(&paths, &connection).unwrap(),
-            (2 * logical, 2 * logical + wal + 64 * 1024 * 1024)
+            source_backup_budget(&paths, &connection).unwrap(),
+            2 * logical
         );
-        assert_eq!(
-            storage_budgets(1, 4096, 8192, 123).unwrap(),
-            (16384, 16384 + 123 + MIGRATION_RESERVE_BYTES)
-        );
-        for (pages, size, main, wal) in [
-            (0, 4096, 1, 0),
-            (1, -1, 1, 0),
-            (i64::MAX, i64::MAX, 0, 0),
-            (1, 1, u64::MAX, 0),
-            (1, 1, 0, u64::MAX),
+        assert_eq!(backup_budget(1, 4096, 8192).unwrap(), 16384);
+        for (pages, size, main) in [
+            (0, 4096, 1),
+            (1, -1, 1),
+            (i64::MAX, i64::MAX, 0),
+            (1, 1, u64::MAX),
         ] {
-            assert!(storage_budgets(pages, size, main, wal).is_err());
+            assert!(backup_budget(pages, size, main).is_err());
         }
         drop(connection);
         drop(store);
         fs::remove_dir_all(paths.root).unwrap();
-    }
-
-    #[test]
-    fn restorepoint_capacity_combines_shared_filesystems_and_separates_other_devices() {
-        let root =
-            std::env::temp_dir().join(format!("agentpane-capacity-{}", uuid::Uuid::new_v4()));
-        create_private_directory(&root).unwrap();
-        let destination = root.join("missing-backups");
-        TEST_AVAILABLE_CAPACITY.with(|values| *values.borrow_mut() = [79].into());
-        let error = require_upgrade_capacity(&destination, &root, 30, 50).unwrap_err();
-        assert!(format!("{error:#}").contains("80 required"));
-        assert!(!destination.exists());
-        TEST_AVAILABLE_CAPACITY.with(|values| *values.borrow_mut() = [80].into());
-        require_upgrade_capacity(&destination, &root, 30, 50).unwrap();
-        assert!(require_upgrade_capacity(&destination, &root, u64::MAX, 1)
-            .unwrap_err()
-            .to_string()
-            .contains("overflow"));
-        let other_device = Path::new("/dev");
-        if fs::metadata(other_device).unwrap().dev() != fs::metadata(&root).unwrap().dev() {
-            for available in [[29, 50], [30, 49], [30, 50]] {
-                TEST_AVAILABLE_CAPACITY.with(|values| *values.borrow_mut() = available.into());
-                let result = require_upgrade_capacity(other_device, &root, 30, 50);
-                match available {
-                    [29, 50] => assert!(result
-                        .unwrap_err()
-                        .to_string()
-                        .contains("backup destination capacity")),
-                    [30, 49] => assert!(result
-                        .unwrap_err()
-                        .to_string()
-                        .contains("state filesystem migration capacity")),
-                    _ => assert!(result.is_ok()),
-                }
-                TEST_AVAILABLE_CAPACITY.with(|values| values.borrow_mut().clear());
-            }
-        }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

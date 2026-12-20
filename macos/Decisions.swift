@@ -491,8 +491,12 @@ struct DecisionContext {
 
     fileprivate func submit(_ title: String, _ request: J, _ effect: String, route: DecisionRoute = .command,
                 success: (() -> Void)? = nil) {
+        let access = task["task_access"]
+        let accessControl = access["state"].oneOf("active", "blocked") && access["grant_id"].present &&
+            ((request["kind"] == "control" && request["action"] == "pause_now" && allows("pause_now")) ||
+             (request["kind"] == "revoke_task_access" && request["grant_id"] == access["grant_id"]))
         let permitted = page == .decisions || (page == .sessions && request["kind"] == "guidance") ||
-            (page == .inbox && ["human_review", "accept_result", "request_rework"].contains(request["kind"].text))
+            (page == .inbox && (accessControl || ["human_review", "accept_result", "request_rework"].contains(request["kind"].text)))
         guard permitted, current, targetMatches, !task.id.isEmpty, !project.id.isEmpty, project["id"] == task["project_id"],
               version.number != nil, matches(request), request.permits("expected_version", version),
               !terminal || request["kind"] == "add_task_comment" else {
@@ -520,7 +524,7 @@ struct DecisionContext {
             technical += "\nSnapshot \(snapshot.id)"
             if single { technical += "\nResult \(run["result"].id)" }
             if request["guidance_change_hash"].filled { technical += "\nChange hash " + request["guidance_change_hash"].text }
-        } else if !queuedWriterTest && !request["kind"].oneOf("add_task_comment", "request_plan_changes") {
+        } else if !accessControl && !queuedWriterTest && !request["kind"].oneOf("add_task_comment", "request_plan_changes") {
             detail += "\n" + technical
             technical = ""
         }
@@ -545,6 +549,13 @@ struct DecisionContext {
     func control(_ action: String, _ title: String, _ effect: String, payload: J = [:]) {
         submit(title, ["kind": "control", "task_id": task["id"], "expected_version": version,
                        "action": .string(action), "payload": payload], effect)
+    }
+
+    func revokeTaskAccess() {
+        let effect = beforeStart
+            ? "Remove this task from the queue and return it to Drafts."
+            : "Stop automatic approvals and ask running agents to pause. Changes already made stay in the workspace."
+        submit("Revoke access", task.taskCommand("revoke_task_access", ["grant_id": task["task_access"]["grant_id"]]), effect)
     }
 }
 
@@ -716,7 +727,7 @@ private struct TaskDecisions: View {
             (context.currentRun && context.run["stage"] == "awaiting_selected_checks"))
     }
     private var decisionFirst: Bool {
-        context.showsResultDecision || ["awaiting_plan_approval", "awaiting_implementation_authorization"].contains(context.phase)
+        context.showsResultDecision || context.planDecision
     }
     private var sections: [String] {
         if context.beforeStart { return ["Controls", "Task notes"] }
@@ -822,6 +833,8 @@ private struct TaskDecisions: View {
         else if task["lifecycle"] == "ready" { status = "Queued" }
         else if checksFirst { status = "Selected checks" }
         else if context.reviewingResult { status = "Ready for your review" }
+        else if task["task_access"]["state"] == "blocked" { status = "Full access needs attention" }
+        else if let step = task.automaticTaskStep { status = step }
         else if context.phase == "awaiting_plan_approval" { status = "Review the plan" }
         else if context.phase == "awaiting_implementation_authorization" { status = "Review permission to change files" }
         else { status = attempt["phase"].filled ? attempt["phase"].words.capitalized : task["lifecycle"].words.capitalized }
@@ -1417,7 +1430,7 @@ struct InboxReviewBar: View {
                         Button("Open test in Decisions") { context.model.navigate(.decisions) }.desktopAction(.navigation)
                     } else if context.attempt.id.isEmpty {
                         if context.task["lifecycle"] == "ready" {
-                            Text(context.project["queue_paused"].flag
+                            Text(context.project["queue_paused"].flag && context.task["task_access"]["state"] != "active"
                                  ? "Queued. Automatic start is off for this project."
                                  : "Queued. Eligible tasks can start automatically.")
                         } else {
@@ -1444,13 +1457,22 @@ struct InboxReviewBar: View {
     }
 
     private var nextStep: String {
+        if context.task["task_access"]["state"] == "blocked" { return "Revoke access in Overview and review the task." }
+        if let step = context.task.automaticTaskStep { return step + " under this task’s full access." }
         switch context.phase {
         case "awaiting_plan_approval": return "Review the complete plan before approval."
         case "awaiting_implementation_authorization": return "Review the approved file scope."
         case "checks", "awaiting_checks":
             let complete = context.single ? context.singleChecksComplete && !context.run["selected_check_ids"].items.isEmpty
                 : context.requiredChecksComplete
-            return complete ? "Checks passed. No action needed." : "Review the selected checks and any requests to run them."
+            if complete { return "Checks passed. No action needed." }
+            if context.task["task_access"]["state"] == "active" {
+                if context.task["attention"] == "needs_input" || context.decision["reason_code"] == "workflow.check_failure" {
+                    return "Checks need your attention. Review the run evidence before continuing."
+                }
+                return "AgentPane can run the approved checks automatically."
+            }
+            return "Review the selected checks and any requests to run them."
         default:
             if context.single && !context.run["guidance_changes"].items.isEmpty {
                 return "Review the instruction file changes before acceptance."
@@ -1466,7 +1488,8 @@ struct InboxReviewBar: View {
 
 private extension DecisionContext {
     var planDecision: Bool {
-        live && !single && ["awaiting_plan_approval", "awaiting_implementation_authorization"].contains(phase) &&
+        live && !single && task.automaticTaskStep == nil && task["task_access"]["state"] != "blocked" &&
+            ["awaiting_plan_approval", "awaiting_implementation_authorization"].contains(phase) &&
             !actions.contains { $0["kind"] == "migrate_attempt" }
     }
 
@@ -2487,7 +2510,9 @@ private struct TripCheck: View {
                     evidence("Acceptance rows", check["acceptance_rows"])
                     evidence("Invalidation rules", check["invalidation"])
                 }
-                if passed {
+                if auth["state"] == "approved_for_task" {
+                    if !passed { taskCheckStatus(run) }
+                } else if passed {
                     if actionable {
                         DisclosureGroup("Run this check again") {
                             facts(description)
@@ -2501,6 +2526,20 @@ private struct TripCheck: View {
             } else if !passed {
                 Text("The service did not supply a complete command and folder. Refresh before deciding.")
             }
+        }
+    }
+
+    @ViewBuilder private func taskCheckStatus(_ run: J) -> some View {
+        let current = run["candidate_hash"] == context.attempt["candidate_hash"]
+        if current && (run["status"].oneOf("launch_ambiguous", "recovery_required") || run["launch_state"] == "capture_failed") {
+            Text("The outcome is unknown. Check recovery in Diagnostics before trying again.")
+        } else if current && (run["status"].oneOf("launch_failed", "precondition_failed") ||
+                              (run["status"] == "finished" && run["exit_code"] != 0)) {
+            Text(context.allows("retry")
+                 ? "This check didn’t pass. Read the evidence, then choose Retry in Controls to run it again."
+                 : "This check didn’t pass. Read the evidence and review the available actions in Controls.")
+        } else if !run.checkInProgress {
+            Text("Approved for this task. AgentPane runs this check automatically.")
         }
     }
 
@@ -2594,6 +2633,8 @@ private struct SingleChecks: View {
         } else {
             if context.singleChecksComplete {
                 Text("All selected checks passed on this result.")
+            } else if context.task["task_access"]["state"] == "active" {
+                Text("The selected checks can run automatically under this task’s full access.")
             } else {
                 Text("Each selected check must pass on this result. Another run after a failure needs new permission.")
             }

@@ -44,6 +44,16 @@ Stay on the task while AgentPane prepares it. The app reuses matching checks and
 
 Choose **Review permission** for a waiting request or **Open session** for a provider prompt. Check the exact folder and any hooks before granting trust. A separate workspace can require its own trust decision. Choose **Return control**, then **Return to task**. **Stop preparing** prevents the next step. Sessions already running can continue. See [preparation recovery](docs/PROJECT_SETUP.md#interruptions-during-preparation).
 
+### Let one task run through review
+
+In **New task**, select **Separate workspace** and a supported Codex or Claude writer or TRIP team. Turn on **Full access for this task**. If the project needs new agent checks, review those first. For an existing draft, choose **Review full access…**. Saving a draft or preset grants no access.
+
+Check the folder, agents and exact commands, then choose **Authorize and queue**. This task can start even with **Automatic start** off. Project checks run directly on your Mac and can execute scripts the agent edits. Only authorize checks you trust. If you prefer to approve each step, leave full access off.
+
+Open the card to **Pause** or **Revoke access**. For a failed check, open **Decisions**. For a folder trust or sign-in prompt during preparation, choose **Open session**. A provider may ask about the test folder and task folder separately. Access ends at **Review**. You still decide whether to mark the task done and apply the changes. See [what the grant covers](docs/SECURITY.md#full-access-for-this-task).
+
+To find an unfinished request, choose **Local drafts** beside the project’s queue counts. If a restart left the draft read-only, **Copy text to new draft** keeps the original and lets you review the agent and permissions again.
+
 ### Start the queue
 
 **To do** includes drafts and queued tasks. Look for a queue number to tell which tasks are waiting to run. Turn on **Automatic start** to let eligible tasks in that project begin and use provider quota. To keep the rest waiting, use **Run just this task** when offered, prepare its workspace and choose **Continue**.
@@ -55,7 +65,7 @@ Two tasks using the original folder take turns. After you mark the first done, t
 Open any board card, including a task in progress. **Overview** shows the request, reports and checks. **Activity** shows what happened. **Context** shows the information attached to the task.
 
 - **Watch** appears when sessions are live. In a supported [Manager terminal](docs/TASKDECK_MANAGER.md), choose **Take keyboard** to ask a question or redirect the current turn. Choose **Return control** so automatic steps can continue. Closing a pane leaves the agent running. If you disconnect, check the latest output before typing again.
-- **Decisions** shows what needs your input. For TRIP, **Approve plan** confirms the scope and **Allow file changes** authorizes edits. Read the command and folder before choosing **Allow one check**. Typing in Watch cannot grant these approvals.
+- **Decisions** shows what needs your input. With the usual prompts in TRIP, **Approve plan** confirms the scope and **Allow file changes** authorizes edits. Read the command and folder before choosing **Allow one check**. Typing in Watch cannot grant these approvals.
 - **Changes → View changes** opens a separate comparison window. Compare the edits and check results with your request. Choose **Request changes** to give feedback or **Mark done** to accept the result.
 
 **Mark done** records your decision. AgentPane never automatically commits, merges or pushes changes. Original-folder edits are already in the project. For a separate workspace, open the completed task’s **Accepted changes**. With the original project idle, clean and still at the starting commit, choose **Apply to project** and confirm the file list. You can also use **Save copy…** or, for supported text changes, **Save patch…**. See [Apply, Undo and recovery](docs/TASKDECK_LEDGER_DELIVERY.md#applying-a-result).
@@ -76,8 +86,8 @@ Sign-in, writing files and managing a team have separate checks. The table summa
 
 | Provider | Model at high effort | Versions and limits |
 | --- | --- | --- |
-| Codex | `gpt-6.3-astra` | [0.177.4](docs/provider-qualification-20261011.md#codex-01774-structured-writer) and [0.178.0](docs/provider-qualification-20261011.md#codex-01780-structured-writer) support Single agent. For the interactive structured Manager, use **0.178.0** and recheck the team. Older structured sessions show activity only. |
-| Claude Code | `claude-opus-5-5` | [2.1.347](docs/provider-qualification-20261011.md#claude-21347-trip) and [2.1.351](docs/provider-qualification-20261011.md#claude-21351-trip) have Single agent and TRIP checks. [2.1.325](docs/provider-qualification-20261011.md#claude-21325-single-agent-writer) and [2.1.346](docs/provider-qualification-20261011.md#claude-21346-single-agent-writer) support Single agent only. The signed [2.1.352 update](docs/provider-qualification-20261011.md#claude-21352-single-agent-writer) covers sign-in and Single agent on Apple Silicon. |
+| Codex | `gpt-6.3-astra` | [0.177.4](docs/provider-qualification-20261011.md#codex-01774-structured-writer) and [0.178.0](docs/provider-qualification-20261011.md#codex-01780-structured-writer) support Single agent. Interactive Watch uses the 0.178.0 Manager profile. [0.179.0](docs/provider-qualification-20261011.md#december-20-compatibility-checks) needs signed update 2 on Apple Silicon for sign-in checks, Single agent and all six TRIP roles. Update the app and service for interactive Watch and recheck the team. |
+| Claude Code | `claude-opus-5-5` | [2.1.347](docs/provider-qualification-20261011.md#claude-21347-trip) and [2.1.351](docs/provider-qualification-20261011.md#claude-21351-trip) have Single agent and TRIP checks. [2.1.325](docs/provider-qualification-20261011.md#claude-21325-single-agent-writer) and [2.1.346](docs/provider-qualification-20261011.md#claude-21346-single-agent-writer) support Single agent only. For [2.1.352](docs/provider-qualification-20261011.md#december-20-compatibility-checks) on Apple Silicon, signed update 2 adds six TRIP roles to the [earlier sign-in and Single agent checks](docs/provider-qualification-20261011.md#claude-21352-single-agent-writer). Update the app and service for automatic Manager shutdown at Review. |
 | Google Antigravity | `gemini-4-neon-high` | 1.5.25, 1.5.30, 1.5.31, [1.5.32 and 1.6.0](docs/provider-qualification-20261011.md#antigravity-1532-and-160-trip-verification) have Single agent and TRIP checks. Check each selected role. |
 
 Earlier TRIP checks covered a different interaction path. [Full interactive Manager qualification for Claude and AGY](docs/NEXT_MILESTONE_PLAN.md#next-after-the-redesign) is still pending. Check the exact version and role before choosing a team. See [provider compatibility](docs/PROVIDER_COMPATIBILITY.md) and [experimental read-only conversations](docs/SECURITY.md#experimental-structured-conversations).
@@ -91,7 +101,7 @@ Earlier TRIP checks covered a different interaction path. [Full interactive Mana
 
 ### Data and command-line tools
 
-This first beta starts with an empty workspace in `~/Library/Application Support/AgentPane/Instances/Default`. It leaves earlier installations and their data alone. Use a new folder if you choose a custom location.
+This beta starts with a fresh database in `~/Library/Application Support/AgentPane/Instances/Default`. It reopens workspaces created by this beta. If you tried a development build, choose [**Recovery steps → Start fresh…**](docs/OPERATIONS.md#background-service-and-menu-bar) to keep its data in the old folder. Use an empty folder for a custom location.
 
 The ZIP includes `bin/agentpane`. The app also includes the same CLI at `AgentPane.app/Contents/Helpers/agentpane`. Add the directory containing the CLI to your PATH or use the full path.
 

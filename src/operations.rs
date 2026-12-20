@@ -1663,6 +1663,12 @@ impl Application {
                 if crate::store::failure_stop_fence(&connection, &attempt)?.is_some() {
                     continue;
                 }
+                // A batch selected before revocation is not fresh consent to resume.
+                if crate::workflow::task_access::restart_allowed_in(&connection, &attempt, true)?
+                    == Some(false)
+                {
+                    continue;
+                }
             }
             if own_failure {
                 continue;
@@ -1865,7 +1871,10 @@ impl Application {
                 outcomes.push(serde_json::json!({"session_id":session,"state":"omitted","reason":"session is not a durable restart candidate"}));
                 continue;
             };
-            if let Some(gate) = facts.admission_gate(false) {
+            if let Some(gate) = facts
+                .task_access_gate(true)
+                .or_else(|| facts.admission_gate(false))
+            {
                 omitted.push(session.clone());
                 outcomes.push(serde_json::json!({
                     "session_id":session,"state":"omitted","reason":gate.message(),"reason_code":gate.reason_code()
@@ -2081,6 +2090,40 @@ impl Application {
             .pop()
             .ok_or_else(|| anyhow!("session is not a durable restart candidate"))?;
         crate::store::require_failure_stop_released(&tx, &facts.attempt_id)?;
+        // Recheck in the admission transaction. A preference or grant change
+        // during selection must leave the candidate parked for manual resume.
+        let held = if automatic
+            && !tx.query_row(
+                "SELECT auto_resume_eligible FROM instance_settings WHERE singleton=1",
+                [],
+                |row| row.get::<_, bool>(0),
+            )? {
+            Some((
+                "restart.automatic_resume_disabled",
+                "Automatic resume is off.",
+            ))
+        } else {
+            facts
+                .task_access_gate(receipt.is_none())
+                .map(|gate| (gate.reason_code(), gate.message()))
+        };
+        if let Some((code, reason)) = held {
+            let result = restart_operation_result(
+                receipt.map(|value| value.0),
+                if automatic { "auto" } else { "selected" },
+                &[session.to_owned()],
+                &[],
+                &[session.to_owned()],
+                vec![
+                    serde_json::json!({"session_id":session,"state":"omitted","reason":reason,"reason_code":code}),
+                ],
+            );
+            if let Some((operation_id, request_hash)) = receipt {
+                insert_restart_receipt_in(&tx, operation_id, request_hash, &result, &now_text)?;
+            }
+            tx.commit()?;
+            return Ok(RestartAdmissionStart::Finished(result));
+        }
         let refusal = facts
             .admission_gate(automatic)
             .map(|gate| (gate.reason_code().to_owned(), gate.message().to_owned()))

@@ -37,6 +37,7 @@ private struct TaskPage: View {
     private var attention: [J] {
         context.attention.filter {
             !context.sessionRequests.contains($0) &&
+                !(task.automaticTaskStep != nil && $0["action"]["kind"] == "review_plan") &&
                 !(context.showsResultDecision && $0["action"]["kind"] == "review_result")
         }
     }
@@ -167,7 +168,7 @@ private struct TaskPage: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Your request").font(.headline)
                 Text(verbatim: task["description"].text.isEmpty ? task["title"].text : task["description"].text)
-                ForEach(Array(task["acceptance_criteria"].items.enumerated()), id: \.offset) { _, item in
+                ForEach(Array(task.additionalTaskCriteria.enumerated()), id: \.offset) { _, item in
                     Text(verbatim: "• " + item.text)
                 }
                 ForEach(reportRecords.filter { $0["kind"] == "rework_request" }, id: \.id) { request in
@@ -189,6 +190,7 @@ private struct TaskPage: View {
                     Text(context.terminal ? "Outcome" : "What’s happening").font(.headline)
                     Text(verbatim: ticket.status)
                 }
+                taskAccess
                 if context.beforeStart && !context.terminal {
                     queueState
                 } else if context.main && !context.single && context.phase == "planning" && !context.terminal &&
@@ -203,10 +205,47 @@ private struct TaskPage: View {
                     }.desktopAction(.navigation)
                 }
                 if ticket.liveCount > 0 {
-                    Button("Watch \(ticket.liveCount) live sessions") { open(.sessions) }.desktopAction(.navigation)
+                    Button(ticket.liveCount == 1 ? "Watch live session" : "Watch \(ticket.liveCount) live sessions") {
+                        open(.sessions)
+                    }.desktopAction(.navigation)
                 }
             }.taskPanel()
             if !attempt.id.isEmpty { savedFiles(compact: true).taskPanel() }
+        }
+    }
+
+    @ViewBuilder private var taskAccess: some View {
+        let access = task["task_access"]
+        let state = access["state"]
+        let paused = state == "active" && task["attention"] == "paused"
+        if state.oneOf("active", "blocked", "revoked", "expired") {
+            Divider()
+            Label("Full access · " + (paused ? "Paused" : desktopWords(state.text)), systemImage: "lock.shield")
+                .font(.headline)
+            if access["reason"].present {
+                Text(verbatim: access["reason"].text).fixedSize(horizontal: false, vertical: true)
+            } else if paused {
+                Text("Access is saved for this task. Open Decisions to resume work.")
+                Button("Open Decisions") { open(.decisions) }.desktopAction(.navigation)
+            } else if state == "active" {
+                Text("AgentPane can approve work and checks for this task. You still review the result.")
+            } else if state == "revoked" {
+                Text("Automatic approvals have stopped. Check the task’s status in Decisions before continuing.")
+                Button("Open Decisions") { open(.decisions) }.desktopAction(.navigation)
+            } else if state == "expired" {
+                Text("This authorization has ended. Further work needs your approval.")
+            }
+            if state.oneOf("active", "blocked"), access["grant_id"].present, !context.terminal {
+                HStack {
+                    if !paused && context.live && context.allows("pause_now") {
+                        Button("Pause…") {
+                            context.control("pause_now", "Pause now", "Ask all work on this task to stop. Check the recorded stops before resuming.")
+                        }
+                    }
+                    Button("Revoke access…", role: .destructive) { context.revokeTaskAccess() }
+                }
+                .disabled(model.pending != nil || model.busy || model.readOnly)
+            }
         }
     }
 
@@ -318,7 +357,7 @@ private struct TaskPage: View {
         } else if context.queuedWriterTest {
             Text(verbatim: writerTestStatus(task, project: context.project, decisions: context.decisions))
         } else if attention.isEmpty && context.sessionRequests.isEmpty && context.waitingSessions.isEmpty {
-            if !context.terminal && !task["progress"]["waiting_reason"].text.isEmpty {
+            if !context.terminal && task.automaticTaskStep == nil && !task["progress"]["waiting_reason"].text.isEmpty {
                 if context.reviewingResult || ["checks", "awaiting_checks"].contains(context.phase) {
                     DisclosureGroup("Review details") {
                         Text(verbatim: task["progress"]["waiting_reason"].text).textSelection(.enabled)
@@ -393,7 +432,11 @@ private struct TaskPage: View {
                 DesktopHelp("Verification", "Only checks and reviews linked to this result count. Open a row to inspect the evidence in Decisions.")
             }
             if rows.isEmpty {
-                Text("No verification recorded yet.").foregroundColor(.secondary)
+                if context.single, context.currentRun, case .array(let checks) = context.run["selected_check_ids"], checks.isEmpty {
+                    Text("No project checks selected.").foregroundColor(.secondary)
+                } else {
+                    Text("No verification recorded yet.").foregroundColor(.secondary)
+                }
             } else {
                 VStack(spacing: 0) {
                     ForEach(Array(rows.enumerated()), id: \.offset) { index, row in

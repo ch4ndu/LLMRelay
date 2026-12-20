@@ -407,6 +407,22 @@ fn provider_validation_preview_in(
                     _ => None,
                 },
                 model_calls_disabled_reason: Some(PROVIDER_CHECK_PROJECT_REQUIRED.into()),
+                manager_terminal_supported: installation.is_some_and(|cli| {
+                    trip_supported_versions.contains(&cli.executable_version)
+                        && (cli.provider != Provider::Codex || codex::supports_manager_terminal(&trip))
+                }),
+                trip_task_access: installation.is_some_and(|cli| {
+                    trip_supported_versions.contains(&cli.executable_version)
+                        && crate::provider_compatibility::TRIP_ROLES.iter().all(|role| {
+                            crate::permissions::supports_task_access(
+                                cli.provider, &profile(&format!("trip:{role}")), false,
+                            )
+                        })
+                }),
+                writer_task_access: installation.is_some_and(|cli| {
+                    writer_supported_versions.contains(&cli.executable_version)
+                        && crate::permissions::supports_task_access(cli.provider, &writer, true)
+                }),
                 trip_supported_versions,
                 writer_supported_versions,
                 trip_requires_worktree,
@@ -2785,64 +2801,7 @@ pub enum GuidanceReservation {
     Conflict,
 }
 
-const MIGRATION_001: &str = include_str!("../migrations/001_initial.sql");
-const MIGRATION_002: &str = include_str!("../migrations/002_application.sql");
-const MIGRATION_003: &str = include_str!("../migrations/003_orchestration.sql");
-const MIGRATION_004: &str = include_str!("../migrations/004_backend_completion.sql");
-const MIGRATION_005: &str = include_str!("../migrations/005_integration_completion.sql");
-const MIGRATION_006: &str = include_str!("../migrations/006_check_provenance.sql");
-const MIGRATION_007: &str = include_str!("../migrations/007_review_repairs.sql");
-const MIGRATION_008: &str = include_str!("../migrations/008_session_launch_state.sql");
-const MIGRATION_009: &str = include_str!("../migrations/009_switch_generation_binding.sql");
-const MIGRATION_010: &str = include_str!("../migrations/010_validation_launch_permits.sql");
-const MIGRATION_011: &str = include_str!("../migrations/011_invocation_identity.sql");
-const MIGRATION_012: &str = include_str!("../migrations/012_restart_restore.sql");
-const MIGRATION_013: &str = include_str!("../migrations/013_permissions.sql");
-const MIGRATION_014: &str = include_str!("../migrations/014_guidance_invocation_identity.sql");
-const MIGRATION_015: &str = include_str!("../migrations/015_codex_native_policy_admission.sql");
-const MIGRATION_016: &str = include_str!("../migrations/016_codex_capability_display.sql");
-const MIGRATION_017: &str = include_str!("../migrations/017_codex_denied_read_floor.sql");
-const MIGRATION_018: &str = include_str!("../migrations/018_trip_explorer.sql");
-const MIGRATION_019: &str = include_str!("../migrations/019_trip_finalization.sql");
-const MIGRATION_020: &str = include_str!("../migrations/020_trip_capability_binding.sql");
-const MIGRATION_021: &str = include_str!("../migrations/021_task_profile_activation.sql");
-const MIGRATION_022: &str = include_str!("../migrations/022_runtime_admission.sql");
-const MIGRATION_023: &str = include_str!("../migrations/023_check_permissions.sql");
-const MIGRATION_024: &str = include_str!("../migrations/024_cmux_attachment_routing.sql");
-const MIGRATION_025: &str =
-    include_str!("../migrations/025_claude_role_socket_requalification.sql");
-const MIGRATION_026: &str = include_str!("../migrations/026_runtime_cmux_socket_observation.sql");
-const MIGRATION_027: &str = include_str!("../migrations/027_cmux_task_workspace_routing.sql");
-const MIGRATION_028: &str = include_str!("../migrations/028_session_interrupt_deadline.sql");
-const MIGRATION_029: &str = include_str!("../migrations/029_state_revision.sql");
-const MIGRATION_030: &str = include_str!("../migrations/030_recipes.sql");
-const MIGRATION_031: &str = include_str!("../migrations/031_final_repair_recheck.sql");
-const MIGRATION_032: &str = include_str!("../migrations/032_normal_final_repair.sql");
-const MIGRATION_033: &str = include_str!("../migrations/033_native_resolution.sql");
-const MIGRATION_034: &str = include_str!("../migrations/034_guidance_submitted_text.sql");
-const MIGRATION_035: &str = include_str!("../migrations/035_provider_failure_holds.sql");
-const MIGRATION_036: &str = include_str!("../migrations/036_attention_observations.sql");
-const MIGRATION_037: &str = include_str!("../migrations/037_trip_workflow_migrations.sql");
-const MIGRATION_038: &str = include_str!("../migrations/038_codex_observed_usage.sql");
-const MIGRATION_039: &str = include_str!("../migrations/039_multi_workflow.sql");
-const MIGRATION_040: &str = include_str!("../migrations/040_trusted_checkout.sql");
-const MIGRATION_041: &str = include_str!("../migrations/041_provider_error_recovery.sql");
-const MIGRATION_042: &str = include_str!("../migrations/042_task_interaction_history.sql");
-const MIGRATION_043: &str = include_str!("../migrations/043_single_agent_presets_recipes.sql");
-const MIGRATION_044: &str = include_str!("../migrations/044_agent_conversations.sql");
-const MIGRATION_045: &str = include_str!("../migrations/045_conversation_workspace.sql");
-const MIGRATION_046: &str = include_str!("../migrations/046_workflow_comparison_timing.sql");
-const MIGRATION_047: &str = include_str!("../migrations/047_project_knowledge.sql");
-const MIGRATION_048: &str = include_str!("../migrations/048_recipe_schedule_execution.sql");
-const MIGRATION_049: &str = include_str!("../migrations/049_recipe_writer_schedules.sql");
-const MIGRATION_050: &str = include_str!("../migrations/050_retire_unqualified_execution.sql");
-const MIGRATION_051: &str = include_str!("../migrations/051_trip_integration_dispatch.sql");
-const MIGRATION_053: &str = include_str!("../migrations/053_agy_writer_profile.sql");
-const MIGRATION_052: &str = include_str!("../migrations/052_audit_indexes_and_triggers.sql");
-const MIGRATION_057: &str = include_str!("../migrations/057_project_memory_controls.sql");
-const MIGRATION_056: &str = include_str!("../migrations/056_project_lessons.sql");
-const MIGRATION_055: &str = include_str!("../migrations/055_task_workspace_reservations.sql");
-const MIGRATION_054: &str = include_str!("../migrations/054_project_ledger.sql");
+const INITIAL_SCHEMA: &str = include_str!("../migrations/001_initial.sql");
 
 #[derive(Clone, Copy)]
 enum ExecutionBoundaryKind {
@@ -3846,25 +3805,29 @@ impl Store {
             .with_context(|| format!("open state database {}", path.display()))?;
         connection.busy_timeout(STATE_DATABASE_BUSY_TIMEOUT)?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
-        connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "synchronous", "FULL")?;
-        migrate(&mut connection)?;
+        initialize_schema(&mut connection)?;
+        connection.pragma_update(None, "journal_mode", "WAL")?;
         Ok(Self::from_connection(connection))
     }
 
-    /// The caller holds the instance lock and has passed the database startup gate,
-    /// which publishes a verified restore point before a prior-schema writable open.
+    /// Only a missing service database may start a new workspace.
     pub(crate) fn open_service(path: &Path) -> Result<Self> {
-        if !path.exists() {
+        if !path.try_exists()? {
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let mut sidecar = path.as_os_str().to_owned();
+                sidecar.push(suffix);
+                match std::fs::symlink_metadata(&sidecar) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                    Ok(_) => bail!("The workspace is missing its database but still has recovery files. Choose Start fresh to use a new folder."),
+                }
+            }
             return Self::open(path);
         }
-        upgrade_supported_service_schema(path)?;
-        Self::open_current_writable(path).and_then(|store| {
-            let connection = store.lock()?;
-            connection.pragma_update(None, "journal_mode", "WAL")?;
-            drop(connection);
-            Ok(store)
-        })
+        let store = Self::open_current_writable(path)?;
+        store.lock()?.pragma_update(None, "journal_mode", "WAL")?;
+        Ok(store)
     }
 
     pub fn open_current_readonly(path: &Path) -> Result<Self> {
@@ -3881,6 +3844,9 @@ impl Store {
     }
 
     pub(crate) fn open_current_writable(path: &Path) -> Result<Self> {
+        // Closing the last writable connection can checkpoint and remove a WAL.
+        // Refuse an incompatible database before any writable connection opens.
+        drop(Self::open_current_readonly(path)?);
         let connection = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -3890,32 +3856,6 @@ impl Store {
         connection.pragma_update(None, "foreign_keys", "ON")?;
         connection.pragma_update(None, "synchronous", "FULL")?;
         require_current_schema(&connection)?;
-        Ok(Self::from_connection(connection))
-    }
-
-    pub(crate) fn open_maintenance_readonly(path: &Path) -> Result<Self> {
-        let connection = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .with_context(|| format!("open maintenance database read-only {}", path.display()))?;
-        connection.busy_timeout(STATE_DATABASE_BUSY_TIMEOUT)?;
-        connection.pragma_update(None, "query_only", "ON")?;
-        connection.pragma_update(None, "foreign_keys", "ON")?;
-        require_maintenance_schema(&connection)?;
-        Ok(Self::from_connection(connection))
-    }
-
-    pub(crate) fn open_maintenance_writable(path: &Path) -> Result<Self> {
-        let connection = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .with_context(|| format!("open maintenance database {}", path.display()))?;
-        connection.busy_timeout(STATE_DATABASE_BUSY_TIMEOUT)?;
-        connection.pragma_update(None, "foreign_keys", "ON")?;
-        connection.pragma_update(None, "synchronous", "FULL")?;
-        require_maintenance_schema(&connection)?;
         Ok(Self::from_connection(connection))
     }
 
@@ -5751,6 +5691,9 @@ impl Store {
             [session_id], |row| row.get(0),
         ).optional()?;
         if let Some(attempt) = attempt {
+            if !crate::workflow::task_access::can_advance_in(&connection, &attempt)? {
+                bail!("The task's access changed before launch. Refresh the task and review its permissions.")
+            }
             crate::workflow::require_supported_attempt_execution(&connection, &attempt)?;
         }
         // Cancellation committed before this transaction wins; after it, cleanup owns the spent invocation.
@@ -6113,6 +6056,12 @@ impl Store {
         transaction.execute(
             "UPDATE role_generations SET status='launch_failed',updated_at=?1
              WHERE id=(SELECT role_generation_id FROM sessions WHERE id=?2)",
+            params![now, session_id],
+        )?;
+        transaction.execute(
+            "UPDATE role_credentials SET revoked_at=?1
+             WHERE revoked_at IS NULL AND role_generation_id=(
+                 SELECT role_generation_id FROM sessions WHERE id=?2)",
             params![now, session_id],
         )?;
         transaction.execute(
@@ -14464,7 +14413,7 @@ pub(crate) fn require_codex_trip_peer(
     )?;
     let structured = is_structured_version(&version)
         || binding.as_deref().is_some_and(|binding| {
-            crate::providers::codex::mapped_trip_profile(binding, &version, role)
+            crate::providers::codex::mapped_trip_profile(binding, &version, role).is_some()
         });
     if !structured
         && bridge.is_none()
@@ -14555,23 +14504,35 @@ pub(crate) fn terminal_input_supported(connection: &Connection, session_id: &str
         structured_writer::{MANAGER_TERMINAL, MODEL, TRIP_TRANSPORT},
         CATALOG_BRIDGE_VERSION,
     };
-    Ok(connection.query_row(
+    let (allowed, version, binding): (bool, Option<String>, Option<String>) = connection.query_row(
         "SELECT CASE json_extract(launch_config_json, '$.argv[0]')
             WHEN ?2 THEN 0
-            WHEN ?3 THEN validation_cell IS NULL AND executable_version IS ?4
-                AND json_extract(launch_config_json,'$.executable_version') IS ?4
+            WHEN ?3 THEN validation_cell IS NULL AND executable_version IS NOT NULL
+                AND json_extract(launch_config_json,'$.executable_version') IS executable_version
                 AND json_extract(launch_config_json,'$.provider') IS 'codex'
                 AND json_extract(launch_config_json,'$.role') IS 'manager'
-                AND json_extract(launch_config_json,'$.model') IS ?5
+                AND json_extract(launch_config_json,'$.model') IS ?4
                 AND json_extract(launch_config_json,'$.effort') IS 'high'
-                AND json_extract(launch_config_json,'$.security_policy.transport') IS ?6
-                AND json_extract(launch_config_json,'$.security_policy.manager_terminal') IS ?7
+                AND json_extract(launch_config_json,'$.security_policy.transport') IS ?5
+                AND json_extract(launch_config_json,'$.security_policy.manager_terminal') IS ?6
                 AND json_extract(launch_config_json,'$.security_policy.denied_read_floor.additional_denied_roots') IS '[]'
-            ELSE 1 END FROM sessions WHERE id=?1",
+            ELSE 1 END,
+            CASE WHEN json_extract(launch_config_json,'$.argv[0]') IS ?3 THEN executable_version END,
+            CASE WHEN json_type(launch_config_json,'$.compatibility')='object'
+                 THEN json_extract(launch_config_json,'$.compatibility') END
+         FROM sessions WHERE id=?1",
         params![session_id, crate::providers::CODEX_WRITER_BRIDGE, crate::providers::CODEX_TRIP_BRIDGE,
-                CATALOG_BRIDGE_VERSION, MODEL, TRIP_TRANSPORT, MANAGER_TERMINAL],
-        |row| row.get(0),
-    )?)
+                MODEL, TRIP_TRANSPORT, MANAGER_TERMINAL],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    Ok(allowed
+        && version.as_deref().is_none_or(|v| {
+            v == CATALOG_BRIDGE_VERSION
+                || binding
+                    .as_deref()
+                    .and_then(|b| crate::providers::codex::mapped_trip_profile(b, v, "manager"))
+                    == Some(CATALOG_BRIDGE_VERSION)
+        }))
 }
 
 pub(crate) fn interactive_codex_manager(connection: &Connection, session_id: &str) -> Result<bool> {
@@ -15255,6 +15216,11 @@ impl Store {
             |row| row.get(0),
         )?;
         if ordinary_task {
+            crate::workflow::task_access::add_task_guidance(
+                &connection,
+                &context.attempt_id,
+                &mut value["task"],
+            )?;
             if let Some(ledger) = crate::ledger::role_projection(
                 &connection,
                 &context.project_id,
@@ -15963,8 +15929,13 @@ impl Store {
             params![now, target.session_id],
         )?;
         let released = transaction.execute(
-            "UPDATE attempts SET status='running',updated_at=?1 WHERE id=?2 AND status='needs_input'",
-            params![now, context.attempt_id],
+            "UPDATE attempts SET status='running',updated_at=?1 WHERE id=?2
+             AND (status='needs_input' OR (status='held' AND ?3))",
+            params![
+                now,
+                context.attempt_id,
+                mode == crate::workflow::SingleAgentResumeMode::Explicit
+            ],
         )? == 1;
         if released {
             transaction.execute(
@@ -16223,7 +16194,8 @@ fn existing_schedule_reservation_in(
     Ok(true)
 }
 
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 57;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 1;
+pub(crate) const APPLICATION_ID: i64 = 0x4150_4e45; // APNE
 
 /// Reads the durable state cursor. It is committed state only when the
 /// connection is in autocommit mode.
@@ -16233,45 +16205,11 @@ pub(crate) fn read_state_revision(connection: &Connection) -> rusqlite::Result<i
         .query_row([], |row| row.get(0))
 }
 
-/// The prior schemas an existing database may be migrated from at service
-/// start. Every other non-current version is left unchanged and refused.
-pub(crate) const SERVICE_UPGRADABLE_SCHEMA_VERSIONS: [i64; 26] = [
-    31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54,
-    55, 56,
-];
-
-pub(crate) fn require_maintenance_schema(connection: &Connection) -> Result<i64> {
-    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version != CURRENT_SCHEMA_VERSION && !SERVICE_UPGRADABLE_SCHEMA_VERSIONS.contains(&version) {
-        bail!("unsupported database schema version {version}; maintenance supports only schemas 31–{CURRENT_SCHEMA_VERSION}")
-    }
-    Ok(version)
-}
-
-fn upgrade_supported_service_schema(path: &Path) -> Result<()> {
-    let mut connection = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .with_context(|| format!("open state database for upgrade {}", path.display()))?;
-    connection.busy_timeout(STATE_DATABASE_BUSY_TIMEOUT)?;
-    connection.pragma_update(None, "foreign_keys", "ON")?;
-    connection.pragma_update(None, "synchronous", "FULL")?;
-    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if !SERVICE_UPGRADABLE_SCHEMA_VERSIONS.contains(&version) {
-        return Ok(());
-    }
-    connection.pragma_update(None, "journal_mode", "WAL")?;
-    migrate(&mut connection)
-}
-
 pub(crate) fn require_current_schema(connection: &Connection) -> Result<()> {
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version != CURRENT_SCHEMA_VERSION {
-        bail!(
-            "unsupported database schema version {version}; current schema version {} is required and this command will not migrate it",
-            CURRENT_SCHEMA_VERSION
-        )
+    let application: i64 = connection.query_row("PRAGMA application_id", [], |row| row.get(0))?;
+    if version != CURRENT_SCHEMA_VERSION || application != APPLICATION_ID {
+        bail!("unsupported database schema version {version}; choose Start fresh in AgentPane to use a new folder")
     }
     Ok(())
 }
@@ -16367,658 +16305,24 @@ pub(crate) fn reserve_browser_launch_receipt_in(
     Ok(BrowserLaunchReservation::Reserved)
 }
 
-fn migrate(connection: &mut Connection) -> Result<()> {
-    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    match version {
-        0 => {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            transaction.execute_batch(MIGRATION_001)?;
-            transaction.execute_batch(MIGRATION_002)?;
-            transaction.execute_batch(MIGRATION_003)?;
-            transaction.execute_batch(MIGRATION_004)?;
-            transaction.execute_batch(MIGRATION_005)?;
-            transaction.execute_batch(MIGRATION_006)?;
-            transaction.execute_batch(MIGRATION_007)?;
-            transaction.execute_batch(MIGRATION_008)?;
-            transaction.execute_batch(MIGRATION_009)?;
-            transaction.execute_batch(MIGRATION_010)?;
-            transaction.execute_batch(MIGRATION_011)?;
-            transaction.execute_batch(MIGRATION_012)?;
-            transaction.execute_batch(MIGRATION_013)?;
-            transaction.execute_batch(MIGRATION_014)?;
-            transaction.pragma_update(None, "user_version", 14)?;
-            transaction.commit().context("commit schema migration")?;
-        }
-        1 => {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            transaction.execute_batch(MIGRATION_002)?;
-            transaction.execute_batch(MIGRATION_003)?;
-            transaction.execute_batch(MIGRATION_004)?;
-            transaction.execute_batch(MIGRATION_005)?;
-            transaction.execute_batch(MIGRATION_006)?;
-            transaction.execute_batch(MIGRATION_007)?;
-            transaction.execute_batch(MIGRATION_008)?;
-            transaction.execute_batch(MIGRATION_009)?;
-            transaction.execute_batch(MIGRATION_010)?;
-            transaction.execute_batch(MIGRATION_011)?;
-            transaction.execute_batch(MIGRATION_012)?;
-            transaction.execute_batch(MIGRATION_013)?;
-            transaction.execute_batch(MIGRATION_014)?;
-            transaction.pragma_update(None, "user_version", 14)?;
-            transaction.commit().context("commit schema migration 2")?;
-        }
-        2 => {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            transaction.execute_batch(MIGRATION_003)?;
-            transaction.execute_batch(MIGRATION_004)?;
-            transaction.execute_batch(MIGRATION_005)?;
-            transaction.execute_batch(MIGRATION_006)?;
-            transaction.execute_batch(MIGRATION_007)?;
-            transaction.execute_batch(MIGRATION_008)?;
-            transaction.execute_batch(MIGRATION_009)?;
-            transaction.execute_batch(MIGRATION_010)?;
-            transaction.execute_batch(MIGRATION_011)?;
-            transaction.execute_batch(MIGRATION_012)?;
-            transaction.execute_batch(MIGRATION_013)?;
-            transaction.execute_batch(MIGRATION_014)?;
-            transaction.pragma_update(None, "user_version", 14)?;
-            transaction.commit().context("commit schema migration 3")?;
-        }
-        3 => {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            transaction.execute_batch(MIGRATION_004)?;
-            transaction.execute_batch(MIGRATION_005)?;
-            transaction.execute_batch(MIGRATION_006)?;
-            transaction.execute_batch(MIGRATION_007)?;
-            transaction.execute_batch(MIGRATION_008)?;
-            transaction.execute_batch(MIGRATION_009)?;
-            transaction.execute_batch(MIGRATION_010)?;
-            transaction.execute_batch(MIGRATION_011)?;
-            transaction.execute_batch(MIGRATION_012)?;
-            transaction.execute_batch(MIGRATION_013)?;
-            transaction.execute_batch(MIGRATION_014)?;
-            transaction.pragma_update(None, "user_version", 14)?;
-            transaction.commit().context("commit schema migration 4")?;
-        }
-        4 => {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            transaction.execute_batch(MIGRATION_005)?;
-            transaction.execute_batch(MIGRATION_006)?;
-            transaction.execute_batch(MIGRATION_007)?;
-            transaction.execute_batch(MIGRATION_008)?;
-            transaction.execute_batch(MIGRATION_009)?;
-            transaction.execute_batch(MIGRATION_010)?;
-            transaction.execute_batch(MIGRATION_011)?;
-            transaction.execute_batch(MIGRATION_012)?;
-            transaction.execute_batch(MIGRATION_013)?;
-            transaction.execute_batch(MIGRATION_014)?;
-            transaction.pragma_update(None, "user_version", 14)?;
-            transaction.commit().context("commit schema migration 5")?;
-        }
-        5 => {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            transaction.execute_batch(MIGRATION_006)?;
-            transaction.execute_batch(MIGRATION_007)?;
-            transaction.execute_batch(MIGRATION_008)?;
-            transaction.execute_batch(MIGRATION_009)?;
-            transaction.execute_batch(MIGRATION_010)?;
-            transaction.execute_batch(MIGRATION_011)?;
-            transaction.execute_batch(MIGRATION_012)?;
-            transaction.execute_batch(MIGRATION_013)?;
-            transaction.execute_batch(MIGRATION_014)?;
-            transaction.pragma_update(None, "user_version", 14)?;
-            transaction.commit().context("commit schema migration 6")?;
-        }
-        6 => {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            transaction.execute_batch(MIGRATION_007)?;
-            transaction.execute_batch(MIGRATION_008)?;
-            transaction.execute_batch(MIGRATION_009)?;
-            transaction.execute_batch(MIGRATION_010)?;
-            transaction.execute_batch(MIGRATION_011)?;
-            transaction.execute_batch(MIGRATION_012)?;
-            transaction.execute_batch(MIGRATION_013)?;
-            transaction.execute_batch(MIGRATION_014)?;
-            transaction.pragma_update(None, "user_version", 14)?;
-            transaction.commit().context("commit schema migration 7")?;
-        }
-        7 => {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            transaction.execute_batch(MIGRATION_008)?;
-            transaction.execute_batch(MIGRATION_009)?;
-            transaction.execute_batch(MIGRATION_010)?;
-            transaction.execute_batch(MIGRATION_011)?;
-            transaction.execute_batch(MIGRATION_012)?;
-            transaction.execute_batch(MIGRATION_013)?;
-            transaction.execute_batch(MIGRATION_014)?;
-            transaction.pragma_update(None, "user_version", 14)?;
-            transaction.commit().context("commit schema migration 8")?;
-        }
-        8 => {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            transaction.execute_batch(MIGRATION_009)?;
-            transaction.execute_batch(MIGRATION_010)?;
-            transaction.execute_batch(MIGRATION_011)?;
-            transaction.execute_batch(MIGRATION_012)?;
-            transaction.execute_batch(MIGRATION_013)?;
-            transaction.execute_batch(MIGRATION_014)?;
-            transaction.pragma_update(None, "user_version", 14)?;
-            transaction.commit().context("commit schema migration 9")?;
-        }
-        9 => {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            transaction.execute_batch(MIGRATION_010)?;
-            transaction.execute_batch(MIGRATION_011)?;
-            transaction.execute_batch(MIGRATION_012)?;
-            transaction.execute_batch(MIGRATION_013)?;
-            transaction.execute_batch(MIGRATION_014)?;
-            transaction.pragma_update(None, "user_version", 14)?;
-            transaction.commit().context("commit schema migration 10")?;
-        }
-        10 => {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            transaction.execute_batch(MIGRATION_011)?;
-            transaction.execute_batch(MIGRATION_012)?;
-            transaction.execute_batch(MIGRATION_013)?;
-            transaction.execute_batch(MIGRATION_014)?;
-            transaction.pragma_update(None, "user_version", 14)?;
-            transaction.commit().context("commit schema migration 11")?;
-        }
-        11 => {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            transaction.execute_batch(MIGRATION_012)?;
-            transaction.execute_batch(MIGRATION_013)?;
-            transaction.execute_batch(MIGRATION_014)?;
-            transaction.pragma_update(None, "user_version", 14)?;
-            transaction.commit().context("commit schema migration 12")?;
-        }
-        12 => {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            transaction.execute_batch(MIGRATION_013)?;
-            transaction.execute_batch(MIGRATION_014)?;
-            transaction.pragma_update(None, "user_version", 14)?;
-            transaction.commit().context("commit schema migration 13")?;
-        }
-        13 => {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            transaction.execute_batch(MIGRATION_014)?;
-            transaction.pragma_update(None, "user_version", 14)?;
-            transaction.commit().context("commit schema migration 14")?;
-        }
-        14..=CURRENT_SCHEMA_VERSION => {}
-        other => bail!("database schema {other} is newer than this AgentPane build"),
+fn initialize_schema(connection: &mut Connection) -> Result<()> {
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Never initialize over another SQLite database, including an unversioned one.
+    let empty: bool = tx.query_row(
+        "SELECT NOT EXISTS (SELECT 1 FROM sqlite_schema)
+           AND (SELECT user_version FROM pragma_user_version)=0
+           AND (SELECT application_id FROM pragma_application_id)=0",
+        [],
+        |row| row.get(0),
+    )?;
+    if empty {
+        tx.execute_batch(INITIAL_SCHEMA)
+            .context("create AgentPane database")?;
+        tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+        tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
     }
-    if version <= 14 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_015)?;
-        transaction.pragma_update(None, "user_version", 15)?;
-        transaction
-            .commit()
-            .context("commit Codex native-policy admission migration")?;
-    }
-    if version <= 15 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_016)?;
-        transaction.pragma_update(None, "user_version", 16)?;
-        transaction
-            .commit()
-            .context("commit Codex capability-display migration")?;
-    }
-    if version <= 16 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_017)?;
-        transaction.pragma_update(None, "user_version", 17)?;
-        transaction
-            .commit()
-            .context("commit Codex denied-read-floor migration")?;
-    }
-    if version <= 17 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_018)?;
-        transaction.pragma_update(None, "user_version", 18)?;
-        transaction
-            .commit()
-            .context("commit TRIP Explorer integration migration")?;
-    }
-    if version <= 18 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_019)?;
-        transaction.pragma_update(None, "user_version", 19)?;
-        transaction
-            .commit()
-            .context("commit TRIP setup finalization migration")?;
-    }
-    if version <= 19 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_020)?;
-        transaction.pragma_update(None, "user_version", 20)?;
-        transaction
-            .commit()
-            .context("commit TRIP capability-binding migration")?;
-    }
-    if version <= 20 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_021)?;
-        transaction.pragma_update(None, "user_version", 21)?;
-        transaction
-            .commit()
-            .context("commit task-profile activation migration")?;
-    }
-    if version <= 21 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_022)?;
-        transaction.pragma_update(None, "user_version", 22)?;
-        transaction
-            .commit()
-            .context("commit ordinary runtime admission migration")?;
-    }
-    if version <= 22 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_023)?;
-        transaction.pragma_update(None, "user_version", 23)?;
-        transaction
-            .commit()
-            .context("commit selected-check permission migration")?;
-    }
-    if version <= 23 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_024)?;
-        transaction.pragma_update(None, "user_version", 24)?;
-        transaction
-            .commit()
-            .context("commit cmux attachment routing migration")?;
-    }
-    if version <= 24 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_025)?;
-        transaction.pragma_update(None, "user_version", 25)?;
-        transaction
-            .commit()
-            .context("commit Claude role-socket requalification migration")?;
-    }
-    if version <= 25 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_026)?;
-        transaction.pragma_update(None, "user_version", 26)?;
-        transaction
-            .commit()
-            .context("commit runtime cmux socket observation migration")?;
-    }
-    if version <= 26 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_027)?;
-        transaction.pragma_update(None, "user_version", 27)?;
-        transaction
-            .commit()
-            .context("commit persistent cmux task-workspace migration")?;
-    }
-    if version <= 27 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_028)?;
-        transaction.pragma_update(None, "user_version", 28)?;
-        transaction
-            .commit()
-            .context("commit session interrupt-deadline migration")?;
-    }
-    if version <= 28 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_029)?;
-        transaction.pragma_update(None, "user_version", 29)?;
-        transaction
-            .commit()
-            .context("commit state revision migration")?;
-    }
-    if version <= 29 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_030)?;
-        transaction.pragma_update(None, "user_version", 30)?;
-        transaction.commit().context("commit recipe migration")?;
-    }
-    if version <= 30 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_031)?;
-        transaction.pragma_update(None, "user_version", 31)?;
-        transaction
-            .commit()
-            .context("commit final-repair recheck migration")?;
-    }
-    if version <= 31 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_032)?;
-        let violations: i64 = transaction.query_row(
-            "SELECT COUNT(*) FROM pragma_foreign_key_check('final_repair_rechecks')",
-            [],
-            |row| row.get(0),
-        )?;
-        if violations != 0 {
-            bail!("rebuilt final-repair recheck receipts violate {violations} foreign keys")
-        }
-        transaction.pragma_update(None, "user_version", 32)?;
-        transaction
-            .commit()
-            .context("commit normal final-repair receipt migration")?;
-    }
-    if version <= 32 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_033)?;
-        transaction.pragma_update(None, "user_version", 33)?;
-        transaction
-            .commit()
-            .context("commit native-resolution provenance migration")?;
-    }
-    if version <= 33 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_034)?;
-        transaction.pragma_update(None, "user_version", 34)?;
-        transaction
-            .commit()
-            .context("commit guidance submitted-form migration")?;
-    }
-    if version <= 34 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_035)?;
-        transaction.pragma_update(None, "user_version", 35)?;
-        transaction
-            .commit()
-            .context("commit provider failure hold migration")?;
-    }
-    if version <= 35 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_036)?;
-        transaction.pragma_update(None, "user_version", 36)?;
-        transaction
-            .commit()
-            .context("commit attention observation migration")?;
-    }
-    if version <= 36 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_037)?;
-        transaction.pragma_update(None, "user_version", 37)?;
-        transaction
-            .commit()
-            .context("commit workflow migration receipt migration")?;
-    }
-    if version <= 37 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_038)?;
-        transaction.pragma_update(None, "user_version", 38)?;
-        transaction
-            .commit()
-            .context("commit Codex observed usage migration")?;
-    }
-    if version <= 38 {
-        migrate_multi_workflow(connection)?;
-    }
-    if version <= 39 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_040)?;
-        transaction.pragma_update(None, "user_version", 40)?;
-        transaction
-            .commit()
-            .context("commit trusted checkout migration")?;
-    }
-    if version <= 40 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_041)?;
-        let violations: i64 = transaction.query_row(
-            "SELECT COUNT(*) FROM pragma_foreign_key_check('provider_failure_holds')",
-            [],
-            |row| row.get(0),
-        )?;
-        if violations != 0 {
-            bail!("rebuilt provider failure holds violate {violations} foreign keys")
-        }
-        transaction.pragma_update(None, "user_version", 41)?;
-        transaction
-            .commit()
-            .context("commit provider error recovery migration")?;
-    }
-    if version <= 41 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_042)?;
-        transaction.pragma_update(None, "user_version", 42)?;
-        transaction
-            .commit()
-            .context("commit task interaction history migration")?;
-    }
-    if version <= 42 {
-        connection.pragma_update(None, "foreign_keys", "OFF")?;
-        let migrated = (|| -> Result<()> {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            transaction.execute_batch(MIGRATION_043)?;
-            let violations: i64 = transaction.query_row(
-                "SELECT COUNT(*) FROM pragma_foreign_key_check",
-                [],
-                |row| row.get(0),
-            )?;
-            if violations != 0 {
-                bail!(
-                    "Single agent preset migration would leave {violations} foreign-key violations"
-                )
-            }
-            transaction.pragma_update(None, "user_version", 43)?;
-            transaction
-                .commit()
-                .context("commit Single agent preset migration")
-        })();
-        let restored = restore_foreign_key_enforcement(connection);
-        restored?;
-        migrated?;
-    }
-    if version <= 43 {
-        connection.pragma_update(None, "foreign_keys", "OFF")?;
-        let migrated = (|| -> Result<()> {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            transaction.execute_batch(MIGRATION_044)?;
-            let violations: i64 = transaction.query_row(
-                "SELECT COUNT(*) FROM pragma_foreign_key_check",
-                [],
-                |row| row.get(0),
-            )?;
-            if violations != 0 {
-                bail!("Conversation migration would leave {violations} foreign-key violations")
-            }
-            transaction.pragma_update(None, "user_version", 44)?;
-            transaction
-                .commit()
-                .context("commit conversation migration")
-        })();
-        let restored = restore_foreign_key_enforcement(connection);
-        restored?;
-        migrated?;
-    }
-    if version <= 44 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_045)?;
-        transaction.pragma_update(None, "user_version", 45)?;
-        transaction
-            .commit()
-            .context("commit frozen conversation source migration")?;
-    }
-    if version <= 45 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_046)?;
-        transaction.pragma_update(None, "user_version", 46)?;
-        transaction
-            .commit()
-            .context("commit workflow comparison timing migration")?;
-    }
-    if version <= 46 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_047)?;
-        transaction.pragma_update(None, "user_version", 47)?;
-        transaction
-            .commit()
-            .context("commit project knowledge migration")?;
-    }
-    if version <= 47 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_048)?;
-        transaction.pragma_update(None, "user_version", 48)?;
-        transaction
-            .commit()
-            .context("commit recipe schedule execution storage migration")?;
-    }
-    if version <= 48 {
-        connection.pragma_update(None, "foreign_keys", "OFF")?;
-        let migrated = (|| -> Result<()> {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            transaction.execute_batch(MIGRATION_049)?;
-            let violations: i64 = transaction.query_row(
-                "SELECT COUNT(*) FROM pragma_foreign_key_check",
-                [],
-                |row| row.get(0),
-            )?;
-            if violations != 0 {
-                bail!("Writer schedule storage migration would leave {violations} foreign-key violations")
-            }
-            transaction.pragma_update(None, "user_version", 49)?;
-            transaction
-                .commit()
-                .context("commit writer schedule storage migration")
-        })();
-        let restored = restore_foreign_key_enforcement(connection);
-        restored?;
-        migrated?;
-    }
-    if version <= 49 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_050)?;
-        transaction.pragma_update(None, "user_version", 50)?;
-        transaction
-            .commit()
-            .context("commit execution retirement migration")?;
-    }
-    if version <= 50 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_051)?;
-        transaction.pragma_update(None, "user_version", 51)?;
-        transaction
-            .commit()
-            .context("commit integration dispatch binding migration")?;
-    }
-    if version <= 51 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_052)?;
-        transaction.pragma_update(None, "user_version", 52)?;
-        transaction
-            .commit()
-            .context("commit audit indexes and triggers migration")?;
-    }
-    if version <= 52 {
-        connection.pragma_update(None, "foreign_keys", "OFF")?;
-        let migrated = (|| -> Result<()> {
-            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute_batch(MIGRATION_053)?;
-            let violation = tx
-                .query_row("PRAGMA foreign_key_check", [], |_| Ok(()))
-                .optional()?;
-            if violation.is_some() {
-                bail!("AGY writer profile migration would invalidate a foreign key");
-            }
-            tx.pragma_update(None, "user_version", 53)?;
-            tx.commit().context("commit AGY writer profile migration")
-        })();
-        restore_foreign_key_enforcement(connection)?;
-        migrated?;
-    }
-    if version <= 53 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_054)?;
-        transaction.pragma_update(None, "user_version", 54)?;
-        transaction
-            .commit()
-            .context("commit project ledger migration")?;
-    }
-    if version <= 54 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_055)?;
-        transaction.pragma_update(None, "user_version", 55)?;
-        transaction
-            .commit()
-            .context("commit task workspace reservations")?;
-    }
-    if version <= 55 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_056)?;
-        transaction.pragma_update(None, "user_version", 56)?;
-        transaction.commit().context("commit project lessons")?;
-    }
-    if version <= 56 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute_batch(MIGRATION_057)?;
-        transaction.pragma_update(None, "user_version", 57)?;
-        transaction
-            .commit()
-            .context("commit project memory controls")?;
-    }
-    Ok(())
-}
-
-/// SQLite's documented table-rebuild sequence for the sessions ownership
-/// change. The pragma is ignored inside a transaction, so enforcement is turned
-/// off first; dropping the old parent then cannot cascade into its children.
-/// Enforcement is restored on every path before the connection is returned.
-fn migrate_multi_workflow(connection: &mut Connection) -> Result<()> {
-    connection.pragma_update(None, "foreign_keys", "OFF")?;
-    let migrated = apply_multi_workflow_migration(connection);
-    let restored = restore_foreign_key_enforcement(connection);
-    match (migrated, restored) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
-        (Err(error), Err(restore)) => Err(error.context(format!(
-            "foreign-key enforcement also failed to resume: {restore:#}"
-        ))),
-    }
-}
-
-fn apply_multi_workflow_migration(connection: &mut Connection) -> Result<()> {
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    transaction.execute_batch(MIGRATION_039)?;
-    let violations = {
-        let mut statement = transaction.prepare("PRAGMA foreign_key_check")?;
-        let mut rows = statement.query([])?;
-        let mut violations = 0_u64;
-        while rows.next()?.is_some() {
-            violations += 1;
-        }
-        violations
-    };
-    if violations != 0 {
-        bail!("multi-workflow migration would leave {violations} foreign-key violation(s); the database was not changed")
-    }
-    transaction.pragma_update(None, "user_version", 39)?;
-    transaction
-        .commit()
-        .context("commit multi-workflow migration")
-}
-
-fn restore_foreign_key_enforcement(connection: &Connection) -> Result<()> {
-    connection
-        .pragma_update(None, "foreign_keys", "ON")
-        .context("restore foreign-key enforcement after the multi-workflow migration")?;
-    let enforced: i64 = connection.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
-    if enforced != 1 {
-        bail!("foreign-key enforcement did not resume after the multi-workflow migration")
-    }
-    Ok(())
+    require_current_schema(&tx)?;
+    tx.commit().context("open AgentPane database")
 }
 
 /// AgentPane's own wait after a rate limit or overload, never the provider's reset time.
@@ -20018,6 +19322,13 @@ fn require_current_restart_admission(
     session_id: &str,
     admission: RestartAdmissionBinding<'_>,
 ) -> Result<()> {
+    // Revocation also increments the task version checked below. Recheck the
+    // bound configuration here in case it changed without a task edit.
+    if crate::workflow::task_access::restart_allowed_in(transaction, admission.attempt_id, false)?
+        == Some(false)
+    {
+        bail!("Task access changed before restart. Review the task before resuming.")
+    }
     let candidate: Option<(String, String)> = transaction
         .query_row(
             "SELECT rc.state,rc.result_json FROM restart_candidates rc
@@ -20472,6 +19783,7 @@ pub(crate) struct EligibleManagerPlan {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ManagerServiceStopReceipt {
+    pub idle_handoff: bool,
     pub session_id: String,
     pub generation_id: String,
     pub credential_id: String,
@@ -21230,11 +20542,12 @@ pub(crate) fn eligible_manager_service_stop(
     attempt_id: &str,
     phase: &str,
 ) -> Result<Option<ManagerServiceStopReceipt>> {
-    connection
+    let selected = connection
         .query_row(
             "WITH current_manager AS (
                SELECT s.id AS session_id,rg.id AS generation_id,rc.id AS credential_id,
-                      s.transcript_epoch,
+                      s.transcript_epoch,s.native_session_id,
+                      s.readiness_state='idle_candidate' AS idle_handoff,
                       (SELECT ri.id FROM resume_invocations ri
                         WHERE ri.session_id=s.id AND ri.transcript_epoch=s.transcript_epoch
                         ORDER BY ri.resume_ordinal DESC LIMIT 1) AS resume_invocation_id,
@@ -21253,16 +20566,20 @@ pub(crate) fn eligible_manager_service_stop(
                  AND t.lifecycle IN ('in_progress','validation','awaiting_review')
                  AND t.archived_at IS NULL AND t.attention='none'
                  AND rg.status='running' AND s.status='running'
-                 AND s.readiness_state='busy_unresolved_hook_work'
+                 -- Claude can have unmatched tool hooks while background work is active.
+                 -- Only its safe idle boundary permits automatic closure at handoff.
+                 AND s.readiness_state=CASE WHEN s.provider='claude' AND a.phase='manager_handoff'
+                     THEN 'idle_candidate' ELSE 'busy_unresolved_hook_work' END
                  AND s.native_session_id IS NOT NULL AND s.native_session_id!=''
                  AND s.id=(SELECT latest.id FROM sessions latest
                    WHERE latest.role_generation_id=rg.id
                    ORDER BY latest.created_at DESC,latest.rowid DESC LIMIT 1)
              ), latest_stop AS (
-               SELECT current_manager.*,h.rowid AS stop_rowid
+               SELECT current_manager.*,h.rowid AS stop_rowid,h.id AS stop_id
                FROM current_manager JOIN hook_events h ON h.session_id=current_manager.session_id
                WHERE h.rowid=(SELECT MAX(latest.rowid) FROM hook_events latest
-                 WHERE latest.session_id=current_manager.session_id AND latest.rowid>current_manager.boundary)
+                 WHERE latest.session_id=current_manager.session_id AND latest.rowid>current_manager.boundary
+                   AND (NOT current_manager.idle_handoff OR latest.event_name='Stop'))
                  AND h.event_name='Stop'
                  AND h.role_generation_id=current_manager.generation_id
                  AND h.native_session_id=(SELECT native_session_id FROM sessions
@@ -21282,7 +20599,8 @@ pub(crate) fn eligible_manager_service_stop(
                     stopped_turn.resume_invocation_id,stopped_turn.boundary,
                     stopped_turn.stop_rowid,
                     stopped_turn.task_version,stopped_turn.plan_hash,
-                    stopped_turn.candidate_hash
+                    stopped_turn.candidate_hash,stopped_turn.native_session_id,
+                    stopped_turn.idle_handoff
              FROM stopped_turn
              WHERE stopped_turn.submit_rowid IS NOT NULL
                AND EXISTS(SELECT 1 FROM hook_events start
@@ -21291,6 +20609,35 @@ pub(crate) fn eligible_manager_service_stop(
                    AND start.event_name='SessionStart'
                    AND start.rowid>stopped_turn.boundary
                    AND start.rowid<stopped_turn.stop_rowid)
+               AND ((stopped_turn.idle_handoff AND EXISTS(
+                    SELECT 1 FROM role_results result JOIN review_requests review
+                      ON review.id=json_extract(result.metadata_json,'$.final_review_request_id')
+                    JOIN audit_events report ON report.operation_id=result.operation_id
+                      AND report.actor_kind='role' AND report.actor_id=result.role_generation_id
+                      AND report.event_code='role.result.recorded' AND report.entity_id=result.session_id
+                      AND json_extract(report.detail_json,'$.result_id')=result.id
+                    WHERE result.session_id=stopped_turn.session_id
+                      AND result.role_generation_id=stopped_turn.generation_id
+                      AND result.outcome='handoff_ready' AND result.consumed_at IS NULL
+                      -- Both hooks and reports commit their audit entries with the event.
+                      -- A later Watch turn must have its own handoff even if timestamps tie.
+                      AND report.rowid > (
+                        SELECT audit.rowid FROM hook_events prompt JOIN audit_events audit
+                          ON audit.entity_kind='session' AND audit.entity_id=prompt.session_id
+                        WHERE prompt.rowid=stopped_turn.submit_rowid AND audit.actor_kind='hook'
+                          AND audit.event_code='provider.hook.received'
+                          AND json_extract(audit.detail_json,'$.hook_event_id')=prompt.id)
+                      AND report.rowid < (
+                        SELECT audit.rowid FROM audit_events audit
+                        WHERE audit.entity_kind='session' AND audit.entity_id=stopped_turn.session_id
+                          AND audit.actor_kind='hook' AND audit.event_code='provider.hook.received'
+                          AND json_extract(audit.detail_json,'$.hook_event_id')=stopped_turn.stop_id
+                          AND json_extract(audit.detail_json,'$.safe_idle_boundary')=1)
+                      AND json_extract(result.metadata_json,'$.candidate_hash')=stopped_turn.candidate_hash
+                      AND review.attempt_id=?1 AND review.review_kind='final'
+                      AND review.candidate_hash=stopped_turn.candidate_hash
+                      AND review.verdict='approved' AND review.delivery_state='finished'))
+                 OR (NOT stopped_turn.idle_handoff
                AND (SELECT COUNT(*) FROM hook_events started
                     WHERE started.session_id=stopped_turn.session_id
                       AND started.event_name='PreToolUse'
@@ -21306,7 +20653,7 @@ pub(crate) fn eligible_manager_service_stop(
                  = (SELECT COUNT(*) FROM hook_events finished
                     WHERE finished.session_id=stopped_turn.session_id
                       AND finished.event_name='SubagentStop'
-                      AND finished.rowid BETWEEN stopped_turn.submit_rowid AND stopped_turn.stop_rowid)
+                      AND finished.rowid BETWEEN stopped_turn.submit_rowid AND stopped_turn.stop_rowid)))
                AND NOT EXISTS(SELECT 1 FROM permission_requests permission
                  WHERE permission.session_id=stopped_turn.session_id
                    AND permission.consumed_at IS NULL
@@ -21339,7 +20686,7 @@ pub(crate) fn eligible_manager_service_stop(
                    AND other.status IN ('launch_reserved','running','stopping'))",
             params![attempt_id, phase],
             |row| {
-                Ok(ManagerServiceStopReceipt {
+                Ok((ManagerServiceStopReceipt {
                     session_id: row.get(0)?,
                     generation_id: row.get(1)?,
                     credential_id: row.get(2)?,
@@ -21350,11 +20697,28 @@ pub(crate) fn eligible_manager_service_stop(
                     task_version: row.get(7)?,
                     plan_hash: row.get(8)?,
                     candidate_hash: row.get(9)?,
-                })
+                    idle_handoff: row.get(11)?,
+                },row.get::<_,String>(10)?))
             },
         )
-        .optional()
-        .map_err(Into::into)
+        .optional()?;
+    let Some((receipt, native)) = selected else {
+        return Ok(None);
+    };
+    // Claude may emit a final SubagentStop or idle notification after Stop.
+    // A new turn, tool activity or an unbound event invalidates the receipt.
+    if receipt.idle_handoff
+        && !setup_first_turn_stop_has_terminal_suffix(
+            connection,
+            &receipt.session_id,
+            &receipt.generation_id,
+            &native,
+            receipt.stop_rowid,
+        )?
+    {
+        return Ok(None);
+    }
+    Ok(Some(receipt))
 }
 
 pub(crate) fn eligible_implementer_candidate(
@@ -22627,6 +21991,23 @@ fn codex_trip_bridge_binds_hooks_and_role_requests_to_the_registered_root() -> R
         json!(crate::providers::codex::structured_writer::MANAGER_TERMINAL);
     bind(NEXT, &interactive)?;
     assert!(terminal_input_supported(&db, "s")?);
+    let mut mapped_manager = interactive.clone();
+    mapped_manager["executable_version"] = candidate.into();
+    bind(candidate, &mapped_manager)?;
+    assert!(!terminal_input_supported(&db, "s")?);
+    let manager_bundles = crate::provider_compatibility::BundleSet::embedded().with_catalog(
+        crate::catalog::Catalog::for_tests(Provider::Codex, candidate, NEXT, "trip:manager"),
+    );
+    let manager = manager_bundles.resolve(Provider::Codex, candidate, RoleKind::Manager)?;
+    mapped_manager["compatibility"] = json!(manager);
+    bind(candidate, &mapped_manager)?;
+    assert!(terminal_input_supported(&db, "s")?);
+    bind(NEXT, &mapped_manager)?;
+    assert!(!terminal_input_supported(&db, "s")?);
+    mapped_manager["compatibility"]["effective_hash"] = "wrong".into();
+    bind(candidate, &mapped_manager)?;
+    assert!(!terminal_input_supported(&db, "s")?);
+    bind(NEXT, &interactive)?;
     db.execute(
         "UPDATE sessions SET validation_cell='trip_runtime_probe'",
         [],

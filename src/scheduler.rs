@@ -4,6 +4,7 @@ use crate::domain::{
     DecisionOwnership, DecisionPrerequisite, DecisionSubject, OperationResult, DECISION_SCHEMA_V1,
 };
 use crate::store::Store;
+use crate::workflow::task_access;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -47,6 +48,7 @@ struct ReadyTask {
     repository_path: String,
     base_revision: String,
     single_step: bool,
+    has_task_access: bool,
     task_version: i64,
     project_version: i64,
     queue_paused: bool,
@@ -154,7 +156,9 @@ fn scheduler_capacity(connection: &Connection) -> Result<(i64, Vec<serde_json::V
 fn load_ready_tasks(connection: &Connection) -> Result<Vec<ReadyTask>> {
     let mut statement = connection.prepare(
         "SELECT t.id,p.id,p.repository_identity,p.repository_path,p.base_revision,
-                t.attention='run_next_requested',t.version,p.version,p.queue_paused
+                t.attention='run_next_requested',t.version,p.version,p.queue_paused,
+                EXISTS(SELECT 1 FROM task_access_grants
+                    WHERE task_id=t.id AND state IN ('queued','active'))
          FROM tasks t JOIN projects p ON p.id=t.project_id
          LEFT JOIN scheduler_projects sp ON sp.project_id=p.id
          WHERE t.lifecycle='ready' AND t.archived_at IS NULL
@@ -172,6 +176,7 @@ fn load_ready_tasks(connection: &Connection) -> Result<Vec<ReadyTask>> {
                 task_version: row.get(6)?,
                 project_version: row.get(7)?,
                 queue_paused: row.get(8)?,
+                has_task_access: row.get(9)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -217,6 +222,23 @@ fn evaluate_ready_task(
         compatibility_bundles: runtime.compatibility_bundles.clone(),
     });
     let mut prerequisites = Vec::new();
+    if task.has_task_access
+        && (task.single_step
+            || task_access::queue_authorized_in(connection, &task.task_id)? != Some(true))
+    {
+        return Ok(blocked_scheduler_evaluation(
+            &task,
+            "scheduler.task_access_stale",
+            DecisionEvidenceState::Stale,
+            DecisionOwner::Human,
+            serde_json::json!({"task_id":task.task_id}),
+            Some("Full access no longer matches this task. Revoke access and review the task settings before starting.".into()),
+            prerequisites,
+            SchedulerMutation::None,
+            None,
+            Vec::new(),
+        ));
+    }
     if let Some((id, title)) = original_queue_predecessor(connection, &task)? {
         return Ok(blocked_scheduler_evaluation(
             &task,
@@ -308,7 +330,7 @@ fn evaluate_ready_task(
         serde_json::json!({"active":global_active,"limit":2}),
         None,
     ));
-    if task.queue_paused && !task.single_step {
+    if task.queue_paused && !task.single_step && !task.has_task_access {
         return Ok(blocked_scheduler_evaluation(
             &task,
             "scheduler.queue_paused",
@@ -340,6 +362,7 @@ fn evaluate_ready_task(
         serde_json::json!({
             "queue_paused":task.queue_paused,
             "run_next_requested":task.single_step,
+            "task_access":task.has_task_access,
         }),
         None,
     ));
@@ -627,11 +650,12 @@ fn evaluate_ready_task(
     // cannot prove it and reports the task as queued for admission instead.
     let profiles_checked = match task_runtime.as_ref() {
         Some(task_runtime) => {
-            if let Err(error) = crate::trip::require_task_profiles_activated(
-                connection,
-                &task.task_id,
-                task_runtime,
-            ) {
+            let require_profiles = if task.has_task_access {
+                crate::trip::require_unattended_profiles
+            } else {
+                crate::trip::require_task_profiles_activated
+            };
+            if let Err(error) = require_profiles(connection, &task.task_id, task_runtime) {
                 return Ok(blocked_scheduler_evaluation(
                     &task,
                     "scheduler.task_profile_authority_stale",
@@ -990,12 +1014,14 @@ fn scheduler_decision(
     next_action: Option<DecisionNextAction>,
     mut control_policy: DecisionControlPolicy,
 ) -> DecisionExplanation {
-    if crate::workflow::ordinary_control_allowed(
-        "ready", "none", None, None, None, false, "run_next",
-    ) && !control_policy
-        .allowed_controls
-        .iter()
-        .any(|control| control == "run_next")
+    if !task.has_task_access
+        && crate::workflow::ordinary_control_allowed(
+            "ready", "none", None, None, None, false, "run_next",
+        )
+        && !control_policy
+            .allowed_controls
+            .iter()
+            .any(|control| control == "run_next")
     {
         control_policy.allowed_controls.push("run_next".into());
     }
@@ -1185,11 +1211,19 @@ impl Scheduler {
             repository_path,
             base_revision,
             single_step,
+            has_task_access,
             ..
         } = candidate;
         crate::workflow::require_workspace_execution_supported(&transaction, &task_id)?;
         let knowledge = crate::knowledge::task_knowledge_confirmation_in(&transaction, &task_id)?;
-        let attempt_id = uuid::Uuid::new_v4().to_string();
+        let attempt_id = if has_task_access {
+            let reserved = task_access::reserved_attempt_id_in(&transaction, &task_id)?
+                .context("Full access no longer identifies a reserved workspace")?;
+            uuid::Uuid::parse_str(&reserved).context("Invalid reserved workspace identifier")?
+        } else {
+            uuid::Uuid::new_v4()
+        }
+        .to_string();
         let workspace_id = uuid::Uuid::new_v4().to_string();
         let claim_id = uuid::Uuid::new_v4().to_string();
         let mut workspace_policy =
@@ -1284,6 +1318,9 @@ impl Scheduler {
         transaction.execute("INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at,separate_workspace)
             VALUES(?1,?2,?3,?4,'reserved',?5,?5,?6)",
             params![claim_id,task_id,attempt_id,repository_identity,now,separate.then_some(&workspace_id)])?;
+        if has_task_access {
+            task_access::bind_attempt_in(&transaction, &task_id, &attempt_id)?;
+        }
         if let Some((operation_id, detail)) = verification {
             transaction.execute("INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at,requested_operation_id)
                 VALUES(?1,?2,'main_checkout_verify','native_requested',1,?3,?4,?4,?1)",
@@ -1576,6 +1613,9 @@ impl Scheduler {
         if trip_policy {
             crate::trip::validate_materialized_policy(&policy_json)?;
         }
+        // The grant can be revoked while the worktree is prepared outside the transaction.
+        let held =
+            plan.single_step || !task_access::dispatch_allowed_in(&transaction, &plan.attempt_id)?;
         let workspace_changed = transaction.execute(
             "UPDATE workspaces SET state='ready',updated_at=?1 WHERE id=?2 AND attempt_id=?3 AND state='reserved'",
             params![now, plan.workspace_id, plan.attempt_id],
@@ -1587,7 +1627,7 @@ impl Scheduler {
         let attempt_changed = transaction.execute(
             "UPDATE attempts SET status=?1,updated_at=?2 WHERE id=?3 AND status='workspace_reserved'",
             params![
-                if plan.single_step { "held" } else { "running" },
+                if held { "held" } else { "running" },
                 now,
                 plan.attempt_id
             ],
@@ -1595,23 +1635,18 @@ impl Scheduler {
         if workspace_changed != 1 || claim_changed != 1 || attempt_changed != 1 {
             bail!("workspace claim tuple changed before atomic publication")
         }
-        if plan.single_step {
+        if held {
             let task_changed = transaction.execute(
                 "UPDATE tasks SET attention='paused',version=version+1,updated_at=?1 WHERE id=?2 AND lifecycle NOT IN ('done','cancelled')",
                 params![now, plan.task_id],
             )?;
             if task_changed != 1 {
-                bail!("single-step task changed before atomic workspace publication")
+                bail!("held task changed before atomic workspace publication")
             }
         }
         crate::ledger::publish_lessons(&transaction, &plan.attempt_id, lessons.as_ref())?;
         transaction.commit()?;
-        plan.state = if plan.single_step {
-            "ready_held"
-        } else {
-            "ready"
-        }
-        .into();
+        plan.state = if held { "ready_held" } else { "ready" }.into();
         Ok(Some(plan))
     }
 
@@ -1680,10 +1715,17 @@ impl Scheduler {
             "UPDATE attempts SET status='failed',updated_at=?1 WHERE id=?2",
             params![now, plan.attempt_id],
         )?;
+        // A failed reservation consumed this grant's one attempt. Requeueing
+        // it could let automatic start pick up another workspace after revoke.
+        let granted: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_access_grants WHERE attempt_id=?1)",
+            params![plan.attempt_id],
+            |row| row.get(0),
+        )?;
         transaction.execute(
-            "UPDATE tasks SET lifecycle='ready',attention='blocked',version=version+1,updated_at=?1
-             WHERE id=?2",
-            params![now, plan.task_id],
+            "UPDATE tasks SET lifecycle=?3,attention='blocked',version=version+1,updated_at=?1,
+                ready_at=CASE WHEN ?3='ready' THEN ready_at END WHERE id=?2",
+            params![now, plan.task_id, if granted { "backlog" } else { "ready" }],
         )?;
         transaction.commit()?;
         bail!("{reason}")
@@ -3057,7 +3099,8 @@ fn promote_workspace_reservation_in(
         .and_then(|value| value.get("validation").and_then(serde_json::Value::as_bool))
         == Some(true)
         || lifecycle == "validation"
-        || !crate::workflow::workspace_automatic_dispatch_allowed(transaction, attempt_id)?;
+        || !crate::workflow::workspace_automatic_dispatch_allowed(transaction, attempt_id)?
+        || !task_access::dispatch_allowed_in(transaction, attempt_id)?;
     let workspace_changed = transaction.execute(
         "UPDATE workspaces SET state='ready',updated_at=?1 WHERE id=?2 AND attempt_id=?3
            AND (state IN ('reserved','unknown','recovery_required')

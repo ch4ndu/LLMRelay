@@ -1085,9 +1085,34 @@ impl Application {
                         "pending"
                     };
                     let candidate_snapshot: serde_json::Value = serde_json::from_str(&candidate)?;
-                    let structured_plan = structured_plan
+                    let mut structured_plan = structured_plan
                         .map(|value| serde_json::from_str::<serde_json::Value>(&value))
                         .transpose()?;
+                    if let Some(plan) = structured_plan.as_mut() {
+                        // Keep the established receipt names. A delegated approval
+                        // did not involve a second click on the reviewed plan.
+                        for (receipt, decision) in [
+                            ("human_plan_approval_receipt", "plan_approved"),
+                            (
+                                "implementation_authorization_receipt",
+                                "implementation_authorized",
+                            ),
+                        ] {
+                            if let Some(at) = plan[receipt]["at"].as_str() {
+                                let delegated: bool = connection.query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM audit_events
+                                     WHERE entity_kind='task' AND entity_id=?1 AND event_code='task_access.decision'
+                                       AND created_at=?2 AND json_extract(detail_json,'$.attempt_id')=?3
+                                       AND json_extract(detail_json,'$.state')=?4)",
+                                    params![context.task_id, at, context.attempt_id, decision],
+                                    |row| row.get(0),
+                                )?;
+                                if delegated {
+                                    plan[receipt]["source"] = "task_access".into();
+                                }
+                            }
+                        }
+                    }
                     let ownership = structured_plan
                         .as_ref()
                         .filter(|plan| {
@@ -1367,6 +1392,14 @@ impl Application {
         } else {
             None
         };
+        let mut task: Value = serde_json::from_str(&task)?;
+        if ordinary_task {
+            crate::workflow::task_access::add_task_guidance(
+                &connection,
+                &context.attempt_id,
+                &mut task,
+            )?;
+        }
         drop(connection);
         let plan = if let Some((id, hash)) = plan_record {
             let path = self
@@ -1430,7 +1463,7 @@ impl Application {
             "acknowledgement_rule":"Only a row with acknowledgement_eligible=true may be acknowledged. queued, delivery_reserved, written_awaiting_submit, and delivery_unknown do not prove native submission.",
             "server_guard":"The service still requires the exact current manager generation and correlated submitted state."
         }));
-        let mut value = serde_json::json!({"identity":context,"task":serde_json::from_str::<serde_json::Value>(&task)?,"attempt":attempt,"task_profiles":task_profiles.into_iter().map(|value|serde_json::from_str::<serde_json::Value>(&value)).collect::<serde_json::Result<Vec<_>>>()?,"project_policy":project_policy,"verification_catalog":verification_catalog,"selected_checks":selected_checks,"explorer_decisions":explorer_decisions,"approved_plan":plan,"active_review":current_review.map(|value|serde_json::from_str::<serde_json::Value>(&value.5)).transpose()?,"completed_final_review":completed_final_review.map(|value|serde_json::from_str::<serde_json::Value>(&value)).transpose()?,"review_feedback":feedback.into_iter().map(|value|serde_json::from_str::<serde_json::Value>(&value)).collect::<serde_json::Result<Vec<_>>>()?,"review_budgets":budgets.into_iter().map(|value|serde_json::from_str::<serde_json::Value>(&value)).collect::<serde_json::Result<Vec<_>>>()?,"check_results":checks.into_iter().map(|value|serde_json::from_str::<serde_json::Value>(&value)).collect::<serde_json::Result<Vec<_>>>()?,"guidance":guidance,"guidance_contract":guidance_contract,"setup_contract":setup_contract,"commands":commands});
+        let mut value = serde_json::json!({"identity":context,"task":task,"attempt":attempt,"task_profiles":task_profiles.into_iter().map(|value|serde_json::from_str::<serde_json::Value>(&value)).collect::<serde_json::Result<Vec<_>>>()?,"project_policy":project_policy,"verification_catalog":verification_catalog,"selected_checks":selected_checks,"explorer_decisions":explorer_decisions,"approved_plan":plan,"active_review":current_review.map(|value|serde_json::from_str::<serde_json::Value>(&value.5)).transpose()?,"completed_final_review":completed_final_review.map(|value|serde_json::from_str::<serde_json::Value>(&value)).transpose()?,"review_feedback":feedback.into_iter().map(|value|serde_json::from_str::<serde_json::Value>(&value)).collect::<serde_json::Result<Vec<_>>>()?,"review_budgets":budgets.into_iter().map(|value|serde_json::from_str::<serde_json::Value>(&value)).collect::<serde_json::Result<Vec<_>>>()?,"check_results":checks.into_iter().map(|value|serde_json::from_str::<serde_json::Value>(&value)).collect::<serde_json::Result<Vec<_>>>()?,"guidance":guidance,"guidance_contract":guidance_contract,"setup_contract":setup_contract,"commands":commands});
         if let Some(evidence) = current_explorer_evidence {
             value["current_explorer_evidence"] = evidence;
         }

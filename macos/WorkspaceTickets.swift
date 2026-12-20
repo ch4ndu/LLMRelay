@@ -174,7 +174,7 @@ struct WorkspaceTicket: Identifiable {
         let run = task["workflow"]["run"]
         let stage = run["stage"].text
         let active = sessions.filter { $0["status"] == "running" }
-        if !item.isNull {
+        if !item.isNull && !(item["action"]["kind"] == "review_plan" && task.automaticTaskStep != nil) {
             switch item["action"]["kind"].text {
             case "review_plan" where phase == "awaiting_plan_approval": return (.attention, "Approve plan")
             case "review_plan" where phase == "awaiting_implementation_authorization": return (.attention, "Allow file changes")
@@ -190,6 +190,8 @@ struct WorkspaceTicket: Identifiable {
         if active.contains(where: { !$0["native_prompt"].isNull && !$0["native_prompt"]["dismissed"].flag }) {
             return (.attention, "Check agent terminal")
         }
+        if task["task_access"]["state"] == "blocked" { return (.attention, "Full access blocked") }
+        if let step = task.automaticTaskStep { return (.running, step) }
         switch attention {
         case "paused": return (.attention, "Paused")
         case "pause_requested": return (.running, "Pausing")
@@ -209,6 +211,7 @@ struct WorkspaceTicket: Identifiable {
             return (.draft, blocked ? "Draft · " + teamSetupHint : "Draft")
         }
         if lifecycle == "ready" {
+            if task["task_access"]["state"] == "active" { return (.queued, "Queued · Full access") }
             return (.queued, project["queue_paused"].flag ? "Queued · Automatic start off" : "Queued")
         }
         switch stage.isEmpty ? phase : stage {
@@ -227,6 +230,17 @@ struct WorkspaceTicket: Identifiable {
         default:
             let code = [stage, phase, lifecycle].first { !$0.isEmpty } ?? "unknown"
             return (.running, desktopWords(code).capitalized)
+        }
+    }
+}
+
+extension J {
+    var automaticTaskStep: String? {
+        guard self["task_access"]["state"] == "active" else { return nil }
+        switch self["progress"]["reason_code"].text {
+        case "workflow.task_plan_approval": return "Approving reviewed plan"
+        case "workflow.task_implementation_authorization": return "Authorizing file changes"
+        default: return nil
         }
     }
 }

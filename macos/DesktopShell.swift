@@ -795,9 +795,14 @@ struct DesktopShell: View {
     private func confirmation(_ review: DesktopConfirmation) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             Text(verbatim: review.title).font(.title2.bold())
+            if review.authorizesTaskAccess {
+                Label("Review the folder, agents and checks below. Only allow commands you trust.", systemImage: "lock.open")
+                    .font(.callout).fixedSize(horizontal: false, vertical: true)
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text(verbatim: review.detail).textSelection(.enabled)
+                    Text(verbatim: review.detail).lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                     DisclosureGroup("Technical details") {
                         if !review.technicalDetail.isEmpty {
                             Text(verbatim: review.technicalDetail).font(.caption).textSelection(.enabled)
@@ -807,7 +812,7 @@ struct DesktopShell: View {
                             .font(.caption).foregroundColor(.secondary).textSelection(.enabled)
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
-            }.frame(maxHeight: 330)
+            }.frame(maxHeight: review.authorizesTaskAccess ? 460 : 330)
             HStack {
                 Spacer()
                 Button("Cancel") { model.cancelConfirmation() }.keyboardShortcut(.cancelAction)
@@ -819,6 +824,6 @@ struct DesktopShell: View {
                 }.desktopAction(.primary)
             }
         }
-        .padding(22).frame(width: 520)
+        .padding(22).frame(width: review.authorizesTaskAccess ? 640 : 520)
     }
 }

@@ -488,11 +488,19 @@ func inspectSelection(_ selection: J, model: DesktopModel) async throws -> (J, J
 }
 
 @MainActor
-func inspectWriterProbe(_ profile: J, model: DesktopModel) async throws -> (version: String, issue: String?) {
+func inspectWriterProbe(_ profile: J, model: DesktopModel, fullAccess: Bool) async throws -> (version: String, issue: String?) {
     let (installation, check) = try await inspectSelection(profile, model: model)
     let version = installation["executable_version"].text
     if let issue = try writerProbeIssue(installation, check: check) { return (version, issue) }
+    if fullAccess, let issue = taskAccessProfileIssue(installation, single: true) { return (version, issue) }
     return (version, try await checkAgySignIn(installation, model: model))
+}
+
+func taskAccessProfileIssue(_ installation: J, single: Bool) -> String? {
+    guard installation[single ? "writer_task_access" : "trip_task_access"] != true else { return nil }
+    let version = installation["executable_version"].text
+    let name = version.isEmpty ? "This agent" : version
+    return "\(name) needs the usual prompts. Use those or choose another agent."
 }
 
 @MainActor
@@ -549,16 +557,15 @@ private func checkTripCLI(_ profile: J, model: DesktopModel, expectedVersion: St
     }
 }
 
-// A compatibility mapping for a role cannot prove a new CLI speaks the
-// interactive protocol. Existing sessions still use their own resume checks.
+// The service resolves the installed build against the current Manager profile.
 func managerTerminalIssue(_ installation: J) -> String? {
-    managerTerminalIssue(provider: installation["provider"], version: installation["executable_version"])
+    guard installation["trip_unavailable_reason"].isNull, installation["executable_version"].present else { return nil }
+    return managerTerminalIssue(provider: installation["provider"], supported: installation["manager_terminal_supported"])
 }
 
-func managerTerminalIssue(provider: J, version: J) -> String? {
-    guard provider == "codex", !version.text.isEmpty,
-          !["codex-cli 0.162.1", "codex-cli 0.178.0"].contains(version.text) else { return nil }
-    return "This Codex version can’t open an interactive Manager here. Use Codex 0.178.0 or choose a team with another Manager."
+func managerTerminalIssue(provider: J, supported: J) -> String? {
+    guard provider == "codex", supported != true else { return nil }
+    return "This Codex version can’t open an interactive Manager here. Check for compatibility updates or choose another Manager."
 }
 
 func tripProbeIssue(_ installation: J, check: J, expectedVersion: String = "") throws -> String? {

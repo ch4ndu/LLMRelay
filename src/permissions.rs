@@ -22,6 +22,55 @@ fn structured_codex_transport(payload: &serde_json::Value) -> bool {
     )
 }
 
+/// Use the compatibility catalog's resolved profile, including signed mappings.
+pub(crate) fn supports_task_access(provider: Provider, profile: &str, single: bool) -> bool {
+    match provider {
+        Provider::Codex => crate::providers::codex::STRUCTURED_VERSIONS.contains(&profile),
+        Provider::Claude if single => crate::providers::claude::uses_guarded_writer_policy(profile),
+        Provider::Claude => crate::providers::claude::uses_isolated_trip_policy(profile),
+        Provider::Agy => false,
+    }
+}
+
+// A task grant can answer an exact command in the existing sandbox. It never
+// accepts suggested rules, new tool options or requests to expand access.
+fn task_access_command(provider: Provider, payload: &serde_json::Value) -> bool {
+    let input = &payload["tool_input"];
+    if payload["hook_event_name"] != "PermissionRequest"
+        || !payload["cwd"].is_string()
+        || !payload["requested_access"].is_null()
+        || !payload["sandbox_permissions"].is_null()
+        || !payload["additional_permissions"].is_null()
+        || input["command"]
+            .as_str()
+            .is_none_or(|command| command.trim().is_empty() || command.contains('\0'))
+    {
+        return false;
+    }
+    match provider {
+        Provider::Codex => {
+            structured_codex_transport(payload)
+                && payload["tool_name"] == "exec_command"
+                && input["cwd"].is_string()
+                && input.as_object().is_some_and(|fields| fields.len() == 2)
+        }
+        Provider::Claude => {
+            payload["tool_name"] == "Bash"
+                && input.as_object().is_some_and(|fields| {
+                    fields.iter().all(|(key, value)| match key.as_str() {
+                        "command" | "cwd" | "description" => value.is_string(),
+                        "timeout" => value.is_u64(),
+                        "dangerouslyDisableSandbox" | "run_in_background" => {
+                            value.as_bool() == Some(false)
+                        }
+                        _ => false,
+                    })
+                })
+        }
+        Provider::Agy => false,
+    }
+}
+
 pub const APPLICATION_DECISION_SECONDS: i64 = 24 * 60 * 60;
 pub const PROVIDER_PERMISSION_TIMEOUT_SECONDS: u64 = APPLICATION_DECISION_SECONDS as u64 + 30;
 pub const LOCAL_PERMISSION_TIMEOUT_SECONDS: u64 = PROVIDER_PERMISSION_TIMEOUT_SECONDS + 30;
@@ -512,13 +561,13 @@ pub fn begin_actor_request(
     } else {
         false
     };
-    let (request_context, context_error) = if context.writer || role_protocol_action {
+    let (request_context, task_command, context_error) = if context.writer || role_protocol_action {
         match request_context(store, context, payload) {
-            Ok(value) => (Some(value), None),
-            Err(error) => (None, Some(format!("{error:#}"))),
+            Ok((value, eligible)) => (Some(value), eligible, None),
+            Err(error) => (None, false, Some(format!("{error:#}"))),
         }
     } else {
-        (None, None)
+        (None, false, None)
     };
     let review_error = if !tool_name_complete {
         Some("Provider tool name was missing, empty, or too large to represent exactly".to_owned())
@@ -647,10 +696,24 @@ pub fn begin_actor_request(
         .as_ref()
         .map(|value| value.policy_fingerprint.clone())
         .unwrap_or_default();
-    let family_json = family.as_ref().map(serde_json::to_string).transpose()?;
     let mut connection = store.lock()?;
     let transaction =
         connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // A paused or revoked task must not fall back to a broader saved rule.
+    let (family, family_error) = if family.is_some()
+        && transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_access_grants WHERE attempt_id=?1)",
+            [&context.attempt_id],
+            |row| row.get::<_, bool>(0),
+        )? {
+        (
+            None,
+            Some("This task only allows one-time command approvals.".to_owned()),
+        )
+    } else {
+        (family, family_error)
+    };
+    let family_json = family.as_ref().map(serde_json::to_string).transpose()?;
     transaction.execute(
         "INSERT INTO permission_requests(id,hook_invocation_nonce,connection_nonce,provider,project_id,task_id,attempt_id,session_id,role_generation_id,role,service_boot_id,native_session_id,cwd,policy_fingerprint,tool_name,input_digest,input_json,requested_access_json,reason,command_display,family_json,family_unavailable_reason,created_at,deadline_at,state,decision_reason,updated_at)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?23)",
@@ -760,7 +823,29 @@ pub fn begin_actor_request(
             transaction.commit()?;
             return Ok(BridgeStart::Pending { request_id });
         }
-        if let (Some(candidate), Some(request_context)) =
+        if let Some(grant_id) =
+            crate::workflow::task_access::grant_id_in(&transaction, &context.attempt_id)?
+        {
+            if task_command && request_hook_event_id.is_some() {
+                let changed = transaction.execute(
+                    "UPDATE permission_requests SET state='approved_once',decision_kind='task_access',
+                       decision_actor='task_access',decision_reason='Allowed by Full access for this task',
+                       decided_at=?1,revision=revision+1,updated_at=?1
+                     WHERE id=?2 AND state='pending' AND delivery_state='not_reserved'",
+                    params![now.to_rfc3339(),request_id],
+                )?;
+                if changed != 1 {
+                    bail!("The command changed before this task could authorize it")
+                }
+                permission_lifecycle_event(
+                    &transaction,
+                    &request_id,
+                    "permission.task_access.approved",
+                    serde_json::json!({"grant_id":grant_id,"input_digest":input_digest,"authorization_reserved":false}),
+                    &now.to_rfc3339(),
+                )?;
+            }
+        } else if let (Some(candidate), Some(request_context)) =
             (family.as_ref(), request_context.as_ref())
         {
             if let Some(rule_id) = matching_rule(&transaction, context, request_context, candidate)?
@@ -1315,6 +1400,7 @@ pub fn consume_actor_response(
         tool_name: String,
         input_json: String,
         input_digest: String,
+        task_access: bool,
     }
     let row: Option<ReadyRequest> = transaction
         .query_row(
@@ -1322,7 +1408,8 @@ pub fn consume_actor_response(
                     pr.attempt_id,pr.session_id,pr.role_generation_id,pr.role,pr.native_session_id,pr.cwd,pr.policy_fingerprint,
                     pr.matching_rule_id,pr.family_json,s.status,COALESCE(s.native_session_id,''),COALESCE(s.capability_key,''),
                     pr.delivery_state,s.provider,rg.status,rg.role,rg.provider,w.path,w.state,w.repository_identity,p.repository_path,
-                    p.repository_identity,a.configuration_revision,pr.tool_name,pr.input_json,pr.input_digest
+                    p.repository_identity,a.configuration_revision,pr.tool_name,pr.input_json,pr.input_digest,
+                    pr.decision_kind IS 'task_access'
              FROM permission_requests pr JOIN sessions s ON s.id=pr.session_id
              JOIN role_generations rg ON rg.id=pr.role_generation_id
              JOIN attempts a ON a.id=pr.attempt_id JOIN tasks t ON t.id=pr.task_id
@@ -1365,6 +1452,7 @@ pub fn consume_actor_response(
                     tool_name: row.get(30)?,
                     input_json: row.get(31)?,
                     input_digest: row.get(32)?,
+                    task_access: row.get(33)?,
                 })
             },
         )
@@ -1437,6 +1525,21 @@ pub fn consume_actor_response(
         || row.generation != credential_context.role_generation_id
         || row.provider != credential_context.provider.to_string()
         || row.configuration_revision != credential_context.configuration_revision;
+    if !invalid
+        && row.task_access
+        && (state != "approved_once"
+            || hex::encode(Sha256::digest(row.input_json.as_bytes())) != row.input_digest
+            || !crate::workflow::task_access::authorized_in(&transaction, &row.attempt)?)
+    {
+        expire_request(
+            &transaction,
+            request_id,
+            "Full access no longer covers this task or command",
+            &now,
+            None,
+        )?;
+        invalid = true;
+    }
     if invalid && state == "pending" {
         state = "expired".to_owned();
         transaction.execute(
@@ -2218,7 +2321,7 @@ fn request_context(
     store: &Store,
     context: &PermissionActor,
     payload: &serde_json::Value,
-) -> Result<RequestContext> {
+) -> Result<(RequestContext, bool)> {
     let (
         native,
         status,
@@ -2331,13 +2434,21 @@ fn request_context(
     if repository.identity != identity {
         bail!("managed worktree no longer has the registered Git common-directory identity")
     }
-    Ok(RequestContext {
-        native_session_id: native,
-        workspace,
-        registered_root,
-        repository_identity: identity,
-        policy_fingerprint: capability,
-    })
+    let task_command = supports_task_access(
+        context.provider,
+        &profile,
+        context.actor == crate::domain::ExecutionActor::SINGLE_AGENT_KEY,
+    ) && task_access_command(context.provider, payload);
+    Ok((
+        RequestContext {
+            native_session_id: native,
+            workspace,
+            registered_root,
+            repository_identity: identity,
+            policy_fingerprint: capability,
+        },
+        task_command,
+    ))
 }
 
 fn classify_family(
@@ -3471,6 +3582,58 @@ mod tests {
     };
     use crate::domain::{parse_runtime_role_report_args, Provider};
     use std::path::Path;
+
+    #[test]
+    fn task_access_requires_a_guarded_profile_and_an_in_sandbox_command() {
+        use super::{supports_task_access, task_access_command, CODEX_WRITER_TRANSPORT};
+        use crate::providers::{claude, codex};
+        use serde_json::json;
+
+        for (provider, profile, single, expected) in [
+            (Provider::Codex, codex::CATALOG_BRIDGE_VERSION, true, true),
+            (Provider::Codex, "codex-cli 0.162.1", false, false),
+            (Provider::Claude, claude::WRITER_VERSION_346, true, true),
+            (Provider::Claude, claude::WRITER_VERSION_346, false, false),
+            (Provider::Claude, claude::WRITER_VERSION_351, false, true),
+            (Provider::Agy, "1.6.0", false, false),
+        ] {
+            assert_eq!(
+                supports_task_access(provider, profile, single),
+                expected,
+                "{profile}"
+            );
+        }
+
+        let mut command = json!({
+            "hook_event_name": "PermissionRequest", "cwd": "/work", "transport": CODEX_WRITER_TRANSPORT,
+            "tool_name": "exec_command", "tool_input": {"command":"cargo test","cwd":"/work"}
+        });
+        assert!(task_access_command(Provider::Codex, &command));
+        command["tool_input"]["sandbox_permissions"] = json!("require_escalated");
+        assert!(!task_access_command(Provider::Codex, &command));
+        command["tool_input"] = json!({"command":"cargo test","cwd":"/work"});
+        command["transport"] = json!(null);
+        assert!(!task_access_command(Provider::Codex, &command));
+
+        let bash = json!({
+            "hook_event_name":"PermissionRequest", "cwd":"/work", "tool_name":"Bash",
+            "tool_input":{"command":"cargo test","description":"Run tests", "run_in_background":false},
+            "permission_suggestions":[{"type":"addRules"}]
+        });
+        assert!(task_access_command(Provider::Claude, &bash));
+        for key in [
+            "dangerouslyDisableSandbox",
+            "run_in_background",
+            "unknown_option",
+        ] {
+            let mut elevated = bash.clone();
+            elevated["tool_input"][key] = json!(true);
+            assert!(!task_access_command(Provider::Claude, &elevated));
+        }
+        let mut elevated = bash;
+        elevated["requested_access"] = json!({"network":true});
+        assert!(!task_access_command(Provider::Claude, &elevated));
+    }
 
     #[test]
     fn paged_context_commands_require_exact_direct_argv_and_canonical_cursor() {

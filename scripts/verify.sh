@@ -8,12 +8,12 @@ case "$#:${1:-}" in
         # Development checks never create or refresh a package receipt.
         cargo fmt --check
         cargo check --locked
-        cargo test --locked --lib -- service::tests:: catalog::tests:: permissions::tests:: \
+        cargo test --locked --lib -- service::tests:: catalog::tests:: permissions::tests:: task_access_ \
             ledger::tests:: store::manager_notice:: manager_terminal::tests:: \
             snapshot::comparison::tests:: restorepoint_new_current_ interrupted_apply_recovery_tests::
         cargo test --locked --test contracts -- taskdeck_ project_registration_binds_ \
             trip_team_and_parallel_ trip_review_budgets_ single_agent_runs_without_trip_ \
-            single_agent_native_permission_
+            single_agent_native_permission_ task_access_
         cargo test --locked --test runtime
         if [ "$(uname -s)" = Darwin ]; then
             /usr/bin/xcrun swiftc -swift-version 5 -parse-as-library -typecheck \
