@@ -442,6 +442,24 @@ async fn response_store<T: Send + 'static>(
     .await?
 }
 
+fn lesson_projection_matches(
+    app: &Application,
+    context: &ExecutionContext,
+    mut base: serde_json::Value,
+    current: &crate::ledger::LessonRecall,
+    lesson: &crate::ledger::LessonResponse,
+) -> Result<bool> {
+    // Apply the same payload limits without validating the old cursor against a new revision.
+    let (projection, displayed) = app.finish_context(
+        context,
+        &RoleOperation::Context,
+        &mut base,
+        Some(current.clone()),
+    )?;
+    Ok(displayed.as_ref() == Some(&lesson.selection)
+        && crate::store::json_hash(&projection)? == lesson.projection_revision)
+}
+
 async fn send_response(
     app: &Application,
     writer: &mut tokio::net::unix::OwnedWriteHalf,
@@ -468,12 +486,15 @@ async fn send_response(
     // Hash the complete frame, including the delimiter consumed by read_line.
     frame.push(b'\n');
     let reservation = attribution.as_mut().and_then(|delivery| {
-        delivery
-            .lesson
-            .take()
-            .map(|lesson| (delivery.context.clone(), delivery.stamp, lesson))
+        let lesson = delivery.lesson.take()?;
+        let page = if response.result["section"] == "lessons" {
+            delivery.page.take()
+        } else {
+            None
+        };
+        Some((delivery.context.clone(), delivery.stamp, lesson, page))
     });
-    let receipt = if let Some((context, stamp, lesson)) = reservation.filter(|_| {
+    let receipt = if let Some((context, stamp, lesson, page)) = reservation.filter(|_| {
         response.ok
             && (response.result["section"] == "lessons" || response.result.get("lessons").is_some())
     }) {
@@ -482,31 +503,87 @@ async fn send_response(
             "lesson request identity changed"
         );
         let deadline = crate::ledger::lesson_deadline();
+        let application = app.clone();
         let reserve = response_store(app, move |store| {
             if std::time::Instant::now() >= deadline {
-                return Ok(None);
+                return Ok((None, Some("expired")));
             }
             {
                 let Ok(db) = store.connection.try_lock() else {
-                    return Ok(None);
+                    return Ok((None, Some("unavailable")));
                 };
                 if crate::ledger::memory_stamp(&db, history_scope(&context).0)? != stamp {
-                    return Ok(None);
+                    return Ok((None, Some("context_changed")));
                 }
             }
-            Ok(
-                crate::ledger::reserve_lesson_response(store, &context, &lesson, &frame, deadline)?
-                    .map(|receipt| (frame, receipt)),
-            )
+            let mut revalidated = None;
+            let receipt = crate::ledger::reserve_lesson_response(
+                store,
+                &context,
+                &lesson,
+                &frame,
+                deadline,
+                stamp,
+                |current| {
+                    revalidated = Some(false);
+                    let Some((operation @ RoleOperation::ContextPage { .. }, original)) = page
+                    else {
+                        return Ok(false);
+                    };
+                    let mut base = application.context_base(&context, &operation)?;
+                    if base != original || std::time::Instant::now() >= deadline {
+                        return Ok(false);
+                    }
+                    if !lesson_projection_matches(
+                        &application,
+                        &context,
+                        original,
+                        current,
+                        &lesson,
+                    )? || std::time::Instant::now() >= deadline
+                    {
+                        return Ok(false);
+                    }
+                    let (result, selection) = application.finish_context(
+                        &context,
+                        &operation,
+                        &mut base,
+                        Some(current.clone()),
+                    )?;
+                    if selection.as_ref() != Some(&lesson.selection)
+                        || result["revision"] != lesson.projection_revision
+                    {
+                        return Ok(false);
+                    }
+                    let rebuilt = RoleResponse {
+                        ok: true,
+                        result,
+                        error: None,
+                    };
+                    let mut bytes = serde_json::to_vec(&rebuilt)?;
+                    bytes.push(b'\n');
+                    let matches = bytes == frame;
+                    revalidated = Some(matches);
+                    Ok(matches)
+                },
+            )?;
+            let reason = match (&receipt, revalidated) {
+                (Some(_), Some(true)) => Some("revalidated"),
+                (Some(_), _) => None,
+                (None, _) if std::time::Instant::now() >= deadline => Some("expired"),
+                (None, Some(false)) => Some("context_changed"),
+                (None, _) => Some("unavailable"),
+            };
+            Ok((receipt.map(|receipt| (frame, receipt)), reason))
         });
-        let reserved = match tokio::time::timeout_at(deadline.into(), reserve).await {
+        let (reserved, reason) = match tokio::time::timeout_at(deadline.into(), reserve).await {
             Ok(Ok(result)) => result,
-            Ok(Err(error)) => {
-                tracing::warn!(error = %error, "lesson reservation unavailable");
-                None
-            }
-            Err(_) => None,
+            Ok(Err(_)) => (None, Some("operation_failed")),
+            Err(_) => (None, Some("expired")),
         };
+        if let Some(reason) = reason {
+            tracing::info!(reason, "lesson reservation");
+        }
         if let Some((bytes, receipt)) = reserved {
             frame = bytes;
             Some(receipt)
@@ -843,13 +920,21 @@ async fn dispatch_context(
         .await?;
     let recall = if base.get("project_ledger").is_some() && operation.wants_lessons()? {
         let actor = context.clone();
+        let paged = !matches!(operation, RoleOperation::Context);
         let deadline = crate::ledger::lesson_deadline();
         let read = response_store(app, move |store| {
-            Ok(crate::ledger::recall_lessons(store, &actor, deadline))
+            Ok(if paged {
+                crate::ledger::recall_paged_lessons(store, &actor, deadline, std::thread::sleep)
+            } else {
+                crate::ledger::recall_lessons(store, &actor, deadline)
+            })
         });
         match tokio::time::timeout_at(deadline.into(), read).await {
             Ok(result) => result?,
-            Err(_) => None,
+            Err(_) => {
+                tracing::info!(reason = "outer_timeout", "lesson recall");
+                None
+            }
         }
     } else {
         None
@@ -857,8 +942,18 @@ async fn dispatch_context(
     let application = app.clone();
     let request_id = connection_nonce.to_owned();
     response_store(app, move |_| {
+        let recalled = recall.is_some();
         let (result, selection) =
             application.finish_context(&context, &operation, &mut base, recall)?;
+        if recalled
+            && result["section"] == "index"
+            && result["page"] == 0
+            && !result["entries"]
+                .as_array()
+                .is_some_and(|entries| entries.iter().any(|entry| entry["name"] == "lessons"))
+        {
+            tracing::info!(reason = "index_omission", "lesson recall");
+        }
         let lesson = if let Some(selection) = selection {
             let projection_revision = match operation {
                 RoleOperation::Context => crate::store::json_hash(&result)?,
@@ -1280,13 +1375,13 @@ mod tests {
         Ok(serde_json::from_str(&line)?)
     }
 
-    #[tokio::test]
-    async fn lesson_receipt_tracks_the_flushed_frame_and_leaves_failed_delivery_unknown(
-    ) -> Result<()> {
+    fn lesson_fixture() -> Result<(
+        std::path::PathBuf,
+        Application,
+        ExecutionContext,
+        crate::ledger::LessonRecall,
+    )> {
         use crate::domain::{Provider, RoleContext, RoleKind};
-        use crate::ledger::LessonResponse;
-        use serde_json::json;
-        use sha2::{Digest, Sha256};
 
         let (root, app) = test_application();
         let context = ExecutionContext::Trip(RoleContext {
@@ -1323,6 +1418,146 @@ mod tests {
             )?;
         }
         let recall = crate::ledger::seed_lesson_selection(&app.store, &root, &context)?;
+        Ok((root, app, context, recall))
+    }
+
+    fn activate_lesson_project(app: &Application) -> Result<()> {
+        app.store.lock()?.execute_batch(
+            r#"INSERT INTO trip_config_revisions(id,project_id,revision,state,config_json,adapters_json,
+                 preflight_json,verification_json,source_hash,overlay_hash,configuration_hash,created_at,activated_at)
+               VALUES('cfg','p',1,'activated','{"testing":{"coverage":"moderate"},"guidance":[],"documentation":{}}',
+                 '{}','[]','{}','src','overlay','config','now','now');
+               INSERT INTO trip_project_state(project_id,readiness,reason,detected_installation,active_config_revision_id,updated_at)
+               VALUES('p','ready','fixture','compatible','cfg','now');"#,
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn agy_explorer_first_index_includes_lesson_cursor() -> Result<()> {
+        use crate::domain::{Provider, RoleKind};
+
+        let (root, app, mut context, _) = lesson_fixture()?;
+        activate_lesson_project(&app)?;
+        let ExecutionContext::Trip(actor) = &mut context else {
+            anyhow::bail!("expected TRIP fixture");
+        };
+        actor.role = RoleKind::Explorer;
+        actor.provider = Provider::Agy;
+        actor.permissions = vec!["read_context".into()];
+        app.store.lock()?.execute_batch(
+            "UPDATE role_generations SET role='explorer',provider='agy' WHERE id='g';
+             UPDATE sessions SET provider='agy' WHERE id='s';",
+        )?;
+        let index = dispatch_context(&app, context, RoleOperation::ContextIndex, "index").await?;
+        assert_eq!(index.result["page"], 0);
+        let entries = index.result["entries"]
+            .as_array()
+            .context("context index")?;
+        assert!(entries
+            .iter()
+            .any(|entry| entry["name"] == "lessons" && entry["first"].is_string()));
+        drop(app);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lesson_page_survives_unrelated_writes_but_rejects_task_changes() -> Result<()> {
+        use sha2::{Digest, Sha256};
+
+        let (root, app, context, recall) = lesson_fixture()?;
+        activate_lesson_project(&app)?;
+        let index =
+            dispatch_context(&app, context.clone(), RoleOperation::ContextIndex, "index").await?;
+        let cursor = index.result["entries"]
+            .as_array()
+            .context("context index")?
+            .iter()
+            .find(|entry| entry["name"] == "lessons")
+            .and_then(|entry| entry["first"].as_str())
+            .context("lesson cursor")?;
+        let operation = RoleOperation::ContextPage {
+            cursor: cursor.into(),
+        };
+        for nonce in ["first", "second", "changed"] {
+            let page = dispatch_context(&app, context.clone(), operation.clone(), nonce).await?;
+            assert_eq!(page.result["section"], "lessons");
+            let delivery = page.attribution.context("page attribution")?;
+            let lesson = delivery.lesson.as_ref().context("lesson selection")?;
+            let fence = lesson.projection_changes;
+            if nonce == "first" {
+                let (_, base) = delivery.page.as_ref().context("retained projection")?;
+                let matches = |candidate: &crate::ledger::LessonRecall| {
+                    lesson_projection_matches(&app, &context, base.clone(), candidate, lesson)
+                };
+                let mut revised = recall.clone();
+                revised.hints[0]["evidence"]["run_id"] = "different".into();
+                assert!(!matches(&revised)?);
+
+                let mut grown = recall.clone();
+                let mut second = recall.selection.references[0].clone();
+                second.entry_id = "second".into();
+                grown.hints.push(serde_json::json!({
+                    "reference":second.entry_id,"revision":second.revision,"reason":"Same file path"
+                }));
+                grown.selection.references.push(second);
+                assert!(!matches(&grown)?);
+                grown.hints[1]["observation"] = "x".repeat(2049).into();
+                assert!(matches(&grown)?);
+            }
+            let response = RoleResponse {
+                ok: true,
+                result: page.result,
+                error: None,
+            };
+            let mut expected = serde_json::to_vec(&response)?;
+            expected.push(b'\n');
+            {
+                let db = app.store.lock()?;
+                assert_eq!(db.total_changes(), fence);
+                if nonce == "changed" {
+                    db.execute("UPDATE tasks SET version=version+1 WHERE id='t'", [])?;
+                } else {
+                    db.execute("UPDATE projects SET updated_at=?1 WHERE id='p'", [nonce])?;
+                }
+                assert_ne!(db.total_changes(), fence);
+            }
+            let (server, client) = UnixStream::pair()?;
+            let (_, mut writer) = server.into_split();
+            send_response(&app, &mut writer, nonce, false, response, Some(delivery)).await?;
+            let mut frame = Vec::new();
+            BufReader::new(client).read_until(b'\n', &mut frame).await?;
+            let (count, digest): (i64, Option<String>) = app.store.lock()?.query_row(
+                "SELECT count(*),max(CASE WHEN served_at IS NOT NULL THEN response_digest END)
+                 FROM lesson_receipts WHERE request_id=?1",
+                [nonce],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if nonce == "changed" {
+                let refusal: RoleResponse = serde_json::from_slice(&frame)?;
+                assert!(!refusal.ok && refusal.result.is_null());
+                assert!(refusal.error.unwrap().contains("stale"));
+                assert_eq!(count, 0);
+            } else {
+                assert_eq!(frame, expected);
+                assert_eq!(count, 1);
+                assert_eq!(digest, Some(hex::encode(Sha256::digest(&frame))));
+            }
+        }
+        drop(app);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lesson_receipt_tracks_the_flushed_frame_and_leaves_failed_delivery_unknown(
+    ) -> Result<()> {
+        use crate::ledger::LessonResponse;
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        let (root, app, context, recall) = lesson_fixture()?;
         let latest: i64 = app.store.lock()?.query_row(
             "SELECT max(sequence) FROM project_ledger WHERE project_id='p'",
             [],
@@ -1753,13 +1988,15 @@ mod tests {
         let (enabled_index, enabled_page, before_off) = commands(true)?;
 
         // Admission wins this race. The later toggle cannot retract the frame.
-        let pending = attribution("in-flight").unwrap().lesson.unwrap();
+        let pending = attribution("in-flight").unwrap();
         let receipt = crate::ledger::reserve_lesson_response(
             &app.store,
             &context,
-            &pending,
+            &pending.lesson.unwrap(),
             &frame,
             crate::ledger::lesson_deadline(),
+            pending.stamp,
+            |_| Ok(false),
         )?
         .context("in-flight reservation")?;
         let before_toggle = attribution("toggle").unwrap();

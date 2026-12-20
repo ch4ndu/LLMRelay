@@ -48887,7 +48887,10 @@ fn trip_lesson_binds_only_the_reviewed_freeze_even_after_same_byte_repair() {
             let direct = context();
             assert_eq!(direct["task"]["knowledge"].as_str(), preview.as_deref());
             assert_eq!(direct["project_ledger"]["cited"]["task_id"], task);
-            assert_eq!(direct["lessons"][0]["reference"], entry);
+            assert_eq!(
+                direct["lessons"][0]["reference"], entry,
+                "repair={repair}, attach={attach}"
+            );
             assert_lesson_source(
                 &fixture,
                 &writer.attempt_id,
@@ -48895,7 +48898,11 @@ fn trip_lesson_binds_only_the_reviewed_freeze_even_after_same_byte_repair() {
                 "code_reviewer",
                 "codex",
             );
-            assert_eq!(context()["lessons"], direct["lessons"]);
+            assert_eq!(
+                context()["lessons"],
+                direct["lessons"],
+                "repair={repair}, attach={attach}"
+            );
             fixture.assert_scalar(
                 "SELECT count(*) FROM lesson_evidence WHERE file_json IS NULL",
                 i64::from(!attach),

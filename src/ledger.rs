@@ -962,6 +962,8 @@ pub(crate) fn reserve_lesson_response(
     response: &LessonResponse,
     bytes: &[u8],
     deadline: Instant,
+    stamp: MemoryStamp,
+    revalidate: impl FnOnce(&LessonRecall) -> Result<bool>,
 ) -> Result<Option<LessonReceipt>> {
     use sha2::{Digest, Sha256};
     let Some((invocation, task, role)) = reader(context) else {
@@ -979,19 +981,42 @@ pub(crate) fn reserve_lesson_response(
     let references = serde_json::to_string(&selection.references)?;
     let id = uuid::Uuid::new_v4().to_string();
     // Repeat the physical comparison before reserving, outside the writer transaction.
-    let Some(mut current) = matching_lessons(store, context, deadline) else {
+    let Some(mut current) = matching_lessons(store, context, deadline, &mut RecallLock::Immediate)
+    else {
         return Ok(None);
     };
+    let Ok(mut connection) = store.connection.try_lock() else {
+        return Ok(None);
+    };
+    let changes = connection.total_changes();
+    let changed = changes != response.projection_changes;
+    if changed {
+        // The context builder locks internally. Fence its entire read, including pagination.
+        drop(connection);
+        if Instant::now() >= deadline || !revalidate(&current)? || Instant::now() >= deadline {
+            return Ok(None);
+        }
+        // File changes during the rebuild do not advance SQLite's counter.
+        let Some(verified) = matching_lessons(store, context, deadline, &mut RecallLock::Immediate)
+        else {
+            return Ok(None);
+        };
+        if verified.selection != current.selection || verified.hints != current.hints {
+            return Ok(None);
+        }
+        let Ok(db) = store.connection.try_lock() else {
+            return Ok(None);
+        };
+        connection = db;
+    }
     current.truncate(selection.references.len());
     if &current.selection != selection {
         return Ok(None);
     }
-    let Ok(mut connection) = store.connection.try_lock() else {
-        return Ok(None);
-    };
     let tx = connection.transaction()?;
     // Other context inputs, including explicit citations, can change independently of lessons.
-    if tx.total_changes() != response.projection_changes
+    if tx.total_changes() != changes
+        || (changed && memory_stamp(&tx, &invocation.project_id)? != stamp)
         || !still_visible(&tx, context, selection, deadline)?
     {
         return Ok(None);
@@ -1599,22 +1624,78 @@ fn still_visible(
     Ok(Instant::now() < deadline)
 }
 
+fn recall_time_left(deadline: Instant) -> Option<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        tracing::info!(reason = "deadline", "lesson recall");
+        return None;
+    }
+    Some(remaining)
+}
+
+enum RecallLock<'a> {
+    Immediate,
+    Dispatch {
+        remaining: u8,
+        wait: &'a mut dyn FnMut(Duration),
+    },
+}
+
+impl RecallLock<'_> {
+    fn acquire<'s>(
+        &mut self,
+        store: &'s Store,
+        deadline: Instant,
+    ) -> Option<std::sync::MutexGuard<'s, Connection>> {
+        use std::sync::TryLockError;
+        const STEP: Duration = Duration::from_millis(1);
+        let mut retried = false;
+        loop {
+            recall_time_left(deadline)?;
+            match store.connection.try_lock() {
+                Ok(db) => {
+                    if retried {
+                        tracing::info!(reason = "retry_succeeded", "lesson recall");
+                    }
+                    return Some(db);
+                }
+                Err(TryLockError::Poisoned(_)) => {
+                    tracing::info!(reason = "poisoned", "lesson recall");
+                    return None;
+                }
+                Err(TryLockError::WouldBlock) => {
+                    let Self::Dispatch { remaining, wait } = self else {
+                        return None;
+                    };
+                    if *remaining == 0 {
+                        tracing::info!(reason = "busy", "lesson recall");
+                        return None;
+                    }
+                    if recall_time_left(deadline)? <= STEP {
+                        tracing::info!(reason = "insufficient_time", "lesson recall");
+                        return None;
+                    }
+                    *remaining -= 1;
+                    retried = true;
+                    wait(STEP);
+                }
+            }
+        }
+    }
+}
+
 fn matching_lessons(
     store: &Store,
     context: &crate::domain::ExecutionContext,
     deadline: Instant,
+    lock: &mut RecallLock<'_>,
 ) -> Option<LessonRecall> {
-    if Instant::now() >= deadline {
-        return None;
-    }
     let (receiver, mut selection, items) = {
-        let db = store.connection.try_lock().ok()?;
+        let db = lock.acquire(store, deadline)?;
         let (receiver, selection) = frozen_selection(&db, context).ok()??;
         let mut items = Vec::new();
         for reference in &selection.references {
-            if Instant::now() >= deadline {
-                return None;
-            }
+            recall_time_left(deadline)?;
             if let Some(item) = current_candidate(&db, &receiver, reference).ok()? {
                 items.push((reference.clone(), item));
             }
@@ -1624,11 +1705,18 @@ fn matching_lessons(
     selection.references.clear();
     let mut hints = Vec::new();
     for (reference, item) in items {
-        if !item
-            .matches(store, &receiver, deadline, reference.root_id)
-            .unwrap_or(false)
-        {
-            continue;
+        let proof = item.matches(store, &receiver, deadline, reference.root_id);
+        recall_time_left(deadline)?;
+        match proof {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::info!(reason = "file_mismatch_or_missing", "lesson recall");
+                continue;
+            }
+            Err(_) => {
+                tracing::info!(reason = "file_proof_error", "lesson recall");
+                continue;
+            }
         }
         hints.push(item.hint(&receiver, &reference));
         if serde_json::to_vec(&hints).ok()?.len() > 2048 {
@@ -1637,10 +1725,8 @@ fn matching_lessons(
         }
         selection.references.push(reference);
     }
-    if hints.is_empty() || Instant::now() >= deadline {
-        return None;
-    }
-    Some(LessonRecall { selection, hints })
+    recall_time_left(deadline)?;
+    (!hints.is_empty()).then_some(LessonRecall { selection, hints })
 }
 
 pub(crate) fn recall_lessons(
@@ -1648,12 +1734,39 @@ pub(crate) fn recall_lessons(
     context: &crate::domain::ExecutionContext,
     deadline: Instant,
 ) -> Option<LessonRecall> {
-    let recall = matching_lessons(store, context, deadline)?;
-    let mut db = store.connection.try_lock().ok()?;
+    recall_with_lock(store, context, deadline, RecallLock::Immediate)
+}
+
+pub(crate) fn recall_paged_lessons(
+    store: &Store,
+    context: &crate::domain::ExecutionContext,
+    deadline: Instant,
+    mut wait: impl FnMut(Duration),
+) -> Option<LessonRecall> {
+    // Matching and final visibility share a single retry allowance.
+    recall_with_lock(
+        store,
+        context,
+        deadline,
+        RecallLock::Dispatch {
+            remaining: 3,
+            wait: &mut wait,
+        },
+    )
+}
+
+fn recall_with_lock(
+    store: &Store,
+    context: &crate::domain::ExecutionContext,
+    deadline: Instant,
+    mut lock: RecallLock<'_>,
+) -> Option<LessonRecall> {
+    let recall = matching_lessons(store, context, deadline, &mut lock)?;
+    let mut db = lock.acquire(store, deadline)?;
     let tx = db.transaction().ok()?;
-    still_visible(&tx, context, &recall.selection, deadline)
-        .ok()?
-        .then_some(recall)
+    let visible = still_visible(&tx, context, &recall.selection, deadline).ok()?;
+    recall_time_left(deadline)?;
+    visible.then_some(recall)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

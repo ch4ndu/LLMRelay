@@ -500,6 +500,50 @@ fn populated_memory() -> Result<(
     Ok((store, root, context, recall))
 }
 
+fn reserve_without_revalidation(
+    store: &Store,
+    context: &crate::domain::ExecutionContext,
+    response: &LessonResponse,
+    frame: &[u8],
+    deadline: Instant,
+) -> Result<Option<LessonReceipt>> {
+    let stamp = memory_stamp(&*store.lock()?, &response.selection.project_id)?;
+    reserve_lesson_response(store, context, response, frame, deadline, stamp, |_| {
+        Ok(false)
+    })
+}
+
+#[test]
+fn paged_lesson_recall_retries_only_a_busy_store_within_budget() -> Result<()> {
+    let (store, root, context, expected) = populated_memory()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut held = Some(store.lock()?);
+    assert!(recall_lessons(&store, &context, deadline).is_none());
+    let never_wait = |_: Duration| panic!("unexpected recall backoff");
+    let short = Instant::now() + Duration::from_micros(500);
+    assert!(recall_paged_lessons(&store, &context, short, never_wait).is_none());
+    let mut waits = Vec::new();
+    assert!(recall_paged_lessons(&store, &context, deadline, |step| waits.push(step)).is_none());
+    assert_eq!(waits, [Duration::from_millis(1); 3]);
+    let actual = recall_paged_lessons(&store, &context, deadline, |_| {
+        drop(held.take().expect("only the initial lock is busy"));
+    })
+    .context("retry after release")?;
+    assert!(held.is_none());
+    assert_eq!(actual.selection, expected.selection);
+    assert_eq!(actual.hints, expected.hints);
+
+    assert!(recall_paged_lessons(&store, &context, Instant::now(), never_wait).is_none());
+    let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = store.connection.lock().unwrap();
+        panic!("poison the fixture connection");
+    }));
+    assert!(poisoned.is_err() && store.connection.is_poisoned());
+    assert!(recall_paged_lessons(&store, &context, deadline, never_wait).is_none());
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 #[test]
 fn frozen_lesson_rechecks_bytes_and_correction_before_reservation() -> Result<()> {
     let (store, root, context, recall) = populated_memory()?;
@@ -515,17 +559,63 @@ fn frozen_lesson_rechecks_bytes_and_correction_before_reservation() -> Result<()
         selection: recall.selection,
     };
     let frame = serde_json::to_vec(&recall.hints)?;
+    {
+        let db = store.lock()?;
+        let stamp = memory_stamp(&db, &response.selection.project_id)?;
+        assert!(reserve_lesson_response(
+            &store,
+            &context,
+            &response,
+            &frame,
+            deadline,
+            stamp,
+            |_| panic!("busy reservation must stop before revalidation")
+        )?
+        .is_none());
+    }
+    let reserve = |response: &LessonResponse| {
+        reserve_without_revalidation(&store, &context, response, &frame, deadline)
+    };
     std::fs::write(root.join("server.rs"), b"other")?;
-    assert!(reserve_lesson_response(&store, &context, &response, &frame, deadline)?.is_none());
+    assert!(reserve(&response)?.is_none());
     std::fs::write(root.join("server.rs"), b"ready")?;
     let original = root.with_extension("original");
     std::fs::rename(&root, &original)?;
     std::fs::create_dir(&root)?;
     std::fs::write(root.join("server.rs"), b"ready")?;
     assert!(recall_lessons(&store, &context, deadline).is_none());
-    assert!(reserve_lesson_response(&store, &context, &response, &frame, deadline)?.is_none());
+    assert!(reserve(&response)?.is_none());
     std::fs::remove_dir_all(&root)?;
     std::fs::rename(original, &root)?;
+    let stamp = {
+        let db = store.lock()?;
+        db.execute("UPDATE projects SET updated_at='later' WHERE id='p'", [])?;
+        memory_stamp(&db, "p")?
+    };
+    let mut rebuilt = false;
+    let receipt = reserve_lesson_response(
+        &store,
+        &context,
+        &response,
+        &frame,
+        deadline,
+        stamp,
+        |current| {
+            assert_eq!(current.selection, response.selection);
+            std::fs::write(root.join("server.rs"), b"other")?;
+            rebuilt = true;
+            Ok(true)
+        },
+    )?;
+    assert!(rebuilt && receipt.is_none());
+    let count: i64 = store.lock()?.query_row(
+        "SELECT count(*) FROM lesson_receipts WHERE request_id=?1",
+        [&response.request_id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(count, 0);
+    std::fs::write(root.join("server.rs"), b"ready")?;
+    response.projection_changes = store.lock()?.total_changes();
     let other_entry: String = store.lock()?.query_row(
         "SELECT id FROM project_ledger WHERE source_id='a' AND kind='assessment'",
         [],
@@ -547,9 +637,9 @@ fn frozen_lesson_rechecks_bytes_and_correction_before_reservation() -> Result<()
             .selection,
         response.selection
     );
-    assert!(reserve_lesson_response(&store, &context, &response, &frame, deadline)?.is_none());
+    assert!(reserve(&response)?.is_none());
     response.projection_changes = store.lock()?.total_changes();
-    assert!(reserve_lesson_response(&store, &context, &response, &frame, deadline)?.is_some());
+    assert!(reserve(&response)?.is_some());
     {
         let mut db = store.lock()?;
         let tx = db.transaction()?;
@@ -616,7 +706,7 @@ fn frozen_lesson_rechecks_bytes_and_correction_before_reservation() -> Result<()
     assert!(prepare_lessons(&store, "t", deadline).is_none());
     assert!(recall_lessons(&store, &context, deadline).is_none());
     response.projection_changes = store.lock()?.total_changes();
-    assert!(reserve_lesson_response(&store, &context, &response, &frame, deadline)?.is_none());
+    assert!(reserve(&response)?.is_none());
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
@@ -687,8 +777,9 @@ fn memory_receipt_and_withdrawal_preserve_only_human_history() -> Result<()> {
         selection: recall.selection,
     };
     let frame = serde_json::to_vec(&recall.hints)?;
-    let receipt = reserve_lesson_response(&store, &context, &response, &frame, lesson_deadline())?
-        .context("reserve")?;
+    let receipt =
+        reserve_without_revalidation(&store, &context, &response, &frame, lesson_deadline())?
+            .context("reserve")?;
     assert!(read_context()?["items"][0]["served_at"].is_null());
     confirm_lesson_response(&store, receipt)?;
     let history = read_context()?;
@@ -963,8 +1054,9 @@ fn memory_comparison_counts_distinct_tasks_and_excludes_possible_echoes() -> Res
         selection: recall.selection,
     };
     let frame = serde_json::to_vec(&recall.hints)?;
-    let receipt = reserve_lesson_response(&store, &context, &response, &frame, lesson_deadline())?
-        .context("reserve")?;
+    let receipt =
+        reserve_without_revalidation(&store, &context, &response, &frame, lesson_deadline())?
+            .context("reserve")?;
     item.target.source.task_id = "later".into();
     {
         let db = store.lock()?;
@@ -1014,8 +1106,9 @@ fn memory_populated_56_upgrade_keeps_selection_without_inventing_reasons() -> Re
         selection: recall.selection,
     };
     let frame = serde_json::to_vec(&recall.hints)?;
-    let receipt = reserve_lesson_response(&store, &context, &response, &frame, lesson_deadline())?
-        .context("reserve")?;
+    let receipt =
+        reserve_without_revalidation(&store, &context, &response, &frame, lesson_deadline())?
+            .context("reserve")?;
     confirm_lesson_response(&store, receipt)?;
     {
         let db = store.lock()?;
