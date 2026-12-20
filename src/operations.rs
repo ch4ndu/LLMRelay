@@ -5677,6 +5677,11 @@ impl Application {
             )?;
             bail!("{reason}")
         }
+        let lessons = crate::ledger::prepare_lessons(
+            &self.store,
+            attempt_id,
+            crate::ledger::lesson_deadline(),
+        );
         let mut connection = self.store.lock()?;
         let transaction =
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -5808,6 +5813,7 @@ impl Application {
             "UPDATE tasks SET attention='none',updated_at=?1 WHERE id=?2",
             params![finished, task],
         )?;
+        crate::ledger::publish_lessons(&transaction, attempt_id, lessons.as_ref())?;
         transaction.commit()?;
         Ok(true)
     }

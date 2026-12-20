@@ -10,6 +10,7 @@ use crate::domain::{
     RestartCandidateResult, RoleKind, StaleRestartCandidateCancellation, TaskAttentionTarget,
     TaskDto, UnacceptedInputDto, UnacceptedInputKind, UnconfirmedGuidanceAbandonment,
 };
+use crate::ledger::{LessonBinding, LessonFile, LessonTarget};
 use crate::store::{json_hash, ObservationKind, OpenObservation, Store};
 use crate::supervisor::GRACEFUL_STOP_SECONDS;
 use anyhow::{anyhow, bail, Context, Result};
@@ -17,6 +18,7 @@ use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 mod history_reads;
 
@@ -2043,13 +2045,16 @@ pub fn execute_with_runtime(
     if matches!(command, HumanCommand::RequestPlanChanges { .. }) {
         store.require_execution_unheld("plan revision")?;
     }
-    let checked_checkout = match command {
+    let (prepared_lesson, checked_checkout) = match command {
         HumanCommand::HumanReview {
             attempt_id,
             decision,
             ..
-        } if decision == "accept" => crate::workspace::check_reviewed_checkout(store, attempt_id)?,
-        _ => None,
+        } if decision == "accept" => (
+            prepare_accepted_lesson(store, attempt_id, LessonDecision::Trip)?,
+            crate::workspace::check_reviewed_checkout(store, attempt_id)?,
+        ),
+        _ => (None, None),
     };
     if let HumanCommand::ResolveRecovery {
         recovery_id,
@@ -4115,6 +4120,7 @@ pub fn execute_with_runtime(
                         "UPDATE attempts SET status='done',human_acceptance_at=?1,updated_at=?1 WHERE id=?2",
                         params![now, attempt_id],
                     )?;
+                    record_accepted_lesson(&transaction, prepared_lesson, LessonDecision::Trip)?;
                     transaction.execute("UPDATE role_credentials SET revoked_at=?1 WHERE role_generation_id IN (SELECT id FROM role_generations WHERE attempt_id=?2) AND revoked_at IS NULL",params![now,attempt_id])?;
                     transaction.execute("UPDATE role_generations SET status='stopping',updated_at=?1 WHERE attempt_id=?2 AND status IN ('launch_reserved','running')",params![now,attempt_id])?;
                     transaction.execute("UPDATE claims SET state='complete',updated_at=?1 WHERE attempt_id=?2 AND state='running'",params![now,attempt_id])?;
@@ -15309,11 +15315,16 @@ pub fn execute_workflow_command(
         )?),
         _ => None,
     };
-    let checked_checkout = match command {
-        WorkflowCommand::AcceptResult { attempt_id, .. } => {
-            crate::workspace::check_reviewed_checkout(store, attempt_id)?
-        }
-        _ => None,
+    let (prepared_lesson, checked_checkout) = match command {
+        WorkflowCommand::AcceptResult {
+            attempt_id,
+            result_binding_id,
+            ..
+        } => (
+            prepare_accepted_lesson(store, attempt_id, LessonDecision::Single(result_binding_id))?,
+            crate::workspace::check_reviewed_checkout(store, attempt_id)?,
+        ),
+        _ => (None, None),
     };
     let mut connection = store.lock()?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -15870,6 +15881,11 @@ pub fn execute_workflow_command(
                 &decision,
                 guidance_change_hash.as_deref(),
                 &now,
+            )?;
+            record_accepted_lesson(
+                &transaction,
+                prepared_lesson,
+                LessonDecision::Single(result_binding_id),
             )?;
             result(
                 operation_id,
@@ -16612,6 +16628,191 @@ pub(crate) fn single_agent_quiescence(
     Ok(
         serde_json::json!({"source":"supervisor_recorded_process_group_quiescence","sessions":sessions}),
     )
+}
+
+enum LessonDecision<'a> {
+    Single(&'a str),
+    Trip,
+}
+
+#[derive(PartialEq, Eq)]
+struct LessonEvidence {
+    binding: LessonBinding,
+    workspace_id: String,
+    repository_identity: String,
+    base_revision: String,
+    policy: String,
+}
+
+struct PreparedLesson {
+    evidence: LessonEvidence,
+    file: Option<LessonFile>,
+}
+
+fn prepare_accepted_lesson(
+    store: &Store,
+    attempt: &str,
+    decision: LessonDecision<'_>,
+) -> Result<Option<PreparedLesson>> {
+    let evidence = {
+        let db = store.lock()?;
+        acceptance_lesson_evidence(&db, attempt, decision, false)?
+    };
+    let Some(evidence) = evidence else {
+        return Ok(None);
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let file = match crate::snapshot::comparison::prepare_lesson_file(
+        store,
+        &evidence.binding.target,
+        deadline,
+    ) {
+        Ok(None) => return Ok(None),
+        Ok(Some(file)) => Some(file),
+        // A missed admission pins the source for deferred verification only.
+        Err(_) => None,
+    };
+    Ok(Some(PreparedLesson { evidence, file }))
+}
+
+fn record_accepted_lesson(
+    tx: &Transaction<'_>,
+    prepared: Option<PreparedLesson>,
+    decision: LessonDecision<'_>,
+) -> Result<()> {
+    let Some(prepared) = prepared else {
+        return Ok(());
+    };
+    let binding = &prepared.evidence.binding;
+    let attempt = &binding.target.source.attempt_id;
+    if acceptance_lesson_evidence(tx, attempt, decision, true)?.as_ref() != Some(&prepared.evidence)
+    {
+        return Ok(());
+    }
+    tx.execute_batch("SAVEPOINT bind_lesson")?;
+    let inserted = crate::ledger::bind_lesson(tx, binding, prepared.file.as_ref());
+    if inserted.is_err() {
+        tx.execute_batch("ROLLBACK TO bind_lesson")?;
+    }
+    tx.execute_batch("RELEASE bind_lesson")?;
+    inserted.context("bind accepted lesson evidence")?;
+    Ok(())
+}
+
+fn acceptance_lesson_evidence(
+    db: &Connection,
+    attempt: &str,
+    decision: LessonDecision<'_>,
+    accepted: bool,
+) -> Result<Option<LessonEvidence>> {
+    let (origin, single_binding) = match decision {
+        LessonDecision::Single(id) => (
+            "SELECT b.role_result_id,b.id,NULL,b.snapshot_id,b.candidate_hash,NULL
+             FROM workflow_result_bindings b JOIN lesson_proposals p ON p.result_id=b.role_result_id
+             JOIN role_results r ON r.id=b.role_result_id AND r.session_id=b.session_id
+               AND r.role_generation_id=b.role_generation_id AND r.outcome='result_ready'
+             WHERE b.attempt_id=?1 AND b.id=?2 AND b.transcript_epoch=p.transcript_epoch
+               AND b.selected_check_revision=p.selected_revision
+               AND b.state=CASE WHEN ?3 THEN 'accepted' ELSE 'awaiting_human' END",
+            Some(id),
+        ),
+        // A repeated publication can reuse the candidate snapshot. The latest
+        // freeze itself must strictly predate the request, even for equal bytes.
+        LessonDecision::Trip => (
+            "SELECT r.id,q.id,f.id,a.accepted_snapshot_id,a.candidate_hash,f.updated_at
+             FROM attempts a JOIN review_requests q ON q.rowid=(
+               SELECT rowid FROM review_requests WHERE attempt_id=a.id AND review_kind='code'
+               ORDER BY rowid DESC LIMIT 1)
+             JOIN role_generations g ON g.id=q.role_generation_id AND g.attempt_id=a.id
+               AND g.role='code_reviewer' AND g.config_revision=q.settings_revision
+             JOIN role_settings rs ON rs.task_id=a.task_id AND rs.role=g.role
+               AND rs.effective_generation_id=g.id
+             JOIN role_results r ON r.role_generation_id=g.id AND r.session_id=q.session_id
+               AND r.consumed_at=q.updated_at AND r.outcome='approved'
+               AND json_extract(r.metadata_json,'$.review_request_id')=q.id
+               AND json_extract(r.metadata_json,'$.review_kind')='code'
+               AND json_extract(r.metadata_json,'$.candidate_hash')=q.candidate_hash
+             JOIN lesson_proposals p ON p.result_id=r.id AND p.selected_revision=a.selected_checks_revision
+             JOIN trip_selected_checks sc ON sc.attempt_id=a.id AND sc.revision=p.selected_revision
+               AND sc.required=1 AND sc.check_id=p.check_id
+             JOIN freeze_intents f ON f.rowid=(
+               SELECT rowid FROM freeze_intents WHERE attempt_id=a.id AND kind='candidate'
+                 AND state='complete' ORDER BY rowid DESC LIMIT 1)
+             JOIN snapshots candidate ON candidate.id=f.result_snapshot_id AND candidate.attempt_id=a.id
+               AND candidate.complete=1 AND candidate.kind='candidate' AND candidate.manifest_hash=a.candidate_hash
+             JOIN freeze_intents accepted ON accepted.rowid=(
+               SELECT rowid FROM freeze_intents WHERE attempt_id=a.id AND kind='accepted'
+                 AND state='complete' ORDER BY rowid DESC LIMIT 1)
+               AND accepted.rowid>f.rowid AND accepted.result_snapshot_id=a.accepted_snapshot_id
+             WHERE a.id=?1 AND q.candidate_hash=a.candidate_hash
+               AND q.delivery_state='finished' AND q.verdict='approved'
+               AND rtrim(replace(f.updated_at,'+00:00',''),'Z') < rtrim(replace(q.created_at,'+00:00',''),'Z')
+               AND rtrim(replace(q.updated_at,'+00:00',''),'Z') <= rtrim(replace(accepted.created_at,'+00:00',''),'Z')
+               AND NOT EXISTS(SELECT 1 FROM freeze_intents other WHERE other.attempt_id=a.id
+                 AND other.kind='candidate' AND other.state='complete' AND other.id!=f.id
+                 AND rtrim(replace(other.updated_at,'+00:00',''),'Z') >= rtrim(replace(f.updated_at,'+00:00',''),'Z'))",
+            None,
+        ),
+    };
+    let sql = format!(
+        "WITH origin(result_id,binding_id,freeze_id,snapshot_id,candidate_hash,published_at) AS ({origin})
+         SELECT o.result_id,o.binding_id,o.freeze_id,o.snapshot_id,o.candidate_hash,c.id,
+                w.id,w.repository_identity,w.base_revision,w.policy_json
+         FROM origin o JOIN lesson_proposals p ON p.result_id=o.result_id
+         JOIN role_results r ON r.id=o.result_id
+         JOIN sessions s ON s.id=r.session_id AND s.role_generation_id=r.role_generation_id
+           AND s.transcript_epoch=p.transcript_epoch
+         JOIN attempts a ON a.id=?1 AND a.candidate_hash=o.candidate_hash
+         JOIN snapshots snap ON snap.id=o.snapshot_id AND snap.attempt_id=a.id
+           AND snap.manifest_hash=o.candidate_hash AND snap.complete=1
+         JOIN workspaces w ON w.id=snap.workspace_id AND w.attempt_id=a.id AND w.base_revision=a.base_revision
+         JOIN projects project ON project.id=p.project_id AND project.repository_identity=w.repository_identity
+         JOIN check_runs c ON c.id=(SELECT latest.id FROM check_runs latest
+           WHERE latest.attempt_id=a.id AND latest.check_id=p.check_id AND latest.candidate_hash=o.candidate_hash
+           ORDER BY latest.created_at DESC,latest.rowid DESC LIMIT 1)
+         WHERE c.selected_check_revision=p.selected_revision AND c.status='finished'
+           AND c.exit_code=0 AND c.freshness_state='current' AND c.inputs_hash IS NOT NULL
+           AND (o.published_at IS NULL OR rtrim(replace(c.created_at,'+00:00',''),'Z')
+                > rtrim(replace(o.published_at,'+00:00',''),'Z'))
+           AND (?3=0 OR a.accepted_snapshot_id=o.snapshot_id)
+           AND (?2 IS NULL OR ?3=0 OR EXISTS(
+             SELECT 1 FROM workflow_result_acceptances ac,json_each(ac.check_receipts_json,'$.check_runs') run
+             WHERE ac.result_binding_id=o.binding_id AND ac.decision='accepted'
+               AND ac.candidate_hash=o.candidate_hash AND run.value=c.id))
+           AND NOT EXISTS(SELECT 1 FROM freeze_intents WHERE attempt_id=a.id
+             AND state IN ('reserved','capturing','recovery_required'))
+           AND NOT EXISTS(SELECT 1 FROM recovery_records WHERE attempt_id=a.id AND state='attention_required')
+         LIMIT 2"
+    );
+    let mut statement = db.prepare(&sql)?;
+    let mut rows = statement.query(params![attempt, single_binding, accepted])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let result_id: String = row.get(0)?;
+    let Some(source) = crate::ledger::lesson_source(db, attempt, &result_id)? else {
+        return Ok(None);
+    };
+    let evidence = LessonEvidence {
+        binding: LessonBinding {
+            binding_id: row.get(1)?,
+            freeze_id: row.get(2)?,
+            target: LessonTarget {
+                source,
+                snapshot_id: row.get(3)?,
+                candidate_hash: row.get(4)?,
+            },
+            run_id: row.get(5)?,
+        },
+        workspace_id: row.get(6)?,
+        repository_identity: row.get(7)?,
+        base_revision: row.get(8)?,
+        policy: row.get(9)?,
+    };
+    if rows.next()?.is_some() {
+        return Ok(None);
+    }
+    Ok(Some(evidence))
 }
 
 /// Everything an acceptance binds. The projection offers Accept only when

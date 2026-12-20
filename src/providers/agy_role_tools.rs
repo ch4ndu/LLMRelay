@@ -478,8 +478,75 @@ pub(crate) async fn serve(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    pub(in crate::providers) fn reference_page() -> (String, Value) {
+        let revision = "ab".repeat(32);
+        let scope = "cd".repeat(16);
+        let cursor = format!("v1:lessons:0:{}:{scope}", &revision[..32]);
+        let chunk = json!([{
+            "provider":"claude","reference":"assessment-17","revision":"source-v3",
+            "observation":"The service process starts before the readiness endpoint responds."
+        }]);
+        let page = json!({
+            "v":1,"section":"lessons","revision":revision,"scope":scope,
+            "page":0,"pages":1,"next":null,"encoding":"utf8_json_chunk","chunk":chunk.to_string()
+        });
+        (cursor, page)
+    }
+
+    pub(in crate::providers) async fn reply_with_page(
+        listener: tokio::net::UnixListener,
+        expected: RoleOperation,
+        page: &Value,
+    ) -> Result<()> {
+        let (mut stream, _) = listener.accept().await?;
+        let mut line = String::new();
+        BufReader::new(&mut stream).read_line(&mut line).await?;
+        let request: RoleRequest = serde_json::from_str(&line)?;
+        assert_eq!(request.credential, "fixture");
+        assert_eq!(json!(request.operation), json!(expected));
+        let response = json!({"ok":true,"result":page,"error":null});
+        stream.write_all(format!("{response}\n").as_bytes()).await?;
+        Ok(())
+    }
+
+    pub(in crate::providers) fn assert_returned_page(text: &Value, page: &Value) -> Result<()> {
+        let text = text.as_str().context("Missing context page text")?;
+        assert_eq!(text, page.to_string());
+        let returned: Value = serde_json::from_str(text)?;
+        let chunk: Value =
+            serde_json::from_str(returned["chunk"].as_str().context("Missing chunk")?)?;
+        assert_eq!(chunk[0]["reference"], "assessment-17");
+        assert_eq!(chunk[0]["revision"], "source-v3");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explorer_returns_reference_page_as_mcp_text() -> Result<()> {
+        let socket =
+            std::env::temp_dir().join(format!("agy-{}.sock", uuid::Uuid::new_v4().simple()));
+        let listener = tokio::net::UnixListener::bind(&socket)?;
+        let tools = role_tool_names("explorer")?
+            .iter()
+            .map(|name| tool_by_name(name))
+            .collect::<Result<Vec<_>>>()?;
+        let (cursor, page) = reference_page();
+        let params = json!({"name":"context_page","arguments":{"cursor":cursor}});
+        let expected = RoleOperation::McpTool {
+            name: "context_page".into(),
+            arguments: json!({"cursor":cursor}),
+        };
+        let result = tokio::try_join!(
+            call(&tools, &params, &socket, "fixture", true),
+            reply_with_page(listener, expected, &page)
+        );
+        tokio::fs::remove_file(socket).await?;
+        let (returned, ()) = result?;
+        assert_eq!(returned["content"][0]["type"], "text");
+        assert_returned_page(&returned["content"][0]["text"], &page)
+    }
 
     #[tokio::test]
     async fn connection_checks_the_live_role_before_advertising_tools() {

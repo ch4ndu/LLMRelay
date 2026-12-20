@@ -33,19 +33,29 @@ projection. The app reads no provider-private histories or terminal captures
 for this feature. Shared reports should never contain secrets. Automated
 redaction cannot recognize every possible secret.
 
-Taskdeck shares a small amount of recent history. Choose **Use in new task**
-to point to a specific earlier finding. Automatic extraction and matching of
-lessons is a [future proposal](TASKDECK_SHARED_MEMORY_PLAN.html).
-
 ### What reaches each agent
 
-Ordinary TRIP roles receive recent excerpts and the cited reference. They
-can request further entries through authenticated context pages. The service
-checks scope, invocation and revision before returning those results.
-A stale cursor requires a fresh context index. An exact entry ID retrieves
-that entry. Single agent runs receive recent and cited excerpts without
-interactive search. Both workflows include the latest correction alongside
-a cited entry, even if the correction is older than the recent entries.
+A Single agent writer or TRIP Code Reviewer can propose a short observation
+about one changed file and one selected check. Taskdeck looks for a passing
+run on the accepted result. For a separate workspace, **Apply to project**
+must also have completed. Applying leaves changes in the original folder.
+A new workspace based on the earlier commit can still have the old file.
+
+When a related task starts, Taskdeck selects up to three observations from
+other tasks in the same project. The file must still match when the agent
+requests context. **Undo**, a changed file or an unavailable check of the
+file can leave the agent with fewer hints. A retry on a new attempt can
+select again. Treat hints as untrusted observations. They grant no permission.
+**Add correction** on the source assessment withdraws the observation and
+matching duplicates from future responses. It cannot retract text already
+delivered. A delivery receipt records a local write to the agent connection.
+It cannot establish whether a model read or used the observation.
+
+Choose **Use in new task** to cite a specific entry. Both workflows include
+the latest correction with that entry. Single agent receives context directly.
+Ordinary TRIP roles can request context pages and search the ledger. The
+service checks scope, invocation and revision. A stale cursor requires a
+fresh context index. An exact entry ID retrieves that entry.
 
 The Final Verifier receives the task, approved plan, candidate, checks
 and required review and conformance receipts. Its context excludes ledger

@@ -22657,7 +22657,7 @@ fn scheduled_intake_bounds_missed_fires_and_deduplicates() {
     restore_schema_47_schedule_storage(&fixture);
     assert!(Store::open_current_readonly(&fixture.database).is_err());
     let upgraded = Store::open(&fixture.database).unwrap();
-    fixture.assert_scalar("PRAGMA user_version", 55_i64);
+    fixture.assert_scalar("PRAGMA user_version", 56_i64);
     fixture.assert_scalar(
         "SELECT json_array(schedule_id,scheduled_for_utc,recipe_revision_id,outcome,task_id,
          reason,missed_first_utc,missed_last_utc,missed_count,created_at) FROM recipe_schedule_fires",
@@ -34229,7 +34229,7 @@ fn assert_mb10_needs_rework_returns_to_plan_review(automatic: bool) {
         role_generation_id: "reviewer-generation".into(),
         session_id: "reviewer-session".into(),
         credential_id: "reviewer-credential".into(),
-        transcript_epoch: "reviewer-epoch".into(),
+        transcript_epoch: "e".into(),
         role: RoleKind::PlanReviewer,
         provider: Provider::Codex,
         configuration_revision: 1,
@@ -35200,7 +35200,7 @@ fn mb10_human_plan_rejection_consumes_exact_result_and_requires_fresh_manager_pl
         role_generation_id: "first-reviewer-generation".into(),
         session_id: "first-reviewer-session".into(),
         credential_id: "first-reviewer-credential".into(),
-        transcript_epoch: "first-reviewer-epoch".into(),
+        transcript_epoch: "e".into(),
         role: RoleKind::PlanReviewer,
         provider: Provider::Codex,
         configuration_revision: 1,
@@ -41010,6 +41010,12 @@ fn app_wide_provider_model_starts_require_a_project_without_reserving_authority(
 fn single_agent_fixture(name: &str) -> (Fixture, PathBuf) {
     let mut fixture = Fixture::new(name);
     fixture.root = fixture.root.canonicalize().unwrap();
+    qualify_synthetic_writer(&mut fixture);
+    let repository = fixture.repository("single-agent-repo");
+    (fixture, repository)
+}
+
+fn qualify_synthetic_writer(fixture: &mut Fixture) {
     let bundles = single_agent_bundles();
     fixture.store = fixture
         .store
@@ -41017,8 +41023,6 @@ fn single_agent_fixture(name: &str) -> (Fixture, PathBuf) {
         .with_synthetic_bundles_for_tests(bundles.clone())
         .unwrap();
     fixture.synthetic_bundles = Some(bundles);
-    let repository = fixture.repository("single-agent-repo");
-    (fixture, repository)
 }
 
 fn single_agent_bundles() -> agenticjira::provider_compatibility::BundleSet {
@@ -41080,6 +41084,16 @@ fn admitted_single_agent_project_with(
     repository: &std::path::Path,
     checks: serde_json::Value,
 ) -> SingleAgentSetup {
+    admitted_writer_project(fixture, repository, checks, Provider::Codex, "gpt-fixture")
+}
+
+fn admitted_writer_project(
+    fixture: &Fixture,
+    repository: &std::path::Path,
+    checks: serde_json::Value,
+    provider: Provider,
+    model: &str,
+) -> SingleAgentSetup {
     let project_id = workflow::execute(
         &fixture.store,
         &HumanCommand::AddProject {
@@ -41100,6 +41114,16 @@ fn admitted_single_agent_project_with(
         },
     )
     .unwrap();
+    admit_writer(fixture, project_id, checks, provider, model)
+}
+
+fn admit_writer(
+    fixture: &Fixture,
+    project_id: String,
+    checks: serde_json::Value,
+    provider: Provider,
+    model: &str,
+) -> SingleAgentSetup {
     let config_id = workflow_command(
         fixture,
         serde_json::json!({
@@ -41111,11 +41135,14 @@ fn admitted_single_agent_project_with(
     )
     .unwrap()
     .entity_id;
-    let profile = workflow_command(fixture, serde_json::json!({
-        "kind":"save_agent_profile","operation_id":"profile-1","project_id":project_id,
-        "profile":{"display_name":"Writer","provider":"codex","model":"gpt-fixture","effort":"medium",
-            "instructions_text":"Keep changes small."}
-    }))
+    let profile = workflow_command(
+        fixture,
+        serde_json::json!({
+            "kind":"save_agent_profile","operation_id":"profile-1","project_id":project_id,
+            "profile":{"display_name":"Writer","provider":provider,"model":model,"effort":"medium",
+                "instructions_text":"Keep changes small."}
+        }),
+    )
     .unwrap();
     let profile_revision_id = profile.detail["profile_revision_id"]
         .as_str()
@@ -48104,6 +48131,597 @@ fn single_agent_selected_checks_run_only_under_exact_human_authorization() {
     assert!(single_agent_run(&fixture, &task_id).integration_recorded);
 }
 
+const RESULT_OBSERVATION: &str = "The result file contains the completion marker.";
+
+fn write_lesson_result(workspace: &std::path::Path) {
+    let file = workspace.join("result.txt");
+    std::fs::write(&file, b"DONE\n").unwrap();
+    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+fn result_lesson(check: &str) -> serde_json::Value {
+    serde_json::json!({
+        "v":1,"observation":RESULT_OBSERVATION,
+        "path":"result.txt","check":check
+    })
+}
+
+fn assert_accepted_lesson(
+    fixture: &Fixture,
+    result: &str,
+    binding: &str,
+    run: &str,
+    freeze: Option<&str>,
+) {
+    let (source, bound, checked, publication, file): (String, String, String, Option<String>, String) =
+        fixture.connection().query_row(
+            "SELECT p.result_id,e.binding_id,e.run_id,e.freeze_id,e.file_json
+             FROM lesson_evidence e JOIN lesson_proposals p USING(project_id,entry_id)
+             JOIN project_ledger l ON l.id=p.entry_id AND l.source_id=p.result_id AND l.kind='assessment'
+             JOIN role_results r ON r.id=p.result_id
+             JOIN sessions s ON s.id=r.session_id AND s.role_generation_id=r.role_generation_id
+               AND s.transcript_epoch=p.transcript_epoch
+             JOIN attempts a ON a.id=l.attempt_id AND a.status='done'
+               AND a.accepted_snapshot_id=e.snapshot_id AND a.candidate_hash=e.candidate_hash
+             JOIN check_runs c ON c.id=e.run_id AND c.attempt_id=a.id AND c.candidate_hash=e.candidate_hash
+               AND c.check_id=p.check_id AND c.selected_check_revision=p.selected_revision
+               AND c.status='finished' AND c.exit_code=0 AND c.freshness_state='current'
+             WHERE p.path='result.txt' AND p.observation=?1 AND json_type(r.metadata_json,'$.lesson') IS NULL",
+            params![RESULT_OBSERVATION],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        ).unwrap();
+    assert_eq!(source, result);
+    assert_eq!(bound, binding);
+    assert_eq!(checked, run);
+    assert_eq!(publication.as_deref(), freeze);
+    let proof: serde_json::Value = serde_json::from_str(&file).unwrap();
+    assert_eq!(proof["hash"], hex::encode(sha2::Sha256::digest(b"DONE\n")));
+    assert_eq!(proof["size"], 5);
+    assert_eq!(proof["mode"], 0o100644);
+    fixture.assert_scalar("SELECT count(*) FROM lesson_evidence", 1_i64);
+}
+
+fn integrate_lesson_fixture(
+    fixture: &Fixture,
+    repository: &std::path::Path,
+    project: &str,
+    task: &str,
+    workspace: &std::path::Path,
+) {
+    assert!(repository.starts_with(&fixture.root));
+    // Simulate the completed Apply receipt for recall. Comparison tests cover delivery itself.
+    let operation = uuid::Uuid::new_v4().to_string();
+    fixture.execute(
+        "INSERT INTO operation_receipts(operation_id,actor_key,operation_kind,request_hash,result_json,created_at)
+         SELECT ?1,p.repository_identity,'taskdeck_delivery','synthetic-apply',
+           json_object('operation_id',?1,'state','applied','action','apply','preview','fixture',
+             'checkout_hash','fixture','prior',NULL,'target',json_object('project_id',p.id,
+             'task_id',t.id,'attempt_id',a.id,'snapshot_id',e.snapshot_id,'candidate_hash',e.candidate_hash,'index',NULL)),?2
+         FROM projects p JOIN tasks t ON t.project_id=p.id JOIN attempts a ON a.task_id=t.id
+         JOIN lesson_evidence e ON e.project_id=p.id AND e.snapshot_id=a.accepted_snapshot_id
+           AND e.candidate_hash=a.candidate_hash
+         WHERE p.id=?3 AND t.id=?4 AND a.status='done' AND a.human_acceptance_at IS NOT NULL",
+        params![operation, chrono::Utc::now().to_rfc3339(), project, task],
+    );
+    std::fs::copy(workspace.join("result.txt"), repository.join("result.txt")).unwrap();
+    run(repository, &["add", "result.txt"]);
+    run(
+        repository,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "-qm",
+            "Record completion marker",
+            "--",
+            "result.txt",
+        ],
+    );
+    let head = output(repository, &["rev-parse", "HEAD"]);
+    workflow::execute(
+        &fixture.store,
+        &HumanCommand::RelinkProject {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            project_id: project.into(),
+            path: repository.to_path_buf(),
+            expected_head: Some(head.trim().into()),
+            expected_version: fixture.scalar(&format!(
+                "SELECT version FROM projects WHERE id='{project}'"
+            )),
+        },
+    )
+    .unwrap();
+}
+
+fn trip_lesson_page(
+    fixture: &Fixture,
+    app: &Application,
+    plan: &DispatchPlan,
+    role: RoleKind,
+    provider: Provider,
+) -> Option<serde_json::Value> {
+    let generation = format!("reader-{role}");
+    let session = format!("session-{role}");
+    let token = uuid::Uuid::new_v4().to_string();
+    seed_session_for_provider(
+        fixture,
+        &plan.attempt_id,
+        &role.to_string(),
+        &generation,
+        &session,
+        "running",
+        provider,
+    );
+    fixture.execute(
+        "INSERT INTO role_credentials(id,role_generation_id,token_hash,permissions_json,created_at)
+        VALUES(?1,?1,?2,'[\"read_context\"]',?3)",
+        params![
+            generation,
+            auth::hash_secret(&token),
+            chrono::Utc::now().to_rfc3339()
+        ],
+    );
+    let actor = fixture.store.role_context(&token).unwrap();
+    assert_eq!((actor.role, actor.provider), (role, provider));
+    let mut index = app.role_context_delivery_payload(&actor, None).unwrap();
+    loop {
+        let entries = index["entries"].as_array().unwrap();
+        if let Some(entry) = entries.iter().find(|entry| entry["name"] == "lessons") {
+            let page = app
+                .role_context_delivery_payload(&actor, Some(entry["first"].as_str().unwrap()))
+                .unwrap();
+            let revision = page["revision"].as_str().unwrap();
+            assert_ne!(page["revision"], index["revision"]);
+            assert_eq!(
+                entry["first"],
+                format!(
+                    "v1:lessons:0:{}:{}",
+                    &revision[..32],
+                    index["scope"].as_str().unwrap()
+                )
+            );
+            assert_eq!(page["scope"], index["scope"]);
+            assert_eq!(page["section"], "lessons");
+            assert_eq!(page["pages"], 1);
+            return Some(serde_json::from_str(page["chunk"].as_str().unwrap()).unwrap());
+        }
+        let Some(next) = index["next"].as_str() else {
+            assert_eq!(index["complete"], true);
+            return None;
+        };
+        index = app
+            .role_context_delivery_payload(&actor, Some(next))
+            .unwrap();
+    }
+}
+
+fn assert_lesson_source(
+    fixture: &Fixture,
+    attempt: &str,
+    lessons: &serde_json::Value,
+    role: &str,
+    provider: &str,
+) {
+    assert_eq!(lessons.as_array().unwrap().len(), 1);
+    let hint = &lessons[0];
+    assert_eq!(hint["role"], role);
+    assert_eq!(hint["provider"], provider);
+    assert_eq!(hint["observation"], RESULT_OBSERVATION);
+    assert_eq!(hint["path"], "result.txt");
+    assert_eq!(hint["reason"], "Same file path");
+    let source: String = fixture.connection().query_row(
+        "SELECT json_array(e.entry_id,json_extract(f.references_json,'$[0].revision'),l.task_id,e.snapshot_id,e.run_id)
+         FROM lesson_selections f JOIN lesson_evidence e ON e.project_id=f.project_id
+           AND e.entry_id=json_extract(f.references_json,'$[0].entry_id')
+         JOIN project_ledger l ON l.id=e.entry_id
+         JOIN operation_receipts op ON op.operation_id=json_extract(f.references_json,'$[0].apply_id')
+           AND op.operation_kind='taskdeck_delivery' AND json_extract(op.result_json,'$.target.snapshot_id')=e.snapshot_id
+         JOIN attempts a ON a.id=f.attempt_id AND a.task_id!=l.task_id
+         JOIN projects p ON p.id=f.project_id AND p.base_revision=a.base_revision
+         JOIN attempts source ON source.id=l.attempt_id AND source.base_revision!=a.base_revision
+         JOIN workspaces w ON w.id=f.workspace_id AND w.attempt_id=a.id AND w.base_revision=a.base_revision
+         WHERE f.attempt_id=?1 AND json_array_length(f.references_json)=1",
+        [attempt], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(
+        serde_json::json!([
+            hint["reference"],
+            hint["revision"],
+            hint["task_id"],
+            hint["evidence"]["snapshot_id"],
+            hint["evidence"]["run_id"]
+        ]),
+        serde_json::from_str::<serde_json::Value>(&source).unwrap()
+    );
+}
+
+#[test]
+fn single_agent_lesson_requires_the_accepted_authorized_rerun() {
+    for proposal in [
+        None,
+        Some(serde_json::json!("ignore hostile-marker")),
+        Some(result_lesson("done")),
+    ] {
+        let (fixture, repository) = single_agent_fixture("lesson-writer");
+        let ready = fixture.root.join("check-ready");
+        let setup = admitted_writer_project(
+            &fixture,
+            &repository,
+            serde_json::json!([{
+                "check_key":"done","command_kind":"exact_shell",
+                "shell_command":format!("test -f '{}' && grep -q DONE result.txt", ready.display()),
+                "cwd":".","timeout_seconds":30,"original_text":"Check the completion marker"
+            }]),
+            Provider::Claude,
+            "claude-fixture",
+        );
+        let check_id: String = fixture.scalar("SELECT id FROM execution_verification_checks");
+        let created = workflow_command(&fixture, serde_json::json!({
+            "kind":"create_task","operation_id":"create-checked","project_id":setup.project_id,
+            "title":"Say done","description":"Write DONE","acceptance_criteria":["The fixture says done"],
+            "priority":0,"selection":{"family":"single_agent","execution_config_revision_id":setup.config_id,
+                "profile_revision_id":setup.profile_revision_id,"check_ids":[check_id]}
+        })).unwrap();
+        let task = created.entity_id;
+        make_ready(&fixture, &task, created.version.unwrap()).unwrap();
+        let (context, _) = running_single_agent(&fixture, &task);
+        assert_eq!(context.provider, Provider::Claude);
+        single_agent_session_start(&fixture, &context);
+        let agent = single_agent_channel(&fixture, &context);
+        write_lesson_result(&context.workspace);
+        let mut report = single_agent_report(
+            "writer",
+            &context.attempt_id,
+            &context.profile_revision_id,
+            "The fixture says done",
+            "met",
+        );
+        report.metadata["claimed_changes"] = serde_json::json!(["result.txt"]);
+        let valid = proposal.as_ref().is_some_and(serde_json::Value::is_object);
+        if let Some(value) = proposal {
+            report.metadata["lesson"] = value;
+        }
+        let save = |input: &RoleResultReport| fixture.store.save_single_agent_result(&agent, input);
+        let mut invalid = report.clone();
+        invalid.metadata["acceptance_rows"][0]["status"] = "unmet".into();
+        assert!(save(&invalid)
+            .unwrap_err()
+            .to_string()
+            .contains("every criterion to be met"));
+        let recorded = save(&report).unwrap();
+        assert_eq!(save(&report).unwrap(), recorded);
+        report.metadata["lesson"] = serde_json::Value::Null;
+        assert!(save(&report)
+            .unwrap_err()
+            .to_string()
+            .contains("different input"));
+        fixture.assert_scalar("SELECT count(*) FROM role_results WHERE operation_id='writer'
+            AND json_type(metadata_json,'$.lesson') IS NULL AND metadata_json NOT LIKE '%hostile-marker%'", 1_i64);
+        fixture.assert_scalar("SELECT count(*) FROM lesson_proposals", i64::from(valid));
+        exit_single_agent(&fixture, &context);
+        if !valid {
+            continue;
+        }
+
+        let app = single_agent_application(&fixture);
+        tick_until(&fixture, &app, "single_agent_result_captured");
+        tick_until(&fixture, &app, "held");
+        let check = single_agent_run(&fixture, &task).checks[0].clone();
+        let run = |operation: &str| {
+            workflow_command(&fixture, serde_json::json!({
+                "kind":"authorize_check","operation_id":operation,"task_id":task,
+                "attempt_id":context.attempt_id,"check_id":check_id,"exact_command_hash":check.exact_command_hash,
+                "scope_hash":check.scope_hash,"decision":"authorized","lifetime":"once"
+            })).unwrap();
+            tick_until(&fixture, &app, "single_agent_check_finished")["result"].clone()
+        };
+        let failed = run("first");
+        assert_eq!(failed["passed"], false);
+        tick_until(&fixture, &app, "held");
+        std::fs::write(ready, b"ready").unwrap();
+        let passed = run("rerun");
+        assert_eq!(passed["passed"], true);
+        assert_ne!(failed["check_id"], passed["check_id"]);
+        tick_until(&fixture, &app, "single_agent_checks_passed");
+        fixture.assert_scalar("SELECT count(*) FROM lesson_evidence", 0_i64);
+        let version: i64 = fixture.scalar(&format!("SELECT version FROM tasks WHERE id='{task}'"));
+        let candidate: String = fixture.scalar(
+            "SELECT candidate_hash FROM workflow_result_bindings WHERE state='awaiting_human'",
+        );
+        let accept = serde_json::json!({
+            "kind":"accept_result","operation_id":"accept","task_id":task,"attempt_id":context.attempt_id,
+            "expected_version":version,"result_binding_id":recorded["result_binding_id"],"candidate_hash":candidate
+        });
+        for _ in 0..2 {
+            assert_eq!(
+                workflow_command(&fixture, accept.clone()).unwrap().state,
+                "accepted"
+            );
+        }
+        fixture.assert_scalar("SELECT count(*) FROM lesson_evidence e JOIN workflow_result_acceptances a
+            ON e.binding_id=a.result_binding_id AND e.run_id=json_extract(a.check_receipts_json,'$.check_runs[0]')
+            JOIN workflow_result_bindings b ON b.id=e.binding_id AND b.state='accepted'
+            JOIN lesson_proposals p ON p.entry_id=e.entry_id AND p.result_id=b.role_result_id
+            AND p.selected_revision=b.selected_check_revision", 1_i64);
+        assert_accepted_lesson(
+            &fixture,
+            recorded["result_id"].as_str().unwrap(),
+            recorded["result_binding_id"].as_str().unwrap(),
+            passed["check_id"].as_str().unwrap(),
+            None,
+        );
+        integrate_lesson_fixture(
+            &fixture,
+            &repository,
+            &setup.project_id,
+            &task,
+            &context.workspace,
+        );
+        seed_synthetic_installed_project(&fixture, &setup.project_id, &repository, Provider::Codex);
+        let related = create_task(&fixture, &setup.project_id, "Inspect result.txt", 1);
+        let plan = claim(&fixture, instance_paths(&fixture).artifacts);
+        assert_eq!(plan.task_id, related);
+        let manager =
+            trip_lesson_page(&fixture, &app, &plan, RoleKind::Manager, Provider::Codex).unwrap();
+        assert_lesson_source(
+            &fixture,
+            &plan.attempt_id,
+            &manager,
+            "single_agent",
+            "claude",
+        );
+        let explorer =
+            trip_lesson_page(&fixture, &app, &plan, RoleKind::Explorer, Provider::Agy).unwrap();
+        assert_eq!(explorer, manager);
+        assert!(trip_lesson_page(
+            &fixture,
+            &app,
+            &plan,
+            RoleKind::FinalReviewer,
+            Provider::Codex
+        )
+        .is_none());
+        fixture.assert_scalar("SELECT count(*) FROM lesson_receipts", 0_i64);
+    }
+}
+
+fn freeze_lesson_candidate(
+    fixture: &Fixture,
+    reviews: &ReviewService,
+    attempt: &str,
+    result: &str,
+) -> serde_json::Value {
+    fixture.execute("INSERT INTO role_results(id,operation_id,session_id,role_generation_id,outcome,
+        summary,evidence_json,metadata_json,created_at)
+        SELECT ?1,?1,'writer-session','writer','candidate_ready','Finished result.txt','[]',
+          json_object('lane_yield',json_object('plan_hash',plan_hash)),?2 FROM attempts WHERE id=?3",
+        params![result, chrono::Utc::now().to_rfc3339(), attempt]);
+    reviews.freeze(attempt, "candidate").unwrap()
+}
+
+fn run_lesson_check(fixture: &Fixture, paths: &InstancePaths, attempt: &str) -> String {
+    let selection = workflow::state(&fixture.store)
+        .unwrap()
+        .trip_task_verification
+        .into_iter()
+        .find(|row| row["attempt_id"] == attempt && row["check_id"] == "marker")
+        .unwrap();
+    execute_trip(
+        fixture,
+        paths,
+        "authorize-marker",
+        &TripHumanAction::AuthorizeCheck {
+            attempt_id: attempt.into(),
+            check_id: "marker".into(),
+            selected_revision: 1,
+            exact_command_hash: selection["exact_command_hash"].as_str().unwrap().into(),
+            scope_hash: selection["scope_hash"].as_str().unwrap().into(),
+            decision: "approved".into(),
+            lifetime: "once".into(),
+        },
+    )
+    .unwrap();
+    let checks = agenticjira::checks::CheckService::new(
+        fixture.store.clone(),
+        Supervisor::new(fixture.store.clone(), paths.artifacts.join("transcripts")),
+        paths.artifacts.clone(),
+    );
+    let passed = checks.run_selected(attempt, "marker").unwrap();
+    assert_eq!(passed["passed"], true, "{passed}");
+    passed["check_id"].as_str().unwrap().into()
+}
+
+#[test]
+fn trip_lesson_binds_only_the_reviewed_freeze_even_after_same_byte_repair() {
+    for repair in [false, true] {
+        let mut fixture = Fixture::new("lesson-code-review");
+        fixture.root = fixture.root.canonicalize().unwrap();
+        let paths = instance_paths(&fixture);
+        let (_, task, plan) = new_task(&fixture, "lesson-project", "lesson-task");
+        let attempt = &plan.attempt_id;
+        authorize_ordinary_implementation(&fixture, &plan);
+        for (role, generation, session, status) in [
+            ("implementer", "writer", "writer-session", "exited"),
+            ("manager", "manager", "manager-session", "exited"),
+            ("code_reviewer", "reviewer", "review-session", "running"),
+            ("final_verifier", "verifier", "final-session", "exited"),
+        ] {
+            seed_session(&fixture, attempt, role, generation, session, status);
+            fixture.execute(
+                "UPDATE role_generations SET status=?1 WHERE id=?2",
+                params![status, generation],
+            );
+            fixture.execute(
+                "UPDATE role_settings SET effective_generation_id=?1 WHERE task_id=?2 AND role=?3",
+                params![generation, task, role],
+            );
+        }
+        fixture.execute("INSERT INTO role_credentials(id,role_generation_id,token_hash,permissions_json,created_at)
+            VALUES('review-credential','reviewer',?1,'[\"report_result\"]',?2)",
+            params![auth::hash_secret("review-token"), chrono::Utc::now().to_rfc3339()]);
+        fixture.execute("INSERT INTO trip_verification_checks(id,project_id,config_revision_id,check_key,category,
+            command_kind,executable,arguments_json,cwd,timeout_seconds,acceptance_rows_json,relevant_inputs_json,
+            invalidation_json,original_text)
+            SELECT 'marker',project_id,active_config_revision_id,'done','focused','structured_argv',
+              '/usr/bin/grep','[\"-q\",\"DONE\",\"result.txt\"]','.',30,'[]','[]','{}','Check completion marker'
+            FROM trip_project_state WHERE project_id=?1", params![plan.project_id]);
+        fixture.execute("INSERT INTO trip_selected_checks(attempt_id,revision,check_id,required,selected_by_generation_id,created_at)
+            VALUES(?1,1,'marker',1,'manager',?2)", params![attempt, chrono::Utc::now().to_rfc3339()]);
+        write_lesson_result(&plan.workspace_path);
+        let reviews = ReviewService::new(fixture.store.clone(), paths.artifacts.clone());
+        let frozen = freeze_lesson_candidate(&fixture, &reviews, attempt, "original");
+        let candidate = frozen["manifest_hash"].as_str().unwrap();
+        let freeze: String = fixture
+            .scalar("SELECT id FROM freeze_intents WHERE kind='candidate' AND state='complete'");
+        fixture.execute(
+            "UPDATE attempts SET phase='code_review',selected_checks_revision=1 WHERE id=?1",
+            params![attempt],
+        );
+        fixture.execute("INSERT INTO review_requests(id,attempt_id,review_kind,candidate_hash,role_generation_id,
+            session_id,settings_revision,prompt_hash,handoff_hash,delivery_state,budget_spent_at,created_at,updated_at)
+            VALUES('code-request',?1,'code',?2,'reviewer','review-session',1,'prompt','handoff','delivered',?3,?3,?3)",
+            params![attempt,candidate,chrono::Utc::now().to_rfc3339()]);
+        let reviewer = fixture.store.role_context("review-token").unwrap();
+        let mut report = RoleResultReport {
+            operation_id: "code-report".into(),
+            outcome: "approved".into(),
+            summary: "Reviewed completion marker".into(),
+            evidence: vec!["result.txt contains DONE".into()],
+            metadata: serde_json::json!({"review_request_id":"wrong-request","review_kind":"code",
+                "candidate_hash":candidate,"lesson":result_lesson("marker")}),
+        };
+        assert!(fixture
+            .store
+            .save_role_result(&reviewer, &report)
+            .unwrap_err()
+            .to_string()
+            .contains("exact current delivered review request"));
+        report.metadata["review_request_id"] = "code-request".into();
+        let saved = fixture.store.save_role_result(&reviewer, &report).unwrap();
+        let version =
+            || fixture.scalar::<i64>(&format!("SELECT version FROM tasks WHERE id='{task}'"));
+        workflow::execute(
+            &fixture.store,
+            &HumanCommand::ReviewVerdict {
+                operation_id: "apply-review".into(),
+                task_id: task.clone(),
+                attempt_id: attempt.clone(),
+                expected_version: version(),
+                review_kind: "code".into(),
+                candidate_hash: candidate.into(),
+                verdict: "approved".into(),
+                feedback: report.summary,
+            },
+        )
+        .unwrap();
+        fixture.assert_scalar(
+            "SELECT count(*) FROM lesson_proposals p JOIN role_results r ON r.id=p.result_id
+            JOIN review_requests q ON q.id=json_extract(r.metadata_json,'$.review_request_id')
+            AND q.role_generation_id=r.role_generation_id AND q.session_id=r.session_id
+            WHERE q.id='code-request' AND q.delivery_state='finished' AND q.verdict='approved'
+            AND r.consumed_at IS NOT NULL AND p.check_id='marker'",
+            1_i64,
+        );
+        finish_synthetic_role(&fixture, &reviewer);
+        if repair {
+            fixture.execute(
+                "UPDATE attempts SET phase='implementation',candidate_hash=NULL WHERE id=?1",
+                params![attempt],
+            );
+            let repaired = freeze_lesson_candidate(&fixture, &reviews, attempt, "repair");
+            assert_eq!(repaired["snapshot_id"], frozen["snapshot_id"]);
+            assert_eq!(repaired["manifest_hash"], candidate);
+            fixture.assert_scalar(
+                "SELECT count(*) FROM freeze_intents WHERE kind='candidate' AND state='complete'",
+                2_i64,
+            );
+            fixture.execute(
+                "UPDATE attempts SET phase='checks' WHERE id=?1",
+                params![attempt],
+            );
+        }
+        let run = run_lesson_check(&fixture, &paths, attempt);
+        let now = chrono::Utc::now().to_rfc3339();
+        fixture.execute("INSERT INTO trip_conformance_receipts(id,attempt_id,revision,candidate_hash,config_hash,
+            acceptance_json,ownership_json,documentation_json,test_policy_json,readability_json,submitted_by_generation_id,created_at)
+            VALUES('conformance',?1,1,?2,'config','[]','{}','{}','{}','{}','manager',?3)", params![attempt,candidate,now]);
+        fixture.execute("INSERT INTO review_requests(id,attempt_id,review_kind,candidate_hash,role_generation_id,
+            session_id,prompt_hash,handoff_hash,delivery_state,verdict,created_at,updated_at)
+            VALUES('final-request',?1,'final',?2,'verifier','final-session','prompt','handoff','finished','approved',?3,?3)",
+            params![attempt,candidate,now]);
+        reviews.freeze(attempt, "accepted").unwrap();
+        fixture.execute("UPDATE attempts SET phase='awaiting_human_review',manager_conformance_revision=1 WHERE id=?1", params![attempt]);
+        fixture.execute(
+            "UPDATE tasks SET lifecycle='awaiting_review' WHERE id=?1",
+            params![task],
+        );
+        fixture.assert_scalar("SELECT count(*) FROM lesson_evidence", 0_i64);
+        let accepted = workflow::execute(
+            &fixture.store,
+            &HumanCommand::HumanReview {
+                operation_id: "accept-review".into(),
+                task_id: task.clone(),
+                attempt_id: attempt.clone(),
+                expected_version: version(),
+                decision: "accept".into(),
+                feedback: String::new(),
+                carry_plan_approval: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(accepted.state, "accepted");
+        if repair {
+            fixture.assert_scalar("SELECT count(*) FROM lesson_evidence", 0_i64);
+        } else {
+            assert_accepted_lesson(
+                &fixture,
+                saved["result_id"].as_str().unwrap(),
+                "code-request",
+                &run,
+                Some(&freeze),
+            );
+            integrate_lesson_fixture(
+                &fixture,
+                &plan.repository_path,
+                &plan.project_id,
+                &task,
+                &plan.workspace_path,
+            );
+            qualify_synthetic_writer(&mut fixture);
+            let setup = admit_writer(
+                &fixture,
+                plan.project_id,
+                serde_json::json!([]),
+                Provider::Codex,
+                "gpt-fixture",
+            );
+            let related = workflow_command(&fixture, serde_json::json!({
+                "kind":"create_task","operation_id":"inspect-result","project_id":setup.project_id,
+                "title":"Inspect result.txt","description":"Inspect the completion marker",
+                "acceptance_criteria":["The marker is present"],"priority":0,
+                "selection":{"family":"single_agent","execution_config_revision_id":setup.config_id,
+                    "profile_revision_id":setup.profile_revision_id,"check_ids":[]}
+            })).unwrap();
+            make_ready(&fixture, &related.entity_id, related.version.unwrap()).unwrap();
+            let (writer, _) = running_single_agent(&fixture, &related.entity_id);
+            let authenticated = single_agent_channel(&fixture, &writer);
+            let direct = single_agent_application(&fixture)
+                .single_agent_context_payload(&authenticated)
+                .unwrap();
+            assert_lesson_source(
+                &fixture,
+                &writer.attempt_id,
+                &direct["lessons"],
+                "code_reviewer",
+                "codex",
+            );
+            fixture.assert_scalar("SELECT count(*) FROM lesson_receipts", 0_i64);
+        }
+    }
+}
+
 #[test]
 fn single_agent_failed_check_reruns_only_after_a_newer_authorization() {
     let (fixture, repository) = single_agent_fixture("single-agent-check-failure");
@@ -53577,7 +54195,7 @@ fn state_revision_migration_registers_schema_29_and_readonly_open_refuses_schema
         .contains("unsupported database schema version 28"));
 
     let migrated = Store::open(&fixture.database).unwrap();
-    fixture.assert_scalar("PRAGMA user_version", 55_i64);
+    fixture.assert_scalar("PRAGMA user_version", 56_i64);
     let migrated_triggers = connection
         .prepare(
             "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'state_revision_%' ORDER BY name",
@@ -53619,7 +54237,7 @@ fn recipe_migration_upgrades_genuine_schema_29_and_readonly_refuses_it() {
         .unwrap();
     assert!(Store::open_current_readonly(&fixture.database).is_err());
     let upgraded = Store::open(&fixture.database).unwrap();
-    fixture.assert_scalar("PRAGMA user_version", 55_i64);
+    fixture.assert_scalar("PRAGMA user_version", 56_i64);
     assert_eq!(workflow::state(&upgraded).unwrap().schema, 8);
     fixture.assert_scalar::<i64>(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='recipe_schedule_fires'",
@@ -62392,7 +63010,7 @@ fn final_repair_recheck_reviewer_exit_without_result_closes_through_the_coordina
 #[test]
 fn final_repair_recheck_migration_keeps_the_historical_sixth_ordinary_review() {
     let fixture = final_repair_recheck_fixture("final-repair-recheck-migration");
-    fixture.assert_scalar("PRAGMA user_version", 55_i64);
+    fixture.assert_scalar("PRAGMA user_version", 56_i64);
     let ledger = fixture.scalar::<String>(FINAL_REPAIR_LEDGER);
     restore_schema_47_schedule_storage(&fixture);
     fixture.execute_batch(&format!(
@@ -62401,7 +63019,7 @@ fn final_repair_recheck_migration_keeps_the_historical_sixth_ordinary_review() {
     restore_schema_30_recipe_tables(&fixture);
     assert!(Store::open_current_readonly(&fixture.database).is_err());
     let upgraded = Store::open(&fixture.database).unwrap();
-    fixture.assert_scalar("PRAGMA user_version", 55_i64);
+    fixture.assert_scalar("PRAGMA user_version", 56_i64);
     fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM final_repair_rechecks", 0);
     assert_eq!(fixture.scalar::<String>(FINAL_REPAIR_LEDGER), ledger);
     fixture.assert_scalar::<String>(FINAL_REPAIR_CODE_BUDGET, "6:6".into());
@@ -63181,6 +63799,9 @@ const MIGRATION_031_SQL: &str = include_str!("../migrations/031_final_repair_rec
 
 fn drop_schema_52_objects(connection: &Connection) {
     connection
+        .execute_batch(include_str!("fixtures/restore_schema_55.sql"))
+        .unwrap();
+    connection
         .execute_batch(include_str!("fixtures/restore_schema_54.sql"))
         .unwrap();
     connection
@@ -63549,7 +64170,7 @@ fn normal_final_repair_migration_keeps_every_receipt_and_rolls_back_whole() {
     fixture.assert_scalar("PRAGMA user_version", 31_i64);
 
     let upgraded = Store::open(&fixture.database).unwrap();
-    fixture.assert_scalar("PRAGMA user_version", 55_i64);
+    fixture.assert_scalar("PRAGMA user_version", 56_i64);
     assert_eq!(fixture.scalar::<String>(SCHEMA_31_RECEIPT_ROWS), rows);
     assert_eq!(fixture.scalar::<String>(FINAL_REPAIR_LEDGER), ledger);
     fixture.assert_scalar::<String>(

@@ -657,8 +657,10 @@ task. Search earlier reports, checks, decisions and approved notes. Choose
 amendment or **Use in new task** to cite an entry. Confirm older findings
 against the current files.
 
-TRIP and Single agent receive recent and cited excerpts. Ordinary TRIP
-agents can request more entries. The fresh Final Verifier receives neither
+TRIP and Single agent share cited findings and can receive short observations
+from accepted work in the same project when the task and file match. Use
+**Add correction** on the source to stop sharing that observation. Ordinary
+TRIP agents can request more entries. The fresh Final Verifier receives neither
 ledger history nor approved notes or conversation excerpts. Put requirements
 in the task or approved plan. Taskdeck does not import private CLI histories
 into this ledger. See [shared project history](TASKDECK_LEDGER_DELIVERY.md#shared-project-history).

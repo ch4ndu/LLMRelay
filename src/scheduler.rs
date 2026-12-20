@@ -1544,6 +1544,11 @@ impl Scheduler {
                     serde_json::json!({"stage":"baseline_verification","observation":format!("{unchanged:?}")}));
             }
         }
+        let lessons = crate::ledger::prepare_lessons(
+            &self.store,
+            &plan.attempt_id,
+            crate::ledger::lesson_deadline(),
+        );
         let now = Utc::now().to_rfc3339();
         let mut connection = self.store.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1599,6 +1604,7 @@ impl Scheduler {
                 bail!("single-step task changed before atomic workspace publication")
             }
         }
+        crate::ledger::publish_lessons(&transaction, &plan.attempt_id, lessons.as_ref())?;
         transaction.commit()?;
         plan.state = if plan.single_step {
             "ready_held"
@@ -2927,6 +2933,7 @@ struct PreparedWorkspacePromotion {
     policy_json: String,
     main: bool,
     single_agent_identity: Option<WorkspacePromotionIdentity>,
+    lessons: Option<crate::ledger::PreparedLessons>,
 }
 
 fn prepare_workspace_promotion(
@@ -2969,6 +2976,11 @@ fn prepare_workspace_promotion(
         policy_json,
         main,
         single_agent_identity,
+        lessons: crate::ledger::prepare_lessons(
+            store,
+            attempt_id,
+            crate::ledger::lesson_deadline(),
+        ),
     })
 }
 
@@ -3085,5 +3097,6 @@ fn promote_workspace_reservation_in(
            AND json_extract(detail_json,'$.workspace_id')=?3",
         params![now, attempt_id, workspace_id],
     )?;
+    crate::ledger::publish_lessons(transaction, attempt_id, prepared.lessons.as_ref())?;
     Ok(true)
 }

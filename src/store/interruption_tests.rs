@@ -526,7 +526,10 @@ fn committed_role_report_replays_receipt_without_duplicate_result_or_audit() {
         outcome: "blocked".into(),
         summary: "fixture report".into(),
         evidence: vec![],
-        metadata: serde_json::json!({}),
+        metadata: serde_json::json!({"lesson":{
+            "v":1,"observation":"The service starts before the readiness endpoint responds.",
+            "path":"src/server.rs","check":"startup"
+        }}),
     };
     TEST_INTERRUPT_ROLE_REPORT_AFTER_COMMIT.with(|armed| armed.set(true));
     let error = store.save_role_result(&context, &report).unwrap_err();
@@ -538,22 +541,68 @@ fn committed_role_report_replays_receipt_without_duplicate_result_or_audit() {
             "SELECT result_json FROM operation_receipts WHERE operation_id=?1 AND operation_kind='role_report'",
             params![report.operation_id], |row| row.get(0),
         ).unwrap();
+    reopened
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "UPDATE role_credentials SET revoked_at='2026-01-01T00:01:00Z' WHERE id='credential';
+         INSERT INTO role_credentials(id,role_generation_id,token_hash,permissions_json,created_at)
+           VALUES('resumed','g','resumed-hash',json_array('report_result'),'2026-01-01T00:01:00Z');
+         UPDATE sessions SET transcript_epoch='next',resume_count=resume_count+1 WHERE id='s';",
+        )
+        .unwrap();
+    let resumed = RoleContext {
+        credential_id: "resumed".into(),
+        transcript_epoch: "next".into(),
+        ..context.clone()
+    };
+    let queued = RoleResultReport {
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        ..report.clone()
+    };
+    let before = reopened.lock().unwrap().total_changes();
+    for stale in [
+        context.clone(),
+        RoleContext {
+            transcript_epoch: resumed.transcript_epoch.clone(),
+            ..context.clone()
+        },
+        RoleContext {
+            credential_id: resumed.credential_id.clone(),
+            ..context.clone()
+        },
+    ] {
+        let error = reopened.save_role_result(&stale, &queued).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "role result authority was revoked, replaced, or stopped before persistence"
+        );
+    }
     let receipt = reopened.save_role_result(&context, &report).unwrap();
+    assert_eq!(
+        reopened.save_role_result(&resumed, &report).unwrap(),
+        receipt
+    );
     assert_eq!(
         receipt,
         serde_json::from_str::<serde_json::Value>(&committed_json).unwrap()
     );
     assert_eq!(receipt["accepted"], true);
-    let changed = RoleResultReport {
+    let mut changed_lesson = report.clone();
+    changed_lesson.metadata["lesson"]["check"] = "different".into();
+    let changed_summary = RoleResultReport {
         summary: "changed payload".into(),
         ..report.clone()
     };
-    assert!(reopened
-        .save_role_result(&context, &changed)
-        .unwrap_err()
-        .to_string()
-        .contains("operation ID was already used with different input"));
+    for changed in [changed_summary, changed_lesson] {
+        assert!(reopened
+            .save_role_result(&context, &changed)
+            .unwrap_err()
+            .to_string()
+            .contains("operation ID was already used with different input"));
+    }
     let connection = reopened.lock().unwrap();
+    assert_eq!(connection.total_changes(), before);
     for (table, expected) in [
         ("role_results", 1),
         ("operation_receipts", 1),
@@ -569,6 +618,10 @@ fn committed_role_report_replays_receipt_without_duplicate_result_or_audit() {
         assert_eq!(count, expected, "{table}");
     }
     drop(connection);
+    assert_eq!(
+        reopened.save_role_result(&resumed, &queued).unwrap()["accepted"],
+        true
+    );
     drop(reopened);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -1215,7 +1268,14 @@ fn drop_schema_52_sql() -> String {
 }
 
 pub(super) fn prior_service_schema_sql(version: i64) -> String {
-    let schema_54 = include_str!("../../tests/fixtures/restore_schema_54.sql");
+    let schema_55 = include_str!("../../tests/fixtures/restore_schema_55.sql");
+    if version == 55 {
+        return schema_55.to_owned();
+    }
+    let schema_54 = format!(
+        "{schema_55} {}",
+        include_str!("../../tests/fixtures/restore_schema_54.sql")
+    );
     if version == 54 {
         return schema_54.to_owned();
     }

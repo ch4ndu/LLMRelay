@@ -227,6 +227,60 @@ fn snapshot_diff(fixture: Fixture) -> Result<()> {
                     VALUES('result','attempt','report',?1,?2,?3,?4,?5,'criteria','evidence','profile',0,'accepted','now','now')",
             params![session.role_generation_id,session.session_id,session.transcript_epoch,id,hash])?;
     }
+    let lesson = LessonTarget {
+        source: crate::ledger::LessonSource {
+            project_id: "project".into(),
+            task_id: "task".into(),
+            attempt_id: "attempt".into(),
+            entry_id: "assessment".into(),
+            result_id: "report".into(),
+            session_id: session.session_id.clone(),
+            role_generation_id: session.role_generation_id.clone(),
+            transcript_epoch: session.transcript_epoch.clone(),
+            path: "docs/answer".into(),
+            check_id: "check".into(),
+            selected_revision: 0,
+        },
+        snapshot_id: id.clone(),
+        candidate_hash: hash.clone(),
+    };
+    if text || main {
+        if single {
+            app.store.lock()?.execute_batch(
+                "UPDATE workflow_result_bindings SET state='awaiting_human';
+                 UPDATE attempts SET accepted_snapshot_id=NULL WHERE id='attempt';",
+            )?;
+        }
+        let prepare =
+            |target: &LessonTarget| prepare_lesson_file(&app.store, target, lesson_deadline());
+        let proof = prepare(&lesson)?.context("Missing reviewed file")?;
+        assert!(lesson_file_matches(
+            &repo,
+            &lesson.source.path,
+            &proof,
+            lesson_deadline(),
+            lesson_root_id(&repo, lesson_deadline())?,
+        )?);
+        assert!(prepare_lesson_file(&app.store, &lesson, Instant::now()).is_err());
+        let mut other = lesson.clone();
+        other.source.path = if main { "unrelated" } else { "a1" }.into();
+        assert_eq!(prepare(&other)?, None);
+        if single {
+            other = lesson.clone();
+            other.source.result_id = "older-report".into();
+            assert_eq!(prepare(&other)?, None);
+            app.store.lock()?.execute(
+                "UPDATE attempts SET accepted_snapshot_id=?1 WHERE id='attempt'",
+                [&id],
+            )?;
+            app.store
+                .lock()?
+                .execute("UPDATE workflow_result_bindings SET state='accepted'", [])?;
+        } else if text {
+            other.source.path = "empty".into();
+            assert_eq!(prepare(&other)?, None, "Prepared setup file");
+        }
+    }
     fs::write(&answer, "later edit\n")?;
     git(&repo, &["commit", "-qam", "Change checkout after freeze"]);
     let args =
@@ -266,6 +320,9 @@ fn snapshot_diff(fixture: Fixture) -> Result<()> {
          UPDATE attempts SET status='done',human_acceptance_at='now' WHERE id='attempt';",
     )?;
     if main || isolated_trip {
+        if main {
+            assert_eq!(lesson_delivery(&*app.store.lock()?, &lesson)?, Some(None));
+        }
         assert_eq!(patch(args.clone()), StatusCode::CONFLICT);
         assert_eq!(files(page), StatusCode::CONFLICT);
     } else {
@@ -327,7 +384,7 @@ fn snapshot_diff(fixture: Fixture) -> Result<()> {
         if text {
             verify_roundtrip(&root, &candidate, &exported, if single { 5 } else { 6 })?;
             assert_eq!(fs::read_to_string(&answer)?, "later edit\n");
-            verify_native_delivery(&app.store, &root, &candidate, page.clone())?;
+            verify_native_delivery(&app.store, &root, &candidate, page.clone(), &lesson)?;
             if single {
                 app.store.lock()?.execute(
                     "UPDATE workflow_result_bindings SET state='awaiting_human'",
@@ -643,11 +700,16 @@ fn patch_is_all_or_nothing_for_unsafe_paths_modes_and_aggregate_size() -> Result
     Ok(())
 }
 
+fn lesson_deadline() -> Instant {
+    Instant::now() + std::time::Duration::from_secs(10)
+}
+
 fn verify_native_delivery(
     store: &Store,
     root: &Path,
     candidate: &SnapshotManifest,
     mut target: Value,
+    lesson: &LessonTarget,
 ) -> Result<()> {
     let repo = root.join("repo");
     let artifacts = root.join("artifacts");
@@ -692,6 +754,21 @@ fn verify_native_delivery(
     let view = preview();
     assert_eq!(view["state"], "ready", "{view}");
     let apply = command(&view);
+    let delivery = || lesson_delivery(&*store.lock()?, lesson);
+    let proof =
+        prepare_lesson_file(store, lesson, lesson_deadline())?.context("Missing accepted file")?;
+    let checkout_id = lesson_root_id(&checkout, lesson_deadline())?;
+    let matches = || {
+        lesson_file_matches(
+            &checkout,
+            &lesson.source.path,
+            &proof,
+            lesson_deadline(),
+            checkout_id,
+        )
+    };
+    assert_eq!(delivery()?, None);
+    assert!(!matches()?);
     let answer = checkout.join("docs/answer");
     let old = fs::read(&answer)?;
     fs::write(&answer, b"user edit")?;
@@ -711,6 +788,12 @@ fn verify_native_delivery(
     fs2::FileExt::unlock(&lock)?;
     let receipt = run(&apply)?;
     assert_eq!(receipt["result"]["state"], "applied", "{receipt}");
+    let applied_id = Some(Some(apply["operation_id"].as_str().unwrap().to_owned()));
+    assert_eq!(delivery()?, applied_id);
+    assert!(matches()?);
+    fs::hard_link(&answer, checkout.join("alias"))?;
+    assert!(!matches()?);
+    fs::remove_file(checkout.join("alias"))?;
     assert_eq!(run(&apply)?, receipt, "Lost receipt replay");
     assert_eq!(
         fs::read_to_string(&answer)?,
@@ -722,6 +805,51 @@ fn verify_native_delivery(
     );
     assert!(!checkout.join("removed").try_exists()?);
     let applied = fs::read(&answer)?;
+    // verify_roundtrip committed the accepted patch in a separate fixture worktree.
+    let integrated = git(&root.join("clean"), &["rev-parse", "HEAD"]);
+    for (name, revision, bytes, expected_match) in [
+        ("lesson-old", &candidate.original_base, &old, false),
+        ("lesson-updated", &integrated, &applied, true),
+    ] {
+        let fresh = root.join(name);
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                fresh.to_str().context("Test worktree path")?,
+                revision,
+            ],
+        );
+        let path = &lesson.source.path;
+        assert_eq!(fs::read(fresh.join(path))?, bytes.as_slice());
+        let root_id = lesson_root_id(&fresh, lesson_deadline())?;
+        let matches_root = |id| lesson_file_matches(&fresh, path, &proof, lesson_deadline(), id);
+        assert_eq!(
+            matches_root(root_id)?,
+            expected_match,
+            "Lesson file at {name}"
+        );
+        if expected_match {
+            let alias = root.join("redirected");
+            symlink(root, &alias)?;
+            assert!(lesson_root_id(&alias.join(name), lesson_deadline()).is_err());
+            fs::remove_file(alias)?;
+
+            // Preserve even the leaf inode while replacing the workspace.
+            let saved = root.join("saved-worktree");
+            fs::rename(&fresh, &saved)?;
+            fs::create_dir(&fresh)?;
+            fs::rename(saved.join("docs"), fresh.join("docs"))?;
+            assert!(!matches_root(root_id)?);
+            assert!(matches_root(lesson_root_id(&fresh, lesson_deadline())?)?);
+            fs::rename(fresh.join("docs"), saved.join("docs"))?;
+            fs::remove_dir(&fresh)?;
+            fs::rename(saved, fresh)?;
+        }
+    }
     let mut interrupted = receipt["result"].clone();
     interrupted["state"] = "interrupted".into();
     store.lock()?.execute(
@@ -729,6 +857,7 @@ fn verify_native_delivery(
          WHERE operation_id=?2 AND operation_kind='taskdeck_delivery'",
         params![interrupted.to_string(), apply["operation_id"].as_str()],
     )?;
+    assert_eq!(delivery()?, None);
     assert!(store.lock()?.execute(
         "INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at)
           VALUES('racing','task','attempt',?1,'reserved','now','now')",
@@ -773,6 +902,7 @@ fn verify_native_delivery(
         receipt,
         "Reconcile a partial publication before the final receipt"
     );
+    assert_eq!(delivery()?, applied_id);
     let undo = command(&preview());
     git(
         &checkout,
@@ -787,6 +917,9 @@ fn verify_native_delivery(
     fs::write(&answer, applied)?;
     let undone = run(&undo)?;
     assert_eq!(undone["result"]["state"], "undone");
+    assert_eq!(run(&apply)?, receipt);
+    assert_eq!(delivery()?, None, "Replay must not supersede Undo");
+    assert!(!matches()?);
     assert_eq!(fs::read(&answer)?, old);
     assert_eq!(fs::read(checkout.join("removed"))?, b"gone");
     assert!(!other.try_exists()?);
@@ -811,6 +944,7 @@ fn verify_native_delivery(
     release["action"] = "keep".into();
     let released = run(&release)?;
     assert_eq!(released["result"]["state"], "kept");
+    assert_eq!(delivery()?, None);
     assert_eq!(run(&release)?, released);
     assert_eq!(run(&undo)?["result"]["state"], "kept");
     assert!(preview()["pending"].is_null());

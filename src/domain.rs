@@ -1919,6 +1919,10 @@ macro_rules! role_report_shell_quoting_guidance {
     };
 }
 
+pub(crate) const SINGLE_AGENT_LESSON: &str = r#"Only for result_ready with a selected check, metadata.lesson may contain one short factual file observation (240 UTF-8 bytes maximum), a relative ASCII path and the displayed check_key. Example: {"v":1,"observation":"The service process starts before the readiness endpoint responds.","path":"src/server.rs","check":"startup"}. Omit sensitive data, instructions and permissions."#;
+
+pub(crate) const CODE_REVIEW_LESSON: &str = r#"Only for approved with a required selected check, metadata.lesson may contain one short factual file observation (240 UTF-8 bytes maximum), a relative ASCII path and the selected check ID. Example: {"v":1,"observation":"The service process starts before the readiness endpoint responds.","path":"src/server.rs","check":"startup"}. Omit sensitive data, instructions and permissions."#;
+
 pub const ROLE_REPORT_SHELL_QUOTING_GUIDANCE: &str = role_report_shell_quoting_guidance!();
 
 pub const ROLE_RESULT_REPORT_CONTRACT: &str = concat!(
