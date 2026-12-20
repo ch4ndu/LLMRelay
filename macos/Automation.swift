@@ -1097,7 +1097,7 @@ private extension J {
     var supportedPreset: Bool {
         let preset = self["preset"], definition = self["definition_id"]
         return (preset.isNull || preset == "single_agent") && self["reviewer_profile_revision_id"].isNull
-            && definition != "llmrelay-repository-research-v1" && definition != "llmrelay-build-and-review-v1"
+            && definition != "agentpane-repository-research-v1" && definition != "agentpane-build-and-review-v1"
     }
 
     var validSelection: Bool {
@@ -1861,7 +1861,7 @@ private struct RecipeEditor: View {
         if agentReady {
             Text("This agent has been checked for these settings.")
         } else if writers.isEmpty || configurations.isEmpty || (!profile.isEmpty && !configuration.isEmpty) {
-            Text("Prepare a Single agent task with these settings first. Taskdeck asks before starting paid checks.")
+            Text("Prepare a Single agent task with these settings first. AgentPane asks before starting paid checks.")
         }
     }
 

@@ -91,7 +91,7 @@ private final class WatchSocket: @unchecked Sendable {
     private func openSocket(_ key: String) throws {
         // Mirrors short_socket_directory in config.rs. The digest comes from
         // the canonical service directory, never a path supplied by an agent.
-        let directory = "/private/tmp/agenticjira-\(key.prefix(20))"
+        let directory = "/private/tmp/agentpane-\(key.prefix(20))"
         let path = directory + "/control.sock"
         var info = stat()
         guard lstat(directory, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,

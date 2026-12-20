@@ -101,7 +101,7 @@ struct TicketRole: Equatable, Codable {
     var summary: String { complete ? "\(ticketLabel(provider)) · \(model) · \(effort)" : "Not configured" }
     var managerWatchNotice: String? {
         guard complete else { return nil }
-        return "With a supported \(ticketLabel(provider)) version, you can ask questions and steer the Manager in Watch. Taskdeck checks compatibility before starting."
+        return "With a supported \(ticketLabel(provider)) version, you can ask questions and steer the Manager in Watch. AgentPane checks compatibility before starting."
     }
 
     static var suggestedWriters: [TicketRole] {
@@ -863,7 +863,7 @@ private struct TicketDraft: Equatable {
             var detail = workflow.summary(execution) + "\n\n" + text
             if !workflow.single { detail += teamSummary }
             if preparing {
-                detail += "\n\nTaskdeck will save a draft and prepare this task for To do. Paid checks need separate approval."
+                detail += "\n\nAgentPane will save a draft and prepare this task for To do. Paid checks need separate approval."
                 if workflow.main { detail += " You’ll review access to the original folder separately." }
                 detail += project["queue_paused"].flag
                     ? " Automatic start is off."
@@ -2724,13 +2724,13 @@ private struct TicketCheckout: View {
             }.desktopAction(.navigation)
         }
         if let run = scope.model.preparation, run.taskID == task.id && task["lifecycle"] == "backlog" {
-            Text("This task stays saved while Taskdeck checks access.")
+            Text("This task stays saved while AgentPane checks access.")
         } else if task.single && task.mainCheckout {
             Text(singleAgentWorkspaceIssue)
             Button("Change workspace…") { edit(.workflow) }
                 .desktopAction(.primary).disabled(!task.editable || scope.execution.isNull)
         } else if state.needsPreparation {
-            Text("Taskdeck will check this task’s agents. You’ll see any paid checks before they start.")
+            Text("AgentPane will check this task’s agents. You’ll see any paid checks before they start.")
             Button("Prepare and queue…") { scope.model.beginTaskPreparation() }
                 .desktopAction(.primary)
                 .disabled(scope.model.pending != nil || scope.model.preparation != nil || scope.model.busy || scope.model.readOnly)
@@ -2778,7 +2778,7 @@ private struct TicketCheckout: View {
                     Text(verbatim: checkout["checkout_root"].text).textSelection(.enabled)
                     Text("The writer can edit files and uncommitted work here. Cancelling leaves changes in place. Accepting won’t commit or merge them.")
                     if !task.single && task["lifecycle"] == "backlog" {
-                        Text("Taskdeck will ask before testing the team in this folder. Checks can use provider quota.")
+                        Text("AgentPane will ask before testing the team in this folder. Checks can use provider quota.")
                     }
                     if task.editable && !task.single {
                         Button("Review separate workspace option") { edit(.workflow) }.disabled(scope.execution.isNull)

@@ -332,7 +332,7 @@ private struct AcceptedReceipt: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Task complete · Accepted changes").font(.headline)
                 Text(context.main ? "Work was done in your original folder. Acceptance didn’t publish it." :
-                     "Taskdeck saved a separate copy. Accepting didn’t change your original folder.")
+                     "AgentPane saved a separate copy. Accepting didn’t change your original folder.")
                 Text(verbatim: comparison.summary).font(.callout).foregroundColor(.secondary)
                 PreviewStatus(comparison: comparison)
                 if !context.main && comparison.setupCount > 0 {
@@ -397,7 +397,7 @@ private struct AcceptedReceipt: View {
             status = "Refresh this task to confirm which result to save."
             return
         }
-        beginSave(folder.appendingPathComponent("Taskdeck-\(hash)", isDirectory: true), copy: true)
+        beginSave(folder.appendingPathComponent("AgentPane-\(hash)", isDirectory: true), copy: true)
     }
 
     private func chooseDestination() {
@@ -405,7 +405,7 @@ private struct AcceptedReceipt: View {
         panel.title = "Save accepted changes"
         panel.message = "Choose a new .patch file outside your projects. Existing files won’t be replaced."
         panel.canCreateDirectories = false
-        panel.nameFieldStringValue = "Taskdeck-" + String(context.attempt["candidate_hash"].text.prefix(8)) + ".patch"
+        panel.nameFieldStringValue = "AgentPane-" + String(context.attempt["candidate_hash"].text.prefix(8)) + ".patch"
         if let type = UTType(filenameExtension: "patch") { panel.allowedContentTypes = [type] }
         guard panel.runModal() == .OK, let url = panel.url else { return }
         beginSave(url, copy: false)
@@ -1220,8 +1220,8 @@ private struct CheckoutDelivery: View {
             }
             return verb + " · " + file["path"].text
         }.joined(separator: "\n")
-        let effect = undo ? "Restore the original files. Taskdeck stops if they changed after Apply."
-            : "Copy all accepted changes, including setup files, into the original folder. Taskdeck keeps a private backup."
+        let effect = undo ? "Restore the original files. AgentPane stops if they changed after Apply."
+            : "Copy all accepted changes, including setup files, into the original folder. AgentPane keeps a private backup."
         model.submit("/api/delivery/command", body: command, confirm: label,
                      detail: effect + "\nNo commit or push.\n\n" + preview["root"].text + "\n\n" + list) { _ in
             preview = .null

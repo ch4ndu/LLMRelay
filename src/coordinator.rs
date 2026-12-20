@@ -250,7 +250,7 @@ fn tick_steps(app: &Application) -> Result<serde_json::Value> {
                         message: if manager {
                             "The previous Manager session can’t resume. Verify the Manager profile, then use Change manager after the previous session stops.".into()
                         } else {
-                            "Taskdeck needs to check this team again. Review the task and check provider access before continuing.".into()
+                            "AgentPane needs to check this team again. Review the task and check provider access before continuing.".into()
                         },
                     },
                 )
@@ -918,7 +918,7 @@ fn single_agent_decision(connection: &Connection, attempt: &Attempt) -> Result<A
             DecisionEvidenceState::Pending,
             DecisionOwner::Human,
             serde_json::json!({"recovery_id":recovery_id,"operation":operation,"effect_certainty":effect}),
-            Some("An automatic step for this run failed, so LLMRelay stopped advancing it. Open the task's recovery item to retry that step or cancel the task.".into()),
+            Some("An automatic step for this run failed, so AgentPane stopped advancing it. Open the task's recovery item to retry that step or cancel the task.".into()),
             Vec::new(),
             legacy,
             AttemptDecisionFlow::Skip,
@@ -997,7 +997,7 @@ fn single_agent_decision(connection: &Connection, attempt: &Attempt) -> Result<A
             return Ok(waiting(
                 "workflow.single_agent.preparing_workspace",
                 DecisionOwner::Service,
-                "LLMRelay is preparing the run's worktree.",
+                "AgentPane is preparing the run's worktree.",
             ))
         }
         "needs_recovery" | "held" => {
@@ -1093,7 +1093,7 @@ fn evaluate_attempt_owner(connection: &Connection, attempt: &Attempt) -> Result<
             DecisionEvidenceState::Pending,
             DecisionOwner::Human,
             serde_json::json!({"recovery_id":recovery_id,"operation":operation,"effect_certainty":effect}),
-            Some("An automatic step for this task failed, so LLMRelay stopped advancing it. Open the task's recovery item to retry that step or cancel the task.".into()),
+            Some("An automatic step for this task failed, so AgentPane stopped advancing it. Open the task's recovery item to retry that step or cancel the task.".into()),
             prerequisites,
             serde_json::json!({
                 "action":"held",
@@ -8118,7 +8118,7 @@ fn plain_readiness_problem(detail: &str) -> String {
     match detail.split(POLICY_DRIFT).nth(1) {
         Some(path) => {
             let path = path.split_whitespace().next().unwrap_or(path);
-            format!("{path} in this task's workspace changed after the workspace was prepared. LLMRelay paused because this file also supplies instructions for the agents. If the approved plan includes this documentation change, preserve it and reauthorize its exact reviewed content at a stopped boundary using the guidance recovery procedure in Operations. Otherwise restore the reviewed copy in the task workspace. An approved documentation edit must not be discarded just to continue.")
+            format!("{path} in this task's workspace changed after the workspace was prepared. AgentPane paused because this file also supplies instructions for the agents. If the approved plan includes this documentation change, preserve it and reauthorize its exact reviewed content at a stopped boundary using the guidance recovery procedure in Operations. Otherwise restore the reviewed copy in the task workspace. An approved documentation edit must not be discarded just to continue.")
         }
         None => detail.to_owned(),
     }
@@ -8670,7 +8670,7 @@ fn continue_ownership_disposes_only_captured_control_and_workspace() {
 pub(crate) fn running_attempt_store(
     name: &str,
 ) -> (std::path::PathBuf, std::path::PathBuf, crate::store::Store) {
-    let root = std::env::temp_dir().join(format!("agenticjira-{name}-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("agentpane-{name}-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let database = root.join("state.sqlite3");
     let store = crate::store::Store::open(&database).unwrap();

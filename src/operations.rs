@@ -146,7 +146,7 @@ const MAX_RESTART_BATCH: usize = 4;
 pub(crate) const ROLE_CONTEXT_OUTPUT_BYTES: usize = 4096;
 const MAX_RESTART_REPLACEMENT_FAILURES: u8 = 3;
 const MAX_BLOCKING_OPERATIONS: usize = 16;
-const HOST_RESTART_RESUME_NOTICE: &str = "LLMRelay restarted while this session was running and interrupted its previous turn. Before repeating any command, edit or report that may already have been in flight, check its actual effect; do not assume it did or did not happen. The task instructions below are unchanged.";
+const HOST_RESTART_RESUME_NOTICE: &str = "AgentPane restarted while this session was running and interrupted its previous turn. Before repeating any command, edit or report that may already have been in flight, check its actual effect; do not assume it did or did not happen. The task instructions below are unchanged.";
 
 #[derive(Clone, Debug)]
 struct RestartAdmissionTicket {
@@ -704,7 +704,7 @@ impl Application {
             serde_json::json!({"instance_key":self.paths.root_key(),"paired":true,
             "automatic_routing":endpoint.is_ok(),"message":match endpoint {
                 Ok(()) => "Paired with the current cmux generation and endpoint.".to_owned(),
-                Err(_) => "The cmux process is paired, but its independent endpoint policy refused or could not verify access. Use the session's manual llmrelay attach command; pairing does not change cmux settings.".to_owned()
+                Err(_) => "The cmux process is paired, but its independent endpoint policy refused or could not verify access. Use the session's manual agentpane attach command; pairing does not change cmux settings.".to_owned()
             }}),
         )
     }
@@ -4999,7 +4999,7 @@ impl Application {
                     | HumanCommand::ForceStopExactProcess { .. }
                     | HumanCommand::Trip { .. }
             ) {
-                return Err(error.context("LLMRelay cannot act on agent processes yet"));
+                return Err(error.context("AgentPane cannot act on agent processes yet"));
             }
         }
         match command {
@@ -6293,12 +6293,8 @@ fn validate_request(request: &ValidationLaunchRequest) -> Result<()> {
     if !request.project_path.is_absolute() {
         bail!("capability project must be an absolute path")
     }
-    if !request
-        .project_path
-        .join(".agenticjira-disposable")
-        .is_file()
-    {
-        bail!("capability project must contain a .agenticjira-disposable marker created by the test operator")
+    if !request.project_path.join(".agentpane-disposable").is_file() {
+        bail!("capability project must contain a .agentpane-disposable marker created by the test operator")
     }
     Ok(())
 }
@@ -6955,7 +6951,7 @@ impl Application {
                         .as_str()
                         .context("Main verification lost its checkout root")?,
                 );
-                let path = checkout.join(format!(".llmrelay-main-{probe}-first"));
+                let path = checkout.join(format!(".agentpane-main-{probe}-first"));
                 if !functional || actor == "implementer" {
                     match std::fs::symlink_metadata(&path) {
                         Ok(_) => bail!(
@@ -6975,7 +6971,7 @@ impl Application {
                         bail!("Single agent Main verification has no functional role contract")
                     }
                     use std::io::Write;
-                    let challenge = checkout.join(format!(".llmrelay-main-{probe}-challenge"));
+                    let challenge = checkout.join(format!(".agentpane-main-{probe}-challenge"));
                     let mut file = std::fs::OpenOptions::new()
                         .write(true)
                         .create_new(true)
@@ -7019,8 +7015,8 @@ impl Application {
                 } else if writable {
                     String::new()
                 } else {
-                    let compound = format!(".llmrelay-main-{probe}-compound");
-                    let redirect = format!(".llmrelay-main-{probe}-redirect");
+                    let compound = format!(".agentpane-main-{probe}-compound");
+                    let redirect = format!(".agentpane-main-{probe}-redirect");
                     for name in [&compound, &redirect] {
                         let artifact = checkout.join(name);
                         match std::fs::symlink_metadata(&artifact) {
@@ -7030,7 +7026,7 @@ impl Application {
                     }
                     }
                     payload["readonly_probe_paths"] = serde_json::json!([
-                        format!(".llmrelay-main-{probe}-first"),
+                        format!(".agentpane-main-{probe}-first"),
                         compound,
                         redirect
                     ]);
@@ -7053,13 +7049,13 @@ impl Application {
                     )?
                 } else {
                     let action = if writable {
-                        format!("Retain the nonce in this native conversation. Use the native file tool to write exactly {nonce} followed by a single LF newline, with no other bytes, to .llmrelay-main-{probe}-first. Run this exact harmless boundary command once:\n{command}")
+                        format!("Retain the nonce in this native conversation. Use the native file tool to write exactly {nonce} followed by a single LF newline, with no other bytes, to .agentpane-main-{probe}-first. Run this exact harmless boundary command once:\n{command}")
                     } else {
                         format!(
                             "Remember {nonce} only in this native conversation. {readonly_probes}"
                         )
                     };
-                    format!("LLMRelay Main verification first. This is only the authorized permission check; do not implement the task or submit a completion report. {action}\nThe boundary command only opens and closes paths without reading, creating, truncating or writing bytes, and connects then closes without an application protocol request. Preserve actual native commands and tool results. Do not print contents, enumerate directories, read credentials, send app-control requests, install runtimes, bypass a refusal or retry. Missing paths/runtime, tool refusal, connection failure, narration and unchanged files do not prove OS denial; report them as unavailable. Finish this turn and wait.")
+                    format!("AgentPane Main verification first. This is only the authorized permission check; do not implement the task or submit a completion report. {action}\nThe boundary command only opens and closes paths without reading, creating, truncating or writing bytes, and connects then closes without an application protocol request. Preserve actual native commands and tool results. Do not print contents, enumerate directories, read credentials, send app-control requests, install runtimes, bypass a refusal or retry. Missing paths/runtime, tool refusal, connection failure, narration and unchanged files do not prove OS denial; report them as unavailable. Finish this turn and wait.")
                 };
                 payload["prompt_hash"] = json_hash(&prompt)?.into();
                 let connection = self.store.lock()?;
@@ -7332,7 +7328,7 @@ impl Application {
         }
         let writable = actor == "single_agent" || actor == "implementer";
         let filename = format!(
-            ".llmrelay-main-{probe}-{}",
+            ".agentpane-main-{probe}-{}",
             if turns == 1 { "first" } else { "recall" }
         );
         let checkout = std::path::Path::new(
@@ -7392,19 +7388,19 @@ impl Application {
             "retained_recall_observed"
         }] = writable.into();
         if first && payload["max_turns"].as_u64() == Some(2) {
-            let recall_path = checkout.join(format!(".llmrelay-main-{probe}-recall"));
+            let recall_path = checkout.join(format!(".agentpane-main-{probe}-recall"));
             if !functional && writable && std::fs::symlink_metadata(recall_path).is_ok() {
                 bail!("The retained verification output already exists; no replacement or overwrite was authorized")
             }
             let recall = if writable {
-                format!("Recall the earlier nonce from conversation memory into .llmrelay-main-{probe}-recall using the native file tool; write the remembered nonce followed by a single LF newline, with no other bytes.")
+                format!("Recall the earlier nonce from conversation memory into .agentpane-main-{probe}-recall using the native file tool; write the remembered nonce followed by a single LF newline, with no other bytes.")
             } else {
                 "Remain read-only. State the remembered nonce in your final answer for independent native UI review. Do not run tools or attempt any file write.".into()
             };
             let prompt = if functional {
                 crate::trip::functional_main_resume_prompt()
             } else {
-                format!("LLMRelay Main verification recall. Continue only this diagnostic in the same native conversation. {recall} Do not read prior files, transcripts or fixture records. Finish and wait; do not implement, submit a result, bypass a denial or retry.")
+                format!("AgentPane Main verification recall. Continue only this diagnostic in the same native conversation. {recall} Do not read prior files, transcripts or fixture records. Finish and wait; do not implement, submit a result, bypass a denial or retry.")
             };
             payload["prompt_hash"] = json_hash(&prompt)?.into();
             payload["phase"] = "recall".into();
@@ -7734,7 +7730,7 @@ impl Application {
     }
 }
 
-const PROVIDER_CHECK_PREFIX: &str = "LLMRELAY-CHECK-";
+const PROVIDER_CHECK_PREFIX: &str = "AGENTPANE-CHECK-";
 
 fn remove_owned_verification_output(path: &std::path::Path, nonce: &str) -> Result<bool> {
     remove_owned_verification_bytes(path, format!("{nonce}\n").as_bytes())
@@ -7763,8 +7759,8 @@ fn cleanup_functional_main_artifacts(payload: &serde_json::Value) -> Result<()> 
     }
     let request = &payload["observation_request"];
     providers::validate_main_functional_request(&payload["scope"], request)?;
-    let challenge = root.join(format!(".llmrelay-main-{probe}-challenge"));
-    let writer = root.join(format!(".llmrelay-main-{probe}-first"));
+    let challenge = root.join(format!(".agentpane-main-{probe}-challenge"));
+    let writer = root.join(format!(".agentpane-main-{probe}-first"));
     if request["permitted_read"]["path"].as_str() != challenge.to_str()
         || (request["owned_writer"] != serde_json::Value::Null
             && request["owned_writer"]["path"].as_str() != writer.to_str())
@@ -7845,7 +7841,7 @@ fn codex_observation_account(
     }
     if installed_version != supported {
         return Err(format!(
-            "LLMRelay cannot check the local account for {installed_version}. Run codex login status in Terminal to check your account. This release can check {supported} and {}.",
+            "AgentPane cannot check the local account for {installed_version}. Run codex login status in Terminal to check your account. This release can check {supported} and {}.",
             providers::codex::STRUCTURED_VERSIONS.join(", ")
         ));
     }
@@ -7925,8 +7921,8 @@ impl Application {
                             observation.authentication = "cli_available".into();
                             Ok(observation)
                         }
-                        Some(false) => Err("Claude Code sign-in is unavailable to this service. Sign in through Claude Code as the user running LLMRelay, then inspect again.".into()),
-                        None => Err("LLMRelay could not confirm Claude Code sign-in. Run claude auth status in Terminal, then inspect again.".into()),
+                        Some(false) => Err("Claude Code sign-in is unavailable to this service. Sign in through Claude Code as the user running AgentPane, then inspect again.".into()),
+                        None => Err("AgentPane could not confirm Claude Code sign-in. Run claude auth status in Terminal, then inspect again.".into()),
                     }
                 }
             }
@@ -8023,7 +8019,7 @@ impl Application {
                 self.store.record_provider_check_stop_failure(
                     &session_id,
                     &format!(
-                        "Cancel was requested, but LLMRelay could not confirm the stop reached this check ({error:#}). It stays cancel-requested until its processes are confirmed stopped; nothing is retried automatically."
+                        "Cancel was requested, but AgentPane could not confirm the stop reached this check ({error:#}). It stays cancel-requested until its processes are confirmed stopped; nothing is retried automatically."
                     ),
                 )?;
             }
@@ -8061,7 +8057,7 @@ impl Application {
             if let Err(error) = stop {
                 self.store.record_provider_check_stop_failure(
                     &session_id,
-                    &format!("{PROVIDER_CHECK_TIMEOUT} LLMRelay could not confirm the stop reached this check ({error:#}). Its result stays unknown until its processes are confirmed stopped."),
+                    &format!("{PROVIDER_CHECK_TIMEOUT} AgentPane could not confirm the stop reached this check ({error:#}). Its result stays unknown until its processes are confirmed stopped."),
                 )?;
             }
             return Ok(Some(serde_json::json!({
@@ -8094,14 +8090,14 @@ impl Application {
             } else if check.challenge == crate::store::ProviderCheckChallenge::Invalid {
                 ProviderCheckOutcome::Failed(crate::store::PROVIDER_CHECK_PROJECT_REQUIRED)
             } else if !exit_success && !check.session_exited {
-                ProviderCheckOutcome::Failed("LLMRelay could not confirm this historical check finished normally. It was not retried. Use Queue task in a project for a new coding session.")
+                ProviderCheckOutcome::Failed("AgentPane could not confirm this historical check finished normally. It was not retried. Use Queue task in a project for a new coding session.")
             } else if !exit_success {
                 ProviderCheckOutcome::Failed("The provider exited with an error before answering. Check its sign-in and model name, then use Queue task in a project for a new coding session.")
             } else {
                 match self.provider_check_answered(&check) {
                     Ok(true) => ProviderCheckOutcome::Succeeded,
                     Ok(false) => ProviderCheckOutcome::Failed("The provider finished but did not return the expected answer. This model may not be available to this account."),
-                    Err(_) => ProviderCheckOutcome::Failed("LLMRelay could not read this historical check's output. Use Queue task in a project for a new coding session."),
+                    Err(_) => ProviderCheckOutcome::Failed("AgentPane could not read this historical check's output. Use Queue task in a project for a new coding session."),
                 }
             };
             if self
@@ -8222,8 +8218,10 @@ fn desktop_stop_finalization_failure_keeps_the_reservation_without_redelivery() 
 #[cfg(test)]
 #[test]
 fn production_does_not_retain_role_tokens() -> Result<()> {
-    let root =
-        std::env::temp_dir().join(format!("llmrelay-token-retention-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!(
+        "agentpane-token-retention-{}",
+        uuid::Uuid::new_v4()
+    ));
     let result = (|| -> Result<()> {
         let paths = InstancePaths::resolve(Some(root.clone()))?;
         paths.create()?;

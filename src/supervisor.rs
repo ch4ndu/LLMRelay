@@ -741,7 +741,7 @@ impl PairedCmuxProof {
             }
             current = process.ppid;
         }
-        bail!("Run llmrelay service pair-cmux from a terminal in the installed cmux app. Automatic routing still requires cmux endpoint access; manual llmrelay attach remains available.")
+        bail!("Run agentpane service pair-cmux from a terminal in the installed cmux app. Automatic routing still requires cmux endpoint access; manual agentpane attach remains available.")
     }
 
     pub(crate) fn verified_executable(&self, service_boot: &str) -> Option<std::path::PathBuf> {
@@ -2093,7 +2093,7 @@ impl Supervisor {
             let prompt = launch
                 .environment
                 .iter()
-                .find(|(k, _)| k == "LLMRELAY_AGY_PROMPT")
+                .find(|(k, _)| k == "AGENTPANE_AGY_PROMPT")
                 .ok_or_else(|| SpawnFailure::proven("Missing reserved AGY prompt"))?
                 .1
                 .clone();
@@ -4737,7 +4737,7 @@ impl Supervisor {
                 &peer.peer_start_marker,
             )
         {
-            bail!("role tools must be listed by the current managed LLMRelay helper")
+            bail!("role tools must be listed by the current managed AgentPane helper")
         }
         if let Some(turn) = handle
             .agy_turn
@@ -4799,7 +4799,7 @@ impl Supervisor {
         };
         self.validate_role_peer(session, generation, peer.clone())?;
         if process_executable_path(peer.pid())?.canonicalize()? != executable.canonicalize()? {
-            bail!("AGY role operations require the managed LLMRelay helper")
+            bail!("AGY role operations require the managed AgentPane helper")
         }
         peer.revalidate()?;
         let state = handle
@@ -4926,7 +4926,7 @@ impl Supervisor {
                 &peer.managed_root_start_marker,
             )
         {
-            bail!("Open /mcp in the current AGY terminal, close the panel and return keyboard control to LLMRelay before using role tools")
+            bail!("Open /mcp in the current AGY terminal, close the panel and return keyboard control to AgentPane before using role tools")
         }
         Ok(())
     }
@@ -6130,7 +6130,7 @@ mod tests {
     #[test]
     fn attention_process_snapshot_inventory_failure_writes_nothing() {
         let root = std::env::temp_dir().join(format!(
-            "llmrelay-attention-inventory-{}",
+            "agentpane-attention-inventory-{}",
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&root).unwrap();
@@ -6158,8 +6158,10 @@ mod tests {
 
     #[test]
     fn synthetic_compatibility_cannot_reach_spawn_side_effects() {
-        let root =
-            std::env::temp_dir().join(format!("llmrelay-synthetic-spawn-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!(
+            "agentpane-synthetic-spawn-{}",
+            uuid::Uuid::new_v4()
+        ));
         std::fs::create_dir_all(&root).unwrap();
         let store = Store::open(&root.join("state.sqlite3"))
             .unwrap()
@@ -6182,7 +6184,7 @@ mod tests {
     #[test]
     fn spawn_refuses_an_owner_other_than_the_reserved_row_before_any_effect() {
         let root =
-            std::env::temp_dir().join(format!("llmrelay-owner-spawn-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("agentpane-owner-spawn-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let store = Store::open(&root.join("state.sqlite3")).unwrap();
         reserve_fixture_provider_check(&store);
@@ -6243,8 +6245,10 @@ mod tests {
         use base64::Engine;
         use std::os::unix::fs::PermissionsExt;
 
-        let root =
-            std::env::temp_dir().join(format!("llmrelay-startup-capture-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!(
+            "agentpane-startup-capture-{}",
+            uuid::Uuid::new_v4()
+        ));
         std::fs::create_dir_all(&root).unwrap();
         let store = Store::open(&root.join("state.sqlite3")).unwrap();
         reserve_fixture_provider_check(&store);
@@ -6529,7 +6533,7 @@ exit 23
     #[test]
     fn contended_launch_anchor_cleanup_leaves_sibling_lookup_available() -> Result<()> {
         let root = std::env::temp_dir().join(format!(
-            "llmrelay-anchor-contention-{}",
+            "agentpane-anchor-contention-{}",
             uuid::Uuid::new_v4()
         ));
         let anchors = root.join(".launch-anchors");
@@ -6591,7 +6595,7 @@ exit 23
             let operator_first = operator_launch_state.is_some();
             let started = operator_launch_state == Some("started");
             let root = std::env::temp_dir().join(format!(
-                "llmrelay-failed-conversation-{}",
+                "agentpane-failed-conversation-{}",
                 uuid::Uuid::new_v4()
             ));
             let paths = crate::config::InstancePaths::resolve(Some(root.clone())).unwrap();
@@ -7135,7 +7139,7 @@ exit 23
             ("complete", "completed", true, false, true),
         ] {
             let root =
-                std::env::temp_dir().join(format!("llmrelay-transport-{}", uuid::Uuid::new_v4()));
+                std::env::temp_dir().join(format!("agentpane-transport-{}", uuid::Uuid::new_v4()));
             let paths = crate::config::InstancePaths::resolve(Some(root.clone())).unwrap();
             paths.create().unwrap();
             let store = Store::open(&paths.database).unwrap();
@@ -7603,7 +7607,7 @@ exec /bin/sleep 5
     #[test]
     fn control_peer_rejects_a_pid_when_its_captured_start_identity_differs() {
         let root =
-            std::env::temp_dir().join(format!("agenticjira-peer-g14-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("agentpane-peer-g14-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let store = Store::open(&root.join("state.sqlite3")).unwrap();
         let supervisor = Supervisor::new(store, root.join("transcripts"));
@@ -7666,7 +7670,7 @@ exec /bin/sleep 5
     #[test]
     fn agy_idle_requires_the_returned_live_helper_and_no_other_work() {
         let helper = RoleMcpHelper {
-            image: image("/package/llmrelay"),
+            image: image("/package/agentpane"),
             identity: NativeHelperIdentity {
                 pid: 30,
                 native_start_marker: "start".into(),
@@ -7737,7 +7741,7 @@ exec /bin/sleep 5
     #[test]
     fn codex_helper_image_falls_back_from_a_shim_to_the_observed_provider() {
         let root = std::env::temp_dir().join(format!(
-            "llmrelay-codex-helper-paths-{}",
+            "agentpane-codex-helper-paths-{}",
             uuid::Uuid::new_v4()
         ));
         let shim_root = root.join("cmux-cli-shims");
@@ -7833,7 +7837,7 @@ exec /bin/sleep 5
     #[test]
     fn retained_setup_signal_failure_enters_explicit_recovery() {
         let root = std::env::temp_dir().join(format!(
-            "agenticjira-retained-setup-signal-failure-{}",
+            "agentpane-retained-setup-signal-failure-{}",
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&root).unwrap();
@@ -7892,7 +7896,7 @@ exec /bin/sleep 5
     #[test]
     fn expired_attached_setup_stop_precedes_unrelated_inventory_failure() {
         let root = std::env::temp_dir().join(format!(
-            "agenticjira-retained-setup-inventory-failure-{}",
+            "agentpane-retained-setup-inventory-failure-{}",
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&root).unwrap();
@@ -8100,7 +8104,7 @@ exec /bin/sleep 5
     #[test]
     fn unknown_inventory_keeps_database_work_and_truthful_drain_without_process_actions() {
         let root = std::env::temp_dir().join(format!(
-            "agenticjira-unknown-inventory-{}",
+            "agentpane-unknown-inventory-{}",
             uuid::Uuid::new_v4()
         ));
         let paths = crate::config::InstancePaths::resolve(Some(root.clone())).unwrap();
@@ -8343,7 +8347,7 @@ exec /bin/sleep 5
             "concurrent_exit",
         ] {
             let root = std::env::temp_dir().join(format!(
-                "llmrelay-failure-stop-{mode}-{}",
+                "agentpane-failure-stop-{mode}-{}",
                 uuid::Uuid::new_v4()
             ));
             let paths = crate::config::InstancePaths::resolve(Some(root.clone())).unwrap();
@@ -9150,7 +9154,7 @@ exec /bin/sleep 5
     #[test]
     fn graceful_stop_deadline_stays_durable_across_an_explicit_safe_retry() {
         let root = std::env::temp_dir().join(format!(
-            "agenticjira-graceful-stop-deadline-{}",
+            "agentpane-graceful-stop-deadline-{}",
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&root).unwrap();
@@ -9940,7 +9944,7 @@ exec /bin/sleep 5
             "write_failure",
         ] {
             let root = std::env::temp_dir().join(format!(
-                "agenticjira-guidance-lease-cleanup-{}",
+                "agentpane-guidance-lease-cleanup-{}",
                 uuid::Uuid::new_v4()
             ));
             std::fs::create_dir_all(&root).unwrap();
@@ -10635,7 +10639,7 @@ exec /bin/sleep 5
     fn a_provider_hold_after_guidance_selection_refuses_its_input_lease_but_not_a_person() {
         use std::os::unix::process::CommandExt;
         let root = std::env::temp_dir().join(format!(
-            "agenticjira-guidance-provider-hold-{}",
+            "agentpane-guidance-provider-hold-{}",
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&root).unwrap();

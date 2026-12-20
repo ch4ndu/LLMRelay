@@ -2,7 +2,7 @@
 
 [Back to README](../README.md)
 
-Examples below use `llmrelay` on PATH. If you have not added it to PATH, substitute the full path to your packaged `bin/llmrelay`. Building a development executable is covered in [Building Taskdeck](BUILDING.md).
+Examples below use `agentpane` on PATH. You can also use the full path to `bin/agentpane` from the ZIP or `AgentPane.app/Contents/Helpers/agentpane` from the app. Building a development executable is covered in [Building AgentPane](BUILDING.md).
 
 ## Review a saved result
 
@@ -49,7 +49,7 @@ See [local inspection](PROJECT_SETUP.md#providers-local-inspection) for coverage
 
 | What you see | What to do first |
 | --- | --- |
-| Taskdeck cannot reach the service | Check the selected data folder, start the service and refresh. Update an older service once work is idle. |
+| AgentPane cannot reach the service | Check the selected data folder, start the matching AgentPane service and refresh. |
 | A task in To do has not started | Open its card. Check whether it is still a draft, automatic start is off, an earlier task holds the folder or a required check is missing. |
 | An agent requests permission for an action | Choose **Review permission** when offered or open **More → Sessions → Approvals**. Check the project, task, session and command before deciding. |
 | An agent asks for folder trust or terminal input | Open its session in **Watch**, choose **Take keyboard** and review the request. Choose **Return control** when finished. |
@@ -58,7 +58,7 @@ See [local inspection](PROJECT_SETUP.md#providers-local-inspection) for coverage
 | Work is waiting after restart | Open the task and use **Resume after restart** or the recovery action offered. |
 | An agent appears finished but the task is still active | Read the task's reason. Terminal text alone does not confirm completion. Use an explicit stop or recovery control only when appropriate to the displayed state. |
 
-Keep Taskdeck running and the task selected during preparation. For a provider
+Keep AgentPane running and the task selected during preparation. For a provider
 prompt, choose **Open session**, then **Open terminal in Watch**. If several
 sessions are waiting, use **More → Sessions** to match the project, role and
 folder. Choose **Take keyboard** only for the matching live session. If AGY
@@ -71,13 +71,13 @@ pairing is needed. **Stop preparing** prevents the next step and leaves the
 draft and any current session in place.
 
 After restarting the app, reopen the saved task. Check any unresolved request
-before asking to continue. Taskdeck rechecks eligibility and the saved results.
+before asking to continue. AgentPane rechecks eligibility and the saved results.
 The previous preparation’s consent does not carry over. Review any remaining
 paid checks and access requests. A changed folder, agent or CLI, conflicting
 results or missing evidence can require [a recovery step](PROJECT_SETUP.md#interruptions-during-preparation).
 
 Closing an output view does not stop an agent. Use task controls to pause or
-cancel. For a planned shutdown, use `llmrelay stop --drain` and wait for the
+cancel. For a planned shutdown, use `agentpane stop --drain` and wait for the
 service to confirm that processes have stopped.
 
 A **session** is one agent conversation. **Recorded output** is its saved text.
@@ -90,8 +90,8 @@ first task, use the [README walkthrough](../README.md#create-a-useful-first-task
 
 ## Background service and menu bar
 
-Open the packaged `Taskdeck.app` to manage one instance. New installations use
-`~/Library/Application Support/LLMRelay/Instances/Default`. To select another
+Open the packaged `AgentPane.app` to manage one instance. New installations use
+`~/Library/Application Support/AgentPane/Instances/Default`. To select another
 instance, launch the app executable with `--data-dir /absolute/path`. Verify
 the path before installing or starting the service.
 
@@ -129,8 +129,7 @@ Click the service status at the bottom of the sidebar or choose
 8,192 characters and the overview response to 8 MiB. Use the sidebar to open
 the full work area. Native service requests and responses are bounded at 1 MiB
 and 16 MiB respectively, including framing. If a view fails, refresh and check
-service status. Update an older service when work is idle.
-Drain work before replacing a running service.
+service status. Drain work before replacing a running AgentPane service.
 
 If the app shows **Unconfirmed request**, refresh and inspect the affected
 item before submitting more work. Where offered, check the conversation
@@ -166,15 +165,15 @@ Choose **Set up and start** on first use. Installation
 copies the executable into an owned per-user installation and does not launch
 agents. **Start service** checks the private connection folder, requests a
 launch and waits up to 20 seconds for a reply from the installed process.
-Taskdeck recreates a missing temporary connection folder at startup, including
+AgentPane recreates a missing temporary connection folder at startup, including
 when starting at login. It will refuse an unsafe folder or an unrelated file
 at a socket path.
 
-If you see **Service update needed**, finish active work first. Choose
+If you see **Service update needed** for an AgentPane service from a
+different build, finish active work first. Choose
 **Stop service** if the service is running or an earlier start
 request is still active. Choose **Update service**, then **Start service**.
-Your instance and task history stay in place. If you previously used start at
-login, enable it again after replacing the service.
+If you previously used start at login, enable it again after replacing the service.
 
 If the service exits before it is ready, expand **Startup error** and use
 **Show diagnostics folder**. Check the latest entries in `service-error.log`.
@@ -185,17 +184,16 @@ does not stop the process or reset the data folder.
 current work. **Stop service** records stopped intent before drain,
 so a deliberate Stop stays stopped at the next login until you explicitly Start
 again. Disabling login startup does not stop a currently running instance.
-Before stopping or quitting, Taskdeck checks for sessions and checks in progress.
+Before stopping or quitting, AgentPane checks for sessions and checks in progress.
 If work may be interrupted, review the warning before continuing. **Stop service**
 leaves the window open so you can restart it.
-**Quit Taskdeck** (⌘Q) drains active work on the selected instance and waits
+**Quit AgentPane** (⌘Q) drains active work on the selected instance and waits
 for the host to stop. This also applies to a host started from a terminal.
 If the stop cannot be confirmed, choose **Keep open** to check its status.
 **Quit app only** leaves the service state uncertain.
 
-If installation fails, check the error shown in the workspace. Installation
-accepts current and supported older databases without upgrading them. When a
-database is incompatible, use a compatible build to access its history or choose
+If installation fails, check the error shown in the workspace. For an
+incompatible AgentPane database, choose
 **Recovery steps → Start fresh…** when available and confirm **Create empty workspace**. The app displays both paths
 before creating a separate private folder. The old instance stays intact.
 The app and CLI remember the new default. Choose **Set up and start** in the
@@ -225,14 +223,14 @@ login command finishes; uninstall will not discard its ownership record.
 Equivalent terminal controls use the same explicit instance directory:
 
 ```sh
-llmrelay service --data-dir /absolute/path install
-llmrelay service --data-dir /absolute/path start
-llmrelay service --data-dir /absolute/path status
-llmrelay service --data-dir /absolute/path workspace
-llmrelay service --data-dir /absolute/path login enable
-llmrelay service --data-dir /absolute/path stop
-llmrelay service --data-dir /absolute/path login disable
-llmrelay service --data-dir /absolute/path uninstall
+agentpane service --data-dir /absolute/path install
+agentpane service --data-dir /absolute/path start
+agentpane service --data-dir /absolute/path status
+agentpane service --data-dir /absolute/path workspace
+agentpane service --data-dir /absolute/path login enable
+agentpane service --data-dir /absolute/path stop
+agentpane service --data-dir /absolute/path login disable
+agentpane service --data-dir /absolute/path uninstall
 ```
 
 These are individual operations, not an automatic setup script. Install/replace
@@ -255,7 +253,7 @@ directory and PATH entries for Homebrew, `/usr/local/bin`, `~/.local/bin` and
 system tools. It does not inherit shell startup files, caller tokens or proxy
 variables. Providers must be installed and authenticated normally for that account.
 The per-user installation lives under
-`~/Library/Application Support/LLMRelay/Services/`; logs stay in the selected
+`~/Library/Application Support/AgentPane/Services/`; logs stay in the selected
 instance's `logs` directory, available through **Show diagnostics folder**.
 
 Choose **Enable notifications…** to request macOS notification permission.
@@ -271,7 +269,7 @@ requests after restart. An uncertain delivery is suppressed; a confirmed failure
 gets at most one retry. Bounded history, missing status and truncated snapshots
 can establish another quiet baseline. This favors avoiding replay and historical
 notification floods; it does not promise exactly-once delivery or delivery of
-every episode. Taskdeck remains the complete attention surface.
+every episode. AgentPane remains the complete attention surface.
 
 ### Optional cmux pairing
 
@@ -279,7 +277,7 @@ Use **Watch** for the built-in terminal. For automatic output routing from
 a background host to cmux, run this command from your shell in cmux.
 
 ```sh
-llmrelay service --data-dir /absolute/path pair-cmux
+agentpane service --data-dir /absolute/path pair-cmux
 ```
 
 Pairing belongs to that live cmux generation and service incarnation. It survives
@@ -306,9 +304,9 @@ to repeat a provider launch or discard a reservation.
 
 The Approvals view keeps the original request for an unresolved action, including
 across closing and reopening the view. A refused retry retains that request until
-its original outcome is resolved. If saving or reading Taskdeck’s approval
+its original outcome is resolved. If saving or reading AgentPane’s approval
 record fails, the view sends no new action. If the service confirms success but
-Taskdeck cannot clear that record, the view reports the cleanup problem
+AgentPane cannot clear that record, the view reports the cleanup problem
 without treating the confirmed action as failed.
 
 Migration and setup-manager replacement can advance the version before final
@@ -325,7 +323,7 @@ The app uses the matching bundled CLI and private local sockets. It never opens 
 
 Open a card on the board to review its task, attempt and recovery options.
 Choose **More → Sessions → Approvals** for permission requests. When the
-destination changes or disappears, Taskdeck explains the failure and
+destination changes or disappears, AgentPane explains the failure and
 refreshes once. Opening an item never executes its action. A
 selected recovery record that resolves stays non-actionable instead of silently
 selecting another record. Open the task normally from the board, history or the
@@ -352,10 +350,10 @@ holds, verification permissions and final human acceptance still apply.
 
 You can enable native alerts in the menu. Opening an alert rechecks the exact task and its current state.
 
-The default macOS data directory on a clean installation is `~/Library/Application Support/LLMRelay/Instances/Default`. An explicit data directory must be absolute and must be reused for every command targeting that instance.
+The default macOS data directory on a clean installation is `~/Library/Application Support/AgentPane/Instances/Default`. An explicit data directory must be absolute and must be reused for every command targeting that instance.
 
 ```sh
-llmrelay serve --data-dir "$PWD/.local/my-agenticjira"
+agentpane serve --data-dir "$PWD/.local/my-agentpane"
 ```
 
 For optional cmux routing, run `serve` from a terminal inside cmux to enable automatic attachment creation and focus. The host must verify its process ancestry for the current service boot; a reachable socket or a copied cmux environment variable is not sufficient. An outside-cmux or inconclusive host keeps workflow control available and shows the manual attachment command instead.
@@ -367,39 +365,39 @@ Keep that terminal open while you use this foreground instance.
 In another terminal:
 
 ```sh
-llmrelay status --data-dir "$PWD/.local/my-agenticjira"
-llmrelay state --data-dir "$PWD/.local/my-agenticjira"
-llmrelay diagnostics --data-dir "$PWD/.local/my-agenticjira"
+agentpane status --data-dir "$PWD/.local/my-agentpane"
+agentpane state --data-dir "$PWD/.local/my-agentpane"
+agentpane diagnostics --data-dir "$PWD/.local/my-agentpane"
 ```
 
 `status` reports session counts by state and compact records for the 100 most recently created sessions. `session_summary.truncated` identifies a partial history; `coordinator.active`, active checks and process-inventory uncertainty are separate current-state observations. Launch configurations and full historical records are omitted from status so accumulated history cannot overflow its control-message limit. Use `capability inspect --session <id>` for one full record.
 
-Taskdeck stores human control authority separately from role credentials. Role processes cannot use same-user Unix access as human authority. Service hooks, human authentication, session state, and other repositories remain outside an implementer's write root.
+AgentPane stores human control authority separately from role credentials. Role processes cannot use same-user Unix access as human authority. Service hooks, human authentication, session state, and other repositories remain outside an implementer's write root.
 
 ## Attach from a terminal
 
 In **Watch**, choose **Return control** to release the keyboard. The
-**Ctrl-]** shortcut below applies to a manual `llmrelay attach` session.
+**Ctrl-]** shortcut below applies to a manual `agentpane attach` session.
 
-For optional cmux presentation, Taskdeck owns one cmux workspace per task in the current service boot and one active, mode-neutral terminal for each exact live role-session binding. **Open in cmux** creates a view-only terminal. **Show in cmux** focuses an existing one. It does not acquire, release, renew, resize, or take over a keyboard lease. **Take keyboard control** requests a revision-bound acquire on the same authenticated attachment connection; **Release keyboard control** or **Ctrl-]** returns that connection to view-only without stopping the provider. Keep the terminal hosting `serve` open: cmux presentation is separate from the service and does not install a background service.
+For optional cmux presentation, AgentPane owns one cmux workspace per task in the current service boot and one active, mode-neutral terminal for each exact live role-session binding. **Open in cmux** creates a view-only terminal. **Show in cmux** focuses an existing one. It does not acquire, release, renew, resize, or take over a keyboard lease. **Take keyboard control** requests a revision-bound acquire on the same authenticated attachment connection; **Release keyboard control** or **Ctrl-]** returns that connection to view-only without stopping the provider. Keep the terminal hosting `serve` open: cmux presentation is separate from the service and does not install a background service.
 
-If a bounded create, focus, health, or global-tree observation does not yield the exact validated identity required by the protocol, Taskdeck records the reservation as unknown and does not retry or reuse it. **Discard unknown reservation** is an authenticated human action available only while the exact provider binding is still live and no child attachment is live. It retires the durable reservation without addressing, closing, or selecting any possible cmux surface; opening again remains a separate explicit action. If the exact attachment client is live while the surface identity is unknown, Taskdeck reports `unknown_live` and keeps that authenticated output connection alive in a distinct Hold state. Hold preserves the durable control record but does not treat it as local authority: the client sends no renew, input, resize, acquire, release, or takeover request until a later exact sync resolves the presentation. Detach or any rejected late input operation clears the connection's in-memory secret and reconciles the durable state. A timeout, denial, malformed response, invalid UTF-8, oversized output, or error text never proves terminal loss.
+If a bounded create, focus, health, or global-tree observation does not yield the exact validated identity required by the protocol, AgentPane records the reservation as unknown and does not retry or reuse it. **Discard unknown reservation** is an authenticated human action available only while the exact provider binding is still live and no child attachment is live. It retires the durable reservation without addressing, closing, or selecting any possible cmux surface; opening again remains a separate explicit action. If the exact attachment client is live while the surface identity is unknown, AgentPane reports `unknown_live` and keeps that authenticated output connection alive in a distinct Hold state. Hold preserves the durable control record but does not treat it as local authority: the client sends no renew, input, resize, acquire, release, or takeover request until a later exact sync resolves the presentation. Detach or any rejected late input operation clears the connection's in-memory secret and reconciles the durable state. A timeout, denial, malformed response, invalid UTF-8, oversized output, or error text never proves terminal loss.
 
 Only a successful, schema-valid global `system.tree` inventory can prove that an owned workspace or surface disappeared. A validated loss never creates a replacement in the same operation while its exact attachment is live or its matching bounded human lease remains active. The loss first returns `Retire`; the connection clears its in-memory secret/lease and then detaches to record the exact binding ended. A positively observed expiry of that exact bounded lease is the only alternate retirement proof. Only after that durable retirement may a later explicit View reserve one fresh view-only terminal with retained output replayed for the exact transcript epoch. It does not restore a prior lease, focus or inject into the old pane, restart the provider, resume workflow work, or resume the native conversation. A live attachment that ends or fails while its pane still exists follows the same historical-pane rule: a later View creates a fresh view-only surface in the still-owned task workspace.
 
-To watch an existing live session manually, use the same instance data directory and the session ID shown by Taskdeck:
+To watch an existing live session manually, use the same instance data directory and the session ID shown by AgentPane:
 
 ```sh
-llmrelay attach --data-dir "$PWD/.local/my-agenticjira" --session <SESSION_ID> --view-only
+agentpane attach --data-dir "$PWD/.local/my-agentpane" --session <SESSION_ID> --view-only
 ```
 
-A `--view-only` attachment reads captured output without requesting or renewing an input lease. Omit that flag to request exclusive keyboard control. Its opening message says whether it owns input or is view-only. If another viewer owns input, use `--takeover` explicitly to transfer control; the former owner's lease no longer authorizes input. Only the input owner changes the provider's terminal dimensions. Use **Ctrl-]** to detach and return to your shell without stopping the provider. **Ctrl-C** is sent to the provider while you own input. This manual diagnostic path does not adopt, focus, close, or mutate a persistent Taskdeck pane.
+A `--view-only` attachment reads captured output without requesting or renewing an input lease. Omit that flag to request exclusive keyboard control. Its opening message says whether it owns input or is view-only. If another viewer owns input, use `--takeover` explicitly to transfer control; the former owner's lease no longer authorizes input. Only the input owner changes the provider's terminal dimensions. Use **Ctrl-]** to detach and return to your shell without stopping the provider. **Ctrl-C** is sent to the provider while you own input. This manual diagnostic path does not adopt, focus, close, or mutate a persistent AgentPane pane.
 
 Attaching does not launch another agent or resume an ended conversation. It stays bound to the exact session generation and transcript epoch; a service restart or replacement requires a new attachment after the appropriate recovery action. A control client renews its input lease while connected and releases it on normal detach. A connection that stops sending requests for 90 seconds is closed and its attachment ownership is released; normal output polling keeps a healthy attachment connected even when the agent is quiet. If ownership is lost, it becomes view-only and does not silently take control again. Output retained after a normal provider exit can drain to an already connected client, but a new live attachment requires a running session. A capture-gap message means older output was removed by bounded retention.
 
 ## Saved drafts
 
-Use **Finish later** to keep edits on this Mac. If Taskdeck cannot confirm a save, keep the form open and copy the text before leaving. Browser-only drafts from older releases remain in the original browser profile.
+Use **Finish later** to keep edits on this Mac. If AgentPane cannot confirm a save, keep the form open and copy the text before leaving.
 
 ## Restart and restore
 
@@ -410,22 +408,22 @@ Guidance that was being delivered when the service stopped is marked as uncertai
 Automatic resume is off by default. **More → Diagnostics → Restart → Turn on automatic resume** enables it across projects and service restarts. Eligible sessions can use provider quota. During a deliberate restart, stop with drain so the service records the exact running native bindings before it interrupts them:
 
 ```sh
-llmrelay stop --drain \
-  --data-dir "$PWD/.local/my-agenticjira"
-llmrelay serve \
-  --data-dir "$PWD/.local/my-agenticjira"
+agentpane stop --drain \
+  --data-dir "$PWD/.local/my-agentpane"
+agentpane serve \
+  --data-dir "$PWD/.local/my-agentpane"
 ```
 
 Use the task page to review recovery options or select the exact session from the terminal.
 
 ```sh
-llmrelay resume-work \
-  --data-dir "$PWD/.local/my-agenticjira" --session <SESSION_ID>
-llmrelay resume-work \
-  --data-dir "$PWD/.local/my-agenticjira" --eligible
+agentpane resume-work \
+  --data-dir "$PWD/.local/my-agentpane" --session <SESSION_ID>
+agentpane resume-work \
+  --data-dir "$PWD/.local/my-agentpane" --eligible
 ```
 
-Every selected-session response lists that session’s durable `resumed`, `queued_capacity`, `blocked`, or `failed` result and reason; the restoration list separately retains skipped candidates and their reasons. Submitting a request is not reported as a successful resume. Resume always uses the recorded provider’s exact native session, worktree, generation, candidate/review authorization, configuration, credentials, budgets, and normal capacity locks. A Claude executable changed by an external upgrade or another user-managed session legitimately fails the frozen executable check; Taskdeck does not pin, downgrade, or copy the old binary, so recovery requires a fresh accounted handoff. Paused, Needs input, Awaiting review, completed, cancelled, archived, isolated-validation, stale/replaced, missing-history, incompatible-policy, or process-uncertain sessions remain stopped. There is no fresh-session fallback labeled as restoration. Auto mode retries only a capacity wait; a real preflight or proven non-delivery failure remains visible for human recovery instead of spending another provider turn automatically.
+Every selected-session response lists that session’s durable `resumed`, `queued_capacity`, `blocked`, or `failed` result and reason; the restoration list separately retains skipped candidates and their reasons. Submitting a request is not reported as a successful resume. Resume always uses the recorded provider’s exact native session, worktree, generation, candidate/review authorization, configuration, credentials, budgets, and normal capacity locks. A Claude executable changed by an external upgrade or another user-managed session legitimately fails the frozen executable check; AgentPane does not pin, downgrade, or copy the old binary, so recovery requires a fresh accounted handoff. Paused, Needs input, Awaiting review, completed, cancelled, archived, isolated-validation, stale/replaced, missing-history, incompatible-policy, or process-uncertain sessions remain stopped. There is no fresh-session fallback labeled as restoration. Auto mode retries only a capacity wait; a real preflight or proven non-delivery failure remains visible for human recovery instead of spending another provider turn automatically.
 
 A host-restart resume includes a fixed notice identifying the host interruption
 and telling the agent to verify any in-flight command before repeating it. The
@@ -443,8 +441,8 @@ The optional legacy task import reads supported task Markdown records. It does n
 The command-line equivalent binds import to the preview hash and current project version:
 
 ```sh
-llmrelay import --data-dir <INSTANCE> preview --source <TASK.md>
-llmrelay import --data-dir <INSTANCE> apply --project <PROJECT_ID> \
+agentpane import --data-dir <INSTANCE> preview --source <TASK.md>
+agentpane import --data-dir <INSTANCE> apply --project <PROJECT_ID> \
   --operation-id <UUID> --expected-project-version <CURRENT_PROJECT_VERSION> \
   --source <TASK.md> --expected-source-hash <PREVIEW_SOURCE_HASH>
 ```
@@ -467,7 +465,7 @@ Compare it with the approved plan, then choose **Approve planned documentation
 update**. The preview is read-only; approval uses the exact displayed content
 hashes and task bindings, never the comparison. If the task, attempt or plan
 changes after preview, approval is refused until you review a fresh preview.
-Taskdeck never restores or discards the edit for you. Other recovery holds must
+AgentPane never restores or discards the edit for you. Other recovery holds must
 be resolved through their own actions.
 
 When an automatic instruction delivery failed because such a file still differs
@@ -477,7 +475,7 @@ path; Retry becomes available once the file is restored or the change is
 approved.
 
 The CLI route remains available. At a settled boundary, retrieve the current bindings with
-`llmrelay state --data-dir <INSTANCE> --task <TASK_ID>`, inspect the approved plan
+`agentpane state --data-dir <INSTANCE> --task <TASK_ID>`, inspect the approved plan
 and changed file, then submit the existing authenticated `apply` command:
 
 ```json
@@ -500,7 +498,7 @@ the implementation or its reviews. Ordinary recovery and review gates still appl
 ### Preview and bounded restoration
 
 Choose **More → Diagnostics → Restart → Preview restart**, or run
-`llmrelay restart-preview --data-dir <INSTANCE>` against the running service, to
+`agentpane restart-preview --data-dir <INSTANCE>` against the running service, to
 inspect recorded sessions before stopping work. Preview runs only when requested.
 It does not drain, signal, reconcile, reserve a launch, or change saved state.
 It distinguishes resumable, fresh-only, blocked, uncertain, awaiting-approval and
@@ -509,7 +507,7 @@ a preview never authorizes a resume. The CLI control channel has a 16 MiB
 response limit and returns an explicit error when a complete preview exceeds it.
 It does not silently truncate the result.
 
-For a task recovery, use `llmrelay state --data-dir <INSTANCE> --task <TASK_ID>`
+For a task recovery, use `agentpane state --data-dir <INSTANCE> --task <TASK_ID>`
 with the exact task ID. This authenticated, read-only command returns the current
 task version, attempt, approved plan and candidate hashes, active configuration
 revision, workspace policy hash and pinned files, and open recovery identifiers.
@@ -555,16 +553,16 @@ Output ownership is recorded before a check starts, so a service interruption
 or an early inspection failure cannot erase the need to verify stream closure.
 A proven failure to start the process clears that provisional output hold.
 If a check stops but its output remains open, the task stays in recovery. Keep
-Taskdeck running: it retains the output readers and checks them without waiting
+AgentPane running: it retains the output readers and checks them without waiting
 indefinitely. Once both streams close, it saves that evidence before releasing
 the readers. Recovery still verifies the recorded process generations and group;
-closed output alone does not prove those processes stopped. Restarting Taskdeck
+closed output alone does not prove those processes stopped. Restarting AgentPane
 before output closure loses those readers, so same-boot recovery cannot clear
 this particular hold using only absent recorded processes. A verified operating
 system restart can establish that the prior output writers are gone. Human
 annotations cannot replace either proof.
 
-If saving a check's completion fails, Taskdeck retains its pending recovery
+If saving a check's completion fails, AgentPane retains its pending recovery
 transition along with the output readers. Once storage is writable again, it
 records an actionable recovery hold and any observed output closure without
 rerunning the command or treating its unsaved result as a pass.
@@ -574,7 +572,7 @@ rerunning the command or treating its unsaved result as a pass.
 Request a safe drain with:
 
 ```sh
-llmrelay stop --drain --data-dir "$PWD/.local/my-agenticjira"
+agentpane stop --drain --data-dir "$PWD/.local/my-agentpane"
 ```
 
 The host lets accepted control requests finish their replies before exiting and
@@ -583,13 +581,13 @@ current process state; active or unknown processes still require reconciliation.
 If the connection fails before a reply arrives, the outcome remains uncertain:
 inspect the instance status before deciding whether another stop is needed.
 
-Drain disables new dispatch, interrupts owned PTY and configured-check processes, and waits until recorded processes are absent. Closing the window does not stop the host. Nondelivery requires evidence that the provider never started, such as an explicit pre-provider failure acknowledgement from the launch wrapper. Proven provider nondelivery keeps the request unspent, but uncertain wrapper cleanup still fences another launch until positive reconciliation. Once the provider starts, cleanup can prove that its processes stopped, but cannot prove that it never received the prompt; an uncertain delivery keeps its review round spent and its workflow authority fenced until recovery. Recovery records the process-group leader's generation separately from the provider child and observed descendants. After an unexpected restart, complete process inventory may prove those generations absent or positively identify an unrelated replacement group without signaling it. A changed stable operating-system boot UUID can prove prior-boot absence; restarting Taskdeck or migrating an older identity format cannot. Human recovery text is an annotation and cannot declare an unknown process quiescent.
+Drain disables new dispatch, interrupts owned PTY and configured-check processes, and waits until recorded processes are absent. Closing the window does not stop the host. Nondelivery requires evidence that the provider never started, such as an explicit pre-provider failure acknowledgement from the launch wrapper. Proven provider nondelivery keeps the request unspent, but uncertain wrapper cleanup still fences another launch until positive reconciliation. Once the provider starts, cleanup can prove that its processes stopped, but cannot prove that it never received the prompt; an uncertain delivery keeps its review round spent and its workflow authority fenced until recovery. Recovery records the process-group leader's generation separately from the provider child and observed descendants. After an unexpected restart, complete process inventory may prove those generations absent or positively identify an unrelated replacement group without signaling it. A changed stable operating-system boot UUID can prove prior-boot absence; restarting AgentPane or migrating an older identity format cannot. Human recovery text is an annotation and cannot declare an unknown process quiescent.
 
 Offline diagnostics and sanitized export use the same selected data directory:
 
 ```sh
-llmrelay logs --data-dir "$PWD/.local/my-agenticjira"
-llmrelay diagnostics export --data-dir "$PWD/.local/my-agenticjira" --output "$PWD/.local/agenticjira-export.zip"
+agentpane logs --data-dir "$PWD/.local/my-agentpane"
+agentpane diagnostics export --data-dir "$PWD/.local/my-agentpane" --output "$PWD/.local/agentpane-export.zip"
 ```
 
 Choose a ZIP destination separate from the instance database and its SQLite sidecars. An existing diagnostics ZIP can be replaced.
@@ -598,9 +596,16 @@ The export is a standards-compatible ZIP containing `manifest.json`, sanitized a
 
 Setup previews, runtime proof challenges, local workspace and service paths, and freeform failure details are omitted. Correlation IDs, states, timestamps, hashes, capability keys, and normalized failure categories remain available for debugging.
 
-## Existing installation compatibility
+## Choosing an AgentPane instance
 
-`llmrelay` is the primary executable and package name. Packages also include `bin/agenticjira` as a legacy executable alias. Both use the same instance selection. An explicit `--data-dir` takes precedence over a saved fresh instance. Without either, Taskdeck uses the existing `~/Library/Application Support/AgenticJira` folder if the new Default folder does not exist. This preserves path-bound installations, sockets, logs and recovery points. The repository itself also remains at `/Users/murali/Private/GitHub/AgenticJira`.
+This first beta uses its own data folder. It leaves earlier installations and
+their data alone. If AgentPane detects a database from an earlier product in
+the folder you selected, it stops. Choose a new folder with `--data-dir`.
+
+The app and CLI select the same instance. An explicit `--data-dir` takes
+precedence over the saved selection.
+Without either, both use `~/Library/Application Support/AgentPane/Instances/Default`.
+The database is `state/agentpane.sqlite3` inside the selected folder.
 
 ## Recovery actions and bounded waits
 
@@ -615,7 +620,7 @@ authorize a replacement or bypass an approval.
 | Agent asks a question or reports a blocker | Read the report shown in the task’s **Overview**. For TRIP, use **Send reply** when available or type in the interactive Manager terminal in Watch. A reply cannot approve work. Check the reply’s delivery state and choose **Retry** in Controls when offered and the issue is resolved. For a Single agent run, enter the answer beside **Resume agent** and use that action when offered. Existing candidate reports, review budgets and approval gates are preserved. |
 | Exact native resume rejected after runtime identity changes | Review the reason. **Start a fresh session** is available only if the same role profile and current authority still qualify. It consumes a fresh call; it is not native resume. |
 | Role, candidate, configuration, hook trust, native history or invocation provenance changed | Review the current role authority or prepare corrected verification. Old approval evidence cannot be reused as replacement authority. |
-| Resume or review authority already spent | New explicit authorization is required; Taskdeck cannot reset the allowance. Unknown permanent rejections remain terminal with their reason. |
+| Resume or review authority already spent | New explicit authorization is required; AgentPane cannot reset the allowance. Unknown permanent rejections remain terminal with their reason. |
 | Reviewer exited without a verdict | A known conversation offers **Resume the stopped session**. If no resumable conversation was established, the service measures the current profile and records recovery without starting another agent. The delivered review remains spent. |
 | Failed reviewer has used its authorized rounds, below the five-review limit | **Allow one more code review** or **Allow one more plan review** adds exactly one authorized round. It does not launch an agent; refresh and use **Start a fresh session** only when the exact recovery binding qualifies. |
 | Saved candidate needs code review after all five ordinary reviews were spent | The task explains **Code review limit reached**. Continue, Run next and Retry cannot add a sixth review. Leave the candidate held for inspection or use **Cancel**, which preserves recorded work and history. The dedicated final-repair recheck retains its separate receipt rules. |
@@ -720,7 +725,7 @@ reauthorization. When its delivery session has exited and the guidance is
 obsolete, abandon that exact message with an authenticated command:
 
 ```sh
-llmrelay apply --data-dir "$PWD/.local/my-agenticjira" --file abandon.json
+agentpane apply --data-dir "$PWD/.local/my-agentpane" --file abandon.json
 ```
 
 ```json
@@ -749,7 +754,7 @@ Repeating the same operation ID with identical input returns the stored result.
 A `skipped` restart candidate can never be restored, but until it reaches a
 terminal disposition it still counts as an open restart hold, for example in
 guidance reauthorization. When its session has exited, cancel that exact
-candidate with the same `llmrelay apply` route:
+candidate with the same `agentpane apply` route:
 
 ```json
 {"kind":"cancel_stale_restart_candidate","operation_id":"<new id>",
@@ -798,7 +803,7 @@ service rechecks the evidence at final dispatch before reserving provider work.
 An attempt left incomplete by a terminal review can continue in a new planning
 attempt. The review is either an ordinary code or final `needs_rework`, or the
 nonapproving verdict that closed a final-repair recheck. Request it explicitly
-with the same `llmrelay apply` route:
+with the same `agentpane apply` route:
 
 ```json
 {"kind":"replan_after_terminal_review","operation_id":"<new id>",
@@ -860,7 +865,7 @@ path with portable provenance changes the manifest hash. Existing project setup,
 attempt workspaces and retained sessions remain bound to their recorded identity;
 the new build does not silently rewrite those bindings.
 
-When Taskdeck reports stale project readiness, open the draft’s **Task
+When AgentPane reports stale project readiness, open the draft’s **Task
 settings** and choose **Prepare and queue**. Review the current team and
 the proposed checks. An attempt pinned to the previous workflow or
 workspace policy still needs a fresh attempt through task recovery.
@@ -873,8 +878,9 @@ reuse old qualification evidence to bypass these checks.
 
 ## Database restore points
 
-The database commands operate on the instance selected by `--data-dir` and never
-migrate it. Inspect, check and manual backup require current schema 55. Verify
+These recovery steps apply to AgentPane instances and their own restore points.
+The database commands inspect or maintain the instance selected by `--data-dir`
+without migrating it. Inspect, check and manual backup require current schema 55. Verify
 and restore accept schema 55 and the supported prior schemas 31–54, requiring the
 manifest version to match the actual SQLite version. Unknown versions are refused.
 
@@ -900,13 +906,13 @@ the sessions table so a session belongs to exactly one role generation or one
 provider check, keeping every existing session row and reference unchanged. Schema 40 adds task checkout mode and scoped authorization; existing tasks retain isolated-worktree mode. Schema 41 records provider failure holds observed in Codex history while preserving existing holds; schema 42 adds guidance revisions and human task comments. Schema 43 adds Single agent preset/profile purpose, discriminated recipe pins and durable review/admission records. It preserves old IDs, definition versions and command receipts, rebuilds the constrained tables transactionally and checks foreign keys before committing.
 
 ```sh
-llmrelay database --data-dir <ABSOLUTE_INSTANCE_PATH> inspect
-llmrelay database --data-dir <ABSOLUTE_INSTANCE_PATH> check
-llmrelay database --data-dir <ABSOLUTE_INSTANCE_PATH> backup
-llmrelay database --data-dir <ABSOLUTE_INSTANCE_PATH> verify <BACKUP_DIRECTORY>
-llmrelay database --data-dir <ABSOLUTE_INSTANCE_PATH> restore <BACKUP_DIRECTORY>
-llmrelay database --data-dir <ABSOLUTE_INSTANCE_PATH> settle-provider-validation --record-id <RECORD_ID>
-llmrelay database --data-dir <ABSOLUTE_INSTANCE_PATH> release-hold
+agentpane database --data-dir <ABSOLUTE_INSTANCE_PATH> inspect
+agentpane database --data-dir <ABSOLUTE_INSTANCE_PATH> check
+agentpane database --data-dir <ABSOLUTE_INSTANCE_PATH> backup
+agentpane database --data-dir <ABSOLUTE_INSTANCE_PATH> verify <BACKUP_DIRECTORY>
+agentpane database --data-dir <ABSOLUTE_INSTANCE_PATH> restore <BACKUP_DIRECTORY>
+agentpane database --data-dir <ABSOLUTE_INSTANCE_PATH> settle-provider-validation --record-id <RECORD_ID>
+agentpane database --data-dir <ABSOLUTE_INSTANCE_PATH> release-hold
 ```
 
 Inspection, integrity checks and sanitized export do not create or migrate a
@@ -956,7 +962,7 @@ ordinary retention limits.
 Scheduled backups are off by default. Enable them for a foreground service invocation:
 
 ```sh
-llmrelay serve --data-dir <ABSOLUTE_INSTANCE_PATH> --backup-every-hours 24
+agentpane serve --data-dir <ABSOLUTE_INSTANCE_PATH> --backup-every-hours 24
 ```
 
 `--backup-every-hours` accepts integer intervals from 1 through 720 hours.
@@ -1012,7 +1018,7 @@ bindings still match the journal. Changed evidence is a refusal, not permission
 to overwrite it. Later replacement phases are reconciled from the journal.
 
 A restored instance is held for reconciliation. Old credentials, reusable
-permission rules and automatic resume authority are invalidated. Taskdeck
+permission rules and automatic resume authority are invalidated. AgentPane
 may be available for inspection and safe recovery, but execution remains fenced.
 Restoring an older snapshot first installs its original schema and commits this
 hold. A later service start makes a new verified snapshot and attempts the
@@ -1026,7 +1032,7 @@ stop the host, and run `release-hold` offline. Restored provider-validation
 sessions (schema 39+) — both active sessions and exited sessions whose
 invocations are still unsettled — receive `database_restore_provider_validation`
 recovery records and are settled offline per record via
-`llmrelay database --data-dir <ABSOLUTE_INSTANCE_PATH> settle-provider-validation --record-id <RECORD_ID>`;
+`agentpane database --data-dir <ABSOLUTE_INSTANCE_PATH> settle-provider-validation --record-id <RECORD_ID>`;
 settlement verifies local process quiescence (or a verified post-launch reboot),
 marks only that session `exited` (`sessions.status='exited'`) and its
 invocation `failed` (`provider_validation_invocations.state='failed'`) without
@@ -1037,14 +1043,14 @@ Success on `release-hold` leaves projects and work paused: resuming normal work
 is a separate explicit action and requires current authority. Release does not
 restore old approvals or launch agents.
 
-Taskdeck shows one instance restore-hold explanation with exact recorded
+AgentPane shows one instance restore-hold explanation with exact recorded
 session, claim, check, freeze and recovery blockers, plus affected-task links.
 Current boot, displaced-process, journal and external-path checks remain marked
 unobserved until offline verification. Offline release uses the same recorded
 prerequisite enumeration and still performs its current environment checks.
 A status message cannot release the hold.
 
-If the displaced database was unreadable, Taskdeck cannot inventory all old
+If the displaced database was unreadable, AgentPane cannot inventory all old
 processes. It records a valid OS boot identity before replacement and requires a
 verified machine reboot after that point before release, in addition to the
 other prerequisites. A reboot performed before restore does not satisfy this
@@ -1071,7 +1077,7 @@ The bundled client negotiates the current generation and required features over 
 The human control socket requires a compatible Hello before any business request;
 attachment connections identify themselves separately from ordinary CLI clients.
 
-A protocol refusal occurs before business dispatch. Update Taskdeck or use
+A protocol refusal occurs before business dispatch. Update AgentPane or use
 a matching packaged CLI; do not automatically restart the service or replay a
 mutation. An old or closed control connection may prevent discovery entirely.
 That does not establish whether the server is old or merely unavailable. Ordinary
@@ -1162,7 +1168,7 @@ inventory is unknown.
 **All projects → Needs you** lists current waits. On the task, **Review permission** opens the exact request in Approvals. **Open waiting session** takes you to the agent that needs input. An independent task hold remains visible alongside an approval. A failed or uncertain approval response requests fresh state and is never automatically resent.
 
 For a generic native prompt, **Dismiss notice…** in the session hides the
-currently displayed notice throughout Taskdeck. This acknowledgement is shared
+currently displayed notice throughout AgentPane. This acknowledgement is shared
 across windows and survives reconnect and service restart. It does not answer
 the prompt, resolve a permission request, change readiness or grant permission.
 The session warns that the provider may still be waiting. You can still
@@ -1195,7 +1201,7 @@ known reset time. IDs and source bindings remain in Technical details.
 
 For a live failed invocation, choose **Stop failed session and pause task** when
 the service offers its exact binding. Wait for confirmed exit and process-group
-quiescence. Taskdeck then permits a separate **Release provider hold**
+quiescence. AgentPane then permits a separate **Release provider hold**
 request. Release sends no input. Use **Continue**, **Run next**, or an eligible
 existing resume action separately; queued or blocked receipts are not running
 claims. Pending or uncertain stop/release requests retain their original identity
@@ -1277,7 +1283,7 @@ replaying workflow actions. A lost transaction or failed rollback, savepoint
 release or commit remains a workflow failure.
 
 Candidate observations are private. Opening, resolving or changing a visible
-observation advances Taskdeck revision; unchanged sweep timestamps do not.
+observation advances AgentPane revision; unchanged sweep timestamps do not.
 Read-only process snapshots retain unknown ownership as unknown.
 
 The [workflow guide](WORKFLOWS.md) lists thresholds and recurrence rules. The
@@ -1292,7 +1298,7 @@ subject, not absence from a page or activity from another role.
 
 ## Completed setup and runtime probe sessions
 
-During preparation Taskdeck waits for the exact session to finish its
+During preparation AgentPane waits for the exact session to finish its
 approved work. It checks the native stop and process inventory before
 closing the invocation. An input lease, pending permission, uncertain
 delivery or recovery can hold this step. Inspect the session, answer any
@@ -1301,7 +1307,7 @@ if the session has stopped but its status remains unresolved.
 
 The first retained runtime turn exits without a report. After confirmed
 exit, the app can use its approved follow-up to collect the report from
-the same conversation. The Final Verifier starts fresh. Taskdeck records
+the same conversation. The Final Verifier starts fresh. AgentPane records
 a passing result only when the fixture, settings, attempts, commands,
 invocation and accepted report match. Closing a session cannot turn failure
 into success. A rejected report stays in the history of that invocation.
@@ -1314,7 +1320,7 @@ a rejected report cannot authorize another paid call.
 
 In project settings, enable **Remind agents to submit reports**, then choose **Save report reminders**. The setting is off by default and applies to eligible current and future sessions. Additional prompts may use provider quota. Each role generation can spend at most two reservations across its lifetime; cancellation, restart, resume and toggling the setting do not refund them. A replacement generation has its own allowance.
 
-The existing guidance display records the reservation count and delivery state. Queued or typed text is not proof of submission; matching native prompt evidence establishes submission, and explicit acknowledgement is separate. Worker reminders do not require a manager acknowledgement. If delivery is uncertain, inspect the agent output before deciding what to do next; Taskdeck does not resend the reminder or Enter automatically.
+The existing guidance display records the reservation count and delivery state. Queued or typed text is not proof of submission; matching native prompt evidence establishes submission, and explicit acknowledgement is separate. Worker reminders do not require a manager acknowledgement. If delivery is uncertain, inspect the agent output before deciding what to do next; AgentPane does not resend the reminder or Enter automatically.
 
 Disabling and saving prevents future writes, including Enter if it has not been written yet. Text already pasted cannot be retracted. Pauses, permission requests, recovery holds and manual input ownership continue to take precedence. Missing trustworthy safe-stop evidence leaves the session ineligible: reminders do not resolve the provider-dependent automatic-readiness limitation.
 
@@ -1522,7 +1528,7 @@ For manual publication, inspect the exact session output and
 review the recorded observations before publishing matching evidence through the
 contract-specific proof operation. Functional-v2 uses the typed functional proof
 path; inspect current `capability record-proof --help` for its file input. Legacy
-denial payloads cannot substitute for functional observations. Taskdeck does not infer proof from consent or completion.
+denial payloads cannot substitute for functional observations. AgentPane does not infer proof from consent or completion.
 Timeout/cancellation requests a stop and retains uncertainty until exit is
 established; neither authorizes a replacement. Do not overwrite files or reset
 the checkout to recover verification. Corrected scope or profile settings need
@@ -1549,7 +1555,7 @@ checks; functional qualification does not release them.
 
 Structured conversations are available through the project-scoped Conversations page. Execution remains closed while the compiled manifest is unqualified. The experimental `qualified_split_evidence_v1` label distinguishes real-model lifecycle evidence from standalone enforcement diagnostics; it does not claim an observed denied model-tool call. Release qualification does not replace per-project probing and activation. Active conversations share repository and global work capacity with tasks, and their processes count toward session limits. Reserved, stopping and uncertain ownership continue to hold capacity.
 
-Taskdeck’s Interrupt turn targets the exact session generation and active turn. It waits for both the native acknowledgement and correlated terminal outcome, keeping the process and capacity reservation for a follow-up. The legacy process-stop operation remains separate. Disconnect idle session records one stop request for the exact owned idle process; only verified descendant quiescence releases capacity. Intentional transport closure alone is not proof of exit. Restored pending controls require reconciliation and never automatically resend a signal. Genuine uncertain model input remains held.
+AgentPane’s Interrupt turn targets the exact session generation and active turn. It waits for both the native acknowledgement and correlated terminal outcome, keeping the process and capacity reservation for a follow-up. The legacy process-stop operation remains separate. Disconnect idle session records one stop request for the exact owned idle process; only verified descendant quiescence releases capacity. Intentional transport closure alone is not proof of exit. Restored pending controls require reconciliation and never automatically resend a signal. Genuine uncertain model input remains held.
 
 Ordinary same-instance recovery may resume an exact native thread only after validating its binding, admission, native history and prior process quiescence. Uncertain delivery remains blocked rather than replayed. The bounded qualification fixture covers forced loss of an idle owned process followed by same-instance application reconstruction and resume; that evidence must not be described as an OS reboot or active-turn process-loss qualification.
 
@@ -1559,11 +1565,11 @@ Startup failures after process creation retain cleanup ownership and attempt exa
 
 A recorded terminal turn remains authoritative if a steering acknowledgement arrives late. The acknowledgement settles against the exact generation, thread and turn without reactivating the completed turn; duplicate terminal notifications do not create another completion.
 
-Taskdeck saves each conversation mutation’s exact request and operation identity before delivery, scoped to the data root and project. Reload reads the saved receipt without resending. Missing receipts and uncertain delivery keep sending blocked; a definitive persisted refusal or confirmed result can release the exact saved request. Unreadable and legacy session-scoped journals stay visible for inspection. Do not clear local draft storage to resolve an uncertain request.
+AgentPane saves each conversation mutation’s exact request and operation identity before delivery, scoped to the data root and project. Reload reads the saved receipt without resending. Missing receipts and uncertain delivery keep sending blocked; a definitive persisted refusal or confirmed result can release the exact saved request. Unreadable and legacy session-scoped journals stay visible for inspection. Do not clear local draft storage to resolve an uncertain request.
 
 Promoted tasks retain immutable conversation source bundles in the state database and backups. Task edits and later conversation activity cannot rewrite them. A source-linked draft cannot be deleted; archive it when available. Restoring a backup preserves these reference bundles but never restores authority to resume a native conversation.
 
-After reconciliation proves the exact uncertain conversation is history-only and its process has exited, **Retain uncertainty and allow separate work** preserves the full original request for inspection and releases only its active request slot. This explicit action does not resolve delivery, resend input, or enable the old conversation. A separate new conversation requires a new deliberate Start. Taskdeck checks fresh service evidence and retains the archived request before removing the active slot; storage failure keeps sending blocked. Serialized request limits are checked before publication, and receipt envelopes allow bounded recovery of earlier size-validation refusals. Proven wrapper-spawn nondelivery has an explicit refusal receipt; other failures remain uncertain.
+After reconciliation proves the exact uncertain conversation is history-only and its process has exited, **Retain uncertainty and allow separate work** preserves the full original request for inspection and releases only its active request slot. This explicit action does not resolve delivery, resend input, or enable the old conversation. A separate new conversation requires a new deliberate Start. AgentPane checks fresh service evidence and retains the archived request before removing the active slot; storage failure keeps sending blocked. Serialized request limits are checked before publication, and receipt envelopes allow bounded recovery of earlier size-validation refusals. Proven wrapper-spawn nondelivery has an explicit refusal receipt; other failures remain uncertain.
 
 ## Workflow and provider comparisons
 

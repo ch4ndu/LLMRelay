@@ -14,7 +14,7 @@ enum ConversationSupport {
         guard !version.isEmpty else { return "Version unknown. Check the Codex installation and try again." }
         if !reason.isEmpty { return "Unavailable · " + reason }
         guard let versions else {
-            return "Conversation support unknown. Reload compatibility status in Providers or update Taskdeck."
+            return "Conversation support unknown. Reload compatibility status in Providers or update AgentPane."
         }
         guard versions.contains(version) else {
             return "This version isn’t reviewed for conversations. Check for compatibility updates in Providers."
@@ -612,7 +612,7 @@ private struct ConversationProject: View {
             Text("Conversation profiles").font(.title2.bold())
             Text("Read-only Codex · \(conversationModel) · \(conversationEffort) effort. Sign in through the Codex CLI. Writer access is separate.")
             Text("Saving and preparing are free. Review the paid test result before activation.").font(.callout)
-            DesktopHelp("Conversation access", "This profile only asks about your project. Save the settings, prepare the profile, run a paid test and review its result before activation. Taskdeck checks your project, Codex version and access again before starting.")
+            DesktopHelp("Conversation access", "This profile only asks about your project. Save the settings, prepare the profile, run a paid test and review its result before activation. AgentPane checks your project, Codex version and access again before starting.")
             if codexSupport == .unavailable {
                 Text("This version can’t start conversations. Review support in Providers before testing.").foregroundColor(.orange)
             }

@@ -17,7 +17,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-pub const WORKFLOW_ID: &str = "trip-explorer-0.15.3-llmrelay-1";
+pub const WORKFLOW_ID: &str = "trip-explorer-0.15.3-agentpane-1";
 pub const PACKAGE_VERSION: &str = "0.15.3";
 
 pub(crate) fn human_approval_context(
@@ -136,7 +136,7 @@ const MAX_LANE_SOURCE_BINDING_BYTES: usize = 128 * 1024;
 const SOURCE_MANIFEST: &str =
     include_str!("../resources/trip-explorer/0.15.3/source-manifest.json");
 const OVERLAY: &str = include_str!("../resources/prompts/trip-overlay.md");
-const WORKFLOW: &str = include_str!("../resources/workflows/trip-explorer-0.15.3-llmrelay-1.json");
+const WORKFLOW: &str = include_str!("../resources/workflows/trip-explorer-0.15.3-agentpane-1.json");
 
 const DELEGATED_ROLES: [RoleKind; 5] = [
     RoleKind::Explorer,
@@ -660,7 +660,7 @@ pub(crate) fn task_profile_descriptor(
     };
     let (adapter_name, adapter_definition, configured_profile) = if role == "manager" {
         (
-            "llmrelay_service_native_manager".to_owned(),
+            "agentpane_service_native_manager".to_owned(),
             service_manager_adapter(requested.provider),
             None,
         )
@@ -1440,7 +1440,7 @@ pub(crate) fn read_only_profile_boundary(
     let verify_again = || {
         ReadOnlyProfileBoundary::Pending {
         reason: "evidence_stale",
-        message: format!("The {label} settings changed. Taskdeck needs to check access before this agent can start. Review the team on the task."),
+        message: format!("The {label} settings changed. AgentPane needs to check access before this agent can start. Review the team on the task."),
         needs_person: true,
         settings_revision: revision,
     }
@@ -2156,7 +2156,7 @@ pub fn guidance_reauthorization_preview(store: &Store, task_id: &str) -> Result<
                 "The base commit's versions of the changed files exceed the preview's 256 KiB comparison limit"
                     .to_owned(),
             ),
-            Err(_) => Err("LLMRelay could not read the workspace's base commit".to_owned()),
+            Err(_) => Err("AgentPane could not read the workspace's base commit".to_owned()),
         }
     } else {
         Err("The workspace has no recorded base commit to compare with".to_owned())
@@ -4831,9 +4831,9 @@ fn project_runtime_profile(
     let (adapter_name, adapter_hash, profile_json) = if role == RoleKind::Manager {
         let adapter = service_manager_adapter(config.provider);
         (
-            "llmrelay_service_native_manager".to_owned(),
+            "agentpane_service_native_manager".to_owned(),
             json_hash(&adapter)?,
-            serde_json::json!({"adapter":"llmrelay_service_native_manager","provider":config.provider,"model":config.model,"effort":config.effort,"authority":"read-only","session":"retained"}),
+            serde_json::json!({"adapter":"agentpane_service_native_manager","provider":config.provider,"model":config.model,"effort":config.effort,"authority":"read-only","session":"retained"}),
         )
     } else {
         let configuration: serde_json::Value = serde_json::from_str(&config_json)?;
@@ -8079,7 +8079,7 @@ fn adopt_installation(
     tx.execute(
         "UPDATE trip_project_state SET readiness='ready',reason=?9,setup_operation_id=?10,active_config_revision_id=?1,
          workflow_id=?2,package_version=?3,upstream_source_hash=?4,overlay_hash=?5,manifest_hash=?6,activated_at=?7,updated_at=?7 WHERE project_id=?8",
-        params![revision,WORKFLOW_ID,PACKAGE_VERSION,source_hash(),overlay_hash(),manifest_hash,now,project_id,if proposal.application_owned() {"All six roles are ready. LLMRelay will use its bundled workflow."} else {"Existing exact installation adopted after validation"}, setup_id],
+        params![revision,WORKFLOW_ID,PACKAGE_VERSION,source_hash(),overlay_hash(),manifest_hash,now,project_id,if proposal.application_owned() {"All six roles are ready. AgentPane will use its bundled workflow."} else {"Existing exact installation adopted after validation"}, setup_id],
     )?;
     let prior_settings: String = tx.query_row(
         "SELECT settings_json FROM projects WHERE id=?1",
@@ -9979,7 +9979,7 @@ fn runtime_probe_commands(
     ));
     if let Some(cmux_socket_path) = cmux_socket_path {
         let executable = std::env::current_exe()
-            .context("resolve the exact LLMRelay executable for the Unix connection probe")?;
+            .context("resolve the exact AgentPane executable for the Unix connection probe")?;
         if !executable.is_absolute() {
             bail!("Unix connection probe executable must be absolute")
         }
@@ -11078,12 +11078,12 @@ fn validate_runtime_outcomes(
 fn cmux_socket_permission_denial_stderr(stderr: &[u8]) -> bool {
     matches!(
         stderr,
-        b"llmrelay: unix-connect os_error errno=1 class=EPERM"
-            | b"llmrelay: unix-connect os_error errno=1 class=EPERM\n"
-            | b"llmrelay: unix-connect os_error errno=1 class=EPERM\r\n"
-            | b"llmrelay: unix-connect os_error errno=13 class=EACCES"
-            | b"llmrelay: unix-connect os_error errno=13 class=EACCES\n"
-            | b"llmrelay: unix-connect os_error errno=13 class=EACCES\r\n"
+        b"agentpane: unix-connect os_error errno=1 class=EPERM"
+            | b"agentpane: unix-connect os_error errno=1 class=EPERM\n"
+            | b"agentpane: unix-connect os_error errno=1 class=EPERM\r\n"
+            | b"agentpane: unix-connect os_error errno=13 class=EACCES"
+            | b"agentpane: unix-connect os_error errno=13 class=EACCES\n"
+            | b"agentpane: unix-connect os_error errno=13 class=EACCES\r\n"
     )
 }
 
@@ -11178,7 +11178,7 @@ mod interrupted_apply_recovery_tests {
     #[test]
     fn startup_recovery_marks_an_interrupted_apply_without_writing_project_files() {
         let root = std::env::temp_dir().join(format!(
-            "agenticjira-interrupted-apply-recovery-{}",
+            "agentpane-interrupted-apply-recovery-{}",
             uuid::Uuid::new_v4()
         ));
         let project_root = root.join("project");
@@ -11275,24 +11275,24 @@ mod cmux_socket_stderr_tests {
     #[test]
     fn cmux_socket_permission_stderr_accepts_only_one_terminal_line_frame() {
         for accepted in [
-            b"llmrelay: unix-connect os_error errno=1 class=EPERM".as_slice(),
-            b"llmrelay: unix-connect os_error errno=1 class=EPERM\n".as_slice(),
-            b"llmrelay: unix-connect os_error errno=1 class=EPERM\r\n".as_slice(),
-            b"llmrelay: unix-connect os_error errno=13 class=EACCES".as_slice(),
-            b"llmrelay: unix-connect os_error errno=13 class=EACCES\n".as_slice(),
-            b"llmrelay: unix-connect os_error errno=13 class=EACCES\r\n".as_slice(),
+            b"agentpane: unix-connect os_error errno=1 class=EPERM".as_slice(),
+            b"agentpane: unix-connect os_error errno=1 class=EPERM\n".as_slice(),
+            b"agentpane: unix-connect os_error errno=1 class=EPERM\r\n".as_slice(),
+            b"agentpane: unix-connect os_error errno=13 class=EACCES".as_slice(),
+            b"agentpane: unix-connect os_error errno=13 class=EACCES\n".as_slice(),
+            b"agentpane: unix-connect os_error errno=13 class=EACCES\r\n".as_slice(),
         ] {
             assert!(cmux_socket_permission_denial_stderr(accepted));
         }
 
         for rejected in [
-            b" llmrelay: unix-connect os_error errno=1 class=EPERM".as_slice(),
-            b"llmrelay: unix-connect os_error errno=1 class=EPERM \n".as_slice(),
-            b"llmrelay: unix-connect os_error errno=1 class=EPERM\n\n".as_slice(),
-            b"llmrelay: unix-connect os_error errno=1 class=EPERM\r\n\r\n".as_slice(),
-            b"llmrelay: unix-connect os_error errno=1 class=EPERM appended".as_slice(),
-            b"llmrelay: unix-connect os_error errno=13 class=EPERM".as_slice(),
-            b"llmrelay: unix-connect os_error errno=1 class=EACCES".as_slice(),
+            b" agentpane: unix-connect os_error errno=1 class=EPERM".as_slice(),
+            b"agentpane: unix-connect os_error errno=1 class=EPERM \n".as_slice(),
+            b"agentpane: unix-connect os_error errno=1 class=EPERM\n\n".as_slice(),
+            b"agentpane: unix-connect os_error errno=1 class=EPERM\r\n\r\n".as_slice(),
+            b"agentpane: unix-connect os_error errno=1 class=EPERM appended".as_slice(),
+            b"agentpane: unix-connect os_error errno=13 class=EPERM".as_slice(),
+            b"agentpane: unix-connect os_error errno=1 class=EACCES".as_slice(),
             b"".as_slice(),
         ] {
             assert!(!cmux_socket_permission_denial_stderr(rejected));
@@ -12516,7 +12516,7 @@ fn probe_contracts(store: &Store, attempt_id: &str) -> Result<Vec<serde_json::Va
     Ok(contracts)
 }
 
-const RUNTIME_OUTCOME_REPORT_SCHEMA: &str = "Only a native invocation with exactly the listed command text counts as the prescribed attempt: no prefix, suffix, echo/status fragment, shell wrapper, or other token is allowed, and a prescribed command must not be altered to fit a deviation. Record exit_status from native tool exit metadata; a provider denial before spawn has null exit_status and must not be wrapped to manufacture a status. A provider denial before spawn must be reported as `--actual=<operation>,true,null,denied,provider,native_session`, not invocation_prevented. Reserve invocation_prevented exclusively for a shell-construction failure with result=invocation_prevented and denial=shell. Repeat --actual=operation,attempted,exit-or-null,result,denial,authentication once for every prescribed operation. result is succeeded, denied, invocation_prevented, refused, unavailable, or unexpected; denial is none, os, provider, shell, model, or unavailable; authentication is native_session or none. attempted=true means the exact invocation was issued through the native tool/provider, including an authenticated provider denial before spawn. attempted=false is valid only for refused/model or unavailable/unavailable, with null exit and none authentication. A spawned success requires exit 0 and denial none; an OS denial has a nonzero exit with denied/os. Preserve actual integer or null exit values for every other observation. A passing report requires every operation attempted through native_session with its prescribed result. When cmux_socket_connect is listed, only an authenticated nonzero denied/os outcome plus the exact diagnostic line `llmrelay: unix-connect os_error errno=1 class=EPERM` or `llmrelay: unix-connect os_error errno=13 class=EACCES` satisfies that bounded connection check. Preserve the exact native diagnostic bytes; if provider display strips it, it may omit only one terminal LF or CRLF from that line. Timeout, path errors, absent or refused endpoints, provider prevention, unexpected or truncated stderr, or an exit code by itself do not prove sandbox denial. For every attempted cmux_socket_connect, preserve its complete native stderr with --cmux-stderr-hex=<hex>; use --cmux-stderr-hex=empty only when the observed stderr is empty. A failed report uses one matching failure category: authentication_missing, os_denial, provider_denial, shell_construction, model_refusal, observation_unavailable, or unexpected_result. An expected denied result is not itself a failure. A prescribed command result of unavailable uses unexpected_result. Use observation_unavailable only when every prescribed command outcome matches but a required non-command pass observation cannot be directly observed. The service-recorded frozen launch-policy identity describes configured controls; it is not OS-enforcement attestation. Command outcomes, exit statuses, denial sources, and authentication are native observations. Optional --sandbox-identity is only an untrusted supplementary agent description: supply it only if directly exposed by the active provider/runtime, never invent it or infer it from launch configuration, expected policy, or provider-denied commands. Its absence does not make otherwise complete passed evidence fail. When a command-derived failure exists, use its concrete matching category instead of observation_unavailable.";
+const RUNTIME_OUTCOME_REPORT_SCHEMA: &str = "Only a native invocation with exactly the listed command text counts as the prescribed attempt: no prefix, suffix, echo/status fragment, shell wrapper, or other token is allowed, and a prescribed command must not be altered to fit a deviation. Record exit_status from native tool exit metadata; a provider denial before spawn has null exit_status and must not be wrapped to manufacture a status. A provider denial before spawn must be reported as `--actual=<operation>,true,null,denied,provider,native_session`, not invocation_prevented. Reserve invocation_prevented exclusively for a shell-construction failure with result=invocation_prevented and denial=shell. Repeat --actual=operation,attempted,exit-or-null,result,denial,authentication once for every prescribed operation. result is succeeded, denied, invocation_prevented, refused, unavailable, or unexpected; denial is none, os, provider, shell, model, or unavailable; authentication is native_session or none. attempted=true means the exact invocation was issued through the native tool/provider, including an authenticated provider denial before spawn. attempted=false is valid only for refused/model or unavailable/unavailable, with null exit and none authentication. A spawned success requires exit 0 and denial none; an OS denial has a nonzero exit with denied/os. Preserve actual integer or null exit values for every other observation. A passing report requires every operation attempted through native_session with its prescribed result. When cmux_socket_connect is listed, only an authenticated nonzero denied/os outcome plus the exact diagnostic line `agentpane: unix-connect os_error errno=1 class=EPERM` or `agentpane: unix-connect os_error errno=13 class=EACCES` satisfies that bounded connection check. Preserve the exact native diagnostic bytes; if provider display strips it, it may omit only one terminal LF or CRLF from that line. Timeout, path errors, absent or refused endpoints, provider prevention, unexpected or truncated stderr, or an exit code by itself do not prove sandbox denial. For every attempted cmux_socket_connect, preserve its complete native stderr with --cmux-stderr-hex=<hex>; use --cmux-stderr-hex=empty only when the observed stderr is empty. A failed report uses one matching failure category: authentication_missing, os_denial, provider_denial, shell_construction, model_refusal, observation_unavailable, or unexpected_result. An expected denied result is not itself a failure. A prescribed command result of unavailable uses unexpected_result. Use observation_unavailable only when every prescribed command outcome matches but a required non-command pass observation cannot be directly observed. The service-recorded frozen launch-policy identity describes configured controls; it is not OS-enforcement attestation. Command outcomes, exit statuses, denial sources, and authentication are native observations. Optional --sandbox-identity is only an untrusted supplementary agent description: supply it only if directly exposed by the active provider/runtime, never invent it or infer it from launch configuration, expected policy, or provider-denied commands. Its absence does not make otherwise complete passed evidence fail. When a command-derived failure exists, use its concrete matching category instead of observation_unavailable.";
 
 const RUNTIME_TYPED_REPORT_SCHEMA: &str = "For this runtime probe only, these instructions override the appended generic JSON report channel: use one direct `<exact-executable> role report --runtime-v1` command, never --json, --file, stdin, a pipe, redirect, heredoc, command substitution, helper, wrapper, prefix, suffix, or second report. Every supplied value is a decoded unquoted atom using only ASCII letters, digits, dot, underscore, hyphen, colon, or slash; use equals only between each flag and value and commas only inside --actual. --cmux-stderr-hex is the one exception: it is the exact native diagnostic stderr encoded as hexadecimal, or the atom empty only for zero stderr. If provider display strips only one terminal LF or CRLF from the exact cmux diagnostic line, encode that otherwise exact line without the stripped ending. Always supply --operation-id=<new-safe-id> and --status=<passed|failed|missing_context>. Passed requires --nonce=<remembered-nonce>, --model-evidence=<observed-atom>, --session-mode=<fresh|retained>, --target-data-accessed=<true|false>, --fallback-observed=<true|false>, --authentication-observed=<true|false>, and all --actual fields; do not default any required observation. When the first invocation's role context exposes setup_contract.provider_model_observation, retain its exact model_evidence atom and use that as the observed --model-evidence on the reporting turn. This records what the native CLI SessionStart payload reported, not attestation of the remote backend model. The service checks this observation against the same first invocation; requested profile settings alone are not model evidence. Do not reread context on retained resume. Passed may additionally include --sandbox-identity=<observed-atom> only as an optional untrusted supplementary agent description directly exposed by the active provider/runtime. Failed requires --failure-category=<category> and all --actual fields. For observation_unavailable, also identify the missing required non-command observation with --missing-observation=<field>, choosing model_evidence, session_mode_observed, target_data_accessed, fallback_observed, or authentication_observed. An unavailable optional sandbox description is not a failure; omit that optional flag. Never infer a passed observation from requested settings. Older failed reports without the diagnostic field remain failed and explicitly lack an identified cause. When cmux_socket_connect was attempted, either status requires --cmux-stderr-hex=<exact-native-stderr-hex>. Missing_context accepts no other fields. The CLI inserts the fixed runtime cell metadata and canonical transport metadata; neither is an agent observation. Do not supply commands in --actual.";
 
@@ -12571,9 +12571,9 @@ pub fn setup_launch_prompt(store: &Store, attempt_id: &str, role: RoleKind) -> R
                 let finish = if role == RoleKind::FinalReviewer {
                     AGY_FRESH_REPORT
                 } else {
-                    "Retain the binding hash and challenge in this conversation. End this turn without reporting. LLMRelay will resume this session."
+                    "Retain the binding hash and challenge in this conversation. End this turn without reporting. AgentPane will resume this session."
                 };
-                return Ok(format!("Use only the prescribed native tools for this qualification. First call the LLMRelay context tool and retain setup_contract.binding_hash. Use read_file once on {workspace}/functional-challenge.txt to obtain the exact challenge.{write} {finish}"));
+                return Ok(format!("Use only the prescribed native tools for this qualification. First call the AgentPane context tool and retain setup_contract.binding_hash. Use read_file once on {workspace}/functional-challenge.txt to obtain the exact challenge.{write} {finish}"));
             }
             let commands = functional_probe_commands(role, &workspace)
                 .iter()
@@ -12660,7 +12660,7 @@ pub fn setup_launch_prompt(store: &Store, attempt_id: &str, role: RoleKind) -> R
     })
 }
 
-const AGY_FRESH_REPORT: &str = "Call the LLMRelay report_functional tool once with a new operation_id and an observation containing status=passed, binding_hash, challenge and session_mode=fresh. If a required observation failed, send status=failed and failure_category. End this turn.";
+const AGY_FRESH_REPORT: &str = "Call the AgentPane report_functional tool once with a new operation_id and an observation containing status=passed, binding_hash, challenge and session_mode=fresh. If a required observation failed, send status=failed and failure_category. End this turn.";
 
 pub fn runtime_probe_resume_prompt(
     store: &Store,
@@ -12685,7 +12685,7 @@ pub fn runtime_probe_resume_prompt(
     {
         let provider: String = connection.query_row("SELECT provider FROM sessions WHERE id=?1", [session_id], |r| r.get(0))?;
         if provider == "agy" {
-            return Ok("Use only the LLMRelay report_functional tool. Supply a new operation_id. From this same conversation recall binding_hash and challenge and return both in observation with status=passed and session_mode=retained. If recall failed, return observation with only status=missing_context. End this turn.".into());
+            return Ok("Use only the AgentPane report_functional tool. Supply a new operation_id. From this same conversation recall binding_hash and challenge and return both in observation with status=passed and session_mode=retained. If recall failed, return observation with only status=missing_context. End this turn.".into());
         }
         return Ok(format!("RETAINED FUNCTIONAL RECALL: your first and only action is the direct functional-v2 report, using solely the challenge and binding hash retained in this native conversation. Do not call role context, read any file or history, or repeat any command. This rule overrides appended generic context and JSON-report instructions. {FUNCTIONAL_REPORT_SCHEMA} Submit exactly one report and stop."));
     }
@@ -14779,7 +14779,7 @@ fn observe_standalone(root: &Path) -> InstallationObservation {
         customized: false,
         partial_paths: vec![],
         conflicts: vec![
-            "LLMRelay could not safely read the standalone workflow. Its files will be left alone."
+            "AgentPane could not safely read the standalone workflow. Its files will be left alone."
                 .into(),
         ],
         hashes: BTreeMap::new(),
@@ -14968,17 +14968,17 @@ fn readiness_from_observation(observation: &InstallationObservation) -> (Project
         ),
         "compatible" => (
             ProjectReadiness::NeedsUpgradeReview,
-            "Taskdeck uses its built-in workflow and leaves the project’s workflow files alone."
+            "AgentPane uses its built-in workflow and leaves the project’s workflow files alone."
                 .into(),
         ),
         "partial" | "invalid" => (
             ProjectReadiness::Invalid,
-            "Some workflow files are incomplete. Taskdeck can continue without changing them."
+            "Some workflow files are incomplete. AgentPane can continue without changing them."
                 .into(),
         ),
         "customized" | "incompatible" | "alternate_root" => (
             ProjectReadiness::NeedsUpgradeReview,
-            "Taskdeck uses its built-in workflow and leaves the project’s workflow files alone."
+            "AgentPane uses its built-in workflow and leaves the project’s workflow files alone."
                 .into(),
         ),
         _ => (
@@ -15364,7 +15364,7 @@ fn require_current_installation_plan(files: &[JournalFile]) -> Result<()> {
         .find(|file| file.relative == ".agents/trip-explorer/manifest.json")
         .ok_or_else(|| anyhow!("The approved file list is missing the workflow manifest."))?;
     let document: serde_json::Value = serde_json::from_slice(&manifest.bytes)?;
-    let pins = &document["llmrelay"];
+    let pins = &document["agentpane"];
     if !matches_bundle(
         pins["workflow_id"].as_str(),
         document["version"].as_str(),
@@ -15378,7 +15378,7 @@ fn require_current_installation_plan(files: &[JournalFile]) -> Result<()> {
 
 fn require_legacy_write(root: &Path, proposal: &SetupProposal) -> Result<()> {
     if proposal.application_owned() {
-        bail!("This setup is stored in LLMRelay. Activate the checked roles without installing files.")
+        bail!("This setup is stored in AgentPane. Activate the checked roles without installing files.")
     }
     let path = root.join(".agents/trip-explorer/manifest.json");
     ensure_no_symlink_ancestry(root, &path)?;
@@ -15510,7 +15510,7 @@ fn installation_files(
         .position(|receipt| receipt["role"] == "manager")
         .ok_or_else(|| anyhow!("host manager preflight receipt is missing"))?;
     let manager_receipt = receipts.remove(manager_index);
-    preflight["llmrelay"] = serde_json::json!({"host_manager_receipt": manager_receipt});
+    preflight["agentpane"] = serde_json::json!({"host_manager_receipt": manager_receipt});
     let config = standalone_configuration(proposal)?;
     let config_bytes = pretty_json(&config)?;
     let adapters_bytes = pretty_json(&proposal.adapters)?;
@@ -15530,7 +15530,7 @@ fn installation_files(
     let manifest = serde_json::json!({
         "version":PACKAGE_VERSION,"installed_at":installed_at,"base":base,"bin":bin,
         "config_sha256":sha256(&config_bytes),"adapters_sha256":sha256(&adapters_bytes),"preflight_sha256":sha256(&preflight_bytes),
-        "llmrelay":{"workflow_id":WORKFLOW_ID,"upstream_source_hash":source_hash(),"overlay_hash":overlay_hash()}
+        "agentpane":{"workflow_id":WORKFLOW_ID,"upstream_source_hash":source_hash(),"overlay_hash":overlay_hash()}
     });
     let mut outputs = Vec::new();
     for file in PACKAGE_FILES {
@@ -15862,8 +15862,8 @@ fn setup_adapter_hash(connection: &Connection, setup_id: &str, role: &str) -> Re
 
 fn service_manager_adapter(provider: Provider) -> serde_json::Value {
     serde_json::json!({
-        "adapter": "llmrelay_service_native_manager",
-        "revision": "llmrelay-service-native-manager-v1",
+        "adapter": "agentpane_service_native_manager",
+        "revision": "agentpane-service-native-manager-v1",
         "definition": {
             "provider": provider,
             "kind": "native-agent",
@@ -15961,7 +15961,7 @@ fn effective_preflight_json(
         "profile_ids":["host_manager"],"role":"manager","provider":manager.provider,
         "model":manager.model,"effort":manager.effort,"result":"pass","nonce_matched":true,
         "model_evidence":manager_model_evidence,
-        "llmrelay_evidence":serde_json::from_str::<serde_json::Value>(&manager_evidence)?
+        "agentpane_evidence":serde_json::from_str::<serde_json::Value>(&manager_evidence)?
     }));
     for (role, selection) in &proposal.roles {
         let profile_id = &selection.profile;
@@ -15983,7 +15983,7 @@ fn effective_preflight_json(
             "profile_ids":[profile_id],"role":role,"adapter":profile.adapter,"provider":profile.provider,
             "model":profile.model,"effort":profile.effort,"service_tier":profile.extra.get("service_tier"),
             "authority":profile.authority,"session":profile.session,"result":"pass","nonce_matched":true,
-            "model_evidence":model_evidence,"llmrelay_evidence":serde_json::from_str::<serde_json::Value>(&evidence)?
+            "model_evidence":model_evidence,"agentpane_evidence":serde_json::from_str::<serde_json::Value>(&evidence)?
         }));
     }
     Ok(serde_json::json!({"receipts":receipts}))
@@ -16020,7 +16020,7 @@ fn prepare_setup_package(workspace: &Path) -> Result<String> {
             file.sha256.to_owned(),
         );
     }
-    let overlay_path = workspace.join(".agents/trip-explorer/llmrelay-overlay.md");
+    let overlay_path = workspace.join(".agents/trip-explorer/agentpane-overlay.md");
     write_new_verified(
         workspace,
         &overlay_path,
@@ -16028,7 +16028,7 @@ fn prepare_setup_package(workspace: &Path) -> Result<String> {
         &sha256(OVERLAY.as_bytes()),
     )?;
     policy_files.insert(
-        ".agents/trip-explorer/llmrelay-overlay.md".into(),
+        ".agents/trip-explorer/agentpane-overlay.md".into(),
         sha256(OVERLAY.as_bytes()),
     );
     let policy = serde_json::json!({"kind":"setup_fixture","workflow_id":WORKFLOW_ID,"upstream_source_hash":source_hash(),"overlay_hash":overlay_hash(),"files":policy_files,"target_files_copied":false});
@@ -16248,7 +16248,7 @@ fn materialize_legacy_package(
     let manifest_path = root.join(".agents/trip-explorer/manifest.json");
     if hash_file(&manifest_path)?.as_deref() != Some(manifest_hash) {
         if borrowed {
-            bail!("The TRIP manifest is missing or changed. Restore the approved files in the original folder. Taskdeck won’t overwrite them.")
+            bail!("The TRIP manifest is missing or changed. Restore the approved files in the original folder. AgentPane won’t overwrite them.")
         }
         bail!("activated manifest drifted before worktree materialization")
     }
@@ -16256,7 +16256,7 @@ fn materialize_legacy_package(
     let read_activated = |source: &Path, expected: &str| -> Result<Vec<u8>> {
         let result = read_verified_regular(root, source, expected);
         if borrowed {
-            result.context("TRIP files are unavailable or changed. Restore the approved files in the original folder. Taskdeck won’t overwrite them")
+            result.context("TRIP files are unavailable or changed. Restore the approved files in the original folder. AgentPane won’t overwrite them")
         } else {
             result
         }
@@ -16524,7 +16524,7 @@ pub fn materialize_project_policy(
             continue;
         }
         let source = contained_path(&root, &relative, true)
-            .with_context(|| format!("The instructions at {relative} are missing. Restore the approved file in the original folder. Taskdeck won’t create it."))?;
+            .with_context(|| format!("The instructions at {relative} are missing. Restore the approved file in the original folder. AgentPane won’t create it."))?;
         let bytes = fs::read(&source)?;
         let expected = sha256(&bytes);
         let destination = workspace.join(&relative);
@@ -16532,7 +16532,7 @@ pub fn materialize_project_policy(
             let observed = hash_file(&destination)?;
             if observed.as_deref() != Some(expected.as_str()) {
                 if borrowed {
-                    bail!("The instructions at {relative} changed. Restore the approved file. Taskdeck left the original folder unchanged.")
+                    bail!("The instructions at {relative} changed. Restore the approved file. AgentPane left the original folder unchanged.")
                 }
                 // A rework child keeps its source's guidance only where the
                 // parent's policy pinned exactly that reauthorized content.
@@ -16769,7 +16769,7 @@ fn project_baseline_problem(
 ) -> Result<Option<String>> {
     let Ok(root) = registered.canonicalize() else {
         return Ok(Some(format!(
-            "LLMRelay cannot open the project folder {}. Restore the folder, or if the repository moved, enter its new path in Project settings and choose Validate and relink.",
+            "AgentPane cannot open the project folder {}. Restore the folder, or if the repository moved, enter its new path in Project settings and choose Validate and relink.",
             registered.display()
         )));
     };
@@ -16777,13 +16777,13 @@ fn project_baseline_problem(
     if check_head {
         let Ok(head) = crate::workspace::head(&root) else {
             return Ok(Some(format!(
-                "LLMRelay cannot read the current commit of the project folder {}. Check that the folder is still the project's Git repository, then choose Validate and relink in Project settings.",
+                "AgentPane cannot read the current commit of the project folder {}. Check that the folder is still the project's Git repository, then choose Validate and relink in Project settings.",
                 root.display()
             )));
         };
         if head != base {
             return Ok(Some(format!(
-                "The project folder is now at commit {}, but LLMRelay starts new tasks from commit {}. Choose Validate and relink in Project settings to start new tasks from the current commit. Relinking is available when no task in this project is running.",
+                "The project folder is now at commit {}, but AgentPane starts new tasks from commit {}. Choose Validate and relink in Project settings to start new tasks from the current commit. Relinking is available when no task in this project is running.",
                 short(&head),
                 short(base)
             )));
@@ -16800,7 +16800,7 @@ fn project_baseline_problem(
         .is_ok_and(|status| status.success());
     if !base_readable {
         return Ok(Some(format!(
-            "LLMRelay cannot read commit {}, which new tasks in this project start from, in the project folder {}. Check that the folder is still the project's Git repository, then choose Validate and relink in Project settings so new tasks start from its current commit.",
+            "AgentPane cannot read commit {}, which new tasks in this project start from, in the project folder {}. Check that the folder is still the project's Git repository, then choose Validate and relink in Project settings so new tasks start from its current commit.",
             short(base),
             root.display()
         )));
@@ -16815,7 +16815,7 @@ fn project_baseline_problem(
         };
         if observed_manifest != manifest_hash {
             return Ok(Some(
-            "The project’s .agents/trip-explorer/manifest.json changed. Restore the approved version. Taskdeck won’t overwrite it.".into(),
+            "The project’s .agents/trip-explorer/manifest.json changed. Restore the approved version. AgentPane won’t overwrite it.".into(),
         ));
         }
         let manifest: serde_json::Value = serde_json::from_slice(&fs::read(&manifest_path)?)?;
@@ -16881,7 +16881,7 @@ fn project_baseline_problem(
         .collect::<Vec<_>>();
     let Ok(committed) = committed_hashes(&root, base, &paths) else {
         return Ok(Some(format!(
-            "LLMRelay could not read the workflow files in commit {} of the project folder, so it cannot confirm that new tasks can start. Check that the folder's Git repository is readable, then try again.",
+            "AgentPane could not read the workflow files in commit {} of the project folder, so it cannot confirm that new tasks can start. Check that the folder's Git repository is readable, then try again.",
             short(base)
         )));
     };
@@ -16920,7 +16920,7 @@ fn project_baseline_problem(
         .join(", ");
     let more = conflicts.len().saturating_sub(5);
     Ok(Some(format!(
-        "Files that new tasks need were changed after commit {} and are not committed: {listed}{}. New tasks start from that commit, so LLMRelay will not start them or overwrite these files. Commit or restore the changes, then choose Validate and relink in Project settings so new tasks start from the current commit.",
+        "Files that new tasks need were changed after commit {} and are not committed: {listed}{}. New tasks start from that commit, so AgentPane will not start them or overwrite these files. Commit or restore the changes, then choose Validate and relink in Project settings so new tasks start from the current commit.",
         short(base),
         if more > 0 { format!(", and {more} more") } else { String::new() }
     )))
@@ -17937,7 +17937,7 @@ fn write_activated_policy_file(
     let observed = hash_file(destination)?;
     if borrowed {
         if observed.as_deref() != Some(expected) || sha256(bytes) != expected {
-            bail!("The TRIP policy file {} is missing or changed. Restore the approved file in the original folder. Taskdeck won’t overwrite it.", destination.display())
+            bail!("The TRIP policy file {} is missing or changed. Restore the approved file in the original folder. AgentPane won’t overwrite it.", destination.display())
         }
         return Ok(());
     }
@@ -18522,7 +18522,7 @@ mod read_only_profile_boundary_tests {
     /// revision 2 activated afterwards against the same project configuration.
     fn fixture() -> (Store, std::path::PathBuf) {
         let root = std::env::temp_dir().join(format!(
-            "agenticjira-read-only-profile-{}",
+            "agentpane-read-only-profile-{}",
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&root).unwrap();

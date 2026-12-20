@@ -19,7 +19,7 @@ case "$#:${1:-}" in
             /usr/bin/xcrun swiftc -swift-version 5 -parse-as-library -typecheck \
                 -target "$(uname -m)-apple-macosx12.0" macos/*.swift
         fi
-        echo "Taskdeck development checks passed. Release verification is separate."
+        echo "AgentPane development checks passed. Release verification is separate."
         exit 0 ;;
     *) echo "Usage: ./scripts/verify.sh [--quick]" >&2; exit 2 ;;
 esac
@@ -39,4 +39,4 @@ if [ "$(uname -s)" = Darwin ]; then
     python3 "$root/scripts/check-macos-startup.py"
     sh "$root/scripts/build-macos-menu.sh" receipt
 fi
-echo "Taskdeck source and Rust tests verified."
+echo "AgentPane source and Rust tests verified."

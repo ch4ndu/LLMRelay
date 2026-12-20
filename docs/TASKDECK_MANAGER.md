@@ -9,7 +9,7 @@
    going back to the task. The Manager can continue working.
 
 If the connection drops, check the latest output before sending a message
-again. Taskdeck never retries uncertain keystrokes. If another terminal
+again. AgentPane never retries uncertain keystrokes. If another terminal
 has the keyboard, release it there first.
 
 ## When a session is waiting
@@ -18,7 +18,7 @@ has the keyboard, release it there first.
 | --- | --- |
 | A question or folder trust prompt inside a terminal | Read the prompt in that pane. Verify the displayed path before trusting it. A separate workspace has its own path. |
 | Antigravity cannot see the task tools | In the AGY terminal, enter `/mcp`, wait for the tools to appear, press Escape to close the panel, then choose **Return control**. |
-| A Taskdeck permission request | Choose **Review permission** on the task or in the preparation banner. You can also find requests under **More → Sessions → Approvals**. Opening a request leaves the decision to you. |
+| A AgentPane permission request | Choose **Review permission** on the task or in the preparation banner. You can also find requests under **More → Sessions → Approvals**. Opening a request leaves the decision to you. |
 | A plan or result is ready | Return control and open the task to review the exact plan or saved changes. |
 
 ## Which Managers accept input?
@@ -41,7 +41,7 @@ reply in Watch. The terminal stays open for your answer. Choose **Return
 control** when you're done so the next automatic step can start.
 The terminal closes on a completed report or handoff.
 A later authorized Manager invocation has its own connection. Review pending
-tool requests in Taskdeck. Typing in the terminal cannot grant permission,
+tool requests in AgentPane. Typing in the terminal cannot grant permission,
 approve a plan, authorize edits or accept the result.
 
 ## What the app enforces
@@ -64,7 +64,7 @@ permissions, select another model or answer tool calls.
 
 An idle interactive Codex Manager can receive a workflow update on the
 same thread when Explorer finishes, the plan needs revision, or a change
-is ready for review. These updates can use provider quota. Taskdeck waits
+is ready for review. These updates can use provider quota. AgentPane waits
 for the Manager to finish its turn and for you to return the keyboard.
 The service rechecks the task, session, outstanding approvals and exact
 work still needed before sending a message. It never types the message

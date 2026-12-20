@@ -173,8 +173,8 @@ def main():
     for key in changed:
         print(key, json.dumps(changes[key]), flush=True)
     run_tests("upgrade_replay", os.environ)
-    run_tests("candidate_policy", dict(os.environ, LLMRELAY_CODEX_CANDIDATE=str(candidate),
-              LLMRELAY_CODEX_CANDIDATE_VERSION=args.version), "--exact", "--ignored")
+    run_tests("candidate_policy", dict(os.environ, AGENTPANE_CODEX_CANDIDATE=str(candidate),
+              AGENTPANE_CODEX_CANDIDATE_VERSION=args.version), "--exact", "--ignored")
     if changed:
         raise SystemExit("Review the schema changes before live qualification.")
     print("Local checks passed. Release qualification and project activation remain separate.")

@@ -2,13 +2,13 @@ use super::*;
 
 #[test]
 fn interrupted_drain_preserves_capture_without_signalling_or_relaunching() {
-    let root = std::env::temp_dir().join(format!("llmrelay-drain-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("agentpane-drain-{}", uuid::Uuid::new_v4()));
     let paths = InstancePaths::resolve(Some(root.clone())).unwrap();
     paths.create().unwrap();
     let store = Store::open(&paths.database).unwrap();
     store.lock().unwrap().execute_batch(
             "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
-               VALUES('p','p','/tmp/llmrelay-drain-fixture','drain-fixture','base','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+               VALUES('p','p','/tmp/agentpane-drain-fixture','drain-fixture','base','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
              INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
                VALUES('t','p','t','in_progress','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
              INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)

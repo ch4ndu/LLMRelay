@@ -2,7 +2,7 @@
 
 [Back to README](../README.md)
 
-Open **Taskdeck.app**. If the local service is offline, open **Settings**
+Open **AgentPane.app**. If the local service is offline, open **Settings**
 and choose **Set up and start** on first use or **Start service** if it is
 already installed. Starting at login is optional. See [service and recovery
 options](OPERATIONS.md#background-service-and-menu-bar).
@@ -33,7 +33,7 @@ only the initial choice for future tasks.
 Sign in through each provider’s CLI. Use [Providers](#providers-local-inspection)
 to check compatibility. **Add to To do** starts preparation for a new task.
 For an existing project draft, open **Task settings → Prepare and queue**.
-Taskdeck reuses matching results and asks before paid checks. One start or
+AgentPane reuses matching results and asks before paid checks. One start or
 follow-up can make several paid requests. Keep the app open with the task
 selected during preparation.
 
@@ -74,21 +74,21 @@ still belong to the provider. Check the folder shown before agreeing.
 
 ## TRIP setup
 
-Choose a team on the task. Taskdeck uses its built-in TRIP workflow and
+Choose a team on the task. AgentPane uses its built-in TRIP workflow and
 leaves project-local skills, Git settings and CLI preferences alone.
 
 1. Review the six agents, project folder and cost in **Check this team**.
    The Manager can read selected files. The Implementer can edit a separate
-   test folder. Taskdeck starts and follows up with the agents automatically
+   test folder. AgentPane starts and follows up with the agents automatically
    within that approval. The Final Verifier always starts fresh.
 2. Review the Manager’s suggested commands. Enter at least one test command
    for the project, one per line. Remove anything you do not trust and omit
    secrets. Choose **Use these checks**. The Manager chooses applicable checks
    for each plan. Running a command needs separate permission.
-3. Confirm the proposed project defaults and commands. Taskdeck stores the
+3. Confirm the proposed project defaults and commands. AgentPane stores the
    team in the app after all six checks pass and the sessions stop. It reads
    existing AGENTS.md instructions without changing them.
-4. Review the separate request to check access for real tasks. Taskdeck runs
+4. Review the separate request to check access for real tasks. AgentPane runs
    missing checks and records only matching results. A change to the team,
    CLI, folder or saved task can stop preparation. Review the changed
    selection before continuing. Never retry an uncertain request blindly.
@@ -112,7 +112,7 @@ Full interactive qualification for those two providers is still pending.
 ### Interruptions during preparation
 
 Open the original draft and choose **Prepare and queue**. Review the
-remaining work before approving another paid check. If Taskdeck reports an
+remaining work before approving another paid check. If AgentPane reports an
 interruption, open **Project settings → Repository & defaults**. Only actions
 that apply to the recorded check appear.
 
@@ -138,7 +138,7 @@ resumed CLI may prompt again.
 
 ### Standalone skills and earlier team configurations
 
-Taskdeck includes TRIP Explorer 0.15.3. It needs no separate installation.
+AgentPane includes TRIP Explorer 0.15.3. It needs no separate installation.
 If you also run the standalone skill from a terminal, its global location is
 `~/.codex/skills/trip-explorer-workflow`. The global runner may still read
 project preferences in `.agents/trip-explorer/config.json`. That file alone
@@ -156,7 +156,7 @@ See [provider compatibility and permissions](SECURITY.md) for supported Codex ac
 
 Provider profiles remain `Unverified` until matching local preflight succeeds. An imported upstream preflight document is validated as installation data, but cannot by itself prove the local executable and application sandbox behavior. Changing a profile creates a pending configuration revision and requires matching evidence before that profile can run. Failed or declined probes preserve the setup draft and do not activate the project.
 
-Standalone checks cannot qualify a provider for Taskdeck. The app binds a
+Standalone checks cannot qualify a provider for AgentPane. The app binds a
 team to the bundled workflow, source and transport rules. When those change,
 prepare the affected task again. Older history remains available. A global
 skill upgrade alone never updates the app.
@@ -189,9 +189,9 @@ for each request a supported Implementer sends. Choose **Allow once** or
 duration before saving a rule.
 
 Codex may already allow a command under its native policy or sandbox.
-Such a command can run without a new request. Taskdeck cannot list, create,
+Such a command can run without a new request. AgentPane cannot list, create,
 edit or revoke native Codex approvals. **Saved rules → Revoke rule** affects
-only rules saved in Taskdeck. Folder trust never authorizes workflow
+only rules saved in AgentPane. Folder trust never authorizes workflow
 approvals, extra reviews or final acceptance.
 
 A reviewed configuration correction can add verification checks while the project's sole unfinished attempt is held at Checks with no required selection. This requires an isolated worktree, an approved code review for the frozen candidate, and confirmed session quiescence. Existing commands, their contracts, and the role configuration must stay intact. After saving, review the required access checks. Open the held task’s **Decisions** and choose **Request a new plan…** under **Return to planning**. The linked attempt selects from the updated catalog and needs its own plan approval.
@@ -221,12 +221,12 @@ folder and permissions requested there.
 
 Local inspection shows TRIP version compatibility separately from Single
 agent writing. A supported TRIP version still needs project verification
-for each selected role. For Claude Code 2.1.346, 2.1.347 and 2.1.351, Taskdeck checks the CLI's
+for each selected role. For Claude Code 2.1.346, 2.1.347 and 2.1.351, AgentPane checks the CLI's
 sign-in status as the user running the service. It keeps only the sign-in
 outcome from this check. If the check fails, run `claude auth status` in
 Terminal and sign in through Claude Code if needed.
 
-For Google Antigravity, choose **Check again** beside AGY. On macOS, Taskdeck
+For Google Antigravity, choose **Check again** beside AGY. On macOS, AgentPane
 can check the CLI sign-in for AGY 1.5.20, 1.5.25, 1.5.30, 1.5.31, 1.5.32 and
 1.6.0. It asks the CLI to list sessions for an empty folder. If sign-in is
 required, open `agy` in a terminal under the same Mac account, sign in there
@@ -238,7 +238,7 @@ decide which checks are available.
 For AGY 1.5.25, 1.5.30, 1.5.31, 1.5.32 and 1.6.0, choose an isolated
 worktree and `gemini-4-neon-high` at high effort. Main checkout is unavailable.
 For Single agent, approve the test and activation on the task. For TRIP,
-Taskdeck checks the chosen roles and records the matching results. All six
+AgentPane checks the chosen roles and records the matching results. All six
 roles have earlier qualification records for those versions. Check the
 current version and role before relying on them. Repeat verification if
 the CLI version changes.
@@ -248,7 +248,7 @@ Folder trust belongs to AGY. In a managed session, check that the prompt
 shows the current instance's `run/agy/<session ID>` folder. The repository
 worktree is separate. Review trust in the attached terminal. AGY can ask
 again on resume because the managed process cannot save global trust
-settings. If the session has exited, use Taskdeck's recovery controls.
+settings. If the session has exited, use AgentPane's recovery controls.
 Resuming AGY directly cannot reconnect an expired role credential.
 The sign-in check in Providers runs from an empty folder.
 
@@ -270,7 +270,7 @@ If AGY reports `Failed to save settings` after you trust the folder, your
 choice applies to the running process. AGY can ask again when the same
 role resumes. A different role session has its own folder.
 
-For an interactive role, use the managed terminal when Taskdeck reports that it is waiting for the role tools.
+For an interactive role, use the managed terminal when AgentPane reports that it is waiting for the role tools.
 
 1. If a welcome card says `esc to dismiss`, press Esc once. When you see
    `? for shortcuts`, you are at the command prompt.
@@ -284,18 +284,18 @@ role tools waiting. Ctrl-C goes directly to AGY and can close the session
 before the role receives its task.
 
 If the shortcut has no effect, leave the role terminal open. After the tools
-appear, run `llmrelay capability return-keyboard --session <id>` from a second
+appear, run `agentpane capability return-keyboard --session <id>` from a second
 terminal. For a separate service instance, put `--data-dir <directory>`
 immediately after `capability`. This transfers the current session's input
 lease and returns control. The original terminal can keep showing its output.
 
-During qualification, `llmrelay capability inspect --session <id>` shows
+During qualification, `agentpane capability inspect --session <id>` shows
 `agy_startup`. While it says `waiting_for_role_tools`, attach to the terminal
 to see AGY's own trust or setup prompt. `return_keyboard` means the role tools
 are listed. After handback, `waiting_for_native_turn` means the task is still
 held until AGY confirms the reserved conversation. `task_released` means
-Taskdeck released the task to AGY's hook. `conversation_mismatch` means AGY
-opened an unexpected conversation or workspace and Taskdeck stopped the turn.
+AgentPane released the task to AGY's hook. `conversation_mismatch` means AGY
+opened an unexpected conversation or workspace and AgentPane stopped the turn.
 If the helper disconnects, open `/mcp`
 again and return the keyboard after it lists the tools.
 An `exited_before_task_release` session has ended before the host recorded
@@ -319,7 +319,7 @@ Refreshing never repeats a model call.
   leaves edits on disk.
 
 Direct access needs its own checks. A successful test in a separate workspace
-cannot grant that permission. For TRIP, Taskdeck asks to check the selected
+cannot grant that permission. For TRIP, AgentPane asks to check the selected
 roles in sequence and resume the Manager once when the task is eligible.
 After a restart, **Check team access** reviews the remaining work for
 eligible TRIP tasks. Choose **Separate workspace** for Single agent.
@@ -330,14 +330,14 @@ The service calls the original folder the *main checkout*.
 Unchanged continuations and rework retain the task's scoped authorization.
 Changed roots, effective permissions or provider identities require current
 admission and matching proof. External editors remain available. Rework
-keeps the changes in the original folder. Taskdeck compares results with
+keeps the changes in the original folder. AgentPane compares results with
 the starting snapshot so earlier edits are excluded. Ignored files are
 outside snapshot coverage. Later edits can make a result stale. Acceptance
 does not commit or merge changes.
 
 ## Single agent setup
 
-Choose **Single agent** on the task and select a writer. Taskdeck checks
+Choose **Single agent** on the task and select a writer. AgentPane checks
 the installed CLI and the saved settings. If needed, approve saving the
 settings, then review **Run one agent test?** The test can start on a
 separate copy even when automatic start is off. Other tasks stay queued.
@@ -380,7 +380,7 @@ build. Use `claude-opus-5-5` at high effort in a separate workspace.
 This update grants no TRIP Manager or original-folder access.
 
 For Claude Code 2.1.347 or 2.1.351 on macOS, select `claude-opus-5-5` at
-`high` effort in a separate workspace. Taskdeck checks the selected model
+`high` effort in a separate workspace. AgentPane checks the selected model
 and CLI sign-in before requesting paid verification. If sign-in expires,
 sign in with Claude Code, confirm the check in **Providers → Overview**
 and check **Sessions** for a provider hold. Release the hold only after
@@ -425,11 +425,11 @@ admission and its own cleanup remain separate.
 
 Project inspection reports standalone files as information. A newer, older,
 customized or incomplete installation needs no replacement. Only the project
-guidance you review is carried into an isolated task. Taskdeck keeps the
+guidance you review is carried into an isolated task. AgentPane keeps the
 workflow, role settings and evidence separate from the repository.
 
 For an old, unfinished setup, review the status before starting over. An old
-file installation that already began can require explicit recovery. Taskdeck
+file installation that already began can require explicit recovery. AgentPane
 checks the original authorization and file identities before replaying writes.
 It refuses to write a workflow prepared by a different bundle or to replace
 a newer standalone release. Preserve the original files if recovery is blocked.
@@ -439,7 +439,7 @@ a newer standalone release. Preserve the original files if recovery is blocked.
 TRIP preparation checks the project team first, then the permissions used
 for real work. Each check binds the project, agent settings, test folder,
 session generation, executable and sandbox policy. Retained agents stop
-after the first turn. Taskdeck verifies the recorded session and processes
+after the first turn. AgentPane verifies the recorded session and processes
 before resuming the same conversation once for its report. The Final
 Verifier runs fresh. A permission prompt or an uncertain process can hold
 the next step. See [interrupted checks](#interruptions-during-preparation).
@@ -448,7 +448,7 @@ The app requests approval before starting paid work. It coordinates the
 authorized starts, follow-ups and recording of matching results. A saved
 team alone confers no authority to work on a task. New ordinary checks
 use `functional-v2` for Codex, Claude and AGY. A preset can mix providers.
-Each role, model and effort must qualify separately. Taskdeck never switches
+Each role, model and effort must qualify separately. AgentPane never switches
 providers automatically. A live cmux diagnostic socket
 is not required for these new checks. Earlier groups retain their frozen
 contract and appear as legacy diagnostics or mixed/unknown history.
@@ -531,14 +531,14 @@ to start or resume runtime checks. Generic dispatch and diagnostic resume
 cannot replace that process. Historical receipts remain tied to the original
 workflow and instance.
 
-Inspect an existing session and its captured public output without launching a provider. These examples use `llmrelay` on PATH; otherwise substitute the full path to your packaged executable:
+Inspect an existing session and its captured public output without launching a provider. These examples use `agentpane` on PATH; otherwise substitute the full path to your packaged executable:
 
 ```sh
-llmrelay capability --data-dir "$PWD/.local/my-agenticjira" inspect --session <SESSION_ID>
-llmrelay capability --data-dir "$PWD/.local/my-agenticjira" transcript --session <SESSION_ID> --raw
+agentpane capability --data-dir "$PWD/.local/my-agentpane" inspect --session <SESSION_ID>
+agentpane capability --data-dir "$PWD/.local/my-agentpane" transcript --session <SESSION_ID> --raw
 ```
 
-Taskdeck retains local failure details for diagnosis. The sanitized export retains safe setup-operation correlations, profile and source hashes, stages, normalized failure categories, and recovery state; it omits unrestricted failure text and local paths. Neither stores credentials or hidden reasoning. A copied installation or another project's success cannot silently satisfy a failed local preflight.
+AgentPane retains local failure details for diagnosis. The sanitized export retains safe setup-operation correlations, profile and source hashes, stages, normalized failure categories, and recovery state; it omits unrestricted failure text and local paths. Neither stores credentials or hidden reasoning. A copied installation or another project's success cannot silently satisfy a failed local preflight.
 
 ## Interrupted setup and workspace recovery
 
@@ -568,7 +568,7 @@ refreshed task; a failed reservation stays in the task's history.
 An isolated task starts from the project's registered commit. New app-managed
 teams add only the project guidance you chose. Old file-based activations may
 also have workflow files to check. A change in the working folder can conflict
-with the copy in Git. Taskdeck checks before queueing, when a task is
+with the copy in Git. AgentPane checks before queueing, when a task is
 created as Ready, and again when it is picked up. It names the affected files
 and leaves them alone. Review and commit or restore the intended changes,
 then choose **Validate and relink** under **Project settings → Repository & defaults**. The same check reports

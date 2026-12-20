@@ -44,10 +44,21 @@ impl InstancePaths {
             }
         };
         let state = root.join("state");
+        let previous_database = state.join("agenticjira.sqlite3");
+        match fs::symlink_metadata(&previous_database) {
+            Ok(_) => bail!(
+                "This folder contains an earlier database at {}. AgentPane cannot migrate it. Choose a new folder with --data-dir to keep the existing data intact.",
+                previous_database.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("inspect {}", previous_database.display()))
+            }
+        }
         let runtime = root.join("run");
         let socket_dir = short_socket_directory(&root);
         Ok(Self {
-            database: state.join("agenticjira.sqlite3"),
+            database: state.join("agentpane.sqlite3"),
             instance_file: runtime.join("instance.json"),
             lock_file: runtime.join("instance.lock"),
             control_socket: socket_dir.join("control.sock"),
@@ -94,7 +105,7 @@ impl InstancePaths {
 }
 
 pub(crate) fn instances_directory(home: &Path) -> PathBuf {
-    home.join("Library/Application Support/LLMRelay/Instances")
+    home.join("Library/Application Support/AgentPane/Instances")
 }
 
 pub(crate) fn default_root(home: &Path) -> Result<PathBuf> {
@@ -113,31 +124,20 @@ pub(crate) fn default_root(home: &Path) -> Result<PathBuf> {
                 || metadata.mode() & 0o077 != 0
                 || metadata.len() != 36
             {
-                bail!("Invalid LLMRelay instance selection. Use --data-dir to select a folder.")
+                bail!("Invalid AgentPane instance selection. Use --data-dir to select a folder.")
             }
             let mut name = String::new();
             file.take(37).read_to_string(&mut name)?;
             let id =
-                uuid::Uuid::parse_str(&name).context("Invalid LLMRelay instance identifier")?;
+                uuid::Uuid::parse_str(&name).context("Invalid AgentPane instance identifier")?;
             let path = instances.join(id.to_string());
             validate_private_directory(&path)
-                .context("Selected LLMRelay instance is unavailable")?;
+                .context("Selected AgentPane instance is unavailable")?;
             Ok(path)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => original_root(home),
-        Err(error) => Err(error).context("Read LLMRelay instance selection"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(instances.join("Default")),
+        Err(error) => Err(error).context("Read AgentPane instance selection"),
     }
-}
-
-pub(crate) fn original_root(home: &Path) -> Result<PathBuf> {
-    let legacy = home.join("Library/Application Support/AgenticJira");
-    let default = instances_directory(home).join("Default");
-    // Existing installations, sockets and recovery points are bound to their path.
-    Ok(if !default.try_exists()? && legacy.try_exists()? {
-        legacy
-    } else {
-        default
-    })
 }
 
 fn validate_private_directory(path: &Path) -> Result<()> {
@@ -236,7 +236,7 @@ fn short_socket_directory(root: &Path) -> PathBuf {
     let base = PathBuf::from("/private/tmp");
     #[cfg(not(target_os = "macos"))]
     let base = std::env::temp_dir();
-    base.join(format!("agenticjira-{}", &digest[..20]))
+    base.join(format!("agentpane-{}", &digest[..20]))
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -292,8 +292,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn instance_resolution_refuses_an_earlier_database_without_modifying_it() -> Result<()> {
+        let root = env::temp_dir().join(format!("agentpane-state-{}", uuid::Uuid::new_v4()));
+        let state = root.join("state");
+        fs::create_dir_all(&state)?;
+        let previous = state.join("agenticjira.sqlite3");
+        fs::write(&previous, b"original")?;
+        let error = InstancePaths::resolve(Some(root.clone())).unwrap_err();
+        assert!(error.to_string().contains("cannot migrate"));
+        assert_eq!(fs::read(previous)?, b"original");
+        assert!(!state.join("agentpane.sqlite3").exists());
+        assert!(!root.join("run").exists());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn atomic_write_preserves_mode_and_replaces_by_rename() -> Result<()> {
-        let root = env::temp_dir().join(format!("llmrelay-atomic-{}", uuid::Uuid::new_v4()));
+        let root = env::temp_dir().join(format!("agentpane-atomic-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root)?;
         let path = root.join("state");
         atomic_write_mode(&path, b"old", Some(0o600))?;
@@ -311,7 +327,7 @@ mod tests {
 
     #[test]
     fn atomic_write_cleans_temporary_file_when_rename_fails() -> Result<()> {
-        let root = env::temp_dir().join(format!("llmrelay-atomic-{}", uuid::Uuid::new_v4()));
+        let root = env::temp_dir().join(format!("agentpane-atomic-{}", uuid::Uuid::new_v4()));
         let path = root.join("existing-directory");
         fs::create_dir_all(&path)?;
         let error = atomic_write(&path, b"unpublished").unwrap_err();

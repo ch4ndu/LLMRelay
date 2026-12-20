@@ -41,7 +41,7 @@ def remove_stopped_sockets(directory):
 
 def exercise(binary, instance):
     key = hashlib.sha256(os.fsencode(instance)).hexdigest()
-    sockets = Path("/private/tmp") / f"agenticjira-{key[:20]}"
+    sockets = Path("/private/tmp") / f"agentpane-{key[:20]}"
     require(not os.path.lexists(sockets), f"Socket path already exists at {sockets}")
 
     command = [binary, "service", "--data-dir", instance, "--expected-instance-key", key]
@@ -99,7 +99,7 @@ def exercise(binary, instance):
     status(installed=False)
     first = status("install")["generation"]
     run_and_quit(first)
-    database = instance / "state" / "agenticjira.sqlite3"
+    database = instance / "state" / "agentpane.sqlite3"
     original = database.stat()
     remove_stopped_sockets(sockets)
     run_and_quit(first)
@@ -129,7 +129,7 @@ def exercise(binary, instance):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary", type=Path, nargs="?", default=ROOT / "target/release/llmrelay")
+    parser.add_argument("binary", type=Path, nargs="?", default=ROOT / "target/release/agentpane")
     binary = parser.parse_args().binary.resolve(strict=True)
     scratch = ROOT / ".local"
     require(sys.platform == "darwin" and not scratch.is_symlink(), "Expected a local macOS checkout")

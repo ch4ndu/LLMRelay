@@ -230,7 +230,7 @@ private struct LedgerContents: View {
         case "assessment":
             let provider = item["provider"].text
             return (provider == "agy" ? "Antigravity" : provider.capitalized) + " · " + desktopWords(item["role"].text).capitalized
-        case "check": return "Taskdeck"
+        case "check": return "AgentPane"
         default: return "You"
         }
     }

@@ -103,7 +103,7 @@ fn request(
 
 fn open(label: &str) -> (std::path::PathBuf, Store) {
     let root = std::env::temp_dir().join(format!(
-        "llmrelay-provider-check-{label}-{}",
+        "agentpane-provider-check-{label}-{}",
         uuid::Uuid::new_v4()
     ));
     std::fs::create_dir_all(&root).unwrap();
@@ -1150,7 +1150,7 @@ fn provider_check_cancel_and_restart_never_relaunch_or_guess() {
             &pending[1].invocation_id,
             "launched",
             ProviderCheckOutcome::Failed(
-                "LLMRelay could not confirm this check finished normally."
+                "AgentPane could not confirm this check finished normally."
             )
         )
         .unwrap());

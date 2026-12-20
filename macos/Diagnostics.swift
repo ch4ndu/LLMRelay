@@ -37,7 +37,7 @@ private extension J {
         let recipe = task["recipe_provenance"]
         for source in [task["workflow"], recipe] {
             if ["repository_research", "build_and_review"].contains(source["preset"].text)
-                || ["llmrelay-repository-research-v1", "llmrelay-build-and-review-v1"].contains(source["definition_id"].text) {
+                || ["agentpane-repository-research-v1", "agentpane-build-and-review-v1"].contains(source["definition_id"].text) {
                 return true
             }
         }
@@ -449,8 +449,13 @@ private struct RestoreHold: View {
                     }
                     Text("2. Open Workspace recovery and check the data folder. Review active work before stopping the service.")
                     Text("3. With the service stopped, use the offline database tools to verify the restore and release the hold. Paused tasks stay paused.")
-                    DiagnosticDetails("Replace DATA_FOLDER with the verified workspace data folder.",
-                                      "llmrelay database --data-dir \"DATA_FOLDER\" release-hold")
+                    if let root = model.managedDataDirectory, let key = model.identity?.instanceKey,
+                       desktopDigest(root) == key, let command = BundledCLI.databaseCommand(for: root) {
+                        DiagnosticDetails("Confirm this is the correct workspace before releasing the hold.",
+                                          "\(command) release-hold")
+                    } else {
+                        Text("Open Workspace recovery to confirm the data folder before releasing the hold.")
+                    }
                     if !paused.isEmpty {
                         DisclosureGroup("Tasks that will stay paused (\(paused.count))") {
                             ForEach(paused.indices, id: \.self) { index in
@@ -615,7 +620,7 @@ private struct AgentDiagnostics: View {
         let previous = capabilities.filter { item in !current.contains { !$0.isNull && $0.id == item.id } }
         Text("Agent checks").font(.title2.bold())
             .task(id: stamp) { await readBindings(stamp) }
-        Text("These results are for saved project settings. Taskdeck checks each task’s agent choices before it starts.")
+        Text("These results are for saved project settings. AgentPane checks each task’s agent choices before it starts.")
         if !model.project.isNull {
             let access = model.teamAccess(model.project, ticket: model.task)
             if access.folderChanged || (model.task["lifecycle"] == "backlog" && access.applies(to: model.task, project: model.project)) {
@@ -709,7 +714,8 @@ private struct AgentDiagnostics: View {
         if value["message"].recorded {
             Text(verbatim: value["message"].text)
             DiagnosticDetails(value["status"].words, value["observed_version"].text, value["action"].words,
-                              value["pack_id"].text, value["contract_id"].text,
+                              value["pack_revision"].recorded ? "Compatibility revision " + value["pack_revision"].text : "",
+                              value["contract_id"].text,
                               value["missing_evidence"].items.map(\.words).joined(separator: "\n"))
         }
     }
@@ -2029,16 +2035,16 @@ private struct ProviderFailures: View {
             Text(verbatim: hold["cause"].text).font(.headline)
             Text(verbatim: hold["remedy"].text)
             if hold["expires_at"].recorded {
-                Text("Taskdeck cooldown until \(hold["expires_at"].localTime). The provider's reset time may differ.")
+                Text("AgentPane cooldown until \(hold["expires_at"].localTime). The provider's reset time may differ.")
             }
             Text("Check the provider’s limit first. Lifting this app hold won’t reset your quota. Approved work may continue later and use credits.")
             DiagnosticDetails("Hold " + hold.id, hold["created_at"].localTime, hold["attribution"].words, hold["source"].words,
                               hold["failure_hook_event_id"].text, hold["history_observation_id"].text,
                               hold["role_generation_id"].text, hold["transcript_epoch"].text)
-            Button("Lift Taskdeck hold…") { release(hold, session: session) }
+            Button("Lift AgentPane hold…") { release(hold, session: session) }
                 .desktopAction(.primary)
                 .disabled(model.pending != nil || !canRelease(hold, session: session))
-                .accessibilityLabel("Lift Taskdeck hold \(hold.id)")
+                .accessibilityLabel("Lift AgentPane hold \(hold.id)")
             if !canRelease(hold, session: session) {
                 Text("Refresh after the service confirms that this session and its process group have stopped.")
             }
@@ -2069,7 +2075,7 @@ private struct ProviderFailures: View {
         Ticket \(hold["task_id"].text) · Version \(hold["task_version"].metric) · Run \(hold["attempt_id"].text)
         Session \(session.id) · Hold \(hold.id)
         """
-        model.submit("/api/command", body: command, confirm: "Lift Taskdeck hold", detail: detail, onSuccess: { reply in
+        model.submit("/api/command", body: command, confirm: "Lift AgentPane hold", detail: detail, onSuccess: { reply in
             switch reply["result"]["state"].text {
             case "released": model.showError("Hold released. Check Decisions for available actions.")
             case "expired": model.showError("The cooldown had already ended. Nothing changed.")

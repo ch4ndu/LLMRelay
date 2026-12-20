@@ -36,8 +36,8 @@ fn accepted_files_cover_large_binary_links_modes_deletions_and_setup() -> Result
 #[test]
 fn saved_paths_only_reserve_snapshot_metadata_at_the_root() {
     for path in [
-        ".agenticjira-snapshot-meta",
-        ".agenticjira-snapshot-meta/manifest.json",
+        ".agentpane-snapshot-meta",
+        ".agentpane-snapshot-meta/manifest.json",
         "nested/.GiT/config",
         "nested/.git",
         "nested/../file",
@@ -47,8 +47,8 @@ fn saved_paths_only_reserve_snapshot_metadata_at_the_root() {
     ] {
         assert!(!valid_saved_path(path), "{path:?}");
     }
-    assert!(valid_saved_path("docs/.agenticjira-snapshot-meta"));
-    assert!(valid_saved_path("module/.agenticjira-snapshot-meta/index"));
+    assert!(valid_saved_path("docs/.agentpane-snapshot-meta"));
+    assert!(valid_saved_path("module/.agentpane-snapshot-meta/index"));
 }
 
 enum Fixture {
@@ -155,10 +155,10 @@ fn snapshot_diff(fixture: Fixture) -> Result<()> {
         fs::write(repo.join("transient"), "never in the starting commit")?;
         git(&repo, &["add", "transient"]);
         fs::remove_file(repo.join("transient"))?;
-        fs::write(repo.join("docs/.agenticjira-snapshot-meta"), "nested file")?;
-        fs::create_dir_all(repo.join("module/.agenticjira-snapshot-meta"))?;
+        fs::write(repo.join("docs/.agentpane-snapshot-meta"), "nested file")?;
+        fs::create_dir_all(repo.join("module/.agentpane-snapshot-meta"))?;
         fs::write(
-            repo.join("module/.agenticjira-snapshot-meta/index"),
+            repo.join("module/.agentpane-snapshot-meta/index"),
             "nested directory",
         )?;
         fs::File::create(repo.join("large"))?.set_len(crate::snapshot::FILE_LIMIT)?;
@@ -301,8 +301,8 @@ fn snapshot_diff(fixture: Fixture) -> Result<()> {
                 .collect();
             assert_eq!(deletions, ["a1"]);
             for path in [
-                "docs/.agenticjira-snapshot-meta",
-                "module/.agenticjira-snapshot-meta/index",
+                "docs/.agentpane-snapshot-meta",
+                "module/.agentpane-snapshot-meta/index",
             ] {
                 assert!(changes.iter().any(|item| item["path"] == path));
             }

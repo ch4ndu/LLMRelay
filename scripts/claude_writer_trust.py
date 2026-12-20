@@ -35,7 +35,7 @@ def check(worktree, cli, session, root, expected_version):
     marker = root / "trust-start.json"
     if marker.exists() or marker.with_suffix(".tmp").exists():
         raise ValueError("Unexpected previous trust evidence")
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTICJIRA_", "LLMRELAY_"))}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTPANE_", "AGENTICJIRA_", "LLMRELAY_"))}
     env.update(DISABLE_AUTOUPDATER="1", DISABLE_UPDATES="1")
     version = subprocess.check_output([cli, "--version"], text=True, cwd=worktree,
                                       env=env, timeout=10).strip()

@@ -354,7 +354,7 @@ final class TaskPreparation: ObservableObject {
                     model.submitPreparation(command, for: self)
                 case .chooseChecks(let suggestions):
                     self.checkText = suggestions.joined(separator: "\n")
-                    self.status = "How should Taskdeck check this project?"
+                    self.status = "How should AgentPane check this project?"
                     self.choosingChecks = true
                 case .reviewPermission(let item):
                     self.permission = item

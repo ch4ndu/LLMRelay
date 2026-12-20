@@ -10,7 +10,7 @@ struct AcceptedExport: Equatable {
 
         var errorDescription: String? {
             switch self {
-            case .destination: return "Choose a folder outside your projects and Taskdeck’s data folder."
+            case .destination: return "Choose a folder outside your projects and AgentPane’s data folder."
             case .moved: return "A project folder couldn’t be verified. Choose a location outside all Git projects."
             case .existing: return "That name is already in use. Choose another location. Nothing was replaced."
             case .write: return "Couldn’t save the result. Check the available space and choose a writable folder."
@@ -109,7 +109,7 @@ struct AcceptedExport: Equatable {
         guard url.pathExtension.lowercased() == "patch", !data.isEmpty else { throw Failure.destination }
         let folder = try openParent()
         defer { Darwin.close(folder) }
-        let temporary = ".llmrelay-" + UUID().uuidString
+        let temporary = ".agentpane-" + UUID().uuidString
         try write(data, in: folder, name: temporary)
         do { try publish(folder, temporary) }
         catch {
@@ -125,7 +125,7 @@ struct AcceptedExport: Equatable {
                   verify: @MainActor () throws -> Void) async throws {
         let parent = try openParent()
         defer { Darwin.close(parent) }
-        let temporary = ".llmrelay-" + UUID().uuidString
+        let temporary = ".agentpane-" + UUID().uuidString
         guard mkdirat(parent, temporary, 0o700) == 0 else { throw Failure.write }
         let directory = O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC
         let root = openat(parent, temporary, directory)
@@ -193,7 +193,7 @@ struct AcceptedExport: Equatable {
                 var parts = path.utf8.split(separator: 47, omittingEmptySubsequences: false)
                     .map { String(decoding: $0, as: UTF8.self) }
                 guard !path.utf8.contains(0), previous?.utf8.lexicographicallyPrecedes(path.utf8) ?? true,
-                      parts.first != ".agenticjira-snapshot-meta",
+                      parts.first != ".agentpane-snapshot-meta",
                       parts.allSatisfy({ !["", ".", "..", ".git"].contains($0.lowercased()) }),
                       let name = parts.popLast() else { throw Failure.unsafe }
                 index += 1

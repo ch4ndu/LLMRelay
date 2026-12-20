@@ -75,14 +75,14 @@ fn schedule_restart_and_wall_rollback_do_not_grant_a_new_clock() {
 
 #[test]
 fn application_rechecks_drain_and_hold_after_discovery_and_before_each_fire() {
-    let root = std::env::temp_dir().join(format!("llmrelay-intake-gate-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("agentpane-intake-gate-{}", uuid::Uuid::new_v4()));
     let paths = InstancePaths::resolve(Some(root)).unwrap();
     paths.create().unwrap();
     let store = Store::open(&paths.database).unwrap();
     store.lock().unwrap().execute_batch(
             "PRAGMA foreign_keys=OFF;
              INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
-               VALUES('p','p','/tmp/llmrelay-intake','intake','base','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+               VALUES('p','p','/tmp/agentpane-intake','intake','base','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
              INSERT INTO recipe_schedules(id,project_id,name,recipe_revision_id,cadence,anchor_utc,next_fire_utc,paused,version,created_at,updated_at)
                VALUES('s1','p','first','revision','daily','2026-09-25T09:00:00Z','2026-09-25T09:00:00Z',0,1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z'),
                      ('s2','p','second','revision','daily','2026-09-25T09:00:00Z','2026-09-25T09:00:00Z',0,1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');"

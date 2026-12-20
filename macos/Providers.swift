@@ -226,7 +226,7 @@ struct AgyModelMenu: View {
                         }
                     }.fixedSize()
                 }
-                DesktopHelp("AGY models", "Runs agy models with the service’s CLI account. AGY may contact Google. No prompt is sent. Choosing a model keeps the current effort. Taskdeck checks access when you prepare a task.")
+                DesktopHelp("AGY models", "Runs agy models with the service’s CLI account. AGY may contact Google. No prompt is sent. Choosing a model keeps the current effort. AgentPane checks access when you prepare a task.")
             }
             if !lookup.failure.isEmpty {
                 facts("Couldn’t load AGY models. Check the service and try again, or enter an exact model ID.")
@@ -283,7 +283,7 @@ func writerTestStatus(_ task: J, project: J, decisions: [J]) -> String {
         if task["attention"] == "run_next_requested" { return "Preparing the agent check…" }
         let queue = TicketQueueState(task: task, project: project, decisions: decisions)
         if queue.canPrepare {
-            return "Check queued. Taskdeck can run this check while automatic start is off. If preparation stopped, choose Prepare and queue on the original draft."
+            return "Check queued. AgentPane can run this check while automatic start is off. If preparation stopped, choose Prepare and queue on the original draft."
         }
         if queue.decision["reason_code"] == "scheduler.queue_paused" {
             return "Test queued. Automatic start is off. Refresh to check whether this test can be prepared."
@@ -438,7 +438,7 @@ private struct ProviderInspection: View {
         let stale = providerIDs.filter { inspections.previous[$0] != nil }
         HStack {
             Text("Installed providers").font(.title2.bold()).accessibilityAddTraits(.isHeader)
-            DesktopHelp("Local checks", "The service checks its own CLI environment. Sign in through your usual CLI as the user running Taskdeck. Model access, folder trust and project permissions are checked separately.")
+            DesktopHelp("Local checks", "The service checks its own CLI environment. Sign in through your usual CLI as the user running AgentPane. Model access, folder trust and project permissions are checked separately.")
             Spacer()
             Button(inspections.checking.isEmpty ? (stale.isEmpty ? "Check all locally" : "Recheck all locally") : "Checking…") {
                 inspections.check(providerIDs.map { ModelChoice(provider: $0) }, model: model)
@@ -448,7 +448,7 @@ private struct ProviderInspection: View {
             Text(verbatim: "Previous checks need refreshing · " + stale.map(providerName).joined(separator: ", "))
         }
         facts("Free · No model requests, installations or project changes. Sign-in stays in your usual provider CLI.")
-        facts("Choose the agent or team on your task. Taskdeck checks access before the task starts.")
+        facts("Choose the agent or team on your task. AgentPane checks access before the task starts.")
         ForEach(providerIDs, id: \.self) { provider in
             ProviderRow(model: model, provider: provider)
         }
@@ -640,8 +640,8 @@ func agyProbeIssue(_ installation: J, status: J) -> String? {
     }
     switch status["sign_in"].text {
     case "cli_available", "unchecked": return nil
-    case "authentication_required": return "Open agy in Terminal as the user running Taskdeck and sign in."
-    default: return "The service could not confirm AGY sign-in. Open agy in Terminal as the user running Taskdeck to check the account."
+    case "authentication_required": return "Open agy in Terminal as the user running AgentPane and sign in."
+    default: return "The service could not confirm AGY sign-in. Open agy in Terminal as the user running AgentPane to check the account."
     }
 }
 
@@ -662,9 +662,9 @@ private extension ProviderObservation {
 
     var installationIssue: String {
         if installation["executable_path"].text.isEmpty {
-            return "Taskdeck can’t find \(providerName(provider)). Check that the tool is installed for this Mac account, then check again. Sign-in hasn’t been checked."
+            return "AgentPane can’t find \(providerName(provider)). Check that the tool is installed for this Mac account, then check again. Sign-in hasn’t been checked."
         }
-        return "Taskdeck found \(providerName(provider)) but couldn’t read its version. Check the installation, then check again."
+        return "AgentPane found \(providerName(provider)) but couldn’t read its version. Check the installation, then check again."
     }
 
     var signIn: String {
@@ -688,8 +688,7 @@ private extension ProviderObservation {
             return "Sign-in unchecked for this version. Check the account in the CLI."
         default:
             // The service distinguishes a negative Claude login result from an inconclusive check in guidance.
-            if provider == "claude" && installation["guidance"].text ==
-                "Claude Code sign-in is unavailable to this service. Sign in through Claude Code as the user running Taskdeck, then inspect again." {
+            if provider == "claude" && installation["guidance"].text.hasPrefix("Claude Code sign-in is unavailable to this service.") {
                 return "Signed out for this service. Sign in through Claude Code, then check again."
             }
             let command = provider == "claude" ? "claude auth status" : "codex login status"
@@ -862,7 +861,7 @@ struct ConversationInspection: View {
                 }
         }
         if support == .unknown {
-            Text("Taskdeck checks access before starting a conversation.")
+            Text("AgentPane checks access before starting a conversation.")
                 .font(.callout).foregroundColor(.secondary)
         }
     }
@@ -871,7 +870,7 @@ struct ConversationInspection: View {
 enum GeminiQuota {
     static func details(_ item: J) -> [String] {
         if item["gemini_quota_status"] == "unsupported" {
-            return ["This version does not support quota checks in Taskdeck. Check usage in the AGY CLI."]
+            return ["This version does not support quota checks in AgentPane. Check usage in the AGY CLI."]
         }
         if item["gemini_quota_status"] == "unchecked" {
             return ["Gemini quota was not checked. Check usage in the AGY CLI."]
@@ -1029,7 +1028,7 @@ private struct ProjectVerification: View {
             if let execution = WriterScope.validatedExecution(model.state, projectID: model.projectID) {
                 let admissions = execution["admissions"].items
                 if admissions.isEmpty {
-                    Text("No agent checks yet. Taskdeck checks your selection when you add a Single agent task to To do.")
+                    Text("No agent checks yet. AgentPane checks your selection when you add a Single agent task to To do.")
                 }
                 ForEach(admissions, id: \.id) { admission in
                     writerCheck(admission, execution: execution)
@@ -1075,7 +1074,7 @@ private struct ProjectVerification: View {
         if checks == nil {
             Text("Team checks are unavailable. Choose Refresh to try again.")
         } else if checks?.isEmpty == true {
-            Text("No team checks yet. Taskdeck checks your team when you add a TRIP task to To do.")
+            Text("No team checks yet. AgentPane checks your team when you add a TRIP task to To do.")
         }
         ForEach(checks ?? [], id: \.id) { check in
             let task = model.state["tasks"].items.first {

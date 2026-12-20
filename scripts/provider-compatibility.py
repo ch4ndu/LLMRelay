@@ -1,4 +1,4 @@
-"""Prepare, review, sign or publish a complete LLMRelay compatibility catalog."""
+"""Prepare, review, sign or publish a complete AgentPane compatibility catalog."""
 import argparse
 import base64
 from datetime import datetime, timedelta, timezone
@@ -185,7 +185,7 @@ def publish(payload, data, previous_bytes):
         asset.write_bytes(data)
         print("Creating draft", tag, flush=True)
         gh("create", tag, str(asset), "--draft", "--title", f"Compatibility update {number}",
-           "--notes", f"Signed LLMRelay compatibility catalog, sequence {number}.")
+           "--notes", f"Signed AgentPane compatibility catalog, sequence {number}.")
         gh("edit", tag, "--draft=false", "--latest")
         require(download() == data, "Public download differs. Inspect the published release.")
     print("Verified anonymous download", DOWNLOAD)
@@ -193,7 +193,7 @@ def publish(payload, data, previous_bytes):
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--host", type=Path, default=ROOT / "target/release/llmrelay")
+    parser.add_argument("--host", type=Path, default=ROOT / "target/release/agentpane")
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("prepare", "review", "sign", "publish"):
         command = commands.add_parser(name, allow_abbrev=False)

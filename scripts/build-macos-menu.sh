@@ -54,15 +54,19 @@ build_config = {'architecture': platform.machine(), 'swift_target': f'{platform.
         'swiftc': tool_identity(swiftc, ['--version'])},
     'environment_hashes': {name: hashlib.sha256(os.environ.get(name, '').encode()).hexdigest()
         for name in ('SDKROOT', 'DEVELOPER_DIR', 'MACOSX_DEPLOYMENT_TARGET', 'RUSTUP_TOOLCHAIN', 'RUSTC', 'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_TARGET_DIR', 'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER')}}
-release_hashes = {} if mode == 'prepare' else {name: digest(root / 'target/release' / name) for name in ('llmrelay', 'agenticjira')}
+release_cli = root / 'target/release/agentpane'
+release_hashes = {} if mode == 'prepare' else {release_cli.name: digest(release_cli)}
 candidate = hashlib.sha256(json.dumps([source, build_config, release_hashes], sort_keys=True).encode()).hexdigest()
-bundle = root / '.local/native-menu' / candidate / 'Taskdeck.app'
+bundle = root / '.local/native-menu' / candidate / 'AgentPane.app'
+app_executable = bundle / 'Contents/MacOS/AgentPane'
+bundled_cli = bundle / 'Contents/Helpers/agentpane'
+plist = bundle / 'Contents/Info.plist'
 resources = bundle / 'Contents/Resources'
 icons = {resources / f'{name}.icns': root / 'macos/Icons' / f'{name}.icns'
          for name in ('Flare', 'Ember', 'Tide', 'Grove', 'Iris', 'Porcelain')}
-bundle_files = [bundle / 'Contents/MacOS/Taskdeck', bundle / 'Contents/MacOS/llmrelay', bundle / 'Contents/Info.plist', *icons]
-products = [*bundle_files, root / 'target/release/llmrelay', root / 'target/release/agenticjira']
-for path in (bundle.parent, bundle, bundle / 'Contents', bundle / 'Contents/MacOS', resources):
+bundle_files = [app_executable, bundled_cli, plist, *icons]
+products = [*bundle_files, release_cli]
+for path in (bundle.parent, bundle, bundle / 'Contents', app_executable.parent, bundled_cli.parent, resources):
     if path.is_symlink(): raise SystemExit('Native bundle output path must not be a symlink')
 
 def valid_timestamp(value):
@@ -82,18 +86,18 @@ def inspect_bundle():
     if actual != set(bundle_files): raise SystemExit('Unexpected bundle content')
     for path in bundle.rglob('*'):
         if path.is_symlink(): raise SystemExit('Bundle symlink refused')
-    info = plistlib.loads((bundle / 'Contents/Info.plist').read_bytes())
-    if (info.get('CFBundleName') != 'Taskdeck' or info.get('CFBundleDisplayName') != 'Taskdeck'
-            or info.get('CFBundleExecutable') != 'Taskdeck' or info.get('CFBundleIdentifier') != 'com.llmrelay.menu'
+    info = plistlib.loads(plist.read_bytes())
+    if (info.get('CFBundleName') != 'AgentPane' or info.get('CFBundleDisplayName') != 'AgentPane'
+            or info.get('CFBundleExecutable') != 'AgentPane' or info.get('CFBundleIdentifier') != 'com.agentpane.menu'
             or info.get('CFBundleIconFile') != 'Flare.icns'
             or info.get('CFBundlePackageType') != 'APPL' or info.get('LSMinimumSystemVersion') != '12.0'
             or info.get('LSUIElement') is not False or info.get('LSBackgroundOnly', False) is not False):
         raise SystemExit('Native bundle contract mismatch')
-    if digest(products[1]) != digest(root / 'target/release/llmrelay'): raise SystemExit('Bundled CLI differs from the verified release executable')
-    if digest(products[2]) != digest(root / 'macos/Info.plist'): raise SystemExit('Bundled plist differs from the reviewed resource')
+    if digest(bundled_cli) != digest(release_cli): raise SystemExit('Bundled CLI differs from the verified release executable')
+    if digest(plist) != digest(root / 'macos/Info.plist'): raise SystemExit('Bundled plist differs from the reviewed resource')
     for destination, icon in icons.items():
         if digest(destination) != digest(icon): raise SystemExit(f'Bundled icon differs from the reviewed resource: {icon.name}')
-    if not all(os.access(path, os.X_OK) for path in (products[0], products[1])): raise SystemExit('Bundled programs are not executable')
+    if not all(os.access(path, os.X_OK) for path in (app_executable, bundled_cli)): raise SystemExit('Bundled programs are not executable')
 
 if mode == 'prepare':
     if started_path.is_symlink(): raise SystemExit('Verification start record must not be a symlink')
@@ -106,14 +110,14 @@ elif mode == 'compile':
         subprocess.run(['/usr/bin/xcrun', 'swiftc', '-swift-version', '5', '-target', build_config['swift_target'],
             'macos/TerminalScreen.swift', 'scripts/check-macos-terminal.swift', '-o', check], check=True)
         subprocess.run([check], check=True)
-    directory = bundle / 'Contents/MacOS'
     if bundle.exists(): inspect_bundle()
-    directory.mkdir(parents=True, exist_ok=True)
+    app_executable.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(['/usr/bin/xcrun', 'swiftc', '-swift-version', '5', '-parse-as-library', '-target', build_config['swift_target'],
         '-O', '-framework', 'AppKit', '-framework', 'SwiftUI', '-framework', 'UserNotifications', '-framework', 'CryptoKit',
-        *map(str, sorted((root / 'macos').glob('*.swift'))), '-o', str(products[0])], check=True)
-    shutil.copy2(root / 'target/release/llmrelay', products[1])
-    shutil.copy2(root / 'macos/Info.plist', products[2])
+        *map(str, sorted((root / 'macos').glob('*.swift'))), '-o', str(app_executable)], check=True)
+    bundled_cli.parent.mkdir(exist_ok=True)
+    shutil.copy2(release_cli, bundled_cli)
+    shutil.copy2(root / 'macos/Info.plist', plist)
     resources.mkdir(exist_ok=True)
     for destination, icon in icons.items():
         shutil.copy2(icon, destination)

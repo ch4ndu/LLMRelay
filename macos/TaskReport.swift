@@ -63,7 +63,7 @@ struct TaskReport: Identifiable, Equatable {
         header {border-bottom:1px solid #8888} h1 {line-height:1.2}
         section {white-space:pre-wrap;margin:24px 0} footer {border-top:1px solid #8888;font-size:14px}
         </style></head><body><main>
-        <header><p>Taskdeck · \(escape(title))</p><h1>\(escape(taskTitle))</h1><p>\(escape(status))</p></header>
+        <header><p>AgentPane · \(escape(title))</p><h1>\(escape(taskTitle))</h1><p>\(escape(status))</p></header>
         <section>\(escape(text))</section>
         <footer><p>Task \(escape(key[3])) · Run \(escape(key[4]))</p>
         <p>Source \(escape(source))</p><p>Revision \(escape(revision))</p></footer>
@@ -113,7 +113,7 @@ struct ReportReader: View {
     private func save() {
         let panel = NSSavePanel()
         panel.title = "Save a copy of this report"
-        panel.nameFieldStringValue = "Taskdeck-" + report.kind + "-" + String(desktopDigest(report.source).prefix(8)) + ".html"
+        panel.nameFieldStringValue = "AgentPane-" + report.kind + "-" + String(desktopDigest(report.source).prefix(8)) + ".html"
         panel.allowedContentTypes = [.html]
         panel.message = "Choose a new file. This report may contain private project details."
         guard panel.runModal() == .OK, let url = panel.url, current else { return }

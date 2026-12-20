@@ -1,7 +1,7 @@
 {
-  "id": "trip-explorer-0.12.0-llmrelay-1",
+  "id": "trip-explorer-0.9.0-agentpane-1",
   "schema": 2,
-  "package_version": "0.12.0",
+  "package_version": "0.9.0",
   "roles": [
     "manager",
     "explorer",

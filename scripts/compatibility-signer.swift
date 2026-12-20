@@ -1,4 +1,4 @@
-// Maintainer tool only. LLMRelay never needs access to the signing key.
+// Maintainer tool only. AgentPane never needs access to the signing key.
 import CryptoKit
 import Foundation
 import Security

@@ -27,10 +27,10 @@ struct ProjectInspection {
         let issue: String?
         switch reply["problem"].text {
         case "no_commit": issue = "This project needs a first Git commit. Commit your files, then choose the folder again."
-        case "submodules": issue = "This project uses Git submodules. Taskdeck can’t copy them safely yet. Choose a project without submodules."
+        case "submodules": issue = "This project uses Git submodules. AgentPane can’t copy them safely yet. Choose a project without submodules."
         case "unreadable":
             issue = headOnly ? "The folder is missing or unavailable. Check its location and access."
-                : "Taskdeck couldn’t read this Git project. Check folder access and choose the top-level project folder."
+                : "AgentPane couldn’t read this Git project. Check folder access and choose the top-level project folder."
         default: issue = nil
         }
         return Self(branch: reply["branch"].isNull ? nil : reply["branch"].text, commit: reply["commit"].text,

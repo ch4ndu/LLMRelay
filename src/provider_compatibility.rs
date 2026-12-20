@@ -195,7 +195,7 @@ pub enum CompatibilityStatus {
 #[serde(rename_all = "snake_case")]
 pub enum SafeAction {
     InstallSupportedProviderVersion,
-    UpdateLlmrelayRelease,
+    UpdateAgentPaneRelease,
     RequalifyExactProfile,
     InspectLocalProviderConfiguration,
     ContactOperator,
@@ -536,6 +536,8 @@ pub const SINGLE_AGENT_CHANNEL_OPERATIONS: [&str; 4] =
 /// A compiled, versioned execution policy (schema 1). It is derived from this
 /// release's code and the provider's policy-mode contract, never authored by a
 /// user, and its hash never enters a legacy TRIP identity.
+/// Policy IDs and revision names are part of the reviewed bytes, independent
+/// of the app's display name and executable.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ExecutionPolicy {
     pub schema: u32,
@@ -609,7 +611,7 @@ impl ExecutionPolicy {
         digest(&serde_json::to_vec(self).expect("serialize compiled execution policy"))
     }
 
-    /// The adapter contract a profile revision pins: what LLMRelay passes to
+    /// The adapter contract a profile revision pins: what AgentPane passes to
     /// the provider for this mode, independent of the installed version.
     pub fn adapter_hash(&self) -> String {
         digest(
@@ -1214,7 +1216,7 @@ impl BundleSet {
             if let CompatibilityError::InvalidManifest { explanation } = &mut error {
                 explanation.status = CompatibilityStatus::AmbiguousManifest;
                 explanation.message =
-                    "The embedded compatibility selectors overlap; update LLMRelay.".into();
+                    "The embedded compatibility selectors overlap; update AgentPane.".into();
             }
             return Err(error);
         }
@@ -1258,7 +1260,7 @@ impl BundleSet {
                     predicate_id: None,
                     missing_evidence: vec!["reviewed_exact_version_predicate".into()],
                     action: if pack.selectors.is_empty() {
-                        SafeAction::UpdateLlmrelayRelease
+                        SafeAction::UpdateAgentPaneRelease
                     } else {
                         SafeAction::InstallSupportedProviderVersion
                     },
@@ -1671,8 +1673,8 @@ fn invalid_manifest() -> CompatibilityError {
             short_hash: None,
             predicate_id: None,
             missing_evidence: Vec::new(),
-            action: SafeAction::UpdateLlmrelayRelease,
-            message: "The embedded compatibility contract is invalid; update LLMRelay.".into(),
+            action: SafeAction::UpdateAgentPaneRelease,
+            message: "The embedded compatibility contract is invalid; update AgentPane.".into(),
         },
     }
 }

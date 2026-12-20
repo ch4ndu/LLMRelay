@@ -2420,7 +2420,7 @@ private struct TripChecks: View {
             Text("No selected checks are recorded. TRIP needs a required check to finish verification.")
         } else {
             Text("\(passed.count) of \(selected.count) selected checks passed on this result.")
-            if passed.count != selected.count { Text("Taskdeck runs these checks. Agent permissions are separate.") }
+            if passed.count != selected.count { Text("AgentPane runs these checks. Agent permissions are separate.") }
             rows(selected) { selection in
                 Divider()
                 TripCheck(context: context, selection: selection, check: list.first { $0["id"] == selection["check_id"] } ?? .null)
@@ -2527,7 +2527,7 @@ private struct TripCheck: View {
             if auth["authorized"] == false || rerun {
                 let title = rerun ? "Allow one more check" : "Allow one check"
                 Button(title) {
-                    decide(title, "approved", "once", "Let Taskdeck run this check once for this result.\n" + scope)
+                    decide(title, "approved", "once", "Let AgentPane run this check once for this result.\n" + scope)
                 }.desktopAction(auth["authorized"].flag ? .secondary : .primary)
             }
             if !rerun && auth["state"] != "denied" {
@@ -2650,7 +2650,7 @@ private struct SingleChecks: View {
                 HStack {
                     let title = failed ? "Allow one more check" : "Allow one check"
                     Button(title) {
-                        decide(check, title, "authorized", "once", "Let Taskdeck run this command once for this result.\n" + scope)
+                        decide(check, title, "authorized", "once", "Let AgentPane run this command once for this result.\n" + scope)
                     }.desktopAction(.primary)
                     if !failed {
                         Button("Allow for this run…") {

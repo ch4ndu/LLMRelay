@@ -1011,7 +1011,7 @@ pub fn write_history_export(
         }
     };
     let mut text = format!(
-        "LLMRelay recorded output (read-only)\nSession: {session_id}\nEpoch: {epoch}\nRetained through frame: {high_water_sequence}\n{note}\n\n"
+        "AgentPane recorded output (read-only)\nSession: {session_id}\nEpoch: {epoch}\nRetained through frame: {high_water_sequence}\n{note}\n\n"
     );
     text.push_str(&recorded_history_text(&frames));
     if !text.ends_with('\n') {
@@ -1081,7 +1081,7 @@ pub fn open_bound_history_export(path: &Path, expected_hash: &str) -> Result<Fil
     if bytes.len() as u64 > MAX_HISTORY_EXPORT_BYTES
         || hex::encode(Sha256::digest(&bytes)) != expected_hash
     {
-        bail!("history output changed after this pane was requested; reopen the pane from History in Taskdeck")
+        bail!("history output changed after this pane was requested; reopen the pane from History in AgentPane")
     }
     file.rewind()?;
     Ok(file)
@@ -1154,12 +1154,12 @@ mod summary_tests {
     #[test]
     fn transcript_paths_reject_traversal_and_symlink_targets_without_mutation() {
         let root = std::env::temp_dir().join(format!(
-            "agenticjira-transcript-paths-{}",
+            "agentpane-transcript-paths-{}",
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&root).unwrap();
         let outside = root.parent().unwrap().join(format!(
-            "agenticjira-transcript-outside-{}.jsonl",
+            "agentpane-transcript-outside-{}.jsonl",
             uuid::Uuid::new_v4()
         ));
         let sentinel = b"malformed outside transcript sentinel";
@@ -1177,7 +1177,7 @@ mod summary_tests {
     #[test]
     fn recent_output_summary_is_bounded_and_strips_terminal_controls() {
         let root = std::env::temp_dir().join(format!(
-            "agenticjira-transcript-summary-{}",
+            "agentpane-transcript-summary-{}",
             uuid::Uuid::new_v4()
         ));
         let session = uuid::Uuid::new_v4().to_string();
@@ -1311,8 +1311,7 @@ mod summary_tests {
     }
 
     fn history_root(name: &str) -> PathBuf {
-        let root =
-            std::env::temp_dir().join(format!("agenticjira-{name}-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("agentpane-{name}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         root
     }
@@ -1457,7 +1456,7 @@ mod summary_tests {
                 .join(format!("{session}-{epoch}.txt"))
         );
         let text = std::fs::read_to_string(&export.path).unwrap();
-        assert!(text.starts_with("LLMRelay recorded output (read-only)\n"));
+        assert!(text.starts_with("AgentPane recorded output (read-only)\n"));
         assert!(text.contains(
             "Retained through frame: 1\nAll retained output for this epoch is included."
         ));

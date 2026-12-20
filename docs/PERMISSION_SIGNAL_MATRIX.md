@@ -1,7 +1,7 @@
 # Permission and provider signal matrix
 
 > Historical comparison for the provider versions below. For the current
-> Taskdeck app, see [permissions](SECURITY.md), [Watch and terminal
+> AgentPane app, see [permissions](SECURITY.md), [Watch and terminal
 > prompts](TASKDECK_MANAGER.md) and [provider updates](PROVIDER_COMPATIBILITY.md).
 
 LLMRelay owns task state, permission decisions and workflow review. Provider hooks describe observed native activity; a notification, response write or open process is not task acceptance. This matrix distinguishes supported signals from prompts that remain visible only in agent output.

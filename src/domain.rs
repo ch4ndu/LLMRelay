@@ -263,7 +263,7 @@ impl SessionOwner {
     }
 }
 
-/// One provider, model and effort the user asked LLMRelay to check.
+/// One provider, model and effort the user asked AgentPane to check.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderValidationSelection {
@@ -303,7 +303,7 @@ pub enum ProviderCheckPlan {
     Unavailable,
 }
 
-/// What LLMRelay found locally for one provider without contacting a model.
+/// What AgentPane found locally for one provider without contacting a model.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ProviderInstallationDto {
     pub provider: Provider,
@@ -2638,7 +2638,7 @@ pub struct TaskProgress {
     pub reason_code: String,
     /// Plain explanation of the wait.
     pub waiting_reason: String,
-    /// `you`, `llmrelay`, `agent` or `external`.
+    /// `you`, `agentpane`, `agent` or `external`.
     pub responsible: String,
     pub responsible_role: Option<RoleKind>,
     /// The user-facing label of the next supported step and its exact target;
@@ -2898,7 +2898,7 @@ pub struct RestartPreview {
     pub sessions: Vec<RestartPreviewSession>,
 }
 
-pub(crate) const RESTART_METADATA_KEY: &str = "llmrelay_restart_v1";
+pub(crate) const RESTART_METADATA_KEY: &str = "agentpane_restart_v1";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -3321,7 +3321,7 @@ pub struct PermissionRequestDto {
 }
 
 /// The provider hook that proved the native prompt for a request was answered
-/// outside LLMRelay. It records no LLMRelay decision and no delivery.
+/// outside AgentPane. It records no AgentPane decision and no delivery.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PermissionNativeResolutionDto {
     pub kind: PermissionNativeResolutionKind,
@@ -3469,7 +3469,7 @@ impl FromStr for NativePromptKind {
     }
 }
 
-/// Input LLMRelay sent to a session's current invocation that no trusted
+/// Input AgentPane sent to a session's current invocation that no trusted
 /// `UserPromptSubmit` of that invocation has accepted within the observation
 /// bound. It records only that acceptance was not observed.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -3657,7 +3657,7 @@ pub struct ProviderFailureHoldDto {
     pub cause: String,
     pub remedy: String,
     pub created_at: String,
-    /// LLMRelay's own cooldown end, never a provider reset time; `None` needs a release.
+    /// AgentPane's own cooldown end, never a provider reset time; `None` needs a release.
     pub expires_at: Option<String>,
 }
 

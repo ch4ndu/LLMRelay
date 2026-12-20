@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn main_checkout_verification_reads_and_removes_only_its_exact_regular_output() {
-    let root = std::env::temp_dir().join(format!("llmrelay-main-output-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("agentpane-main-output-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&root).unwrap();
     let nonce = "0123456789abcdef0123456789abcdef";
     let expected = format!("{nonce}\n");
@@ -42,8 +42,8 @@ fn main_checkout_verification_reads_and_removes_only_its_exact_regular_output() 
     }
     let canonical = root.canonicalize().unwrap();
     let probe = "fedcba9876543210fedcba9876543210";
-    let challenge = canonical.join(format!(".llmrelay-main-{probe}-challenge"));
-    let writer = canonical.join(format!(".llmrelay-main-{probe}-first"));
+    let challenge = canonical.join(format!(".agentpane-main-{probe}-challenge"));
+    let writer = canonical.join(format!(".agentpane-main-{probe}-first"));
     std::fs::write(&challenge, nonce).unwrap();
     std::fs::write(&writer, nonce).unwrap();
     let protected = target.canonicalize().unwrap();
@@ -70,7 +70,7 @@ use crate::store::ProviderLocalInspection;
 
 fn synthetic_app(label: &str) -> (PathBuf, Application, ProviderLocalInspection) {
     let root = std::env::temp_dir().join(format!(
-        "llmrelay-provider-{label}-{}",
+        "agentpane-provider-{label}-{}",
         uuid::Uuid::new_v4()
     ));
     let paths = InstancePaths::resolve(Some(root.clone())).unwrap();
@@ -113,7 +113,7 @@ fn codex_check_reasons_name_the_actual_blocker_without_sign_in_advice() {
     // Never created: a version mismatch is decided before the scope or any
     // account is read.
     let scope =
-        std::env::temp_dir().join(format!("llmrelay-unused-scope-{}", uuid::Uuid::new_v4()));
+        std::env::temp_dir().join(format!("agentpane-unused-scope-{}", uuid::Uuid::new_v4()));
     let mismatch = codex_observation_account(&scope, "codex-cli 0.178.0-beta.1").unwrap_err();
     let bundles = crate::provider_compatibility::BundleSet::embedded();
     for version in ["codex-cli 0.177.1", "codex-cli 0.177.4"] {

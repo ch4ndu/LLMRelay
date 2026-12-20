@@ -257,8 +257,8 @@ async fn pair(root: &Path, result: &mut Value) -> Result<()> {
 #[ignore = "paid Codex Explorer diagnostic, one fresh and one retained turn with explicit approval"]
 async fn explorer_pair() -> Result<()> {
     let root = std::path::PathBuf::from(
-        std::env::var_os("LLMRELAY_CODEX_TRIP_PAIR_DIR")
-            .context("Set LLMRELAY_CODEX_TRIP_PAIR_DIR to a new private folder")?,
+        std::env::var_os("AGENTPANE_CODEX_TRIP_PAIR_DIR")
+            .context("Set AGENTPANE_CODEX_TRIP_PAIR_DIR to a new private folder")?,
     );
     let local = Path::new(env!("CARGO_MANIFEST_DIR"))
         .canonicalize()?
@@ -269,7 +269,7 @@ async fn explorer_pair() -> Result<()> {
         "Use a fresh directory under the project .local folder"
     );
     fs::DirBuilder::new().mode(0o700).create(&root)?;
-    let version = std::env::var("LLMRELAY_CODEX_TRIP_PAIR_VERSION")
+    let version = std::env::var("AGENTPANE_CODEX_TRIP_PAIR_VERSION")
         .unwrap_or_else(|_| super::ORIGINAL_BRIDGE_VERSION.into());
     let mut result = json!({"success":false,"role":"explorer","model":MODEL,"version":version,
         "bridge_pid":std::process::id(),"first":{"events":[]},"recall":{"events":[]}});

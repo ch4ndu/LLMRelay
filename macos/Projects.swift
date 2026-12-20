@@ -119,7 +119,7 @@ struct TeamAccess {
     var hint: String {
         if let folderIssue { return folderIssue }
         if blocked { return "Open the task and choose Prepare and queue to check the team." }
-        return "Taskdeck checks access again before queueing."
+        return "AgentPane checks access again before queueing."
     }
 
     func forTicket(_ task: J, project: J) -> Self {
@@ -306,7 +306,7 @@ private struct ProjectFolder {
             return Self(input: input, problem: "Folder not found. Choose an existing project folder.")
         }
         guard files.isReadableFile(atPath: url.path) else {
-            return Self(input: input, problem: "Taskdeck can’t read this folder. Check access in Finder.")
+            return Self(input: input, problem: "AgentPane can’t read this folder. Check access in Finder.")
         }
         let marker = url.appendingPathComponent(".git")
         guard files.fileExists(atPath: marker.path, isDirectory: &directory) else {
@@ -483,7 +483,7 @@ struct ProjectsView: View {
                         result.inspection = inspection
                         result.problem = inspection.problem
                     } catch DesktopError.unsupported {
-                        result.problem = "Update the Taskdeck service before adding this project. It needs to check your Git folder first."
+                        result.problem = "Update the AgentPane service before adding this project. It needs to check your Git folder first."
                     } catch {
                         result.problem = error.localizedDescription
                     }
@@ -716,7 +716,7 @@ private struct RepositorySettings: View {
             } else if let inspected = candidate?.inspection, let canonical = candidate?.path {
                 Text("Current · \(inspected.summary)").textSelection(.enabled)
                 if inspected.identity != project["repository_identity"].text {
-                    Text("Taskdeck can’t match this folder to the saved project. Restore its original location or add this folder as a separate project.").foregroundColor(.orange)
+                    Text("AgentPane can’t match this folder to the saved project. Restore its original location or add this folder as a separate project.").foregroundColor(.orange)
                 } else if saved == inspected.commit && canonical == savedPath {
                     Text("The folder and commit match.")
                 } else {
@@ -1022,12 +1022,12 @@ private struct ProjectChecks: View {
         Text("Pending additions").font(.headline)
         Text(verbatim: commands).font(.body.monospaced()).textSelection(.enabled)
         if setup["state"] == "draft", setup.canCheckTeam {
-            Text("Check whether Taskdeck can reuse the team’s access. No agent will start.")
+            Text("Check whether AgentPane can reuse the team’s access. No agent will start.")
             Button("Check access…") {
                 context.setupAction(["action": "authorize_setup_probes", "setup_operation_id": context.setupID,
                                      "proposal_hash": setup["proposal_hash"]],
                                     "Check team access",
-                                    "Allow Taskdeck to check saved results and prepare any missing tests. Starting agents requires separate approval.\n\n" + commands)
+                                    "Allow AgentPane to check saved results and prepare any missing tests. Starting agents requires separate approval.\n\n" + commands)
             }.disabled(context.mutationIssue != nil)
         } else if setup.canCheckTeam, setup["state"].oneOf("preflight_complete", "probing"),
                   setup["probe_status"]["issued_permits"] == 0 ||
@@ -1285,7 +1285,7 @@ private struct InterruptedFileUpdate: View {
             if matchesInstallation(setup) {
                 recovery
             } else {
-                Text("Taskdeck couldn’t verify these files. Refresh and check Diagnostics.")
+                Text("AgentPane couldn’t verify these files. Refresh and check Diagnostics.")
             }
         }
     }
@@ -1355,7 +1355,7 @@ func taskTeamProposal(project: J, setup: J, roles: [String: TicketRole], checks:
     }
     for role in setupRoles.dropFirst() {
         guard let choice = roles[role], choice.config.completeProfile else { return nil }
-        let adapter = "llmrelay_" + choice.provider
+        let adapter = "agentpane_" + choice.provider
         var profile = choice.config
         profile["adapter"] = .string(adapter)
         profile["authority"] = .string(role.setupAuthority)

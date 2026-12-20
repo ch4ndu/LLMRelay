@@ -46,14 +46,14 @@ private enum MenuError: LocalizedError {
 }
 
 private final class CommandRunner: Sendable {
-    private let queue = DispatchQueue(label: "com.llmrelay.menu.commands")
+    private let queue = DispatchQueue(label: "com.agentpane.menu.commands")
     private let desktopQueue = OperationQueue()
     private let executable: URL
     init() throws {
-        let url = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/llmrelay")
+        let url = BundledCLI.url
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
         guard values.isRegularFile == true, values.isSymbolicLink != true else {
-            throw MenuError.message("The bundled Taskdeck executable is missing or was replaced by a link. Reinstall the package.")
+            throw MenuError.message("The bundled AgentPane service executable is missing or was replaced by a link. Reinstall the package.")
         }
         executable = url
         desktopQueue.maxConcurrentOperationCount = 3
@@ -236,6 +236,9 @@ private final class CommandRunner: Sendable {
                     || detail.contains("protocol descriptor") { throw DesktopError.unsupported }
                 throw DesktopError.unavailable
             }
+            if arguments == ["resolve"], detail.hasPrefix("agentpane: This folder contains an earlier database at ") {
+                throw MenuError.message("AgentPane can’t migrate the earlier database in this folder. Reopen AgentPane with --data-dir and a new folder to keep your existing data intact.")
+            }
             if detail.contains("The selected instance changed.")
                 || detail.contains("Desktop response belongs to a different instance") {
                 throw WorkspaceProblem.changed
@@ -294,7 +297,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.title = "Taskdeck"
+        item.button?.title = "AgentPane"
         center.delegate = self
         installMainMenu()
         do {
@@ -305,7 +308,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                     ? (arguments.dropFirst(index + 1).first ?? "")
                     : String(argument.dropFirst("--data-dir=".count))
                 guard !workspace.explicitFolder, folder.hasPrefix("/") else {
-                    throw MenuError.message("Open Taskdeck with one absolute data folder path.")
+                    throw MenuError.message("Open AgentPane with one absolute data folder path.")
                 }
                 selectedRoot = folder
                 workspace.explicitFolder = true
@@ -327,15 +330,15 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             item.submenu = menu
             return menu
         }
-        let app = submenu("Taskdeck")
-        app.addItem(withTitle: "About Taskdeck", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        let app = submenu("AgentPane")
+        app.addItem(withTitle: "About AgentPane", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         app.addItem(.separator())
-        app.addItem(withTitle: "Hide Taskdeck", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        app.addItem(withTitle: "Hide AgentPane", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         app.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
             .keyEquivalentModifierMask = [.command, .option]
         app.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         app.addItem(.separator())
-        app.addItem(withTitle: "Quit Taskdeck", action: #selector(quit), keyEquivalent: "q").target = self
+        app.addItem(withTitle: "Quit AgentPane", action: #selector(quit), keyEquivalent: "q").target = self
         submenu("File").addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         let edit = submenu("Edit")
         edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
@@ -367,7 +370,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         if window == nil {
             let root = DesktopShell(model: desktop, workspace: workspace) { [weak self] in self?.send($0) }
             let window = NSWindow(contentViewController: NSHostingController(rootView: root))
-            window.title = "Taskdeck"
+            window.title = "AgentPane"
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
             window.contentMinSize = NSSize(width: 968, height: 540)
             window.setContentSize(NSSize(width: 1330, height: 808))
@@ -612,7 +615,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private func digest(_ text: String) -> String { SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined() }
-    private func requestID(_ episode: String) -> String { "llmrelay.\(digest((identity?.instance_key ?? "") + ":" + episode))" }
+    private func requestID(_ episode: String) -> String { "agentpane.\(digest((identity?.instance_key ?? "") + ":" + episode))" }
 
     private func handleReadFailure(_ problem: WorkspaceProblem) {
         if desktop.hasOpenWork {
@@ -938,9 +941,9 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         if workspace.notificationsDenied { row("Notification settings…", #selector(notificationSettings)) }
         row("Show diagnostics folder", #selector(showDiagnostics), enabled: identity != nil)
         row("Refresh status", #selector(refresh), enabled: runner != nil)
-        row("Quit Taskdeck and stop service", #selector(quit))
+        row("Quit AgentPane and stop service", #selector(quit))
         item.menu = menu
-        item.button?.title = status?.observed == .draining || workspace.shutdown == .stopping ? "Taskdeck · stopping" : "Taskdeck"
+        item.button?.title = status?.observed == .draining || workspace.shutdown == .stopping ? "AgentPane · stopping" : "AgentPane"
     }
 
     private var canChangeLogin: Bool {
@@ -962,7 +965,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         if status.login_enabled {
             let alert = NSAlert()
             alert.messageText = "Replace the service and turn off start at login?"
-            alert.informativeText = "Your data will stay in this folder. To restore automatic startup, choose Enable start at login in the Taskdeck menu after installation."
+            alert.informativeText = "Your data will stay in this folder. To restore automatic startup, choose Enable start at login in the AgentPane menu after installation."
             alert.addButton(withTitle: "Cancel")
             alert.addButton(withTitle: status.installTitle)
             timer?.invalidate()
@@ -976,7 +979,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             let result = try JSONDecoder().decode(ServiceStatus.self, from: data)
             guard result.data_dir == status.data_dir, result.generation == status.generation,
                   result.observed == .running, result.incarnation?.isEmpty == false else {
-                throw MenuError.message("Taskdeck couldn’t confirm that this service started. Refresh status before retrying.")
+                throw MenuError.message("AgentPane couldn’t confirm that this service started. Refresh status before retrying.")
             }
         }
     }
@@ -1014,7 +1017,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         guard desktop.flushForms() else { presentWorkspace(); return .terminateCancel }
         guard let runner, let identity else {
             let alert = NSAlert()
-            alert.messageText = "Taskdeck couldn’t identify the selected service"
+            alert.messageText = "AgentPane couldn’t identify the selected service"
             alert.informativeText = "Quitting the app may leave a service running." +
                 (desktop.hasDraft || hasComments ? " You’ll lose unsaved changes." : "")
             alert.addButton(withTitle: "Keep open")
@@ -1056,7 +1059,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             details.append("Stopping can interrupt agents and checks for the items below.")
             affected = names
         case .unknown:
-            details.append("Taskdeck couldn’t check for active work. Stopping the service can interrupt agents and checks.")
+            details.append("AgentPane couldn’t check for active work. Stopping the service can interrupt agents and checks.")
         case .idle: break
         }
         let discard = quitting && desktop.hasDraft
@@ -1161,7 +1164,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     @objc private func notificationSettings() {
         guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.notifications"),
               NSWorkspace.shared.open(url) else {
-            notice = "Open Notifications in System Settings or System Preferences and allow alerts for Taskdeck."
+            notice = "Open Notifications in System Settings or System Preferences and allow alerts for AgentPane."
             return
         }
     }
@@ -1190,7 +1193,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         guard let identity else { throw MenuError.message("No instance is selected.") }
         let home = FileManager.default.homeDirectoryForCurrentUser
         var directory = home
-        for component in ["Library", "Application Support", "LLMRelayMenu", identity.instance_key] {
+        for component in ["Library", "Application Support"] {
             directory.appendPathComponent(component, isDirectory: true)
             if !FileManager.default.fileExists(atPath: directory.path) {
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -1201,7 +1204,8 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                 throw MenuError.message("Notification storage has unexpected ownership or is a link.")
             }
         }
-        return directory.appendingPathComponent("ledger.json")
+        let folder = try DesktopJournal(root: directory).menuDirectory(for: identity.instance_key)
+        return folder.appendingPathComponent("ledger.json")
     }
 
     private func loadLedger() {
@@ -1310,8 +1314,8 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         guard persistLedger() else { return }
         deliveryInFlight = true
         let content = UNMutableNotificationContent()
-        content.title = "Taskdeck needs your attention"
-        content.body = "Open Taskdeck to review the current item. No action has been approved."
+        content.title = "AgentPane needs your attention"
+        content.body = "Open AgentPane to review the current item. No action has been approved."
         content.sound = .default
         content.userInfo = ["instance_key": identity.instance_key, "attention_id": entry.attention_id, "episode_key": episode]
         center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { [weak self] error in

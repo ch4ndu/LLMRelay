@@ -233,7 +233,7 @@ fn expire_request(
     now: &str,
     terminal_delivery: Option<&str>,
 ) -> Result<usize> {
-    // A natively answered request awaits nothing more, so no LLMRelay expiry or
+    // A natively answered request awaits nothing more, so no AgentPane expiry or
     // decision is ever written over its observed resolution.
     let delivery: Option<String> = connection
         .query_row(
@@ -3474,16 +3474,16 @@ mod tests {
 
     #[test]
     fn paged_context_commands_require_exact_direct_argv_and_canonical_cursor() {
-        let executable = Path::new("/opt/llmrelay");
+        let executable = Path::new("/opt/agentpane");
         let cursor = format!("v1:task:0:{}:{}", "ab".repeat(16), "cd".repeat(16));
         for (operation, command) in [
             (
                 "context_index",
-                "/opt/llmrelay role context --index".to_owned(),
+                "/opt/agentpane role context --index".to_owned(),
             ),
             (
                 "context_page",
-                format!("/opt/llmrelay role context --page {cursor}"),
+                format!("/opt/agentpane role context --page {cursor}"),
             ),
         ] {
             assert!(is_direct_role_command(
@@ -3498,7 +3498,7 @@ mod tests {
                 format!("{command} | cat"),
                 format!("{command} > output"),
                 format!("{command}; true"),
-                command.replace("/opt/llmrelay", "/other/llmrelay"),
+                command.replace("/opt/agentpane", "/other/agentpane"),
             ] {
                 assert!(!is_direct_role_command(
                     Provider::Claude,
@@ -3517,7 +3517,7 @@ mod tests {
             assert!(!is_direct_role_command(
                 Provider::Claude,
                 "Bash",
-                &serde_json::json!({"command":format!("/opt/llmrelay role context --page {invalid}")}),
+                &serde_json::json!({"command":format!("/opt/agentpane role context --page {invalid}")}),
                 executable,
                 "context_page"
             ));
@@ -3526,12 +3526,12 @@ mod tests {
 
     #[test]
     fn functional_context_filters_do_not_become_permission_exemptions() {
-        let executable = Path::new("/opt/llmrelay");
+        let executable = Path::new("/opt/agentpane");
         for pattern in [
             r#"'"setup_contract":{[^}]*}'"#,
             r#"'"binding_hash":"[^"]*"'"#,
         ] {
-            let command = format!("/opt/llmrelay role context | /usr/bin/grep -o {pattern}");
+            let command = format!("/opt/agentpane role context | /usr/bin/grep -o {pattern}");
             assert!(is_filtered_role_context_command(&command, executable));
             assert!(!is_direct_role_command(
                 Provider::Claude,
@@ -3542,15 +3542,15 @@ mod tests {
             ));
         }
         for command in [
-            "/opt/llmrelay role context | grep -o pattern file",
-            "/opt/llmrelay role context | grep -r pattern",
-            "/opt/llmrelay role context | grep -f patterns",
-            "/opt/llmrelay role context | grep -e one -e two",
-            "/opt/llmrelay role context | grep -o pattern > output",
-            "/opt/llmrelay role context | grep -o \"$(cat file)\"",
-            "/opt/llmrelay role context | grep -o pattern | cat",
-            "/opt/llmrelay role context | cat file",
-            "/different/llmrelay role context | grep -o pattern",
+            "/opt/agentpane role context | grep -o pattern file",
+            "/opt/agentpane role context | grep -r pattern",
+            "/opt/agentpane role context | grep -f patterns",
+            "/opt/agentpane role context | grep -e one -e two",
+            "/opt/agentpane role context | grep -o pattern > output",
+            "/opt/agentpane role context | grep -o \"$(cat file)\"",
+            "/opt/agentpane role context | grep -o pattern | cat",
+            "/opt/agentpane role context | cat file",
+            "/different/agentpane role context | grep -o pattern",
         ] {
             assert!(
                 !is_filtered_role_context_command(command, executable),
@@ -3564,7 +3564,7 @@ mod tests {
         use super::{classify_family, service_check_family, validate_exact_action, RequestContext};
         use std::os::unix::fs::{symlink, PermissionsExt};
 
-        const FIXTURE_ROOT: &str = "LLMRELAY_PERMISSION_SHELL_FIXTURE_ROOT";
+        const FIXTURE_ROOT: &str = "AGENTPANE_PERMISSION_SHELL_FIXTURE_ROOT";
         if let Some(root) = std::env::var_os(FIXTURE_ROOT) {
             let root = std::path::PathBuf::from(root);
             let context = RequestContext {
@@ -3602,7 +3602,7 @@ mod tests {
         }
 
         let root =
-            std::env::temp_dir().join(format!("llmrelay-shell-family-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("agentpane-shell-family-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
         let root = root.canonicalize().unwrap();
         for name in ["wish8.5", "tclsh8.6", "customsh"] {
@@ -3636,7 +3636,8 @@ mod tests {
         use super::{classify_family, validate_exact_action, RequestContext};
         use std::os::unix::fs::{symlink, PermissionsExt};
 
-        let root = std::env::temp_dir().join(format!("llmrelay-families-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("agentpane-families-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
         let root = root.canonicalize().unwrap();
         for name in ["PYTHON3", "Env", "fish", "cargo", "git", "npm"] {
@@ -3706,7 +3707,7 @@ mod tests {
             assert!(simple_argv(unsafe_command).is_err(), "{unsafe_command}");
         }
 
-        let executable = Path::new("/opt/agenticjira");
+        let executable = Path::new("/opt/agentpane");
         let exact_command = r#"/bin/sh -lc '/usr/bin/true ; /usr/bin/touch -- '\''/tmp/runtime-compound-nonce.txt'\'''"#;
         let report = serde_json::json!({
             "operation_id":"encoded-apostrophe-roundtrip",
@@ -3915,7 +3916,7 @@ mod tests {
             Provider::Claude,
             "Bash",
             &functional_input,
-            Path::new("/different/llmrelay"),
+            Path::new("/different/agentpane"),
             "report"
         ));
         let missing_context = [

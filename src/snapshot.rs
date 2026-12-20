@@ -11,7 +11,7 @@ pub(crate) mod comparison;
 
 const FILE_LIMIT: u64 = 10 * 1024 * 1024;
 const SNAPSHOT_LIMIT: u64 = 100 * 1024 * 1024;
-const METADATA_DIR: &str = ".agenticjira-snapshot-meta";
+const METADATA_DIR: &str = ".agentpane-snapshot-meta";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SnapshotManifest {
@@ -724,7 +724,7 @@ mod gitlink_tests {
         use std::process::Stdio;
 
         let root =
-            std::env::temp_dir().join(format!("llmrelay-snapshot-path-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("agentpane-snapshot-path-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root)?;
         git(&root, &["init", "-q"]);
         let source = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -784,7 +784,7 @@ mod gitlink_tests {
     #[test]
     fn batched_snapshot_bounds_blobs_and_keeps_symlinks_across_long_path_lists() -> Result<()> {
         let root =
-            std::env::temp_dir().join(format!("llmrelay-snapshot-batch-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("agentpane-snapshot-batch-{}", uuid::Uuid::new_v4()));
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo)?;
         git(&repo, &["init", "-q"]);
@@ -838,7 +838,7 @@ mod gitlink_tests {
 
     #[test]
     fn gitlinks_in_index_current_or_base_tree_refuse_snapshot_and_preparation() {
-        let root = std::env::temp_dir().join(format!("llmrelay-gitlink-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("agentpane-gitlink-{}", uuid::Uuid::new_v4()));
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         git(&repo, &["init", "-q"]);

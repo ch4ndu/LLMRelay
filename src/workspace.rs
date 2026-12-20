@@ -130,7 +130,7 @@ pub fn create_detached_worktree(
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("This repository contains Git submodules, which LLMRelay cannot snapshot safely yet. Use a project without submodules before preparing this task.")]
+#[error("This repository contains Git submodules, which AgentPane cannot snapshot safely yet. Use a project without submodules before preparing this task.")]
 pub(crate) struct GitlinksUnsupported;
 
 pub(crate) fn require_no_gitlinks(root: &Path, revisions: &[&str]) -> Result<()> {
@@ -763,7 +763,8 @@ mod preparation_tests {
 
     #[test]
     fn borrowed_checkout_preserves_dirty_baseline_and_refuses_scope_drift() {
-        let root = std::env::temp_dir().join(format!("llmrelay-checkout-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("agentpane-checkout-{}", uuid::Uuid::new_v4()));
         let checkout = root.join("checkout");
         std::fs::create_dir_all(&checkout).unwrap();
         command(&checkout, &["init"]).unwrap();

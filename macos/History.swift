@@ -1785,13 +1785,13 @@ private struct SavedOutput: View {
     @State private var notice = ""
 
     private var name: String {
-        "llmrelay-output-\(selection.session.prefix(8))-\(selection.epoch.prefix(8))-frame-\(copy["high_water_sequence"].historyValue).txt"
+        "AgentPane-output-\(selection.session.prefix(8))-\(selection.epoch.prefix(8))-frame-\(copy["high_water_sequence"].historyValue).txt"
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Search and save output").font(.headline)
-            historyNote("Taskdeck creates a private text copy for this session start, including pages you haven’t opened. Search and Save use only the output available when you prepare the copy.")
+            historyNote("AgentPane creates a private text copy for this session start, including pages you haven’t opened. Search and Save use only the output available when you prepare the copy.")
             HStack {
                 Button(copy.isNull ? "Prepare export" : "Refresh export") {
                     guard !preparing, !exporting, selection.isSelected(in: model) else { return }
@@ -1823,7 +1823,7 @@ private struct SavedOutput: View {
                 Text("No output is saved for this start. The file includes only the recording details.")
             } else if !retention["complete"].flag {
                 Text("Some output is missing. The export includes only what’s available.")
-                historyNote("Taskdeck keeps up to 10 MiB per session. Gaps are marked in the file.")
+                historyNote("AgentPane keeps up to 10 MiB per session. Gaps are marked in the file.")
             } else if captureFailed {
                 Text("Recording stopped early. The file may be missing later output.")
             }

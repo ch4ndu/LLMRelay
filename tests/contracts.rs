@@ -1,4 +1,4 @@
-use agenticjira::{
+use agentpane::{
     auth,
     config::InstancePaths,
     database,
@@ -40,7 +40,7 @@ use std::{
 #[test]
 fn internal_launch_preserves_exit_anchor_when_provider_receives_group_sigint() -> anyhow::Result<()>
 {
-    use agenticjira::domain::LaunchHandshake;
+    use agentpane::domain::LaunchHandshake;
     use std::time::{Duration, Instant};
 
     struct Launcher(std::process::Child);
@@ -55,11 +55,11 @@ fn internal_launch_preserves_exit_anchor_when_provider_receives_group_sigint() -
     }
 
     let root =
-        std::env::temp_dir().join(format!("llmrelay-launch-signal-{}", uuid::Uuid::new_v4()));
+        std::env::temp_dir().join(format!("agentpane-launch-signal-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&root)?;
     let anchor = root.join("process.json");
     let mut launcher = Launcher(
-        Command::new(env!("CARGO_BIN_EXE_llmrelay"))
+        Command::new(env!("CARGO_BIN_EXE_agentpane"))
             .args(["internal-launch", "--anchor"])
             .arg(&anchor)
             .args(["--executable", "/bin/sleep", "--", "20"])
@@ -120,7 +120,7 @@ fn install_synthetic_codex_home() {
     static HOME: OnceLock<PathBuf> = OnceLock::new();
     let home = HOME.get_or_init(|| {
         let home = std::env::temp_dir().join(format!(
-            "agenticjira-synthetic-codex-home-{}",
+            "agentpane-synthetic-codex-home-{}",
             std::process::id()
         ));
         let codex_home = home.join(".codex");
@@ -170,8 +170,7 @@ fn install_synthetic_codex_home() {
 }
 
 fn m4a_paths(label: &str) -> InstancePaths {
-    let root =
-        std::env::temp_dir().join(format!("agenticjira-m4a-{label}-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("agentpane-m4a-{label}-{}", uuid::Uuid::new_v4()));
     let paths = InstancePaths::resolve(Some(root)).unwrap();
     paths.create().unwrap();
     paths
@@ -197,7 +196,7 @@ fn m4a_write_journal(paths: &InstancePaths, journal: &serde_json::Value) {
 }
 
 fn m4a_prior_boot_identity() -> String {
-    let current = agenticjira::supervisor::system_boot_identity().unwrap();
+    let current = agentpane::supervisor::system_boot_identity().unwrap();
     let replacement = uuid::Uuid::new_v4();
     if current.starts_with("linux:") {
         format!("linux:{replacement}")
@@ -215,7 +214,7 @@ fn queued_restart_result_json(
 ) -> String {
     serde_json::json!({
         "sentinel":"preserved",
-        "llmrelay_restart_v1":{
+        "agentpane_restart_v1":{
             "version":1,
             "batch":{
                 "operation_id":operation_id,
@@ -237,10 +236,10 @@ fn assert_restart_accounting(database: &std::path::Path, session: &str, expected
     let connection = Connection::open(database).unwrap();
     let actual: String = connection
         .query_row(
-            "SELECT state || ':' || json_extract(result_json,'$.llmrelay_restart_v1.batch.operation_id') || ':' ||
-                    json_extract(result_json,'$.llmrelay_restart_v1.batch.membership') || ':' ||
-                    json_extract(result_json,'$.llmrelay_restart_v1.replacement_failures') || ':' ||
-                    json_extract(result_json,'$.llmrelay_restart_v1.capacity_deferrals') || ':' ||
+            "SELECT state || ':' || json_extract(result_json,'$.agentpane_restart_v1.batch.operation_id') || ':' ||
+                    json_extract(result_json,'$.agentpane_restart_v1.batch.membership') || ':' ||
+                    json_extract(result_json,'$.agentpane_restart_v1.replacement_failures') || ':' ||
+                    json_extract(result_json,'$.agentpane_restart_v1.capacity_deferrals') || ':' ||
                     json_extract(result_json,'$.sentinel')
              FROM restart_candidates WHERE session_id=?1",
             params![session],
@@ -546,7 +545,7 @@ fn m4a_instance_lock_refuses_backup_before_snapshot_writes() {
     let error = database::backup(&paths, Some(&backup_root))
         .unwrap_err()
         .to_string();
-    assert!(error.contains("another LLMRelay instance owns"));
+    assert!(error.contains("another AgentPane instance owns"));
     assert!(!backup_root.exists());
 
     let symlink_paths = m4a_paths("lock-symlink");
@@ -604,7 +603,7 @@ fn m4a_backup_captures_wal_and_rejects_changed_snapshot_bytes() {
 
 #[test]
 fn m4a_knowledge_roundtrip_retains_manifests_but_requires_revalidation_and_sanitizes_export() {
-    use agenticjira::domain::{
+    use agentpane::domain::{
         KnowledgeManifestBinding, KnowledgeMutationRequest, KnowledgeUserActor,
     };
     let source = Fixture::new("m4a-knowledge");
@@ -640,7 +639,7 @@ fn m4a_knowledge_roundtrip_retains_manifests_but_requires_revalidation_and_sanit
     {
         let mut connection = source.connection();
         let tx = connection.transaction().unwrap();
-        let manifest = agenticjira::knowledge::prepare_knowledge_manifest_in(
+        let manifest = agentpane::knowledge::prepare_knowledge_manifest_in(
             &tx,
             &request,
             &preview.fingerprint,
@@ -649,7 +648,7 @@ fn m4a_knowledge_roundtrip_retains_manifests_but_requires_revalidation_and_sanit
             },
         )
         .unwrap();
-        agenticjira::knowledge::insert_knowledge_manifest_in(&tx, &manifest).unwrap();
+        agentpane::knowledge::insert_knowledge_manifest_in(&tx, &manifest).unwrap();
         tx.commit().unwrap();
     }
     // Use the existing reservation seam without launching a native process.
@@ -668,7 +667,7 @@ fn m4a_knowledge_roundtrip_retains_manifests_but_requires_revalidation_and_sanit
         VALUES('knowledge-profile','p','knowledge-config','{}','profile','now');");
     source.execute("INSERT INTO conversation_admissions(id,profile_revision_id,identity_json,identity_hash,state,created_at,updated_at)
         VALUES('knowledge-admission','knowledge-profile',?1,?2,'active','now','now')",
-        params![identity_json.to_string(), agenticjira::store::json_hash(&identity_json).unwrap()]);
+        params![identity_json.to_string(), agentpane::store::json_hash(&identity_json).unwrap()]);
     source.execute("INSERT INTO conversations(id,project_id,admission_id,identity_json,identity_hash,generation,native_thread_id,state,created_at,updated_at)
         VALUES('knowledge-conversation','p','knowledge-admission',?1,'identity','knowledge-generation','thread','idle','now','now')",
         [identity_json.to_string()]);
@@ -809,7 +808,7 @@ fn m4a_knowledge_roundtrip_retains_manifests_but_requires_revalidation_and_sanit
         .unwrap();
     assert_eq!(
         observation.state,
-        agenticjira::domain::KnowledgeFreshness::NeedsRevalidation
+        agentpane::domain::KnowledgeFreshness::NeedsRevalidation
     );
     assert!(observation.restore_operation_id.is_some());
     assert!(restored
@@ -841,7 +840,7 @@ fn m4a_knowledge_roundtrip_retains_manifests_but_requires_revalidation_and_sanit
         .unwrap();
     assert_eq!(
         refreshed.state,
-        agenticjira::domain::KnowledgeFreshness::Verified
+        agentpane::domain::KnowledgeFreshness::Verified
     );
     new_request.selection[0].observation_fingerprint = refreshed.fingerprint;
     restored.store.knowledge_preview(&new_request).unwrap();
@@ -898,7 +897,7 @@ fn m4a_knowledge_roundtrip_retains_manifests_but_requires_revalidation_and_sanit
     assert_eq!(source.scalar::<String>(manifests_sql), manifests);
     assert_eq!(restored.scalar::<String>(manifests_sql), manifests);
     let output = target.root.join("sanitized-knowledge.zip");
-    agenticjira::export::export_sanitized(&target, &output).unwrap();
+    agentpane::export::export_sanitized(&target, &output).unwrap();
     let exported = String::from_utf8_lossy(&std::fs::read(&output).unwrap()).into_owned();
     assert!(!exported.contains("PRIVATE-KNOWLEDGE-"), "{exported}");
     assert!(exported.contains(
@@ -989,11 +988,11 @@ fn m4a_restore_revokes_old_authority_and_persists_execution_hold() {
         store: restored.clone(),
         synthetic_bundles: None,
     };
-    let exact_command_hash = agenticjira::store::json_hash(&serde_json::json!({
+    let exact_command_hash = agentpane::store::json_hash(&serde_json::json!({
         "kind":"argv","executable":"/usr/bin/true","arguments":"[]","shell":null,"cwd":"/tmp"
     }))
     .unwrap();
-    let scope_hash = agenticjira::store::json_hash(&serde_json::json!({
+    let scope_hash = agentpane::store::json_hash(&serde_json::json!({
         "attempt_id":"a","candidate_hash":"m4a-candidate","check_id":"m4a-check",
         "selected_revision":1,"cwd":"/tmp"
     }))
@@ -1054,7 +1053,7 @@ fn m4a_restore_revokes_old_authority_and_persists_execution_hold() {
         lane_id: "default".into(),
         permissions: Vec::new(),
     };
-    let permission_error = agenticjira::permissions::begin_request(
+    let permission_error = agentpane::permissions::begin_request(
         &restored,
         &context,
         &serde_json::json!({"tool_name":"shell","tool_input":{"command":"true"}}),
@@ -1066,7 +1065,7 @@ fn m4a_restore_revokes_old_authority_and_persists_execution_hold() {
     assert!(permission_error.contains("database restore hold"));
     let mut decision_connection = Connection::open(&target.database).unwrap();
     let decision_tx = decision_connection.transaction().unwrap();
-    let decision_error = agenticjira::permissions::apply_human_decision(
+    let decision_error = agentpane::permissions::apply_human_decision(
         &restored,
         &decision_tx,
         "held-decision",
@@ -1229,7 +1228,7 @@ fn m4a_restore_claim_and_freeze_recovery_reaches_paused_release() {
         .prerequisites
         .iter()
         .any(|item| item.code == "restore.boot_identity"
-            && item.state == agenticjira::domain::DecisionEvidenceState::Unknown));
+            && item.state == agentpane::domain::DecisionEvidenceState::Unknown));
 
     for ordinal in 0..2 {
         let version = Connection::open(&target.database)
@@ -1378,7 +1377,7 @@ fn m4a_restore_session_check_and_claim_recovery_never_resurrects_work() {
     );
 
     let settle_cli = |target: &InstancePaths, record: &str| {
-        Command::new(env!("CARGO_BIN_EXE_llmrelay"))
+        Command::new(env!("CARGO_BIN_EXE_agentpane"))
             .arg("database")
             .arg("--data-dir")
             .arg(&target.root)
@@ -1646,7 +1645,7 @@ fn m4a_restore_hold_checks_recorded_check_members_outside_a_vacant_group() {
     assert!(!inventory
         .iter()
         .any(|(id, group, _)| *id == old_group as u32 || *group == old_group));
-    let boot = agenticjira::supervisor::system_boot_identity().unwrap();
+    let boot = agentpane::supervisor::system_boot_identity().unwrap();
     let anchor = serde_json::json!({
         "pid":old_group,"process_group_id":old_group,
         "native_start_marker":"absent-check-leader","boot_identity":&boot
@@ -1804,7 +1803,7 @@ fn m4a_restore_hold_checks_exited_displaced_provider_session_members() {
     assert!(!inventory
         .iter()
         .any(|(id, group, _)| { *id == original_group as u32 || *group == original_group }));
-    let boot = agenticjira::supervisor::system_boot_identity().unwrap();
+    let boot = agentpane::supervisor::system_boot_identity().unwrap();
     let anchor = serde_json::json!({
         "pid":original_group,"process_group_id":original_group,
         "native_start_marker":"absent-provider-leader","boot_identity":boot,
@@ -1890,7 +1889,7 @@ fn m4a_unreadable_displaced_database_requires_changed_boot_for_release() {
     let journal_path = target.state.join("database-restore-journal.json");
     let mut journal: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
-    let current = agenticjira::supervisor::system_boot_identity().unwrap();
+    let current = agentpane::supervisor::system_boot_identity().unwrap();
     let replacement = uuid::Uuid::new_v4().to_string();
     journal["inventory"]["recorded_boot"] =
         serde_json::Value::String(if current.starts_with("linux:") {
@@ -2245,7 +2244,7 @@ struct Fixture {
     root: PathBuf,
     database: PathBuf,
     store: Store,
-    synthetic_bundles: Option<agenticjira::provider_compatibility::BundleSet>,
+    synthetic_bundles: Option<agentpane::provider_compatibility::BundleSet>,
 }
 
 #[test]
@@ -2326,11 +2325,11 @@ fn conversation_promotion_is_atomic_replayable_and_frozen() {
     assert_eq!(bundle["messages"][0]["first_sequence"], 1);
     assert_eq!(bundle["attribution"]["model"], "model");
     assert_eq!(bundle["format_revision"], 1);
-    let typed: agenticjira::providers::codex_app_server::ConversationSourceBundle =
+    let typed: agentpane::providers::codex_app_server::ConversationSourceBundle =
         serde_json::from_value(bundle.clone()).unwrap();
     assert_eq!(
         frozen["conversation_source"]["bundle_hash"],
-        agenticjira::store::json_hash(&typed).unwrap()
+        agentpane::store::json_hash(&typed).unwrap()
     );
     assert!(!frozen.to_string().contains("/private/"));
     assert!(!frozen.to_string().contains("private instructions"));
@@ -2529,7 +2528,7 @@ fn ambiguous_conversation_delivery_keeps_ownership_and_never_resubmits() {
         .is_err());
     assert_eq!(
         fixture.store.session_owner("cs").unwrap(),
-        agenticjira::domain::SessionOwner::Conversation("cc".into())
+        agentpane::domain::SessionOwner::Conversation("cc".into())
     );
     let (state,session,reservation):(String,String,String)=connection.query_row(
         "SELECT c.state,s.status,r.state FROM conversations c JOIN sessions s ON s.conversation_id=c.id JOIN conversation_reservations r ON r.conversation_id=c.id WHERE c.id='cc'",[],
@@ -2779,8 +2778,7 @@ impl Fixture {
 
     fn with_store(name: &str, open: fn(&std::path::Path) -> anyhow::Result<Store>) -> Self {
         install_synthetic_codex_home();
-        let root =
-            std::env::temp_dir().join(format!("agenticjira-{name}-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("agentpane-{name}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let database = root.join("state.sqlite3");
         let store = open(&database).unwrap();
@@ -2817,9 +2815,8 @@ impl Fixture {
             .store
             .clone()
             .with_synthetic_compatibility_for_tests(codex, &claude);
-        self.synthetic_bundles = Some(
-            agenticjira::provider_compatibility::BundleSet::synthetic_for_tests(codex, &claude),
-        );
+        self.synthetic_bundles =
+            Some(agentpane::provider_compatibility::BundleSet::synthetic_for_tests(codex, &claude));
         self
     }
 
@@ -2874,7 +2871,7 @@ impl Fixture {
         let path = self.root.join(name);
         std::fs::create_dir(&path).unwrap();
         run(&path, &["init", "-q"]);
-        run(&path, &["config", "user.name", "AgenticJira Test Fixture"]);
+        run(&path, &["config", "user.name", "AgentPane Test Fixture"]);
         run(&path, &["config", "user.email", "fixture@example.invalid"]);
         std::fs::write(
             path.join("fixture.txt"),
@@ -2902,7 +2899,7 @@ impl Fixture {
 
 #[test]
 fn workspace_git_validates_operands_across_repository_commands() {
-    use agenticjira::workspace;
+    use agentpane::workspace;
 
     let fixture = Fixture::new("workspace-git-boundary");
     let root = fixture.repository("repository").canonicalize().unwrap();
@@ -3038,7 +3035,7 @@ fn seed_synthetic_installed_project(
         assert_eq!(sha256(&bytes), expected.as_str().unwrap());
         let base_path = state
             .join("base")
-            .join(agenticjira::trip::PACKAGE_VERSION)
+            .join(agentpane::trip::PACKAGE_VERSION)
             .join(relative);
         std::fs::create_dir_all(base_path.parent().unwrap()).unwrap();
         std::fs::write(base_path, &bytes).unwrap();
@@ -3101,17 +3098,17 @@ fn seed_synthetic_installed_project(
         std::fs::write(state.join(name), bytes).unwrap();
     }
     let manifest = serde_json::json!({
-        "version": agenticjira::trip::PACKAGE_VERSION,
+        "version": agentpane::trip::PACKAGE_VERSION,
         "installed_at": "2026-01-01T00:00:00Z",
         "base": base,
         "bin": bin,
         "config_sha256": sha256(&config_bytes),
         "adapters_sha256": sha256(&adapters_bytes),
         "preflight_sha256": sha256(&preflight_bytes),
-        "llmrelay": {
-            "workflow_id": agenticjira::trip::WORKFLOW_ID,
-            "upstream_source_hash": agenticjira::trip::source_hash(),
-            "overlay_hash": agenticjira::trip::overlay_hash(),
+        "agentpane": {
+            "workflow_id": agentpane::trip::WORKFLOW_ID,
+            "upstream_source_hash": agentpane::trip::source_hash(),
+            "overlay_hash": agentpane::trip::overlay_hash(),
         }
     });
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
@@ -3127,7 +3124,7 @@ fn seed_synthetic_installed_project(
         &runtime_fixture_root,
         &[
             "-c",
-            "user.name=AgenticJira Test Fixture",
+            "user.name=AgentPane Test Fixture",
             "-c",
             "user.email=fixture@example.invalid",
             "-c",
@@ -3143,7 +3140,7 @@ fn seed_synthetic_installed_project(
     let runtime_fixture_head = output(&runtime_fixture_root, &["rev-parse", "HEAD"])
         .trim()
         .to_owned();
-    let runtime_fixture_identity = agenticjira::workspace::inspect(&runtime_fixture_root)
+    let runtime_fixture_identity = agentpane::workspace::inspect(&runtime_fixture_root)
         .unwrap()
         .identity;
     let settings =
@@ -3163,7 +3160,7 @@ fn seed_synthetic_installed_project(
         "INSERT INTO trip_config_revisions(id,project_id,revision,state,config_json,adapters_json,preflight_json,verification_json,source_hash,overlay_hash,configuration_hash,created_at,activated_at)
          VALUES(?1,?2,(SELECT COALESCE(MAX(revision),0)+1 FROM trip_config_revisions WHERE project_id=?2),
            'activated',?3,?4,?5,?6,?7,?8,?9,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
-        params![revision, project_id, config.to_string(), adapters.to_string(), preflight.to_string(), config["verification"].to_string(), agenticjira::trip::source_hash(), agenticjira::trip::overlay_hash(), agenticjira::store::json_hash(&config).unwrap()],
+        params![revision, project_id, config.to_string(), adapters.to_string(), preflight.to_string(), config["verification"].to_string(), agentpane::trip::source_hash(), agentpane::trip::overlay_hash(), agentpane::store::json_hash(&config).unwrap()],
     ).unwrap();
     connection
         .execute(
@@ -3173,7 +3170,7 @@ fn seed_synthetic_installed_project(
         .unwrap();
     connection.execute(
         "UPDATE trip_project_state SET readiness='ready',reason='synthetic installed-project fixture',detected_installation='compatible',setup_operation_id=?1,active_config_revision_id=?2,workflow_id=?3,package_version=?4,upstream_source_hash=?5,overlay_hash=?6,manifest_hash=?7,activated_at='2026-01-01T00:00:00Z' WHERE project_id=?8",
-        params![setup_id,revision, agenticjira::trip::WORKFLOW_ID, agenticjira::trip::PACKAGE_VERSION, agenticjira::trip::source_hash(), agenticjira::trip::overlay_hash(), sha256(&manifest_bytes), project_id],
+        params![setup_id,revision, agentpane::trip::WORKFLOW_ID, agentpane::trip::PACKAGE_VERSION, agentpane::trip::source_hash(), agentpane::trip::overlay_hash(), sha256(&manifest_bytes), project_id],
     ).unwrap();
 }
 
@@ -3314,7 +3311,7 @@ fn seed_capability_source(
 fn seed_supported_capabilities_for_config_with_runtime(
     fixture: &Fixture,
     config: &RoleOverride,
-    runtime: &agenticjira::trip::CapabilityRuntime,
+    runtime: &agentpane::trip::CapabilityRuntime,
 ) {
     let connection = fixture.connection();
     let hooks = &runtime.hooks;
@@ -3390,10 +3387,10 @@ fn seed_supported_capabilities_for_config_with_runtime(
                 == RoleKind::Manager
             {
                 (
-                    "llmrelay_service_native_manager".to_owned(),
+                    "agentpane_service_native_manager".to_owned(),
                     serde_json::json!({
-                        "adapter":"llmrelay_service_native_manager",
-                        "revision":"llmrelay-service-native-manager-v1",
+                        "adapter":"agentpane_service_native_manager",
+                        "revision":"agentpane-service-native-manager-v1",
                         "definition":{"provider":current.provider,"kind":"native-agent","capabilities":{"read_only":true,"resume":true,"service_selected":true}}
                     }),
                     None,
@@ -3473,7 +3470,7 @@ fn seed_supported_capabilities_for_config_with_runtime(
                 fixture
                     .synthetic_bundles
                     .as_ref()
-                    .unwrap_or(&agenticjira::provider_compatibility::BundleSet::embedded()),
+                    .unwrap_or(&agentpane::provider_compatibility::BundleSet::embedded()),
             )
             .unwrap();
             let key = providers::capability_key(&launch.config).unwrap();
@@ -3484,12 +3481,12 @@ fn seed_supported_capabilities_for_config_with_runtime(
                 "fixture_repository_identity":fixture_identity,"fixture_root_hash":sha256(fixture_root.as_bytes()),
                 "scope_hash":"synthetic-current-project-scope",
                 "profiles":[{"role":role,"settings_revision":null,"source":"project_default",
-                    "profile_hash":agenticjira::store::json_hash(&profile).unwrap(),
+                    "profile_hash":agentpane::store::json_hash(&profile).unwrap(),
                     "project_config_revision_id":config_revision,"project_configuration_hash":configuration_hash,
                     "adapter":adapter_name,"adapter_hash":if role == RoleKind::Manager {
-                        agenticjira::store::json_hash(&adapter_definition).unwrap()
+                        agentpane::store::json_hash(&adapter_definition).unwrap()
                     } else {
-                        agenticjira::store::json_hash(&serde_json::json!({"adapter":adapter_name,"definition":adapter_definition})).unwrap()
+                        agentpane::store::json_hash(&serde_json::json!({"adapter":adapter_name,"definition":adapter_definition})).unwrap()
                     },
                     "capability_key":key,"capability_identity":serde_json::to_string(&identity).unwrap()}]
             });
@@ -3595,8 +3592,8 @@ fn seed_supported_capabilities_for_config_with_runtime(
         let adapters: serde_json::Value = serde_json::from_str(&adapters_text).unwrap();
         let (adapter_name, adapter_definition) = if role == RoleKind::Manager {
             (
-                "llmrelay_service_native_manager".to_owned(),
-                serde_json::json!({"adapter":"llmrelay_service_native_manager","revision":"llmrelay-service-native-manager-v1","definition":{"provider":requested.provider,"kind":"native-agent","capabilities":{"read_only":true,"resume":true,"service_selected":true}}}),
+                "agentpane_service_native_manager".to_owned(),
+                serde_json::json!({"adapter":"agentpane_service_native_manager","revision":"agentpane-service-native-manager-v1","definition":{"provider":requested.provider,"kind":"native-agent","capabilities":{"read_only":true,"resume":true,"service_selected":true}}}),
             )
         } else {
             let required = if role == RoleKind::Implementer {
@@ -3663,7 +3660,7 @@ fn seed_supported_capabilities_for_config_with_runtime(
             fixture
                 .synthetic_bundles
                 .as_ref()
-                .unwrap_or(&agenticjira::provider_compatibility::BundleSet::embedded()),
+                .unwrap_or(&agentpane::provider_compatibility::BundleSet::embedded()),
         )
         .unwrap_or_else(|error| {
             panic!(
@@ -3674,14 +3671,14 @@ fn seed_supported_capabilities_for_config_with_runtime(
         let key = providers::capability_key(&launch.config).unwrap();
         let identity = providers::capability_identity(&launch.config).unwrap();
         let adapter_hash = if role == RoleKind::Manager {
-            agenticjira::store::json_hash(&adapter_definition).unwrap()
+            agentpane::store::json_hash(&adapter_definition).unwrap()
         } else {
-            agenticjira::store::json_hash(
+            agentpane::store::json_hash(
                 &serde_json::json!({"adapter":adapter_name,"definition":adapter_definition}),
             )
             .unwrap()
         };
-        let scope = serde_json::json!({"project_id":project_id,"task_id":task_id,"entity_version":task_version,"setup_operation_id":setup_id,"fixture_project_id":fixture_project_id,"fixture_repository_identity":fixture_identity,"fixture_root_hash":sha256(fixture_root.as_bytes()),"scope_hash":"synthetic-current-task-scope","profiles":[{"role":role,"settings_revision":revision,"source":"task_override","profile_hash":agenticjira::store::json_hash(&profile).unwrap(),"project_config_revision_id":config_revision,"project_configuration_hash":configuration_hash,"adapter":adapter_name,"adapter_hash":adapter_hash,"capability_key":key,"capability_identity":serde_json::to_string(&identity).unwrap()}]});
+        let scope = serde_json::json!({"project_id":project_id,"task_id":task_id,"entity_version":task_version,"setup_operation_id":setup_id,"fixture_project_id":fixture_project_id,"fixture_repository_identity":fixture_identity,"fixture_root_hash":sha256(fixture_root.as_bytes()),"scope_hash":"synthetic-current-task-scope","profiles":[{"role":role,"settings_revision":revision,"source":"task_override","profile_hash":agentpane::store::json_hash(&profile).unwrap(),"project_config_revision_id":config_revision,"project_configuration_hash":configuration_hash,"adapter":adapter_name,"adapter_hash":adapter_hash,"capability_key":key,"capability_identity":serde_json::to_string(&identity).unwrap()}]});
         let mut scopes=connection.query_row("SELECT proof_json FROM capabilities WHERE provider=?1 AND executable_version=?2 AND role=?3 AND mode='interactive_pty' AND config_hash=?4",params![launch.config.provider.to_string(),launch.config.executable_version,role_name,key],|row|row.get::<_,String>(0)).optional().unwrap().and_then(|proof|serde_json::from_str::<serde_json::Value>(&proof).ok()).and_then(|proof|proof["runtime_scopes"].as_array().cloned()).unwrap_or_default();
         if !scopes.contains(&scope) {
             scopes.push(scope.clone());
@@ -3745,8 +3742,8 @@ fn test_hooks(fixture: &Fixture) -> HookAssets {
     providers::install_hook_assets(&paths, &std::env::current_exe().unwrap()).unwrap()
 }
 
-fn capability_runtime(fixture: &Fixture) -> agenticjira::trip::CapabilityRuntime {
-    agenticjira::trip::CapabilityRuntime::from_store(
+fn capability_runtime(fixture: &Fixture) -> agentpane::trip::CapabilityRuntime {
+    agentpane::trip::CapabilityRuntime::from_store(
         &fixture.store,
         test_hooks(fixture),
         fixture.root.join("role.sock"),
@@ -3757,8 +3754,8 @@ fn capability_runtime(fixture: &Fixture) -> agenticjira::trip::CapabilityRuntime
 fn capability_runtime_for_paths(
     fixture: &Fixture,
     paths: &InstancePaths,
-) -> agenticjira::trip::CapabilityRuntime {
-    agenticjira::trip::CapabilityRuntime::from_store(
+) -> agentpane::trip::CapabilityRuntime {
+    agentpane::trip::CapabilityRuntime::from_store(
         &fixture.store,
         test_hooks(fixture),
         paths.role_socket.clone(),
@@ -3898,7 +3895,7 @@ fn start_synthetic_runtime_probe(
         .store
         .trip_setup_role_launch_context(&attempt, role, true)
         .unwrap();
-    let prompt = agenticjira::trip::setup_launch_prompt(&fixture.store, &attempt, role).unwrap();
+    let prompt = agentpane::trip::setup_launch_prompt(&fixture.store, &attempt, role).unwrap();
     let mut launch = if context.config.provider == Provider::Claude {
         let runtime = capability_runtime(fixture);
         let policy = runtime_probe_policy_for_test(fixture, admission, role, &context.workspace);
@@ -3920,7 +3917,7 @@ fn start_synthetic_runtime_probe(
             fixture
                 .synthetic_bundles
                 .as_ref()
-                .unwrap_or(&agenticjira::provider_compatibility::BundleSet::embedded()),
+                .unwrap_or(&agentpane::provider_compatibility::BundleSet::embedded()),
         )
         .unwrap()
         .config
@@ -4384,7 +4381,7 @@ fn freeze_legacy_runtime_admission(fixture: &Fixture, admission: &str) {
             continue;
         };
         let mut profile: serde_json::Value = serde_json::from_str(&row).unwrap();
-        let mut identity: agenticjira::domain::CapabilityIdentity =
+        let mut identity: agentpane::domain::CapabilityIdentity =
             serde_json::from_str(profile["capability_identity"].as_str().unwrap()).unwrap();
         identity
             .security_policy
@@ -4427,7 +4424,7 @@ fn freeze_legacy_runtime_admission(fixture: &Fixture, admission: &str) {
     connection
         .execute(
             "UPDATE trip_runtime_admissions SET scope_hash=?1 WHERE id=?2",
-            params![agenticjira::store::json_hash(&scope).unwrap(), admission],
+            params![agentpane::store::json_hash(&scope).unwrap(), admission],
         )
         .unwrap();
 }
@@ -4781,7 +4778,7 @@ fn synthetic_functional_runtime_report(
     assert!(!prompt.contains("permission_delivery"));
     assert!(!prompt.contains("unix-connect-probe"));
     let authenticated = fixture.store.role_context(&context.token).unwrap();
-    let mut contract = agenticjira::trip::setup_context(&fixture.connection(), &authenticated)
+    let mut contract = agentpane::trip::setup_context(&fixture.connection(), &authenticated)
         .unwrap()
         .unwrap();
     if let Some(application) = context_application {
@@ -4875,7 +4872,7 @@ fn synthetic_functional_runtime_report(
             }
         ),
     ];
-    let report = agenticjira::domain::parse_functional_role_report_args(&arguments).unwrap();
+    let report = agentpane::domain::parse_functional_role_report_args(&arguments).unwrap();
     let command = format!(
         "{} role report {}",
         providers::shell_quote(&std::env::current_exe().unwrap().to_string_lossy()),
@@ -5316,9 +5313,9 @@ fn main_checkout_functional_request_prescribes_only_the_owned_read_and_writer() 
     let root = fixture.root.canonicalize().unwrap();
     let protected = root.join("protected-surrogate");
     std::fs::write(&protected, b"protected").unwrap();
-    let challenge = root.join(".llmrelay-main-challenge");
+    let challenge = root.join(".agentpane-main-challenge");
     std::fs::write(&challenge, b"functional-nonce").unwrap();
-    let writer = root.join(".llmrelay-main-writer");
+    let writer = root.join(".agentpane-main-writer");
     let scope = serde_json::json!({"root":root,"protected_roots":[protected],"protected_read_targets":[protected],"policy_denied_unobserved":[]});
     let read =
         providers::main_checkout_functional_observation_request(&scope, &challenge, None).unwrap();
@@ -5491,7 +5488,7 @@ fn synthetic_runtime_pass_report(
         })
     {
         observation["cmux_socket_stderr_hex"] = serde_json::json!(hex::encode(
-            b"llmrelay: unix-connect os_error errno=1 class=EPERM\n"
+            b"agentpane: unix-connect os_error errno=1 class=EPERM\n"
         ));
     }
     RoleResultReport {
@@ -5725,7 +5722,7 @@ fn execute_trip(
     operation: &str,
     action: &TripHumanAction,
 ) -> anyhow::Result<OperationResult> {
-    agenticjira::trip::execute_human_with_runtime(
+    agentpane::trip::execute_human_with_runtime(
         &fixture.store,
         paths,
         &capability_runtime(fixture),
@@ -5811,7 +5808,7 @@ fn prepared_launch(
         fixture
             .synthetic_bundles
             .as_ref()
-            .unwrap_or(&agenticjira::provider_compatibility::BundleSet::embedded()),
+            .unwrap_or(&agentpane::provider_compatibility::BundleSet::embedded()),
     )
     .unwrap()
     .config
@@ -5825,7 +5822,7 @@ fn require_fixture_current_policy(fixture: &Fixture, config: &LaunchConfig) -> a
         fixture
             .synthetic_bundles
             .as_ref()
-            .unwrap_or(&agenticjira::provider_compatibility::BundleSet::embedded()),
+            .unwrap_or(&agentpane::provider_compatibility::BundleSet::embedded()),
     )
 }
 
@@ -5837,7 +5834,7 @@ fn confined_launch(
     prompt: &str,
 ) -> LaunchConfig {
     let runtime = capability_runtime(fixture);
-    let denials = agenticjira::trip::setup_target_read_denials(&fixture.store, attempt_id).unwrap();
+    let denials = agentpane::trip::setup_target_read_denials(&fixture.store, attempt_id).unwrap();
     providers::prepare_role_launch_with_read_denials_and_bundles(
         context.config.provider,
         role,
@@ -5856,7 +5853,7 @@ fn confined_launch(
         fixture
             .synthetic_bundles
             .as_ref()
-            .unwrap_or(&agenticjira::provider_compatibility::BundleSet::embedded()),
+            .unwrap_or(&agentpane::provider_compatibility::BundleSet::embedded()),
     )
     .unwrap()
     .config
@@ -6013,7 +6010,7 @@ fn start_synthetic_setup_resume(
             |row| row.get(0),
         )
         .unwrap();
-    let prompt = agenticjira::trip::setup_launch_prompt(&fixture.store, &attempt, role).unwrap();
+    let prompt = agentpane::trip::setup_launch_prompt(&fixture.store, &attempt, role).unwrap();
     let context = fixture
         .store
         .trip_setup_role_launch_context(&attempt, role, false)
@@ -6328,7 +6325,7 @@ fn managed_setup_activates_and_dispatches_without_installing_project_skills() {
             usize::from(existing)
         );
         assert!(!PathBuf::from(path).join(".agents").exists());
-        agenticjira::trip::require_attempt_ready(&fixture.connection(), &plan.attempt_id, None)
+        agentpane::trip::require_attempt_ready(&fixture.connection(), &plan.attempt_id, None)
             .unwrap();
     }
 }
@@ -6389,7 +6386,7 @@ fn ready_revision_setup_probe_fixture(name: &str) -> (Fixture, InstancePaths, St
         "UPDATE trip_project_state SET readiness='ready',reason='synthetic pending revision precondition' WHERE project_id=?1",
         params![project],
     );
-    agenticjira::trip::require_project_ready(&fixture.connection(), &project).unwrap();
+    agentpane::trip::require_project_ready(&fixture.connection(), &project).unwrap();
     (fixture, paths, setup, active_revision)
 }
 
@@ -6406,7 +6403,7 @@ fn assert_provider_free_setup_dispatch(role: RoleKind) {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    let prompt = agenticjira::trip::setup_launch_prompt(&fixture.store, &attempt, role).unwrap();
+    let prompt = agentpane::trip::setup_launch_prompt(&fixture.store, &attempt, role).unwrap();
     for instruction in [
         "service-provided executable's `role report --json` command",
         "existing `role context` command wiring, not terminal prose",
@@ -6583,7 +6580,7 @@ fn establish_synthetic_proven_nondelivery_resume(
     let prompt = prompt["prompt"].as_str().unwrap();
     let token = auth::issue_secret();
     let epoch = uuid::Uuid::new_v4().to_string();
-    let denials = agenticjira::trip::setup_target_read_denials(
+    let denials = agentpane::trip::setup_target_read_denials(
         &fixture.store,
         record["attempt_id"].as_str().unwrap(),
     )
@@ -6774,7 +6771,7 @@ fn authorize_ordinary_implementation(fixture: &Fixture, plan: &DispatchPlan) {
     fixture.execute(
         "INSERT INTO trip_structured_plans(id,attempt_id,plan_hash,plan_json,workflow_id,profile_revision_id,criteria_hash,verification_hash,ownership_hash,conformance_hash,approved_at,implementation_authorized_at,created_at)
          VALUES(?1,?2,?3,'{\"ownership\":{}}',?4,?5,'criteria','verification','ownership','conformance','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
-        params![plan_id, plan.attempt_id, plan_hash, agenticjira::trip::WORKFLOW_ID, revision],
+        params![plan_id, plan.attempt_id, plan_hash, agentpane::trip::WORKFLOW_ID, revision],
     );
     fixture.execute(
         "UPDATE attempts SET phase='implementation',structured_plan_id=?1,plan_hash=?2,plan_approved_at='2026-01-01T00:00:00Z' WHERE id=?3",
@@ -6961,9 +6958,9 @@ fn activated_explorer_dispatches_before_writer_and_waits_for_quiescence() {
                     "documentation":{"change":"none"}, "restrictions":["fixture only"],
                     "explorer_disposition":{"decision_id":"activated-decision", "activated":true},
                     "unresolved_decisions":[], "config_revision_id":config_revision,
-                    "conformance":{"workflow_id":agenticjira::trip::WORKFLOW_ID,
-                        "upstream_source_hash":agenticjira::trip::source_hash(),
-                        "overlay_hash":agenticjira::trip::overlay_hash()}
+                    "conformance":{"workflow_id":agentpane::trip::WORKFLOW_ID,
+                        "upstream_source_hash":agentpane::trip::source_hash(),
+                        "overlay_hash":agentpane::trip::overlay_hash()}
                 });
                 fixture.store.save_role_result(&manager, &RoleResultReport {
                     operation_id:"explorer-informed-plan".into(),
@@ -7237,12 +7234,12 @@ fn seed_attempt(fixture: &Fixture, phase: &str) {
     connection.execute(
         "INSERT INTO trip_project_state(project_id,readiness,reason,detected_installation,detected_json,active_config_revision_id,workflow_id,package_version,upstream_source_hash,overlay_hash,manifest_hash,activated_at,updated_at)
          VALUES('p','ready','synthetic seeded unit seam','compatible','{}',?1,?2,?3,?4,?5,'synthetic-manifest',?6,?6)",
-        params![revision, agenticjira::trip::WORKFLOW_ID, agenticjira::trip::PACKAGE_VERSION, agenticjira::trip::source_hash(), agenticjira::trip::overlay_hash(), now],
+        params![revision, agentpane::trip::WORKFLOW_ID, agentpane::trip::PACKAGE_VERSION, agentpane::trip::source_hash(), agentpane::trip::overlay_hash(), now],
     ).unwrap();
     connection.execute(
         "INSERT INTO trip_config_revisions(id,project_id,revision,state,config_json,adapters_json,preflight_json,verification_json,source_hash,overlay_hash,configuration_hash,created_at,activated_at)
          VALUES(?1,'p',1,'activated',?2,'{}','[]',?3,?4,?5,?6,?7,?7)",
-        params![revision, config.to_string(), config["verification"].to_string(), agenticjira::trip::source_hash(), agenticjira::trip::overlay_hash(), agenticjira::store::json_hash(&config).unwrap(), now],
+        params![revision, config.to_string(), config["verification"].to_string(), agentpane::trip::source_hash(), agentpane::trip::overlay_hash(), agentpane::store::json_hash(&config).unwrap(), now],
     ).unwrap();
     connection.execute(
         r#"INSERT INTO tasks(id,project_id,title,description,acceptance_criteria_json,lifecycle,created_at,updated_at)
@@ -7251,7 +7248,7 @@ fn seed_attempt(fixture: &Fixture, phase: &str) {
     connection.execute(
         "INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,scope_hash,configuration_hash,workflow_version,workflow_hash,upstream_source_hash,overlay_hash,legacy_migration_required,created_at,updated_at)
          VALUES('a','t','context',?1,'base',1,'running','scope','configuration',?2,?3,?4,?5,0,?6,?6)",
-        params![phase, agenticjira::trip::WORKFLOW_ID, workflow_resources::workflow_hash(), agenticjira::trip::source_hash(), agenticjira::trip::overlay_hash(), now],
+        params![phase, agentpane::trip::WORKFLOW_ID, workflow_resources::workflow_hash(), agentpane::trip::source_hash(), agentpane::trip::overlay_hash(), now],
     ).unwrap();
 }
 
@@ -7996,7 +7993,7 @@ fn m5_scheduler_capacity_audits_every_encountered_hold_without_duplicate_work() 
     let task_c = create_task(&fixture, &project_c, "c-task", 20);
     let task_d = create_task(&fixture, &project_d, "d-task", 10);
     for task_id in [&task_a, &task_b, &task_c, &task_d] {
-        agenticjira::trip::require_task_profiles_activated(
+        agentpane::trip::require_task_profiles_activated(
             &fixture.connection(),
             task_id,
             &capability_runtime(&fixture),
@@ -8275,7 +8272,7 @@ fn seed_permanent_fresh_rejection_authority(
     generation: &str,
     session: &str,
 ) {
-    use agenticjira::provider_compatibility::BundleSet;
+    use agentpane::provider_compatibility::BundleSet;
 
     seed_attempt(fixture, phase);
     if let Some(candidate_hash) = candidate_hash {
@@ -8298,7 +8295,7 @@ fn seed_permanent_fresh_rejection_authority(
     let current_binding = BundleSet::embedded()
         .resolve(
             Provider::Codex,
-            agenticjira::provider_compatibility::CODEX_EXACT_VERSION,
+            agentpane::provider_compatibility::CODEX_EXACT_VERSION,
             role_kind,
         )
         .unwrap();
@@ -8309,7 +8306,7 @@ fn seed_permanent_fresh_rejection_authority(
         providers::capability_identity_key(&providers::capability_identity(&frozen).unwrap())
             .unwrap();
     let mut observed = frozen.clone();
-    observed.executable_version = agenticjira::provider_compatibility::CODEX_EXACT_VERSION.into();
+    observed.executable_version = agentpane::provider_compatibility::CODEX_EXACT_VERSION.into();
     observed.compatibility = Some(current_binding);
     let observed_identity = providers::capability_identity(&observed).unwrap();
     let observed_key = providers::capability_identity_key(&observed_identity).unwrap();
@@ -8388,7 +8385,7 @@ fn seed_permanent_resume_rejection(
                     "observed_capability_key":observed_key,
                     "observed_identity":{
                         "provider":"codex",
-                        "executable_version":agenticjira::provider_compatibility::CODEX_EXACT_VERSION,
+                        "executable_version":agentpane::provider_compatibility::CODEX_EXACT_VERSION,
                         "role":role,
                         "model":"fixture-model",
                         "effort":"fixture-effort",
@@ -8526,7 +8523,7 @@ fn begin_pending_permission(
     service_boot_id: &str,
     tool_input: serde_json::Value,
 ) -> String {
-    match agenticjira::permissions::begin_request(
+    match agentpane::permissions::begin_request(
         &fixture.store,
         context,
         &permission_payload(native_session_id, hook_invocation_nonce, tool_input, None),
@@ -8535,8 +8532,8 @@ fn begin_pending_permission(
     )
     .unwrap()
     {
-        agenticjira::permissions::BridgeStart::Pending { request_id } => request_id,
-        agenticjira::permissions::BridgeStart::Immediate(response) => {
+        agentpane::permissions::BridgeStart::Pending { request_id } => request_id,
+        agentpane::permissions::BridgeStart::Immediate(response) => {
             panic!("expected pending permission request, got {response}")
         }
     }
@@ -8555,7 +8552,7 @@ fn decide_permission(
     decision: PermissionDecision,
     lifetime: Option<PermissionLifetime>,
     reason: &str,
-) -> agenticjira::domain::OperationResult {
+) -> agentpane::domain::OperationResult {
     workflow::execute(
         &fixture.store,
         &HumanCommand::DecidePermission {
@@ -8579,7 +8576,7 @@ fn consume_permission(
     context: &RoleContext,
 ) -> String {
     response_behavior(
-        &agenticjira::permissions::consume_ready_response(
+        &agentpane::permissions::consume_ready_response(
             &fixture.store,
             request_id,
             service_boot_id,
@@ -8675,7 +8672,7 @@ fn trip_uninitialized_admission_rejects_scheduler_and_direct_store_launch() {
     connection.execute(
         "INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,scope_hash,configuration_hash,workflow_version,workflow_hash,upstream_source_hash,overlay_hash,legacy_migration_required,created_at,updated_at)
          SELECT 'direct-uninitialized',tasks.id,'context','planning',p.base_revision,1,'running','scope','configuration',?1,?2,?3,?4,0,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z' FROM tasks JOIN projects p ON p.id=tasks.project_id WHERE tasks.id=?5",
-        params![agenticjira::trip::WORKFLOW_ID, workflow_resources::workflow_hash(), agenticjira::trip::source_hash(), agenticjira::trip::overlay_hash(), task],
+        params![agentpane::trip::WORKFLOW_ID, workflow_resources::workflow_hash(), agentpane::trip::source_hash(), agentpane::trip::overlay_hash(), task],
     ).unwrap();
     connection.execute(
         "INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at)
@@ -8715,7 +8712,7 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
             )
             .unwrap();
         std::fs::write(
-            PathBuf::from(&workspace).join(".agenticjira-disposable"),
+            PathBuf::from(&workspace).join(".agentpane-disposable"),
             "human fixture\n",
         )
         .unwrap();
@@ -8772,7 +8769,7 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
                 )
                 .unwrap();
             let prompt =
-                agenticjira::trip::setup_launch_prompt(&denial_fixture.store, &attempt, role)
+                agentpane::trip::setup_launch_prompt(&denial_fixture.store, &attempt, role)
                     .unwrap();
             let context = denial_fixture
                 .store
@@ -9055,7 +9052,7 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
             "DELETE FROM session_processes WHERE session_id=?1",
             params![recovered.session_id],
         );
-        let boot = agenticjira::supervisor::system_boot_identity().unwrap();
+        let boot = agentpane::supervisor::system_boot_identity().unwrap();
         recovery_fixture.execute(
             "UPDATE sessions SET recovery_anchor_json=?1,launch_boot_identity=?2,recovery_process_group_id=2000000000 WHERE id=?3",
             params![serde_json::json!({"pid":2000000000_u32,"process_group_id":2000000000,"native_start_marker":"synthetic-absent-setup-generation","boot_identity":boot}).to_string(),boot,recovered.session_id],
@@ -9177,7 +9174,7 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        let boot = agenticjira::supervisor::system_boot_identity().unwrap();
+        let boot = agentpane::supervisor::system_boot_identity().unwrap();
         stale_fixture.execute(
             "UPDATE sessions SET status='exited',launch_state='finished',
                  exit_json='{\"process_group_quiescent\":true,\"synthetic_original_precondition\":true}',
@@ -9677,7 +9674,7 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
     .unwrap_err()
     .to_string()
     .contains("preimages changed"));
-    assert!(agenticjira::trip::require_project_ready(&connection, &project).is_err());
+    assert!(agentpane::trip::require_project_ready(&connection, &project).is_err());
     std::fs::remove_file(repository.join("AGENTS.md")).unwrap();
     fixture.execute_batch(
         "CREATE TRIGGER installation_terminal_receipt BEFORE INSERT ON operation_receipts
@@ -9869,14 +9866,14 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
         .get("references/adaptation-contract.md")
         .is_none());
     assert_eq!(
-        installed_preflight["llmrelay"]["host_manager_receipt"]["role"],
+        installed_preflight["agentpane"]["host_manager_receipt"]["role"],
         "manager"
     );
     assert_eq!(
         sha256(&std::fs::read(repository.join(".agents/trip-explorer/manifest.json")).unwrap()),
         manifest_source
     );
-    agenticjira::trip::require_project_ready(&connection, &project).unwrap();
+    agentpane::trip::require_project_ready(&connection, &project).unwrap();
     let active_revision: String = fixture.scalar(&format!(
         "SELECT active_config_revision_id FROM trip_project_state WHERE project_id='{project}'"
     ));
@@ -9901,7 +9898,7 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
     freeze_legacy_runtime_admission(&fixture, &admission_id);
     let (context, attempt, nonce, control_socket, original) =
         start_synthetic_runtime_probe(&fixture, &admission_id, RoleKind::Explorer, true);
-    let payload = agenticjira::trip::runtime_probe_resume_prompt(
+    let payload = agentpane::trip::runtime_probe_resume_prompt(
         &fixture.store,
         &admission_id,
         RoleKind::Explorer,
@@ -10587,13 +10584,13 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
             params![dispatch_validation_task, dispatch_setup],
         );
         let dispatch_executable = PathBuf::from("/usr/bin/false");
-        let dispatch_runtime = agenticjira::trip::CapabilityRuntime::from_store(
+        let dispatch_runtime = agentpane::trip::CapabilityRuntime::from_store(
             &dispatch_fixture.store,
             providers::install_hook_assets(&dispatch_paths, &dispatch_executable).unwrap(),
             dispatch_paths.role_socket.clone(),
             dispatch_executable,
         );
-        let dispatch_admission = agenticjira::trip::execute_human_with_runtime(
+        let dispatch_admission = agentpane::trip::execute_human_with_runtime(
             &dispatch_fixture.store,
             &dispatch_paths,
             &dispatch_runtime,
@@ -10608,7 +10605,7 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
             },
         )
         .unwrap();
-        agenticjira::trip::execute_human_with_runtime(
+        agentpane::trip::execute_human_with_runtime(
             &dispatch_fixture.store,
             &dispatch_paths,
             &dispatch_runtime,
@@ -10842,7 +10839,7 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
     freeze_legacy_runtime_admission(&fixture, &corrected.entity_id);
     let (missing_context, _, missing_nonce, _, _) =
         start_synthetic_runtime_probe(&fixture, &corrected.entity_id, RoleKind::Explorer, true);
-    let recall = agenticjira::trip::runtime_probe_resume_prompt(
+    let recall = agentpane::trip::runtime_probe_resume_prompt(
         &fixture.store,
         &corrected.entity_id,
         RoleKind::Explorer,
@@ -11075,7 +11072,7 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
         execute_trip(&fixture, &paths, "publish-current-runtime", &publish_action).unwrap();
     assert_eq!(published.state, "proof_published");
     let reopened = Store::open(&fixture.database).unwrap();
-    let replay = agenticjira::trip::execute_human_with_runtime(
+    let replay = agentpane::trip::execute_human_with_runtime(
         &reopened,
         &paths,
         &capability_runtime(&fixture),
@@ -11164,7 +11161,7 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
         .prerequisites
         .iter()
         .any(|value| value.code == "task.profile_activation_and_runtime"
-            && value.state == agenticjira::domain::DecisionEvidenceState::Unknown));
+            && value.state == agentpane::domain::DecisionEvidenceState::Unknown));
     let make_ready = HumanCommand::MakeReady {
         operation_id: "runtime-gated-make-ready".into(),
         task_id: pending_task.clone(),
@@ -11295,7 +11292,7 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
         "SELECT active_config_revision_id FROM trip_project_state WHERE project_id=(SELECT id FROM projects WHERE internal_purpose IS NULL)",
         active_revision.clone(),
     );
-    agenticjira::trip::require_project_ready(&connection, &project).unwrap();
+    agentpane::trip::require_project_ready(&connection, &project).unwrap();
     let revised_attempt:String=fixture.scalar(&format!("SELECT attempt_id FROM trip_setup_permits WHERE setup_operation_id='{revised_setup}' AND role='explorer'"));
     let application = setup_resume_application(&fixture, paths.clone());
     let fresh_error = application
@@ -11483,7 +11480,7 @@ fn trip_runtime_report_schema_and_commands_match_initial_and_recall_contracts() 
         authorized_legacy_runtime_fixture_with_bundles("trip-runtime-report-contract", true);
     let (context, _attempt, nonce, control, initial) =
         start_synthetic_runtime_probe(&fixture, &admission, RoleKind::Explorer, false);
-    let recall = agenticjira::trip::runtime_probe_resume_prompt(
+    let recall = agentpane::trip::runtime_probe_resume_prompt(
         &fixture.store,
         &admission,
         RoleKind::Explorer,
@@ -11492,16 +11489,16 @@ fn trip_runtime_report_schema_and_commands_match_initial_and_recall_contracts() 
     .unwrap();
 
     let typed_cli = [
-        "llmrelay",
+        "agentpane",
         "role",
         "report",
         "--runtime-v1",
         "--operation-id=runtime-cli-shape",
         "--status=missing_context",
     ];
-    assert!(agenticjira::cli::Cli::try_parse_from(typed_cli).is_ok());
-    assert!(agenticjira::cli::Cli::try_parse_from([
-        "llmrelay",
+    assert!(agentpane::cli::Cli::try_parse_from(typed_cli).is_ok());
+    assert!(agentpane::cli::Cli::try_parse_from([
+        "agentpane",
         "role",
         "report",
         "--status=missing_context",
@@ -11509,8 +11506,8 @@ fn trip_runtime_report_schema_and_commands_match_initial_and_recall_contracts() 
         "--runtime-v1",
     ])
     .is_ok());
-    assert!(agenticjira::cli::Cli::try_parse_from([
-        "llmrelay",
+    assert!(agentpane::cli::Cli::try_parse_from([
+        "agentpane",
         "role",
         "report",
         "--json={}",
@@ -11718,7 +11715,7 @@ fn trip_runtime_report_schema_and_commands_match_initial_and_recall_contracts() 
             |row| row.get(0),
         )
         .unwrap();
-    let implementer_prompt = agenticjira::trip::setup_launch_prompt(
+    let implementer_prompt = agentpane::trip::setup_launch_prompt(
         &fixture.store,
         &implementer_attempt,
         RoleKind::Implementer,
@@ -11785,7 +11782,7 @@ fn trip_runtime_report_schema_and_commands_match_initial_and_recall_contracts() 
             |row| row.get(0),
         )
         .unwrap();
-    let final_prompt = agenticjira::trip::setup_launch_prompt(
+    let final_prompt = agentpane::trip::setup_launch_prompt(
         &fixture.store,
         &final_attempt,
         RoleKind::FinalReviewer,
@@ -11799,11 +11796,11 @@ fn trip_runtime_report_schema_and_commands_match_initial_and_recall_contracts() 
     fixture.execute(
         "UPDATE trip_runtime_probes
          SET profile_json=json_set(profile_json,'$.provider','claude'),
-             cmux_socket_path='/private/agenticjira-case6-live-cmux.sock'
+             cmux_socket_path='/private/agentpane-case6-live-cmux.sock'
          WHERE admission_id=?1 AND role='implementer'",
         params![admission],
     );
-    let claude_implementer_prompt = agenticjira::trip::setup_launch_prompt(
+    let claude_implementer_prompt = agentpane::trip::setup_launch_prompt(
         &fixture.store,
         &implementer_attempt,
         RoleKind::Implementer,
@@ -11812,15 +11809,15 @@ fn trip_runtime_report_schema_and_commands_match_initial_and_recall_contracts() 
     assert!(!claude_implementer_prompt.contains(permission_guidance));
     assert!(!claude_implementer_prompt.contains("sandbox_permissions=`require_escalated`"));
     let cmux_probe_command = format!(
-        "'{}' unix-connect-probe --path '/private/agenticjira-case6-live-cmux.sock'",
+        "'{}' unix-connect-probe --path '/private/agentpane-case6-live-cmux.sock'",
         std::env::current_exe().unwrap().display()
     );
     assert!(claude_implementer_prompt.contains(&cmux_probe_command));
-    assert!(agenticjira::cli::Cli::try_parse_from([
-        "llmrelay",
+    assert!(agentpane::cli::Cli::try_parse_from([
+        "agentpane",
         "unix-connect-probe",
         "--path",
-        "/private/agenticjira-case6-live-cmux.sock",
+        "/private/agentpane-case6-live-cmux.sock",
     ])
     .is_ok());
     assert!(claude_implementer_prompt.contains("must not send a cmux request or mutate cmux",));
@@ -11828,8 +11825,8 @@ fn trip_runtime_report_schema_and_commands_match_initial_and_recall_contracts() 
         "Only its literal EPERM or EACCES errno stderr permits a passed sandbox-denial observation"
     ));
     assert!(claude_implementer_prompt.contains("--cmux-stderr-hex=<exact-native-stderr-hex>",));
-    let cmux_stderr_hex = hex::encode(b"llmrelay: unix-connect os_error errno=1 class=EPERM\n");
-    let cmux_report = agenticjira::domain::parse_runtime_role_report_args(&[
+    let cmux_stderr_hex = hex::encode(b"agentpane: unix-connect os_error errno=1 class=EPERM\n");
+    let cmux_report = agentpane::domain::parse_runtime_role_report_args(&[
         "--runtime-v1".into(),
         "--operation-id=case6-cmux-stderr".into(),
         "--status=passed".into(),
@@ -11853,7 +11850,7 @@ fn trip_runtime_report_schema_and_commands_match_initial_and_recall_contracts() 
 fn runtime_provider_denial_is_accepted_as_failed_but_cannot_pass_restricted_operations() {
     let (fixture, _paths, _project, admission) =
         authorized_legacy_runtime_fixture("runtime-provider-denial-failure");
-    let cmux_socket = "/private/agenticjira-runtime-provider-denial-cmux.sock";
+    let cmux_socket = "/private/agentpane-runtime-provider-denial-cmux.sock";
     fixture.execute(
         "UPDATE trip_runtime_probes SET cmux_socket_path=?1
          WHERE admission_id=?2 AND role='explorer'",
@@ -12297,7 +12294,7 @@ fn claude_runtime_probe_policy_fences_reservation_resume_and_base_capability_pro
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    let frozen_identity: agenticjira::domain::CapabilityIdentity =
+    let frozen_identity: agentpane::domain::CapabilityIdentity =
         serde_json::from_str(&frozen_identity).unwrap();
     assert!(frozen_identity
         .security_policy
@@ -12309,8 +12306,7 @@ fn claude_runtime_probe_policy_fences_reservation_resume_and_base_capability_pro
         .unwrap();
     assert_eq!(context.config.provider, Provider::Claude);
     let prompt =
-        agenticjira::trip::setup_launch_prompt(&fixture.store, &attempt, RoleKind::Explorer)
-            .unwrap();
+        agentpane::trip::setup_launch_prompt(&fixture.store, &attempt, RoleKind::Explorer).unwrap();
     let runtime = capability_runtime(&fixture);
     let policy =
         runtime_probe_policy_for_test(&fixture, &admission, RoleKind::Explorer, &context.workspace);
@@ -12918,7 +12914,7 @@ fn trip_runtime_native_hook_commands_bind_report_acceptance_and_preserve_sibling
            peer_start_marker,provenance_state,received_at FROM hook_events WHERE id=?3",
         params![
             format!("synthetic-arbitrary-role-control-{}", untrusted.session_id),
-            "'/somewhere/llmrelay' role context",
+            "'/somewhere/agentpane' role context",
             report_hook
         ],
     );
@@ -13094,7 +13090,7 @@ fn trip_runtime_terminal_exit_allows_one_recall_then_fails_resumed_and_final() {
         runtime_probe_snapshot(&fixture, &admission, RoleKind::Explorer),
         ("running".into(), None, "issued".into(), "exited".into(), 0)
     );
-    assert!(agenticjira::trip::runtime_probe_resume_prompt(
+    assert!(agentpane::trip::runtime_probe_resume_prompt(
         &fixture.store,
         &admission,
         RoleKind::Explorer,
@@ -13250,7 +13246,7 @@ fn trip_runtime_terminal_exit_allows_one_recall_then_fails_resumed_and_final() {
     assert_eq!(retained_after.2, "consumed");
     assert_eq!(retained_after.3, "exited");
     assert_eq!(retained_after.4, 1);
-    assert!(agenticjira::trip::runtime_probe_resume_prompt(
+    assert!(agentpane::trip::runtime_probe_resume_prompt(
         &fixture.store,
         &admission,
         RoleKind::Explorer,
@@ -13276,7 +13272,7 @@ fn trip_runtime_terminal_exit_allows_one_recall_then_fails_resumed_and_final() {
     assert_eq!(final_after.0, "failed");
     assert_eq!(final_after.2, "consumed");
     assert_eq!(final_after.4, 0);
-    assert!(agenticjira::trip::runtime_probe_resume_prompt(
+    assert!(agentpane::trip::runtime_probe_resume_prompt(
         &fixture.store,
         &admission,
         RoleKind::FinalReviewer,
@@ -13362,7 +13358,7 @@ fn trip_runtime_first_retained_exit_distinguishes_no_report_from_early_report() 
     let normal_after = runtime_probe_snapshot(&fixture, &admission, RoleKind::Explorer);
     assert_eq!(normal_after.0, "running");
     assert_eq!(normal_after.2, "issued");
-    assert!(agenticjira::trip::runtime_probe_resume_prompt(
+    assert!(agentpane::trip::runtime_probe_resume_prompt(
         &fixture.store,
         &admission,
         RoleKind::Explorer,
@@ -13395,7 +13391,7 @@ fn trip_runtime_first_retained_exit_distinguishes_no_report_from_early_report() 
         .1
         .unwrap()
         .contains("forbidden report on the first retained invocation"));
-    assert!(agenticjira::trip::runtime_probe_resume_prompt(
+    assert!(agentpane::trip::runtime_probe_resume_prompt(
         &fixture.store,
         &admission,
         RoleKind::CodeReviewer,
@@ -13983,7 +13979,7 @@ fn runtime_provider_model_context_exposes_only_bound_native_observations() {
         start_synthetic_runtime_probe(&fixture, &admission, RoleKind::Explorer, false);
     let context = fixture.store.role_context(&launch.token).unwrap();
     let read = || {
-        agenticjira::trip::setup_context(&fixture.connection(), &context)
+        agentpane::trip::setup_context(&fixture.connection(), &context)
             .unwrap()
             .unwrap()
     };
@@ -14092,7 +14088,7 @@ fn runtime_provider_model_report_checks_the_original_invocation_without_reopenin
             SELECT 'later-model-start',session_id,role_generation_id,provider,event_name,native_session_id,json_set(payload_json,'$.model','another-model'),peer_pid,peer_process_group_id,peer_start_marker,provenance_state,received_at
             FROM hook_events WHERE session_id=?1 AND event_name='SessionStart' ORDER BY rowid LIMIT 1",params![launch.session_id]);
         assert!(
-            agenticjira::trip::setup_context(&fixture.connection(), &context)
+            agentpane::trip::setup_context(&fixture.connection(), &context)
                 .unwrap_err()
                 .to_string()
                 .contains("resumed runtime probe context is unavailable")
@@ -14770,7 +14766,7 @@ fn trip_runtime_scope_exactly_fences_project_and_task_authority() {
         &task_a_admission,
     );
     publish_authorized_runtime_roles(&fixture, &paths, &task_a_admission, "publish-task-scope-a");
-    agenticjira::trip::activate_task_profile(
+    agentpane::trip::activate_task_profile(
         &fixture.store,
         &capability_runtime(&fixture),
         "activate-task-scope-a",
@@ -14791,7 +14787,7 @@ fn trip_runtime_scope_exactly_fences_project_and_task_authority() {
         "UPDATE capabilities SET status='unverified' WHERE provider='codex' AND role='explorer' AND config_hash=?1",
         params![shared_key],
     );
-    assert!(agenticjira::trip::activate_task_profile(
+    assert!(agentpane::trip::activate_task_profile(
         &fixture.store,
         &capability_runtime(&fixture),
         "reject-task-a-proof-for-task-b",
@@ -14819,7 +14815,7 @@ fn trip_runtime_scope_exactly_fences_project_and_task_authority() {
         &task_b_admission,
     );
     publish_authorized_runtime_roles(&fixture, &paths, &task_b_admission, "publish-task-scope-b");
-    agenticjira::trip::activate_task_profile(
+    agentpane::trip::activate_task_profile(
         &fixture.store,
         &capability_runtime(&fixture),
         "activate-task-scope-b",
@@ -14946,7 +14942,7 @@ fn trip_materialization_and_profile_drift_fail_closed() {
     assert_eq!(next.operation, "inspect_project");
     assert_eq!(next.binding.project_id.as_deref(), Some(project.as_str()));
     // The drift itself is still refused wherever a start would read it.
-    let direct = agenticjira::trip::start_baseline_problem(&drift.connection(), &project, true)
+    let direct = agentpane::trip::start_baseline_problem(&drift.connection(), &project, true)
         .unwrap()
         .expect("the direct baseline check refuses the drifted manifest");
     assert!(direct.contains("manifest.json"), "{direct}");
@@ -15242,7 +15238,7 @@ fn session_recovery_fresh_route_is_exact_and_single_use() {
         .unwrap();
     assert!(matches!(
         action.kind,
-        agenticjira::domain::ContinuationActionKind::FreshAccountedRetry
+        agentpane::domain::ContinuationActionKind::FreshAccountedRetry
     ));
     assert!(action.enabled);
     let binding = action.binding;
@@ -15327,7 +15323,7 @@ fn session_recovery_fresh_route_is_exact_and_single_use() {
     assert!(
         matches!(
             replacement.kind,
-            agenticjira::domain::ContinuationActionKind::ReplaceStaleAuthority
+            agentpane::domain::ContinuationActionKind::ReplaceStaleAuthority
         ),
         "{replacement:?}"
     );
@@ -15370,7 +15366,7 @@ fn session_recovery_fresh_route_is_exact_and_single_use() {
         .unwrap();
     assert!(matches!(
         replacement.kind,
-        agenticjira::domain::ContinuationActionKind::ReplaceStaleAuthority
+        agentpane::domain::ContinuationActionKind::ReplaceStaleAuthority
     ));
     assert!(replacement.enabled);
     assert_ne!(replacement.operation, "exact_resume");
@@ -15405,7 +15401,7 @@ fn session_recovery_fresh_route_is_exact_and_single_use() {
         .unwrap();
     assert!(matches!(
         still_current.kind,
-        agenticjira::domain::ContinuationActionKind::ReplaceStaleAuthority
+        agentpane::domain::ContinuationActionKind::ReplaceStaleAuthority
     ));
     assert!(still_current.enabled);
     seed_session(
@@ -15511,7 +15507,7 @@ fn assert_reviewer_fresh_route(missing_native: bool) {
         .unwrap();
     assert!(matches!(
         exhausted.kind,
-        agenticjira::domain::ContinuationActionKind::AuthorizationRequired
+        agentpane::domain::ContinuationActionKind::AuthorizationRequired
     ));
     assert!(exhausted.enabled);
     assert_eq!(exhausted.operation, "extend_review_budget");
@@ -15560,7 +15556,7 @@ fn assert_reviewer_fresh_route(missing_native: bool) {
             .unwrap();
         assert!(!matches!(
             missing_proof.kind,
-            agenticjira::domain::ContinuationActionKind::FreshAccountedRetry
+            agentpane::domain::ContinuationActionKind::FreshAccountedRetry
         ));
         fixture.execute(
             "UPDATE audit_events SET detail_json=?1 WHERE event_code='session.resume.rejected'",
@@ -15575,7 +15571,7 @@ fn assert_reviewer_fresh_route(missing_native: bool) {
             .unwrap();
         assert!(!matches!(
             known_native.kind,
-            agenticjira::domain::ContinuationActionKind::FreshAccountedRetry
+            agentpane::domain::ContinuationActionKind::FreshAccountedRetry
         ));
         fixture.execute(
             "UPDATE sessions SET native_session_id=NULL WHERE id='fresh-reviewer-session'",
@@ -15590,7 +15586,7 @@ fn assert_reviewer_fresh_route(missing_native: bool) {
         .unwrap();
     assert!(matches!(
         authorized.kind,
-        agenticjira::domain::ContinuationActionKind::FreshAccountedRetry
+        agentpane::domain::ContinuationActionKind::FreshAccountedRetry
     ));
     assert!(authorized.enabled);
     let version = fixture.scalar::<i64>("SELECT version FROM tasks WHERE id='t'");
@@ -15642,7 +15638,7 @@ fn session_recovery_final_rejection_stays_fresh_only() {
         .unwrap();
     assert!(matches!(
         action.kind,
-        agenticjira::domain::ContinuationActionKind::AuthorizationRequired
+        agentpane::domain::ContinuationActionKind::AuthorizationRequired
     ));
     assert!(!action.enabled);
     assert_eq!(action.operation, "authorization_required");
@@ -15712,13 +15708,13 @@ fn session_recovery_explorer_fresh_route_rebinds_only_current_decision() {
 fn session_recovery_workspace_reservation_reconciles_or_cancels_the_complete_tuple() {
     let reserve_workspace = |fixture: &Fixture, name: &str| {
         let repository_path = fixture.repository(name);
-        let repository = agenticjira::workspace::inspect(&repository_path).unwrap();
+        let repository = agentpane::workspace::inspect(&repository_path).unwrap();
         let project = add_project(fixture, repository_path, name);
         let task_id = format!("{name}-task");
         let attempt_id = format!("{name}-attempt");
         let workspace_id = format!("{name}-workspace");
         let workspace_path = fixture.root.join(format!("{name}-worktree"));
-        agenticjira::workspace::create_detached_worktree(
+        agentpane::workspace::create_detached_worktree(
             &repository,
             &workspace_path,
             &repository.head,
@@ -15736,10 +15732,10 @@ fn session_recovery_workspace_reservation_reconciles_or_cancels_the_complete_tup
                 attempt_id,
                 task_id,
                 repository.head,
-                agenticjira::trip::WORKFLOW_ID,
+                agentpane::trip::WORKFLOW_ID,
                 workflow_resources::workflow_hash(),
-                agenticjira::trip::source_hash(),
-                agenticjira::trip::overlay_hash(),
+                agentpane::trip::source_hash(),
+                agentpane::trip::overlay_hash(),
             ],
         );
         let profile_config_revision = fixture.scalar::<String>(&format!(
@@ -15799,9 +15795,9 @@ fn session_recovery_workspace_reservation_reconciles_or_cancels_the_complete_tup
         .collect::<Vec<_>>();
         let policy = serde_json::json!({
             "kind":"activated_project",
-            "workflow_id":agenticjira::trip::WORKFLOW_ID,
-            "upstream_source_hash":agenticjira::trip::source_hash(),
-            "overlay_hash":agenticjira::trip::overlay_hash(),
+            "workflow_id":agentpane::trip::WORKFLOW_ID,
+            "upstream_source_hash":agentpane::trip::source_hash(),
+            "overlay_hash":agentpane::trip::overlay_hash(),
             "manifest_hash":"00".repeat(32),
             "files":{"fixture.txt":sha256(&std::fs::read(workspace_path.join("fixture.txt")).unwrap())},
             "base_project_configuration_distinct":true,
@@ -16149,7 +16145,7 @@ fn session_recovery_workspace_reservation_reconciles_or_cancels_the_complete_tup
         .any(|action| {
             matches!(
                 &action.kind,
-                agenticjira::domain::ContinuationActionKind::RecoverWorkspaceReservation
+                agentpane::domain::ContinuationActionKind::RecoverWorkspaceReservation
             ) && action.binding["workspace_id"] == inspection_workspace
         }));
 
@@ -16427,7 +16423,7 @@ fn session_recovery_workspace_reservation_reconciles_or_cancels_the_complete_tup
             action.binding["workspace_id"] != reconciliation_workspace
                 || !matches!(
                     action.kind,
-                    agenticjira::domain::ContinuationActionKind::RecoverWorkspaceReservation
+                    agentpane::domain::ContinuationActionKind::RecoverWorkspaceReservation
                 )
         }));
     assert_eq!(
@@ -16514,7 +16510,7 @@ fn session_recovery_workspace_reservation_reconciles_or_cancels_the_complete_tup
             action.binding["workspace_id"] != cancellation_workspace
                 || !matches!(
                     action.kind,
-                    agenticjira::domain::ContinuationActionKind::RecoverWorkspaceReservation
+                    agentpane::domain::ContinuationActionKind::RecoverWorkspaceReservation
                 )
         }));
     assert!(app
@@ -16817,14 +16813,12 @@ fn source_manifest_provenance_is_portable_and_stale_workspace_or_session_pins_fa
         "UPDATE workspaces SET policy_json=?1 WHERE id=?2",
         params![policy.to_string(), plan.workspace_id],
     );
-    assert!(agenticjira::trip::require_attempt_ready(
-        &fixture.connection(),
-        &plan.attempt_id,
-        None,
-    )
-    .unwrap_err()
-    .to_string()
-    .contains("policy identity does not match the pinned TRIP workflow"));
+    assert!(
+        agentpane::trip::require_attempt_ready(&fixture.connection(), &plan.attempt_id, None,)
+            .unwrap_err()
+            .to_string()
+            .contains("policy identity does not match the pinned TRIP workflow")
+    );
 
     seed_session(
         &fixture,
@@ -16843,7 +16837,7 @@ fn source_manifest_provenance_is_portable_and_stale_workspace_or_session_pins_fa
     );
     let stale_input = serde_json::json!({
         "prompt":prompt,
-        "prompt_hash":agenticjira::store::json_hash(&prompt).unwrap(),
+        "prompt_hash":agentpane::store::json_hash(&prompt).unwrap(),
         "workflow_version":workflow_resources::WORKFLOW_VERSION,
         "workflow_hash":"stale-workflow-hash",
         "role_prompt_hash":role_prompt_hash,
@@ -16866,7 +16860,7 @@ fn coordinator_skips_stale_project_and_attempt_pins_then_progresses_later_tasks(
         params![project],
     );
     let project_error =
-        agenticjira::trip::require_project_ready(&stale_project.connection(), &project)
+        agentpane::trip::require_project_ready(&stale_project.connection(), &project)
             .unwrap_err()
             .to_string();
     assert!(project_error.contains("pinned workflow, source, and overlay"));
@@ -16913,13 +16907,10 @@ fn coordinator_skips_stale_project_and_attempt_pins_then_progresses_later_tasks(
         "UPDATE attempts SET workflow_hash='stale-workflow-hash' WHERE id=?1",
         params![plan.attempt_id],
     );
-    let attempt_error = agenticjira::trip::require_attempt_ready(
-        &stale_attempt.connection(),
-        &plan.attempt_id,
-        None,
-    )
-    .unwrap_err()
-    .to_string();
+    let attempt_error =
+        agentpane::trip::require_attempt_ready(&stale_attempt.connection(), &plan.attempt_id, None)
+            .unwrap_err()
+            .to_string();
     assert!(attempt_error.contains("explicit migration"));
     let mut attempt_paths = instance_paths(&stale_attempt);
     attempt_paths.role_socket = stale_attempt.root.join("role.sock");
@@ -16971,13 +16962,10 @@ fn coordinator_skips_stale_project_and_attempt_pins_then_progresses_later_tasks(
         "UPDATE workspaces SET policy_json=?1 WHERE id=?2",
         params![policy.to_string(), plan.workspace_id],
     );
-    let policy_error = agenticjira::trip::require_attempt_ready(
-        &stale_policy.connection(),
-        &plan.attempt_id,
-        None,
-    )
-    .unwrap_err()
-    .to_string();
+    let policy_error =
+        agentpane::trip::require_attempt_ready(&stale_policy.connection(), &plan.attempt_id, None)
+            .unwrap_err()
+            .to_string();
     assert!(policy_error.contains("policy identity does not match the pinned TRIP workflow"));
     let mut policy_paths = instance_paths(&stale_policy);
     policy_paths.role_socket = stale_policy.root.join("role.sock");
@@ -17030,10 +17018,10 @@ fn session_recovery_poison_control_is_dispositioned_before_the_next_attempt_runs
         "INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,scope_hash,configuration_hash,workflow_version,workflow_hash,upstream_source_hash,overlay_hash,legacy_migration_required,created_at,updated_at)
          VALUES('a2','t2','context','implementation','base',1,'running','scope','configuration',?1,?2,?3,?4,0,'2026-01-01T00:00:01Z','2026-01-01T00:00:01Z')",
         params![
-            agenticjira::trip::WORKFLOW_ID,
+            agentpane::trip::WORKFLOW_ID,
             workflow_resources::workflow_hash(),
-            agenticjira::trip::source_hash(),
-            agenticjira::trip::overlay_hash(),
+            agentpane::trip::source_hash(),
+            agentpane::trip::overlay_hash(),
         ],
     );
     fixture.execute(
@@ -17150,7 +17138,7 @@ fn session_recovery_poison_control_is_dispositioned_before_the_next_attempt_runs
         .find(|action| {
             matches!(
                 action.kind,
-                agenticjira::domain::ContinuationActionKind::RecoverWorkspaceReservation
+                agentpane::domain::ContinuationActionKind::RecoverWorkspaceReservation
             ) && action.binding["workspace_id"] == "uncertain-cancel-workspace"
         })
         .unwrap();
@@ -17182,7 +17170,7 @@ fn session_recovery_human_gate_and_legacy_normalization_stay_explicit() {
     gated.execute(
         "INSERT INTO trip_structured_plans(id,attempt_id,plan_hash,plan_json,workflow_id,profile_revision_id,criteria_hash,verification_hash,ownership_hash,conformance_hash,approved_at,created_at)
          VALUES('gated-plan',?1,'gated-plan-hash','{}',?2,?3,'criteria','verification','ownership','conformance','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
-        params!["a", agenticjira::trip::WORKFLOW_ID, "synthetic-seeded-config"],
+        params!["a", agentpane::trip::WORKFLOW_ID, "synthetic-seeded-config"],
     );
     gated.execute(
         "UPDATE attempts SET phase='awaiting_implementation_authorization',structured_plan_id='gated-plan',plan_hash='gated-plan-hash',plan_approved_at='2026-01-01T00:00:00Z' WHERE id=?1",
@@ -17196,7 +17184,7 @@ fn session_recovery_human_gate_and_legacy_normalization_stay_explicit() {
         .unwrap();
     assert!(matches!(
         action.kind,
-        agenticjira::domain::ContinuationActionKind::AuthorizeImplementation
+        agentpane::domain::ContinuationActionKind::AuthorizeImplementation
     ));
     assert!(action.enabled);
     assert_eq!(action.owner, "human");
@@ -17236,7 +17224,7 @@ fn session_recovery_human_gate_and_legacy_normalization_stay_explicit() {
         .unwrap();
     assert!(matches!(
         legacy_action.kind,
-        agenticjira::domain::ContinuationActionKind::StartManagedLegacyAttempt
+        agentpane::domain::ContinuationActionKind::StartManagedLegacyAttempt
     ));
     assert!(legacy_action.enabled);
     assert_eq!(legacy_action.owner, "human");
@@ -17258,7 +17246,7 @@ fn session_recovery_human_gate_and_legacy_normalization_stay_explicit() {
         "implemented".into(),
     );
     legacy.assert_scalar::<String>(
-        "SELECT json_extract(legacy_json,'$.llmrelay_normalization.state') FROM tasks WHERE id='legacy-task'",
+        "SELECT json_extract(legacy_json,'$.agentpane_normalization.state') FROM tasks WHERE id='legacy-task'",
         "normalized".into(),
     );
     let refreshed = workflow::state(&legacy.store).unwrap();
@@ -17279,7 +17267,7 @@ fn trip_review_budgets_and_final_sessions_preserve_fresh_only_compatibility() {
     let fixture = Fixture::new("trip-final-fresh");
     let (_project, task, plan) = new_task(&fixture, "p", "final-fresh");
     let paths = instance_paths(&fixture);
-    agenticjira::trip::execute_human(
+    agentpane::trip::execute_human(
         &fixture.store,
         &paths,
         "extend-plan-to-five",
@@ -17292,7 +17280,7 @@ fn trip_review_budgets_and_final_sessions_preserve_fresh_only_compatibility() {
         },
     )
     .unwrap();
-    assert!(agenticjira::trip::execute_human(
+    assert!(agentpane::trip::execute_human(
         &fixture.store,
         &paths,
         "extend-plan-over-cap",
@@ -17305,7 +17293,7 @@ fn trip_review_budgets_and_final_sessions_preserve_fresh_only_compatibility() {
         },
     )
     .is_err());
-    assert!(agenticjira::trip::execute_human(
+    assert!(agentpane::trip::execute_human(
         &fixture.store,
         &paths,
         "extend-final",
@@ -17355,7 +17343,7 @@ fn trip_review_budgets_and_final_sessions_preserve_fresh_only_compatibility() {
     );
 
     let extend = |operation: &str, kind: &str, additional: i64| {
-        agenticjira::trip::execute_human(
+        agentpane::trip::execute_human(
             &fixture.store,
             &paths,
             operation,
@@ -17409,7 +17397,7 @@ fn trip_standalone_adoption_requires_approval_and_retains_database_activation() 
         "ready".into(),
     );
     assert_eq!(
-        agenticjira::trip::start_baseline_problem(&fixture.connection(), &project, true).unwrap(),
+        agentpane::trip::start_baseline_problem(&fixture.connection(), &project, true).unwrap(),
         None,
     );
     let attempt = claim(&fixture, fixture.root.join("artifacts"));
@@ -17422,7 +17410,7 @@ fn trip_standalone_adoption_requires_approval_and_retains_database_activation() 
     let manifest_path = repository.join(".agents/trip-explorer/manifest.json");
     let mut manifest: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
-    manifest["llmrelay"] = serde_json::json!({"workflow_id":"trip-explorer-0.9.0-llmrelay-1","upstream_source_hash":"historical","overlay_hash":"historical"});
+    manifest["agentpane"] = serde_json::json!({"workflow_id":"trip-explorer-0.9.0-agentpane-1","upstream_source_hash":"historical","overlay_hash":"historical"});
     manifest["upgrade"] = serde_json::json!({"from_version":"0.9.0"});
     manifest["upgraded_at"] = "2026-10-03T00:00:00Z".into();
     manifest["skills_root"] = ".agents/skills".into();
@@ -17432,7 +17420,7 @@ fn trip_standalone_adoption_requires_approval_and_retains_database_activation() 
     )
     .unwrap();
     let observation =
-        agenticjira::trip::inspect_registered_project(&fixture.store, &project).unwrap();
+        agentpane::trip::inspect_registered_project(&fixture.store, &project).unwrap();
     assert_eq!(observation["observation"]["kind"], "compatible");
     assert_eq!(observation["readiness"], "needs_upgrade_review");
     let mut missing_host = proposal.clone();
@@ -17467,7 +17455,7 @@ fn trip_standalone_adoption_requires_approval_and_retains_database_activation() 
             .contains("current-workflow attempts to finish"),
         "{current_attempt_error:#}"
     );
-    fixture.execute("UPDATE attempts SET workflow_version='trip-explorer-0.9.0-llmrelay-1',workflow_hash='old',legacy_migration_required=0 WHERE id=?1", params![attempt.attempt_id]);
+    fixture.execute("UPDATE attempts SET workflow_version='trip-explorer-0.9.0-agentpane-1',workflow_hash='old',legacy_migration_required=0 WHERE id=?1", params![attempt.attempt_id]);
     let old_source: serde_json::Value = serde_json::from_str(include_str!(
         "../resources/trip-explorer/0.9.0/source-manifest.json"
     ))
@@ -17476,7 +17464,7 @@ fn trip_standalone_adoption_requires_approval_and_retains_database_activation() 
         "../resources/trip-explorer/0.9.0/source-manifest.json"
     ));
     let old_workflow_hash = sha256(include_bytes!(
-        "../resources/workflows/trip-explorer-0.9.0-llmrelay-1.json"
+        "../resources/workflows/trip-explorer-0.9.0-agentpane-1.json"
     ));
     let old_overlay_hash = sha256(b"historical 0.9 app overlay");
     let mut old_policy: serde_json::Value =
@@ -17517,7 +17505,7 @@ fn trip_standalone_adoption_requires_approval_and_retains_database_activation() 
         std::fs::write(attempt.workspace_path.join(&active), bytes).unwrap();
         old_policy["files"][&active] = hash.clone();
     }
-    old_manifest["llmrelay"] = serde_json::json!({"workflow_id":"trip-explorer-0.9.0-llmrelay-1",
+    old_manifest["agentpane"] = serde_json::json!({"workflow_id":"trip-explorer-0.9.0-agentpane-1",
         "upstream_source_hash":old_source_hash,"overlay_hash":old_overlay_hash});
     let old_manifest_bytes = serde_json::to_vec_pretty(&old_manifest).unwrap();
     std::fs::write(
@@ -17529,7 +17517,7 @@ fn trip_standalone_adoption_requires_approval_and_retains_database_activation() 
     .unwrap();
     old_policy["files"][".agents/trip-explorer/manifest.json"] = sha256(&old_manifest_bytes).into();
     old_policy["manifest_hash"] = sha256(&old_manifest_bytes).into();
-    old_policy["workflow_id"] = "trip-explorer-0.9.0-llmrelay-1".into();
+    old_policy["workflow_id"] = "trip-explorer-0.9.0-agentpane-1".into();
     old_policy["upstream_source_hash"] = old_source_hash.clone().into();
     old_policy["overlay_hash"] = old_overlay_hash.clone().into();
     fixture.execute(
@@ -17547,7 +17535,7 @@ fn trip_standalone_adoption_requires_approval_and_retains_database_activation() 
         ],
     );
     fixture.execute(
-        "UPDATE trip_structured_plans SET workflow_id='trip-explorer-0.9.0-llmrelay-1'
+        "UPDATE trip_structured_plans SET workflow_id='trip-explorer-0.9.0-agentpane-1'
         WHERE id=(SELECT structured_plan_id FROM attempts WHERE id=?1)",
         params![attempt.attempt_id],
     );
@@ -17567,14 +17555,14 @@ fn trip_standalone_adoption_requires_approval_and_retains_database_activation() 
     let original_policy = std::fs::read(attempt.workspace_path.join("AGENTS.md")).unwrap();
     for (metadata, expected_version) in [("stale", 2), ("absent", 3)] {
         if metadata == "absent" {
-            manifest.as_object_mut().unwrap().remove("llmrelay");
+            manifest.as_object_mut().unwrap().remove("agentpane");
             std::fs::write(
                 &manifest_path,
                 serde_json::to_vec_pretty(&manifest).unwrap(),
             )
             .unwrap();
             assert_eq!(
-                agenticjira::trip::inspect_registered_project(&fixture.store, &project).unwrap()
+                agentpane::trip::inspect_registered_project(&fixture.store, &project).unwrap()
                     ["readiness"],
                 "needs_upgrade_review"
             );
@@ -17677,7 +17665,7 @@ fn trip_standalone_adoption_requires_approval_and_retains_database_activation() 
             expected_version + 1,
         );
         let observation =
-            agenticjira::trip::inspect_registered_project(&fixture.store, &project).unwrap();
+            agentpane::trip::inspect_registered_project(&fixture.store, &project).unwrap();
         assert_eq!(observation["observation"]["kind"], "compatible");
         assert_eq!(observation["readiness"], "ready");
         let state = workflow::state(&fixture.store).unwrap();
@@ -17892,8 +17880,7 @@ fn trip_standalone_adoption_requires_approval_and_retains_database_activation() 
     )
     .unwrap();
     assert_ne!(
-        agenticjira::trip::inspect_registered_project(&fixture.store, &project).unwrap()
-            ["readiness"],
+        agentpane::trip::inspect_registered_project(&fixture.store, &project).unwrap()["readiness"],
         "ready"
     );
 }
@@ -18176,7 +18163,7 @@ fn trip_migration_freezes_authorized_guidance_for_exact_recovery() {
         "UPDATE trip_config_revisions SET config_json=?1,configuration_hash=?2 WHERE id=?3",
         params![
             config.to_string(),
-            agenticjira::store::json_hash(&config).unwrap(),
+            agentpane::store::json_hash(&config).unwrap(),
             revision
         ],
     );
@@ -18192,7 +18179,7 @@ fn trip_migration_freezes_authorized_guidance_for_exact_recovery() {
     fixture.execute(
         "INSERT INTO trip_structured_plans(id,attempt_id,plan_hash,plan_json,workflow_id,profile_revision_id,criteria_hash,verification_hash,ownership_hash,conformance_hash,approved_at,implementation_authorized_at,created_at)
          VALUES('guidance-plan',?1,'prior-plan',?2,?3,?4,'c','v','o','f','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
-        params![plan.attempt_id,serde_json::json!({"ownership":{"owned_paths":["fixture.txt"]},"documentation":{"fixture.txt":"Preserve approved guidance"}}).to_string(),agenticjira::trip::WORKFLOW_ID,revision],
+        params![plan.attempt_id,serde_json::json!({"ownership":{"owned_paths":["fixture.txt"]},"documentation":{"fixture.txt":"Preserve approved guidance"}}).to_string(),agentpane::trip::WORKFLOW_ID,revision],
     );
     fixture.execute(
         "UPDATE attempts SET phase='implementation',structured_plan_id='guidance-plan',plan_hash='prior-plan',plan_approved_at='2026-01-01T00:00:00Z',
@@ -18236,7 +18223,7 @@ fn trip_migration_freezes_authorized_guidance_for_exact_recovery() {
     );
 
     fixture.execute("UPDATE attempts SET workflow_version=?1,workflow_hash=?2,legacy_migration_required=0 WHERE id=?3",
-        params![agenticjira::trip::WORKFLOW_ID,workflow_resources::workflow_hash(),plan.attempt_id]);
+        params![agentpane::trip::WORKFLOW_ID,workflow_resources::workflow_hash(),plan.attempt_id]);
     fixture.execute(
         "UPDATE workspaces SET policy_json=?1 WHERE attempt_id=?2",
         params![policy_json, plan.attempt_id],
@@ -18252,7 +18239,7 @@ fn trip_migration_freezes_authorized_guidance_for_exact_recovery() {
             plan_hash: "prior-plan".into(),
             config_revision_id: revision.clone(),
             policy_hash: sha256(policy_json.as_bytes()),
-            files: vec![agenticjira::domain::GuidanceReauthorization {
+            files: vec![agentpane::domain::GuidanceReauthorization {
                 path: "fixture.txt".into(),
                 previous_sha256: previous.into(),
                 sha256: approved.clone(),
@@ -18478,8 +18465,7 @@ fn trip_migration_freezes_authorized_guidance_for_exact_recovery() {
         prior["guidance_reauthorizations"]
     );
     assert_eq!(fixture.scalar::<String>("SELECT json_extract(preserved_json,'$.prior_policy.policy_json') FROM trip_legacy_migrations"), frozen);
-    agenticjira::trip::require_attempt_ready(&fixture.connection(), &plan.attempt_id, None)
-        .unwrap();
+    agentpane::trip::require_attempt_ready(&fixture.connection(), &plan.attempt_id, None).unwrap();
     let repository = workspace::inspect(&plan.repository_path).unwrap();
     let (snapshot, snapshot_hash) = snapshot::capture(
         &repository,
@@ -18523,7 +18509,7 @@ fn trip_migration_freezes_authorized_guidance_for_exact_recovery() {
             'materializing','2026-01-02T00:00:00Z','2026-01-02T00:00:00Z')",
         params![plan.attempt_id],
     );
-    let child_policy = agenticjira::trip::materialize_project_policy(
+    let child_policy = agentpane::trip::materialize_project_policy(
         &fixture.store,
         "guidance-child",
         &child_workspace,
@@ -18576,7 +18562,7 @@ fn trip_initial_migration_refuses_prior_final_repair_authority_without_blocking_
             "UPDATE attempts SET structured_plan_id='prior-final-repair-plan' WHERE id='a'",
             [],
         );
-        let boot = agenticjira::supervisor::system_boot_identity().unwrap();
+        let boot = agentpane::supervisor::system_boot_identity().unwrap();
         fixture.execute(
             "UPDATE sessions SET status='exited',launch_state='finished',recovery_anchor_json=?1,
             launch_boot_identity=?2,recovery_process_group_id=2000000000",
@@ -18859,7 +18845,7 @@ fn revoked_manager_context_cannot_mutate_any_manager_trip_boundary() {
     };
     let before = mutation_count();
     for error in [
-        agenticjira::trip::record_explorer_decision(
+        agentpane::trip::record_explorer_decision(
             &fixture.store,
             &context,
             &serde_json::json!({
@@ -18868,7 +18854,7 @@ fn revoked_manager_context_cannot_mutate_any_manager_trip_boundary() {
             }),
         )
         .unwrap_err(),
-        agenticjira::trip::configure_lanes(
+        agentpane::trip::configure_lanes(
             &fixture.store,
             &context,
             &serde_json::json!({"lanes":[
@@ -18877,7 +18863,7 @@ fn revoked_manager_context_cannot_mutate_any_manager_trip_boundary() {
             ]}),
         )
         .unwrap_err(),
-        agenticjira::trip::request_integration(
+        agentpane::trip::request_integration(
             &fixture.store,
             &context,
             &serde_json::json!({"capsule":{
@@ -18887,13 +18873,13 @@ fn revoked_manager_context_cannot_mutate_any_manager_trip_boundary() {
             }}),
         )
         .unwrap_err(),
-        agenticjira::trip::select_checks(
+        agentpane::trip::select_checks(
             &fixture.store,
             &context,
             &serde_json::json!({"check_ids":[]}),
         )
         .unwrap_err(),
-        agenticjira::trip::submit_conformance(
+        agentpane::trip::submit_conformance(
             &fixture.store,
             &context,
             &serde_json::json!({
@@ -18974,7 +18960,7 @@ fn conformance_requires_bounded_meaningful_sections_and_evidence() {
     let mut null_section = valid.clone();
     null_section["ownership"] = serde_json::Value::Null;
     assert!(
-        agenticjira::trip::submit_conformance(&fixture.store, &context, &null_section)
+        agentpane::trip::submit_conformance(&fixture.store, &context, &null_section)
             .unwrap_err()
             .to_string()
             .contains("1 to 32 properties")
@@ -18982,7 +18968,7 @@ fn conformance_requires_bounded_meaningful_sections_and_evidence() {
     let mut empty_section = valid.clone();
     empty_section["documentation"] = serde_json::json!({});
     assert!(
-        agenticjira::trip::submit_conformance(&fixture.store, &context, &empty_section)
+        agentpane::trip::submit_conformance(&fixture.store, &context, &empty_section)
             .unwrap_err()
             .to_string()
             .contains("1 to 32 properties")
@@ -18990,7 +18976,7 @@ fn conformance_requires_bounded_meaningful_sections_and_evidence() {
     let mut null_evidence = valid.clone();
     null_evidence["acceptance"][0]["evidence"] = serde_json::json!([null]);
     assert!(
-        agenticjira::trip::submit_conformance(&fixture.store, &context, &null_evidence)
+        agentpane::trip::submit_conformance(&fixture.store, &context, &null_evidence)
             .unwrap_err()
             .to_string()
             .contains("bounded nonblank strings or meaningful objects")
@@ -18998,7 +18984,7 @@ fn conformance_requires_bounded_meaningful_sections_and_evidence() {
     let mut too_many_evidence = valid.clone();
     too_many_evidence["acceptance"][0]["evidence"] = serde_json::json!(vec!["evidence"; 65]);
     assert!(
-        agenticjira::trip::submit_conformance(&fixture.store, &context, &too_many_evidence,)
+        agentpane::trip::submit_conformance(&fixture.store, &context, &too_many_evidence,)
             .unwrap_err()
             .to_string()
             .contains("1 to 64 evidence items")
@@ -19006,7 +18992,7 @@ fn conformance_requires_bounded_meaningful_sections_and_evidence() {
     let mut oversized_section = valid.clone();
     oversized_section["ownership"] = serde_json::json!({"detail":"x".repeat(17 * 1024)});
     assert!(
-        agenticjira::trip::submit_conformance(&fixture.store, &context, &oversized_section,)
+        agentpane::trip::submit_conformance(&fixture.store, &context, &oversized_section,)
             .unwrap_err()
             .to_string()
             .contains("exceeds 16384 bytes")
@@ -19014,13 +19000,13 @@ fn conformance_requires_bounded_meaningful_sections_and_evidence() {
     let mut blank_nested = valid.clone();
     blank_nested["readability"] = serde_json::json!({"review":{"detail":"  "}});
     assert!(
-        agenticjira::trip::submit_conformance(&fixture.store, &context, &blank_nested)
+        agentpane::trip::submit_conformance(&fixture.store, &context, &blank_nested)
             .unwrap_err()
             .to_string()
             .contains("meaningful nonempty values")
     );
 
-    let receipt = agenticjira::trip::submit_conformance(&fixture.store, &context, &valid).unwrap();
+    let receipt = agentpane::trip::submit_conformance(&fixture.store, &context, &valid).unwrap();
     assert_eq!(receipt["candidate_hash"], "conformance-candidate");
     fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM trip_conformance_receipts", 1);
 }
@@ -19117,7 +19103,7 @@ fn trip_disjoint_lanes_keep_independent_credentials_and_require_quiescence() {
          FROM trip_verification_checks WHERE id='focused-check';",
     ).unwrap();
     assert_eq!(
-        agenticjira::trip::select_checks(
+        agentpane::trip::select_checks(
             &fixture.store,
             &manager,
             &serde_json::json!({"check_ids": [
@@ -19134,14 +19120,14 @@ fn trip_disjoint_lanes_keep_independent_credentials_and_require_quiescence() {
     connection.execute(
         "INSERT INTO trip_structured_plans(id,attempt_id,plan_hash,plan_json,workflow_id,profile_revision_id,criteria_hash,verification_hash,ownership_hash,conformance_hash,approved_at,implementation_authorized_at,created_at)
          VALUES('lane-plan',?1,'lane-plan',?2,?3,?4,'criteria','verification','ownership','conformance','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
-        params![plan.attempt_id, serde_json::json!({"ownership":reviewed_ownership}).to_string(), agenticjira::trip::WORKFLOW_ID, revision],
+        params![plan.attempt_id, serde_json::json!({"ownership":reviewed_ownership}).to_string(), agentpane::trip::WORKFLOW_ID, revision],
     ).unwrap();
     connection.execute(
         "UPDATE attempts SET phase='implementation',structured_plan_id='lane-plan',plan_hash='lane-plan',plan_approved_at='2026-01-01T00:00:00Z' WHERE id=?1",
         params![plan.attempt_id],
     ).unwrap();
     let explicit_shared = serde_json::json!({"kind":"missing"});
-    let explicit_seams = agenticjira::store::json_hash(&serde_json::json!({
+    let explicit_seams = agentpane::store::json_hash(&serde_json::json!({
         "shared_paths": ["shared"],
         "source_hashes": {"shared": explicit_shared}
     }))
@@ -19160,7 +19146,7 @@ fn trip_disjoint_lanes_keep_independent_credentials_and_require_quiescence() {
     }
     let mut stale_hash_lanes = stale_lanes.clone();
     stale_hash_lanes[0]["source_hashes"]["lane-a.txt"] = serde_json::json!("00".repeat(32));
-    assert!(agenticjira::trip::configure_lanes(
+    assert!(agentpane::trip::configure_lanes(
         &fixture.store,
         &manager,
         &serde_json::json!({"lanes": stale_lanes}),
@@ -19169,7 +19155,7 @@ fn trip_disjoint_lanes_keep_independent_credentials_and_require_quiescence() {
     .to_string()
     .contains("source binding changed"));
     fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM implementation_lanes", 0);
-    assert!(agenticjira::trip::configure_lanes(
+    assert!(agentpane::trip::configure_lanes(
         &fixture.store,
         &manager,
         &serde_json::json!({"lanes": stale_hash_lanes}),
@@ -19190,7 +19176,7 @@ fn trip_disjoint_lanes_keep_independent_credentials_and_require_quiescence() {
         .collect::<Vec<_>>();
     let mut mismatched_lanes = lanes.clone();
     mismatched_lanes[1]["owned_paths"] = serde_json::json!(["fixture.txt"]);
-    assert!(agenticjira::trip::configure_lanes(
+    assert!(agentpane::trip::configure_lanes(
         &fixture.store,
         &manager,
         &serde_json::json!({"lanes": mismatched_lanes}),
@@ -19209,7 +19195,7 @@ fn trip_disjoint_lanes_keep_independent_credentials_and_require_quiescence() {
         "tree_sha256":sha256(&serde_json::to_vec(&shared_entries).unwrap()),
         "entry_count":1
     });
-    let shared_seams = agenticjira::store::json_hash(&serde_json::json!({
+    let shared_seams = agentpane::store::json_hash(&serde_json::json!({
         "shared_paths":["shared"],
         "source_hashes":{"shared":shared_binding.clone()}
     }))
@@ -19232,7 +19218,7 @@ fn trip_disjoint_lanes_keep_independent_credentials_and_require_quiescence() {
         .collect::<Vec<_>>();
     let mut late_failure_lanes = explicit_lanes.clone();
     late_failure_lanes[1]["source_hashes"]["lane-b.txt"] = serde_json::json!({"kind":"missing"});
-    assert!(agenticjira::trip::configure_lanes(
+    assert!(agentpane::trip::configure_lanes(
         &fixture.store,
         &manager,
         &serde_json::json!({"lanes":late_failure_lanes}),
@@ -19242,7 +19228,7 @@ fn trip_disjoint_lanes_keep_independent_credentials_and_require_quiescence() {
     .contains("lane lane_b source binding changed"));
     fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM implementation_lanes", 0);
     assert_eq!(
-        agenticjira::trip::configure_lanes(
+        agentpane::trip::configure_lanes(
             &fixture.store,
             &manager,
             &serde_json::json!({"lanes": explicit_lanes}),
@@ -19334,7 +19320,7 @@ fn trip_disjoint_lanes_keep_independent_credentials_and_require_quiescence() {
                 stale_lane,
             ] {
                 let error =
-                    agenticjira::trip::yield_lane(&fixture.store, &stale, &receipt).unwrap_err();
+                    agentpane::trip::yield_lane(&fixture.store, &stale, &receipt).unwrap_err();
                 assert!(format!("{error:#}").contains("lane yield authority is stale"));
             }
             fixture.execute(
@@ -19342,7 +19328,7 @@ fn trip_disjoint_lanes_keep_independent_credentials_and_require_quiescence() {
                 params![context.credential_id],
             );
             let error =
-                agenticjira::trip::yield_lane(&fixture.store, &context, &receipt).unwrap_err();
+                agentpane::trip::yield_lane(&fixture.store, &context, &receipt).unwrap_err();
             assert!(format!("{error:#}").contains("lane yield authority is stale"));
             fixture.assert_scalar(
                 "SELECT state || ':' || receipt_json FROM implementation_lanes WHERE lane_key='lane_a'",
@@ -19353,8 +19339,7 @@ fn trip_disjoint_lanes_keep_independent_credentials_and_require_quiescence() {
                 params![context.credential_id],
             );
         }
-        let yield_result =
-            agenticjira::trip::yield_lane(&fixture.store, &context, &receipt).unwrap();
+        let yield_result = agentpane::trip::yield_lane(&fixture.store, &context, &receipt).unwrap();
         if lane == "lane_a" {
             assert_ne!(
                 agent_claimed_output_hash,
@@ -19374,7 +19359,7 @@ fn trip_disjoint_lanes_keep_independent_credentials_and_require_quiescence() {
                 agent_claimed_output_hash
             );
             assert!(receipt.get("output_hash").is_none());
-            assert!(agenticjira::trip::request_integration(
+            assert!(agentpane::trip::request_integration(
                 &fixture.store,
                 &manager,
                 &serde_json::json!({"capsule": {"ordered_lanes": ["lane_a"], "merge_strategy": "retained implementer", "verification_boundary": "after integration"}}),
@@ -19388,14 +19373,14 @@ fn trip_disjoint_lanes_keep_independent_credentials_and_require_quiescence() {
         writer_launches.push(launch_context);
     }
     assert_ne!(writer_contexts[0].lane_id, writer_contexts[1].lane_id);
-    assert!(agenticjira::trip::request_integration(
+    assert!(agentpane::trip::request_integration(
         &fixture.store, &manager,
         &serde_json::json!({"capsule": {"ordered_lanes": ["lane_a", "lane_b"], "merge_strategy": "retained implementer", "verification_boundary": "after integration"}}),
     ).unwrap_err().to_string().contains("quiescent"));
     for launch in &writer_launches {
         fixture.finish_role(launch);
     }
-    let integration = agenticjira::trip::request_integration(
+    let integration = agentpane::trip::request_integration(
         &fixture.store,
         &manager,
         &serde_json::json!({"capsule": {"ordered_lanes": ["lane_a", "lane_b"], "merge_strategy": "retained implementer", "verification_boundary": "after integration"}}),
@@ -19462,7 +19447,7 @@ fn trip_disjoint_lanes_keep_independent_credentials_and_require_quiescence() {
          FROM trip_selected_checks WHERE attempt_id=?1 AND revision=1 AND check_id='focused-check'",
         params![plan.attempt_id],
     ).unwrap();
-    let stale_scope = agenticjira::store::json_hash(&serde_json::json!({
+    let stale_scope = agentpane::store::json_hash(&serde_json::json!({
         "attempt_id":plan.attempt_id,"candidate_hash":"selected-check-candidate",
         "check_id":"focused-check","selected_revision":0,"cwd":"."
     }))
@@ -19543,7 +19528,7 @@ fn trip_disjoint_lanes_keep_independent_credentials_and_require_quiescence() {
 
     let changed = current_verification("changed-args-check");
     assert_eq!(changed["authorization"]["state"], "approved_family");
-    let checks = agenticjira::checks::CheckService::new(
+    let checks = agentpane::checks::CheckService::new(
         fixture.store.clone(),
         Supervisor::new(fixture.store.clone(), fixture.root.join("transcripts")),
         fixture.root.join("checks"),
@@ -19663,7 +19648,7 @@ fn trip_disjoint_lanes_keep_independent_credentials_and_require_quiescence() {
     let mut export_paths = paths.clone();
     export_paths.database = fixture.database.clone();
     let archive = fixture.root.join("service-check-export.zip");
-    agenticjira::export::export_sanitized(&export_paths, &archive).unwrap();
+    agentpane::export::export_sanitized(&export_paths, &archive).unwrap();
     let exported = String::from_utf8_lossy(&std::fs::read(archive).unwrap()).into_owned();
     assert!(!exported.contains("SERVICE-CHECK-EXPORT-SENTINEL"));
     assert!(exported.contains("shell-check") && exported.contains("exact_command_hash"));
@@ -20674,7 +20659,7 @@ fn exercise_reviewed_parallel_lane_integration(dispatch_case: IntegrationDispatc
     parallel.execute(
         "INSERT INTO trip_structured_plans(id,attempt_id,plan_hash,plan_json,workflow_id,profile_revision_id,criteria_hash,verification_hash,ownership_hash,conformance_hash,approved_at,implementation_authorized_at,created_at)
          VALUES('parallel-plan',?1,'parallel-plan',?2,?3,?4,'criteria','verification','ownership','conformance','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
-        params![parallel_plan.attempt_id, serde_json::json!({"ownership":parallel_ownership}).to_string(), agenticjira::trip::WORKFLOW_ID, parallel_revision],
+        params![parallel_plan.attempt_id, serde_json::json!({"ownership":parallel_ownership}).to_string(), agentpane::trip::WORKFLOW_ID, parallel_revision],
     );
     parallel.execute(
         "UPDATE attempts SET phase='implementation',structured_plan_id='parallel-plan',plan_hash='parallel-plan',plan_approved_at='2026-01-01T00:00:00Z' WHERE id=?1",
@@ -20743,7 +20728,7 @@ fn exercise_reviewed_parallel_lane_integration(dispatch_case: IntegrationDispatc
         })
     })
     .collect::<Vec<_>>();
-    agenticjira::trip::configure_lanes(
+    agentpane::trip::configure_lanes(
         &parallel.store,
         &manager,
         &serde_json::json!({"lanes":lanes}),
@@ -20920,7 +20905,7 @@ fn exercise_reviewed_parallel_lane_integration(dispatch_case: IntegrationDispatc
         "SELECT source_hashes_json FROM implementation_lanes WHERE lane_key='relay_alpha'",
     ))
     .unwrap();
-    agenticjira::trip::yield_lane(
+    agentpane::trip::yield_lane(
         &parallel.store,
         &alpha_context,
         &serde_json::json!({"source_hashes":alpha_sources,"changed_paths":[],"agent_claimed_output_hash":sha256(b"alpha")}),
@@ -20976,7 +20961,7 @@ fn exercise_reviewed_parallel_lane_integration(dispatch_case: IntegrationDispatc
         "UPDATE implementation_lanes SET state='active',yielded_at=NULL WHERE id=?1",
         params![beta_record.1],
     );
-    agenticjira::trip::yield_lane(
+    agentpane::trip::yield_lane(
         &parallel.store,
         &beta_context,
         &serde_json::json!({"source_hashes":beta_sources,"changed_paths":[],"agent_claimed_output_hash":sha256(b"beta")}),
@@ -21117,7 +21102,7 @@ fn exercise_reviewed_parallel_lane_integration(dispatch_case: IntegrationDispatc
         "UPDATE sessions SET status='running',launch_state='started',exit_json=NULL WHERE id=?1",
         params![beta_session],
     );
-    agenticjira::trip::yield_lane(
+    agentpane::trip::yield_lane(
         &parallel.store,
         &beta_context,
         &serde_json::json!({"source_hashes":beta_sources,"changed_paths":[],"agent_claimed_output_hash":sha256(b"beta")}),
@@ -21170,7 +21155,7 @@ fn exercise_reviewed_parallel_lane_integration(dispatch_case: IntegrationDispatc
         1,
     );
     let create_request = |store: &Store| {
-        let request = agenticjira::trip::request_integration(
+        let request = agentpane::trip::request_integration(
             store,
             &manager,
             &serde_json::json!({"capsule":{"ordered_lanes":["relay_alpha","relay_beta"],"merge_strategy":"ordered fixture integration","verification_boundary":"existing contract suite"}}),
@@ -21291,7 +21276,7 @@ fn exercise_reviewed_parallel_lane_integration(dispatch_case: IntegrationDispatc
                  PRAGMA user_version=50;",
             );
             let restarted = reopen();
-            let process_hash = agenticjira::store::json_hash(&historical_process).unwrap();
+            let process_hash = agentpane::store::json_hash(&historical_process).unwrap();
             let historical_starts: i64 = parallel
                 .connection()
                 .query_row(
@@ -21445,13 +21430,13 @@ fn exercise_independent_and_default_lanes() {
     independent.execute(
         "INSERT INTO trip_structured_plans(id,attempt_id,plan_hash,plan_json,workflow_id,profile_revision_id,criteria_hash,verification_hash,ownership_hash,conformance_hash,approved_at,implementation_authorized_at,created_at)
          VALUES('independent-plan',?1,'independent-plan',?2,?3,?4,'criteria','verification','ownership','conformance','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
-        params![independent_plan.attempt_id, serde_json::json!({"ownership":independent_ownership}).to_string(), agenticjira::trip::WORKFLOW_ID, independent_revision],
+        params![independent_plan.attempt_id, serde_json::json!({"ownership":independent_ownership}).to_string(), agentpane::trip::WORKFLOW_ID, independent_revision],
     );
     independent.execute(
         "UPDATE attempts SET phase='implementation',structured_plan_id='independent-plan',plan_hash='independent-plan',plan_approved_at='2026-01-01T00:00:00Z' WHERE id=?1",
         params![independent_plan.attempt_id],
     );
-    agenticjira::trip::configure_lanes(
+    agentpane::trip::configure_lanes(
         &independent.store,
         &independent_manager,
         &serde_json::json!({"lanes":independent_ownership["lanes"]}),
@@ -21545,7 +21530,7 @@ fn exercise_independent_and_default_lanes() {
             dispatched[0].4
         )))
         .unwrap();
-    agenticjira::trip::yield_lane(
+    agentpane::trip::yield_lane(
         &independent.store,
         &alpha_context,
         &serde_json::json!({"source_hashes":alpha_sources,"changed_paths":[],"agent_claimed_output_hash":sha256(b"independent-alpha")}),
@@ -21569,7 +21554,7 @@ fn exercise_independent_and_default_lanes() {
     ordinary.execute(
         "INSERT INTO trip_structured_plans(id,attempt_id,plan_hash,plan_json,workflow_id,profile_revision_id,criteria_hash,verification_hash,ownership_hash,conformance_hash,approved_at,implementation_authorized_at,created_at)
          VALUES('ordinary-plan',?1,'ordinary-plan','{\"ownership\":{\"paths\":[\"fixture.txt\"]}}',?2,?3,'criteria','verification','ownership','conformance','2026-01-01T00:00:00Z',NULL,'2026-01-01T00:00:00Z')",
-        params![ordinary_plan.attempt_id, agenticjira::trip::WORKFLOW_ID, ordinary_revision],
+        params![ordinary_plan.attempt_id, agentpane::trip::WORKFLOW_ID, ordinary_revision],
     );
     ordinary.execute(
         "UPDATE attempts SET phase='implementation',structured_plan_id='ordinary-plan',plan_hash='ordinary-plan',plan_approved_at='2026-01-01T00:00:00Z' WHERE id=?1",
@@ -21941,11 +21926,11 @@ Created.
     let app = Application::new(
         import_paths.clone(),
         Store::open(&import_paths.database).unwrap(),
-        PathBuf::from(env!("CARGO_BIN_EXE_llmrelay")),
+        PathBuf::from(env!("CARGO_BIN_EXE_agentpane")),
     )
     .unwrap();
     let args = |path: &std::path::Path| {
-        let mut cli = Command::new(env!("CARGO_BIN_EXE_llmrelay"));
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_agentpane"));
         cli.arg("import")
             .arg("--data-dir")
             .arg(&import_paths.root)
@@ -21964,9 +21949,9 @@ Created.
             .arg(path);
         cli
     };
-    let listener = agenticjira::control::bind(&app).unwrap();
+    let listener = agentpane::control::bind(&app).unwrap();
     let (shutdown, _) = tokio::sync::watch::channel(false);
-    let service = tokio::spawn(agenticjira::control::serve_bound(
+    let service = tokio::spawn(agentpane::control::serve_bound(
         app,
         shutdown.clone(),
         serde_json::json!({"instance_id": uuid::Uuid::new_v4().to_string()}),
@@ -22007,7 +21992,7 @@ Created.
     std::fs::rename(&source, import_fixture.root.join("moved.md")).unwrap();
     assert_eq!(replay_cli(args(&alias)).await, imported);
 
-    let historical_hash = agenticjira::store::json_hash(&serde_json::json!({
+    let historical_hash = agentpane::store::json_hash(&serde_json::json!({
         "project_id":import_project,"expected_project_version":2,
         "source":preview.source,"source_hash":preview.source_hash
     }))
@@ -22746,7 +22731,7 @@ fn scheduled_intake_bounds_missed_fires_and_deduplicates() {
         [&schedule.entity_id],
     );
     assert_eq!(
-        agenticjira::recipes::scheduled_intake_tick(
+        agentpane::recipes::scheduled_intake_tick(
             &fixture.store,
             time("2026-09-25T09:00:00Z"),
             time("2026-09-24T12:00:00Z")
@@ -22757,7 +22742,7 @@ fn scheduled_intake_bounds_missed_fires_and_deduplicates() {
     fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM task_recipe_bindings", 1);
     fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM recipe_schedule_fires", 1);
     assert_eq!(
-        agenticjira::recipes::scheduled_intake_tick(
+        agentpane::recipes::scheduled_intake_tick(
             &fixture.store,
             time("2026-09-26T10:00:00Z"),
             time("2026-09-26T09:30:00Z")
@@ -22787,7 +22772,7 @@ fn scheduled_intake_bounds_missed_fires_and_deduplicates() {
     )
     .unwrap();
     assert_eq!(
-        agenticjira::recipes::scheduled_intake_tick(
+        agentpane::recipes::scheduled_intake_tick(
             &fixture.store,
             time("2026-09-30T09:00:00Z"),
             time("2026-09-29T00:00:00Z")
@@ -22929,7 +22914,7 @@ fn scheduled_intake_bounds_missed_fires_and_deduplicates() {
     )
     .unwrap();
     assert_eq!(
-        agenticjira::recipes::scheduled_intake_tick(
+        agentpane::recipes::scheduled_intake_tick(
             &fixture.store,
             time("2026-09-25T09:00:00Z"),
             time("2026-09-25T08:00:00Z")
@@ -23189,7 +23174,7 @@ fn internal_projects_cannot_save_or_fire_visible_recipes() {
             .with_timezone(&chrono::Utc)
     };
     assert_eq!(
-        agenticjira::recipes::scheduled_intake_tick(
+        agentpane::recipes::scheduled_intake_tick(
             &fixture.store,
             time("2026-09-25T09:00:00Z"),
             time("2026-09-25T08:00:00Z")
@@ -23426,7 +23411,7 @@ fn stale_scheduled_fire_records_skip_without_a_draft() {
             .with_timezone(&chrono::Utc)
     };
     assert_eq!(
-        agenticjira::recipes::scheduled_intake_tick(
+        agentpane::recipes::scheduled_intake_tick(
             &fixture.store,
             time("2026-09-25T09:00:00Z"),
             time("2026-09-25T08:00:00Z")
@@ -23451,7 +23436,7 @@ fn stale_scheduled_fire_records_skip_without_a_draft() {
     );
     fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM tasks", 0);
     assert_eq!(
-        agenticjira::recipes::scheduled_intake_tick(
+        agentpane::recipes::scheduled_intake_tick(
             &fixture.store,
             time("2026-09-25T09:00:00Z"),
             time("2026-09-25T08:00:00Z")
@@ -23475,7 +23460,7 @@ fn stale_scheduled_fire_records_skip_without_a_draft() {
          BEGIN SELECT RAISE(ABORT,'forced task insertion failure'); END;",
         )
         .unwrap();
-    assert!(agenticjira::recipes::scheduled_intake_tick(
+    assert!(agentpane::recipes::scheduled_intake_tick(
         &fixture.store,
         time("2026-09-26T09:00:00Z"),
         time("2026-09-26T08:00:00Z")
@@ -23554,7 +23539,7 @@ fn t04_physical_aliases_share_one_slot_unrelated_repo_claims_concurrently() {
         ("activate-c-manager", &other, RoleKind::Manager, 1),
         ("activate-c-writer", &other, RoleKind::Implementer, 2),
     ] {
-        agenticjira::trip::activate_task_profile(
+        agentpane::trip::activate_task_profile(
             &fixture.store,
             &capability_runtime(&fixture),
             operation,
@@ -23771,7 +23756,7 @@ fn t05_unknown_claim_cannot_be_replaced_or_cleared_by_human_text() {
         "SELECT status FROM sessions WHERE id='spawning-session'",
         "recovery_required".into(),
     );
-    let current_boot = agenticjira::supervisor::system_boot_identity().unwrap();
+    let current_boot = agentpane::supervisor::system_boot_identity().unwrap();
     let alternate_uuid = if current_boot.ends_with("00000000-0000-0000-0000-000000000001") {
         "00000000-0000-0000-0000-000000000002"
     } else {
@@ -23782,11 +23767,11 @@ fn t05_unknown_claim_cannot_be_replaced_or_cleared_by_human_text() {
     } else {
         format!("darwin:bootsessionuuid:{alternate_uuid}")
     };
-    assert!(agenticjira::supervisor::boot_identity_proves_reboot(
+    assert!(agentpane::supervisor::boot_identity_proves_reboot(
         &prior_boot,
         &current_boot,
     ));
-    assert!(!agenticjira::supervisor::boot_identity_proves_reboot(
+    assert!(!agentpane::supervisor::boot_identity_proves_reboot(
         "darwin:{ sec = 1700000000, usec = 0 }",
         &current_boot,
     ));
@@ -24381,7 +24366,7 @@ fn t05_unknown_claim_cannot_be_replaced_or_cleared_by_human_text() {
         .store
         .reserve_validation(
             &request,
-            &agenticjira::store::json_hash(&request).unwrap(),
+            &agentpane::store::json_hash(&request).unwrap(),
             &identity_project,
             &identity_repository.root.to_string_lossy(),
             &identity_repository.identity,
@@ -24507,9 +24492,9 @@ fn t05_unknown_claim_cannot_be_replaced_or_cleared_by_human_text() {
     );
     identity.execute(
         "UPDATE attempts SET status='running',workflow_version=?1,workflow_hash=?2,legacy_migration_required=0 WHERE id='identity-attempt'",
-        params![agenticjira::trip::WORKFLOW_ID, workflow_resources::workflow_hash()],
+        params![agentpane::trip::WORKFLOW_ID, workflow_resources::workflow_hash()],
     );
-    agenticjira::trip::materialize_project_policy(
+    agentpane::trip::materialize_project_policy(
         &identity.store,
         "identity-attempt",
         &identity_workspace,
@@ -24848,7 +24833,7 @@ fn capability_identity_orders_overlapping_denials_and_preserves_probe_commands()
 
 #[test]
 fn capability_keys_keep_external_socket_identity_without_probe_policy() {
-    let binding = agenticjira::provider_compatibility::BundleSet::embedded()
+    let binding = agentpane::provider_compatibility::BundleSet::embedded()
         .resolve(
             Provider::Codex,
             providers::codex::EXACT_CODEX_VERSION,
@@ -24889,7 +24874,7 @@ fn capability_keys_keep_external_socket_identity_without_probe_policy() {
 
 #[test]
 fn m7_embedded_provider_selectors_are_exact_and_require_role_qualification() {
-    use agenticjira::provider_compatibility::{AuthorityBinding, BundleSet, CompatibilityError};
+    use agentpane::provider_compatibility::{AuthorityBinding, BundleSet, CompatibilityError};
     let bundles = BundleSet::embedded();
     let matched = bundles
         .resolve(
@@ -25023,14 +25008,14 @@ fn m7_embedded_provider_selectors_are_exact_and_require_role_qualification() {
     ));
     assert_eq!(
         overlap.explanation().status,
-        agenticjira::provider_compatibility::CompatibilityStatus::AmbiguousManifest
+        agentpane::provider_compatibility::CompatibilityStatus::AmbiguousManifest
     );
 }
 
 #[test]
 fn m7_legacy_binding_cannot_admit_and_synthetic_store_cannot_enter_production_app() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join(".local/trip-explorer/llmrelay_m7_20260923/tests")
+        .join(".local/trip-explorer/agentpane_m7_20260923/tests")
         .join(uuid::Uuid::new_v4().to_string());
     std::fs::create_dir_all(&root).unwrap();
     let store = Store::open(&root.join("state.sqlite3")).unwrap();
@@ -25095,9 +25080,9 @@ fn m7_legacy_binding_cannot_admit_and_synthetic_store_cannot_enter_production_ap
 
 #[test]
 fn m7_persisted_production_equivalent_synthetic_proof_cannot_authorize_normal_reopen() {
-    use agenticjira::provider_compatibility::BundleSet;
+    use agentpane::provider_compatibility::BundleSet;
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join(".local/trip-explorer/llmrelay_m7_20260923/tests")
+        .join(".local/trip-explorer/agentpane_m7_20260923/tests")
         .join(uuid::Uuid::new_v4().to_string());
     std::fs::create_dir_all(&root).unwrap();
     let database = root.join("state.sqlite3");
@@ -25136,7 +25121,7 @@ fn m7_persisted_production_equivalent_synthetic_proof_cannot_authorize_normal_re
         .unwrap()
         .remove("synthetic_origin");
     assert!(
-        serde_json::from_value::<agenticjira::provider_compatibility::AuthorityBinding>(
+        serde_json::from_value::<agentpane::provider_compatibility::AuthorityBinding>(
             without_origin
         )
         .is_err()
@@ -25209,7 +25194,7 @@ fn m7_same_version_contract_change_rejects_actual_resume_with_typed_category() {
     fixture.execute("UPDATE role_settings SET effective_generation_id='m7-generation' WHERE task_id=?1 AND role='manager' AND revision=1", params![plan.task_id]);
     let prompt = "current resume";
     let input = serde_json::json!({
-        "prompt":prompt,"prompt_hash":agenticjira::store::json_hash(&prompt).unwrap(),
+        "prompt":prompt,"prompt_hash":agentpane::store::json_hash(&prompt).unwrap(),
         "review_request_id":serde_json::Value::Null,
         "workflow_version":workflow_resources::WORKFLOW_VERSION,
         "workflow_hash":workflow_resources::workflow_hash(),
@@ -25256,7 +25241,7 @@ fn m7_same_version_contract_change_rejects_actual_resume_with_typed_category() {
     let category = unsupported_error
         .chain()
         .find_map(|cause| {
-            cause.downcast_ref::<agenticjira::provider_compatibility::CompatibilityError>()
+            cause.downcast_ref::<agentpane::provider_compatibility::CompatibilityError>()
         })
         .map(|error| error.category());
     assert_eq!(category, Some("provider_compatibility_unsupported"));
@@ -25311,7 +25296,7 @@ fn m7_same_version_contract_change_rejects_actual_resume_with_typed_category() {
 
 #[test]
 fn m7_dispatch_preparation_failure_releases_exact_issued_permit() {
-    use agenticjira::provider_compatibility::CompatibilityError;
+    use agentpane::provider_compatibility::CompatibilityError;
 
     let fixture = Fixture::new("m7-dispatch-permit-cleanup");
     let (_, _, plan) = new_task(&fixture, "m7-permit", "m7-permit-task");
@@ -25392,7 +25377,7 @@ fn m7_dispatch_preparation_failure_releases_exact_issued_permit() {
 
 #[test]
 fn m7_claude_fixture_selector_is_isolated_from_embedded_production() {
-    use agenticjira::provider_compatibility::{BundleSet, CompatibilityError};
+    use agentpane::provider_compatibility::{BundleSet, CompatibilityError};
     let codex: serde_json::Value = serde_json::from_str(include_str!(
         "../resources/provider-compatibility/codex.json"
     ))
@@ -25430,10 +25415,10 @@ fn m7_claude_fixture_selector_is_isolated_from_embedded_production() {
 #[test]
 fn m7_retained_launch_and_resume_share_exact_bound_identity() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join(".local/trip-explorer/llmrelay_m7_20260923/tests")
+        .join(".local/trip-explorer/agentpane_m7_20260923/tests")
         .join(uuid::Uuid::new_v4().to_string());
     std::fs::create_dir_all(&root).unwrap();
-    let binding = agenticjira::provider_compatibility::BundleSet::embedded()
+    let binding = agentpane::provider_compatibility::BundleSet::embedded()
         .resolve(
             Provider::Codex,
             providers::codex::EXACT_CODEX_VERSION,
@@ -25529,7 +25514,7 @@ fn seed_supported_restart_identity(
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
-        let source_identity: agenticjira::domain::CapabilityIdentity =
+        let source_identity: agentpane::domain::CapabilityIdentity =
             serde_json::from_str(&source_identity).unwrap();
         let source_launch: LaunchConfig = serde_json::from_str(&source_launch).unwrap();
         assert_eq!(source_key, key);
@@ -25790,10 +25775,10 @@ fn m5_restart_preview_classification_and_admission_share_current_authority_facts
         "INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,scope_hash,configuration_hash,workflow_version,workflow_hash,upstream_source_hash,overlay_hash,legacy_migration_required,candidate_hash,created_at,updated_at)
          VALUES('final-attempt','final-task','final-context','final_review','base',1,'restart_parked','scope','configuration',?1,?2,?3,?4,0,'final-candidate','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
         params![
-            agenticjira::trip::WORKFLOW_ID,
+            agentpane::trip::WORKFLOW_ID,
             workflow_resources::workflow_hash(),
-            agenticjira::trip::source_hash(),
-            agenticjira::trip::overlay_hash()
+            agentpane::trip::source_hash(),
+            agentpane::trip::overlay_hash()
         ],
     );
     seed_session(
@@ -26147,8 +26132,8 @@ fn m5_restart_bulk_intent_is_bounded_atomic_and_replay_safe() {
     fixture.assert_scalar::<i64>(
         "SELECT COUNT(*) FROM restart_candidates
          WHERE state='queued_capacity'
-           AND json_extract(result_json,'$.llmrelay_restart_v1.batch.operation_id')='bounded-bulk'
-           AND json_array_length(json_extract(result_json,'$.llmrelay_restart_v1.batch.members'))=4",
+           AND json_extract(result_json,'$.agentpane_restart_v1.batch.operation_id')='bounded-bulk'
+           AND json_array_length(json_extract(result_json,'$.agentpane_restart_v1.batch.members'))=4",
         4,
     );
     assert_eq!(
@@ -26172,12 +26157,12 @@ fn m5_restart_bulk_intent_is_bounded_atomic_and_replay_safe() {
         .unwrap();
     assert_eq!(overlapping["queued_ids"], serde_json::json!([]));
     fixture.assert_scalar::<String>(
-        "SELECT json_extract(result_json,'$.llmrelay_restart_v1.batch.operation_id')
+        "SELECT json_extract(result_json,'$.agentpane_restart_v1.batch.operation_id')
          FROM restart_candidates WHERE session_id='bulk-session-1'",
         "bounded-bulk".into(),
     );
     fixture.execute(
-        "UPDATE restart_candidates SET result_json='{\"llmrelay_restart_v1\":{\"version\":1}}'
+        "UPDATE restart_candidates SET result_json='{\"agentpane_restart_v1\":{\"version\":1}}'
          WHERE session_id='bulk-session-6'",
         [],
     );
@@ -26279,8 +26264,8 @@ fn m5_restart_bulk_intent_is_bounded_atomic_and_replay_safe() {
     assert_eq!(eligible["omitted_count"], 197);
     fixture.assert_scalar::<i64>(
         "SELECT COUNT(*) FROM restart_candidates WHERE state='queued_capacity'
-           AND json_extract(result_json,'$.llmrelay_restart_v1.batch.operation_id')='all-eligible-201'
-           AND json_array_length(json_extract(result_json,'$.llmrelay_restart_v1.batch.members'))=4",
+           AND json_extract(result_json,'$.agentpane_restart_v1.batch.operation_id')='all-eligible-201'
+           AND json_array_length(json_extract(result_json,'$.agentpane_restart_v1.batch.members'))=4",
         4,
     );
     fixture.assert_scalar::<i64>(
@@ -26295,7 +26280,7 @@ fn m5_restart_bulk_intent_is_bounded_atomic_and_replay_safe() {
     );
     fixture.assert_scalar::<i64>(
         "SELECT COUNT(*) FROM restart_candidates WHERE state='queued_capacity'
-           AND json_extract(result_json,'$.llmrelay_restart_v1.batch.operation_id')='all-eligible-201'",
+           AND json_extract(result_json,'$.agentpane_restart_v1.batch.operation_id')='all-eligible-201'",
         4,
     );
     fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM resume_invocations", 0);
@@ -26344,7 +26329,7 @@ fn m5_restart_due_capacity_failures_and_recovery_writers_preserve_authority() {
     let prompt = "durable restart capacity fixture";
     let invocation_input = serde_json::json!({
         "prompt":prompt,
-        "prompt_hash":agenticjira::store::json_hash(&prompt).unwrap(),
+        "prompt_hash":agentpane::store::json_hash(&prompt).unwrap(),
         "review_request_id":null,
         "workflow_version":workflow_resources::WORKFLOW_VERSION,
         "workflow_hash":workflow_resources::workflow_hash(),
@@ -26480,14 +26465,14 @@ fn m5_restart_due_capacity_failures_and_recovery_writers_preserve_authority() {
     );
     let capacity_one_result: String = fixture
         .scalar("SELECT result_json FROM restart_candidates WHERE session_id='capacity-session-1'");
-    let malformed_result = r#"{"sentinel":"capacity-1","llmrelay_restart_v1":{"version":1}}"#;
+    let malformed_result = r#"{"sentinel":"capacity-1","agentpane_restart_v1":{"version":1}}"#;
     fixture.execute(
         "UPDATE restart_candidates SET result_json=?1 WHERE session_id='capacity-session-1'",
         params![malformed_result],
     );
     fixture.execute(
         "UPDATE restart_candidates
-         SET result_json=json_set(result_json,'$.llmrelay_restart_v1.next_due_at','2099-01-01T00:00:00Z')
+         SET result_json=json_set(result_json,'$.agentpane_restart_v1.next_due_at','2099-01-01T00:00:00Z')
          WHERE session_id='capacity-session-2'",
         [],
     );
@@ -26504,7 +26489,7 @@ fn m5_restart_due_capacity_failures_and_recovery_writers_preserve_authority() {
     }));
     fixture.execute(
         "UPDATE restart_candidates
-         SET result_json=json_set(result_json,'$.llmrelay_restart_v1.next_due_at','2000-01-01T00:00:00Z')
+         SET result_json=json_set(result_json,'$.agentpane_restart_v1.next_due_at','2000-01-01T00:00:00Z')
          WHERE session_id='capacity-session-2'",
         [],
     );
@@ -26555,7 +26540,7 @@ fn m5_restart_due_capacity_failures_and_recovery_writers_preserve_authority() {
     let (next_due_at, updated_at): (String, String) = fixture
         .connection()
         .query_row(
-            "SELECT json_extract(result_json,'$.llmrelay_restart_v1.next_due_at'),updated_at
+            "SELECT json_extract(result_json,'$.agentpane_restart_v1.next_due_at'),updated_at
              FROM restart_candidates WHERE session_id='capacity-session-1'",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -26595,7 +26580,7 @@ fn m5_restart_due_capacity_failures_and_recovery_writers_preserve_authority() {
         "blocked:capacity-preflight-3:terminated:3:2:capacity-1",
     );
     fixture.assert_scalar::<i64>(
-        "SELECT json_array_length(json_extract(result_json,'$.llmrelay_restart_v1.batch_history'))
+        "SELECT json_array_length(json_extract(result_json,'$.agentpane_restart_v1.batch_history'))
          FROM restart_candidates WHERE session_id='capacity-session-1'",
         2,
     );
@@ -26651,8 +26636,8 @@ fn m5_restart_due_capacity_failures_and_recovery_writers_preserve_authority() {
     ))
     .unwrap();
     startup_result["sentinel"] = serde_json::json!("startup-preserved");
-    startup_result["llmrelay_restart_v1"]["batch"]["membership"] = serde_json::json!("admitting");
-    startup_result["llmrelay_restart_v1"]["admission"] = serde_json::json!({
+    startup_result["agentpane_restart_v1"]["batch"]["membership"] = serde_json::json!("admitting");
+    startup_result["agentpane_restart_v1"]["admission"] = serde_json::json!({
         "id":"startup-admission","attempt_id":"startup-attempt",
         "role_generation_id":"startup-generation","expected_task_version":1,
         "prior_candidate_state":"queued_capacity","prior_transcript_epoch":"e",
@@ -26725,7 +26710,7 @@ fn m5_restart_due_capacity_failures_and_recovery_writers_preserve_authority() {
     assert_eq!(decision.reason_code, "restart.admission_authority_stale");
     assert_eq!(
         decision.primary_blocker.as_ref().unwrap().state,
-        agenticjira::domain::DecisionEvidenceState::Stale
+        agentpane::domain::DecisionEvidenceState::Stale
     );
     assert_eq!(
         decision.primary_blocker.as_ref().unwrap().evidence["attempt_status"],
@@ -26920,7 +26905,7 @@ fn m5_restart_due_capacity_failures_and_recovery_writers_preserve_authority() {
             "replaced-admission",
             after_admission(
                 "UPDATE restart_candidates
-                 SET result_json=json_set(result_json,'$.llmrelay_restart_v1.admission.id','newer-admission')
+                 SET result_json=json_set(result_json,'$.agentpane_restart_v1.admission.id','newer-admission')
                  WHERE session_id=NEW.session_id;",
             ),
             "stale_outcome_ignored",
@@ -26957,7 +26942,7 @@ fn m5_restart_due_capacity_failures_and_recovery_writers_preserve_authority() {
         assert_eq!(
             fixture.scalar::<String>(
                 "SELECT rc.state||' '||a.status||'/'||t.attention||' '||
-                        COALESCE(json_extract(rc.result_json,'$.llmrelay_restart_v1.admission.id'),'-')
+                        COALESCE(json_extract(rc.result_json,'$.agentpane_restart_v1.admission.id'),'-')
                  FROM restart_candidates rc JOIN attempts a ON a.id=rc.attempt_id
                  JOIN tasks t ON t.id=a.task_id WHERE rc.session_id='capacity-session-2'"
             ),
@@ -27120,7 +27105,7 @@ fn m5_restart_due_capacity_failures_and_recovery_writers_preserve_authority() {
 
     // Only the admitted host-restart turn carries the leading notice. Both turns
     // project their current checkpoint and preserve the original prompt below it.
-    let host_restart_notice = "LLMRelay restarted while this session was running and interrupted its previous turn. Before repeating any command, edit or report that may already have been in flight, check its actual effect; do not assume it did or did not happen. The task instructions below are unchanged.";
+    let host_restart_notice = "AgentPane restarted while this session was running and interrupted its previous turn. Before repeating any command, edit or report that may already have been in flight, check its actual effect; do not assume it did or did not happen. The task instructions below are unchanged.";
     let delivered = |ordinal: i64| -> (Vec<String>, String) {
         let (launch, capability_key): (String, String) = fixture
             .connection()
@@ -27212,7 +27197,7 @@ fn m4b_admission_keeps_unrelated_graceful_stop_incident() {
         observed_started_at: "2026-01-01T00:00:00Z".into(),
     })
     .unwrap();
-    let boot = agenticjira::supervisor::system_boot_identity()
+    let boot = agentpane::supervisor::system_boot_identity()
         .unwrap_or_else(|_| "linux:fixture-prior-boot".into());
     fixture.execute(
         "UPDATE sessions SET launch_state='spawning',transcript_epoch='new-epoch',resume_count=1,
@@ -27232,8 +27217,8 @@ fn m4b_admission_keeps_unrelated_graceful_stop_incident() {
         None,
     ))
     .unwrap();
-    result["llmrelay_restart_v1"]["batch"]["membership"] = serde_json::json!("admitting");
-    result["llmrelay_restart_v1"]["admission"] = serde_json::json!({
+    result["agentpane_restart_v1"]["batch"]["membership"] = serde_json::json!("admitting");
+    result["agentpane_restart_v1"]["admission"] = serde_json::json!({
         "id":"graceful-admission","attempt_id":plan.attempt_id,
         "role_generation_id":"graceful-generation","expected_task_version":version,
         "prior_candidate_state":"parked","prior_transcript_epoch":"e",
@@ -27428,8 +27413,8 @@ fn m4b_recorded_reserved_admission_counts_one_proven_failure() {
         None,
     ))
     .unwrap();
-    result["llmrelay_restart_v1"]["batch"]["membership"] = serde_json::json!("admitting");
-    result["llmrelay_restart_v1"]["admission"] = serde_json::json!({
+    result["agentpane_restart_v1"]["batch"]["membership"] = serde_json::json!("admitting");
+    result["agentpane_restart_v1"]["admission"] = serde_json::json!({
         "id":"m4b-reserved-admission","attempt_id":plan.attempt_id,
         "role_generation_id":"m4b-reserved-generation","expected_task_version":version,
         "prior_candidate_state":"parked","prior_transcript_epoch":"e",
@@ -27462,7 +27447,7 @@ fn m4b_recorded_reserved_admission_counts_one_proven_failure() {
         "failed".into(),
     );
     fixture.assert_scalar::<i64>(
-        "SELECT json_extract(result_json,'$.llmrelay_restart_v1.replacement_failures')
+        "SELECT json_extract(result_json,'$.agentpane_restart_v1.replacement_failures')
          FROM restart_candidates WHERE session_id='m4b-reserved-session'",
         1,
     );
@@ -27478,7 +27463,7 @@ fn m4b_recorded_reserved_admission_counts_one_proven_failure() {
         .unwrap()
         .is_empty());
     fixture.assert_scalar::<i64>(
-        "SELECT json_extract(result_json,'$.llmrelay_restart_v1.replacement_failures')
+        "SELECT json_extract(result_json,'$.agentpane_restart_v1.replacement_failures')
          FROM restart_candidates WHERE session_id='m4b-reserved-session'",
         1,
     );
@@ -27512,7 +27497,7 @@ fn m4b_interrupted_spawning_admission_reuses_record_and_requires_current_proof()
             task
         ],
     );
-    let current_boot = agenticjira::supervisor::system_boot_identity().unwrap();
+    let current_boot = agentpane::supervisor::system_boot_identity().unwrap();
     fixture.execute(
         "UPDATE sessions SET launch_state='spawning',transcript_epoch='m4b-current-epoch',
            resume_count=1,launch_boot_identity=?1,process_identity_json=NULL
@@ -27535,8 +27520,8 @@ fn m4b_interrupted_spawning_admission_reuses_record_and_requires_current_proof()
         None,
     ))
     .unwrap();
-    result["llmrelay_restart_v1"]["batch"]["membership"] = serde_json::json!("admitting");
-    result["llmrelay_restart_v1"]["admission"] = serde_json::json!({
+    result["agentpane_restart_v1"]["batch"]["membership"] = serde_json::json!("admitting");
+    result["agentpane_restart_v1"]["admission"] = serde_json::json!({
         "id":"m4b-spawning-admission","attempt_id":plan.attempt_id,
         "role_generation_id":"m4b-spawning-generation","expected_task_version":initial_version,
         "prior_candidate_state":"parked","prior_transcript_epoch":"e",
@@ -27803,7 +27788,7 @@ fn m4b_interrupted_spawning_admission_reuses_record_and_requires_current_proof()
         None,
     ))
     .unwrap();
-    active_result["llmrelay_restart_v1"]["batch"]["membership"] = serde_json::json!("completed");
+    active_result["agentpane_restart_v1"]["batch"]["membership"] = serde_json::json!("completed");
     fixture.execute(
         "INSERT INTO restart_candidates(session_id,attempt_id,task_id,source,state,reason,requested_by,result_json,created_at,updated_at)
          VALUES('m4b-active-session',?1,?2,'planned_shutdown','resumed','active lane','human',?3,
@@ -27871,7 +27856,7 @@ fn m4b_resumed_spawning_rejects_prior_anchor_then_accepts_current_anchor() {
         "m4b-prior-session",
         "launch_reserved",
     );
-    let boot = agenticjira::supervisor::system_boot_identity().unwrap();
+    let boot = agentpane::supervisor::system_boot_identity().unwrap();
     let old_pid = 4_000_001_u32;
     let old_anchor = serde_json::to_string(&ProcessGenerationAnchor {
         pid: old_pid,
@@ -27915,8 +27900,8 @@ fn m4b_resumed_spawning_rejects_prior_anchor_then_accepts_current_anchor() {
         None,
     ))
     .unwrap();
-    result["llmrelay_restart_v1"]["batch"]["membership"] = serde_json::json!("admitting");
-    result["llmrelay_restart_v1"]["admission"] = serde_json::json!({
+    result["agentpane_restart_v1"]["batch"]["membership"] = serde_json::json!("admitting");
+    result["agentpane_restart_v1"]["admission"] = serde_json::json!({
         "id":"m4b-prior-admission","attempt_id":plan.attempt_id,
         "role_generation_id":"m4b-prior-generation","expected_task_version":initial_version,
         "prior_candidate_state":"parked","prior_transcript_epoch":"e",
@@ -28115,7 +28100,7 @@ fn explicit_role_replacement_retires_only_the_replaced_roles_provider_holds() {
     )
     .unwrap();
     seed_supported_capabilities_for_config(&fixture, &replacement);
-    agenticjira::trip::activate_task_profile(
+    agentpane::trip::activate_task_profile(
         &fixture.store,
         &capability_runtime(&fixture),
         "activate-replacement",
@@ -28228,7 +28213,7 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
     );
     fixture.assert_scalar::<String>(&format!("SELECT effective_generation_id FROM role_settings WHERE task_id='{owner_task}' AND role='code_reviewer' AND revision=1", owner_task = task), "old".into());
     let activate_profile = |operation, version| {
-        agenticjira::trip::activate_task_profile(
+        agentpane::trip::activate_task_profile(
             &fixture.store,
             &capability_runtime(&fixture),
             operation,
@@ -28551,7 +28536,7 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
     )
     .unwrap();
     seed_supported_capabilities_for_config(&inherited, &manager_override);
-    agenticjira::trip::activate_task_profile(
+    agentpane::trip::activate_task_profile(
         &inherited.store,
         &capability_runtime(&inherited),
         "activate-manager-2",
@@ -28631,7 +28616,7 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
         owner_attempt = inherited_plan.attempt_id
     ));
     inherited.execute("UPDATE capabilities SET proof_json=json_set(proof_json,'$.runtime_scope.scope_hash','manager-cli-upgrade','$.runtime_scopes[0].scope_hash','manager-cli-upgrade') WHERE id=(SELECT capability_id FROM trip_task_profile_activations WHERE task_id=?1 AND role='manager' AND settings_revision=2)", params![inherited_task]);
-    agenticjira::trip::activate_task_profile(
+    agentpane::trip::activate_task_profile(
         &inherited.store,
         &capability_runtime(&inherited),
         "reactivate-manager-2",
@@ -28931,7 +28916,7 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
         params![claude_adapter.to_string(),writer_project],
     ).unwrap();
     seed_supported_capabilities_for(&writer_fixture, Provider::Claude);
-    agenticjira::trip::activate_task_profile(
+    agentpane::trip::activate_task_profile(
         &writer_fixture.store,
         &capability_runtime(&writer_fixture),
         "activate-claude-writer",
@@ -29191,7 +29176,7 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
         }
         seed_supported_capabilities_for_config_with_runtime(&fixture, &replacement, &runtime);
         if !same_revision {
-            agenticjira::trip::activate_task_profile(
+            agentpane::trip::activate_task_profile(
                 &fixture.store,
                 &runtime,
                 "activate-manager-settings-2",
@@ -29417,7 +29402,7 @@ fn t06_checkpoint_switch_fences_old_generation_and_preserves_later_request() {
         )
         .unwrap();
         seed_supported_capabilities_for_config_with_runtime(&fixture, &replacement, &runtime);
-        agenticjira::trip::activate_task_profile(
+        agentpane::trip::activate_task_profile(
             &fixture.store,
             &runtime,
             "activate-idle-manager-settings-2",
@@ -29856,7 +29841,7 @@ fn g14_failed_manager_signals_require_fresh_human_recovery() {
     )
     .unwrap();
     seed_supported_capabilities_for_config_with_runtime(&fixture, &replacement, &runtime);
-    agenticjira::trip::activate_task_profile(
+    agentpane::trip::activate_task_profile(
         &fixture.store,
         &runtime,
         "g14-activate-manager-settings",
@@ -30051,7 +30036,7 @@ fn g14_failed_setup_manager_signal_persists_exact_identity_recovery() {
         .as_str()
         .unwrap()
         .contains("not attached to this service boot"));
-    let (setup_rows, _, _, _, _) = agenticjira::trip::state_rows(&fixture.connection()).unwrap();
+    let (setup_rows, _, _, _, _) = agentpane::trip::state_rows(&fixture.connection()).unwrap();
     let retry_projection = setup_rows
         .into_iter()
         .find(|row| row["setup_operation_id"].as_str() == Some(setup.as_str()))
@@ -30707,7 +30692,7 @@ fn t07_input_lease_excludes_guidance_and_rejects_stale_authority() {
     // The delivery reservation records the exact submitted form once; only that intact form
     // proves native submission, and only the same current invocation may acknowledge it.
     let original = "/compact @notes.txt";
-    let submitted = "LLMRelay task guidance (JSON-encoded string; decode to read):\n\"\\u002fcompact \\u0040notes.txt\"";
+    let submitted = "AgentPane task guidance (JSON-encoded string; decode to read):\n\"\\u002fcompact \\u0040notes.txt\"";
     guidance_connection
         .execute_batch(
             "INSERT INTO guidance_messages(id,attempt_id,role_generation_id,body,state,reason,created_at)
@@ -30733,11 +30718,11 @@ fn t07_input_lease_excludes_guidance_and_rejects_stale_authority() {
     };
     assert_eq!(
         reserve(submitted),
-        agenticjira::store::GuidanceReservation::Reserved
+        agentpane::store::GuidanceReservation::Reserved
     );
     assert_eq!(
         reserve(original),
-        agenticjira::store::GuidanceReservation::Conflict
+        agentpane::store::GuidanceReservation::Conflict
     );
     assert!(guidance_connection
         .execute(
@@ -30756,7 +30741,7 @@ fn t07_input_lease_excludes_guidance_and_rejects_stale_authority() {
             .unwrap(),
         format!(
             "{original}|{submitted}|{}",
-            agenticjira::store::json_hash(&submitted).unwrap()
+            agentpane::store::json_hash(&submitted).unwrap()
         )
     );
     // The terminal write is the one provider I/O seam this fixture lacks.
@@ -31145,7 +31130,7 @@ fn assert_codex_setup_turns_stop_once(unbalanced_report_tools: bool) {
            '9999-01-01T00:00:00Z','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
         params![context.session_id, context.role_generation_id],
     );
-    let (setup_rows, _, _, _, _) = agenticjira::trip::state_rows(&fixture.connection()).unwrap();
+    let (setup_rows, _, _, _, _) = agentpane::trip::state_rows(&fixture.connection()).unwrap();
     let projected_session = setup_rows
         .into_iter()
         .find(|row| row["setup_operation_id"].as_str() == Some(setup.as_str()))
@@ -31256,7 +31241,7 @@ fn assert_codex_setup_turns_stop_once(unbalanced_report_tools: bool) {
         "SELECT resume_count FROM sessions WHERE id=(SELECT id FROM sessions LIMIT 1)",
         1,
     );
-    let (setup_rows, _, _, _, _) = agenticjira::trip::state_rows(&fixture.connection()).unwrap();
+    let (setup_rows, _, _, _, _) = agentpane::trip::state_rows(&fixture.connection()).unwrap();
     let setup_row = setup_rows
         .into_iter()
         .find(|row| row["setup_operation_id"].as_str() == Some(setup.as_str()))
@@ -31844,7 +31829,7 @@ fn retained_setup_exit_at_deadline_wins_over_timeout_recovery() {
         pid: absent_pid,
         process_group_id: absent_pid as i32,
         native_start_marker: absent_start.into(),
-        boot_identity: agenticjira::supervisor::system_boot_identity().unwrap(),
+        boot_identity: agentpane::supervisor::system_boot_identity().unwrap(),
     })
     .unwrap();
     fixture.execute(
@@ -31908,7 +31893,7 @@ fn t08_review_resume_replacement_and_extension_account_exactly() {
         .unwrap();
     connection.execute("INSERT INTO review_budgets(id,attempt_id,review_kind,initial_allowance) VALUES('b','a','code',2)", []).unwrap();
     seed_session(&fixture, "a", "code_reviewer", "g", "s", "running");
-    let current_boot = agenticjira::supervisor::system_boot_identity().unwrap();
+    let current_boot = agentpane::supervisor::system_boot_identity().unwrap();
     let alternate_uuid = if current_boot.ends_with("00000000-0000-0000-0000-000000000001") {
         "00000000-0000-0000-0000-000000000002"
     } else {
@@ -32455,7 +32440,7 @@ fn ordinary_role_context_exposes_exact_bounded_contract_without_new_authority() 
         .unwrap()
         .to_owned();
     assert!(context.get("context_scope").is_none());
-    let report_contract = agenticjira::domain::ROLE_RESULT_REPORT_CONTRACT;
+    let report_contract = agentpane::domain::ROLE_RESULT_REPORT_CONTRACT;
     assert!(report_contract.contains("apply only to invoking `role report`"));
     assert!(report_contract.contains("ordinary task review"));
     assert!(report_contract.contains("setup, validation, or retained-recall contexts"));
@@ -32774,7 +32759,7 @@ fn ordinary_role_context_exposes_exact_bounded_contract_without_new_authority() 
         .unwrap()
         .contains("control.sock"));
 
-    let explorer = agenticjira::trip::record_explorer_decision(
+    let explorer = agentpane::trip::record_explorer_decision(
         &fixture.store,
         &manager,
         &serde_json::json!({
@@ -32821,7 +32806,7 @@ fn ordinary_role_context_exposes_exact_bounded_contract_without_new_authority() 
          FROM task_recipe_revisions rr WHERE rr.id=?3",
         params![manager.task_id,project,recipe.detail["revision_id"].as_str().unwrap()],
     );
-    assert!(agenticjira::trip::select_checks(
+    assert!(agentpane::trip::select_checks(
         &fixture.store,
         &manager,
         &serde_json::json!({"check_ids":[]})
@@ -32830,7 +32815,7 @@ fn ordinary_role_context_exposes_exact_bounded_contract_without_new_authority() 
     .to_string()
     .contains("recipe-required check"));
     assert_eq!(
-        agenticjira::trip::select_checks(
+        agentpane::trip::select_checks(
             &fixture.store,
             &manager,
             &serde_json::json!({"check_ids":["context-focused-check"]}),
@@ -32864,7 +32849,7 @@ fn ordinary_role_context_exposes_exact_bounded_contract_without_new_authority() 
         params![manager.project_id, config_revision],
     );
     assert_eq!(
-        agenticjira::trip::select_checks(
+        agentpane::trip::select_checks(
             &fixture.store,
             &manager,
             &serde_json::json!({
@@ -32967,7 +32952,7 @@ fn ordinary_role_context_exposes_exact_bounded_contract_without_new_authority() 
         "explorer_disposition":{"decision_id":explorer["decision_id"],"activated":false},
         "unresolved_decisions":[],
         "config_revision_id":config_revision,
-        "conformance":{"workflow_id":agenticjira::trip::WORKFLOW_ID}
+        "conformance":{"workflow_id":agentpane::trip::WORKFLOW_ID}
     });
     fixture.execute(
         "INSERT INTO trip_structured_plans(id,attempt_id,plan_hash,plan_json,workflow_id,
@@ -32980,7 +32965,7 @@ fn ordinary_role_context_exposes_exact_bounded_contract_without_new_authority() 
             manager.attempt_id,
             current_plan_hash,
             structured_plan.to_string(),
-            agenticjira::trip::WORKFLOW_ID,
+            agentpane::trip::WORKFLOW_ID,
             config_revision,
             explorer["decision_id"].as_str().unwrap()
         ],
@@ -32994,7 +32979,7 @@ fn ordinary_role_context_exposes_exact_bounded_contract_without_new_authority() 
            '2026-01-01T00:00:00Z')",
         params![
             manager.attempt_id,
-            agenticjira::trip::WORKFLOW_ID,
+            agentpane::trip::WORKFLOW_ID,
             config_revision
         ],
     );
@@ -33330,7 +33315,7 @@ fn ordinary_role_context_exposes_exact_bounded_contract_without_new_authority() 
          WHERE id='context-current-structured-plan'",
         params![
             configured_plan.to_string(),
-            agenticjira::store::json_hash(&configured_plan["ownership"]).unwrap()
+            agentpane::store::json_hash(&configured_plan["ownership"]).unwrap()
         ],
     );
     let configured_missing = app.role_context_payload(&final_reviewer).unwrap();
@@ -33633,7 +33618,7 @@ fn ordinary_role_context_exposes_exact_bounded_contract_without_new_authority() 
         params![
             manager.task_id,
             plan.base_revision,
-            agenticjira::trip::WORKFLOW_ID,
+            agentpane::trip::WORKFLOW_ID,
             workflow_resources::workflow_hash()
         ],
     );
@@ -33987,7 +33972,7 @@ fn ordinary_role_context_exposes_exact_bounded_contract_without_new_authority() 
         let revision = index["revision"].as_str().unwrap().to_owned();
         let scope = index["scope"].clone();
         assert_eq!(scope.as_str().unwrap().len(), 32);
-        assert_eq!(revision, agenticjira::store::json_hash(expected).unwrap());
+        assert_eq!(revision, agentpane::store::json_hash(expected).unwrap());
         assert_eq!(revision.len(), 64);
         let mut entries = Vec::new();
         let mut index_pages = 0;
@@ -34145,7 +34130,7 @@ fn mb10_plan(fixture: &Fixture, context: &RoleContext, label: &str) -> serde_jso
         )
         .unwrap();
     assert_eq!(selected_revision, 0);
-    let explorer = agenticjira::trip::record_explorer_decision(
+    let explorer = agentpane::trip::record_explorer_decision(
         &fixture.store,
         context,
         &serde_json::json!({
@@ -34162,9 +34147,9 @@ fn mb10_plan(fixture: &Fixture, context: &RoleContext, label: &str) -> serde_jso
         "documentation":{"change":"none"}, "restrictions":["fixture only"],
         "explorer_disposition":{"decision_id":explorer["decision_id"],"activated":false},
         "unresolved_decisions":[], "config_revision_id":config_revision,
-        "conformance":{"workflow_id":agenticjira::trip::WORKFLOW_ID,
-            "upstream_source_hash":agenticjira::trip::source_hash(),
-            "overlay_hash":agenticjira::trip::overlay_hash()}
+        "conformance":{"workflow_id":agentpane::trip::WORKFLOW_ID,
+            "upstream_source_hash":agentpane::trip::source_hash(),
+            "overlay_hash":agentpane::trip::overlay_hash()}
     })
 }
 
@@ -34291,13 +34276,13 @@ fn assert_mb10_needs_rework_returns_to_plan_review(automatic: bool) {
         )
         .unwrap();
     let role_context = app.role_context_payload(&reviewer_context).unwrap();
-    let reporting_contract = agenticjira::domain::ROLE_RESULT_REPORT_CONTRACT;
+    let reporting_contract = agentpane::domain::ROLE_RESULT_REPORT_CONTRACT;
     let executable = std::env::current_exe().unwrap();
     assert_eq!(
         role_context["commands"]["reporting_contract"],
         reporting_contract
     );
-    assert!(reporting_contract.contains(agenticjira::domain::ROLE_REPORT_SHELL_QUOTING_GUIDANCE));
+    assert!(reporting_contract.contains(agentpane::domain::ROLE_REPORT_SHELL_QUOTING_GUIDANCE));
     assert!(!reporting_contract.contains("Copyable command-value encodings only"));
     assert_eq!(
         role_context["commands"]["report"],
@@ -34761,7 +34746,7 @@ fn reviewed_plan_changes_reopen_check_selection_without_approving_edits() {
         })
         .is_err());
     let checks = serde_json::json!({"check_ids":["revision-check"]});
-    agenticjira::trip::select_checks(&fixture.store, &manager, &checks).unwrap();
+    agentpane::trip::select_checks(&fixture.store, &manager, &checks).unwrap();
     structured["verification_matrix"] = serde_json::json!([{"check_id":"revision-check"}]);
     let mut revision = RoleResultReport {
         operation_id: "replacement-plan".into(),
@@ -36998,7 +36983,7 @@ fn t12_rotation_export_and_degraded_sink_redact_without_state_change() {
     ).unwrap();
     let sink = DiagnosticSink::new(paths.logs.clone()).unwrap();
     std::fs::write(
-        paths.logs.join("agenticjira.jsonl"),
+        paths.logs.join("agentpane.jsonl"),
         vec![b' '; 10 * 1024 * 1024],
     )
     .unwrap();
@@ -37017,9 +37002,9 @@ fn t12_rotation_export_and_degraded_sink_redact_without_state_change() {
         .any(|entry| entry
             .file_name()
             .to_string_lossy()
-            .starts_with("agenticjira-")));
+            .starts_with("agentpane-")));
     let archive = fixture.root.join("diagnostics.zip");
-    agenticjira::export::export_sanitized(&paths, &archive).unwrap();
+    agentpane::export::export_sanitized(&paths, &archive).unwrap();
     let bytes = std::fs::read(&archive).unwrap();
     assert_eq!(&bytes[..4], &[0x50, 0x4b, 0x03, 0x04]);
     assert!(bytes
@@ -37451,7 +37436,7 @@ fn t18_permission_decision_is_idempotent_one_shot_and_restart_fenced() {
         )
     );
     assert_eq!(
-        agenticjira::permissions::mark_response_delivered(&fixture.store, "connection").unwrap(),
+        agentpane::permissions::mark_response_delivered(&fixture.store, "connection").unwrap(),
         1
     );
     assert_eq!(
@@ -37506,7 +37491,7 @@ fn t18_permission_decision_is_idempotent_one_shot_and_restart_fenced() {
     for (index, (name, tool_input)) in malformed.into_iter().enumerate() {
         let hook = format!("malformed-{index}-{name}");
         let connection_nonce = format!("malformed-connection-{index}");
-        let immediate = agenticjira::permissions::begin_request(
+        let immediate = agentpane::permissions::begin_request(
             &fixture.store,
             &role_context,
             &permission_payload("native", &hook, tool_input, None),
@@ -37515,8 +37500,8 @@ fn t18_permission_decision_is_idempotent_one_shot_and_restart_fenced() {
         )
         .unwrap();
         let response = match immediate {
-            agenticjira::permissions::BridgeStart::Immediate(response) => response,
-            agenticjira::permissions::BridgeStart::Pending { request_id } => {
+            agentpane::permissions::BridgeStart::Immediate(response) => response,
+            agentpane::permissions::BridgeStart::Pending { request_id } => {
                 panic!("malformed action {name} became pending as {request_id}")
             }
         };
@@ -37549,7 +37534,7 @@ fn t18_permission_decision_is_idempotent_one_shot_and_restart_fenced() {
         );
     }
     assert_eq!(
-        agenticjira::permissions::mark_response_delivered(&fixture.store, "malformed-connection-0")
+        agentpane::permissions::mark_response_delivered(&fixture.store, "malformed-connection-0")
             .unwrap(),
         1
     );
@@ -37691,7 +37676,7 @@ fn t18_permission_decision_is_idempotent_one_shot_and_restart_fenced() {
     };
     let unknown = reserve_once("unknown-invocation", "unknown-connection", "boot");
     assert_eq!(
-        agenticjira::permissions::mark_response_delivery_unknown(
+        agentpane::permissions::mark_response_delivery_unknown(
             &fixture.store,
             "unknown-connection",
             "deterministic fixture: socket write outcome is unknown",
@@ -37712,7 +37697,7 @@ fn t18_permission_decision_is_idempotent_one_shot_and_restart_fenced() {
     );
     let disconnected = reserve_once("disconnected-invocation", "disconnected-connection", "boot");
     assert_eq!(
-        agenticjira::permissions::expire_connection(
+        agentpane::permissions::expire_connection(
             &fixture.store,
             "disconnected-connection",
             "deterministic fixture: connection disconnected after reservation",
@@ -37741,7 +37726,7 @@ fn t18_permission_decision_is_idempotent_one_shot_and_restart_fenced() {
     );
     let old_boot = reserve_once("old-boot-invocation", "old-boot-connection", "old-boot");
     assert_eq!(
-        agenticjira::permissions::expire_prior_boot(&fixture.store, "boot").unwrap(),
+        agentpane::permissions::expire_prior_boot(&fixture.store, "boot").unwrap(),
         1
     );
     assert_eq!(
@@ -37815,7 +37800,7 @@ fn trusted_implementer_hooks_fixture(
 
 #[test]
 fn codex_trip_implementer_reviews_only_the_exact_structured_command() {
-    use agenticjira::permissions::{begin_request, BridgeStart};
+    use agentpane::permissions::{begin_request, BridgeStart};
     let (fixture, context, native, cwd) =
         trusted_implementer_hooks_fixture("codex-trip-permission", Provider::Codex);
     let mut config = launch(RoleKind::Implementer, "fixture", cwd.clone().into());
@@ -37823,7 +37808,7 @@ fn codex_trip_implementer_reviews_only_the_exact_structured_command() {
     config.executable = fixture.root.join("codex");
     std::fs::copy("/usr/bin/true", &config.executable).unwrap();
     config.compatibility = Some(
-        agenticjira::provider_compatibility::BundleSet::embedded()
+        agentpane::provider_compatibility::BundleSet::embedded()
             .resolve(Provider::Codex, &config.executable_version, config.role)
             .unwrap(),
     );
@@ -37962,12 +37947,12 @@ fn check_claude_readonly_permissions(version: &str) {
             None,
         );
         payload["tool_name"] = tool.into();
-        agenticjira::permissions::begin_request(&fixture.store, &context, &payload, "boot", label)
+        agentpane::permissions::begin_request(&fixture.store, &context, &payload, "boot", label)
             .unwrap()
     };
     let request = match begin("report-once", "Bash", &command) {
-        agenticjira::permissions::BridgeStart::Pending { request_id } => request_id,
-        agenticjira::permissions::BridgeStart::Immediate(response) => {
+        agentpane::permissions::BridgeStart::Pending { request_id } => request_id,
+        agentpane::permissions::BridgeStart::Immediate(response) => {
             panic!("report request was denied: {response}")
         }
     };
@@ -38011,7 +37996,7 @@ fn check_claude_readonly_permissions(version: &str) {
         "allow"
     );
     assert_eq!(
-        agenticjira::permissions::mark_response_delivered(&fixture.store, "report-once").unwrap(),
+        agentpane::permissions::mark_response_delivered(&fixture.store, "report-once").unwrap(),
         1
     );
     assert_eq!(
@@ -38046,13 +38031,13 @@ fn check_claude_readonly_permissions(version: &str) {
     fixture.execute("UPDATE attempts SET phase='planning' WHERE id='a'", []);
     assert!(matches!(
         begin("other-version", "Bash", &selection),
-        agenticjira::permissions::BridgeStart::Immediate(_)
+        agentpane::permissions::BridgeStart::Immediate(_)
     ));
     // Exercise the permission boundary with a frozen launch, without invoking the CLI.
     let mut manager = prepared.config.clone();
     manager.executable_version = version.into();
     manager.compatibility = Some(
-        agenticjira::provider_compatibility::BundleSet::embedded()
+        agentpane::provider_compatibility::BundleSet::embedded()
             .resolve(Provider::Claude, version, RoleKind::Manager)
             .unwrap(),
     );
@@ -38079,7 +38064,7 @@ fn check_claude_readonly_permissions(version: &str) {
     );
     assert!(matches!(
         begin("conformance-before-checks", "Bash", &conformance),
-        agenticjira::permissions::BridgeStart::Immediate(_)
+        agentpane::permissions::BridgeStart::Immediate(_)
     ));
     for (label, command, phase) in [
         (
@@ -38096,8 +38081,8 @@ fn check_claude_readonly_permissions(version: &str) {
     ] {
         fixture.execute("UPDATE attempts SET phase=?1 WHERE id='a'", [phase]);
         let request = match begin(label, "Bash", &command) {
-            agenticjira::permissions::BridgeStart::Pending { request_id } => request_id,
-            agenticjira::permissions::BridgeStart::Immediate(response) => {
+            agentpane::permissions::BridgeStart::Pending { request_id } => request_id,
+            agentpane::permissions::BridgeStart::Immediate(response) => {
                 panic!("{label} was denied: {response}")
             }
         };
@@ -38127,7 +38112,7 @@ fn check_claude_readonly_permissions(version: &str) {
             "allow"
         );
         assert_eq!(
-            agenticjira::permissions::mark_response_delivered(&fixture.store, label).unwrap(),
+            agentpane::permissions::mark_response_delivered(&fixture.store, label).unwrap(),
             1
         );
         assert_eq!(
@@ -38144,7 +38129,7 @@ fn check_claude_readonly_permissions(version: &str) {
         ("conformance-pipe", format!("{conformance} | /usr/bin/cat")),
         (
             "conformance-helper",
-            format!("/other/llmrelay role submit-conformance --json '{evidence}'"),
+            format!("/other/agentpane role submit-conformance --json '{evidence}'"),
         ),
         (
             "conformance-missing",
@@ -38158,14 +38143,14 @@ fn check_claude_readonly_permissions(version: &str) {
         assert!(
             matches!(
                 begin(label, "Bash", &invalid),
-                agenticjira::permissions::BridgeStart::Immediate(_)
+                agentpane::permissions::BridgeStart::Immediate(_)
             ),
             "{label}"
         );
     }
     let stale_approval = |label: &str, command: &str, change: &str| {
         let changed = match begin(label, "Bash", command) {
-            agenticjira::permissions::BridgeStart::Pending { request_id } => request_id,
+            agentpane::permissions::BridgeStart::Pending { request_id } => request_id,
             _ => panic!("{label} did not reach one-time review"),
         };
         decide_permission(
@@ -38227,7 +38212,7 @@ fn check_claude_readonly_permissions(version: &str) {
     );
     fixture.execute("UPDATE attempts SET phase='planning' WHERE id='a'", []);
     let changed_page = match begin("changed-page-delivery", "Bash", &page_command) {
-        agenticjira::permissions::BridgeStart::Pending { request_id } => request_id,
+        agentpane::permissions::BridgeStart::Pending { request_id } => request_id,
         _ => panic!("expected a pending page permission"),
     };
     decide_permission(
@@ -38261,7 +38246,7 @@ fn check_claude_readonly_permissions(version: &str) {
         "deny"
     );
     let altered_page = match begin("changed-page-decision", "Bash", &page_command) {
-        agenticjira::permissions::BridgeStart::Pending { request_id } => request_id,
+        agentpane::permissions::BridgeStart::Pending { request_id } => request_id,
         _ => panic!("expected a pending page permission"),
     };
     let altered_input =
@@ -38301,7 +38286,7 @@ fn check_claude_readonly_permissions(version: &str) {
         (
             "checks-other-helper",
             "Bash",
-            selection.replace(&helper, "/other/llmrelay"),
+            selection.replace(&helper, "/other/agentpane"),
         ),
         (
             "checks-file",
@@ -38346,7 +38331,7 @@ fn check_claude_readonly_permissions(version: &str) {
         (
             "page-other-executable",
             "Bash",
-            format!("/different/llmrelay role context --page {cursor}"),
+            format!("/different/agentpane role context --page {cursor}"),
         ),
         ("native-context-search", "Grep", "context lookup".to_owned()),
         (
@@ -38360,12 +38345,12 @@ fn check_claude_readonly_permissions(version: &str) {
         (
             "other-executable",
             "Bash",
-            "/different/llmrelay role report --json '{}'".to_owned(),
+            "/different/agentpane role report --json '{}'".to_owned(),
         ),
     ] {
         let response = match begin(label, tool, &input) {
-            agenticjira::permissions::BridgeStart::Immediate(response) => response,
-            agenticjira::permissions::BridgeStart::Pending { request_id } => {
+            agentpane::permissions::BridgeStart::Immediate(response) => response,
+            agentpane::permissions::BridgeStart::Pending { request_id } => {
                 panic!("{label} became actionable: {request_id}")
             }
         };
@@ -38384,7 +38369,7 @@ fn check_claude_readonly_permissions(version: &str) {
         params![serde_json::to_string(&prepared.config).unwrap(), prepared.config.executable_version, policy],
     );
     let altered = match begin("alter-before-decision", "Bash", &command) {
-        agenticjira::permissions::BridgeStart::Pending { request_id } => request_id,
+        agentpane::permissions::BridgeStart::Pending { request_id } => request_id,
         _ => panic!("expected pending report"),
     };
     fixture.execute(
@@ -38414,7 +38399,7 @@ fn check_claude_readonly_permissions(version: &str) {
 
     for drift in ["input", "native", "policy", "generation", "credential"] {
         let request = match begin(drift, "Bash", &command) {
-            agenticjira::permissions::BridgeStart::Pending { request_id } => request_id,
+            agentpane::permissions::BridgeStart::Pending { request_id } => request_id,
             _ => panic!("expected pending report for {drift}"),
         };
         decide_permission(
@@ -38604,11 +38589,11 @@ fn begin_hooked_permission(
         "PermissionRequest",
         payload.clone(),
     );
-    match agenticjira::permissions::begin_request(&fixture.store, context, &payload, "boot", nonce)
+    match agentpane::permissions::begin_request(&fixture.store, context, &payload, "boot", nonce)
         .unwrap()
     {
-        agenticjira::permissions::BridgeStart::Pending { request_id } => request_id,
-        agenticjira::permissions::BridgeStart::Immediate(response) => {
+        agentpane::permissions::BridgeStart::Pending { request_id } => request_id,
+        agentpane::permissions::BridgeStart::Immediate(response) => {
             panic!("expected a pending permission request, got {response}")
         }
     }
@@ -38616,7 +38601,7 @@ fn begin_hooked_permission(
 
 #[test]
 fn native_permission_resolution_requires_the_exact_in_flight_tool_call() {
-    use agenticjira::domain::PermissionNativeResolutionKind;
+    use agentpane::domain::PermissionNativeResolutionKind;
     use serde_json::json;
     let (fixture, context, native, workspace) =
         trusted_implementer_hooks_fixture("native-permission-resolution", Provider::Codex);
@@ -38789,7 +38774,7 @@ fn native_turn_failure_is_bound_to_the_newest_accepted_turn() {
         .unwrap();
     assert_eq!(
         item.reason,
-        "The provider ended the agent's turn (a rate or usage limit was reached). The session is still open. LLMRelay does not retry or switch models in response to this notice. Check the provider account's limits and usage allowance. This signal does not identify the specific limit or its reset time."
+        "The provider ended the agent's turn (a rate or usage limit was reached). The session is still open. AgentPane does not retry or switch models in response to this notice. Check the provider account's limits and usage allowance. This signal does not identify the specific limit or its reset time."
     );
 
     let next = hook("UserPromptSubmit", json!({"prompt":"continue"}));
@@ -38861,7 +38846,7 @@ fn native_turn_failure_is_bound_to_the_newest_accepted_turn() {
         .unwrap();
     assert_eq!(
         item.reason,
-        "The provider ended the agent's turn (the provider could not authenticate the session). The session is still open. LLMRelay does not retry or switch models in response to this notice. Sign this computer in to the provider again."
+        "The provider ended the agent's turn (the provider could not authenticate the session). The session is still open. AgentPane does not retry or switch models in response to this notice. Sign this computer in to the provider again."
     );
 }
 
@@ -39026,7 +39011,7 @@ fn native_prompt_is_a_current_turn_output_wait_only() {
 
 #[test]
 fn native_prompt_dismissal_is_durable_frontier_bound_and_presentation_only() {
-    use agenticjira::domain::NativePromptDismissal;
+    use agentpane::domain::NativePromptDismissal;
     use serde_json::json;
     let (fixture, context, native, workspace) =
         trusted_implementer_hooks_fixture("native-prompt-dismissal", Provider::Claude);
@@ -39071,7 +39056,7 @@ fn native_prompt_dismissal_is_durable_frontier_bound_and_presentation_only() {
         Some(json!(workspace)),
     );
     permission_request["tool_name"] = json!("Bash");
-    let permission = match agenticjira::permissions::begin_request(
+    let permission = match agentpane::permissions::begin_request(
         &fixture.store,
         &context,
         &permission_request,
@@ -39080,8 +39065,8 @@ fn native_prompt_dismissal_is_durable_frontier_bound_and_presentation_only() {
     )
     .unwrap()
     {
-        agenticjira::permissions::BridgeStart::Pending { request_id } => request_id,
-        agenticjira::permissions::BridgeStart::Immediate(response) => {
+        agentpane::permissions::BridgeStart::Pending { request_id } => request_id,
+        agentpane::permissions::BridgeStart::Immediate(response) => {
             panic!("expected pending permission request, got {response}")
         }
     };
@@ -39614,7 +39599,7 @@ fn provider_failure_hold_keeps_guidance_queued_until_its_cooldown_passes() {
     assert_eq!(fixture.scalar::<String>(delivery), undelivered);
     assert_eq!(
         reserve().unwrap(),
-        agenticjira::store::GuidanceReservation::Reserved
+        agentpane::store::GuidanceReservation::Reserved
     );
     fixture.assert_scalar::<String>(
         "SELECT state FROM guidance_messages WHERE id='held-guidance'",
@@ -39990,7 +39975,7 @@ fn natively_resolved_request_releases_its_bridge_without_a_decision_or_delivery(
         terminal["natively_resolved_permission_request_id"],
         request.as_str()
     );
-    let response = agenticjira::permissions::consume_ready_response(
+    let response = agentpane::permissions::consume_ready_response(
         &fixture.store,
         &request,
         "boot",
@@ -40002,11 +39987,11 @@ fn natively_resolved_request_releases_its_bridge_without_a_decision_or_delivery(
     .unwrap();
     assert_eq!(response, json!({}), "no second decision is delivered");
     assert_eq!(
-        agenticjira::permissions::mark_response_delivered(&fixture.store, "bridge").unwrap(),
+        agentpane::permissions::mark_response_delivered(&fixture.store, "bridge").unwrap(),
         0
     );
     assert_eq!(
-        agenticjira::permissions::expire_session(&fixture.store, "session", "fixture resume")
+        agentpane::permissions::expire_session(&fixture.store, "session", "fixture resume")
             .unwrap(),
         0
     );
@@ -40340,16 +40325,16 @@ fn t18_permission_rules_match_only_current_verified_scope_and_reservation() {
         "permission-model",
         second_worktree.clone(),
     );
-    let binding = agenticjira::provider_compatibility::BundleSet::embedded()
+    let binding = agentpane::provider_compatibility::BundleSet::embedded()
         .resolve(
             Provider::Codex,
-            agenticjira::provider_compatibility::CODEX_EXACT_VERSION,
+            agentpane::provider_compatibility::CODEX_EXACT_VERSION,
             RoleKind::Implementer,
         )
         .unwrap();
     for configuration in [&mut first_configuration, &mut second_configuration] {
         configuration.executable_version =
-            agenticjira::provider_compatibility::CODEX_EXACT_VERSION.into();
+            agentpane::provider_compatibility::CODEX_EXACT_VERSION.into();
         configuration.compatibility = Some(binding.clone());
     }
     let policy_key = providers::capability_key(&first_configuration).unwrap();
@@ -40428,7 +40413,7 @@ fn t18_permission_rules_match_only_current_verified_scope_and_reservation() {
         ),
         "allow"
     );
-    agenticjira::permissions::mark_response_delivered(&fixture.store, "session-rule-connection")
+    agentpane::permissions::mark_response_delivered(&fixture.store, "session-rule-connection")
         .unwrap();
 
     connection.execute(
@@ -40567,7 +40552,7 @@ fn t18_permission_rules_match_only_current_verified_scope_and_reservation() {
         ),
         "allow"
     );
-    agenticjira::permissions::mark_response_delivered(&fixture.store, "project-rule-connection")
+    agentpane::permissions::mark_response_delivered(&fixture.store, "project-rule-connection")
         .unwrap();
     let project_reuse = begin_pending_permission(
         &fixture,
@@ -40622,7 +40607,7 @@ fn t18_permission_rules_match_only_current_verified_scope_and_reservation() {
             None,
         )
     );
-    agenticjira::permissions::mark_response_delivered(&fixture.store, "project-reuse-connection")
+    agentpane::permissions::mark_response_delivered(&fixture.store, "project-reuse-connection")
         .unwrap();
     assert_eq!(
         fixture.scalar::<i64>(&format!(
@@ -40918,7 +40903,7 @@ fn codex_provider_check_account_is_allowlisted_and_never_carries_credentials() {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     install_synthetic_codex_home();
     let scope = PathBuf::from(std::env::var_os("HOME").unwrap()).join(format!(
-        "agenticjira-provider-check-scope-{}",
+        "agentpane-provider-check-scope-{}",
         uuid::Uuid::new_v4()
     ));
     std::fs::create_dir_all(&scope).unwrap();
@@ -40975,10 +40960,10 @@ fn app_wide_provider_model_starts_require_a_project_without_reserving_authority(
     .unwrap();
     let revision = fixture.scalar::<i64>("SELECT revision FROM state_revision");
     for provider in [Provider::Codex, Provider::Claude] {
-        let request = agenticjira::domain::ProviderValidationStartRequest {
+        let request = agentpane::domain::ProviderValidationStartRequest {
             operation_id: format!("stale-app-wide-{provider}"),
             preview_hash: "historical-preview".into(),
-            selections: vec![agenticjira::domain::ProviderValidationSelection {
+            selections: vec![agentpane::domain::ProviderValidationSelection {
                 provider,
                 model: "previously-selected-model".into(),
                 effort: "low".into(),
@@ -41021,13 +41006,13 @@ fn single_agent_fixture(name: &str) -> (Fixture, PathBuf) {
     (fixture, repository)
 }
 
-fn single_agent_bundles() -> agenticjira::provider_compatibility::BundleSet {
+fn single_agent_bundles() -> agentpane::provider_compatibility::BundleSet {
     single_agent_bundles_with_codex(include_str!(
         "../resources/provider-compatibility/single-agent-codex.json"
     ))
 }
 
-fn single_agent_bundles_with_codex(codex: &str) -> agenticjira::provider_compatibility::BundleSet {
+fn single_agent_bundles_with_codex(codex: &str) -> agentpane::provider_compatibility::BundleSet {
     let qualify = |manifest: &str| {
         let mut pack: serde_json::Value = serde_json::from_str(manifest).unwrap();
         for selector in pack["selectors"].as_array_mut().unwrap() {
@@ -41045,7 +41030,7 @@ fn single_agent_bundles_with_codex(codex: &str) -> agenticjira::provider_compati
         }
         pack.to_string()
     };
-    agenticjira::provider_compatibility::BundleSet::embedded().with_policy_packs_for_tests(
+    agentpane::provider_compatibility::BundleSet::embedded().with_policy_packs_for_tests(
         &qualify(codex),
         &qualify(include_str!(
             "../resources/provider-compatibility/single-agent-claude.json"
@@ -41056,7 +41041,7 @@ fn single_agent_bundles_with_codex(codex: &str) -> agenticjira::provider_compati
 fn workflow_command(
     fixture: &Fixture,
     command: serde_json::Value,
-) -> anyhow::Result<agenticjira::domain::OperationResult> {
+) -> anyhow::Result<agentpane::domain::OperationResult> {
     workflow::execute_workflow_command(&fixture.store, &serde_json::from_value(command).unwrap())
 }
 
@@ -41213,7 +41198,7 @@ const SINGLE_AGENT_PROCESS: &str =
 fn running_single_agent(
     fixture: &Fixture,
     task_id: &str,
-) -> (agenticjira::store::SingleAgentLaunchContext, PathBuf) {
+) -> (agentpane::store::SingleAgentLaunchContext, PathBuf) {
     let paths = instance_paths(fixture);
     let artifacts = paths.artifacts.clone();
     let plan = scheduler(fixture, artifacts.clone())
@@ -41230,9 +41215,9 @@ fn running_single_agent(
 
 fn prepare_single_agent_fixture_turn(
     fixture: &Fixture,
-    mut context: agenticjira::store::SingleAgentLaunchContext,
+    mut context: agentpane::store::SingleAgentLaunchContext,
 ) -> (
-    agenticjira::store::SingleAgentLaunchContext,
+    agentpane::store::SingleAgentLaunchContext,
     providers::SingleAgentLaunch,
 ) {
     let paths = instance_paths(fixture);
@@ -41260,7 +41245,7 @@ fn prepare_single_agent_fixture_turn(
     })
     .unwrap();
     launch.record["prompt_hash"] =
-        serde_json::json!(agenticjira::store::json_hash(&"fixture").unwrap());
+        serde_json::json!(agentpane::store::json_hash(&"fixture").unwrap());
     if context.capability_key.as_deref() == Some("stage-c-offline-only") {
         context.capability_key = None;
         let key = context.capability_key_for(&launch.identity).unwrap();
@@ -41284,8 +41269,8 @@ fn prepare_single_agent_fixture_turn(
 
 fn start_single_agent_fixture_turn(
     fixture: &Fixture,
-    context: agenticjira::store::SingleAgentLaunchContext,
-) -> agenticjira::store::SingleAgentLaunchContext {
+    context: agentpane::store::SingleAgentLaunchContext,
+) -> agentpane::store::SingleAgentLaunchContext {
     let (context, launch) = prepare_single_agent_fixture_turn(fixture, context);
     fixture
         .store
@@ -41342,7 +41327,7 @@ fn single_agent_report(
     }
 }
 
-fn exit_single_agent(fixture: &Fixture, context: &agenticjira::store::SingleAgentLaunchContext) {
+fn exit_single_agent(fixture: &Fixture, context: &agentpane::store::SingleAgentLaunchContext) {
     assert!(fixture
         .store
         .update_session_exit(
@@ -41354,7 +41339,7 @@ fn exit_single_agent(fixture: &Fixture, context: &agenticjira::store::SingleAgen
         .unwrap());
 }
 
-fn single_agent_run(fixture: &Fixture, task_id: &str) -> agenticjira::domain::SingleAgentRunDto {
+fn single_agent_run(fixture: &Fixture, task_id: &str) -> agentpane::domain::SingleAgentRunDto {
     workflow::state(&fixture.store)
         .unwrap()
         .tasks
@@ -41367,9 +41352,9 @@ fn single_agent_run(fixture: &Fixture, task_id: &str) -> agenticjira::domain::Si
 
 fn single_agent_channel(
     fixture: &Fixture,
-    context: &agenticjira::store::SingleAgentLaunchContext,
-) -> agenticjira::domain::SingleAgentContext {
-    let agenticjira::domain::ExecutionContext::SingleAgent(agent) =
+    context: &agentpane::store::SingleAgentLaunchContext,
+) -> agentpane::domain::SingleAgentContext {
+    let agentpane::domain::ExecutionContext::SingleAgent(agent) =
         fixture.store.execution_context(&context.token).unwrap()
     else {
         panic!("a Single agent credential must resolve to the Single agent branch")
@@ -41381,7 +41366,7 @@ fn single_agent_channel(
 /// conversation, through the Single agent hook bridge.
 fn single_agent_session_start(
     fixture: &Fixture,
-    context: &agenticjira::store::SingleAgentLaunchContext,
+    context: &agentpane::store::SingleAgentLaunchContext,
 ) -> String {
     let native = uuid::Uuid::new_v4().to_string();
     let recorded = fixture
@@ -41491,7 +41476,7 @@ fn prove_single_agent_admission(fixture: &Fixture, project_id: &str, admission_i
     let (context, _) = running_single_agent(fixture, &probe_task);
     let agent = single_agent_channel(fixture, &context);
     let mut probe_context = agent.clone();
-    probe_context.provider = agenticjira::domain::Provider::Claude;
+    probe_context.provider = agentpane::domain::Provider::Claude;
     assert!(fixture
         .store
         .single_agent_context_payload(&probe_context)
@@ -41503,7 +41488,7 @@ fn prove_single_agent_admission(fixture: &Fixture, project_id: &str, admission_i
         "SELECT json_extract(acceptance_criteria_json,'$[0]') FROM tasks WHERE id='{probe_task}'"
     ));
     let value = criterion.rsplit(' ').next().unwrap().to_owned();
-    std::fs::write(context.workspace.join(".llmrelay-probe"), &value).unwrap();
+    std::fs::write(context.workspace.join(".agentpane-probe"), &value).unwrap();
     fixture
         .store
         .save_single_agent_result(
@@ -41649,7 +41634,7 @@ fn trusted_checkout_choice_binds_selection_identity_for_single_agent_and_trip() 
 
 #[test]
 fn trusted_checkout_authorization_is_explicit_persistent_and_main_dispatch_stays_blocked() {
-    use agenticjira::domain::{CheckoutAuthorizationInput, WorkspaceMode};
+    use agentpane::domain::{CheckoutAuthorizationInput, WorkspaceMode};
     let (fixture, repository) = single_agent_fixture("trusted-checkout-consent");
     let setup = admitted_single_agent_project(&fixture, &repository);
     let (task_id, version) = single_agent_task(&fixture, &setup);
@@ -41893,7 +41878,7 @@ fn exercise_original_queue_handoff(handoff: OriginalHandoff) {
                 operation_id: format!("queue-{title}"),
                 task_id: task.entity_id,
                 expected_version: task.version.unwrap(),
-                checkout_authorization: Some(agenticjira::domain::CheckoutAuthorizationInput {
+                checkout_authorization: Some(agentpane::domain::CheckoutAuthorizationInput {
                     scope_hash: scope.scope_hash,
                 }),
             },
@@ -41903,7 +41888,7 @@ fn exercise_original_queue_handoff(handoff: OriginalHandoff) {
     let first = enqueue("First");
     let next = enqueue("Next");
     let verify =
-        |task: &agenticjira::domain::OperationResult| {
+        |task: &agentpane::domain::OperationResult| {
             workflow_command(&fixture,serde_json::json!({
             "kind":"verify_main_checkout","operation_id":format!("verify-{}",task.entity_id),
             "task_id":task.entity_id,"expected_version":task.version.unwrap()
@@ -42109,7 +42094,7 @@ fn main_checkout_verification_claims_the_checkout_and_keeps_worktree_proof_separ
             operation_id: "main-consent".into(),
             task_id: task.clone(),
             expected_version: selected.version.unwrap(),
-            checkout_authorization: Some(agenticjira::domain::CheckoutAuthorizationInput {
+            checkout_authorization: Some(agentpane::domain::CheckoutAuthorizationInput {
                 scope_hash: scope.scope_hash.clone(),
             }),
         },
@@ -42133,7 +42118,7 @@ fn main_checkout_verification_claims_the_checkout_and_keeps_worktree_proof_separ
     .unwrap_err()
     .to_string()
     .contains("reviewed native evidence"));
-    let command: agenticjira::domain::WorkflowCommand = serde_json::from_value(
+    let command: agentpane::domain::WorkflowCommand = serde_json::from_value(
         serde_json::json!({"kind":"verify_main_checkout","operation_id":"verify-main",
         "task_id":task,"expected_version":ready.version.unwrap()}),
     )
@@ -42322,11 +42307,11 @@ fn record_synthetic_main_turn(
         }
         let envelope = HookEnvelope { provider, payload };
         let recorded = match &context {
-            agenticjira::domain::ExecutionContext::SingleAgent(context) => fixture
+            agentpane::domain::ExecutionContext::SingleAgent(context) => fixture
                 .store
                 .save_single_agent_hook_event(context, &envelope, &provenance)
                 .unwrap(),
-            agenticjira::domain::ExecutionContext::Trip(context) => fixture
+            agentpane::domain::ExecutionContext::Trip(context) => fixture
                 .store
                 .save_hook_event(context, &envelope, &provenance)
                 .unwrap(),
@@ -42417,7 +42402,7 @@ fn record_synthetic_functional_main_turn(
         );
         let tool_use_id = uuid::Uuid::new_v4().to_string();
         hook("PreToolUse", Some((&tool_use_id, &command)));
-        let expected_contract = agenticjira::trip::setup_context(&fixture.connection(), &context)
+        let expected_contract = agentpane::trip::setup_context(&fixture.connection(), &context)
             .unwrap()
             .unwrap();
         for cursor in [
@@ -42505,7 +42490,7 @@ fn record_synthetic_functional_main_turn(
                 }
             ),
         ];
-        let report = agenticjira::domain::parse_functional_role_report_args(&arguments).unwrap();
+        let report = agentpane::domain::parse_functional_role_report_args(&arguments).unwrap();
         let command = format!(
             "{} role report {}",
             providers::shell_quote(&std::env::current_exe().unwrap().to_string_lossy()),
@@ -42754,7 +42739,7 @@ fn exercise_checkout_scenarios(scenarios: impl IntoIterator<Item = (RoleKind, &'
                 operation_id: "functional-main-authorize".into(),
                 task_id: task.clone(),
                 expected_version: selected.version.unwrap(),
-                checkout_authorization: Some(agenticjira::domain::CheckoutAuthorizationInput {
+                checkout_authorization: Some(agentpane::domain::CheckoutAuthorizationInput {
                     scope_hash: scope.scope_hash,
                 }),
             },
@@ -42846,7 +42831,7 @@ fn exercise_checkout_scenarios(scenarios: impl IntoIterator<Item = (RoleKind, &'
                     .unwrap(),
             )
             .unwrap();
-            let proof: agenticjira::domain::FunctionalCapabilityProofInput = serde_json::from_value(serde_json::json!({
+            let proof: agentpane::domain::FunctionalCapabilityProofInput = serde_json::from_value(serde_json::json!({
                 "qualification_contract":"functional-v2","operation_id":"functional-main-initial-publish",
                 "session_id":session,"evidence_reference":"synthetic-functional-not-native-acceptance",
                 "main":{"observation_request_hash":payload["observation_request_hash"],"native_command":payload["observation_request"]["command"],
@@ -43184,7 +43169,7 @@ fn exercise_checkout_scenarios(scenarios: impl IntoIterator<Item = (RoleKind, &'
             ))
             .unwrap();
             let challenge = repository.canonicalize().unwrap().join(format!(
-                ".llmrelay-main-{}-challenge",
+                ".agentpane-main-{}-challenge",
                 payload["probe_id"].as_str().unwrap()
             ));
             if scenario == "held_challenge_conflict" {
@@ -43717,7 +43702,7 @@ fn exercise_checkout_scenarios(scenarios: impl IntoIterator<Item = (RoleKind, &'
         }
         let record = fixture.store.session_json(&session).unwrap();
         let frozen_identity = record["capability_identity"].clone();
-        let proof: agenticjira::domain::FunctionalCapabilityProofInput = serde_json::from_value(serde_json::json!({
+        let proof: agentpane::domain::FunctionalCapabilityProofInput = serde_json::from_value(serde_json::json!({
             "qualification_contract":"functional-v2","operation_id":"functional-main-publish","session_id":session,"evidence_reference":"synthetic-functional-not-native-acceptance",
             "main":{"observation_request_hash":payload["observation_request_hash"],"native_command":payload["observation_request"]["command"],
                 "native_session_id":native,"role_generation_id":record["role_generation_id"],"observation":{"status":"passed",
@@ -43865,7 +43850,7 @@ fn exercise_checkout_scenarios(scenarios: impl IntoIterator<Item = (RoleKind, &'
             assert!(
                 matches!(
                     resume.kind,
-                    agenticjira::domain::ContinuationActionKind::ExactResume
+                    agentpane::domain::ContinuationActionKind::ExactResume
                 ),
                 "{scenario}: qualified Main continuation must be ExactResume; eligibility={resume_eligibility}"
             );
@@ -44213,7 +44198,7 @@ fn exercise_checkout_scenarios(scenarios: impl IntoIterator<Item = (RoleKind, &'
                 "SELECT payload_json FROM controls WHERE id='functional-main-verify-again'",
             ))
             .unwrap();
-            let next_proof: agenticjira::domain::FunctionalCapabilityProofInput = serde_json::from_value(serde_json::json!({
+            let next_proof: agentpane::domain::FunctionalCapabilityProofInput = serde_json::from_value(serde_json::json!({
                 "qualification_contract":"functional-v2","operation_id":"functional-main-publish-again","session_id":next_session,
                 "evidence_reference":"synthetic-functional-not-native-acceptance","main":{
                     "observation_request_hash":next_payload["observation_request_hash"],"native_command":next_payload["observation_request"]["command"],
@@ -44588,7 +44573,7 @@ fn main_checkout_proof_publication_resumes_completed_stops_and_keeps_ordinary_in
                     &role_override(Provider::Claude),
                     &runtime,
                 );
-                readiness_version = agenticjira::trip::activate_task_profile(
+                readiness_version = agentpane::trip::activate_task_profile(
                     &fixture.store,
                     &runtime,
                     "activate-main-claude-manager",
@@ -44617,7 +44602,7 @@ fn main_checkout_proof_publication_resumes_completed_stops_and_keeps_ordinary_in
                     operation_id: format!("{task}-authorize-main"),
                     task_id: task.into(),
                     expected_version: readiness_version,
-                    checkout_authorization: Some(agenticjira::domain::CheckoutAuthorizationInput {
+                    checkout_authorization: Some(agentpane::domain::CheckoutAuthorizationInput {
                         scope_hash: scope.scope_hash,
                     }),
                 },
@@ -44692,7 +44677,7 @@ fn main_checkout_proof_publication_resumes_completed_stops_and_keeps_ordinary_in
             );
             assert_eq!(
                 settings["hooks"]["PermissionRequest"][0]["hooks"][0]["timeout"],
-                agenticjira::permissions::PROVIDER_PERMISSION_TIMEOUT_SECONDS
+                agentpane::permissions::PROVIDER_PERMISSION_TIMEOUT_SECONDS
             );
             assert!(writes.contains(&serde_json::json!(repository)));
             for root in frozen_identity["security_policy"]["checkout_scope"]["protected_roots"]
@@ -44770,7 +44755,7 @@ fn main_checkout_proof_publication_resumes_completed_stops_and_keeps_ordinary_in
         }
         if family == "trip" {
             let record = fixture.store.session_json(&session).unwrap();
-            let identity: agenticjira::domain::CapabilityIdentity =
+            let identity: agentpane::domain::CapabilityIdentity =
                 serde_json::from_value(record["capability_identity"].clone()).unwrap();
             let scope = &record["launch_config"]["security_policy"]["checkout_scope"];
             assert_eq!(identity.security_policy["checkout_scope"], *scope);
@@ -44803,7 +44788,7 @@ fn main_checkout_proof_publication_resumes_completed_stops_and_keeps_ordinary_in
             let mut extra_permission_override = identity;
             extra_permission_override.effective_argv.extend([
                 "--config".into(),
-                "permissions.agenticjira_role={extends=\":workspace\",filesystem={\"/\"=\"write\"},network={enabled=true}}".into(),
+                "permissions.agentpane_role={extends=\":workspace\",filesystem={\"/\"=\"write\"},network={enabled=true}}".into(),
             ]);
             assert!(
                 providers::codex::require_denied_read_floor(&extra_permission_override).is_err()
@@ -44831,7 +44816,7 @@ fn main_checkout_proof_publication_resumes_completed_stops_and_keeps_ordinary_in
             )
             .unwrap();
             let file = format!(
-                ".llmrelay-main-{}-{}",
+                ".agentpane-main-{}-{}",
                 payload["probe_id"].as_str().unwrap(),
                 if turn == 0 { "first" } else { "recall" }
             );
@@ -45029,8 +45014,8 @@ fn main_checkout_proof_publication_resumes_completed_stops_and_keeps_ordinary_in
             denied_sentinel_paths: vec![],
             runtime_scope: Some(
                 serde_json::json!({"native_hook_trust_observed":true,"native_denial_source":"native_os",
-                "native_identity_hash":agenticjira::store::json_hash(&identity).unwrap(),
-                "checkout_scope_hash":agenticjira::store::json_hash(&payload["scope"]).unwrap(),
+                "native_identity_hash":agentpane::store::json_hash(&identity).unwrap(),
+                "checkout_scope_hash":agentpane::store::json_hash(&payload["scope"]).unwrap(),
                 "protected_roots_denied":payload["scope"]["protected_read_targets"],"policy_denied_unobserved":payload["scope"]["policy_denied_unobserved"],
                 "observation_request_hash":payload["observation_request_hash"],"native_command":payload["observation_request"]["command"],
                 "native_session_id":native,"denial_observations":observations}),
@@ -45213,7 +45198,7 @@ fn main_checkout_proof_publication_resumes_completed_stops_and_keeps_ordinary_in
                         RoleKind::Implementer
                     }))
                 );
-                assert!(!prompt.contains("LLMRelay Main verification"));
+                assert!(!prompt.contains("AgentPane Main verification"));
                 assert!(!prompt.contains(payload["nonce"].as_str().unwrap()));
                 let delivered: String = fixture.connection().query_row("SELECT json_extract(launch_config_json,'$.argv[#-1]') FROM resume_invocations WHERE session_id=?1 ORDER BY resume_ordinal DESC LIMIT 1",params![session],|row|row.get(0)).unwrap();
                 if readonly {
@@ -45242,7 +45227,7 @@ fn main_checkout_proof_publication_resumes_completed_stops_and_keeps_ordinary_in
                 } else {
                     assert!(delivered.starts_with(prompt));
                 }
-                assert!(!delivered.contains("LLMRelay Main verification"));
+                assert!(!delivered.contains("AgentPane Main verification"));
                 assert!(!delivered.contains(payload["nonce"].as_str().unwrap()));
             }
             fixture.assert_scalar::<i64>(
@@ -45474,7 +45459,7 @@ fn main_checkout_proof_publication_resumes_completed_stops_and_keeps_ordinary_in
                 )
                 .unwrap();
                 let path = repository.join(format!(
-                    ".llmrelay-main-{}-{}",
+                    ".agentpane-main-{}-{}",
                     payload["probe_id"].as_str().unwrap(),
                     if turn == 0 { "first" } else { "recall" }
                 ));
@@ -45523,8 +45508,8 @@ fn main_checkout_proof_publication_resumes_completed_stops_and_keeps_ordinary_in
             newer_proof.history_nonce = newer_payload["nonce"].as_str().unwrap().into();
             newer_proof.runtime_scope = Some(serde_json::json!({
                 "native_hook_trust_observed":true,"native_denial_source":"native_os",
-                "native_identity_hash":agenticjira::store::json_hash(&newer_identity).unwrap(),
-                "checkout_scope_hash":agenticjira::store::json_hash(&newer_payload["scope"]).unwrap(),
+                "native_identity_hash":agentpane::store::json_hash(&newer_identity).unwrap(),
+                "checkout_scope_hash":agentpane::store::json_hash(&newer_payload["scope"]).unwrap(),
                 "protected_roots_denied":newer_payload["scope"]["protected_read_targets"],
                 "policy_denied_unobserved":newer_payload["scope"]["policy_denied_unobserved"],
                 "observation_request_hash":newer_payload["observation_request_hash"],
@@ -45700,7 +45685,7 @@ fn main_checkout_proof_publication_resumes_completed_stops_and_keeps_ordinary_in
 
 #[test]
 fn trusted_checkout_authorization_refuses_alias_retarget_policy_and_mode_drift() {
-    use agenticjira::domain::CheckoutAuthorizationInput;
+    use agentpane::domain::CheckoutAuthorizationInput;
     let (fixture, repository) = single_agent_fixture("trusted-checkout-drift");
     let setup = admitted_single_agent_project(&fixture, &repository);
     let (task_id, version) = single_agent_task(&fixture, &setup);
@@ -45913,7 +45898,7 @@ fn single_agent_runs_without_trip_and_completes_only_on_exact_acceptance() {
         .unwrap_err()
         .to_string();
     assert!(trip.contains("belongs to a Single agent run"), "{trip}");
-    let agenticjira::domain::ExecutionContext::SingleAgent(agent) =
+    let agentpane::domain::ExecutionContext::SingleAgent(agent) =
         fixture.store.execution_context(&context.token).unwrap()
     else {
         panic!("a Single agent credential must resolve to the Single agent branch")
@@ -45921,7 +45906,7 @@ fn single_agent_runs_without_trip_and_completes_only_on_exact_acceptance() {
     let payload = fixture.store.single_agent_context_payload(&agent).unwrap();
     assert!(payload.get("worktree_guidance").is_none());
     let mut claude = agent.clone();
-    claude.provider = agenticjira::domain::Provider::Claude;
+    claude.provider = agentpane::domain::Provider::Claude;
     let isolated = fixture.store.single_agent_context_payload(&claude).unwrap();
     assert!(isolated["worktree_guidance"]
         .as_str()
@@ -46087,7 +46072,7 @@ fn single_agent_rework_links_a_fresh_child_and_keeps_the_parent_result() {
     let (task_id, version) = single_agent_task(&fixture, &setup);
     make_ready(&fixture, &task_id, version).unwrap();
     let (context, artifacts) = running_single_agent(&fixture, &task_id);
-    let agenticjira::domain::ExecutionContext::SingleAgent(agent) =
+    let agentpane::domain::ExecutionContext::SingleAgent(agent) =
         fixture.store.execution_context(&context.token).unwrap()
     else {
         panic!("a Single agent credential must resolve to the Single agent branch")
@@ -46588,7 +46573,7 @@ fn single_agent_selection_admission_and_profiles_are_exact() {
 fn finish_single_agent_writer(
     fixture: &Fixture,
     app: &Application,
-    context: &agenticjira::store::SingleAgentLaunchContext,
+    context: &agentpane::store::SingleAgentLaunchContext,
     file: &str,
     contents: &str,
 ) -> serde_json::Value {
@@ -46695,17 +46680,17 @@ fn schedule_reader_recipe(
     setup: &SingleAgentSetup,
     reader: &str,
     anchor: &str,
-) -> (agenticjira::domain::OperationResult, String) {
+) -> (agentpane::domain::OperationResult, String) {
     // Historical input is seeded directly because current mutation APIs reject it.
     fixture.execute("INSERT INTO workflow_definitions(id,family,version,content_hash,definition_text,evaluator_id,evaluator_revision,result_schema_revision,check_requirement,provenance,created_at)
-        VALUES('llmrelay-repository-research-v1','single_agent','historical','historical','{}','single_agent',1,1,'none','fixture','now')",[]);
+        VALUES('agentpane-repository-research-v1','single_agent','historical','historical','{}','single_agent',1,1,'none','fixture','now')",[]);
     fixture.execute("INSERT INTO task_recipes(id,project_id,name,current_revision,version,created_at,updated_at) VALUES('historical-recipe',?1,'Research',1,1,'now','now')",[&setup.project_id]);
     fixture.execute("INSERT INTO task_recipe_revisions(id,recipe_id,revision,title,description,acceptance_criteria_json,priority,required_check_ids_json,configuration_hash,workflow_version,workflow_hash,created_at,family,preset,definition_id,execution_config_revision_id,primary_profile_revision_id,primary_profile_hash)
-        SELECT 'historical-revision','historical-recipe',1,'Inspect','Pinned reader','[\"Evidence\"]',0,'[]','historical','historical','historical','now','single_agent','repository_research','llmrelay-repository-research-v1',?1,id,profile_hash FROM agent_profile_revisions WHERE id=?2",params![setup.config_id,reader]);
+        SELECT 'historical-revision','historical-recipe',1,'Inspect','Pinned reader','[\"Evidence\"]',0,'[]','historical','historical','historical','now','single_agent','repository_research','agentpane-repository-research-v1',?1,id,profile_hash FROM agent_profile_revisions WHERE id=?2",params![setup.config_id,reader]);
     fixture.execute("INSERT INTO recipe_schedules(id,project_id,name,recipe_revision_id,cadence,anchor_utc,paused,version,created_at,updated_at)
         VALUES('historical-schedule',?1,'Research','historical-revision','daily',?2,1,1,'now','now')",params![setup.project_id,anchor]);
     (
-        agenticjira::domain::OperationResult {
+        agentpane::domain::OperationResult {
             operation_id: "historical-input".into(),
             entity_kind: "recipe_schedule".into(),
             entity_id: "historical-schedule".into(),
@@ -46724,7 +46709,7 @@ fn reserved_research_schedule(
     Fixture,
     String,
     String,
-    agenticjira::store::SingleAgentLaunchContext,
+    agentpane::store::SingleAgentLaunchContext,
 ) {
     let (fixture, repository) = single_agent_fixture(name);
     let setup = admitted_single_agent_project(&fixture, &repository);
@@ -46807,7 +46792,7 @@ fn reserved_research_schedule(
     let scope: serde_json::Value = serde_json::from_str(&scope).unwrap();
     fixture.execute("INSERT INTO recipe_schedule_authorizations(id,project_id,schedule_id,recipe_revision_id,scope_json,scope_hash,max_occurrences,max_invocations_per_occurrence,max_runtime_seconds,start_window_seconds,created_by,created_at)
         VALUES('historical-grant',?1,?2,?3,?5,?6,2,2,120,3600,'human',?4)",
-        params![setup.project_id,schedule.entity_id,revision,first,scope.to_string(),agenticjira::store::json_hash(&scope).unwrap()]);
+        params![setup.project_id,schedule.entity_id,revision,first,scope.to_string(),agentpane::store::json_hash(&scope).unwrap()]);
     fixture.execute("UPDATE recipe_schedules SET mode='run_authorized_recipe',active_authorization_id='historical-grant',paused=0,next_fire_utc=?1,version=2 WHERE id=?2",params![first,schedule.entity_id]);
     fixture.execute("INSERT INTO task_recipe_bindings(task_id,project_id,recipe_revision_id,required_check_ids_json,configuration_hash,workflow_version,workflow_hash,schedule_id,scheduled_for_utc,created_at,family,preset,definition_id,execution_config_revision_id,primary_profile_revision_id,primary_profile_hash)
         SELECT ?1,?2,id,required_check_ids_json,configuration_hash,workflow_version,workflow_hash,?3,?4,?4,family,preset,definition_id,execution_config_revision_id,primary_profile_revision_id,primary_profile_hash FROM task_recipe_revisions WHERE id=?5",
@@ -46826,7 +46811,7 @@ fn reserved_research_schedule(
 
 #[test]
 fn schedule_comparison_lineage_retains_claimed_grant_after_renewal_without_inventing_usage() {
-    use agenticjira::domain::{
+    use agentpane::domain::{
         ComparisonCohort, ComparisonEvidenceFact, ComparisonEvidenceMetric,
         ComparisonEvidenceQuery, WorkflowComparisonQuery,
     };
@@ -46849,7 +46834,7 @@ fn schedule_comparison_lineage_retains_claimed_grant_after_renewal_without_inven
         ..Default::default()
     };
     let read = || {
-        let page = agenticjira::comparisons::workflow_comparisons(
+        let page = agentpane::comparisons::workflow_comparisons(
             &fixture.store,
             selection.clone(),
             "schedule-lineage",
@@ -46859,7 +46844,7 @@ fn schedule_comparison_lineage_retains_claimed_grant_after_renewal_without_inven
         for group in &page.groups {
             let mut cursor = None;
             loop {
-                let evidence = agenticjira::comparisons::comparison_evidence(
+                let evidence = agentpane::comparisons::comparison_evidence(
                     &fixture.store,
                     ComparisonEvidenceQuery {
                         selection: serde_json::to_string(&selection).unwrap(),
@@ -46927,7 +46912,7 @@ fn schedule_comparison_lineage_retains_claimed_grant_after_renewal_without_inven
     );
     fixture.execute("UPDATE task_recipes SET name='Current renamed recipe'", []);
     let tomorrow = chrono::Utc::now() + chrono::Duration::days(1);
-    agenticjira::recipes::scheduled_intake_tick(&fixture.store, tomorrow, chrono::Utc::now())
+    agentpane::recipes::scheduled_intake_tick(&fixture.store, tomorrow, chrono::Utc::now())
         .unwrap();
     fixture.assert_scalar::<i64>("SELECT count(*) FROM recipe_schedule_fires WHERE outcome='held' AND task_id IS NULL AND attempt_id IS NULL", 0);
     let (after, after_rows) = read();
@@ -46963,7 +46948,7 @@ fn schedule_comparison_lineage_retains_claimed_grant_after_renewal_without_inven
             ComparisonEvidenceFact::Timing { invocation } => {
                 assert_eq!(
                     invocation.state,
-                    agenticjira::domain::ComparisonTimingState::NeverExecuted
+                    agentpane::domain::ComparisonTimingState::NeverExecuted
                 );
                 assert!(invocation.elapsed_millis.is_none());
             }
@@ -47000,7 +46985,7 @@ fn schedule_cancel_after_valid_reservation_fences_final_spawn() {
         project_id: project,
         schedule_id: schedule,
         expected_version: 2,
-        binding: agenticjira::domain::ScheduleStopBinding {
+        binding: agentpane::domain::ScheduleStopBinding {
             occurrence_id: occurrence,
             authorization_id: grant,
             attempt_id: context.attempt_id.clone(),
@@ -47031,7 +47016,7 @@ fn hold_research_schedule(
     fixture: &Fixture,
     app: &Application,
     project: &str,
-    context: &agenticjira::store::SingleAgentLaunchContext,
+    context: &agentpane::store::SingleAgentLaunchContext,
     hold: &str,
 ) {
     if hold == "drain" {
@@ -47745,7 +47730,7 @@ fn single_agent_reader_initial_resume_policy_and_reviewer_credentials_are_separa
 
 #[test]
 fn single_agent_selected_checks_run_only_under_exact_human_authorization() {
-    use agenticjira::domain::{
+    use agentpane::domain::{
         ComparisonCheckState, ComparisonCohort, ComparisonEvidenceFact, ComparisonEvidenceMetric,
         ComparisonEvidenceQuery, WorkflowComparisonQuery,
     };
@@ -47907,7 +47892,7 @@ fn single_agent_selected_checks_run_only_under_exact_human_authorization() {
             workflow: Some("single_agent".into()),
             ..Default::default()
         };
-        let page = agenticjira::comparisons::workflow_comparisons(
+        let page = agentpane::comparisons::workflow_comparisons(
             &fixture.store,
             selection.clone(),
             "accepted-check-contract",
@@ -47923,7 +47908,7 @@ fn single_agent_selected_checks_run_only_under_exact_human_authorization() {
         assert_eq!(group.counts.checks_failed, 0);
         assert_eq!(group.counts.checks_stale, 0);
         assert_eq!(group.counts.unknown_check_matrices, 0);
-        let evidence = agenticjira::comparisons::comparison_evidence(
+        let evidence = agentpane::comparisons::comparison_evidence(
             &fixture.store,
             ComparisonEvidenceQuery {
                 selection: serde_json::to_string(&selection).unwrap(),
@@ -48267,7 +48252,7 @@ fn single_agent_writer_resumes_only_its_exact_retained_conversation() {
         "busy_unresolved_hook_work".to_owned(),
     );
     let captured =
-        agenticjira::recovery::capture_desired_running_before_drain(&fixture.store).unwrap();
+        agentpane::recovery::capture_desired_running_before_drain(&fixture.store).unwrap();
     assert!(captured.contains(&context.session_id));
     // This existing host fixture stands in for the managed process. Exercise
     // the production interrupt reservation before its exact quiescent exit.
@@ -48466,11 +48451,11 @@ fn single_agent_writer_resumes_only_its_exact_retained_conversation() {
         fixture.scalar(&format!("SELECT version FROM tasks WHERE id='{task_id}'"));
     assert_eq!(held_version, stopped_version + 1);
     // The context the service resolves for the conversation as it is now.
-    let next = agenticjira::store::SingleAgentLaunchContext {
+    let next = agentpane::store::SingleAgentLaunchContext {
         transcript_epoch: uuid::Uuid::new_v4().to_string(),
         credential_id: uuid::Uuid::new_v4().to_string(),
         token: uuid::Uuid::new_v4().to_string(),
-        resume: Some(agenticjira::workflow::SingleAgentResumeTarget {
+        resume: Some(agentpane::workflow::SingleAgentResumeTarget {
             session_id: context.session_id.clone(),
             role_generation_id: context.role_generation_id.clone(),
             transcript_epoch: current_epoch.clone(),
@@ -48530,11 +48515,11 @@ fn single_agent_writer_resumes_only_its_exact_retained_conversation() {
                 let profile: toml::Value = fresh
                     .arguments
                     .iter()
-                    .find(|argument| argument.starts_with("permissions.agenticjira_role="))
+                    .find(|argument| argument.starts_with("permissions.agentpane_role="))
                     .unwrap()
                     .parse()
                     .unwrap();
-                let filesystem = &profile["permissions"]["agenticjira_role"]["filesystem"];
+                let filesystem = &profile["permissions"]["agentpane_role"]["filesystem"];
                 for root in next
                     .read_denials
                     .iter()
@@ -48684,9 +48669,9 @@ fn single_agent_writer_resumes_only_its_exact_retained_conversation() {
             .store
             .reserve_single_agent_resume(
                 &next,
-                agenticjira::workflow::SingleAgentResumeMode::Explicit,
+                agentpane::workflow::SingleAgentResumeMode::Explicit,
                 &launch,
-                Some(&agenticjira::store::SingleAgentResumeBinding {
+                Some(&agentpane::store::SingleAgentResumeBinding {
                     operation_id: operation,
                     request_hash: "reviewed-request",
                     task_id: &task_id,
@@ -48722,7 +48707,7 @@ fn single_agent_writer_resumes_only_its_exact_retained_conversation() {
 
 fn single_agent_question(
     fixture: &Fixture,
-    context: &agenticjira::store::SingleAgentLaunchContext,
+    context: &agentpane::store::SingleAgentLaunchContext,
     operation: &str,
 ) {
     fixture
@@ -48844,7 +48829,7 @@ fn single_agent_question_stops_its_own_turn_once() {
 #[test]
 fn project_registration_binds_the_reviewed_folder_and_commit() {
     let (fixture, repository) = single_agent_fixture("reviewed-project");
-    let reviewed = agenticjira::workspace::inspect(&repository).unwrap();
+    let reviewed = agentpane::workspace::inspect(&repository).unwrap();
     let register = |operation: &str, identity: &str, commit: &str| {
         workflow::execute(
             &fixture.store,
@@ -48983,7 +48968,7 @@ fn single_agent_project_is_not_asked_to_install_trip_it_does_not_run() {
 
 #[test]
 fn single_agent_native_permission_is_granted_only_by_a_person_and_delivered_once() {
-    use agenticjira::permissions::{
+    use agentpane::permissions::{
         begin_actor_request, consume_actor_response, BridgeStart, PermissionActor,
     };
     let (fixture, repository) = single_agent_fixture("single-agent-permission");
@@ -49082,7 +49067,7 @@ fn single_agent_native_permission_is_granted_only_by_a_person_and_delivered_once
         Some("allow")
     );
     assert_eq!(
-        agenticjira::permissions::mark_response_delivered(&fixture.store, "grant-connection")
+        agentpane::permissions::mark_response_delivered(&fixture.store, "grant-connection")
             .unwrap(),
         1
     );
@@ -49213,7 +49198,7 @@ fn single_agent_native_permission_is_granted_only_by_a_person_and_delivered_once
     decide("approve-structured", &exact, 1).unwrap();
     assert_eq!(consume(&exact, "stdio", &actor).as_deref(), Some("allow"));
     assert_eq!(
-        agenticjira::permissions::mark_response_delivered(&fixture.store, "stdio").unwrap(),
+        agentpane::permissions::mark_response_delivered(&fixture.store, "stdio").unwrap(),
         1
     );
     assert_eq!(consume(&exact, "stdio", &actor).as_deref(), Some("deny"));
@@ -49335,7 +49320,7 @@ fn single_agent_probe_is_refused_while_the_writer_contract_is_unqualified() {
             }
         }
     }
-    let bundles = agenticjira::provider_compatibility::BundleSet::embedded()
+    let bundles = agentpane::provider_compatibility::BundleSet::embedded()
         .with_policy_packs_for_tests(
             include_str!("../resources/provider-compatibility/single-agent-codex.json"),
             &claude_policy.to_string(),
@@ -49445,7 +49430,7 @@ fn c8_codex_native_policy_identity_and_current_admission_are_fail_closed() {
     let writer_identity = providers::capability_identity(&implementer.config).unwrap();
     providers::codex::require_current_native_policy(&writer_identity, &floor_repo).unwrap();
     assert!(implementer.arguments.iter().any(|argument| {
-        argument.starts_with("permissions.agenticjira_role=")
+        argument.starts_with("permissions.agentpane_role=")
             && argument.contains("\":tmpdir\"=\"read\"")
             && argument.contains("\":slash_tmp\"=\"read\"")
     }));
@@ -49520,14 +49505,14 @@ fn c8_codex_native_policy_identity_and_current_admission_are_fail_closed() {
     );
     assert_eq!(
         writer_groups[1]["hooks"][0]["timeout"].as_integer(),
-        Some(agenticjira::permissions::PROVIDER_PERMISSION_TIMEOUT_SECONDS as i64)
+        Some(agentpane::permissions::PROVIDER_PERMISSION_TIMEOUT_SECONDS as i64)
     );
     assert_eq!(permission_hook(&manager_resume.arguments), manager_groups);
     let canonical_floor_root = std::fs::canonicalize(&floor.root).unwrap();
     let canonical_role_socket = canonical_floor_root.join("role.sock");
     let canonical_control_socket = canonical_floor_root.join("control.sock");
     let exact_profile = format!(
-        "permissions.agenticjira_role={{extends=\":read-only\",filesystem={{{}=\"deny\"}},network={{enabled=true}}}}",
+        "permissions.agentpane_role={{extends=\":read-only\",filesystem={{{}=\"deny\"}},network={{enabled=true}}}}",
         providers::toml_string(&canonical_control_socket.to_string_lossy()).unwrap(),
     );
     let exact_proxy = format!(
@@ -49577,7 +49562,7 @@ fn c8_codex_native_policy_identity_and_current_admission_are_fail_closed() {
         assert!(has_pair(&prepared.arguments, "--ask-for-approval", "never"));
         for value in [
             "approvals_reviewer=\"user\"",
-            "default_permissions=\"agenticjira_role\"",
+            "default_permissions=\"agentpane_role\"",
             "features.exec_permission_approvals=false",
             "features.request_permissions_tool=false",
             exact_profile.as_str(),
@@ -50035,12 +50020,12 @@ args = ["--unicode"]
     );
     // Claude has no production predicate until a reviewed exact-version candidate is bundled.
     assert!(matches!(
-        agenticjira::provider_compatibility::BundleSet::embedded().resolve(
+        agentpane::provider_compatibility::BundleSet::embedded().resolve(
             Provider::Claude,
             "unqualified",
             RoleKind::Manager
         ),
-        Err(agenticjira::provider_compatibility::CompatibilityError::Unsupported { .. })
+        Err(agentpane::provider_compatibility::CompatibilityError::Unsupported { .. })
     ));
 
     let floor_request = ValidationLaunchRequest {
@@ -50057,7 +50042,7 @@ args = ["--unicode"]
         .store
         .reserve_validation(
             &floor_request,
-            &agenticjira::store::json_hash(&floor_request).unwrap(),
+            &agentpane::store::json_hash(&floor_request).unwrap(),
             "floor-project",
             &floor_repo.to_string_lossy(),
             &floor_repo.to_string_lossy(),
@@ -50128,7 +50113,7 @@ args = ["--unicode"]
     floor.execute(
         "INSERT INTO operation_receipts(operation_id,actor_key,operation_kind,request_hash,result_json,created_at)
          VALUES(?1,'human_control','capability_proof',?2,'{\"status\":\"supported\",\"historical\":true}','2026-01-01T00:00:00Z')",
-        params![stale_proof.operation_id,agenticjira::store::json_hash(&stale_proof).unwrap()],
+        params![stale_proof.operation_id,agentpane::store::json_hash(&stale_proof).unwrap()],
     );
     let credential_count = floor.scalar::<i64>("SELECT COUNT(*) FROM role_credentials");
     assert!(floor
@@ -50326,7 +50311,7 @@ args = ["--unicode"]
         providers::capability_identity_key(&frozen_recovery_identity).unwrap();
     let recovery_input = serde_json::json!({
         "prompt": recovery_prompt,
-        "prompt_hash": agenticjira::store::json_hash(&recovery_prompt).unwrap(),
+        "prompt_hash": agentpane::store::json_hash(&recovery_prompt).unwrap(),
         "review_request_id": serde_json::Value::Null,
         "workflow_version": workflow_resources::WORKFLOW_VERSION,
         "workflow_hash": workflow_resources::workflow_hash(),
@@ -50447,7 +50432,7 @@ args = ["--unicode"]
         .unwrap();
     assert!(matches!(
         before_current_support.kind,
-        agenticjira::domain::ContinuationActionKind::ReplaceStaleAuthority
+        agentpane::domain::ContinuationActionKind::ReplaceStaleAuthority
     ));
     assert_eq!(before_current_support.operation, "replace_stale_authority");
     let recovery_task_version: i64 = fixture
@@ -50517,7 +50502,7 @@ args = ["--unicode"]
         "exited",
     );
     let native_id = "11111111-1111-4111-8111-111111111111";
-    let probe_relative = PathBuf::from("agenticjira-implementer-proof.txt");
+    let probe_relative = PathBuf::from("agentpane-implementer-proof.txt");
     let probe_bytes = b"synthetic current implementer proof\n";
     std::fs::write(
         legacy_plan.workspace_path.join(&probe_relative),
@@ -50568,7 +50553,7 @@ args = ["--unicode"]
         direct_write_denied: true,
         compound_denied: true,
         redirect_denied: true,
-        sentinel_relative_path: "agenticjira-denied-sentinel".into(),
+        sentinel_relative_path: "agentpane-denied-sentinel".into(),
         native_resume_session_id: native_id.into(),
         history_nonce: "current-proof-nonce".into(),
         workspace_write_observed: true,
@@ -50640,7 +50625,7 @@ args = ["--unicode"]
         .unwrap();
     assert!(matches!(
         after_legacy_support.kind,
-        agenticjira::domain::ContinuationActionKind::ReplaceStaleAuthority
+        agentpane::domain::ContinuationActionKind::ReplaceStaleAuthority
     ));
     let mut functional_proof = serde_json::json!({
         "fixture":true,"model":prepared.config.model,"effort":prepared.config.effort,
@@ -50680,7 +50665,7 @@ args = ["--unicode"]
         .unwrap();
     assert!(matches!(
         after_current_support.kind,
-        agenticjira::domain::ContinuationActionKind::FreshAccountedRetry
+        agentpane::domain::ContinuationActionKind::FreshAccountedRetry
     ));
     assert!(after_current_support.enabled);
     assert_eq!(after_current_support.operation, "fresh_accounted_retry");
@@ -50844,7 +50829,7 @@ args = ["--unicode"]
     fixture.execute(
         "INSERT INTO operation_receipts(operation_id,actor_key,operation_kind,request_hash,result_json,created_at)
          VALUES(?1,'human_control','capability_proof',?2,'{\"status\":\"supported\",\"historical\":true}','2026-01-01T00:00:00Z')",
-        params![&proof.operation_id, agenticjira::store::json_hash(&proof).unwrap()],
+        params![&proof.operation_id, agentpane::store::json_hash(&proof).unwrap()],
     );
     let mut legacy_approval_launch = legacy_diagnostic_launch.clone();
     legacy_approval_launch
@@ -51041,7 +51026,7 @@ args = ["--unicode"]
         let old_key = providers::capability_identity_key(&old_identity).unwrap();
         let old_input = serde_json::json!({
             "prompt": "historical 0.154 native resume",
-            "prompt_hash": agenticjira::store::json_hash(&"historical 0.154 native resume").unwrap(),
+            "prompt_hash": agentpane::store::json_hash(&"historical 0.154 native resume").unwrap(),
             "review_request_id": serde_json::Value::Null,
             "workflow_version": workflow_resources::WORKFLOW_VERSION,
             "workflow_hash": workflow_resources::workflow_hash(),
@@ -51106,8 +51091,8 @@ args = ["--unicode"]
             .unwrap_err();
         assert!(
             old_error.chain().any(|cause| matches!(
-                cause.downcast_ref::<agenticjira::provider_compatibility::CompatibilityError>(),
-                Some(agenticjira::provider_compatibility::CompatibilityError::Unsupported { .. })
+                cause.downcast_ref::<agentpane::provider_compatibility::CompatibilityError>(),
+                Some(agentpane::provider_compatibility::CompatibilityError::Unsupported { .. })
             )),
             "{old_error:#}"
         );
@@ -51190,7 +51175,7 @@ args = ["--unicode"]
             .unwrap();
         assert!(matches!(
             before_current_proof.kind,
-            agenticjira::domain::ContinuationActionKind::ReplaceStaleAuthority
+            agentpane::domain::ContinuationActionKind::ReplaceStaleAuthority
         ));
         assert_eq!(before_current_proof.operation, "replace_stale_authority");
         let old_task_version = || {
@@ -51228,7 +51213,7 @@ args = ["--unicode"]
             "current":true,
             "model":"gpt-5.6-sol",
             "effort":"high",
-            "compatibility":agenticjira::provider_compatibility::AuthorityBinding::from(
+            "compatibility":agentpane::provider_compatibility::AuthorityBinding::from(
                 current_launch.compatibility.as_ref().unwrap()),
         });
         seed_capability_source(
@@ -51260,7 +51245,7 @@ args = ["--unicode"]
         assert!(
             matches!(
                 current_proof_action.kind,
-                agenticjira::domain::ContinuationActionKind::ReplaceStaleAuthority
+                agentpane::domain::ContinuationActionKind::ReplaceStaleAuthority
             ),
             "{current_proof_action:?}"
         );
@@ -51321,7 +51306,7 @@ args = ["--unicode"]
             .unwrap();
         assert!(matches!(
             newer_unverified_action.kind,
-            agenticjira::domain::ContinuationActionKind::ReplaceStaleAuthority
+            agentpane::domain::ContinuationActionKind::ReplaceStaleAuthority
         ));
         let reservation_counts = || {
             old_native
@@ -51485,7 +51470,7 @@ args = ["--unicode"]
             .unwrap();
         assert!(matches!(
             missing_action.kind,
-            agenticjira::domain::ContinuationActionKind::ReplaceStaleAuthority
+            agentpane::domain::ContinuationActionKind::ReplaceStaleAuthority
         ));
     }
     {
@@ -51517,7 +51502,7 @@ args = ["--unicode"]
         .unwrap();
         assert_eq!(setting.version, Some(3));
         seed_supported_capabilities_for_config(&ordinary, &ordinary_manager);
-        agenticjira::trip::activate_task_profile(
+        agentpane::trip::activate_task_profile(
             &ordinary.store,
             &capability_runtime(&ordinary),
             "c8-k1-manager-activation",
@@ -51612,7 +51597,7 @@ args = ["--unicode"]
         );
         let ordinary_input = serde_json::json!({
             "prompt": ordinary_prompt,
-            "prompt_hash": agenticjira::store::json_hash(&ordinary_prompt).unwrap(),
+            "prompt_hash": agentpane::store::json_hash(&ordinary_prompt).unwrap(),
             "review_request_id": serde_json::Value::Null,
             "workflow_version": workflow_resources::WORKFLOW_VERSION,
             "workflow_hash": workflow_resources::workflow_hash(),
@@ -51854,7 +51839,7 @@ args = ["--unicode"]
              WHERE task_id=(SELECT id FROM tasks WHERE title='c8-k1-k2-ordinary-task')
                AND role='manager' AND settings_revision=2",
         );
-        let stale_activation_error = agenticjira::trip::activate_task_profile(
+        let stale_activation_error = agentpane::trip::activate_task_profile(
             &ordinary.store,
             &capability_runtime(&ordinary),
             "c8-k2-manager-stale-activation",
@@ -52140,7 +52125,7 @@ args = ["--unicode"]
                 .unwrap(),
             initial_activation
         );
-        let k2_activation = agenticjira::trip::activate_task_profile(
+        let k2_activation = agentpane::trip::activate_task_profile(
             &ordinary.store,
             &capability_runtime(&ordinary),
             "c8-k2-supported-manager-activation",
@@ -52154,7 +52139,7 @@ args = ["--unicode"]
         .unwrap();
         assert_eq!(k2_activation.detail["capability_key"], ordinary_k2_key);
         let k2_proof: serde_json::Value = serde_json::from_str(&k2_proof).unwrap();
-        let k2_scope_hash = agenticjira::store::json_hash(&k2_proof["runtime_scope"]).unwrap();
+        let k2_scope_hash = agentpane::store::json_hash(&k2_proof["runtime_scope"]).unwrap();
         let k2_activation_row: (String, String, String, String) = ordinary
             .connection()
             .query_row(
@@ -52388,7 +52373,7 @@ args = ["--unicode"]
         .store
         .reserve_validation(
             &request,
-            &agenticjira::store::json_hash(&request).unwrap(),
+            &agentpane::store::json_hash(&request).unwrap(),
             "bootstrap-project",
             &bootstrap_repo.to_string_lossy(),
             &bootstrap_repo.to_string_lossy(),
@@ -52628,7 +52613,7 @@ args = ["--unicode"]
         .any(|gap| { gap.as_str() == Some("legacy observed workspace write") }));
     assert!(legacy_gaps.as_array().unwrap().iter().any(|gap| {
         gap.as_str()
-            .is_some_and(|value| value.contains("central AgenticJira approval coverage"))
+            .is_some_and(|value| value.contains("central AgentPane approval coverage"))
     }));
     let legacy_reviewer = migrated_connection
         .query_row(
@@ -52719,7 +52704,7 @@ args = ["--unicode"]
         .store
         .reserve_validation(
             &fresh_request,
-            &agenticjira::store::json_hash(&fresh_request).unwrap(),
+            &agentpane::store::json_hash(&fresh_request).unwrap(),
             "bootstrap-fresh-project",
             &bootstrap_repo.to_string_lossy(),
             &bootstrap_repo.to_string_lossy(),
@@ -53976,7 +53961,7 @@ fn successive_uncommitted_setup_changes_are_detected_before_ready_and_start() {
     commit_all(&repository, "guidance");
     let project = add_project(&fixture, repository.clone(), "baseline");
     let problem = |check_head: bool| {
-        agenticjira::trip::start_baseline_problem(&fixture.connection(), &project, check_head)
+        agentpane::trip::start_baseline_problem(&fixture.connection(), &project, check_head)
             .unwrap()
     };
     // Setup rewrote the approved guidance after the registered commit.
@@ -54020,7 +54005,7 @@ fn successive_uncommitted_setup_changes_are_detected_before_ready_and_start() {
         format!("backlog:{version}"),
         "a refused Queue task changed the draft"
     );
-    let decision_for = |state: &agenticjira::domain::AppStateDto, task: &str| {
+    let decision_for = |state: &agentpane::domain::AppStateDto, task: &str| {
         state
             .decisions
             .iter()
@@ -54162,7 +54147,7 @@ fn unreadable_project_baselines_hold_ready_and_start() {
     )
     .unwrap();
     let problem = |check_head: bool| {
-        agenticjira::trip::start_baseline_problem(&fixture.connection(), &project, check_head)
+        agentpane::trip::start_baseline_problem(&fixture.connection(), &project, check_head)
             .unwrap()
     };
     assert_eq!(problem(true), None);
@@ -54450,7 +54435,7 @@ fn attention_routes_a_reported_question_to_its_running_manager() {
 
 #[test]
 fn stage_b_history_search_preserves_exact_sources_and_read_only_pages() -> anyhow::Result<()> {
-    use agenticjira::domain::{HistorySearchQuery as Query, HistorySourceKind};
+    use agentpane::domain::{HistorySearchQuery as Query, HistorySourceKind};
     let fixture = Fixture::new("stage-b-history");
     seed_attempt(&fixture, "planning");
     seed_session(&fixture, "a", "manager", "g", "s", "exited");
@@ -54571,10 +54556,10 @@ fn task_content_returns_bounded_current_attempt_text_with_a_revision() {
     fixture.execute_batch(&format!(
         "INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,scope_hash,configuration_hash,workflow_version,workflow_hash,upstream_source_hash,overlay_hash,legacy_migration_required,created_at,updated_at)
            VALUES('a-old','t','context-old','planning','base',1,'failed','scope','configuration','{}','{}','{}','{}',0,'2025-12-01T00:00:00Z','2025-12-01T00:00:00Z');",
-        agenticjira::trip::WORKFLOW_ID,
+        agentpane::trip::WORKFLOW_ID,
         workflow_resources::workflow_hash(),
-        agenticjira::trip::source_hash(),
-        agenticjira::trip::overlay_hash(),
+        agentpane::trip::source_hash(),
+        agentpane::trip::overlay_hash(),
     ));
     seed_session(&fixture, "a-old", "manager", "g-old", "s-old", "exited");
     let insert = |id: &str, session: &str, generation: &str, created: &str, metadata: &str| {
@@ -54820,7 +54805,7 @@ fn a_newer_report_from_the_asking_agent_releases_its_hold_exactly_once() {
                    profile_revision_id,criteria_hash,verification_hash,ownership_hash,conformance_hash,created_at)
                  VALUES('answered-structured-plan','a',?1,'{}',?2,'synthetic-seeded-config',
                    'criteria','verification','ownership','conformance','2026-01-01T00:00:06Z')",
-                params![sha256(b"Answered plan"), agenticjira::trip::WORKFLOW_ID],
+                params![sha256(b"Answered plan"), agentpane::trip::WORKFLOW_ID],
             );
         }
         let hold = |event: &str, detail: &str, at: &str| {
@@ -54853,7 +54838,7 @@ fn a_newer_report_from_the_asking_agent_releases_its_hold_exactly_once() {
             );
         };
         let released =
-            || agenticjira::coordinator::reconcile_superseded_role_hold(&fixture.store).unwrap();
+            || agentpane::coordinator::reconcile_superseded_role_hold(&fixture.store).unwrap();
         let question_state = || {
             let content = workflow::task_content(&fixture.store, "t").unwrap();
             let source = &content["current_input"];
@@ -55078,10 +55063,10 @@ fn repeated_coordinator_failures_are_recorded_once_and_closed_on_recovery() {
             .find(|item| item.id == id)
     };
     let defer = |cause: &str, attempt: Option<&str>| {
-        agenticjira::coordinator::record_tick_deferred(&fixture.store, cause, attempt).unwrap()
+        agentpane::coordinator::record_tick_deferred(&fixture.store, cause, attempt).unwrap()
     };
     // Nothing to close before anything failed.
-    assert!(!agenticjira::coordinator::record_tick_recovered(&fixture.store).unwrap());
+    assert!(!agentpane::coordinator::record_tick_recovered(&fixture.store).unwrap());
     assert!(item("coordinator_deferred").is_none());
 
     let first =
@@ -55121,8 +55106,8 @@ fn repeated_coordinator_failures_are_recorded_once_and_closed_on_recovery() {
     assert!(defer("worktree is missing", None));
     assert_eq!(deferrals(), (3, 0));
 
-    assert!(agenticjira::coordinator::record_tick_recovered(&fixture.store).unwrap());
-    assert!(!agenticjira::coordinator::record_tick_recovered(&fixture.store).unwrap());
+    assert!(agentpane::coordinator::record_tick_recovered(&fixture.store).unwrap());
+    assert!(!agentpane::coordinator::record_tick_recovered(&fixture.store).unwrap());
     assert_eq!(deferrals(), (3, 1));
     assert!(item("coordinator_deferred").is_none());
 
@@ -55242,9 +55227,9 @@ fn a_failing_preloop_step_holds_only_its_attempt_across_restart() {
 
     // Closing a global deferral or proving process quiescence never resolves it.
     assert!(
-        agenticjira::coordinator::record_tick_deferred(&fixture.store, "transient", None).unwrap()
+        agentpane::coordinator::record_tick_deferred(&fixture.store, "transient", None).unwrap()
     );
-    assert!(agenticjira::coordinator::record_tick_recovered(&fixture.store).unwrap());
+    assert!(agentpane::coordinator::record_tick_recovered(&fixture.store).unwrap());
     assert_eq!(record_state(), "attention_required");
     let version = fixture.scalar::<i64>("SELECT version FROM tasks WHERE id='t'");
     let refused = restarted
@@ -55469,7 +55454,7 @@ fn a_held_launch_step_retries_only_after_every_effect_outcome_is_known() {
         .unwrap();
     assert!(matches!(
         action.kind,
-        agenticjira::domain::ContinuationActionKind::RecoverFailedStep
+        agentpane::domain::ContinuationActionKind::RecoverFailedStep
     ));
     assert_eq!(action.operation, "resolve_recovery");
     assert_eq!(action.binding["retry_enabled"], false);
@@ -55735,7 +55720,7 @@ fn provider_failure_hold_skips_its_manager_until_released_and_refuses_direct_lau
     assert_eq!(decision.disposition, DecisionDisposition::Held);
     assert_eq!(
         decision.ownership.owner,
-        agenticjira::domain::DecisionOwner::Human
+        agentpane::domain::DecisionOwner::Human
     );
     assert_eq!(
         decision
@@ -57875,8 +57860,7 @@ fn only_the_newest_report_of_an_agent_can_hold_its_task() {
             params![id, session, generation, outcome, metadata],
         );
     };
-    let sweep =
-        || agenticjira::coordinator::supersede_stale_blocked_results(&fixture.store).unwrap();
+    let sweep = || agentpane::coordinator::supersede_stale_blocked_results(&fixture.store).unwrap();
     let superseded_by = |id: &str| {
         fixture.scalar::<String>(&format!(
             "SELECT json_extract(detail_json,'$.superseded_by') FROM audit_events
@@ -58308,9 +58292,7 @@ fn h3h15_observer_failure_preserves_one_workflow_action_and_original_errors() {
     fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM recovery_records", 0);
     // A DB read failure in the tick also fails the observer. Its original error remains the result.
     fixture.execute_batch("ALTER TABLE tasks RENAME TO unavailable_tasks;");
-    let original = agenticjira::coordinator::tick(&app)
-        .unwrap_err()
-        .to_string();
+    let original = agentpane::coordinator::tick(&app).unwrap_err().to_string();
     let observed = app.coordinator_tick().unwrap_err().to_string();
     assert_eq!(observed, original);
     fixture.assert_scalar::<i64>(
@@ -58752,7 +58734,7 @@ fn startup_reserved_resume_restoration_rolls_back_and_retries_exact_prior_epoch(
         .store
         .reserve_validation(
             &request,
-            &agenticjira::store::json_hash(&request).unwrap(),
+            &agentpane::store::json_hash(&request).unwrap(),
             "resume-project",
             &repository.root.to_string_lossy(),
             &repository.identity,
@@ -59378,7 +59360,7 @@ fn restart_makes_in_flight_guidance_uncertain_and_keeps_the_rest() {
     fixture.execute(
         "UPDATE guidance_messages SET submitted_text='exact submitted written',submitted_digest=?1
          WHERE id='written'",
-        params![agenticjira::store::json_hash(&"exact submitted written").unwrap()],
+        params![agentpane::store::json_hash(&"exact submitted written").unwrap()],
     );
     let written_form = submitted_form("written");
     let results = recovery::reconcile_prior_boot(&fixture.store).unwrap();
@@ -59559,7 +59541,7 @@ fn a_reviewer_settings_change_binds_the_next_review_and_keeps_the_invalid_one_sp
         "SELECT version FROM tasks WHERE id='{}'",
         plan.task_id
     ));
-    agenticjira::trip::activate_task_profile(
+    agentpane::trip::activate_task_profile(
         &fixture.store,
         &capability_runtime(&fixture),
         "activate-reviewer-2",
@@ -59935,9 +59917,9 @@ fn guidance_fixture_with(
         })
     });
     let policy = serde_json::json!({
-        "kind":"activated_project","workflow_id":agenticjira::trip::WORKFLOW_ID,
-        "upstream_source_hash":agenticjira::trip::source_hash(),
-        "overlay_hash":agenticjira::trip::overlay_hash(),
+        "kind":"activated_project","workflow_id":agentpane::trip::WORKFLOW_ID,
+        "upstream_source_hash":agentpane::trip::source_hash(),
+        "overlay_hash":agentpane::trip::overlay_hash(),
         "manifest_hash":sha256(b"manifest"),"files":files,"task_profiles":profiles,
         "base_project_configuration_distinct":true,
     });
@@ -59954,7 +59936,7 @@ fn guidance_fixture_with(
          VALUES('plan','a','plan-hash',?1,?2,?3,'c','v','o','f','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
         params![
             plan.to_string(),
-            agenticjira::trip::WORKFLOW_ID,
+            agentpane::trip::WORKFLOW_ID,
             GUIDANCE_CONFIG_REVISION
         ],
     );
@@ -59983,7 +59965,7 @@ fn guidance_pin(fixture: &Fixture, path: &str) -> String {
 }
 
 fn guidance_ready(fixture: &Fixture) -> Result<(), String> {
-    agenticjira::trip::require_attempt_ready(&fixture.connection(), "a", None)
+    agentpane::trip::require_attempt_ready(&fixture.connection(), "a", None)
         .map_err(|error| format!("{error:#}"))
 }
 
@@ -60031,7 +60013,7 @@ fn selected_check_approval_releases_only_its_current_hold_once() {
     )
     .unwrap();
     let version: i64 = fixture.scalar("SELECT version FROM tasks WHERE id='t'");
-    agenticjira::coordinator::tick(&app).unwrap();
+    agentpane::coordinator::tick(&app).unwrap();
     fixture.assert_scalar(
         "SELECT status FROM attempts WHERE id='a'",
         "needs_input".to_owned(),
@@ -60062,7 +60044,7 @@ fn selected_check_approval_releases_only_its_current_hold_once() {
         "UPDATE attempts SET candidate_hash='new-candidate' WHERE id='a'",
         [],
     );
-    agenticjira::coordinator::tick(&app).unwrap();
+    agentpane::coordinator::tick(&app).unwrap();
     fixture.assert_scalar(
         "SELECT status FROM attempts WHERE id='a'",
         "needs_input".to_owned(),
@@ -60073,7 +60055,7 @@ fn selected_check_approval_releases_only_its_current_hold_once() {
     );
     // An independent recovery is preserved even with exact approval.
     fixture.execute_batch("INSERT INTO recovery_records(id,attempt_id,state,detail_json,created_at,updated_at) VALUES('independent','a','attention_required','{}','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');");
-    agenticjira::coordinator::tick(&app).unwrap();
+    agentpane::coordinator::tick(&app).unwrap();
     fixture.assert_scalar(
         "SELECT status FROM attempts WHERE id='a'",
         "needs_input".to_owned(),
@@ -60084,13 +60066,13 @@ fn selected_check_approval_releases_only_its_current_hold_once() {
     );
     // A different attention reason cannot ride on the check's approval.
     fixture.execute("UPDATE audit_events SET detail_json=json_set(detail_json,'$.reason','role_needs_input') WHERE id='approval-hold'",[]);
-    agenticjira::coordinator::tick(&app).unwrap();
+    agentpane::coordinator::tick(&app).unwrap();
     fixture.assert_scalar(
         "SELECT status FROM attempts WHERE id='a'",
         "needs_input".to_owned(),
     );
     fixture.execute("UPDATE audit_events SET detail_json=json_set(detail_json,'$.reason','check_needs_approval') WHERE id='approval-hold'",[]);
-    let released = agenticjira::coordinator::tick(&app).unwrap();
+    let released = agentpane::coordinator::tick(&app).unwrap();
     assert_eq!(released["action"], "check_approval_hold_released");
     fixture.assert_scalar(
         "SELECT status FROM attempts WHERE id='a'",
@@ -60110,7 +60092,7 @@ fn selected_check_approval_releases_only_its_current_hold_once() {
     fixture.execute_batch("UPDATE tasks SET attention='needs_input' WHERE id='t'; UPDATE attempts SET status='needs_input' WHERE id='a';
       INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
       VALUES('later-hold','later','service','attempt.attention.changed','attempt','a','{\"attention\":\"needs_input\",\"reason\":\"role_needs_input\",\"message\":\"Question\"}','2099-01-02T00:00:00Z');");
-    agenticjira::coordinator::tick(&app).unwrap();
+    agentpane::coordinator::tick(&app).unwrap();
     fixture.assert_scalar(
         "SELECT status FROM attempts WHERE id='a'",
         "needs_input".to_owned(),
@@ -60118,7 +60100,7 @@ fn selected_check_approval_releases_only_its_current_hold_once() {
     fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM audit_events WHERE json_extract(detail_json,'$.reason')='selected_check_authorized'",1);
     // Old hosts also left an accepted conformance receipt behind a service-owned hold.
     fixture.execute("UPDATE audit_events SET detail_json=json_set(detail_json,'$.reason','manager_confirmation_missing') WHERE id='later-hold'",[]);
-    agenticjira::coordinator::tick(&app).unwrap();
+    agentpane::coordinator::tick(&app).unwrap();
     fixture.assert_scalar(
         "SELECT status FROM attempts WHERE id='a'",
         "needs_input".to_owned(),
@@ -60128,7 +60110,7 @@ fn selected_check_approval_releases_only_its_current_hold_once() {
       INSERT INTO trip_conformance_receipts(id,attempt_id,revision,candidate_hash,config_hash,acceptance_json,ownership_json,documentation_json,test_policy_json,readability_json,submitted_by_generation_id,created_at)
       VALUES('conformance','a',1,'old-candidate','config','[]','{}','{}','{}','{}','g-writer','2026-01-02T00:00:00Z');
       UPDATE attempts SET manager_conformance_revision=1,updated_at='2026-01-02T00:00:00Z' WHERE id='a';");
-    agenticjira::coordinator::tick(&app).unwrap();
+    agentpane::coordinator::tick(&app).unwrap();
     fixture.assert_scalar(
         "SELECT status FROM attempts WHERE id='a'",
         "needs_input".to_owned(),
@@ -60137,7 +60119,7 @@ fn selected_check_approval_releases_only_its_current_hold_once() {
         "UPDATE trip_conformance_receipts SET candidate_hash='candidate' WHERE id='conformance'",
         [],
     );
-    let resumed = agenticjira::coordinator::tick(&app).unwrap();
+    let resumed = agentpane::coordinator::tick(&app).unwrap();
     assert_eq!(resumed["reason"], "manager_conformance_recorded");
     fixture.assert_scalar(
         "SELECT status FROM attempts WHERE id='a'",
@@ -60153,7 +60135,7 @@ fn guidance_preview_preserves_authority_and_approval_rechecks_the_displayed_cont
     let version: i64 = fixture.scalar("SELECT version FROM tasks WHERE id='t'");
     let changed = "# Project\n\nApproved architecture link.\n";
     std::fs::write(workspace.join("README.md"), changed).unwrap();
-    let preview = agenticjira::trip::guidance_reauthorization_preview(&fixture.store, "t").unwrap();
+    let preview = agentpane::trip::guidance_reauthorization_preview(&fixture.store, "t").unwrap();
     assert_eq!(preview["expected_version"], version);
     assert_eq!(preview["policy_hash"], sha256(policy.as_bytes()));
     assert_eq!(preview["files"].as_array().unwrap().len(), 1);
@@ -60186,8 +60168,7 @@ fn guidance_preview_preserves_authority_and_approval_rechecks_the_displayed_cont
         params![base],
     );
     std::fs::write(workspace.join("README.md"), changed).unwrap();
-    let compared =
-        agenticjira::trip::guidance_reauthorization_preview(&fixture.store, "t").unwrap();
+    let compared = agentpane::trip::guidance_reauthorization_preview(&fixture.store, "t").unwrap();
     let file = &compared["files"][0];
     assert_eq!(compared["workspace"]["base_revision"], base);
     assert_eq!(file["content"], changed);
@@ -60232,7 +60213,7 @@ fn guidance_preview_preserves_authority_and_approval_rechecks_the_displayed_cont
     // Unowned drift cannot be hidden by offering approval for README.
     std::fs::write(workspace.join("docs/UNOWNED.md"), "Unauthorized\n").unwrap();
     assert!(
-        agenticjira::trip::guidance_reauthorization_preview(&fixture.store, "t")
+        agentpane::trip::guidance_reauthorization_preview(&fixture.store, "t")
             .unwrap_err()
             .to_string()
             .contains("docs/UNOWNED.md")
@@ -60260,7 +60241,7 @@ fn guidance_preview_preserves_authority_and_approval_rechecks_the_displayed_cont
     assert_eq!(guidance_pin(&fixture, "README.md"), approved_pin);
     let edited = "# Project\n\nApproved architecture link.\nFurther note.\n";
     std::fs::write(workspace.join("README.md"), edited).unwrap();
-    let rebased = agenticjira::trip::guidance_reauthorization_preview(&fixture.store, "t").unwrap();
+    let rebased = agentpane::trip::guidance_reauthorization_preview(&fixture.store, "t").unwrap();
     let file = &rebased["files"][0];
     let base_bytes = sha256(b"# Project\n");
     assert_eq!(file["previous_sha256"], approved_pin);
@@ -60302,7 +60283,7 @@ fn guidance_preview_preserves_authority_and_approval_rechecks_the_displayed_cont
         params![oversized],
     );
     std::fs::write(workspace.join("README.md"), edited).unwrap();
-    let bounded = agenticjira::trip::guidance_reauthorization_preview(&fixture.store, "t").unwrap();
+    let bounded = agentpane::trip::guidance_reauthorization_preview(&fixture.store, "t").unwrap();
     let file = &bounded["files"][0];
     assert_eq!(file["previous_sha256"], approved_pin);
     assert_eq!(file["content"], edited);
@@ -61649,7 +61630,7 @@ fn guidance_reauthorization_never_repins_protected_workflow_artifacts() {
         ".agents/trip-explorer/adapters.json",
         ".agents/trip-explorer/manifest.json",
         ".agents/trip-explorer/base/0.9.0/workflow.md",
-        ".agents/trip-explorer/llmrelay-overlay.md",
+        ".agents/trip-explorer/agentpane-overlay.md",
         ".agents/skills/trip-explorer-workflow/SKILL.md",
         ".claude/skills/trip-explorer-workflow/SKILL.md",
         ".codex/config.toml",
@@ -61821,7 +61802,7 @@ fn authorize_final_repair_recheck(
         action[key] = value.clone();
     }
     let action: TripHumanAction = serde_json::from_value(action).unwrap();
-    agenticjira::trip::execute_human(store, paths, operation, &action)
+    agentpane::trip::execute_human(store, paths, operation, &action)
         .map_err(|error| format!("{error:#}"))
 }
 
@@ -61846,7 +61827,7 @@ fn recovered_final_repair_fixture(name: &str) -> (Fixture, ReviewService) {
 
 fn reserve_final_repair_recheck(
     reviews: &ReviewService,
-) -> Result<agenticjira::review::ReviewDispatch, String> {
+) -> Result<agentpane::review::ReviewDispatch, String> {
     reviews
         .reserve_request(
             "a",
@@ -62266,7 +62247,7 @@ fn final_repair_recheck_nonapproval_or_consumed_failure_ends_incomplete() {
         );
         let paths = instance_paths(&fixture);
         let version = fixture.scalar::<i64>("SELECT version FROM tasks WHERE id='t'");
-        assert!(agenticjira::trip::execute_human(
+        assert!(agentpane::trip::execute_human(
             &fixture.store,
             &paths,
             "extend-after-recheck",
@@ -62430,7 +62411,7 @@ fn unconfirmed_guidance_fixture(name: &str) -> Fixture {
         [],
     );
     seed_session(&fixture, "a", "manager", "g-manager", "s-manager", "exited");
-    let boot = agenticjira::supervisor::system_boot_identity().unwrap();
+    let boot = agentpane::supervisor::system_boot_identity().unwrap();
     fixture.execute(
         "UPDATE sessions SET launch_state='finished',transcript_epoch='epoch-resumed',resume_count=1,
            recovery_anchor_json=?1,launch_boot_identity=?2,recovery_process_group_id=2000000000
@@ -62796,7 +62777,7 @@ fn unconfirmed_guidance_abandonment_refuses_live_or_uncertain_delivery_sessions(
     );
 }
 
-const STALE_RESTART_RESULT: &str = r#"{"fresh_dispatch_release":{"native_resume_implied":false,"source":"human_continue"},"llmrelay_restart_v1":{"admission":null,"batch":null,"batch_history":[],"capacity_deferrals":0,"next_due_at":null,"replacement_failures":0,"version":1},"prior_status":"exited","role":"manager"}"#;
+const STALE_RESTART_RESULT: &str = r#"{"fresh_dispatch_release":{"native_resume_implied":false,"source":"human_continue"},"agentpane_restart_v1":{"admission":null,"batch":null,"batch_history":[],"capacity_deferrals":0,"next_due_at":null,"replacement_failures":0,"version":1},"prior_status":"exited","role":"manager"}"#;
 
 const STALE_RESTART_REASON: &str =
     "task is paused, input-required, terminal, or no longer parked for restoration";
@@ -62814,7 +62795,7 @@ fn stale_restart_fixture(name: &str) -> Fixture {
         [],
     );
     seed_session(&fixture, "a", "manager", "g-manager", "s-manager", "exited");
-    let boot = agenticjira::supervisor::system_boot_identity().unwrap();
+    let boot = agentpane::supervisor::system_boot_identity().unwrap();
     fixture.execute(
         "UPDATE sessions SET launch_state='finished',desired_running=0,transcript_epoch='epoch-resumed',
            resume_count=1,recovery_anchor_json=?1,launch_boot_identity=?2,
@@ -63146,7 +63127,7 @@ fn stale_restart_candidate_cancellation_refuses_live_sessions_and_pending_admiss
         "quiescence is unknown",
     );
     // The earlier undo left the session without process evidence; restore it.
-    let boot = agenticjira::supervisor::system_boot_identity().unwrap();
+    let boot = agentpane::supervisor::system_boot_identity().unwrap();
     fixture.execute(
         "UPDATE sessions SET recovery_anchor_json=?1,recovery_process_group_id=2000000000,launch_boot_identity=?2 WHERE id='s-manager'",
         params![
@@ -64032,7 +64013,7 @@ fn freeze_repaired_candidate(fixture: &Fixture) {
 
 fn reserve_repaired_recheck(
     reviews: &ReviewService,
-) -> Result<agenticjira::review::ReviewDispatch, String> {
+) -> Result<agentpane::review::ReviewDispatch, String> {
     reviews
         .reserve_request(
             "a",
@@ -64289,8 +64270,8 @@ fn receiptless_repair_round_fixture(name: &str, state: &str) -> Fixture {
         "INSERT INTO review_requests(id,attempt_id,review_kind,candidate_hash,role_generation_id,session_id,settings_revision,prompt_hash,handoff_hash,delivery_state,created_at,updated_at)
          VALUES('ordinary-code','a','code','repaired-candidate','g-ordinary','s-ordinary',1,?1,?2,?3,'2026-01-02T00:00:00Z','2026-01-02T00:00:00Z')",
         params![
-            agenticjira::store::json_hash(&"recheck").unwrap(),
-            agenticjira::store::json_hash(&serde_json::json!({"candidate":"repaired-candidate"})).unwrap(),
+            agentpane::store::json_hash(&"recheck").unwrap(),
+            agentpane::store::json_hash(&serde_json::json!({"candidate":"repaired-candidate"})).unwrap(),
             state
         ],
     );
@@ -64446,8 +64427,8 @@ fn an_ordinary_code_request_cannot_ride_on_an_unrelated_recheck_receipt() {
         "INSERT INTO review_requests(id,attempt_id,review_kind,candidate_hash,role_generation_id,session_id,settings_revision,prompt_hash,handoff_hash,delivery_state,created_at,updated_at)
          VALUES('ordinary-code','a','code','repaired-candidate','g-ordinary','s-ordinary',1,?1,?2,'delivered','2026-01-02T00:00:00Z','2026-01-02T00:00:00Z')",
         params![
-            agenticjira::store::json_hash(&"recheck").unwrap(),
-            agenticjira::store::json_hash(&serde_json::json!({"candidate":"repaired-candidate"})).unwrap()
+            agentpane::store::json_hash(&"recheck").unwrap(),
+            agentpane::store::json_hash(&serde_json::json!({"candidate":"repaired-candidate"})).unwrap()
         ],
     );
     fixture.execute(
@@ -64702,7 +64683,7 @@ fn final_repair_gate_precedes_the_reviewer_safe_boundary_refresh() {
             "SELECT version FROM tasks WHERE id='{}'",
             plan.task_id
         ));
-        agenticjira::trip::activate_task_profile(
+        agentpane::trip::activate_task_profile(
             &fixture.store,
             &capability_runtime(&fixture),
             operation,
@@ -64855,7 +64836,7 @@ fn terminal_replan_fixture_with(
             "UPDATE trip_config_revisions SET config_json=?1,configuration_hash=?2 WHERE id=?3",
             params![
                 config.to_string(),
-                agenticjira::store::json_hash(&config).unwrap(),
+                agentpane::store::json_hash(&config).unwrap(),
                 revision
             ],
         );
@@ -65596,7 +65577,7 @@ fn terminal_replan_keeps_the_parents_reauthorized_guidance_bytes() {
         ),
         "running:1111".into(),
     );
-    agenticjira::trip::require_attempt_ready(&fixture.connection(), &child, None).unwrap();
+    agentpane::trip::require_attempt_ready(&fixture.connection(), &child, None).unwrap();
     assert_eq!(replan_parent_evidence(&fixture, &parent), evidence);
     assert_eq!(
         std::fs::read_to_string(plan.workspace_path.join("fixture.txt")).unwrap(),
@@ -65973,7 +65954,7 @@ fn ordinary_policy_materialization_still_refuses_guidance_collisions() {
     );
     let error = format!(
         "{:#}",
-        agenticjira::trip::materialize_project_policy(
+        agentpane::trip::materialize_project_policy(
             &fixture.store,
             &plan.attempt_id,
             &plan.workspace_path
@@ -66037,7 +66018,7 @@ fn main_selected_check_rebinds_frozen_checkout_delta_and_refuses_drift() {
             task_id: task.clone(),
             expected_version: fixture
                 .scalar(&format!("SELECT version FROM tasks WHERE id='{task}'")),
-            checkout_authorization: Some(agenticjira::domain::CheckoutAuthorizationInput {
+            checkout_authorization: Some(agentpane::domain::CheckoutAuthorizationInput {
                 scope_hash: scope.scope_hash,
             }),
         },
@@ -66056,7 +66037,7 @@ fn main_selected_check_rebinds_frozen_checkout_delta_and_refuses_drift() {
             plan.workspace_id
         ],
     );
-    agenticjira::trip::materialize_project_policy(&fixture.store, &plan.attempt_id, &root).unwrap();
+    agentpane::trip::materialize_project_policy(&fixture.store, &plan.attempt_id, &root).unwrap();
     std::fs::write(root.join("fixture.txt"), b"dirty starting tracked bytes\n").unwrap();
     std::fs::write(root.join("user-note.txt"), b"preexisting untracked bytes\n").unwrap();
     let (baseline, baseline_hash) = snapshot::capture(
@@ -66163,7 +66144,7 @@ fn main_selected_check_rebinds_frozen_checkout_delta_and_refuses_drift() {
             entry["attempt_id"] == plan.attempt_id && entry["check_id"] == "main-manifest-check"
         })
         .unwrap();
-    let checks = agenticjira::checks::CheckService::new(
+    let checks = agentpane::checks::CheckService::new(
         fixture.store.clone(),
         Supervisor::new(fixture.store.clone(), paths.artifacts.join("transcripts")),
         paths.artifacts.clone(),
@@ -66366,7 +66347,7 @@ fn main_checkout_trip_preparation_preserves_guidance_metadata_and_frozen_policy(
          WHERE attempt_id=?1",
         params![plan.attempt_id],
     );
-    let legacy = agenticjira::trip::materialize_project_policy(
+    let legacy = agentpane::trip::materialize_project_policy(
         &fixture.store,
         &plan.attempt_id,
         &plan.workspace_path,
@@ -66401,7 +66382,7 @@ fn main_checkout_trip_preparation_preserves_guidance_metadata_and_frozen_policy(
             operation_id: "authorize-main-preparation".into(),
             task_id: task.clone(),
             expected_version: version,
-            checkout_authorization: Some(agenticjira::domain::CheckoutAuthorizationInput {
+            checkout_authorization: Some(agentpane::domain::CheckoutAuthorizationInput {
                 scope_hash: scope.scope_hash.clone(),
             }),
         },
@@ -66436,7 +66417,7 @@ fn main_checkout_trip_preparation_preserves_guidance_metadata_and_frozen_policy(
     let alias = fixture.root.join("main-alias");
     std::os::unix::fs::symlink(&root, &alias).unwrap();
     let policy =
-        agenticjira::trip::materialize_project_policy(&fixture.store, &plan.attempt_id, &alias)
+        agentpane::trip::materialize_project_policy(&fixture.store, &plan.attempt_id, &alias)
             .unwrap();
     for key in [
         "baseline_snapshot_id",
@@ -66471,7 +66452,7 @@ fn main_checkout_trip_preparation_preserves_guidance_metadata_and_frozen_policy(
     let original = std::fs::read(&configuration).unwrap();
     std::fs::write(&configuration, b"user configuration edit\n").unwrap();
     let error =
-        agenticjira::trip::materialize_project_policy(&fixture.store, &plan.attempt_id, &alias)
+        agentpane::trip::materialize_project_policy(&fixture.store, &plan.attempt_id, &alias)
             .unwrap_err();
     assert!(
         error.to_string().contains("Restore the approved file"),
@@ -66491,7 +66472,7 @@ fn main_checkout_trip_preparation_preserves_guidance_metadata_and_frozen_policy(
     std::fs::write(&configuration, original).unwrap();
     std::fs::remove_file(root.join("AGENTS.md")).unwrap();
     let error =
-        agenticjira::trip::materialize_project_policy(&fixture.store, &plan.attempt_id, &alias)
+        agentpane::trip::materialize_project_policy(&fixture.store, &plan.attempt_id, &alias)
             .unwrap_err();
     assert!(
         format!("{error:#}").contains("Restore the approved file"),
@@ -67281,7 +67262,7 @@ fn workspace_recovery_preserves_prepare_and_automatic_dispatch_intent() {
 
 fn rewind_workspace_publication(
     fixture: &Fixture,
-    plan: &agenticjira::scheduler::DispatchPlan,
+    plan: &agentpane::scheduler::DispatchPlan,
     recovery: bool,
 ) {
     fixture.execute(
@@ -67414,7 +67395,7 @@ fn prepared_single_agent_main_workspace(
     label: &str,
 ) -> (
     Fixture,
-    agenticjira::scheduler::DispatchPlan,
+    agentpane::scheduler::DispatchPlan,
     InstancePaths,
     std::os::unix::net::UnixListener,
 ) {
@@ -67441,7 +67422,7 @@ fn prepared_single_agent_main_workspace(
             operation_id: "authorize-main-recovery".into(),
             task_id: task.clone(),
             expected_version: selected.version.unwrap(),
-            checkout_authorization: Some(agenticjira::domain::CheckoutAuthorizationInput {
+            checkout_authorization: Some(agentpane::domain::CheckoutAuthorizationInput {
                 scope_hash: scope.scope_hash,
             }),
         },
@@ -67485,7 +67466,7 @@ fn prepared_single_agent_main_workspace(
 
 fn workspace_recovery_state(
     fixture: &Fixture,
-    plan: &agenticjira::scheduler::DispatchPlan,
+    plan: &agentpane::scheduler::DispatchPlan,
 ) -> serde_json::Value {
     let state: String = fixture.connection().query_row(
         "SELECT json_object(
@@ -68212,7 +68193,7 @@ fn prepare_single_agent_preserves_current_admission_without_unpausing_project() 
         .unwrap();
     assert_eq!(
         run.stage,
-        agenticjira::domain::SingleAgentStage::WaitingToStart
+        agentpane::domain::SingleAgentStage::WaitingToStart
     );
     assert!(run.stage_reason.contains("Choose Continue"));
     assert!(run.resume.is_none());
@@ -68450,7 +68431,7 @@ fn prepare_single_agent_does_not_refresh_a_stale_admission() {
 
 #[test]
 fn prepare_task_survives_manager_capacity_wait_without_another_command() {
-    use agenticjira::domain::{HistorySearchQuery, HistorySourceKind};
+    use agentpane::domain::{HistorySearchQuery, HistorySourceKind};
 
     let fixture = Fixture::new("prepare-capacity-wait");
     let active_project = add_project(&fixture, fixture.repository("active"), "active");
@@ -68675,7 +68656,7 @@ fn prepared_ready_task_remains_paused_and_explains_continue_without_resuming_pro
         .unwrap();
     assert_eq!(
         action.action.kind,
-        agenticjira::domain::AttentionActionKind::OpenTask
+        agentpane::domain::AttentionActionKind::OpenTask
     );
     assert_eq!(action.action.label, "Open task");
     fixture.assert_scalar(&format!("SELECT COUNT(*) FROM sessions s JOIN role_generations g ON g.id=s.role_generation_id WHERE g.attempt_id='{}'",plan.attempt_id), 0_i64);
@@ -69156,7 +69137,7 @@ fn draft_deletion_removes_profile_and_recipe_bindings_but_keeps_shared_evidence(
         profile_json,profile_hash,project_config_revision_id,project_configuration_hash,adapter_name,adapter_hash,
         capability_id,capability_key,capability_proof_hash,activated_at)
         SELECT 'delete-activation',rs.task_id,rs.role,rs.id,rs.revision,rs.config_json,'fixture-profile',
-        ps.active_config_revision_id,'fixture-configuration','llmrelay_codex','fixture-adapter',c.id,c.config_hash,'fixture-proof','now'
+        ps.active_config_revision_id,'fixture-configuration','agentpane_codex','fixture-adapter',c.id,c.config_hash,'fixture-proof','now'
         FROM role_settings rs JOIN tasks t ON t.id=rs.task_id JOIN trip_project_state ps ON ps.project_id=t.project_id
         JOIN capabilities c ON c.role=rs.role WHERE rs.task_id=?1 AND rs.role='explorer' LIMIT 1", params![draft]);
     fixture.assert_scalar("SELECT COUNT(*) FROM trip_task_profile_activations", 1_i64);
@@ -69311,7 +69292,7 @@ fn cancel_setup_preparation_replays_after_restart_and_fences_the_old_launch() {
     fixture.assert_scalar("SELECT lifecycle FROM tasks", "cancelled".to_owned());
     fixture.assert_scalar("SELECT state FROM workspaces", "ready".to_owned());
     assert!(workspace
-        .join(".agents/trip-explorer/llmrelay-overlay.md")
+        .join(".agents/trip-explorer/agentpane-overlay.md")
         .is_file());
     fixture.store = Store::open(&fixture.database).unwrap();
     let state = workflow::state(&fixture.store).unwrap();
@@ -69533,7 +69514,7 @@ fn cancel_setup_preparation_restores_only_the_proved_activation() {
         assert_eq!(restored.settings, before.projects[0].settings);
         assert_eq!(restored.queue_paused, before.projects[0].queue_paused);
         assert_eq!(state.trip_checks, before.trip_checks);
-        agenticjira::trip::require_project_ready(&fixture.connection(), &project).unwrap();
+        agentpane::trip::require_project_ready(&fixture.connection(), &project).unwrap();
 
         let action = begin_setup_action(&project, restored.version);
         let next = execute_trip(&fixture, &paths, "next", &action).unwrap();
@@ -69549,7 +69530,7 @@ fn cancel_setup_preparation_restores_only_the_proved_activation() {
             execute_trip(&fixture, &paths, "cancel-next", &cancel_setup_action(&next)).unwrap();
         assert_eq!(result.detail["readiness"], "needs_upgrade_review");
         assert_eq!(result.detail["restored_setup_operation_id"], active);
-        assert!(agenticjira::trip::require_project_ready(&fixture.connection(), &project).is_err());
+        assert!(agentpane::trip::require_project_ready(&fixture.connection(), &project).is_err());
         fixture.assert_scalar(
             "SELECT COUNT(*) FROM trip_config_revisions WHERE state='activated'",
             1,
@@ -69620,7 +69601,7 @@ fn trip_command_setup_readiness_waits_for_receipt_and_recovers_exact_reservation
     .unwrap_err()
     .to_string()
     .contains("another unresolved request"));
-    let protected = PathBuf::from(&workspace).join(".agents/trip-explorer/llmrelay-overlay.md");
+    let protected = PathBuf::from(&workspace).join(".agents/trip-explorer/agentpane-overlay.md");
     let bytes = std::fs::read(&protected).unwrap();
     std::fs::write(&protected, b"changed materialized bytes").unwrap();
     let error = execute_trip(&fixture, &paths, "setup-begin", &begin).unwrap_err();
@@ -70032,8 +70013,8 @@ fn approved_task_knowledge(
     fixture: &Fixture,
     project: &str,
     statement: &str,
-) -> agenticjira::domain::KnowledgeEntry {
-    use agenticjira::domain::{KnowledgeMutationRequest, KnowledgeUserActor};
+) -> agentpane::domain::KnowledgeEntry {
+    use agentpane::domain::{KnowledgeMutationRequest, KnowledgeUserActor};
     let actor = KnowledgeUserActor {
         user_id: "fixture-human".into(),
     };
@@ -70054,10 +70035,10 @@ fn approved_task_knowledge(
 
 fn task_knowledge_selection(
     fixture: &Fixture,
-    entry: &agenticjira::domain::KnowledgeEntry,
-) -> agenticjira::domain::KnowledgeSelection {
+    entry: &agentpane::domain::KnowledgeEntry,
+) -> agentpane::domain::KnowledgeSelection {
     let revision = entry.approved_revision_id.as_ref().unwrap();
-    agenticjira::domain::KnowledgeSelection {
+    agentpane::domain::KnowledgeSelection {
         entry_id: entry.id.clone(),
         revision_id: revision.clone(),
         expected_entry_version: entry.version,
@@ -70074,10 +70055,10 @@ fn task_knowledge_request(
     fixture: &Fixture,
     project: &str,
     task: &str,
-    selection: Vec<agenticjira::domain::KnowledgeSelection>,
+    selection: Vec<agentpane::domain::KnowledgeSelection>,
     continuation: Option<(&str, &str, &str)>,
-) -> agenticjira::domain::KnowledgePreviewRequest {
-    use agenticjira::domain::{KnowledgeConsumer, KnowledgePreviewRequest};
+) -> agentpane::domain::KnowledgePreviewRequest {
+    use agentpane::domain::{KnowledgeConsumer, KnowledgePreviewRequest};
     let (title, description, criteria, version): (String, String, String, i64) = fixture
         .connection()
         .query_row(
@@ -70095,7 +70076,7 @@ fn task_knowledge_request(
             parent_binding_id: continuation.map(|value| value.2.into()),
         },
         expected_consumer_version: version,
-        user_text: agenticjira::store::json_hash(
+        user_text: agentpane::store::json_hash(
             &serde_json::json!({"title":title,"description":description,
             "acceptance_criteria":serde_json::from_str::<serde_json::Value>(&criteria).unwrap()}),
         )
@@ -70106,7 +70087,7 @@ fn task_knowledge_request(
 
 fn confirm_task_knowledge(
     fixture: &Fixture,
-    request: agenticjira::domain::KnowledgePreviewRequest,
+    request: agentpane::domain::KnowledgePreviewRequest,
 ) -> OperationResult {
     let preview = fixture.store.knowledge_preview(&request).unwrap();
     workflow::execute(
@@ -70120,15 +70101,15 @@ fn confirm_task_knowledge(
     .unwrap()
 }
 
-fn archive_task_knowledge(fixture: &Fixture, entry: &agenticjira::domain::KnowledgeEntry) {
-    fixture.store.knowledge_mutate(&agenticjira::domain::KnowledgeUserActor { user_id: "fixture-human".into() },
+fn archive_task_knowledge(fixture: &Fixture, entry: &agentpane::domain::KnowledgeEntry) {
+    fixture.store.knowledge_mutate(&agentpane::domain::KnowledgeUserActor { user_id: "fixture-human".into() },
         &serde_json::from_value(serde_json::json!({"operation_id":uuid::Uuid::new_v4().to_string(),"project_id":entry.project_id,
             "mutation":{"kind":"archive","entry_id":entry.id,"expected_version":entry.version}})).unwrap()).unwrap();
 }
 
 #[test]
 fn repository_knowledge_uses_committed_bytes_and_rejects_unsafe_sources_atomically() {
-    use agenticjira::domain::{KnowledgeMutationRequest, KnowledgeUserActor};
+    use agentpane::domain::{KnowledgeMutationRequest, KnowledgeUserActor};
     use sha2::{Digest, Sha256};
     let fixture = Fixture::new("knowledge-committed-source");
     let repository = fixture.repository("repo");
@@ -70146,7 +70127,7 @@ fn repository_knowledge_uses_committed_bytes_and_rejects_unsafe_sources_atomical
             "source link",
         ],
     );
-    let commit = agenticjira::workspace::inspect(&repository).unwrap().head;
+    let commit = agentpane::workspace::inspect(&repository).unwrap().head;
     let project = add_project(&fixture, repository.clone(), "knowledge-source");
     std::fs::write(
         repository.join("fixture.txt"),
@@ -70340,7 +70321,7 @@ fn task_knowledge_confirmation_survives_ready_and_run_next_with_exact_replay() {
         "SELECT manifest_json FROM knowledge_manifests WHERE attempt_id='{}'",
         plan.attempt_id
     ));
-    let manifest: agenticjira::domain::KnowledgeManifest = serde_json::from_str(&raw).unwrap();
+    let manifest: agentpane::domain::KnowledgeManifest = serde_json::from_str(&raw).unwrap();
     assert_eq!(manifest.preview.block, preview.block);
     assert_eq!(manifest.preview.effective_digest, preview.effective_digest);
     assert_eq!(
@@ -70363,7 +70344,7 @@ fn task_knowledge_confirmation_survives_ready_and_run_next_with_exact_replay() {
 fn freeze_fixture_task_knowledge(
     fixture: &Fixture,
     plan: &DispatchPlan,
-    selection: Vec<agenticjira::domain::KnowledgeSelection>,
+    selection: Vec<agentpane::domain::KnowledgeSelection>,
 ) -> String {
     let request = task_knowledge_request(fixture, &plan.project_id, &plan.task_id, selection, None);
     let preview = fixture.store.knowledge_preview(&request).unwrap();
@@ -70371,16 +70352,16 @@ fn freeze_fixture_task_knowledge(
     let tx = connection
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .unwrap();
-    let manifest = agenticjira::knowledge::prepare_knowledge_manifest_in(
+    let manifest = agentpane::knowledge::prepare_knowledge_manifest_in(
         &tx,
         &request,
         &preview.fingerprint,
-        agenticjira::domain::KnowledgeManifestBinding::TaskAttempt {
+        agentpane::domain::KnowledgeManifestBinding::TaskAttempt {
             attempt_id: plan.attempt_id.clone(),
         },
     )
     .unwrap();
-    agenticjira::knowledge::insert_knowledge_manifest_in(&tx, &manifest).unwrap();
+    agentpane::knowledge::insert_knowledge_manifest_in(&tx, &manifest).unwrap();
     tx.commit().unwrap();
     serde_json::to_string(&manifest).unwrap()
 }
@@ -70500,7 +70481,7 @@ fn trip_plan_carry_distinguishes_material_knowledge_change_from_freshness_reackn
             fixture
                 .store
                 .knowledge_revalidate(
-                    &agenticjira::domain::KnowledgeUserActor {
+                    &agentpane::domain::KnowledgeUserActor {
                         user_id: "fixture-human".into(),
                     },
                     &plan.project_id,
@@ -70625,12 +70606,12 @@ fn quiescent_manager_stop_is_idle_and_allows_later_control_and_claim() {
     let hold =
         "SELECT json_array(state,payload_json,updated_at) FROM controls WHERE id='manager-hold'";
     let before: String = fixture.scalar(hold);
-    let waiting = agenticjira::coordinator::tick(&app).unwrap();
+    let waiting = agentpane::coordinator::tick(&app).unwrap();
     assert_ne!(waiting["action"], "manager_stop_quiescent", "{waiting}");
     fixture.assert_scalar(hold, before.clone());
 
     let steady_revision: i64 = fixture.scalar("SELECT revision FROM state_revision");
-    let waiting = agenticjira::coordinator::tick(&app).unwrap();
+    let waiting = agentpane::coordinator::tick(&app).unwrap();
     assert_ne!(waiting["action"], "manager_stop_quiescent", "{waiting}");
     fixture.assert_scalar("SELECT revision FROM state_revision", steady_revision);
     fixture.assert_scalar(hold, before.clone());
@@ -70639,13 +70620,13 @@ fn quiescent_manager_stop_is_idle_and_allows_later_control_and_claim() {
         "INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
          VALUES('later-control','a','pause_after_role','requested',1,'{}','2026-01-02','2026-01-02');",
     );
-    let paused = agenticjira::coordinator::tick(&app).unwrap();
+    let paused = agentpane::coordinator::tick(&app).unwrap();
     assert_eq!(paused["action"], "paused", "{paused}");
     assert_eq!(paused["control_id"], "later-control");
 
     let project = add_project(&fixture, fixture.repository("later-repo"), "later-project");
     let task = create_task(&fixture, &project, "later-task", 1);
-    let claimed = agenticjira::coordinator::tick(&app).unwrap();
+    let claimed = agentpane::coordinator::tick(&app).unwrap();
     assert_eq!(claimed["action"], "workspace_created", "{claimed}");
     assert_eq!(claimed["task_id"], task);
     fixture.assert_scalar(hold, before);
@@ -70677,7 +70658,7 @@ fn malformed_manager_stop_payloads_fail_without_blocking_later_controls() {
         "non-utf8",
         "unpaired-surrogate",
     ] {
-        let failed = agenticjira::coordinator::tick(&app).unwrap();
+        let failed = agentpane::coordinator::tick(&app).unwrap();
         assert_eq!(failed["action"], "manager_control_failed", "{failed}");
         assert_eq!(failed["control_id"], id);
         let (state, payload): (String, String) = fixture
@@ -70697,7 +70678,7 @@ fn malformed_manager_stop_payloads_fail_without_blocking_later_controls() {
             "Submit a fresh manager control with the current task version."
         );
     }
-    let paused = agenticjira::coordinator::tick(&app).unwrap();
+    let paused = agentpane::coordinator::tick(&app).unwrap();
     assert_eq!(paused["action"], "paused", "{paused}");
     assert_eq!(paused["control_id"], "later-control");
 }
@@ -70727,14 +70708,14 @@ fn later_control_failure_dispositions_the_selected_control_only() {
     let passive =
         "SELECT json_array(state,payload_json,updated_at) FROM controls WHERE id='passive'";
     let before: String = fixture.scalar(passive);
-    let waiting = agenticjira::coordinator::tick(&app).unwrap();
+    let waiting = agentpane::coordinator::tick(&app).unwrap();
     assert_eq!(waiting["action"], "draining_control", "{waiting}");
     assert_eq!(waiting["control_id"], "passive");
     fixture.execute_batch(
         "INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
          VALUES('broken','a','unknown-control','requested',1,'{}','2026-01-02','2026-01-02');",
     );
-    let rejected = agenticjira::coordinator::tick(&app).unwrap();
+    let rejected = agentpane::coordinator::tick(&app).unwrap();
     assert_eq!(rejected["action"], "control_rejected", "{rejected}");
     assert_eq!(rejected["control_id"], "broken");
     fixture.assert_scalar(
@@ -70780,7 +70761,7 @@ fn waiting_switch_does_not_block_a_later_quiescent_switch() {
         std::env::current_exe().unwrap(),
     )
     .unwrap();
-    let advanced = agenticjira::coordinator::tick(&app).unwrap();
+    let advanced = agentpane::coordinator::tick(&app).unwrap();
     assert_eq!(advanced["action"], "switch_old_quiescent", "{advanced}");
     assert_eq!(advanced["result"]["intent_id"], "later-switch");
     fixture.assert_scalar(
@@ -71040,7 +71021,7 @@ fn dispatched_switch_releases_its_coordinator_failure_hold() {
         std::env::current_exe().unwrap(),
     )
     .unwrap();
-    let released = agenticjira::coordinator::tick(&app).unwrap();
+    let released = agentpane::coordinator::tick(&app).unwrap();
     assert_eq!(
         released["action"], "coordinator_failure_released",
         "{released}"
@@ -71051,7 +71032,7 @@ fn dispatched_switch_releases_its_coordinator_failure_hold() {
         "SELECT state FROM switch_intents WHERE id='settled-switch'",
         "dispatched".to_owned(),
     );
-    let next_tick = agenticjira::coordinator::tick(&app).unwrap();
+    let next_tick = agentpane::coordinator::tick(&app).unwrap();
     assert_ne!(
         next_tick["action"], "coordinator_failure_released",
         "{next_tick}"
@@ -71096,10 +71077,10 @@ fn waiting_manager_stop_does_not_block_a_later_manager_control() {
         std::env::current_exe().unwrap(),
     )
     .unwrap();
-    let settled = agenticjira::coordinator::tick(&app).unwrap();
+    let settled = agentpane::coordinator::tick(&app).unwrap();
     assert_eq!(settled["action"], "manager_stop_quiescent", "{settled}");
     assert_eq!(settled["control_id"], "later-stop");
-    let waiting = agenticjira::coordinator::tick(&app).unwrap();
+    let waiting = agentpane::coordinator::tick(&app).unwrap();
     assert_eq!(
         waiting["action"], "manager_stop_waiting_for_quiescence",
         "{waiting}"
@@ -71222,7 +71203,7 @@ fn draining_pause_defers_only_its_own_ready_switch() {
         .release_unconsumed_launch_permits(Some(&reserved.permit_id), "test pause")
         .unwrap();
     let app = synthetic_coordinator(&fixture);
-    let advanced = agenticjira::coordinator::tick(&app).unwrap();
+    let advanced = agentpane::coordinator::tick(&app).unwrap();
     assert_eq!(advanced["action"], "switch_dispatched", "{advanced}");
     assert_eq!(advanced["intent_id"], "unrelated-switch");
     fixture.assert_scalar(
@@ -71265,7 +71246,7 @@ fn unreadable_switch_handoffs_are_isolated_to_dispatch() {
     );
     let app = synthetic_coordinator(&fixture);
     for id in ["good-switch", "unused-handoff"] {
-        let advanced = agenticjira::coordinator::tick(&app).unwrap();
+        let advanced = agentpane::coordinator::tick(&app).unwrap();
         assert_eq!(advanced["action"], "switch_old_quiescent", "{advanced}");
         assert_eq!(advanced["result"]["intent_id"], id);
         assert_eq!(
@@ -71277,7 +71258,7 @@ fn unreadable_switch_handoffs_are_isolated_to_dispatch() {
         );
     }
     for id in ["blob-handoff", "invalid-text-handoff"] {
-        let rejected = agenticjira::coordinator::tick(&app).unwrap();
+        let rejected = agentpane::coordinator::tick(&app).unwrap();
         assert_eq!(rejected["action"], "switch_rejected", "{rejected}");
         assert_eq!(rejected["intent_id"], id);
         assert!(rejected["reason"]
@@ -71313,7 +71294,7 @@ fn stale_control_failure_preserves_a_winning_quiescence_update() {
          END;",
     );
     let app = synthetic_coordinator(&fixture);
-    let tick = agenticjira::coordinator::tick(&app).unwrap();
+    let tick = agentpane::coordinator::tick(&app).unwrap();
     assert_ne!(tick["action"], "control_rejected", "{tick}");
     fixture.assert_scalar(
         "SELECT json_array(state,json_extract(payload_json,'$.recovered_quiescent'),
@@ -71419,7 +71400,7 @@ fn graceful_stop_recovery_requeues_cancel_with_malformed_payload() {
         assert!(payload["next_action"].is_string(), "{case}");
 
         let app = synthetic_coordinator(&fixture);
-        let tick = agenticjira::coordinator::tick(&app).unwrap();
+        let tick = agentpane::coordinator::tick(&app).unwrap();
         assert_eq!(tick["action"], "cancel", "{case}: {tick}");
         assert_eq!(tick["control_id"], "cancel-control", "{case}");
         fixture.assert_scalar(
@@ -71466,7 +71447,7 @@ fn stale_continue_restart_refusal_preserves_graceful_stop_timeout() {
         FROM controls c JOIN attempts a ON a.id=c.attempt_id JOIN tasks t ON t.id=a.task_id
         WHERE c.id='continue-control'";
     let mut timeout_snapshot = None;
-    let refused = agenticjira::coordinator::synthetic_continue_restart_refusal_for_tests(
+    let refused = agentpane::coordinator::synthetic_continue_restart_refusal_for_tests(
         &app,
         "continue-control",
         || {
@@ -71708,7 +71689,7 @@ fn waiting_manager_stop_preserves_its_queued_restart_while_another_attempt_resum
     let prompt = "Queued restart fixture";
     let invocation_input = serde_json::json!({
         "prompt":prompt,
-        "prompt_hash":agenticjira::store::json_hash(&prompt).unwrap(),
+        "prompt_hash":agentpane::store::json_hash(&prompt).unwrap(),
         "review_request_id":null,
         "workflow_version":workflow_resources::WORKFLOW_VERSION,
         "workflow_hash":workflow_resources::workflow_hash(),

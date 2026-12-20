@@ -486,7 +486,7 @@ pub(crate) async fn serve_locked(
     crate::database::recover_interrupted_restore_locked(&paths)?;
     crate::database::validate_live_database_family(&paths)?;
     let store = crate::database::open_service_locked(&paths, &lock)?;
-    let executable = std::env::current_exe().context("resolve Taskdeck service executable")?;
+    let executable = std::env::current_exe().context("resolve AgentPane service executable")?;
     let app = Application::new(paths.clone(), store, executable)?;
     let restore_held = crate::database::hold_active(&app.store)?;
     let retired_cmux_presentations = app
@@ -575,7 +575,7 @@ pub(crate) async fn serve_locked(
     let interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
-    println!("Taskdeck {}", crate::VERSION);
+    println!("AgentPane {}", crate::VERSION);
     println!("Instance: {} (boot {})", record.instance_id, record.boot_id);
     println!("Data: {}", paths.root.display());
     println!("Logs: {}", paths.logs.display());
@@ -713,7 +713,7 @@ pub(crate) async fn serve_locked(
         }
     });
 
-    println!("Taskdeck ready. Open Taskdeck.app or use llmrelay status.");
+    println!("AgentPane ready. Open AgentPane.app or use agentpane status.");
     let signal_shutdown = shutdown_tx.clone();
     let signal_app = app.clone();
     let shutdown_owner = tokio::spawn(async move {
@@ -877,7 +877,7 @@ impl ModelCatalogQuery {
 }
 
 fn read_role_preparations(app: &Application, task_id: &str) -> Result<Vec<serde_json::Value>> {
-    let executable = std::env::current_exe().context("resolve current LLMRelay executable")?;
+    let executable = std::env::current_exe().context("resolve current AgentPane executable")?;
     crate::workflow::role_preparations(
         &app.store,
         task_id,
@@ -949,7 +949,7 @@ fn command_features(features: &[String], command: &HumanCommand) -> Result<bool,
         return Err((
             StatusCode::CONFLICT,
             Json(serde_json::json!({
-                "error":"Update Taskdeck to stop this scheduled occurrence."
+                "error":"Update AgentPane to stop this scheduled occurrence."
             })),
         )
             .into_response());
@@ -964,7 +964,7 @@ fn command_features(features: &[String], command: &HumanCommand) -> Result<bool,
         return Err((
             StatusCode::CONFLICT,
             Json(serde_json::json!({
-                "error":"Update Taskdeck to review and authorize scheduled execution."
+                "error":"Update AgentPane to review and authorize scheduled execution."
             })),
         )
             .into_response());
@@ -981,7 +981,7 @@ fn command_features(features: &[String], command: &HumanCommand) -> Result<bool,
         return Err((
             StatusCode::CONFLICT,
             Json(serde_json::json!({
-                "error":"Update Taskdeck to prepare task knowledge.",
+                "error":"Update AgentPane to prepare task knowledge.",
                 "operation_id":command.operation_id(),
                 "outcome_unknown":false
             })),
@@ -995,7 +995,7 @@ fn command_features(features: &[String], command: &HumanCommand) -> Result<bool,
     {
         return Err((
             StatusCode::CONFLICT,
-            Json(serde_json::json!({"error":"Update Taskdeck to use Single agent recipes."})),
+            Json(serde_json::json!({"error":"Update AgentPane to use Single agent recipes."})),
         )
             .into_response());
     }
@@ -1010,7 +1010,7 @@ fn command_features(features: &[String], command: &HumanCommand) -> Result<bool,
     {
         return Err((
             StatusCode::CONFLICT,
-            Json(serde_json::json!({"error":"Update Taskdeck to add comments."})),
+            Json(serde_json::json!({"error":"Update AgentPane to add comments."})),
         )
             .into_response());
     }
@@ -1050,7 +1050,7 @@ fn require_knowledge_feature(features: &[String]) -> Result<(), Response> {
         return Err((
             StatusCode::CONFLICT,
             Json(serde_json::json!({
-                "error":"Update Taskdeck to use project knowledge.",
+                "error":"Update AgentPane to use project knowledge.",
                 "outcome_unknown":false
             })),
         )
@@ -1869,7 +1869,7 @@ fn checked_operation_error_response(
 
 fn append_startup_event(paths: &InstancePaths, record: &InstanceRecord) -> Result<()> {
     use std::io::Write;
-    let path = paths.logs.join("agenticjira.jsonl");
+    let path = paths.logs.join("agentpane.jsonl");
     let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
     let event = serde_json::json!({
         "schema": 1, "timestamp": chrono::Utc::now().to_rfc3339(), "severity": "info",
@@ -2083,11 +2083,11 @@ pub(crate) mod web_operation_tests {
         assert!(crate::database::backup(&app.paths, Some(&destination))
             .unwrap_err()
             .to_string()
-            .contains("another LLMRelay instance"));
+            .contains("another AgentPane instance"));
         assert!(crate::database::restore(&app.paths, &destination)
             .unwrap_err()
             .to_string()
-            .contains("another LLMRelay instance"));
+            .contains("another AgentPane instance"));
         let finish_app = app.clone();
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let finish = tokio::spawn(async move {
@@ -2166,7 +2166,7 @@ pub(crate) mod web_operation_tests {
     #[tokio::test]
     async fn serve_rejects_backup_overlap_before_creating_instance_or_opening_database() {
         let root =
-            std::env::temp_dir().join(format!("llmrelay-startup-backup-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("agentpane-startup-backup-{}", uuid::Uuid::new_v4()));
         let paths = InstancePaths::resolve(Some(root)).unwrap();
         let options = BackupOptions {
             every_hours: Some(1),
@@ -2273,7 +2273,7 @@ pub(crate) mod web_operation_tests {
         AttachmentBinding,
     ) {
         let root = std::env::temp_dir().join(format!(
-            "agenticjira-server-cmux-boundary-{}",
+            "agentpane-server-cmux-boundary-{}",
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&root).unwrap();
@@ -4698,7 +4698,7 @@ updated: 2026-01-01T00:00:00Z
             params![project], |row| row.get(0),
         ).unwrap();
         std::fs::write(
-            std::path::Path::new(&workspace).join(".agents/trip-explorer/llmrelay-overlay.md"),
+            std::path::Path::new(&workspace).join(".agents/trip-explorer/agentpane-overlay.md"),
             b"drift",
         )
         .unwrap();

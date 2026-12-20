@@ -2,7 +2,7 @@ import Foundation
 
 // Even legacy direct writers need independently reviewed OS evidence. Only TRIP
 // can publish its own original-folder checks from the Mac app.
-let singleAgentWorkspaceIssue = "Choose Separate workspace for Single agent. Taskdeck can’t verify this agent’s access to the original folder on its own."
+let singleAgentWorkspaceIssue = "Choose Separate workspace for Single agent. AgentPane can’t verify this agent’s access to the original folder on its own."
 
 @MainActor
 func nextWriterPreparation(_ scope: PreparationScope, model: DesktopModel) async throws -> PreparationStep {

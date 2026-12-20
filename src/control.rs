@@ -268,7 +268,7 @@ pub enum ControlRequest {
         source: std::path::PathBuf,
         expected_source_hash: String,
     },
-    /// Used only by `llmrelay history`: resolves a current history view to
+    /// Used only by `agentpane history`: resolves a current history view to
     /// its generated export. It never attaches, resumes or acquires input.
     HistoryExport {
         view_id: String,
@@ -568,7 +568,7 @@ fn decode_workspace_response(line: &[u8]) -> Result<ControlResponse> {
         serde_json::from_slice(line).context("decode workspace response")?;
     // Earlier native_companion_v1 services reject unknown request kinds and close the socket.
     if !response.ok && response.error.as_deref() == Some("malformed control request") {
-        bail!("This service does not support the native workspace. Stop the old service when idle, then choose Update service in Taskdeck.")
+        bail!("This service does not support the native workspace. Stop the old service when idle, then choose Update service in AgentPane.")
     }
     Ok(response)
 }
@@ -2455,7 +2455,7 @@ mod tests {
 
     fn control_test_application() -> (std::path::PathBuf, Application, AttachmentBinding) {
         let root =
-            std::env::temp_dir().join(format!("agenticjira-control-g14-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("agentpane-control-g14-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let paths = InstancePaths::resolve(Some(root.clone())).unwrap();
         paths.create().unwrap();

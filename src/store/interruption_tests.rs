@@ -7,7 +7,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 #[test]
 fn idle_disconnect_holds_through_eof_and_settles_only_at_exact_quiescence() {
     use std::os::unix::process::CommandExt;
-    let root = std::env::temp_dir().join(format!("llmrelay-disconnect-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("agentpane-disconnect-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let store = Store::open(&root.join("state.sqlite3")).unwrap();
     let mut child = std::process::Command::new("/bin/sleep")
@@ -154,8 +154,10 @@ fn idle_disconnect_holds_through_eof_and_settles_only_at_exact_quiescence() {
 #[test]
 fn recorded_message_sources_require_complete_identity_and_confirmed_delivery() -> Result<()> {
     use crate::providers::codex_app_server::ConversationSourceSelection as Selection;
-    let root =
-        std::env::temp_dir().join(format!("llmrelay-message-sources-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!(
+        "agentpane-message-sources-{}",
+        uuid::Uuid::new_v4()
+    ));
     std::fs::create_dir_all(&root)?;
     let store = Store::open(&root.join("state.sqlite3"))?;
     store.lock()?.execute_batch(
@@ -369,7 +371,8 @@ fn recorded_message_sources_require_complete_identity_and_confirmed_delivery() -
 
 #[test]
 fn resumed_historical_usage_is_ignored_only_for_validated_history() {
-    let root = std::env::temp_dir().join(format!("llmrelay-resume-usage-{}", uuid::Uuid::new_v4()));
+    let root =
+        std::env::temp_dir().join(format!("agentpane-resume-usage-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let store = Store::open(&root.join("state.sqlite3")).unwrap();
     store.lock().unwrap().execute_batch(
@@ -487,13 +490,13 @@ fn resumed_historical_usage_is_ignored_only_for_validated_history() {
 
 #[test]
 fn committed_role_report_replays_receipt_without_duplicate_result_or_audit() {
-    let root = std::env::temp_dir().join(format!("llmrelay-report-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("agentpane-report-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let database = root.join("state.sqlite3");
     let store = Store::open(&database).unwrap();
     store.lock().unwrap().execute_batch(
             "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
-               VALUES('p','p','/tmp/llmrelay-report-fixture','report-fixture','base','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+               VALUES('p','p','/tmp/agentpane-report-fixture','report-fixture','base','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
              INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
                VALUES('t','p','t','in_progress','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
              INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
@@ -578,14 +581,14 @@ fn committed_role_report_replays_receipt_without_duplicate_result_or_audit() {
 #[test]
 fn single_agent_stop_receipt_never_reaches_a_newer_turn() {
     let root = std::env::temp_dir().join(format!(
-        "llmrelay-single-agent-stop-{}",
+        "agentpane-single-agent-stop-{}",
         uuid::Uuid::new_v4()
     ));
     std::fs::create_dir_all(&root).unwrap();
     let store = Store::open(&root.join("state.sqlite3")).unwrap();
     store.lock().unwrap().execute_batch(r#"
             INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
-              VALUES('p','p','/tmp/llmrelay-single-agent-stop','single-agent-stop','base','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+              VALUES('p','p','/tmp/agentpane-single-agent-stop','single-agent-stop','base','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
             INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
               VALUES('t','p','t','in_progress','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
             INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
@@ -1619,7 +1622,7 @@ fn schema_31_service_fixture(store: &Store) {
         .unwrap();
     store.lock().unwrap().execute_batch(
             "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
-               VALUES('p','p','/tmp/llmrelay-service-upgrade-fixture','service-upgrade-fixture','base','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+               VALUES('p','p','/tmp/agentpane-service-upgrade-fixture','service-upgrade-fixture','base','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
              INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
                VALUES('t','p','t','in_progress','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
              INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
@@ -1653,7 +1656,8 @@ const SERVICE_FIXTURE_HISTORY: &str = "SELECT (SELECT group_concat(id||':'||life
          ||'|'||(SELECT revision FROM state_revision WHERE singleton=1)";
 
 fn restorepoint_paths() -> InstancePaths {
-    let root = std::env::temp_dir().join(format!("llmrelay-restorepoint-{}", uuid::Uuid::new_v4()));
+    let root =
+        std::env::temp_dir().join(format!("agentpane-restorepoint-{}", uuid::Uuid::new_v4()));
     let paths = InstancePaths::resolve(Some(root)).unwrap();
     paths.create().unwrap();
     paths
@@ -2168,7 +2172,7 @@ fn restorepoint_new_current_and_unlocked_maintenance_do_not_gain_upgrade_authori
     assert!(database::backup(&paths, None)
         .unwrap_err()
         .to_string()
-        .contains("another LLMRelay instance owns"));
+        .contains("another AgentPane instance owns"));
     let other = restorepoint_paths();
     assert!(database::open_service_locked(&other, &lock).is_err());
     assert!(!other.database.exists());
@@ -2797,8 +2801,10 @@ fn schema_36_upgrade_preserves_migration_receipts_without_revision_triggers() {
 
 #[test]
 fn service_start_upgrades_supported_prior_schemas_and_preserves_receipts() {
-    let root =
-        std::env::temp_dir().join(format!("llmrelay-service-upgrade-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!(
+        "agentpane-service-upgrade-{}",
+        uuid::Uuid::new_v4()
+    ));
     std::fs::create_dir_all(&root).unwrap();
     let database = root.join("state.sqlite3");
     let store = Store::open(&database).unwrap();
@@ -3003,7 +3009,7 @@ fn service_start_upgrades_supported_prior_schemas_and_preserves_receipts() {
 fn trusted_checkout_migration_keeps_legacy_worktrees_and_rejects_unknown_modes() {
     use crate::domain::{TaskWorkflowSelectionInput, WorkspaceMode};
     let root = std::env::temp_dir().join(format!(
-        "llmrelay-trusted-checkout-migration-{}",
+        "agentpane-trusted-checkout-migration-{}",
         uuid::Uuid::new_v4()
     ));
     std::fs::create_dir_all(&root).unwrap();
@@ -3011,7 +3017,7 @@ fn trusted_checkout_migration_keeps_legacy_worktrees_and_rejects_unknown_modes()
     let store = Store::open(&database).unwrap();
     store.lock().unwrap().execute_batch(
             "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
-               VALUES('p','p','/tmp/llmrelay-trusted-checkout-fixture','trusted-checkout-fixture','base','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+               VALUES('p','p','/tmp/agentpane-trusted-checkout-fixture','trusted-checkout-fixture','base','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
              INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
                VALUES('t','p','t','in_progress','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');"
         ).unwrap();
@@ -3721,7 +3727,7 @@ const SCHEMA_38_SESSION_ROWS: &str = "SELECT group_concat(
 /// A schema-38 database whose sessions have referencing hook, lease and
 /// process rows; every value is set so the rebuild cannot drop one.
 fn schema_38_session_fixture(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-    let root = std::env::temp_dir().join(format!("llmrelay-{name}-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("agentpane-{name}-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let database = root.join("state.sqlite3");
     drop(Store::open(&database).unwrap());
@@ -3729,7 +3735,7 @@ fn schema_38_session_fixture(name: &str) -> (std::path::PathBuf, std::path::Path
             .unwrap()
             .execute_batch(&format!(
                 "{} INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
-                   VALUES('p','p','/tmp/llmrelay-039-fixture','llmrelay-039-fixture','base','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+                   VALUES('p','p','/tmp/agentpane-039-fixture','agentpane-039-fixture','base','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
                  INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
                    VALUES('t','p','t','in_progress','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
                  INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
@@ -3928,7 +3934,7 @@ fn multi_workflow_migration_failure_rolls_back_and_restores_foreign_keys() {
 #[test]
 fn provider_validation_sessions_share_capacity_but_never_touch_workflow_records() {
     let root = std::env::temp_dir().join(format!(
-        "llmrelay-validation-owner-{}",
+        "agentpane-validation-owner-{}",
         uuid::Uuid::new_v4()
     ));
     std::fs::create_dir_all(&root).unwrap();
@@ -3960,7 +3966,7 @@ fn provider_validation_sessions_share_capacity_but_never_touch_workflow_records(
             provider: crate::domain::Provider::Codex,
             executable_version: "1.0",
             launch_json: "{\"kind\":\"provider_validation\"}",
-            scope_root: "/tmp/llmrelay-validation-scope",
+            scope_root: "/tmp/agentpane-validation-scope",
             nonce_hash: "nonce",
         })
     };
@@ -4084,7 +4090,7 @@ fn provider_validation_sessions_share_capacity_but_never_touch_workflow_records(
 #[test]
 fn setup_first_turn_stop_binds_its_stop_and_accepts_only_a_terminal_suffix() {
     const TRUSTED: &str = "managed_process_group_untrusted_payload";
-    let root = std::env::temp_dir().join(format!("llmrelay-setup-stop-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("agentpane-setup-stop-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let store = Store::open(&root.join("state.sqlite3")).unwrap();
     store.lock().unwrap().execute_batch(
@@ -4224,7 +4230,7 @@ fn setup_first_turn_stop_binds_its_stop_and_accepts_only_a_terminal_suffix() {
 
 #[test]
 fn desktop_revision_reflects_only_committed_projected_changes() {
-    let root = std::env::temp_dir().join(format!("llmrelay-state-wake-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("agentpane-state-wake-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let database = root.join("state.sqlite3");
     let store = Store::open(&database).unwrap();

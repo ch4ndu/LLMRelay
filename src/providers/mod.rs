@@ -60,7 +60,7 @@ impl PreparedLaunch {
                 || self
                     .environment
                     .iter()
-                    .filter(|(k, _)| k == "LLMRELAY_AGY_PROMPT")
+                    .filter(|(k, _)| k == "AGENTPANE_AGY_PROMPT")
                     .map(|(_, v)| v.as_str())
                     .collect::<Vec<_>>()
                     != [prompt]
@@ -84,7 +84,7 @@ impl PreparedLaunch {
         let mut sockets = self
             .environment
             .iter()
-            .filter(|(key, _)| key == "AGENTICJIRA_ROLE_SOCKET");
+            .filter(|(key, _)| key == "AGENTPANE_ROLE_SOCKET");
         let (_, socket) = sockets
             .next()
             .context("prepared role launch has no role socket")?;
@@ -523,9 +523,9 @@ pub struct HookAssets {
 }
 
 pub fn install_hook_assets(paths: &InstancePaths, executable: &Path) -> Result<HookAssets> {
-    let runner = paths.hooks.join("agenticjira-hook");
+    let runner = paths.hooks.join("agentpane-hook");
     let runner_body = format!(
-        "#!/bin/sh\nexec {} hook --provider \"${{AGENTICJIRA_PROVIDER:?missing AGENTICJIRA_PROVIDER}}\" \"$@\"\n",
+        "#!/bin/sh\nexec {} hook --provider \"${{AGENTPANE_PROVIDER:?missing AGENTPANE_PROVIDER}}\" \"$@\"\n",
         shell_quote(&executable.to_string_lossy())
     );
     atomic_write_mode(&runner, runner_body.as_bytes(), Some(0o555))?;
@@ -903,7 +903,7 @@ fn single_agent_read_scope(request: &SingleAgentLaunchRequest<'_>) -> Result<Sin
         }
         let executable = request.executable_path.canonicalize()?;
         if executable.starts_with(&root) {
-            bail!("Install LLMRelay outside the writable Main checkout before verifying or launching it")
+            bail!("Install AgentPane outside the writable Main checkout before verifying or launching it")
         }
         let denied_roots: Vec<PathBuf> = serde_json::from_value(scope["protected_roots"].clone())?;
         let executable_read = if denied_roots
@@ -912,7 +912,7 @@ fn single_agent_read_scope(request: &SingleAgentLaunchRequest<'_>) -> Result<Sin
         {
             let metadata = executable.metadata()?;
             if !metadata.is_file() || metadata.mode() & 0o222 != 0 || metadata.mode() & 0o111 == 0 {
-                bail!("Install an immutable LLMRelay executable outside protected data before verifying this checkout")
+                bail!("Install an immutable AgentPane executable outside protected data before verifying this checkout")
             }
             Some(executable)
         } else {
@@ -1029,7 +1029,7 @@ pub(crate) fn checkout_launch_scope(
         .canonical_path
         .starts_with(&repository.root)
     {
-        bail!("Install LLMRelay outside the writable Main checkout before verifying or launching task roles")
+        bail!("Install AgentPane outside the writable Main checkout before verifying or launching task roles")
     }
     if policy["checkout_identity"] != crate::workspace::checkout_identity(&repository)? {
         bail!("The borrowed checkout changed physical identity or lacks its starting identity; recover preparation before verifying permissions")
@@ -1289,7 +1289,7 @@ fn functional_main_request(
                 .file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| {
-                    name.starts_with(".llmrelay-main-")
+                    name.starts_with(".agentpane-main-")
                         && name
                             .bytes()
                             .all(|byte| byte.is_ascii_alphanumeric() || b".-".contains(&byte))
@@ -1446,7 +1446,7 @@ pub(crate) fn main_readonly_command_policy(
             .len()
             != 3
         || paths.iter().any(|path| {
-            !path.starts_with(".llmrelay-main-")
+            !path.starts_with(".agentpane-main-")
                 || path.contains('/')
                 || !path
                     .bytes()
@@ -1781,7 +1781,7 @@ pub(crate) fn prepare_role_launch_with_policies(
             role_executable.as_path() == denied.as_path() || role_executable.starts_with(denied)
         }) {
             bail!(
-                "launch preflight refused this setup launch before contacting the provider: the LLMRelay executable {} is inside the denied target path {}. Setup read isolation requires the executable to be installed outside the target repository and Git common directory",
+                "launch preflight refused this setup launch before contacting the provider: the AgentPane executable {} is inside the denied target path {}. Setup read isolation requires the executable to be installed outside the target repository and Git common directory",
                 role_executable.display(),
                 denied.display()
             )
@@ -1820,17 +1820,17 @@ pub(crate) fn prepare_role_launch_with_policies(
             }
             let environment = vec![
                 (
-                    "AGENTICJIRA_ROLE_SOCKET".to_owned(),
+                    "AGENTPANE_ROLE_SOCKET".to_owned(),
                     role_socket.to_string_lossy().into_owned(),
                 ),
-                ("AGENTICJIRA_ROLE_TOKEN".into(), role_token.to_owned()),
-                ("LLMRELAY_AGY_MODEL".into(), model.to_owned()),
-                ("LLMRELAY_AGY_EFFORT".into(), effort.to_owned()),
+                ("AGENTPANE_ROLE_TOKEN".into(), role_token.to_owned()),
+                ("AGENTPANE_AGY_MODEL".into(), model.to_owned()),
+                ("AGENTPANE_AGY_EFFORT".into(), effort.to_owned()),
                 (
-                    "LLMRELAY_AGY_DENIALS".into(),
+                    "AGENTPANE_AGY_DENIALS".into(),
                     serde_json::to_string(read_denials)?,
                 ),
-                ("LLMRELAY_AGY_PROMPT".into(), prompt.to_owned()),
+                ("AGENTPANE_AGY_PROMPT".into(), prompt.to_owned()),
             ];
             let argv = agy::interactive_arguments(
                 binding.profile_version(),
@@ -2164,13 +2164,13 @@ fn normalize_text(value: &str, config: &LaunchConfig) -> String {
             .and_then(|roots| roots.last())
             .and_then(|root| root.as_str())
         {
-            let runner = Path::new(root).join("hooks/v1/agenticjira-hook");
+            let runner = Path::new(root).join("hooks/v1/agentpane-hook");
             let quoted = shell_quote(&runner.to_string_lossy());
             let escaped = serde_json::Value::String(quoted).to_string();
-            normalized = normalized.replace(&escaped[1..escaped.len() - 1], "'<agenticjira-hook>'");
+            normalized = normalized.replace(&escaped[1..escaped.len() - 1], "'<agentpane-hook>'");
         }
     } else {
-        normalize_path_ending(&mut normalized, "/agenticjira-hook", "<agenticjira-hook>");
+        normalize_path_ending(&mut normalized, "/agentpane-hook", "<agentpane-hook>");
     }
     for (suffix, replacement) in [
         (
@@ -2476,7 +2476,7 @@ mod tests {
     #[test]
     fn main_checkout_observation_request_uses_connect_for_protected_sockets() {
         let root = PathBuf::from("/tmp").join(format!(
-            "llmrelay-main-observations-{}",
+            "agentpane-main-observations-{}",
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir(&root).unwrap();
@@ -2515,7 +2515,7 @@ mod tests {
 
     #[test]
     fn prepared_role_request_binding_preserves_exact_prompt_and_rejects_argument_drift() {
-        let helper = PathBuf::from("/fixture/llmrelay");
+        let helper = PathBuf::from("/fixture/agentpane");
         let socket = "/fixture/role.sock";
         let instructions = role_channel_instructions(RoleKind::Manager, &helper, Path::new(socket));
         for role in [
@@ -2557,7 +2557,7 @@ mod tests {
                 effort: "selected-effort".into(),
                 cwd: PathBuf::from("/fixture/checkout"),
                 argv: arguments.clone(),
-                environment_keys: vec!["AGENTICJIRA_ROLE_SOCKET".into()],
+                environment_keys: vec!["AGENTPANE_ROLE_SOCKET".into()],
                 permission_policy: "fixture".into(),
                 security_policy: json!({}),
                 hook_revision: "fixture".into(),
@@ -2568,7 +2568,7 @@ mod tests {
                 config,
                 executable: PathBuf::from("/fixture/provider"),
                 arguments,
-                environment: vec![("AGENTICJIRA_ROLE_SOCKET".into(), socket.into())],
+                environment: vec![("AGENTPANE_ROLE_SOCKET".into(), socket.into())],
                 supervision_executable: helper.clone(),
             };
             launch.config.security_policy =
@@ -2636,7 +2636,7 @@ mod tests {
         );
 
         let pid_file =
-            std::env::temp_dir().join(format!("llmrelay-inspection-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("agentpane-inspection-{}", uuid::Uuid::new_v4()));
         let started = std::time::Instant::now();
         let error = bounded_inspection(
             Command::new("/bin/sh")

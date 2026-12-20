@@ -1,10 +1,10 @@
-# Taskdeck milestones
+# AgentPane milestones
 
 ## Task preparation from the board
 
 The [first-task flow](PROJECT_SETUP.md#choose-your-setup-path) starts from
 **New task**. Each task selects its workflow, agent or saved team and working
-folder. Taskdeck coordinates the approved checks from that task. Recover
+folder. AgentPane coordinates the approved checks from that task. Recover
 an interrupted check in **Project settings → Repository & defaults**.
 **Providers** shows local status, usage and verification history.
 
@@ -45,7 +45,7 @@ The [startup check](BUILDING.md#requirements-and-verification) runs during
 macOS release verification. It covers a clean install, an immediate restart
 after temporary socket removal, service replacement, a failed launch, retry
 and uninstall. It checks the running workspace and database identity. See
-[service recovery](OPERATIONS.md#background-service-and-menu-bar) for upgrade
+[service recovery](OPERATIONS.md#background-service-and-menu-bar) for setup
 and troubleshooting steps. A real logout and login remains a manual check.
 
 ## Native change review in a separate window

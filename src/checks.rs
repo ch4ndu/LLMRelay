@@ -3327,7 +3327,7 @@ mod tests {
 
     fn temp_root(name: &str) -> (PathBuf, Cleanup) {
         let root =
-            std::env::temp_dir().join(format!("agenticjira-check-{name}-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("agentpane-check-{name}-{}", uuid::Uuid::new_v4()));
         (root.clone(), Cleanup(root))
     }
 

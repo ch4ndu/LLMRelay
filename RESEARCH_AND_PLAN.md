@@ -1,14 +1,15 @@
-# Taskdeck architecture and product history
+# AgentPane architecture and product history
 
 ## Start with the current user guide
 
-Taskdeck is a native SwiftUI and AppKit macOS app. A local Rust service owns
+AgentPane is a native SwiftUI and AppKit macOS app. A local Rust service owns
 the queue, provider sessions and SQLite state. The app connects over private
-sockets. Existing scripts and packages still use the `llmrelay` executable.
+sockets. The app and scripts use the `agentpane` executable. This beta starts
+with a new instance in `~/Library/Application Support/AgentPane/Instances/Default`.
 
 Open a Git project, then choose **New task** on the board. Each task selects
 **Single agent** or **TRIP** and its own workspace. A saved team supplies
-reusable choices. Taskdeck bundles TRIP Explorer 0.15.3 from source commit
+reusable choices. AgentPane bundles TRIP Explorer 0.15.3 from source commit
 `01f1435`. Registering a project opens the board without a setup wizard.
 The app runs independently of any project or global TRIP skill.
 

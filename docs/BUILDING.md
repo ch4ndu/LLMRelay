@@ -1,8 +1,8 @@
-# Building Taskdeck
+# Building AgentPane
 
 [Back to README](../README.md)
 
-These instructions are for contributors and anyone building a local package. To use an already-built package, follow [the README](../README.md#start-taskdeck). The Mac package includes the local service. Run the commands below from the repository root unless a command changes directory.
+These instructions are for contributors and anyone building a local package. To use an already-built package, follow [the README](../README.md#start-agentpane). The Mac package includes the local service. Run the commands below from the repository root unless a command changes directory.
 
 ## Requirements and verification
 
@@ -20,7 +20,7 @@ for the chosen provider, role and workspace. See [Workflows](WORKFLOWS.md).
 
 For a fix, start with the failing test and the related behavior. For example,
 to check the original-folder queue, use `cargo test --locked --test contracts
-taskdeck_original_queue_`. Confirm that the intended tests actually ran.
+original_queue_`. Confirm that the intended tests actually ran.
 
 Use `./scripts/verify.sh --quick` for a broader development check. It covers
 project import, team selection, queue order, review and permissions, provider
@@ -38,7 +38,7 @@ cargo fetch --locked
 ./scripts/verify.sh
 ```
 
-Without arguments, the verification script checks formatting, compiles locked Rust dependencies and runs the Rust suites. On macOS it also builds the optimized executables, runs a terminal screen replay and compiles the Swift sources under `macos/` for macOS 12 or later. Bundle verification checks the foreground app metadata, executable identities and bundled CLI, then records source, build configuration and artifact hashes in `.local/native-menu/verification.json`.
+Without arguments, the verification script checks formatting, compiles locked Rust dependencies and runs the Rust suites. On macOS it also builds the optimized `agentpane` executable, runs a terminal screen replay and compiles the Swift sources under `macos/` for macOS 12 or later. Bundle verification checks the foreground app metadata, executable identities and bundled CLI, then records source, build configuration and artifact hashes in `.local/native-menu/verification.json`.
 
 The macOS verification step requires a logged-in desktop session with access
 to launchd. Before writing the receipt it runs `python3 scripts/check-macos-startup.py`
@@ -47,7 +47,7 @@ with the release service. It registers a temporary service for a unique
 simulates temporary folder cleanup and a failed launch, and uninstalls the
 test service. It leaves the default instance and start at login unchanged.
 On failure, the script reports the retained test path and instance-specific
-commands. To check a packaged copy, pass the path to its `Contents/MacOS/llmrelay`.
+commands. To check a packaged copy, pass the path to `AgentPane.app/Contents/Helpers/agentpane`.
 
 The app bundles the six icon palettes in `macos/Icons/`. Flare is the default
 in `macos/Info.plist`. The bundle check compares each packaged icon with its
@@ -56,7 +56,7 @@ palette, export the standalone ICNS from Icon Composer with
 `xcrun actool --standalone-icon-behavior all` to include all ten sizes.
 Check the file icon in Finder on macOS 26 for an extra frame around the tile.
 
-The service communicates through private local sockets. Building Taskdeck requires no JavaScript toolchain or web assets.
+The service communicates through private local sockets. Building AgentPane requires no JavaScript toolchain or web assets.
 
 Reuse a successful verification to create the local ZIP.
 
@@ -74,11 +74,19 @@ The archive is
 written beneath `.local/dist`; an older distribution without a matching ownership
 record is retained and must be moved aside explicitly before packaging.
 The publisher builds and hashes a replacement ZIP before replacing the previous one. If publication is interrupted, rerun the same command. It checks the staged files, published files, and ownership receipt before finishing the interrupted publication. If any have been edited, it stops and preserves them for inspection.
-Packaging does not install, sign, notarize, publish, or upload it. See
+The ZIP command does not install, sign, notarize, publish, or upload the app. See
 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) before distributing a package
 outside this machine.
 
-Open `.local/dist/Taskdeck-0.1.0-macos/Taskdeck.app` from Finder or extract the matching ZIP. The included `bin/llmrelay` and legacy `bin/agenticjira` names preserve existing scripts. The app uses its own bundled CLI.
+Open `.local/dist/AgentPane-0.1.0-macos/AgentPane.app` from Finder or extract the matching ZIP. The first beta starts with a new data folder. See [data and command-line tools](../README.md#data-and-command-line-tools).
+
+### Local disk image
+
+After full verification, run `./scripts/package.sh --verified-dmg` to create
+`.local/dist/AgentPane-<version>-macOS-<architecture>.dmg`. It uses the same
+receipt as the ZIP. It ad hoc signs a separate copy for local testing, adds an
+Applications shortcut and verifies the image. Move any existing image with the
+same name aside first. The image has no Developer ID signature or notarization.
 
 ## Check a Codex candidate locally
 
@@ -110,7 +118,7 @@ For a new structured writer, set `QUALIFICATION_VERSION` in
 released versions and both runtime packs unchanged. Prepare the host in its own output directory.
 
 ```sh
-cargo build --locked --release --bin llmrelay --features codex-qualification \
+cargo build --locked --release --bin agentpane --features codex-qualification \
   --target-dir .local/codex-qualification
 ```
 
@@ -119,7 +127,7 @@ The writer fixture requires an exact
 CLI version such as `codex-cli 0.178.0` and the corresponding executable on
 its private PATH. Its provisional contract cannot activate a project. The
 separate Explorer fixture accepts the full version in
-`LLMRELAY_CODEX_TRIP_PAIR_VERSION`. Both live fixtures use model quota.
+`AGENTPANE_CODEX_TRIP_PAIR_VERSION`. Both live fixtures use model quota.
 
 When promoting a reviewed release, add its exact version to
 `STRUCTURED_VERSIONS`, clear `QUALIFICATION_VERSION` and add separate selectors for the workflows with
@@ -182,16 +190,17 @@ native interface evidence remain separate from these storage checks.
 
 ## Package contents
 
-The package includes `bin/llmrelay`, the compatibility executable `bin/agenticjira`,
-`Taskdeck.app` with its matching bundled CLI, and documentation under
-`share/llmrelay/`. The `docs/` subdirectory keeps the same relative layout as this
+Both the ZIP and disk image include `AgentPane.app` with bundle identifier
+`com.agentpane.menu`. The app runs `AgentPane.app/Contents/Helpers/agentpane`.
+The ZIP also provides the same CLI as `bin/agentpane` and documentation under
+`share/agentpane/`. The `docs/` subdirectory keeps the same relative layout as this
 source tree so the README links work after extraction. Packaging also includes
 the research plan and third-party notices. Native compilation and static bundle
 checks do not establish installed launchd behavior, login startup, notification
 delivery or cmux endpoint access; those require separate runtime acceptance.
 Local packaging does not grant release or publication authority.
 
-Taskdeck compiles provider profiles and public verification keys from
+AgentPane compiles provider profiles and public verification keys from
 `resources/provider-compatibility/`. New launch behavior or a key change
 requires a rebuild. A [signed compatibility update](PROVIDER_COMPATIBILITY.md)
 can enable a reviewed CLI build for a feature the app already understands.
@@ -199,7 +208,7 @@ Fixture checks alone cannot qualify a native provider profile.
 
 ## Matched local clients
 
-Build and distribute the native app with its matching CLI. The service negotiates protocol features on the private socket. After updating, stop the old service when idle and use **Update service**. See [local protocol recovery](OPERATIONS.md#local-client-protocol-compatibility).
+Build and distribute the native app with its matching CLI. The service negotiates protocol features on the private socket. For a version mismatch, check that the app and service came from the same build. See [local protocol recovery](OPERATIONS.md#local-client-protocol-compatibility).
 
 ## Claude writer diagnostic
 
@@ -265,16 +274,16 @@ Neither command enables a profile or queues an app task.
 
 The conversation adapter has separate exact release bindings for `codex-cli 0.167.0` and `codex-cli 0.170.0`. The 0.170.0 release admits `gpt-6.1-sol` at medium effort on macOS under the experimental `qualified_split_evidence_v1` contract. Both versions require current project admission. Host tests do not establish native permission enforcement.
 
-The ignored `providers::native_qualification::app_server_conversation` case reuses the existing disposable fixture. Run it only with explicit task authorization, a selected supported model/effort, compatible existing authentication, a source-matched Taskdeck executable and a fresh absolute disposable directory. Build the production executable and precompile the library test with `cargo test --locked --lib --no-run --message-format=json` before starting the timed run. Resolve the exact library-test executable from Cargo artifact output:
+The ignored `providers::native_qualification::app_server_conversation` case reuses the existing disposable fixture. Run it only with explicit task authorization, a selected supported model/effort, compatible existing authentication, a source-matched AgentPane executable and a fresh absolute disposable directory. Build the production executable and precompile the library test with `cargo test --locked --lib --no-run --message-format=json` before starting the timed run. Resolve the exact library-test executable from Cargo artifact output:
 
 ```sh
-LLMRELAY_NATIVE_QUALIFICATION_DIR=<new-absolute-directory> \
-LLMRELAY_NATIVE_QUALIFICATION_EXECUTABLE=<source-matched-absolute-executable> \
-LLMRELAY_NATIVE_QUALIFICATION_PROVIDER=codex \
-LLMRELAY_NATIVE_QUALIFICATION_MODEL=<selected-model> \
-LLMRELAY_NATIVE_QUALIFICATION_EFFORT=<selected-effort> \
-LLMRELAY_NATIVE_QUALIFICATION_EXACT_VERSION='<exact unqualified candidate version>' \
-LLMRELAY_NATIVE_QUALIFICATION_HELPER_PYTHON=<canonical-absolute-python3> \
+AGENTPANE_NATIVE_QUALIFICATION_DIR=<new-absolute-directory> \
+AGENTPANE_NATIVE_QUALIFICATION_EXECUTABLE=<source-matched-absolute-executable> \
+AGENTPANE_NATIVE_QUALIFICATION_PROVIDER=codex \
+AGENTPANE_NATIVE_QUALIFICATION_MODEL=<selected-model> \
+AGENTPANE_NATIVE_QUALIFICATION_EFFORT=<selected-effort> \
+AGENTPANE_NATIVE_QUALIFICATION_EXACT_VERSION='<exact unqualified candidate version>' \
+AGENTPANE_NATIVE_QUALIFICATION_HELPER_PYTHON=<canonical-absolute-python3> \
 <precompiled-library-test> providers::native_qualification::app_server_conversation --ignored --exact --nocapture --test-threads=1
 ```
 

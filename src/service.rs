@@ -139,7 +139,7 @@ impl Drop for LifecycleLock {
 pub(crate) fn owner_identity() -> Result<(PathBuf, String, u32)> {
     let uid = unsafe { libc::geteuid() };
     if uid == 0 {
-        bail!("Run LLMRelay as the signed-in user, not root")
+        bail!("Run AgentPane as the signed-in user, not root")
     }
     let mut buffer = vec![0_u8; 16 * 1024];
     let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
@@ -200,9 +200,9 @@ impl Layout {
     }
     fn in_home(paths: &InstancePaths, home: PathBuf, uid: u32) -> Self {
         let key = paths.root_key();
-        let base = home.join("Library/Application Support/LLMRelay/Services");
+        let base = home.join("Library/Application Support/AgentPane/Services");
         let directory = base.join(&key);
-        let label = format!("com.llmrelay.service.{key}");
+        let label = format!("com.agentpane.service.{key}");
         Self {
             paths: paths.clone(),
             uid,
@@ -251,7 +251,7 @@ impl Layout {
         self.directory.join(generation)
     }
     fn executable(&self, manifest: &Manifest) -> PathBuf {
-        self.generation_dir(&manifest.generation).join("llmrelay")
+        self.generation_dir(&manifest.generation).join("agentpane")
     }
     fn start_plist(&self, manifest: &Manifest) -> PathBuf {
         self.generation_dir(&manifest.generation)
@@ -846,7 +846,7 @@ fn stopped_workspace(home: &Path, paths: &InstancePaths, create: bool) -> Result
     };
 
     // Share DesktopJournal's advisory lock with every running copy of the app.
-    let journals = home.join("Library/Application Support/LLMRelayMenu");
+    let journals = home.join("Library/Application Support/AgentPane/Menu");
     let journal = journals.join(paths.root_key());
     create_owned_directories(home, &journal)?;
     verify_metadata(&fs::symlink_metadata(journals)?, true, true)?;
@@ -903,7 +903,7 @@ fn switch_workspace_in(
     confirm: Option<&str>,
 ) -> Result<serde_json::Value> {
     let instances = crate::config::instances_directory(home);
-    let original = crate::config::original_root(home)?;
+    let original = instances.join("Default");
     let name = destination
         .file_name()
         .and_then(|s| s.to_str())
@@ -919,7 +919,7 @@ fn switch_workspace_in(
         || current.root == target.root
         || current.root != crate::config::default_root(home)?
     {
-        bail!("The default workspace changed. Reopen LLMRelay and review it again.")
+        bail!("The default workspace changed. Reopen AgentPane and review it again.")
     }
     create_owned_directories(home, &instances)?;
     let from = stopped_workspace(home, current, false)?;
@@ -947,9 +947,6 @@ fn switch_workspace_in(
         }
         let _created_owner = create.then(|| InstanceLock::acquire(&target)).transpose()?;
         if destination == original {
-            if destination != crate::config::original_root(home)? {
-                bail!("The original workspace changed.")
-            }
             remove_if_present(&selection)?;
         } else {
             crate::config::atomic_write_mode(&selection, name.as_bytes(), Some(0o600))?;
@@ -1749,91 +1746,84 @@ mod tests {
 
     #[test]
     fn workspace_switch_keeps_both_journals_and_returns_to_the_original() -> Result<()> {
-        for legacy in [false, true] {
-            let home = std::env::temp_dir().join(format!("relay-switch-{}", uuid::Uuid::new_v4()));
-            fs::create_dir(&home)?;
-            let home = fs::canonicalize(home)?;
-            let instances = crate::config::instances_directory(&home);
-            let original = if legacy {
-                home.join("Library/Application Support/AgenticJira")
-            } else {
-                instances.join("Default")
-            };
-            create_owned_directories(&home, &original)?;
-            let paths = InstancePaths::resolve(Some(original.clone()))?;
-            let journal = |p: &InstancePaths| {
-                home.join("Library/Application Support/LLMRelayMenu")
-                    .join(p.root_key())
-            };
-            let old = journal(&paths);
-            create_owned_directories(&home, &old)?;
-            let write =
-                |p: &Path, data: &[u8]| crate::config::atomic_write_mode(p, data, Some(0o600));
-            write(&old.join("pending.json"), b"request A")?;
-            write(&old.join("forms.json"), b"draft A")?;
-            write(&original.join("sentinel"), b"original")?;
-            let next = instances.join(uuid::Uuid::new_v4().to_string());
-            let choose =
-                |token: Option<&str>| switch_workspace_in(&home, &paths, &next, true, token);
-            let preview = choose(None)?;
-            assert_eq!(preview["pending"], true);
-            assert_eq!(preview["selected"], false);
-            assert!(!next.exists());
-            let token = preview["confirmation"].as_str().unwrap();
-            write(&old.join("forms.json"), b"draft B")?;
-            assert!(choose(Some(token)).is_err());
-            write(&old.join("forms.json"), b"draft A")?;
-            fs::hard_link(old.join("pending.json"), old.join("duplicate"))?;
-            assert!(choose(Some(token)).is_err());
-            fs::remove_file(old.join("duplicate"))?;
-            write(&old.join("pending.json"), b"request B")?;
-            assert!(choose(Some(token)).is_err());
-            write(&old.join("pending.json"), b"request A")?;
-            let concurrent = InstanceLock::acquire(&paths)?;
-            assert!(choose(Some(token)).is_err());
-            drop(concurrent);
-            let journal_lock = File::open(old.join("requests.lock"))?;
-            journal_lock.try_lock_exclusive()?;
-            assert!(choose(Some(token)).is_err());
-            drop(journal_lock);
-            assert_eq!(crate::config::default_root(&home)?, original);
-            let committed = choose(Some(token))?;
-            assert_eq!(committed["selected"], true);
-            assert_eq!(crate::config::default_root(&home)?, next);
-            assert!(choose(Some(token)).is_err());
-            let fresh = InstancePaths::resolve(Some(next.clone()))?;
-            assert!(!fresh.database.exists());
-            assert!(!journal(&fresh).join("pending.json").exists());
-            write(&journal(&fresh).join("pending.json"), b"request C")?;
-            let back =
-                |token: Option<&str>| switch_workspace_in(&home, &fresh, &original, false, token);
-            let preview = back(None)?;
-            assert_eq!(preview["destination_pending"], true);
-            let token = preview["confirmation"].as_str().unwrap();
-            write(&old.join("pending.json"), b"request D")?;
-            assert!(back(Some(token)).is_err());
-            write(&old.join("pending.json"), b"request A")?;
-            back(Some(token))?;
-            assert_eq!(crate::config::default_root(&home)?, original);
-            assert_eq!(fs::read(original.join("sentinel"))?, b"original");
-            assert_eq!(fs::read(old.join("pending.json"))?, b"request A");
-            assert_eq!(fs::read(old.join("forms.json"))?, b"draft A");
-            assert_eq!(
-                fs::read(journal(&fresh).join("pending.json"))?,
-                b"request C"
-            );
-            assert_eq!(
-                switch_workspace_in(&home, &paths, &next, false, None)?["destination_pending"],
-                true
-            );
-            fs::remove_dir_all(home)?;
-        }
+        let home = std::env::temp_dir().join(format!("agentpane-switch-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&home)?;
+        let home = fs::canonicalize(home)?;
+        let instances = crate::config::instances_directory(&home);
+        let original = home.join("Library/Application Support/AgentPane/Instances/Default");
+        assert_eq!(crate::config::default_root(&home)?, original);
+        create_owned_directories(&home, &original)?;
+        let paths = InstancePaths::resolve(Some(original.clone()))?;
+        let journal = |p: &InstancePaths| {
+            home.join("Library/Application Support/AgentPane/Menu")
+                .join(p.root_key())
+        };
+        let old = journal(&paths);
+        create_owned_directories(&home, &old)?;
+        let write = |p: &Path, data: &[u8]| crate::config::atomic_write_mode(p, data, Some(0o600));
+        write(&old.join("pending.json"), b"request A")?;
+        write(&old.join("forms.json"), b"draft A")?;
+        write(&original.join("sentinel"), b"original")?;
+        let next = instances.join(uuid::Uuid::new_v4().to_string());
+        let choose = |token: Option<&str>| switch_workspace_in(&home, &paths, &next, true, token);
+        let preview = choose(None)?;
+        assert_eq!(preview["pending"], true);
+        assert_eq!(preview["selected"], false);
+        assert!(!next.exists());
+        let token = preview["confirmation"].as_str().unwrap();
+        write(&old.join("forms.json"), b"draft B")?;
+        assert!(choose(Some(token)).is_err());
+        write(&old.join("forms.json"), b"draft A")?;
+        fs::hard_link(old.join("pending.json"), old.join("duplicate"))?;
+        assert!(choose(Some(token)).is_err());
+        fs::remove_file(old.join("duplicate"))?;
+        write(&old.join("pending.json"), b"request B")?;
+        assert!(choose(Some(token)).is_err());
+        write(&old.join("pending.json"), b"request A")?;
+        let concurrent = InstanceLock::acquire(&paths)?;
+        assert!(choose(Some(token)).is_err());
+        drop(concurrent);
+        let journal_lock = File::open(old.join("requests.lock"))?;
+        journal_lock.try_lock_exclusive()?;
+        assert!(choose(Some(token)).is_err());
+        drop(journal_lock);
+        assert_eq!(crate::config::default_root(&home)?, original);
+        let committed = choose(Some(token))?;
+        assert_eq!(committed["selected"], true);
+        assert_eq!(crate::config::default_root(&home)?, next);
+        assert!(choose(Some(token)).is_err());
+        let fresh = InstancePaths::resolve(Some(next.clone()))?;
+        assert!(!fresh.database.exists());
+        assert!(!journal(&fresh).join("pending.json").exists());
+        write(&journal(&fresh).join("pending.json"), b"request C")?;
+        let back =
+            |token: Option<&str>| switch_workspace_in(&home, &fresh, &original, false, token);
+        let preview = back(None)?;
+        assert_eq!(preview["destination_pending"], true);
+        let token = preview["confirmation"].as_str().unwrap();
+        write(&old.join("pending.json"), b"request D")?;
+        assert!(back(Some(token)).is_err());
+        write(&old.join("pending.json"), b"request A")?;
+        back(Some(token))?;
+        assert_eq!(crate::config::default_root(&home)?, original);
+        assert_eq!(fs::read(original.join("sentinel"))?, b"original");
+        assert_eq!(fs::read(old.join("pending.json"))?, b"request A");
+        assert_eq!(fs::read(old.join("forms.json"))?, b"draft A");
+        assert_eq!(
+            fs::read(journal(&fresh).join("pending.json"))?,
+            b"request C"
+        );
+        assert_eq!(
+            switch_workspace_in(&home, &paths, &next, false, None)?["destination_pending"],
+            true
+        );
+        fs::remove_dir_all(home)?;
         Ok(())
     }
 
     #[test]
     fn workspace_switch_refuses_explicit_roots_and_unfinished_lifecycle_changes() -> Result<()> {
-        let home = std::env::temp_dir().join(format!("relay-switch-{}", uuid::Uuid::new_v4()));
+        let home = std::env::temp_dir().join(format!("agentpane-switch-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&home)?;
         let home = fs::canonicalize(home)?;
         let instances = crate::config::instances_directory(&home);
@@ -1870,11 +1860,7 @@ mod tests {
         std::os::unix::fs::symlink(&original, &next)?;
         assert!(switch_workspace_in(&home, &paths, &next, false, None).is_err());
         fs::remove_file(next)?;
-        crate::config::atomic_write_mode(
-            &instances.join("current"),
-            b"../AgenticJira",
-            Some(0o600),
-        )?;
+        crate::config::atomic_write_mode(&instances.join("current"), b"../outside", Some(0o600))?;
         assert!(crate::config::default_root(&home).is_err());
         fs::remove_dir_all(home)?;
         Ok(())
@@ -1882,7 +1868,7 @@ mod tests {
 
     #[tokio::test]
     async fn quit_waits_for_owner_release_without_creating_a_service() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("relay-quit-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("agentpane-quit-{}", uuid::Uuid::new_v4()));
         let paths = InstancePaths::resolve(Some(root))?;
         quit(&paths).await?;
         assert!(!paths.root.exists());
@@ -1905,7 +1891,7 @@ mod tests {
 
     #[test]
     fn service_lifecycle_intent_and_prior_boot_unknown_refuse_cleanup() {
-        let root = std::env::temp_dir().join(format!("llmrelay-service-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("agentpane-service-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         let paths = InstancePaths::resolve(Some(root.join("instance"))).unwrap();
@@ -1919,7 +1905,7 @@ mod tests {
             manifest: directory.join("current.json"),
             pending: directory.join("pending.json"),
             login: root.join("login.plist"),
-            label: "com.llmrelay.fixture".into(),
+            label: "com.agentpane.fixture".into(),
             directory,
         };
         let lifecycle = layout.lock().unwrap();

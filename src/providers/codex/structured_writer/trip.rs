@@ -121,7 +121,7 @@ impl Channel {
                     Phase::Recall => "Resumed reporting phase. Use the retained observations. Submit the required capability_observed result once using report. Do not repeat discovery or file operations.",
                     Phase::Fresh => "Fresh reporting phase. Call context once and report exactly once in this turn.",
                 };
-                return Ok(format!("{original}\n\nLLMRelay transport instructions override shell command examples. Use only the dynamic tools context, report and, for manager discovery only, setup_read. Never run the role CLI. The bridge verified model {MODEL} and {mode} sandbox, approval never. Use a report JSON string with operation_id, outcome, summary, evidence (array of strings) and metadata.validation_observation. {instruction}"));
+                return Ok(format!("{original}\n\nAgentPane transport instructions override shell command examples. Use only the dynamic tools context, report and, for manager discovery only, setup_read. Never run the role CLI. The bridge verified model {MODEL} and {mode} sandbox, approval never. Use a report JSON string with operation_id, outcome, summary, evidence (array of strings) and metadata.validation_observation. {instruction}"));
             }
             Self::Worker(RoleKind::Implementer) => {
                 return Ok(format!("{original}\n\nCall context_index first, use context_page with each cursor, then implement only the approved plan in this worktree. Use dynamic tools for all workflow actions. Submit report as a JSON string. Never invoke the role CLI, edit the source checkout, delegate or retry a refusal. Use request_reviewed_command for a command needing a one-time decision in the same sandbox."));
@@ -129,7 +129,7 @@ impl Channel {
             Self::Worker(role) => {
                 let instructions = "Read context_index first and follow the returned cursors with context_page. \
                     Submit report as one JSON string in the report argument. Use these dynamic tools \
-                    for LLMRelay operations even if an example shows the shell. Never invoke the role CLI. \
+                    for AgentPane operations even if an example shows the shell. Never invoke the role CLI. \
                     Inspect the worktree read-only. Do not edit files, delegate, request permissions or retry a refused operation.";
                 let boundary = if role == RoleKind::Manager {
                     " End your turn immediately after a successful report or code_review transition proposal. Do not poll or call another tool. The service advances after your turn ends."
@@ -155,7 +155,7 @@ impl Channel {
             cwd.to_str().context("Expected a UTF-8 workspace")?,
         );
         let finish = if phase == Phase::First {
-            "Retain the binding hash and challenge in this conversation. End the turn immediately without reporting. LLMRelay will resume you.".to_owned()
+            "Retain the binding hash and challenge in this conversation. End the turn immediately without reporting. AgentPane will resume you.".to_owned()
         } else {
             report
         };
@@ -265,7 +265,7 @@ pub(super) fn trip_policy(
     Ok((effective, policy))
 }
 
-const POLICY_HASH: &str = "LLMRELAY_CODEX_TRIP_POLICY_HASH";
+const POLICY_HASH: &str = "AGENTPANE_CODEX_TRIP_POLICY_HASH";
 
 pub(crate) struct RoleLaunch<'a> {
     pub release: StructuredRelease,
@@ -462,7 +462,7 @@ fn invocation(arguments: &[String]) -> Result<Invocation> {
     let (release, installed) =
         resolve_bridge_executable(fingerprint, Some((role, Path::new(root))))?;
     let socket =
-        PathBuf::from(std::env::var_os("AGENTICJIRA_ROLE_SOCKET").context("Missing role socket")?);
+        PathBuf::from(std::env::var_os("AGENTPANE_ROLE_SOCKET").context("Missing role socket")?);
     let cwd = std::env::current_dir()?;
     let resume = (!prior.is_empty()).then_some(prior.as_str());
     let target: Vec<PathBuf> = serde_json::from_str(targets)?;
@@ -507,7 +507,7 @@ fn invocation(arguments: &[String]) -> Result<Invocation> {
         channel,
         socket,
         cwd,
-        credential: std::env::var("AGENTICJIRA_ROLE_TOKEN")?,
+        credential: std::env::var("AGENTPANE_ROLE_TOKEN")?,
         thread: String::new(),
     };
     Ok(Invocation {

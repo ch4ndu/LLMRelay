@@ -154,7 +154,7 @@ pub struct InstanceLock {
 impl InstanceLock {
     pub fn acquire(paths: &InstancePaths) -> Result<Self> {
         Self::try_acquire(paths)?
-            .with_context(|| format!("another LLMRelay instance owns {}", paths.root.display()))
+            .with_context(|| format!("another AgentPane instance owns {}", paths.root.display()))
     }
 
     pub(crate) fn try_acquire(paths: &InstancePaths) -> Result<Option<Self>> {
@@ -371,7 +371,7 @@ pub(crate) fn open_service_locked(paths: &InstancePaths, lock: &InstanceLock) ->
         .with_context(|| format!("migration capacity after verified restore point {backup}"))?;
     Store::open_service(&paths.database).with_context(|| {
         format!(
-            "database upgrade from schema {version} failed; verified restore point: {backup}; offline recovery uses `llmrelay database --data-dir <instance> restore <backup>` with this point"
+            "database upgrade from schema {version} failed; verified restore point: {backup}; offline recovery uses `agentpane database --data-dir <instance> restore <backup>` with this point"
         )
     })
 }
@@ -447,7 +447,7 @@ pub(crate) fn backup_online(
 fn backup_source_instance(paths: &InstancePaths) -> Result<String> {
     let root = resolve_missing(&paths.root).context("resolve canonical instance root")?;
     let mut digest = Sha256::new();
-    digest.update(b"llmrelay-backup-source-instance-v1\0");
+    digest.update(b"agentpane-backup-source-instance-v1\0");
     digest.update(root.as_os_str().as_bytes());
     Ok(hex::encode(digest.finalize()))
 }
@@ -766,7 +766,7 @@ fn restore_result(journal: &RestoreJournal, verified: &serde_json::Value) -> ser
         "quarantine":journal.quarantine,
         "restore_hold":true,
         "automatic_resume":false,
-        "next_action":"reconcile displaced and restored external state, then run `llmrelay database release-hold` offline",
+        "next_action":"reconcile displaced and restored external state, then run `agentpane database release-hold` offline",
     })
 }
 
@@ -2865,7 +2865,7 @@ mod tests {
 
     #[test]
     fn scheduled_backup_options_refuse_invalid_startup_without_filesystem_effects() {
-        let root = std::env::temp_dir().join(format!("llmrelay-options-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("agentpane-options-{}", uuid::Uuid::new_v4()));
         let paths = InstancePaths::resolve(Some(root)).unwrap();
         assert!(BackupOptions::default().resolve(&paths).unwrap().is_none());
         for options in [
@@ -2909,7 +2909,7 @@ mod tests {
 
     #[test]
     fn online_backup_pins_committed_wal_without_serializing_live_writer_and_keeps_same_lock() {
-        let root = std::env::temp_dir().join(format!("llmrelay-online-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("agentpane-online-{}", uuid::Uuid::new_v4()));
         let paths = InstancePaths::resolve(Some(root)).unwrap();
         let destination = paths.root.with_extension("backups");
         paths.create().unwrap();
@@ -2947,11 +2947,11 @@ mod tests {
         assert!(backup(&paths, Some(&destination))
             .unwrap_err()
             .to_string()
-            .contains("another LLMRelay instance"));
+            .contains("another AgentPane instance"));
         assert!(restore(&paths, &destination)
             .unwrap_err()
             .to_string()
-            .contains("another LLMRelay instance"));
+            .contains("another AgentPane instance"));
         assert!(!destination.exists());
         release.wait();
         let result = worker.join().unwrap().unwrap();
@@ -2986,7 +2986,7 @@ mod tests {
     #[test]
     fn online_backup_failures_preserve_staging_and_report_observed_publication() {
         let root =
-            std::env::temp_dir().join(format!("llmrelay-online-failure-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("agentpane-online-failure-{}", uuid::Uuid::new_v4()));
         let paths = InstancePaths::resolve(Some(root)).unwrap();
         let destination = paths.root.with_extension("backups");
         paths.create().unwrap();
@@ -3047,7 +3047,7 @@ mod tests {
     #[test]
     fn online_backup_cancel_between_batches_and_expired_deadline_never_publish() {
         let root =
-            std::env::temp_dir().join(format!("llmrelay-online-cancel-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("agentpane-online-cancel-{}", uuid::Uuid::new_v4()));
         let paths = InstancePaths::resolve(Some(root)).unwrap();
         let destination = paths.root.with_extension("backups");
         paths.create().unwrap();
@@ -3107,7 +3107,7 @@ mod tests {
         for deadline in [false, true] {
             for boundary in ["publication", "verification", "deletion"] {
                 let root = std::env::temp_dir()
-                    .join(format!("llmrelay-retention-stop-{}", uuid::Uuid::new_v4()));
+                    .join(format!("agentpane-retention-stop-{}", uuid::Uuid::new_v4()));
                 let paths = InstancePaths::resolve(Some(root)).unwrap();
                 let destination = paths.root.with_extension("backups");
                 paths.create().unwrap();
@@ -3186,7 +3186,7 @@ mod tests {
     #[test]
     fn online_backup_postpublication_cancel_keeps_same_lock_until_worker_completes() {
         let root = std::env::temp_dir().join(format!(
-            "llmrelay-published-worker-{}",
+            "agentpane-published-worker-{}",
             uuid::Uuid::new_v4()
         ));
         let paths = InstancePaths::resolve(Some(root)).unwrap();
@@ -3227,11 +3227,11 @@ mod tests {
         assert!(backup(&paths, Some(&destination))
             .unwrap_err()
             .to_string()
-            .contains("another LLMRelay instance"));
+            .contains("another AgentPane instance"));
         assert!(restore(&paths, &newest)
             .unwrap_err()
             .to_string()
-            .contains("another LLMRelay instance"));
+            .contains("another AgentPane instance"));
         release.wait();
         let result = worker.join().unwrap().unwrap();
         assert!(matches!(
@@ -3252,7 +3252,7 @@ mod tests {
     #[test]
     fn capacity_refusal_is_explicit() {
         let path =
-            std::env::temp_dir().join(format!("agenticjira-capacity-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("agentpane-capacity-{}", uuid::Uuid::new_v4()));
         create_private_directory(&path).unwrap();
         let error = require_capacity(&path, u64::MAX).unwrap_err().to_string();
         assert!(error.contains("insufficient capacity"));
@@ -3261,7 +3261,7 @@ mod tests {
 
     #[test]
     fn restorepoint_capacity_counts_committed_wal_growth_and_rejects_overflow() {
-        let root = std::env::temp_dir().join(format!("llmrelay-sizing-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("agentpane-sizing-{}", uuid::Uuid::new_v4()));
         let paths = InstancePaths::resolve(Some(root)).unwrap();
         paths.create().unwrap();
         let store = Store::open(&paths.database).unwrap();
@@ -3309,7 +3309,8 @@ mod tests {
 
     #[test]
     fn restorepoint_capacity_combines_shared_filesystems_and_separates_other_devices() {
-        let root = std::env::temp_dir().join(format!("llmrelay-capacity-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("agentpane-capacity-{}", uuid::Uuid::new_v4()));
         create_private_directory(&root).unwrap();
         let destination = root.join("missing-backups");
         TEST_AVAILABLE_CAPACITY.with(|values| *values.borrow_mut() = [79].into());
@@ -3346,7 +3347,7 @@ mod tests {
 
     #[test]
     fn interrupted_staged_backup_does_not_publish_or_replace_verified_backup() {
-        let root = std::env::temp_dir().join(format!("llmrelay-backup-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("agentpane-backup-{}", uuid::Uuid::new_v4()));
         let destination = root.with_extension("backups");
         let paths = InstancePaths::resolve(Some(root.clone())).unwrap();
         paths.create().unwrap();

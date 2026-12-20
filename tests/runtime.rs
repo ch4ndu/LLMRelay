@@ -1,4 +1,4 @@
-use agenticjira::{
+use agentpane::{
     auth,
     config::InstancePaths,
     control::{self, ControlRequest},
@@ -18,7 +18,7 @@ use base64::Engine;
 #[path = "support/provider_cli.rs"]
 mod provider_cli;
 
-fn synthetic_claude_contract() -> agenticjira::provider_compatibility::BundleSet {
+fn synthetic_claude_contract() -> agentpane::provider_compatibility::BundleSet {
     let codex = include_str!("../resources/provider-compatibility/codex.json");
     let mut claude: serde_json::Value = serde_json::from_str(include_str!(
         "../resources/provider-compatibility/claude.json"
@@ -38,7 +38,7 @@ fn synthetic_claude_contract() -> agenticjira::provider_compatibility::BundleSet
         contract["hook_revision"] = providers::CLAUDE_HOOK_REVISION.into();
     }
     claude["selectors"] = serde_json::json!([selector]);
-    agenticjira::provider_compatibility::BundleSet::synthetic_for_tests(codex, &claude.to_string())
+    agentpane::provider_compatibility::BundleSet::synthetic_for_tests(codex, &claude.to_string())
 }
 
 fn install_synthetic_codex_home(root: &std::path::Path) {
@@ -122,9 +122,9 @@ async fn idle_service_stop_cli_receives_success_before_host_exit() {
         (true, None, true),
     ] {
         let root =
-            std::env::temp_dir().join(format!("llmrelay-stop-reply-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("agentpane-stop-reply-{}", uuid::Uuid::new_v4()));
         let mut service = ChildGuard(
-            std::process::Command::new(env!("CARGO_BIN_EXE_llmrelay"))
+            std::process::Command::new(env!("CARGO_BIN_EXE_agentpane"))
                 .args(["serve", "--data-dir"])
                 .arg(&root)
                 .stdout(std::process::Stdio::piped())
@@ -135,7 +135,7 @@ async fn idle_service_stop_cli_receives_success_before_host_exit() {
         let stdout = service.0.stdout.take().unwrap();
         let startup = tokio::task::spawn_blocking(move || {
             for line in std::io::BufReader::new(stdout).lines() {
-                if line.unwrap().contains("Taskdeck ready.") {
+                if line.unwrap().contains("AgentPane ready.") {
                     return;
                 }
             }
@@ -163,7 +163,7 @@ async fn idle_service_stop_cli_receives_success_before_host_exit() {
                 "one signal must finish shutdown despite the held/failed normal tick"
             );
             assert_eq!(connection.query_row("SELECT COUNT(*) FROM audit_events WHERE event_code='restart.desired_running.captured'", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
-            drop(agenticjira::database::InstanceLock::acquire(&paths).unwrap());
+            drop(agentpane::database::InstanceLock::acquire(&paths).unwrap());
             drop((connection, service));
             let _ = std::fs::remove_dir_all(root);
             let _ = std::fs::remove_dir_all(paths.socket_dir);
@@ -172,7 +172,7 @@ async fn idle_service_stop_cli_receives_success_before_host_exit() {
         let idle = control::ControlConnection::connect(&paths.control_socket)
             .await
             .unwrap();
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_llmrelay"));
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_agentpane"));
         if desktop_quit {
             command
                 .args(["service", "--data-dir"])
@@ -210,7 +210,7 @@ async fn idle_service_stop_cli_receives_success_before_host_exit() {
         if desktop_quit {
             assert_eq!(reply["stopped"], true);
             assert_eq!(reply["instance_key"], paths.root_key());
-            drop(agenticjira::database::InstanceLock::acquire(&paths).unwrap());
+            drop(agentpane::database::InstanceLock::acquire(&paths).unwrap());
         } else if drain {
             assert_eq!(reply["draining"], true);
             assert_eq!(reply["active"], serde_json::json!([]));
@@ -232,7 +232,7 @@ async fn idle_service_stop_cli_receives_success_before_host_exit() {
 
 fn hook_cli(provider: &str, event: &str, input: &str) -> std::process::Output {
     use std::io::Write;
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_agenticjira"))
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_agentpane"))
         .args(["hook", "--provider", provider, "--event", event])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -249,11 +249,11 @@ fn hook_cli(provider: &str, event: &str, input: &str) -> std::process::Output {
 }
 
 async fn role(operation: RoleOperation) -> anyhow::Result<serde_json::Value> {
-    let socket = std::path::PathBuf::from(environment("AGENTICJIRA_ROLE_SOCKET"));
+    let socket = std::path::PathBuf::from(environment("AGENTPANE_ROLE_SOCKET"));
     let response = task_cli::request(
         &socket,
         &RoleRequest {
-            credential: environment("AGENTICJIRA_ROLE_TOKEN"),
+            credential: environment("AGENTPANE_ROLE_TOKEN"),
             operation,
         },
     )
@@ -264,7 +264,7 @@ async fn role(operation: RoleOperation) -> anyhow::Result<serde_json::Value> {
 async fn managed_grandchild() {
     let root_pgid: i32 = environment("AJ_T10_ROOT_PGID").parse().unwrap();
     assert_ne!(unsafe { libc::getpgrp() }, root_pgid);
-    let session = environment("AGENTICJIRA_SESSION_ID");
+    let session = environment("AGENTPANE_SESSION_ID");
     assert_eq!(
         role(RoleOperation::ContextRole).await.unwrap(),
         "plan_reviewer"
@@ -278,7 +278,7 @@ async fn managed_grandchild() {
     // The helper runs as a separate descendant of the attached provider process.
     use std::io::Write;
     use std::process::{Command, Stdio};
-    let mut helper = Command::new(env!("CARGO_BIN_EXE_llmrelay"))
+    let mut helper = Command::new(env!("CARGO_BIN_EXE_agentpane"))
         .args(["role", "mcp", "--for-role", "plan_reviewer"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -343,7 +343,7 @@ async fn managed_grandchild() {
     })
     .await
     .is_err());
-    std::env::set_var("AGENTICJIRA_ROLE_TOKEN", "stale-role-token");
+    std::env::set_var("AGENTPANE_ROLE_TOKEN", "stale-role-token");
     assert!(role(RoleOperation::ContextRole).await.is_err());
     assert!(role(RoleOperation::Context).await.is_err());
     assert!(control::request(
@@ -664,7 +664,7 @@ fn reserve_local_pty_role(
     config: &mut LaunchConfig,
 ) {
     config.compatibility = Some(
-        agenticjira::provider_compatibility::BundleSet::embedded()
+        agentpane::provider_compatibility::BundleSet::embedded()
             .resolve(config.provider, &config.executable_version, config.role)
             .unwrap(),
     );
@@ -813,13 +813,13 @@ async fn t10_pty_failure_cases(
                     codex_config.cwd.to_string_lossy().into_owned(),
                 ),
                 (
-                    "AGENTICJIRA_ROLE_SOCKET".into(),
+                    "AGENTPANE_ROLE_SOCKET".into(),
                     paths.role_socket.to_string_lossy().into_owned(),
                 ),
-                ("AGENTICJIRA_ROLE_TOKEN".into(), token.clone()),
-                ("AGENTICJIRA_SESSION_ID".into(), session.clone()),
+                ("AGENTPANE_ROLE_TOKEN".into(), token.clone()),
+                ("AGENTPANE_SESSION_ID".into(), session.clone()),
             ],
-            supervision_executable: std::path::PathBuf::from(env!("CARGO_BIN_EXE_agenticjira")),
+            supervision_executable: std::path::PathBuf::from(env!("CARGO_BIN_EXE_agentpane")),
         };
         assert_eq!(launch.executable, executable);
         cleanup.sessions.push(session.clone());
@@ -1066,7 +1066,7 @@ fn t10_manual_transcript_has_final(
     let mut cursor = (None, 0_u64);
     let mut suffix = Vec::new();
     loop {
-        let page = agenticjira::transcript::read_frames(
+        let page = agentpane::transcript::read_frames(
             transcripts,
             session,
             cursor.0.as_deref(),
@@ -1245,7 +1245,7 @@ async fn t10_manual_attachment_fixture(
 
 async fn service_requested_stop_crosses_settling_deadline() {
     let root = std::env::temp_dir().join(format!(
-        "agenticjira-settling-deadline-{}",
+        "agentpane-settling-deadline-{}",
         uuid::Uuid::new_v4()
     ));
     let project = root.join("project");
@@ -1307,7 +1307,7 @@ async fn service_requested_stop_crosses_settling_deadline() {
                 root.join("release").to_string_lossy().into_owned(),
             ),
         ],
-        supervision_executable: std::path::PathBuf::from(env!("CARGO_BIN_EXE_agenticjira")),
+        supervision_executable: std::path::PathBuf::from(env!("CARGO_BIN_EXE_agentpane")),
     };
     reserve_local_pty_role(&database, "s", "g", "epoch", None, &mut launch.config);
     let identity = supervisor
@@ -1375,7 +1375,7 @@ async fn service_requested_stop_crosses_settling_deadline() {
             true
         )
     );
-    let capacity = agenticjira::workflow::state(&store).unwrap().resources["capacity"].clone();
+    let capacity = agentpane::workflow::state(&store).unwrap().resources["capacity"].clone();
     assert_eq!(capacity["occupied_global"], 1);
     assert_eq!(capacity["occupied_by_provider"]["codex"], 1);
     assert_eq!(capacity["occupied_managers_by_provider"]["codex"], 1);
@@ -1468,7 +1468,7 @@ async fn service_requested_stop_allows_exact_descendant_to_settle() {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
     }
-    let root = std::env::temp_dir().join(format!("agenticjira-settling-{}", uuid::Uuid::new_v4()));
+    let root = std::env::temp_dir().join(format!("agentpane-settling-{}", uuid::Uuid::new_v4()));
     let project = root.join("project");
     std::fs::create_dir_all(&project).unwrap();
     let paths = InstancePaths::resolve(Some(root.join("instance"))).unwrap();
@@ -1528,7 +1528,7 @@ async fn service_requested_stop_allows_exact_descendant_to_settle() {
                 root.join("release").to_string_lossy().into_owned(),
             ),
         ],
-        supervision_executable: std::path::PathBuf::from(env!("CARGO_BIN_EXE_agenticjira")),
+        supervision_executable: std::path::PathBuf::from(env!("CARGO_BIN_EXE_agentpane")),
     };
     use std::io::{Read, Write};
     use std::os::unix::process::CommandExt;
@@ -1696,7 +1696,7 @@ exit 23
         Err(failure) => {
             assert!(matches!(
                 failure,
-                agenticjira::supervisor::SpawnFailure::DeliveryUnknown { .. }
+                agentpane::supervisor::SpawnFailure::DeliveryUnknown { .. }
             ));
             assert!(!failure.reason().contains("not rooted"), "{failure}");
             store
@@ -1722,7 +1722,7 @@ exit 23
                 .unwrap();
             assert_eq!(held, ("delivery_unknown".into(), true, 1));
             match failure {
-                agenticjira::supervisor::SpawnFailure::DeliveryUnknown {
+                agentpane::supervisor::SpawnFailure::DeliveryUnknown {
                     process_group_id, ..
                 } => process_group_id.expect("the local PTY wrapper must expose its process group"),
                 _ => unreachable!(),
@@ -1789,7 +1789,7 @@ exit 23
             process.process_group_id
         }
     };
-    let page = agenticjira::transcript::read_history_page(
+    let page = agentpane::transcript::read_history_page(
         &paths.transcripts,
         "startup-session",
         "00000000-0000-4000-8000-000000000004",
@@ -1907,7 +1907,7 @@ exit 23
     let exited = store.session_json("s").unwrap();
     assert_eq!(exited["status"], "exited");
     assert_eq!(exited["capture_state"], "complete");
-    let output = agenticjira::transcript::read_history_page(
+    let output = agentpane::transcript::read_history_page(
         &paths.transcripts,
         "s",
         "00000000-0000-4000-8000-000000000003",
@@ -2142,7 +2142,7 @@ async fn t10_role_auth_hook_and_human_boundary() {
 
     let manual_attachment = std::env::var("AJ_T10_MANUAL_ATTACH").as_deref() == Ok("1");
     let root = std::env::temp_dir().join(format!(
-        "agenticjira-t10{}-{}",
+        "agentpane-t10{}-{}",
         manual_attachment.then_some("-manual").unwrap_or_default(),
         uuid::Uuid::new_v4()
     ));
@@ -2175,7 +2175,7 @@ async fn t10_role_auth_hook_and_human_boundary() {
     let app = Application::new(
         paths.clone(),
         store.clone(),
-        env!("CARGO_BIN_EXE_llmrelay").into(),
+        env!("CARGO_BIN_EXE_agentpane").into(),
     )
     .unwrap();
     cleanup.supervisor = Some(app.supervisor.clone());
@@ -2303,12 +2303,12 @@ async fn t10_role_auth_hook_and_human_boundary() {
     );
     assert_eq!(
         codex_launch.config.capability_status,
-        agenticjira::domain::CapabilityStatus::Unverified
+        agentpane::domain::CapabilityStatus::Unverified
     );
     let codex_identity = providers::capability_identity(&codex_launch.config).unwrap();
     assert_eq!(
         codex_identity.capability_status,
-        Some(agenticjira::domain::CapabilityStatus::Unverified)
+        Some(agentpane::domain::CapabilityStatus::Unverified)
     );
     assert_eq!(
         codex_identity.security_policy["native_approval_ownership"],
@@ -2316,7 +2316,7 @@ async fn t10_role_auth_hook_and_human_boundary() {
             "revision":providers::codex::APPROVAL_OWNERSHIP_REVISION,
             "native_approvals":"honored",
             "new_native_requests":"existing_approval_inbox",
-            "revocation_scope":"agenticjira_rules_only",
+            "revocation_scope":"agentpane_rules_only",
         })
     );
     let codex_manager = providers::codex::prepare(
@@ -2349,7 +2349,7 @@ async fn t10_role_auth_hook_and_human_boundary() {
     );
     assert_eq!(
         codex_manager.config.capability_status,
-        agenticjira::domain::CapabilityStatus::Unverified
+        agentpane::domain::CapabilityStatus::Unverified
     );
     for event in [
         "SessionStart",
@@ -2511,11 +2511,11 @@ async fn t10_role_auth_hook_and_human_boundary() {
                 root.join("root-release").to_string_lossy().into_owned(),
             ),
             (
-                "AGENTICJIRA_ROLE_SOCKET".into(),
+                "AGENTPANE_ROLE_SOCKET".into(),
                 paths.role_socket.to_string_lossy().into_owned(),
             ),
-            ("AGENTICJIRA_ROLE_TOKEN".into(), token),
-            ("AGENTICJIRA_SESSION_ID".into(), session.clone()),
+            ("AGENTPANE_ROLE_TOKEN".into(), token),
+            ("AGENTPANE_SESSION_ID".into(), session.clone()),
             (
                 "AJ_T10_MANUAL_ATTACH".into(),
                 manual_attachment.then_some("1").unwrap_or_default().into(),
@@ -2529,7 +2529,7 @@ async fn t10_role_auth_hook_and_human_boundary() {
                 manual_deadline_millis.to_string(),
             ),
         ],
-        supervision_executable: std::path::PathBuf::from(env!("CARGO_BIN_EXE_agenticjira")),
+        supervision_executable: std::path::PathBuf::from(env!("CARGO_BIN_EXE_agentpane")),
     };
     cleanup.sessions.push(session.clone());
     let identity = app
@@ -2555,7 +2555,7 @@ async fn t10_role_auth_hook_and_human_boundary() {
         )
         .unwrap()
     };
-    let leader: agenticjira::domain::ProcessGenerationAnchor =
+    let leader: agentpane::domain::ProcessGenerationAnchor =
         serde_json::from_str(&anchor_json).unwrap();
     assert_eq!(leader.pid as i32, identity.process_group_id);
     assert_ne!(leader.pid, identity.pid);
@@ -2623,7 +2623,7 @@ async fn t10_role_auth_hook_and_human_boundary() {
         let role_session = session.clone();
         tokio::task::spawn_blocking(move || {
             let hand_back = |options: &[&str]| {
-                std::process::Command::new(env!("CARGO_BIN_EXE_llmrelay"))
+                std::process::Command::new(env!("CARGO_BIN_EXE_agentpane"))
                     .args(["capability", "--data-dir"])
                     .arg(&instance)
                     .args(["return-keyboard", "--session", &role_session])
@@ -2760,7 +2760,7 @@ async fn t10_role_auth_hook_and_human_boundary() {
         std::fs::write(root.join("descendant-release"), b"release").unwrap();
         let mut verified_quiescent = false;
         for _ in 0..500 {
-            if agenticjira::recovery::verify_attempt_quiescent(&store, "t10-attempt").is_ok() {
+            if agentpane::recovery::verify_attempt_quiescent(&store, "t10-attempt").is_ok() {
                 verified_quiescent = true;
                 break;
             }

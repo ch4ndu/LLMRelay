@@ -166,7 +166,7 @@ impl ManagerTerminal {
 
     async fn reject(&mut self, id: &Value) -> Result<()> {
         self.send(json!({"id":id,"error":{"code":-32601,
-            "message":"This Manager accepts text for its current task. Use Taskdeck for task controls and approvals."}})).await
+            "message":"This Manager accepts text for its current task. Use AgentPane for task controls and approvals."}})).await
     }
 
     async fn metadata(&mut self, frame: &Value) -> Result<bool> {

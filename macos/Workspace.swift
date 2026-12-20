@@ -74,7 +74,7 @@ struct ServiceStatus: Decodable, Equatable {
 
     var recovery: String {
         if pending_installation { return "Choose Install service to finish the interrupted installation." }
-        if login_pending != nil { return "Use the Taskdeck menu bar to finish the interrupted login change." }
+        if login_pending != nil { return "Use the AgentPane menu bar to finish the interrupted login change." }
         if needsUpdate {
             if desired_running {
                 return "This service needs an update. Choose Stop service to clear the start request. Then choose Update service."
@@ -88,12 +88,12 @@ struct ServiceStatus: Decodable, Equatable {
             case .exited, .notLoaded:
                 return "The last start request is still open. Check the diagnostics folder, then choose Stop service to clear it before starting again."
             case .unavailable, nil:
-                return "Taskdeck couldn’t confirm whether the service started. Check the connection before stopping it. Stopping may interrupt work."
+                return "AgentPane couldn’t confirm whether the service started. Check the connection before stopping it. Stopping may interrupt work."
             }
         }
         if startup_state == .starting { return "The service is starting. Check the connection again in a moment." }
-        if installed { return "Choose Start service to open your workspace. Closing the window leaves the service running. Quitting Taskdeck stops it." }
-        return "Taskdeck will install and start a local service on this Mac to manage tasks and agents. Starting at login is optional."
+        if installed { return "Choose Start service to open your workspace. Closing the window leaves the service running. Quitting AgentPane stops it." }
+        return "AgentPane will install and start a local service on this Mac to manage tasks and agents. Starting at login is optional."
     }
 }
 
@@ -109,15 +109,15 @@ struct InstallationFailure: LocalizedError {
         // Only expose the recognized service refusal, never surrounding stderr.
         let hold = "Unresolved instance recovery has no exact process owner; resolve it before removing the installation"
         recoveryDiagnostic = message.contains(hold) ? hold : nil
-        let prefix = "llmrelay: unsupported database schema version "
+        let prefix = "agentpane: unsupported database schema version "
         let parts = message.dropFirst(prefix.count).components(separatedBy: "; maintenance supports only schemas ")
         incompatibleVersion = message.hasPrefix(prefix) && parts.count == 2 ? Int(parts[0]) : nil
         if recoveryDiagnostic != nil {
             title = "Recovery is blocking installation"
             detail = "An unfinished recovery record has no confirmed owner. Open Recovery steps to check this folder offline or start fresh in another folder."
         } else if let version = incompatibleVersion {
-            title = "This database needs a different version of Taskdeck"
-            detail = "This folder uses database version \(version). Open it with a version of Taskdeck that supports it. Recovery steps explains when you can start fresh in a separate folder."
+            title = "This database needs a different version of AgentPane"
+            detail = "This folder uses database version \(version). Open it with a version of AgentPane that supports it. Recovery steps explains when you can start fresh in a separate folder."
         } else {
             title = "Couldn’t install the service"
             detail = "Check the diagnostics folder, refresh status and try again. Your project folders stay in place."
@@ -153,9 +153,9 @@ enum WorkspaceProblem: LocalizedError {
         case .incompatible: return "This service does not support the native workspace. Update the service when work is idle."
         case .protocolRefused: return "The service and this app use incompatible protocols. Use an app built for this service version."
         case .tooLarge: return "This workspace exceeds the data limit. Open Diagnostics for help."
-        case .invalid: return "Taskdeck couldn’t verify the data for this instance. Refresh or check the service in the menu bar."
+        case .invalid: return "AgentPane couldn’t verify the data for this instance. Refresh or check the service in the menu bar."
         case .changed: return "Check the selected path and refresh. Quit and relaunch the app to select a different instance."
-        case .failed: return "Check the service status and refresh. Taskdeck will also try again automatically."
+        case .failed: return "Check the service status and refresh. AgentPane will also try again automatically."
         }
     }
 }
@@ -256,7 +256,7 @@ struct CopyRecoveryDetails: View {
     var body: some View {
         let version = model.installFailure?.incompatibleVersion.map(String.init) ?? "unknown"
         let summary = [
-            "Taskdeck · Unconfirmed request",
+            "AgentPane · Unconfirmed request",
             "Workspace " + String(pending.identity.instanceKey.prefix(12)),
             "Local reference " + pending.id.uuidString,
             "Service " + model.serviceLabel,
@@ -323,17 +323,16 @@ final class WorkspaceModel: ObservableObject {
 
 enum WorkspaceFolders {
     static let support = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
-    static let instances = support.appendingPathComponent("LLMRelay/Instances")
+    static let instances = support.appendingPathComponent("AgentPane/Instances")
 
     // The service independently checks the actual selector, paths and owners.
     static func others(excluding selected: String) -> [String] {
         let files = FileManager.default
         let original = instances.appendingPathComponent("Default")
-        let fallback = files.fileExists(atPath: original.path) ? original : support.appendingPathComponent("AgenticJira")
         let candidates = (try? files.contentsOfDirectory(atPath: instances.path)) ?? []
         let created = candidates.filter { UUID(uuidString: $0)?.uuidString.lowercased() == $0 }
             .sorted().map { instances.appendingPathComponent($0) }
-        return ([fallback] + created).compactMap { folder in
+        return ([original] + created).compactMap { folder in
             guard folder.path != selected, folder.resolvingSymlinksInPath().path == folder.path,
                   let attrs = try? files.attributesOfItem(atPath: folder.path),
                   attrs[.type] as? FileAttributeType == .typeDirectory,
@@ -388,7 +387,7 @@ struct WorkspaceRecovery: View {
 
     private var switchBlock: String? {
         guard let status = model.status, status.data_dir == model.path else { return "Refresh to verify this workspace." }
-        if model.explicitFolder { return "You opened a specific data folder. Reopen Taskdeck without a folder to switch the default workspace." }
+        if model.explicitFolder { return "You opened a specific data folder. Reopen AgentPane without a folder to switch the default workspace." }
         if model.stopUnconfirmed { return "Confirm the stop above before switching workspaces." }
         if status.online || status.desired_running { return "Stop the service first. Review active tasks before you stop it." }
         if status.pending_installation {
@@ -484,10 +483,9 @@ struct WorkspaceRecovery: View {
     @ViewBuilder private func recoveryHold(_ diagnostic: String) -> some View {
         Text("Recovery is blocking installation").font(.headline).accessibilityAddTraits(.isHeader)
         Text("An unfinished recovery record has no confirmed owner. Keep the original folder and its locks intact. Restarting won’t clear this record.")
-        Text("Check service-error.log and run these read-only checks in Terminal with a compatible copy of Taskdeck. They don’t release a hold.")
-        if model.path.hasPrefix("/") {
-            let folder = "'" + model.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
-            Text(verbatim: "llmrelay database --data-dir \(folder) inspect\nllmrelay database --data-dir \(folder) check")
+        Text("Check service-error.log and run these read-only checks in Terminal with a compatible copy of AgentPane. They don’t release a hold.")
+        if let command = BundledCLI.databaseCommand(for: model.path) {
+            Text(verbatim: "\(command) inspect\n\(command) check")
                 .font(.callout.monospaced()).textSelection(.enabled)
         }
         Text("Resolve reported sessions, checks, claims and external references before installing again. If the owner is still unknown, get help with the recovery record or use Start fresh below.")
@@ -551,7 +549,7 @@ struct WorkspaceView: View {
                     .font(.largeTitle).foregroundColor(.secondary)
                 let failedBeforeLaunch = model.startFailure != nil && !status.desired_running
                 Text(verbatim: model.installFailure?.title ?? (failedBeforeLaunch ? "Couldn’t start the service" :
-                    (model.canSetUpAndStart ? "Set up Taskdeck" : model.serviceLabel)))
+                    (model.canSetUpAndStart ? "Set up AgentPane" : model.serviceLabel)))
                     .font(.title2.bold())
                 if model.stopUnconfirmed {
                     Text("The last stop is unconfirmed. Stopping again may interrupt work.")
@@ -629,9 +627,9 @@ struct WorkspaceView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Label("Service running", systemImage: "checkmark.circle").font(.headline)
                         .foregroundColor(.green)
-                    Text("Closing this window keeps the queue running. Quitting Taskdeck stops the service.")
+                    Text("Closing this window keeps the queue running. Quitting AgentPane stops the service.")
                     if !connected {
-                        Text("The service is running, but Taskdeck hasn’t loaded this workspace. Check the connection or open Recovery steps.")
+                        Text("The service is running, but AgentPane hasn’t loaded this workspace. Check the connection or open Recovery steps.")
                             .foregroundColor(.orange)
                     }
                 }.taskPanel()
@@ -644,7 +642,7 @@ struct WorkspaceView: View {
                         Text("Stopping can interrupt this work").fontWeight(.medium)
                         Text(verbatim: tasks).textSelection(.enabled)
                     case .unknown:
-                        Text("Taskdeck couldn’t check all active work. Stopping may interrupt tasks.").foregroundColor(.orange)
+                        Text("AgentPane couldn’t check all active work. Stopping may interrupt tasks.").foregroundColor(.orange)
                     }
                     HStack {
                         Button("All projects") { desktop.filterWorkspace("") }.disabled(!connected)

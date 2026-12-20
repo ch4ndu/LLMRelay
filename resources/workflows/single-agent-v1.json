@@ -1,11 +1,11 @@
 {
   "schema": 1,
   "family": "single_agent",
-  "id": "llmrelay-single-agent",
+  "id": "agentpane-single-agent",
   "version": "1",
   "description": "One admitted workspace-writing agent completes the task, reports a structured result, any human-selected checks run against the frozen candidate, and a person accepts the result or requests changes.",
   "evaluator": {
-    "id": "llmrelay-single-agent-evaluator",
+    "id": "agentpane-single-agent-evaluator",
     "revision": 1
   },
   "steps": [

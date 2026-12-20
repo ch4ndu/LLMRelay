@@ -33,7 +33,7 @@ mod trip_tools;
 use trip::Channel;
 pub(crate) const TRIP_TRANSPORT: &str = "codex_trip_stdio_v1";
 
-pub(crate) const INSTRUCTIONS: &str = "Use the llmrelay_context tool first. References to role context and role report mean llmrelay_context and llmrelay_report here. Pass the report as a JSON string in the report argument. Never run the role CLI. Use ordinary sandboxed tools for workspace operations. For a command that needs a one-time user decision, use request_reviewed_command. It runs /bin/sh -c in the same worktree sandbox and cannot grant extra access. Never retry a declined or blocked operation.";
+pub(crate) const INSTRUCTIONS: &str = "Use the agentpane_context tool first. References to role context and role report mean agentpane_context and agentpane_report here. Pass the report as a JSON string in the report argument. Never run the role CLI. Use ordinary sandboxed tools for workspace operations. For a command that needs a one-time user decision, use request_reviewed_command. It runs /bin/sh -c in the same worktree sandbox and cannot grant extra access. Never retry a declined or blocked operation.";
 pub(crate) const TRANSPORT: &str = "codex_app_server_v4";
 pub(crate) const MODEL: &str = "gpt-6.3-astra";
 
@@ -247,7 +247,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Server<W, R> {
             result["userAgent"]
                 .as_str()
                 .and_then(|s| s.split_whitespace().next())
-                .and_then(|agent| agent.strip_prefix("llmrelay/"))
+                .and_then(|agent| agent.strip_prefix("agentpane/"))
                 == Some(release)
                 && result["codexHome"] == json!(home),
             "Unexpected Codex installation or home"
@@ -363,9 +363,9 @@ fn reviewed_command_tool() -> Value {
 
 fn tools() -> Value {
     json!([
-        {"type":"function","name":"llmrelay_context","description":"Get the authenticated task, instructions and result contract.",
+        {"type":"function","name":"agentpane_context","description":"Get the authenticated task, instructions and result contract.",
          "inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
-        {"type":"function","name":"llmrelay_report","description":"Submit the final role report as one JSON string, with operation_id, outcome, summary, evidence and metadata.",
+        {"type":"function","name":"agentpane_report","description":"Submit the final role report as one JSON string, with operation_id, outcome, summary, evidence and metadata.",
          "inputSchema":{"type":"object","properties":{"report":{"type":"string"}},"required":["report"],"additionalProperties":false}},
         reviewed_command_tool()
     ])
@@ -512,7 +512,7 @@ impl Role {
             task_cli::request(&self.socket, &request),
         )
         .await
-        .context("LLMRelay did not confirm the role operation")??
+        .context("AgentPane did not confirm the role operation")??
         .result)
     }
 
@@ -541,7 +541,7 @@ impl Role {
         let reply = self.call(RoleOperation::Hook { envelope }).await?;
         ensure!(
             reply["native_identity_candidate"] == true && reply["event_name"] == name,
-            "LLMRelay refused the Codex event binding"
+            "AgentPane refused the Codex event binding"
         );
         Ok(reply)
     }
@@ -609,8 +609,8 @@ impl Role {
 
 fn probe_errno(output: &str) -> Option<i32> {
     match output.trim() {
-        "LLMRELAY_DENIED 1" => Some(libc::EPERM),
-        "LLMRELAY_DENIED 13" => Some(libc::EACCES),
+        "AGENTPANE_DENIED 1" => Some(libc::EPERM),
+        "AGENTPANE_DENIED 13" => Some(libc::EACCES),
         _ => None,
     }
 }
@@ -709,11 +709,11 @@ impl Role {
             .as_object()
             .context("Invalid tool arguments")?;
         match field(p, "tool")? {
-            "llmrelay_context" if args.is_empty() => {
+            "agentpane_context" if args.is_empty() => {
                 let context = self.call(RoleOperation::Context).await?;
                 Ok(tool_result(true, &context.to_string()))
             }
-            "llmrelay_report" if args.len() == 1 => {
+            "agentpane_report" if args.len() == 1 => {
                 let text = args
                     .get("report")
                     .and_then(Value::as_str)
@@ -772,7 +772,7 @@ impl Role {
                     && response["success"] == true;
                 reported = matches!(
                     p["tool"].as_str(),
-                    Some("llmrelay_report" | "report" | "report_functional")
+                    Some("agentpane_report" | "report" | "report_functional")
                 ) && response["success"] == true;
                 if reported && terminal.is_some() {
                     awaiting_reply = manager_terminal::asks_for_reply(&p["arguments"])?;
@@ -1144,10 +1144,10 @@ pub(crate) async fn run(mut arguments: Vec<String>) -> Result<()> {
     let resume = (!arguments[1].is_empty()).then_some(arguments[1].as_str());
     let role = Role {
         channel: Channel::Writer,
-        socket: std::env::var_os("AGENTICJIRA_ROLE_SOCKET")
+        socket: std::env::var_os("AGENTPANE_ROLE_SOCKET")
             .context("Missing role socket")?
             .into(),
-        credential: std::env::var("AGENTICJIRA_ROLE_TOKEN")?,
+        credential: std::env::var("AGENTPANE_ROLE_TOKEN")?,
         cwd: std::env::current_dir()?,
         thread: String::new(),
     };
@@ -1200,7 +1200,7 @@ async fn run_channel(
     resume: Option<&str>,
     prompt: &str,
 ) -> Result<()> {
-    // The package may have changed since LLMRelay prepared this launch or resume.
+    // The package may have changed since AgentPane prepared this launch or resume.
     let binary = executable.to_owned();
     tokio::task::spawn_blocking(move || require_structured_package(&binary, release.version()))
         .await??;
@@ -1295,7 +1295,7 @@ async fn run_channel(
     // Give the supervisor time to capture a planned interruption even if
     // this turn ended without a report. The bridge has no interactive input.
     let grace = if reported { 60 } else { 15 };
-    println!("Codex turn completed. Waiting for LLMRelay to close the session.");
+    println!("Codex turn completed. Waiting for AgentPane to close the session.");
     let deadline = tokio::time::sleep(Duration::from_secs(grace));
     tokio::pin!(deadline);
     loop {
@@ -1311,7 +1311,7 @@ async fn run_channel(
             }
             _=&mut deadline=>{
                 ensure!(reported, "Codex finished without submitting a task report. Review the session before resuming.");
-                bail!("LLMRelay did not close the reported Codex session in time.");
+                bail!("AgentPane did not close the reported Codex session in time.");
             }
         }
     }

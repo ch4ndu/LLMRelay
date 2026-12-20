@@ -11,7 +11,7 @@ pub fn install_codex_version_probe(root: &Path) {
         &codex,
         format!(
             "#!/bin/sh\nif [ \"$#\" -eq 1 ] && [ \"$1\" = \"--version\" ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\nprintf '%s\\n' 'Host-test fixture refuses provider execution.' >&2\nexit 64\n",
-            agenticjira::providers::codex::EXACT_CODEX_VERSION,
+            agentpane::providers::codex::EXACT_CODEX_VERSION,
         ),
     )
     .unwrap();

@@ -468,7 +468,7 @@ fn provider_validation_preview_in(
                     .or_else(|| inspection.account.as_ref().err())
                     .cloned()
                     .or_else(|| unchecked_claude.map(|cli| format!(
-                        "LLMRelay cannot check sign-in for {}. Run claude auth status in Terminal to check your account. Review the supported versions before verifying a project.",
+                        "AgentPane cannot check sign-in for {}. Run claude auth status in Terminal to check your account. Review the supported versions before verifying a project.",
                         cli.executable_version
                     ))),
             }
@@ -898,7 +898,7 @@ pub(crate) fn reconcile_prior_boot_provider_checks_in(
             transaction.execute(
                 "UPDATE provider_validation_invocations
                  SET state=CASE WHEN state='cancel_requested' THEN 'cancelled' ELSE 'failed' END,
-                     failure_reason='LLMRelay restarted before this check started. No model was contacted; run the check again.',
+                     failure_reason='AgentPane restarted before this check started. No model was contacted; run the check again.',
                      updated_at=?1,finished_at=?1
                  WHERE id=?2 AND state IN ('reserved','cancel_requested')",
                 params![now, invocation_id],
@@ -911,7 +911,7 @@ pub(crate) fn reconcile_prior_boot_provider_checks_in(
             &session_id,
             &invocation_id,
             if launch_state == "reserved" { "delivery_unknown" } else { launch_state.as_str() },
-            "LLMRelay restarted while this check was running. It is not retried, and its result stays unknown until its processes are confirmed stopped.",
+            "AgentPane restarted while this check was running. It is not retried, and its result stays unknown until its processes are confirmed stopped.",
             &now,
         )?;
         results.push(serde_json::json!({"session_id":session_id,"provider_validation_invocation_id":invocation_id,"state":"delivery_unknown","relaunched":false}));
@@ -4379,7 +4379,7 @@ impl Store {
         }
         if let Some(allowed) = permitted {
             detail["allowed"] = allowed.into();
-            if allowed && payload["toolCall"]["name"] == "mcp_llmrelay_report_functional" {
+            if allowed && payload["toolCall"]["name"] == "mcp_agentpane_report_functional" {
                 if let Ok(report) = crate::providers::agy_role_tools::native_functional_report(
                     &payload["toolCall"]["args"],
                 ) {
@@ -9390,7 +9390,7 @@ impl Store {
         let connection = self.lock()?;
         Ok(connection.execute(
             "UPDATE history_pane_views SET state='unknown',
-                    failure_reason='LLMRelay restarted before it recorded whether this history pane opened. Check cmux before opening another history pane.',
+                    failure_reason='AgentPane restarted before it recorded whether this history pane opened. Check cmux before opening another history pane.',
                     updated_at=?1
               WHERE service_boot_id<>?2 AND state='reserved'",
             params![Utc::now().to_rfc3339(), service_boot_id],
@@ -14553,7 +14553,7 @@ pub(crate) fn interactive_codex_manager(connection: &Connection, session_id: &st
 
 fn require_terminal_input(connection: &Connection, session_id: &str) -> Result<()> {
     if !terminal_input_supported(connection, session_id)? {
-        bail!("This Codex session is view only. Review permission requests in Taskdeck.")
+        bail!("This Codex session is view only. Review permission requests in AgentPane.")
     }
     Ok(())
 }
@@ -15193,7 +15193,7 @@ impl Store {
             bail!("Reader and reviewer execution has been retired.")
         }
         let mut value = serde_json::json!({
-            "schema": "llmrelay-single-agent-context-v1",
+            "schema": "agentpane-single-agent-context-v1",
             "workflow": {"family": "single_agent", "definition_id": definition_id, "definition_hash": context.definition_hash},
             "run_binding_id": context.attempt_id,
             "profile_revision_id": context.profile_revision_id,
@@ -15207,7 +15207,7 @@ impl Store {
             "guidance": configuration.as_ref().map(|value| value["guidance"].clone()),
             "testing_coverage": configuration.as_ref().map(|value| value["testing_coverage"].clone()),
             "documentation_policy": configuration.as_ref().map(|value| value["documentation_policy"].clone()),
-            "selected_checks_run_by_llmrelay_after_your_result": selected_checks,
+            "selected_checks_run_by_agentpane_after_your_result": selected_checks,
             "channel_operations": context.channel_operations,
             "result_outcomes": {"completing": "result_ready", "non_completing": ["blocked", "needs_input"]},
             "purpose": context.purpose,
@@ -15245,7 +15245,7 @@ impl Store {
                     "and verify their contents afterward. Use diff -u or cmp for two available files ",
                     "inside this worktree. Exit 1 means the files differ. Do not change Git settings ",
                     "or request access to the original repository. Report any verification limits. ",
-                    "LLMRelay captures the candidate after you stop."
+                    "AgentPane captures the candidate after you stop."
                 ).into();
             }
             if let Some(reference) = task_source_reference_in(
@@ -15434,7 +15434,7 @@ impl Store {
             "result_binding_id": binding_id,
             "session_id": context.session_id,
             "authoritative_completion": false,
-            "message": "result recorded; LLMRelay waits for the agent to stop, captures the worktree, runs selected checks and asks a person to decide",
+            "message": "result recorded; AgentPane waits for the agent to stop, captures the worktree, runs selected checks and asks a person to decide",
         });
         transaction.execute(
             "INSERT INTO audit_events(id,operation_id,actor_kind,actor_id,event_code,entity_kind,entity_id,detail_json,created_at)
@@ -16500,7 +16500,7 @@ fn migrate(connection: &mut Connection) -> Result<()> {
             transaction.commit().context("commit schema migration 14")?;
         }
         14..=CURRENT_SCHEMA_VERSION => {}
-        other => bail!("database schema {other} is newer than this LLMRelay build"),
+        other => bail!("database schema {other} is newer than this AgentPane build"),
     }
     if version <= 14 {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -16947,7 +16947,7 @@ fn restore_foreign_key_enforcement(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// LLMRelay's own wait after a rate limit or overload, never the provider's reset time.
+/// AgentPane's own wait after a rate limit or overload, never the provider's reset time.
 const PROVIDER_FAILURE_COOLDOWN_SECONDS: i64 = 60;
 
 /// Expiry is only observed here; nothing runs when a cooldown passes.

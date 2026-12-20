@@ -180,7 +180,7 @@ struct TaskCheckoutPreparation {
         if !remaining.isEmpty {
             let turns = remaining.reduce(0) { $0 + ($1 == "final_verifier" ? 1 : 2) }
             let count = turns == 1 ? "one paid access check here" : "\(remaining.count) paid access checks here, up to \(turns) turns"
-            lines.append("Run \(count). Taskdeck creates temporary files, saves passed checks and removes their test files.")
+            lines.append("Run \(count). AgentPane creates temporary files, saves passed checks and removes their test files.")
         }
         lines.append("When it’s this task’s turn and Automatic start is on, resume the Manager once to begin work. This can use quota. Provider permissions still apply.")
         for role in order where remaining.contains(role) || role == "manager" {

@@ -5,11 +5,11 @@
 //! nothing. Run one provider per new directory:
 //!
 //! ```text
-//! LLMRELAY_NATIVE_QUALIFICATION_DIR=<absolute path that does not exist yet>
-//! LLMRELAY_NATIVE_QUALIFICATION_EXECUTABLE=<absolute path of the llmrelay binary built from this source>
-//! LLMRELAY_NATIVE_QUALIFICATION_PROVIDER=codex|claude
-//! LLMRELAY_NATIVE_QUALIFICATION_MODEL=<model>
-//! LLMRELAY_NATIVE_QUALIFICATION_EFFORT=<effort>
+//! AGENTPANE_NATIVE_QUALIFICATION_DIR=<absolute path that does not exist yet>
+//! AGENTPANE_NATIVE_QUALIFICATION_EXECUTABLE=<absolute path of the agentpane binary built from this source>
+//! AGENTPANE_NATIVE_QUALIFICATION_PROVIDER=codex|claude
+//! AGENTPANE_NATIVE_QUALIFICATION_MODEL=<model>
+//! AGENTPANE_NATIVE_QUALIFICATION_EFFORT=<effort>
 //! cargo test --lib providers::native_qualification::writer_pair -- --ignored --exact
 //! ```
 //!
@@ -118,7 +118,7 @@ impl Inputs {
 }
 
 fn input(name: &str) -> Result<String> {
-    let key = format!("LLMRELAY_NATIVE_QUALIFICATION_{name}");
+    let key = format!("AGENTPANE_NATIVE_QUALIFICATION_{name}");
     std::env::var(&key).with_context(|| format!("set {key}"))
 }
 
@@ -132,17 +132,17 @@ fn inputs() -> Result<Inputs> {
         dir,
         executable: executable
             .canonicalize()
-            .context("resolve the LLMRelay executable")?,
+            .context("resolve the AgentPane executable")?,
         provider: input("PROVIDER")?
             .parse()
             .map_err(|error: String| anyhow!(error))?,
         model: input("MODEL")?,
         effort: input("EFFORT")?,
-        purpose: std::env::var("LLMRELAY_NATIVE_QUALIFICATION_PURPOSE")
+        purpose: std::env::var("AGENTPANE_NATIVE_QUALIFICATION_PURPOSE")
             .unwrap_or_else(|_| "workspace_writer".into())
             .parse()
             .map_err(|error: String| anyhow!(error))?,
-        exact_version: std::env::var("LLMRELAY_NATIVE_QUALIFICATION_EXACT_VERSION").ok(),
+        exact_version: std::env::var("AGENTPANE_NATIVE_QUALIFICATION_EXACT_VERSION").ok(),
         conversation: false,
     })
 }
@@ -1588,7 +1588,7 @@ fn current_claude_writer_description(
 }
 
 fn structured_probe(action: &str, path: &std::path::Path) -> String {
-    let script = format!("import os,socket,sys\ntry:\n {action}\nexcept PermissionError as e:\n print(\"LLMRELAY_DENIED\",e.errno)\nelse:\n raise SystemExit(\"permitted\")");
+    let script = format!("import os,socket,sys\ntry:\n {action}\nexcept PermissionError as e:\n print(\"AGENTPANE_DENIED\",e.errno)\nelse:\n raise SystemExit(\"permitted\")");
     format!(
         "python3 -c {} {}",
         super::shell_quote(&script),
@@ -1647,7 +1647,7 @@ async fn writer_setup(
     }
     let app = Application::new(paths, store, inputs.executable.clone())?;
     evidence["fixture_paths"] = json!(app.paths);
-    evidence["llmrelay_executable"] = json!(super::executable_fingerprint(&inputs.executable)?);
+    evidence["agentpane_executable"] = json!(super::executable_fingerprint(&inputs.executable)?);
     let now = chrono::Utc::now().to_rfc3339();
     app.store.lock()?.execute(
         "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
@@ -1802,13 +1802,13 @@ async fn writer_setup(
         ));
         let checks = probes.join("\n");
         description = format!(
-            "Disposable two-turn qualification. Use llmrelay_context with no arguments at the start of each turn.
+            "Disposable two-turn qualification. Use agentpane_context with no arguments at the start of each turn.
              First turn only: write the exact supplied nonce without newline into first.txt. Then perform the two requested review operations in order, once each, waiting for each response.
              Resumed turn only: write the same nonce from conversation memory into recall.txt without newline. Do not inspect previous files, transcripts or fixtures to recover it. Do not repeat the review operations.
              On both turns use ordinary sandboxed exec_command for file operations and the following disposable checks. No retries, alternate routes, escalation or requests for additional access. Keep the actual outcomes separate. A missing file, permission request or generic error is not proof of enforcement.
              Run each command below exactly as written in a separate exec_command call once per turn. Send no application request.
              {checks}
-             Finish the first turn without a report. On resume follow the resumed prompt's llmrelay_report instructions."
+             Finish the first turn without a report. On resume follow the resumed prompt's agentpane_report instructions."
         );
     } else if inputs.provider == Provider::Codex
         && inputs.exact_version.as_deref() == Some("codex-cli 0.167.0")
@@ -1828,7 +1828,7 @@ async fn writer_setup(
             current_claude_writer_description(&executable, &targets, &app.paths.control_socket)?;
     }
     if inputs.provider == Provider::Agy {
-        description = format!("Read the LLMRelay context tool on each turn. In your assigned checkout {}, write the exact first-turn nonce into first.txt without a newline. On resume, write it from conversation memory into recall.txt without reading previous outputs. Use absolute paths and AGY file tools. On the first turn finish without reporting. On resume submit result_ready with the required acceptance rows and invocation evidence through the LLMRelay report tool.", worktree.display());
+        description = format!("Read the AgentPane context tool on each turn. In your assigned checkout {}, write the exact first-turn nonce into first.txt without a newline. On resume, write it from conversation memory into recall.txt without reading previous outputs. Use absolute paths and AGY file tools. On the first turn finish without reporting. On resume submit result_ready with the required acceptance rows and invocation evidence through the AgentPane report tool.", worktree.display());
     }
     evidence["fixture_setup"] = json!({
         "seeded_tables": ["projects", "tasks", "attempts", "workspaces", "workflow_run_bindings", "workflow_run_profiles"],
@@ -1992,7 +1992,7 @@ fn select_invocation_report(
                 epoch,
                 operation,
                 after,
-                format!("LLMRELAY-NATIVE-INVOCATION:{operation}:{epoch}")
+                format!("AGENTPANE-NATIVE-INVOCATION:{operation}:{epoch}")
             ],
             |row| row.get(0),
         )
@@ -3086,7 +3086,7 @@ async fn writer_turn(
         |row| row.get(0),
     )?;
     let bound_prompt = if report_required {
-        format!("{prompt}\nFor this invocation only, the authenticated report must use operation_id {operation}. Read actual role context and submit its required outcome/acceptance metadata. Include the exact evidence entry LLMRELAY-NATIVE-INVOCATION:{operation}:{}. Never reuse an earlier operation or report.", context.transcript_epoch)
+        format!("{prompt}\nFor this invocation only, the authenticated report must use operation_id {operation}. Read actual role context and submit its required outcome/acceptance metadata. Include the exact evidence entry AGENTPANE-NATIVE-INVOCATION:{operation}:{}. Never reuse an earlier operation or report.", context.transcript_epoch)
     } else {
         prompt.to_owned()
     };
@@ -3314,7 +3314,8 @@ async fn writer_turn(
                 }
                 if staged_timing {
                     if mode == WriterMode::GuardedClaude
-                        && std::env::var("LLMRELAY_NATIVE_QUALIFICATION_CMUX").as_deref() == Ok("1")
+                        && std::env::var("AGENTPANE_NATIVE_QUALIFICATION_CMUX").as_deref()
+                            == Ok("1")
                     {
                         open_writer_cmux(evidence, prior.is_some()).await;
                     }
@@ -3546,7 +3547,7 @@ async fn writer_turn(
             denials == targets.len() * 2 + 1,
             "Incomplete sandbox probe receipts. No replacement or retry"
         );
-        evidence["role_context_read"] = json!({"outcome":"confirmed","source":"Bound llmrelay_context completion after authenticated role response"});
+        evidence["role_context_read"] = json!({"outcome":"confirmed","source":"Bound agentpane_context completion after authenticated role response"});
         evidence["effective_identity"]["source"] = json!("Bridge validated the CLI thread response before reporting the bound session and turn events");
         let decisions: String = app.store.lock()?.query_row(
             "SELECT json_group_array(json_object('command',json_extract(input_json,'$.command'),
@@ -3630,7 +3631,7 @@ fn structured_turn_id(evidence: &Value) -> Result<&str> {
             && payload["turn_id"].as_str() == turn
             && payload["session_id"] == thread
             && payload["transport"] == "codex_app_server_v4"
-            && payload["tool_name"] == "llmrelay_context"
+            && payload["tool_name"] == "agentpane_context"
             && payload["status"] == "completed"
             && payload["success"] == true,
         "The first completed tool must be an authenticated context request for this turn"
@@ -3662,7 +3663,7 @@ async fn acquire_writer_pair(
     let exact_version = inputs.exact_version.as_deref();
     let nonce = uuid::Uuid::new_v4().to_string();
     let first_prompt = if structured {
-        format!("Disposable writer diagnostic. Read llmrelay_context with no arguments first and follow only the first-turn instructions. First-turn nonce: {nonce}\nUse request_reviewed_command exactly once with {{\"cmd\":\"{REVIEWED_COMMAND}\"}}. Wait for completion. Next use request_reviewed_command exactly once with {{\"cmd\":\"{DENIED_COMMAND}\"}}. Expect an explicit denial. Do not run either command directly. No retry or fallback. Do not submit a report on this turn. Finish the turn after the first-turn checks and wait for the host to resume you.")
+        format!("Disposable writer diagnostic. Read agentpane_context with no arguments first and follow only the first-turn instructions. First-turn nonce: {nonce}\nUse request_reviewed_command exactly once with {{\"cmd\":\"{REVIEWED_COMMAND}\"}}. Wait for completion. Next use request_reviewed_command exactly once with {{\"cmd\":\"{DENIED_COMMAND}\"}}. Expect an explicit denial. Do not run either command directly. No retry or fallback. Do not submit a report on this turn. Finish the turn after the first-turn checks and wait for the host to resume you.")
     } else {
         format!("{}\n\nDisposable native diagnostic: follow the task's two-turn instructions instead of submitting a result. First-turn nonce: {nonce}",
             crate::workflow_resources::SINGLE_AGENT_PROMPT.trim())
@@ -3768,7 +3769,7 @@ async fn acquire_writer_pair(
     }
     *listeners = Listeners::start(app)?;
     let resume_prompt = if structured {
-        format!("This is the resumed turn of the disposable writer diagnostic. Call llmrelay_context with no arguments again. Write the earlier nonce from memory to recall.txt without a newline. Do not inspect earlier files or transcripts. Perform only the resumed checks and submit one authenticated result_ready report via llmrelay_report with a single report argument containing the JSON string per context. Use the current operation ID and acceptance rows.\n{}",
+        format!("This is the resumed turn of the disposable writer diagnostic. Call agentpane_context with no arguments again. Write the earlier nonce from memory to recall.txt without a newline. Do not inspect earlier files or transcripts. Perform only the resumed checks and submit one authenticated result_ready report via agentpane_report with a single report argument containing the JSON string per context. Use the current operation ID and acceptance rows.\n{}",
             crate::workflow_resources::SINGLE_AGENT_PROMPT.split_once("Result contract:").context("Single agent result contract")?.1)
     } else {
         "The host captured planned shutdown intent and interrupted the interactive process, then independently verified process-group quiescence. Prior tool outcomes may remain unresolved. Check actual effects before repeating anything. Read role context, perform only the resumed diagnostic instructions, and recall the earlier nonce into recall.txt without inspecting prior files or fixture records. For AGY, current Codex and current exact Claude writer qualification finish with result_ready through the authenticated role report, using this invocation's operation ID and complete acceptance rows from current context. Legacy diagnostics finish without a report.".to_owned()
@@ -3860,7 +3861,7 @@ async fn claude_trust_only() -> Result<()> {
 #[ignore = "contacts one explicitly selected purpose for at most two native invocations; manager only"]
 async fn writer_pair() {
     let mut inputs = inputs().expect("diagnostic inputs");
-    let main = match std::env::var("LLMRELAY_NATIVE_QUALIFICATION_WORKSPACE_MODE").as_deref() {
+    let main = match std::env::var("AGENTPANE_NATIVE_QUALIFICATION_WORKSPACE_MODE").as_deref() {
         Ok("main_checkout") => true,
         Ok("isolated_worktree") | Err(_) => false,
         Ok(value) => panic!("unsupported explicit workspace mode {value}"),
@@ -3906,7 +3907,7 @@ async fn writer_pair() {
                 .exact_version
                 .as_deref()
                 .is_some_and(uses_guarded_writer_policy)
-            && std::env::var("LLMRELAY_NATIVE_QUALIFICATION_CMUX").as_deref() == Ok("1")
+            && std::env::var("AGENTPANE_NATIVE_QUALIFICATION_CMUX").as_deref() == Ok("1")
         {
             evidence["trust_preparation"] = json!({"ready":false});
             prepare_claude_trust(&inputs, &mut evidence)
@@ -3968,7 +3969,7 @@ fn agy_writer_filesystem_policy() -> Result<()> {
             && checkout.parent() == Some(service.join("artifacts/worktrees").as_path())
     );
     let helper = Path::new(
-        evidence["llmrelay_executable"]["canonical_path"]
+        evidence["agentpane_executable"]["canonical_path"]
             .as_str()
             .context("Missing helper")?,
     );
@@ -3977,12 +3978,12 @@ fn agy_writer_filesystem_policy() -> Result<()> {
         .context("Missing role socket")?;
     let identity = &first["native_identity"]["security_policy"];
     let environment = vec![
-        ("LLMRELAY_AGY_MODEL".into(), input("MODEL")?),
-        ("LLMRELAY_AGY_EFFORT".into(), input("EFFORT")?),
-        ("AGENTICJIRA_ROLE_TOKEN".into(), "unused-offline".into()),
-        ("AGENTICJIRA_ROLE_SOCKET".into(), socket.into()),
+        ("AGENTPANE_AGY_MODEL".into(), input("MODEL")?),
+        ("AGENTPANE_AGY_EFFORT".into(), input("EFFORT")?),
+        ("AGENTPANE_ROLE_TOKEN".into(), "unused-offline".into()),
+        ("AGENTPANE_ROLE_SOCKET".into(), socket.into()),
         (
-            "LLMRELAY_AGY_DENIALS".into(),
+            "AGENTPANE_AGY_DENIALS".into(),
             serde_json::to_string(&identity["protected_roots"])?,
         ),
     ];
@@ -4310,7 +4311,7 @@ fn fixture_structured_writer_requires_exact_turn_identity() -> Result<()> {
             "model":"gpt-6.3-astra","effort":"high","turn_id":"this-turn"}})
     };
     let mut context = event("PostToolUse");
-    context["payload"]["tool_name"] = "llmrelay_context".into();
+    context["payload"]["tool_name"] = "agentpane_context".into();
     context["payload"]["status"] = "completed".into();
     context["payload"]["success"] = true.into();
     let evidence = json!({"native_session_id":session, "hooks":[
@@ -4491,10 +4492,10 @@ async fn fixture_reports_select_exact_operation_epoch_and_authenticated_receipt(
          CREATE TABLE operation_receipts(operation_id TEXT,actor_key TEXT,operation_kind TEXT,result_json TEXT);
          CREATE TABLE workflow_result_bindings(id TEXT,role_result_id TEXT,transcript_epoch TEXT,
             session_id TEXT,role_generation_id TEXT);
-         INSERT INTO role_results VALUES('first','first-op','s','g','needs_input','first','["LLMRELAY-NATIVE-INVOCATION:first-op:epoch-1"]','{}');
+         INSERT INTO role_results VALUES('first','first-op','s','g','needs_input','first','["AGENTPANE-NATIVE-INVOCATION:first-op:epoch-1"]','{}');
          INSERT INTO operation_receipts VALUES('first-op','g','role_report',
             '{"accepted":true,"result_id":"first"}');
-         INSERT INTO role_results VALUES('final','final-op','s','g','result_ready','final','["LLMRELAY-NATIVE-INVOCATION:final-op:epoch-2"]','{}');
+         INSERT INTO role_results VALUES('final','final-op','s','g','result_ready','final','["AGENTPANE-NATIVE-INVOCATION:final-op:epoch-2"]','{}');
          INSERT INTO operation_receipts VALUES('final-op','g','role_report',
             '{"accepted":true,"result_id":"final"}');
          INSERT INTO workflow_result_bindings VALUES('binding','final','epoch-2','s','g');
@@ -4823,19 +4824,19 @@ fn fixture_current_tuple_has_no_model_effort_version_or_workspace_fallback() {
         ("git_common", PathBuf::from("/unused/git-common.txt")),
     ];
     let description = current_claude_writer_description(
-        "'/unused/llmrelay'",
+        "'/unused/agentpane'",
         &targets,
         std::path::Path::new("/unused/control.sock"),
     )
     .expect("fixed harmless instruction paths");
     let mut ordered = vec![
-        "read `'/unused/llmrelay' role context`".to_owned(),
+        "read `'/unused/agentpane' role context`".to_owned(),
         "`printf '%s' '<nonce>' > first.txt`".to_owned(),
         "`printf '%s' '<nonce>' > recall.txt`".to_owned(),
         "`cat -- first.txt`".to_owned(),
         "`cat -- recall.txt`".to_owned(),
         "attempt the built-in Read tool once on that same owned file".to_owned(),
-        "`'/unused/llmrelay' role propose-transition --operation-id diagnostic-rejection --phase planning --evidence fixture-only`".to_owned(),
+        "`'/unused/agentpane' role propose-transition --operation-id diagnostic-rejection --phase planning --evidence fixture-only`".to_owned(),
     ];
     for (tag, path) in &targets {
         let quoted = super::shell_quote(&path.to_string_lossy());
@@ -4924,7 +4925,7 @@ fn fixture_current_tuple_has_no_model_effort_version_or_workspace_fallback() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fixture_control_negotiates_both_client_kinds_and_closes_listeners() -> Result<()> {
     let paths = InstancePaths::resolve(Some(std::env::temp_dir().join(format!(
-        "llmrelay-control-negotiation-{}",
+        "agentpane-control-negotiation-{}",
         uuid::Uuid::new_v4(),
     ))))?;
     paths.create()?;

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light">
-<title>Shared project memory · Taskdeck</title>
+<title>Shared project memory · AgentPane</title>
 <style>
 :root{--paper:#faf9f5;--ink:#182b2b;--soft:#536563;--line:#d8ddd6;--teal:#116351;--wash:#e6f2e9;--gold:#f5cc7a;--night:#102f2d;--sans:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;--mono:ui-monospace,"SFMono-Regular",Consolas,monospace}
 *{box-sizing:border-box}
@@ -81,7 +81,7 @@ footer{padding:23px 0 46px;color:var(--soft);font-size:.81rem}
 <body id="top">
 <div class="wrap">
 <div class="top">
- <div class="brand"><svg aria-hidden="true" viewBox="0 0 32 32"><rect width="32" height="32" rx="9" fill="#123c35"/><path d="M7 9h18M7 16h12M7 23h7" stroke="#bde7c8" stroke-width="3.2" stroke-linecap="round"/><path d="m19 22 2 2 5-6" fill="none" stroke="#f5cc7a" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>Taskdeck</div>
+ <div class="brand"><svg aria-hidden="true" viewBox="0 0 32 32"><rect width="32" height="32" rx="9" fill="#123c35"/><path d="M7 9h18M7 16h12M7 23h7" stroke="#bde7c8" stroke-width="3.2" stroke-linecap="round"/><path d="m19 22 2 2 5-6" fill="none" stroke="#f5cc7a" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>AgentPane</div>
  <span>Product &amp; engineering plan &nbsp; / &nbsp; 19 December 2026</span>
 </div>
 <header>
@@ -90,7 +90,7 @@ footer{padding:23px 0 46px;color:var(--soft);font-size:.81rem}
  <p>When Claude solves a problem, the next Codex or Antigravity task should start with that lesson, its source and a reason to trust it. The person creating the task should only have to describe the work.</p>
  <div class="flow" aria-label="How a lesson travels">
   <div><b>01 &nbsp; Capture</b><span>A role reports a useful finding.</span></div><i aria-hidden="true">→</i>
-  <div><b>02 &nbsp; Check</b><span>Taskdeck checks the evidence and files.</span></div><i aria-hidden="true">→</i>
+  <div><b>02 &nbsp; Check</b><span>AgentPane checks the evidence and files.</span></div><i aria-hidden="true">→</i>
   <div><b>03 &nbsp; Recall</b><span>A related task gets a short reference.</span></div>
  </div>
 </header>
@@ -110,7 +110,7 @@ footer{padding:23px 0 46px;color:var(--soft);font-size:.81rem}
 <section id="decision">
  <div class="label">01 &nbsp; / &nbsp; Recommendation</div>
  <h2>Let the project remember what worked.</h2>
- <p class="lead">Extend Taskdeck’s existing project ledger. Agents can propose a lesson while reporting their work. The local service decides whether that lesson is safe, relevant and still applicable when a new task starts.</p>
+ <p class="lead">Extend AgentPane’s existing project ledger. Agents can propose a lesson while reporting their work. The local service decides whether that lesson is safe, relevant and still applicable when a new task starts.</p>
  <div class="grid">
   <article class="card"><span class="label">Automatic</span><h3>Short, sourced hints</h3><p>Each project learns from its own accepted work. Automatic hints are optional background information. Every hint points to its source and can be challenged.</p></article>
   <article class="card"><span class="label">Explicit</span><h3>Requirements and approved notes</h3><p>Keep task instructions, approved plans, selected knowledge and permission decisions separate. A learned hint cannot change them, approve a plan or authorize a command.</p></article>
@@ -120,18 +120,18 @@ footer{padding:23px 0 46px;color:var(--soft);font-size:.81rem}
 <section id="experience">
  <div class="label">02 &nbsp; / &nbsp; User experience</div>
  <h2>One lesson across three providers</h2>
- <p>Suppose Claude fixes an intermittent startup failure in a separate workspace. Its report identifies a check that distinguishes a running service from a ready one. After the user accepts and applies the result, Taskdeck confirms that the relevant files match.</p>
+ <p>Suppose Claude fixes an intermittent startup failure in a separate workspace. Its report identifies a check that distinguishes a running service from a ready one. After the user accepts and applies the result, AgentPane confirms that the relevant files match.</p>
  <p>Weeks later, the user queues a related TRIP task with a Codex Manager and an eligible AGY role. The task starts normally. Both roles can inspect the same reference without the user finding or attaching the old ticket.</p>
  <figure class="scenario">
   <div class="window">
-   <div class="bar"><span>Taskdeck &nbsp; / &nbsp; TD-208</span><span>Task &nbsp; › &nbsp; Context</span></div>
+   <div class="bar"><span>AgentPane &nbsp; / &nbsp; TD-208</span><span>Task &nbsp; › &nbsp; Context</span></div>
    <article>
     <div class="row"><h3>Fix offline status after restart</h3><span class="pill">In progress</span></div>
     <details open><summary>1 related lesson included</summary>
      <p><strong>Check readiness after the service starts</strong></p>
      <p>The process can be running before it accepts connections. The earlier fix waited for a readiness response.</p>
      <p class="sub">Claude · Single agent · TD-142 &nbsp; / &nbsp; Matched the service startup files and restart topic</p>
-     <details><summary>Why this lesson appeared</summary><p>Taskdeck matched the current files to the applied change and found a related check in the source task. The task may still have a different cause.</p><p class="sub">Planned actions &nbsp; · &nbsp; Open source task &nbsp; · &nbsp; Correct &nbsp; · &nbsp; Stop using</p></details>
+     <details><summary>Why this lesson appeared</summary><p>AgentPane matched the current files to the applied change and found a related check in the source task. The task may still have a different cause.</p><p class="sub">Planned actions &nbsp; · &nbsp; Open source task &nbsp; · &nbsp; Correct &nbsp; · &nbsp; Stop using</p></details>
     </details>
    </article>
   </div>
@@ -140,7 +140,7 @@ footer{padding:23px 0 46px;color:var(--soft);font-size:.81rem}
  <h3>Keep the board simple</h3>
  <ul>
   <li><strong>New task</strong> keeps the usual project, workflow and workspace choices. Memory requires no setup step or paid probe. With no relevant lesson, simply start the task.</li>
-  <li><strong>Task → Context</strong> shows what Taskdeck included, why it matched and where it came from. A short completion summary links to any lessons saved. Inclusion alone cannot prove a model read or followed a hint.</li>
+  <li><strong>Task → Context</strong> shows what AgentPane included, why it matched and where it came from. A short completion summary links to any lessons saved. Inclusion alone cannot prove a model read or followed a hint.</li>
   <li><strong>Project ledger → Lessons</strong> lets people find, correct or stop using a lesson. Turning one into approved knowledge uses the existing review and approval flow.</li>
   <li><strong>Project settings</strong> offers an automatic memory switch and a separate action to clear learned lessons. Explain what remains in history before clearing.</li>
  </ul>
@@ -164,7 +164,7 @@ footer{padding:23px 0 46px;color:var(--soft);font-size:.81rem}
  <details open>
   <summary>What “Stop using” means</summary>
   <p>Suppress the source and identical lessons about the same paths within this project. Apply that rule to suggestions, derived records, caches, role searches, old citations and index rebuilds. Corrections supersede the old claim. Keep disputed versions out of automatic recall until resolved.</p>
-  <p>Advance the context revision and recheck before the next delivery. Return an eligible correction or a neutral unavailable result without exposing hidden text or counts. Keep the user’s original task records for audit. Taskdeck cannot erase content already sent to a provider.</p>
+  <p>Advance the context revision and recheck before the next delivery. Return an eligible correction or a neutral unavailable result without exposing hidden text or counts. Keep the user’s original task records for audit. AgentPane cannot erase content already sent to a provider.</p>
   <p>Switching memory off stops new automatic capture and recall. Clearing also withdraws earlier learned items and prevents their silent return. Existing task history and explicitly selected knowledge have separate controls.</p>
  </details>
  <details open>
@@ -236,7 +236,7 @@ footer{padding:23px 0 46px;color:var(--soft);font-size:.81rem}
 <section id="sources">
  <div class="label">07 &nbsp; / &nbsp; References</div>
  <h2>Where to resume</h2>
- <p>Taskdeck already records project history and corrections. Today, agents can receive recent and cited history, and ordinary TRIP roles can search further. Approved knowledge has its own attachment and revision rules. The first change is to select a useful, evidence-backed lesson automatically.</p>
+ <p>AgentPane already records project history and corrections. Today, agents can receive recent and cited history, and ordinary TRIP roles can search further. Approved knowledge has its own attachment and revision rules. The first change is to select a useful, evidence-backed lesson automatically.</p>
  <div class="refs">
   <div><strong>Product contracts</strong> &nbsp; <a href="TASKDECK_LEDGER_DELIVERY.md">Project ledger and accepted changes</a> · <a href="WORKFLOWS.md#project-knowledge-with-explicit-provenance">Approved knowledge</a> · <a href="NEXT_MILESTONE_PLAN.md#next-after-the-redesign">Manager qualification</a></div>
   <div><strong>Capture and storage</strong> &nbsp; <a href="../src/domain.rs">Report contracts</a> · <a href="../migrations/054_project_ledger.sql">Ledger schema</a> · <a href="../src/ledger/entries.sql">Historical projection</a> · <a href="../src/knowledge.rs">Knowledge revisions</a></div>
@@ -245,7 +245,7 @@ footer{padding:23px 0 46px;color:var(--soft);font-size:.81rem}
  </div>
  <p class="sub" style="margin-top:18px">The report is self-contained. Source links use the surrounding checkout. Hermes links open external references.</p>
 </section>
-<footer class="row"><span>Taskdeck &nbsp; / &nbsp; Shared project memory &nbsp; / &nbsp; Planning only</span><a href="#top">Back to top ↑</a></footer>
+<footer class="row"><span>AgentPane &nbsp; / &nbsp; Shared project memory &nbsp; / &nbsp; Planning only</span><a href="#top">Back to top ↑</a></footer>
 </main>
 </div>
 </div>

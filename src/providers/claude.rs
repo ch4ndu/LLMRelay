@@ -393,19 +393,19 @@ pub(crate) fn prepare_with_bundles(
         ("DISABLE_AUTOUPDATER".to_owned(), "1".to_owned()),
         ("DISABLE_UPDATES".to_owned(), "1".to_owned()),
         (
-            "AGENTICJIRA_PROVIDER".to_owned(),
+            "AGENTPANE_PROVIDER".to_owned(),
             Provider::Claude.to_string(),
         ),
         (
-            "AGENTICJIRA_ROLE_SOCKET".to_owned(),
+            "AGENTPANE_ROLE_SOCKET".to_owned(),
             canonical_role_socket.to_string_lossy().into_owned(),
         ),
-        ("AGENTICJIRA_ROLE_TOKEN".to_owned(), role_token.to_owned()),
+        ("AGENTPANE_ROLE_TOKEN".to_owned(), role_token.to_owned()),
         (
-            "AGENTICJIRA_ROLE_GENERATION_ID".to_owned(),
+            "AGENTPANE_ROLE_GENERATION_ID".to_owned(),
             role_generation_id.to_owned(),
         ),
-        ("AGENTICJIRA_SESSION_ID".to_owned(), session_id.to_owned()),
+        ("AGENTPANE_SESSION_ID".to_owned(), session_id.to_owned()),
     ];
     let runtime_policy_description = runtime_probe_policy
         .map(|policy| {
@@ -435,11 +435,11 @@ pub(crate) fn prepare_with_bundles(
     let permission_owner = if isolated && role == RoleKind::Manager {
         "One-time user approval is available for exact reports, paged context and ordinary plan check selection"
     } else if readonly {
-        "Read-only PermissionRequest grants are human-only, once, for the exact role report command through AgenticJira"
+        "Read-only PermissionRequest grants are human-only, once, for the exact role report command through AgentPane"
     } else {
-        "Implementer PermissionRequest decisions are human-only through AgenticJira"
+        "Implementer PermissionRequest decisions are human-only through AgentPane"
     };
-    let permission_policy = format!("claude --restricted + default; tools {tools}, exact role-specific AgenticJira commands, denied {denied}; native settings require the sandbox, fail closed if unavailable, refuse unsandboxed commands, and allow only the canonical authenticated role socket{runtime_policy_description}; managed child and settings pin DISABLE_AUTOUPDATER=1 and DISABLE_UPDATES=1; base settings {}; {permission_owner}; no permission bypass",settings.display());
+    let permission_policy = format!("claude --restricted + default; tools {tools}, exact role-specific AgentPane commands, denied {denied}; native settings require the sandbox, fail closed if unavailable, refuse unsandboxed commands, and allow only the canonical authenticated role socket{runtime_policy_description}; managed child and settings pin DISABLE_AUTOUPDATER=1 and DISABLE_UPDATES=1; base settings {}; {permission_owner}; no permission bypass",settings.display());
     let mut security_policy = serde_json::json!({"restricted":true,"permission_mode":"default","permission_request_timeout_seconds":crate::permissions::PROVIDER_PERMISSION_TIMEOUT_SECONDS,"tools":tools,"allowed_operations":allowed,"denied":denied,"mcp":"strict_empty","chrome":false,"slash_commands":false,"prompt_suggestions":false,"settings_kind":if readonly{"reviewer"}else{"implementer"},"hooks":"native_explicit_trust","update_environment":{"DISABLE_AUTOUPDATER":"1","DISABLE_UPDATES":"1"},"update_scope":"managed_claude_child_only"});
     security_policy["qualification_contract"] = "functional-v2".into();
     security_policy["native_sandbox"] = serde_json::json!({
@@ -512,7 +512,7 @@ fn single_agent_revision_and_write_denials<'a>(
 
 /// The Single agent writer's native Claude invocation under its own compiled
 /// policy: worktree edits in the native sandbox, the channel's context and
-/// report commands, and permission prompts a person decides through LLMRelay.
+/// report commands, and permission prompts a person decides through AgentPane.
 pub(crate) fn single_agent_native(
     request: &super::SingleAgentLaunchRequest<'_>,
 ) -> Result<super::SingleAgentNative> {
@@ -604,23 +604,20 @@ pub(crate) fn single_agent_native(
         ("DISABLE_AUTOUPDATER".to_owned(), "1".to_owned()),
         ("DISABLE_UPDATES".to_owned(), "1".to_owned()),
         (
-            "AGENTICJIRA_PROVIDER".to_owned(),
+            "AGENTPANE_PROVIDER".to_owned(),
             Provider::Claude.to_string(),
         ),
         (
-            "AGENTICJIRA_ROLE_SOCKET".to_owned(),
+            "AGENTPANE_ROLE_SOCKET".to_owned(),
             canonical_role_socket.to_string_lossy().into_owned(),
         ),
+        ("AGENTPANE_ROLE_TOKEN".to_owned(), request.token.to_owned()),
         (
-            "AGENTICJIRA_ROLE_TOKEN".to_owned(),
-            request.token.to_owned(),
-        ),
-        (
-            "AGENTICJIRA_ROLE_GENERATION_ID".to_owned(),
+            "AGENTPANE_ROLE_GENERATION_ID".to_owned(),
             request.role_generation_id.to_owned(),
         ),
         (
-            "AGENTICJIRA_SESSION_ID".to_owned(),
+            "AGENTPANE_SESSION_ID".to_owned(),
             request.session_id.to_owned(),
         ),
     ];
@@ -1342,7 +1339,7 @@ pub fn require_native_sandbox(
             || value["hooks"]["PreToolUse"]
                 != serde_json::json!([{"hooks":[{
                     "type":"command",
-                    "command":"'<agenticjira-hook>' --event 'PreToolUse' --writer-root '<attempt-worktree>'",
+                    "command":"'<agentpane-hook>' --event 'PreToolUse' --writer-root '<attempt-worktree>'",
                     "timeout":5
                 }]}])
         {
@@ -1440,7 +1437,7 @@ fn augmented_prompt(prompt: &str, role: RoleKind, executable: &Path, socket: &Pa
 // Escape CLI action prefixes while preserving the guidance as a JSON string.
 const LITERAL_GUIDANCE_PREDICATE: &str = "claude-code-2.1.289";
 const LITERAL_GUIDANCE_PREFIX: &str =
-    "LLMRelay task guidance (JSON-encoded string; decode to read):\n";
+    "AgentPane task guidance (JSON-encoded string; decode to read):\n";
 
 pub(crate) fn literal_guidance_submission(
     compatibility: Option<&crate::provider_compatibility::AuthorityBinding>,
@@ -1591,14 +1588,14 @@ mod tests {
     #[test]
     fn admitted_guidance_envelope_matches_the_observed_submission_and_decodes_verbatim() {
         let binding = literal_guidance_binding();
-        let observed = "/hardening_literal_probe_20261001\n@envelope-only.txt\n!echo LLMRELAY_NO_SHELL_FROM_ENVELOPE\n./literal-valid.png";
+        let observed = "/hardening_literal_probe_20261001\n@envelope-only.txt\n!echo AGENTPANE_NO_SHELL_FROM_ENVELOPE\n./literal-valid.png";
         assert_eq!(
             literal_guidance_submission(Some(&binding), observed).unwrap(),
-            "LLMRelay task guidance (JSON-encoded string; decode to read):\n\"\\u002fhardening_literal_probe_20261001\\n\\u0040envelope-only.txt\\n\\u0021echo LLMRELAY_NO_SHELL_FROM_ENVELOPE\\n.\\u002fliteral-valid.png\""
+            "AgentPane task guidance (JSON-encoded string; decode to read):\n\"\\u002fhardening_literal_probe_20261001\\n\\u0040envelope-only.txt\\n\\u0021echo AGENTPANE_NO_SHELL_FROM_ENVELOPE\\n.\\u002fliteral-valid.png\""
         );
         for original in [
             observed,
-            "Reply exactly LLMRELAY_TYPEAHEAD_ACCEPTED. Do not use tools.",
+            "Reply exactly AGENTPANE_TYPEAHEAD_ACCEPTED. Do not use tools.",
             "quote \" backslash \\ tab\t carriage\r\n/compact @file !ls ./shot.png",
             "\u{1}control, é and 🚀 stay exact",
         ] {
@@ -1693,7 +1690,7 @@ mod tests {
             .canonicalize()?
             .join(uuid::Uuid::new_v4().to_string());
         let paths = crate::config::InstancePaths::resolve(Some(
-            root.join("Library/Application Support/LLMRelay/Instances/Default"),
+            root.join("Library/Application Support/AgentPane/Instances/Default"),
         ))?;
         paths.create()?;
         let exe = std::env::current_exe()?;
@@ -1820,7 +1817,7 @@ mod tests {
     #[test]
     fn synthetic_compatibility_preparation_preserves_claude_native_policy() {
         let root =
-            std::env::temp_dir().join(format!("llmrelay-claude-policy-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("agentpane-claude-policy-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let executable = std::env::current_exe().unwrap();
         let paths = crate::config::InstancePaths::resolve(Some(root.join("app"))).unwrap();
@@ -1882,7 +1879,7 @@ mod tests {
         assert!(prepared
             .environment
             .iter()
-            .any(|pair| pair == &("AGENTICJIRA_ROLE_TOKEN".into(), "fixture-token".into())));
+            .any(|pair| pair == &("AGENTPANE_ROLE_TOKEN".into(), "fixture-token".into())));
         assert!(prepared
             .environment
             .iter()
@@ -1890,7 +1887,7 @@ mod tests {
         let command = prepared.command(&root.join("anchor"));
         assert!(command.get_argv().iter().any(|arg| arg == &executable));
         assert_eq!(
-            command.get_env("AGENTICJIRA_ROLE_TOKEN"),
+            command.get_env("AGENTPANE_ROLE_TOKEN"),
             Some(std::ffi::OsStr::new("fixture-token"))
         );
         assert_eq!(command.get_cwd(), Some(&root.as_os_str().to_owned()));

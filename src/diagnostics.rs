@@ -77,7 +77,7 @@ impl DiagnosticSink {
             .boundary
             .lock()
             .map_err(|_| anyhow::anyhow!("diagnostic sink lock poisoned"))?;
-        let path = self.root.join("agenticjira.jsonl");
+        let path = self.root.join("agentpane.jsonl");
         self.rotate_if_needed(&path)?;
         let mut file = OpenOptions::new()
             .create(true)
@@ -105,7 +105,7 @@ impl DiagnosticSink {
             .boundary
             .lock()
             .map_err(|_| anyhow::anyhow!("diagnostic sink lock poisoned"))?;
-        let content = match fs::read(self.root.join("agenticjira.jsonl")) {
+        let content = match fs::read(self.root.join("agentpane.jsonl")) {
             Ok(content) => content,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error.into()),
@@ -143,7 +143,7 @@ impl DiagnosticSink {
             return Ok(());
         }
         let rotated = self.root.join(format!(
-            "agenticjira-{}.jsonl",
+            "agentpane-{}.jsonl",
             Utc::now().format("%Y%m%dT%H%M%S%.3fZ")
         ));
         fs::rename(path, rotated)?;
@@ -165,7 +165,7 @@ impl DiagnosticSink {
             })
             .filter(|(path, _, _)| {
                 path.file_name()
-                    .is_some_and(|name| name.to_string_lossy().starts_with("agenticjira-"))
+                    .is_some_and(|name| name.to_string_lossy().starts_with("agentpane-"))
             })
             .collect::<Vec<_>>();
         files.sort_by_key(|(_, _, modified)| *modified);
@@ -375,10 +375,12 @@ mod tests {
 
     #[test]
     fn interrupted_diagnostics_preserve_bytes_and_allow_later_events() {
-        let root =
-            std::env::temp_dir().join(format!("llmrelay-diagnostic-tail-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!(
+            "agentpane-diagnostic-tail-{}",
+            uuid::Uuid::new_v4()
+        ));
         let sink = DiagnosticSink::new(root.clone()).unwrap();
-        let path = root.join("agenticjira.jsonl");
+        let path = root.join("agentpane.jsonl");
         for tail in [
             b"{\"partial\":".as_slice(),
             b"{\"partial\":\"\xf0\x9f".as_slice(),

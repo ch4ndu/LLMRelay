@@ -83,12 +83,12 @@ func teamPreparationStep(_ scope: PreparationScope) -> PreparationStep {
         return .ready
     }
     guard trip["setup_storage"] == "application", !trip["bundled_version"].text.isEmpty else {
-        return .blocked("Update the Taskdeck service to use the built-in workflow.")
+        return .blocked("Update the AgentPane service to use the built-in workflow.")
     }
     if setups.isEmpty && current.isNull {
         guard trip["active_config_revision_id"].isNull,
               trip["readiness"].oneOf("not_initialized", "needs_upgrade_review", "invalid") else {
-            return .blocked("Taskdeck couldn’t match the saved project settings. Refresh the project and check Diagnostics.")
+            return .blocked("AgentPane couldn’t match the saved project settings. Refresh the project and check Diagnostics.")
         }
         if !trip.inspectedForTeam {
             return .send(PreparationCommand("team-inspect", "Checking the project folder", [
@@ -106,7 +106,7 @@ func teamPreparationStep(_ scope: PreparationScope) -> PreparationStep {
         })
     }
     guard setups.count == 1, let setup = setups.first, setup.has("setup_operation_id", "validation_task_id") else {
-        return .blocked("Taskdeck couldn’t identify the pending team. Refresh the project and check Diagnostics.")
+        return .blocked("AgentPane couldn’t identify the pending team. Refresh the project and check Diagnostics.")
     }
     return TeamPreparation(scope: scope, setup: setup).next()
 }
@@ -141,7 +141,7 @@ private struct TeamPreparation {
               status["workspace_state"].oneOf("reserved", "recovery_required"),
               !sessions.contains(where: { $0["attempt_id"] == setup[attempt] }), scope.replies[key] == nil,
               !probe || (setup.canCheckTeam && setupRoles.allSatisfy({ TicketRole(setup.selection($0)["profile"]) == scope.roles[$0] }))
-        else { return recovery("Taskdeck couldn’t match the interrupted test folder to this task.") }
+        else { return recovery("AgentPane couldn’t match the interrupted test folder to this task.") }
         let request: J = probe
             ? ["kind": "trip", "action": "authorize_setup_probes", "setup_operation_id": setup["setup_operation_id"],
                "proposal_hash": setup["proposal_hash"]]
@@ -162,13 +162,13 @@ private struct TeamPreparation {
         guard setup["discovery_attempt_id"].present, setup["proposal"].isNull,
               control["quiescent"].flag, control["next_action"]["action"] == "change",
               selection.matchesSetupProfile(selection["profile"]), scope.replies["team-restart"] == nil
-        else { return recovery("Taskdeck couldn’t confirm that the previous Manager stopped.") }
+        else { return recovery("AgentPane couldn’t confirm that the previous Manager stopped.") }
         let grant = PreparationGrant("restart-" + setupID, "Restart the project check",
             "End the previous check and prepare a fresh test folder for this task. The old session can’t be resumed. Starting an agent needs separate approval.\n\n" +
             project["repository_path"].text + "\n\nManager · " + manager.summary)
         if hold {
             guard control["hold"].isNull, scope.replies["team-retire"] == nil else {
-                return recovery("Taskdeck couldn’t confirm the previous check ended.")
+                return recovery("AgentPane couldn’t confirm the previous check ended.")
             }
             return .send(PreparationCommand("team-retire", "Ending the interrupted check", [
                 "kind": "trip", "action": "stop_setup_manager", "setup_operation_id": setup["setup_operation_id"],
@@ -223,7 +223,7 @@ private struct TeamPreparation {
         guard setup["recoveries"].items.isEmpty else { return recovery("An earlier check needs attention.") }
         if let active = sessions.first(where: { !["exited", "launch_failed"].contains($0["status"].text) }) {
             guard ["launch_reserved", "running", "interrupt_requested"].contains(active["status"].text) else {
-                return recovery("Taskdeck couldn’t confirm that the previous check stopped.")
+                return recovery("AgentPane couldn’t confirm that the previous check stopped.")
             }
             let action = active["provider"] == "agy" ? "Open Sessions to review any folder trust request." :
                 "Open Sessions to see progress or respond to a request."
@@ -277,7 +277,7 @@ private struct TeamPreparation {
         if scope.checks == nil && checks.isEmpty { return .chooseChecks([]) }
         if let issue = teamCheckIssue(checks) { return .blocked(issue) }
         guard let proposal = taskTeamProposal(project: project, setup: setup, roles: scope.roles, checks: checks) else {
-            return recovery("Taskdeck couldn’t confirm the team settings or read the project instructions.")
+            return recovery("AgentPane couldn’t confirm the team settings or read the project instructions.")
         }
         if discovering {
             return .send(PreparationCommand(draftID, "Preparing team settings", [
@@ -332,7 +332,7 @@ private struct TeamPreparation {
                         live["attempt_id"] == attempt && live["task_id"] == setup["validation_task_id"] &&
                         live["generation"] == session["generation"] && live["role"] == session["role"] &&
                         (live["process_group_quiescent"] == true || live["process_group_quiescent"] == 1)
-                }) else { return recovery("Taskdeck couldn’t confirm that the previous check stopped.") }
+                }) else { return recovery("AgentPane couldn’t confirm that the previous check stopped.") }
                 guard scope.replies["team-revise"] == nil else {
                     return .blocked("A team check failed again. Review Sessions before preparing the task again.")
                 }
@@ -359,7 +359,7 @@ private struct TeamPreparation {
             }
         }
         guard Int64(remaining.count) == issued, Set(missing).isSubset(of: remaining), let role = remaining.first else {
-            return recovery("Taskdeck couldn’t match the remaining checks to this team.")
+            return recovery("AgentPane couldn’t match the remaining checks to this team.")
         }
         return check(role, discovery: false)
     }
@@ -410,7 +410,7 @@ private struct TeamPreparation {
               TicketRole(live["launch"]) == scope.roles[role],
               live["has_newer_generation"] == 0 || live["has_newer_generation"] == false,
               live["process_group_quiescent"] == 1 || live["process_group_quiescent"] == true else {
-            return recovery("Taskdeck couldn’t verify the stopped \(role.roleTitle) session.")
+            return recovery("AgentPane couldn’t verify the stopped \(role.roleTitle) session.")
         }
         let operation = "team-resume-" + session.id + "-" + live["transcript_epoch"].text
         return .send(PreparationCommand(operation, "Collecting the \(role.roleTitle) report", [
@@ -428,11 +428,11 @@ private struct TeamPreparation {
         let instructions = setup["proposal"]["guidance"].items.isEmpty ? "" : " Read AGENTS.md for project instructions."
         let checks = teamCommands(setup["proposal"]["verification"]).joined(separator: "\n")
         let grant = PreparationGrant(id, "Save this team for the project",
-            "Use these agents as the project defaults in Taskdeck. You can choose another team for each task. No project files or Git settings will change.\n\n" +
+            "Use these agents as the project defaults in AgentPane. You can choose another team for each task. No project files or Git settings will change.\n\n" +
             project["repository_path"].text + "\n\n" + roster + "\n\nModerate test coverage." + instructions +
             " Explain when documentation needs no update. External terminal automation is off.\n\n" +
             "Save these checks. Running them needs separate approval.\n" + checks)
-        return .send(PreparationCommand(id, "Saving the team in Taskdeck", [
+        return .send(PreparationCommand(id, "Saving the team in AgentPane", [
             "kind": "trip", "action": "adopt_installation", "project_id": project["id"],
             "expected_project_version": project["version"], "configuration": setup["proposal"]
         ], grant: grant) { response in

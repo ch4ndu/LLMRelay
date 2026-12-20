@@ -1,6 +1,6 @@
 # Recovery stabilization acceptance checklist
 
-## Native Taskdeck acceptance
+## Native AgentPane acceptance
 
 Use a disposable project and instance. Record the app build, CLI versions,
 workspace and observed outcome for each case. These are checks to perform.
@@ -8,7 +8,7 @@ The [build receipt](BUILDING.md#requirements-and-verification) and historical
 results below do not establish that the installed app passed them.
 
 - Start the service and choose **Add project**. Confirm the board opens,
-  automatic start stays off, and no agent starts. Save a draft, quit Taskdeck,
+  automatic start stays off, and no agent starts. Save a draft, quit AgentPane,
   confirm service shutdown and reopen. Check that the draft survives.
 - Choose **New task** in the same project. Try Single agent in a separate
   workspace and TRIP with a saved team. Confirm **Add to To do** explains

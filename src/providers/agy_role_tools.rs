@@ -335,11 +335,11 @@ async fn connected_tools(
         task_cli::request(socket, &request),
     )
     .await
-    .context("Timed out connecting the role helper to LLMRelay")??;
+    .context("Timed out connecting the role helper to AgentPane")??;
     let role = response
         .result
         .as_str()
-        .context("Missing role in LLMRelay connection response")?;
+        .context("Missing role in AgentPane connection response")?;
     ensure!(
         expected_role.is_none_or(|expected| expected == role),
         "The attached session has a different workflow role"
@@ -408,8 +408,8 @@ pub(crate) async fn serve(
                 };
                 tools = Some(connected_tools(socket, credential, expected_role, names).await?);
                 json!({"protocolVersion":version,"capabilities":{"tools":{}},
-                    "instructions":"Use these tools for LLMRelay role operations. For an ordinary TRIP task, call context_index and follow the returned cursors with context_page until every section is complete. For Single agent, read context. For qualification, follow the prescribed steps and retained recall restrictions. Submit the task's required outcome, evidence and metadata as the report tool's JSON argument. Reports and phase requests are checked by LLMRelay.",
-                    "serverInfo":{"name":"llmrelay-role","version":env!("CARGO_PKG_VERSION")}})
+                    "instructions":"Use these tools for AgentPane role operations. For an ordinary TRIP task, call context_index and follow the returned cursors with context_page until every section is complete. For Single agent, read context. For qualification, follow the prescribed steps and retained recall restrictions. Submit the task's required outcome, evidence and metadata as the report tool's JSON argument. Reports and phase requests are checked by AgentPane.",
+                    "serverInfo":{"name":"agentpane-role","version":env!("CARGO_PKG_VERSION")}})
             }
             ("ping", _) => json!({}),
             ("tools/list", Some(tools)) => {
@@ -611,7 +611,7 @@ mod tests {
     #[tokio::test]
     async fn role_tools_reject_native_events_and_caller_supplied_authority_before_ipc() {
         let tools: Vec<_> = TOOLS.iter().filter(|tool| tool.name != "report").collect();
-        let socket = Path::new("/nonexistent/llmrelay-role-tools-test");
+        let socket = Path::new("/nonexistent/agentpane-role-tools-test");
         for (name, args, expected) in [
             ("report", json!({}), "Unknown role tool"),
             ("hook", json!({}), "Unknown role tool"),

@@ -702,7 +702,7 @@ private struct WatchPane: View {
                 }
                 Text(verbatim: footer).lineLimit(2).foregroundColor(owner ? .green : .secondary)
                 if terminal.run.manager, terminal.run.interactive, agent.session["launch"]["argv"].items.first == "internal-codex-trip" {
-                    DesktopHelp("Talk to the Manager", "Type a question or correction and press Return. A follow-up can use quota. Use Taskdeck to stop work or approve a request. Other Codex commands are unavailable here.")
+                    DesktopHelp("Talk to the Manager", "Type a question or correction and press Return. A follow-up can use quota. Use AgentPane to stop work or approve a request. Other Codex commands are unavailable here.")
                 }
                 if agent.session["provider"] == "agy", let folder = agent.terminalFolder(model.identity) {
                     DesktopHelp("Antigravity folder trust",
@@ -725,7 +725,7 @@ private struct WatchPane: View {
         case .typing:
             Button("Return control", action: terminal.handBack)
                 .buttonStyle(.borderedProminent).controlSize(.small)
-                .help("Give the keyboard back to Taskdeck and keep watching.")
+                .help("Give the keyboard back to AgentPane and keep watching.")
         case .watching, .occupied:
             if terminal.run.interactive {
                 Button("Take keyboard", action: terminal.take).controlSize(.small)
@@ -738,7 +738,7 @@ private struct WatchPane: View {
     private var footer: String {
         if terminal.mode == .failed { return "Disconnected" }
         if owner && terminal.run.manager && agent.session["launch"]["argv"].items.first == "internal-codex-trip" {
-            return "Return sends text · Use Taskdeck to stop or approve"
+            return "Return sends text · Use AgentPane to stop or approve"
         }
         if owner { return "You have the keyboard · Return control before leaving" }
         if !terminal.run.interactive { return "Live activity · View only" }
@@ -927,7 +927,7 @@ private struct SessionDetail: View {
         case "interrupt_requested": return "Stopping the agent. Wait for confirmation before continuing."
         default: break
         }
-        if !session.stopped { return "Taskdeck can’t confirm that this agent has stopped. Check Diagnostics before starting more work." }
+        if !session.stopped { return "AgentPane can’t confirm that this agent has stopped. Check Diagnostics before starting more work." }
         return session["latest_invocation_report"].isNull
             ? "Agent stopped without a final report. Review the saved output before continuing."
             : "Agent stopped. Its report is saved. Review the task before continuing."
@@ -1124,7 +1124,7 @@ private struct SessionAccess: View {
                 }
             } else if agy {
                 startup
-                Text("Use Taskdeck for recovery. Starting AGY yourself can’t reconnect this session. Resuming can use account quota.")
+                Text("Use AgentPane for recovery. Starting AGY yourself can’t reconnect this session. Resuming can use account quota.")
             }
             if (waiting || (agy && stage == .turnError)) && session["native_turn"]["failure"].isNull {
                 DisclosureGroup("Sign-in or usage limits") {
@@ -1183,7 +1183,7 @@ private struct SessionAccess: View {
                 Text(resumed
                      ? "Resumed session · AGY can ask again because this session can’t save trust in your global settings."
                      : "AGY uses a separate folder for each session. It may ask for trust again on resume.")
-                DesktopHelp("Why AGY asks again", "Compare the prompt with Terminal folder above. Trusting the project checkout alone doesn’t cover this folder. Taskdeck protects your CLI settings from changes by agents. Pairing cmux only helps you reach the terminal.")
+                DesktopHelp("Why AGY asks again", "Compare the prompt with Terminal folder above. Trusting the project checkout alone doesn’t cover this folder. AgentPane protects your CLI settings from changes by agents. Pairing cmux only helps you reach the terminal.")
             }
         }
         let terminal = SurfaceStatus(session["cmux_surface"])
@@ -1274,9 +1274,7 @@ private struct TerminalCommands {
               process.containsText("native_start_marker", "observed_started_at") else { return nil }
         let values = [executable, root, process["native_start_marker"].text, process["observed_started_at"].text]
         guard values.allSatisfy({ $0.rangeOfCharacter(from: .controlCharacters) == nil }) else { return nil }
-        func quoted(_ value: String) -> String {
-            "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        }
+        let quoted = BundledCLI.quoted
         let cli = quoted(executable), folder = quoted(root)
         pair = "\(cli) service --data-dir \(folder) --expected-instance-key \(key) pair-cmux"
         handBack = "\(cli) capability --data-dir \(folder) return-keyboard --session \(session.id) --expected-epoch \(session.epoch)"
@@ -1307,7 +1305,7 @@ private struct TerminalAccess: View {
     private var commands: TerminalCommands? {
         guard let key = scope.identity?.instanceKey, let root = scope.model.managedDataDirectory else { return nil }
         return TerminalCommands(root: root, key: key,
-            executable: Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/llmrelay").path, session: session)
+            executable: BundledCLI.url.path, session: session)
     }
 
     var body: some View {
@@ -1388,7 +1386,7 @@ private struct TerminalAccess: View {
                     }
                 }
                 Divider()
-                Text("Connect cmux to Taskdeck").font(.headline)
+                Text("Connect cmux to AgentPane").font(.headline)
                 Text("Paste the pairing command into a regular cmux terminal. After pairing, choose Open in cmux again. Repeat after either cmux or the service restarts.")
                 CopyReviewText(title: "Copy pairing command", text: commands.pair)
             }.frame(maxWidth: .infinity, alignment: .leading)
@@ -1821,12 +1819,12 @@ private struct SessionFailures: View {
                     Text(verbatim: "Provider hold · \(hold["cause"].text)").bold()
                     Text(verbatim: hold["remedy"].text)
                     if hold.containsText("expires_at") {
-                        Text(verbatim: "Taskdeck cooldown until \(hold["expires_at"].localTime). The provider may use a different reset time.")
+                        Text(verbatim: "AgentPane cooldown until \(hold["expires_at"].localTime). The provider may use a different reset time.")
                     }
                     Text("Check your provider’s limit first. Lifting this app hold won’t reset your quota. Approved work may continue and use credits.")
                     if session.stopped && hold.identifiesRun(session) && hold.containsText("id")
                         && hold["task_version"].revisionValid && (agent.task.isNull || hold["task_version"] == agent.task["version"]) {
-                        Button("Lift Taskdeck hold…") { release(hold) }
+                        Button("Lift AgentPane hold…") { release(hold) }
                     } else {
                         Text("Wait for the session to stop and choose Check again. The hold must still match this task.")
                     }
@@ -1864,7 +1862,7 @@ private struct SessionFailures: View {
         let command: J = ["kind": "release_provider_failure_hold", "task_id": hold["task_id"],
                           "attempt_id": hold["attempt_id"], "session_id": hold["session_id"],
                           "hold_id": hold["id"], "expected_task_version": hold["task_version"]]
-        scope.command(command, "Lift Taskdeck hold", "Remove this hold in Taskdeck only. Your provider’s limit won’t change. Approved work may continue and use credits.\n\(agent.details)\nHold \(hold.id)",
+        scope.command(command, "Lift AgentPane hold", "Remove this hold in AgentPane only. Your provider’s limit won’t change. Approved work may continue and use credits.\n\(agent.details)\nHold \(hold.id)",
                       entity: "provider_failure_hold", id: hold.id) { result in
             let version = result["version"]
             guard result["state"] == "released" ? version.isNext(after: hold["task_version"]) : version == hold["task_version"]
@@ -2149,7 +2147,7 @@ private struct PermissionInbox: View {
             }
             if !service.isEmpty {
                 Text("Service checks").font(.headline)
-                Text("Taskdeck runs these checks. Agent permissions stay separate.")
+                Text("AgentPane runs these checks. Agent permissions stay separate.")
                 ForEach(service.indices, id: \.self) { index in
                     let check = service[index]
                     if let task = scope.state["tasks"].items.first(where: { $0["active_attempt"]["id"] == check["attempt_id"] }) {
@@ -2395,7 +2393,7 @@ private struct PermissionCard: View {
                 }
             }
         } else if request.permissionDeliveryPending {
-            Text("Taskdeck can’t confirm the original session. Check earlier recordings before continuing.")
+            Text("AgentPane can’t confirm the original session. Check earlier recordings before continuing.")
             Text(verbatim: "Session " + request["session_id"].text).textSelection(.enabled)
             if let openedSession, session.isNull, !project.id.isEmpty, !task.id.isEmpty,
                task["project_id"].text == project.id, !request["session_id"].text.isEmpty {
@@ -2463,7 +2461,7 @@ private struct PermissionCard: View {
         let reviewable = permissionCommand(request) != nil && !sensitive
         Text("Allow once lets this command run one time. Deny refuses this request. Continuing can use account quota.")
         if !request["native_correlation_available"].flag {
-            Text("Taskdeck can’t confirm an answer given in the terminal. If you already answered, check the result before deciding here.")
+            Text("AgentPane can’t confirm an answer given in the terminal. If you already answered, check the result before deciding here.")
         }
         HStack {
             Button("Allow once…") { decide("approve_once", "Allow once") }

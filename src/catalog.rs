@@ -22,7 +22,7 @@ const LIMIT: usize = 512 * 1024;
 const UNAVAILABLE: &str =
     "Compatibility updates are unavailable. Check your connection or import a signed update.";
 const INVALID: &str =
-    "This update could not be verified. Download a current signed update from LLMRelay.";
+    "This update could not be verified. Download a current signed update from AgentPane.";
 const INVALID_CACHE: &str = "Saved compatibility information is damaged. Restore the last signed catalog before starting provider work.";
 
 #[derive(Deserialize)]
@@ -169,7 +169,7 @@ impl Payload {
     fn check_profiles(&self) -> Result<()> {
         for e in &self.entries {
             validate_profile(e.provider, &e.version, &e.profile, &e.scope).context(
-                "This catalog requires a different LLMRelay version. Check for an app update.",
+                "This catalog requires a different AgentPane version. Check for an app update.",
             )?;
         }
         Ok(())
@@ -768,7 +768,7 @@ pub(crate) fn request(
         expires_at: current.map(|p| p.expires_at),
         problem: state.settings.problem.clone().or_else(|| {
             state.skipped.then(|| {
-                "Some entries require a newer version of LLMRelay. Check for an app update.".into()
+                "Some entries require a newer version of AgentPane. Check for an app update.".into()
             })
         }),
         conversation_versions,
@@ -917,7 +917,7 @@ mod tests {
 
     #[test]
     fn cached_updates_are_instance_scoped_and_cannot_undo_withdrawals() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("llmrelay-catalog-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("agentpane-catalog-{}", uuid::Uuid::new_v4()));
         let (first, key) = signed(&example(1));
         let catalog = Catalog::load(&root, &key)?;
         let bundles = BundleSet::embedded().with_catalog(catalog.clone());
@@ -1026,7 +1026,7 @@ mod tests {
 
     #[test]
     fn expired_catalog_blocks_new_access_and_honors_revocations() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("llmrelay-expiry-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("agentpane-expiry-{}", uuid::Uuid::new_v4()));
         let mut expired = example(1);
         expired["expires_at"] = json!(Utc::now() - chrono::Duration::seconds(30));
         expired["revoked_versions"] = json!([{"provider":"agy","version":"1.6.0"}]);

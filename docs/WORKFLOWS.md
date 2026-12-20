@@ -49,7 +49,7 @@ The Manager coordinates an Explorer, Plan Reviewer, Implementer, Code
 Reviewer and fresh Final Verifier. One provider can fill multiple roles.
 Each role keeps its own session and authority. A team can mix Codex, Claude
 and Antigravity when the exact CLI, model, effort and workspace have passed
-the required checks. Taskdeck never substitutes a provider when a check
+the required checks. AgentPane never substitutes a provider when a check
 fails or capacity runs out.
 
 Earlier Antigravity checks cover 1.5.25, 1.5.30, 1.5.31, 1.5.32 and 1.6.0
@@ -75,11 +75,11 @@ rechecks the latest recorded state. If an item changes, refresh before
 trying again. See [restoration and recovery](OPERATIONS.md#stop-and-recover)
 for restart previews, capacity delays and recovery records.
 
-### How Taskdeck runs TRIP
+### How AgentPane runs TRIP
 
-Taskdeck bundles TRIP Explorer 0.15.3 from the local source commit
+AgentPane bundles TRIP Explorer 0.15.3 from the local source commit
 `01f14352da164d508a10432fbacfd18a49b76a3f`. The source manifest pins the
-templates and optional helpers by content. A separate Taskdeck overlay
+templates and optional helpers by content. A separate AgentPane overlay
 controls role launch, context, build ownership, reviews and approval gates.
 Standalone workflow tools have no authority to launch or approve managed tasks.
 
@@ -90,7 +90,7 @@ A project-local installation is informational. Team setup reads approved
 project guidance and leaves standalone files alone. Older file-based
 activations and attempt history keep their original identities.
 
-Registering a Git repository creates a project record. Taskdeck prepares the selected workflow when you add a task to To do. Explorer runs only when the workflow's recorded conditions require it. Existing `final_reviewer` identifiers remain a storage compatibility detail.
+Registering a Git repository creates a project record. AgentPane prepares the selected workflow when you add a task to To do. Explorer runs only when the workflow's recorded conditions require it. Existing `final_reviewer` identifiers remain a storage compatibility detail.
 
 ## Create and run tasks
 
@@ -101,7 +101,7 @@ Registering a Git repository creates a project record. Taskdeck prepares the sel
    Review the saved folder if the commit changed.
 3. **Save draft** keeps your edits for later. **Add to To do** starts
    [preparation](PROJECT_SETUP.md#choose-your-setup-path). Keep the app running
-   and the task selected. Taskdeck checks the chosen settings, asks before
+   and the task selected. AgentPane checks the chosen settings, asks before
    using quota and runs the approved checks without separate role launches.
 4. Review access and confirm queueing. New projects have **Automatic start**
    off. Turn it on for the project when eligible tasks may use quota.
@@ -172,13 +172,13 @@ a queued task that has never started. A change returns the task to Drafts.
 Choose **Prepare and queue** to check it again. Once work starts, create a new
 task to switch workflows. Recipes and schedules keep their own revisions.
 
-Taskdeck checks the writer against the selected project configuration
+AgentPane checks the writer against the selected project configuration
 and asks before testing or activating a new combination. Optional checks
 come from that configuration. If a check pauses, choose **View agent check**
 from the draft. See [Single agent setup](PROJECT_SETUP.md#single-agent-setup).
 
 The run moves through **Agent work**, **Result** (the agent submitted a
-structured result and Taskdeck waits for its processes to stop before capturing
+structured result and AgentPane waits for its processes to stop before capturing
 the worktree), **Checks** (only when checks were selected) and **Your review**.
 Each selected check is required. Review the exact command before choosing
 **Allow one check** or **Allow for this run**. **Deny** blocks that check.
@@ -194,7 +194,7 @@ it in the ticket history without asking the writer to do more work.
 
 ### Deliver an accepted result in either workflow
 
-For a separate workspace, acceptance keeps the result in Taskdeck and leaves
+For a separate workspace, acceptance keeps the result in AgentPane and leaves
 your original folder untouched. Open the completed task’s **Changes** tab.
 Choose **View accepted changes** to compare files. **Apply to project**
 offers to update a clean original checkout when the result is eligible.
@@ -202,7 +202,7 @@ Inspect the entire file list before confirming. **Undo** is available only
 while the checkout and applied files still match. See
 [delivery limits and recovery](TASKDECK_LEDGER_DELIVERY.md#applying-a-result).
 
-Choose **Save copy…** outside your projects and Taskdeck data to get a new
+Choose **Save copy…** outside your projects and AgentPane data to get a new
 folder with the saved project under `Files` and a `Changes.json` record of the
 starting commit and removals. When the original Git history is unavailable,
 the record lists unverified absences separately and leaves the comparison
@@ -211,10 +211,10 @@ permissions and safe relative links. It excludes Git history. If a link or
 permission cannot be preserved safely, the app stops before publishing the copy.
 
 **Save patch…** writes the full text change, including setup files added since
-the starting commit, to a new file outside your projects and Taskdeck data.
+the starting commit, to a new file outside your projects and AgentPane data.
 Use your Git app to apply the patch to a clean copy of that commit. If the
 change includes binary files, links, unsupported permission changes or exceeds
-the size limits, Taskdeck explains the problem and saves nothing. For an
+the size limits, AgentPane explains the problem and saves nothing. For an
 original-folder run, the changes are already in that folder. Record integration
 on a dependent ticket only after merging the changes yourself.
 
@@ -233,7 +233,7 @@ Single agent is available for supported Codex and Claude writers and for AGY
 1.5.25, 1.5.30, 1.5.31, 1.5.32 or 1.6.0 on macOS with `gemini-4-neon-high`, high effort, and an isolated worktree.
 The [native verification record](provider-qualification-20261011.md) documents
 provider checks and ordinary task execution, including a controlled Claude
-restart and acceptance in Taskdeck. Your own profile must still pass its admission
+restart and acceptance in AgentPane. Your own profile must still pass its admission
 check before activation; a result from another installation does not activate it.
 Follow [Single agent setup](PROJECT_SETUP.md#single-agent-setup).
 
@@ -302,7 +302,7 @@ The existing attachment connection holds a short, renewed input lease for you on
 
 A current manager code-review transition proposal suppresses further frozen-candidate reminders while its native turn finishes. This checks the exact manager generation, source phase, task version, plan, and candidate; it does not authorize transition before verified idle or process quiescence. Stale proposals do not suppress the reminder.
 
-Where **Queue guidance** is offered, Taskdeck submits the message once. The message stays queued while a viewer owns input or while native work is active, and is delivered automatically after matching native submit/stop evidence and known helper descendants have exited. Claude must explicitly report empty background-task and scheduled-wakeup registries; missing or nonempty registries keep guidance queued, including after denied commands. Outstanding permission requests also prevent automatic delivery. For an exact pending service-owned Manager obligation, an otherwise current native turn whose latest real Stop has incomplete tool-hook bookkeeping may receive one service-initiated SIGINT stop request, distinct from verified native idle; the service still requires current generation, credential, invocation, candidate, permission, input, guidance, control, recovery, and whole-process-quiescence fences before it can retain-resume or transition. The atomic claim and the signal path are one-shot: another interrupt entry point does not send another signal, and drain reports the request separately as already pending. Completed checks/final-Explorer evidence and a completed final handoff are also held until the exact current Manager is either at a verified idle boundary or has exited with positively recorded whole-process quiescence; evidence recorded during a live busy turn is not consumed early. The stop has no timeout-based escalation and grants no blanket permission. If the process does not exit within the durable graceful-stop deadline, it enters explicit recovery with revoked role credentials and exact process controls; the service never fabricates idle, delivery, acknowledgement, or completion. Retained resume preserves the saved native invocation and its identity. The host-restart path adds a fixed interruption notice to its separately recorded delivered text so the agent verifies in-flight effects before repeating a command; ordinary resume does not add that notice. The Manager loads current obligations and queued notices from role context. Guidance uses a framed terminal paste and a separate Enter under the same input lease. Only matching native submission evidence advances it to submitted; only the role acknowledgement advances it to acknowledged. Taskdeck shows queued, written, submitted, and acknowledged states separately.
+Where **Queue guidance** is offered, AgentPane submits the message once. The message stays queued while a viewer owns input or while native work is active, and is delivered automatically after matching native submit/stop evidence and known helper descendants have exited. Claude must explicitly report empty background-task and scheduled-wakeup registries; missing or nonempty registries keep guidance queued, including after denied commands. Outstanding permission requests also prevent automatic delivery. For an exact pending service-owned Manager obligation, an otherwise current native turn whose latest real Stop has incomplete tool-hook bookkeeping may receive one service-initiated SIGINT stop request, distinct from verified native idle; the service still requires current generation, credential, invocation, candidate, permission, input, guidance, control, recovery, and whole-process-quiescence fences before it can retain-resume or transition. The atomic claim and the signal path are one-shot: another interrupt entry point does not send another signal, and drain reports the request separately as already pending. Completed checks/final-Explorer evidence and a completed final handoff are also held until the exact current Manager is either at a verified idle boundary or has exited with positively recorded whole-process quiescence; evidence recorded during a live busy turn is not consumed early. The stop has no timeout-based escalation and grants no blanket permission. If the process does not exit within the durable graceful-stop deadline, it enters explicit recovery with revoked role credentials and exact process controls; the service never fabricates idle, delivery, acknowledgement, or completion. Retained resume preserves the saved native invocation and its identity. The host-restart path adds a fixed interruption notice to its separately recorded delivered text so the agent verifies in-flight effects before repeating a command; ordinary resume does not add that notice. The Manager loads current obligations and queued notices from role context. Guidance uses a framed terminal paste and a separate Enter under the same input lease. Only matching native submission evidence advances it to submitted; only the role acknowledgement advances it to acknowledged. AgentPane shows queued, written, submitted, and acknowledged states separately.
 
 Queued ordinary user guidance for the current Manager offers **Edit guidance** and **Cancel guidance** until delivery is reserved. Both actions check the task version and message revision; edits retain the existing nonblank and encoded submission-size validation. If an edit wins before reservation, delivery defers the stale prepared text and a later ordinary evaluation can use the new revision. If reservation wins, the change is refused. Submitted or uncertain text, generated reminders, and historical generations cannot be changed through these controls. Cancelled guidance remains recorded.
 
@@ -315,7 +315,7 @@ for the exact attempt and current candidate as `current_explorer_evidence`, with
 its reporting generation and a `pending` or `quiescent` state. The full recorded
 summary and up to 256 KiB of evidence text accompany that decision. An explicit
 `evidence_truncated` flag and `evidence_total_count` identify omitted items, which
-remain available to you in Taskdeck. Roles must disclose the omission,
+remain available to you in AgentPane. Roles must disclose the omission,
 avoid claiming complete consumption, and request the missing evidence through
 guidance from the user. Only the user can inspect the app. Roles must
 not access the user control channel. The bounded historical decision list retains
@@ -323,7 +323,7 @@ metadata without outcome text; older or different-candidate findings do not
 satisfy the current obligation.
 
 During planning, after the reporting Explorer generation has exited and every
-one of its sessions has positively recorded process-group quiescence, Taskdeck
+one of its sessions has positively recorded process-group quiescence, AgentPane
 queues one findings notice per decision and current effective running Manager
 generation through the existing guidance path. A submitted current plan takes
 precedence, and an absent or exited Manager keeps its existing dispatch or resume
@@ -351,7 +351,7 @@ For the admitted Claude Code 2.1.289 contract and the isolated Claude Code
 2.1.347 and 2.1.351 Managers, automatic guidance uses a
 JSON-encoded text envelope so slash commands, mentions, shell prefixes and image
 paths remain guidance text instead of native terminal actions. The original
-body remains unchanged in Taskdeck and audit. Before writing, the service
+body remains unchanged in AgentPane and audit. Before writing, the service
 records the exact submitted form and its digest with the session, transcript
 epoch and resume invocation; the encoded form must fit the existing input limit.
 A matching native submission advances only that delivery, and acknowledgment
@@ -360,7 +360,7 @@ Older deliveries without an encoded snapshot still match their original raw
 body; uncertain deliveries are never transformed and resent. Unsupported Claude
 bindings fail before writing; only the terminal-based Codex adapter uses paste for queued messages.
 
-When an agent asks a question or reports that it is blocked, the task waits for you. Where supported, **Send reply** targets the exact Manager session that asked the question. In an interactive structured Codex session, type your reply in Watch. Other waits have no reply form. If the same agent then sends a newer, usable report, for example a finished plan, Taskdeck releases the wait by itself exactly once and continues from that report; you do not also need to choose **Continue**. The wait stays in place while a permission request, keyboard control, an unconfirmed guidance delivery, a recovery, a pending control, or another unread blocked report still needs you. Only an agent's newest report can hold its task: older questions it has already moved past are retired once and recorded, so **Retry** or **Continue** never brings an answered question back, and a report made while the task waited stays available afterwards instead of being treated as stale.
+When an agent asks a question or reports that it is blocked, the task waits for you. Where supported, **Send reply** targets the exact Manager session that asked the question. In an interactive structured Codex session, type your reply in Watch. Other waits have no reply form. If the same agent then sends a newer, usable report, for example a finished plan, AgentPane releases the wait by itself exactly once and continues from that report; you do not also need to choose **Continue**. The wait stays in place while a permission request, keyboard control, an unconfirmed guidance delivery, a recovery, a pending control, or another unread blocked report still needs you. Only an agent's newest report can hold its task: older questions it has already moved past are retired once and recorded, so **Retry** or **Continue** never brings an answered question back, and a report made while the task waited stays available afterwards instead of being treated as stale.
 
 A supported, attributable provider failure places a durable hold on automatic work for the affected
 role and lane. Claude may report subscription allowance rejection as `rate_limit`;
@@ -379,7 +379,7 @@ If the release response is uncertain, refresh and check the current state before
 retrying. An accepted newer turn supersedes that session's older holds, and an
 explicitly approved role replacement retires the replaced role's holds. Stop and tool
 activity alone do not clear them. Failure attribution and identifiers appear in
-**Technical details**. The cooldown is Taskdeck's own restriction, not a claimed
+**Technical details**. The cooldown is AgentPane's own restriction, not a claimed
 provider reset time.
 
 The attention inbox also records observations that may need investigation. These
@@ -413,7 +413,7 @@ independent permission and recovery reasons remain visible. Older sessions named
 by an open observation are included beyond the usual newest-200 list and can also
 appear in past sessions under **More → Sessions**.
 
-A Codex manager turn sometimes ends without a completion hook for every tool it started. Taskdeck then treats the turn as finished only after the service has checked, for the manager's exact current session, credential, invocation and hooks, that nothing else is pending (permission, keyboard control, uncertain guidance, control, switch, restart, recovery, capture or check) and the process inventory shows the manager idle. A completion hook that arrives late for a tool from that turn counts as bookkeeping; any new work keeps the turn busy. Elapsed time or a quiet terminal is never used. Queued guidance, such as your answer, is delivered only after that boundary, and it counts as submitted only when the manager's own prompt-submit event carries exactly its text.
+A Codex manager turn sometimes ends without a completion hook for every tool it started. AgentPane then treats the turn as finished only after the service has checked, for the manager's exact current session, credential, invocation and hooks, that nothing else is pending (permission, keyboard control, uncertain guidance, control, switch, restart, recovery, capture or check) and the process inventory shows the manager idle. A completion hook that arrives late for a tool from that turn counts as bookkeeping; any new work keeps the turn busy. Elapsed time or a quiet terminal is never used. Queued guidance, such as your answer, is delivered only after that boundary, and it counts as submitted only when the manager's own prompt-submit event carries exactly its text.
 
 ### When progress stops
 
@@ -426,7 +426,7 @@ Diagnostics** for service issues. The service records each distinct failure
 once while it retries. The issue clears after the step succeeds.
 
 A task’s saved settings and the effective settings of a running session can
-differ. Taskdeck records the task, attempt, role, generation, configuration
+differ. AgentPane records the task, attempt, role, generation, configuration
 revision and immutable launch settings. Verification belongs to that exact
 scope. A new provider or model never silently changes a live generation.
 Previously recorded replacements require the correct evidence, checkpoint,
@@ -441,11 +441,11 @@ In **Decisions**, choose **Open full plan** to read the plan. If it changes,
 **Show the current plan** replaces the earlier text. If the decision ends,
 the unchanged plan can remain visible for reference. Reading grants no
 approval. **Request plan changes** sends feedback to the Manager.
-Taskdeck shows any additional paid review before confirmation. The revised
+AgentPane shows any additional paid review before confirmation. The revised
 plan needs an enabled project check and independent review.
 
 **Approve plan** and **Allow file changes** are separate decisions.
-Taskdeck rechecks that the permission request matches the approved plan.
+AgentPane rechecks that the permission request matches the approved plan.
 Requesting rework records feedback in a linked attempt. Approval can carry
 over only when task scope and the complete team configuration are unchanged.
 
@@ -468,7 +468,7 @@ Open **Decisions → Checks** to inspect commands, selections, permissions and c
 
 A check executes only after its actual command and scope are approved. Choose **Allow one check** or **Deny**. For eligible commands, review **Allow future checks in this project** before choosing **Create project rule**. A reusable rule is available only when the structured executable and arguments can be represented safely; its preview explains the executable family, argument coverage, and scope. Shell syntax and unsupported wrapper forms require exact approval. Rules can be revoked, and a matching rule never selects a new check or bypasses the reviewed command, current candidate, working directory, or input-freshness requirements.
 
-Service-run check grants are separate from native agent grants. An approval made for a sandboxed Codex or Claude action does not authorize Taskdeck to execute that command itself. The service holds the one build slot, checks writer quiescence and the frozen candidate, and records command, inputs, configuration, elapsed time, and result. Unaffected evidence can be reused; changed inputs invalidate the relevant checks. A passing build or review alone cannot satisfy the manager's request-verification gate.
+Service-run check grants are separate from native agent grants. An approval made for a sandboxed Codex or Claude action does not authorize AgentPane to execute that command itself. The service holds the one build slot, checks writer quiescence and the frozen candidate, and records command, inputs, configuration, elapsed time, and result. Unaffected evidence can be reused; changed inputs invalidate the relevant checks. A passing build or review alone cannot satisfy the manager's request-verification gate.
 
 During implementation, ordinary implementer role context includes the current
 manager's latest `needs_input` repair feedback when it names the same approved
@@ -569,7 +569,7 @@ archived recipe can be replaced by a new recipe. Never-started backlog drafts ma
 archived from task detail and listed in History. Restore
 returns them to backlog; it does not repair stale pins or make them Ready.
 
-A plan/code reviewer stopped before a native session identity was recorded cannot be exact-resumed. A resume inspection can record current prepared runtime identity without reserving or launching a provider. Once the stopped session, unchanged profile, current frozen review, supported runtime proof, and remaining review allowance all match, Taskdeck offers an explicit fresh accounted replacement. Missing proof or an existing native identity does not use this startup-replacement route. The original delivered call remains spent; final verification and other roles are excluded. A later inspection may append the missing runtime observation to rejection history without rewriting the original rejection.
+A plan/code reviewer stopped before a native session identity was recorded cannot be exact-resumed. A resume inspection can record current prepared runtime identity without reserving or launching a provider. Once the stopped session, unchanged profile, current frozen review, supported runtime proof, and remaining review allowance all match, AgentPane offers an explicit fresh accounted replacement. Missing proof or an existing native identity does not use this startup-replacement route. The original delivered call remains spent; final verification and other roles are excluded. A later inspection may append the missing runtime observation to rejection history without rewriting the original rejection.
 
 ## Accepted turns, superseded reports and permission waits
 
@@ -608,7 +608,7 @@ reads or pagination. See [comparison scope and limits](OPERATIONS.md#workflow-an
 Codex usage is presentation-only evidence from uniquely attributed admitted-version
 response records. Counts belong to the accepted managed turn and original
 invocation; replay does not reassign them. Session and task totals remain partial
-observations, independently of Taskdeck's bounded session list. Missing,
+observations, independently of AgentPane's bounded session list. Missing,
 conflicting or unsafe evidence is unavailable, never a fabricated zero.
 
 The existing cycle observes usage without spending a workflow action. Usage
@@ -660,7 +660,7 @@ against the current files.
 TRIP and Single agent receive recent and cited excerpts. Ordinary TRIP
 agents can request more entries. The fresh Final Verifier receives neither
 ledger history nor approved notes or conversation excerpts. Put requirements
-in the task or approved plan. Taskdeck does not import private CLI histories
+in the task or approved plan. AgentPane does not import private CLI histories
 into this ledger. See [shared project history](TASKDECK_LEDGER_DELIVERY.md#shared-project-history).
 
 ## Project knowledge with explicit provenance

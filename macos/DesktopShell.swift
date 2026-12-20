@@ -252,14 +252,14 @@ struct DesktopShell: View {
                 if !workspace.notice.isEmpty { notice(workspace.notice) }
                 if workspace.notificationsDenied {
                     HStack {
-                        Text("macOS blocked notifications. Allow alerts for Taskdeck, then check Notifications in Settings.")
+                        Text("macOS blocked notifications. Allow alerts for AgentPane, then check Notifications in Settings.")
                         Spacer()
                         Button("Notification settings") { send(.notificationSettings) }
                     }.padding(10)
                     Divider()
                 }
                 if let status = workspace.status, status.needsUpdate && status.observed == .running {
-                    notice("This app and the installed service differ. When work is idle, choose Stop service in the Taskdeck menu, then Update service.")
+                    notice("This app and the installed service differ. When work is idle, choose Stop service in the AgentPane menu, then Update service.")
                 }
                 if model.readOnly && model.hasOpenWork {
                     HStack {
@@ -348,7 +348,7 @@ struct DesktopShell: View {
                 if let image = appIcon.image {
                     Image(nsImage: image).resizable().frame(width: 28, height: 28).accessibilityHidden(true)
                 }
-                Text("Taskdeck").font(.title3.bold())
+                Text("AgentPane").font(.title3.bold())
                 Spacer()
                 DesktopHelp("Workspace", "Press ⌘N for a new task, ⌘F to search the board and ⌘R to refresh. ⌘W closes this window. ⌘1 reopens it. Quitting stops the local service and can interrupt active work.")
             }.padding(.horizontal, 16).frame(height: 52)
@@ -421,7 +421,7 @@ struct DesktopShell: View {
             AppIconPicker(selection: $appIcon)
             Divider()
             Label(workspace.serviceLabel, systemImage: "server.rack")
-            Text("Closing this window keeps the service running. Stop service leaves the app open. Quit Taskdeck stops both.")
+            Text("Closing this window keeps the service running. Stop service leaves the app open. Quit AgentPane stops both.")
                 .font(.callout).foregroundColor(.secondary)
             Text(verbatim: workspace.path).font(.caption).textSelection(.enabled).foregroundColor(.secondary)
             if let status = workspace.status {
@@ -431,7 +431,7 @@ struct DesktopShell: View {
             Divider()
             Label("Notifications", systemImage: "bell")
             if workspace.notificationsDenied {
-                Text("Allow Taskdeck alerts in macOS Notifications.").font(.callout)
+                Text("Allow AgentPane alerts in macOS Notifications.").font(.callout)
                 Button("Notification settings…") { settings = false; send(.notificationSettings) }
             }
             if !workspace.notificationsDenied || workspace.notificationsEnabled {

@@ -166,7 +166,7 @@ def prepare(version, identity):
     if installed != version:
         raise ValueError(f"Expected {version}. No fallback or installation.")
     subprocess.run(["cmux", "workspace", "list"], stdout=subprocess.DEVNULL, check=True, timeout=5)
-    executable = build("build", "--bin", "llmrelay")
+    executable = build("build", "--bin", "agentpane")
     test = build("test", "--lib", "--no-run")
     listing = subprocess.check_output([test, "--ignored", "--list"], text=True)
     for case in (CASE, TRUST_CASE):
@@ -193,7 +193,7 @@ def run_qualification(executable, test, version, identity, *, trust_only):
         raise ValueError("The Claude installation changed before launch. Run preflight again.")
     inputs = dict(PROFILE, exact_version=version, executable=executable, dir=str(directory), cmux="1")
     for name, value in inputs.items():
-        env["LLMRELAY_NATIVE_QUALIFICATION_" + name.upper()] = value
+        env["AGENTPANE_NATIVE_QUALIFICATION_" + name.upper()] = value
     case = TRUST_CASE if trust_only else CASE
     plan = "Trust rehearsal only." if trust_only else "One paid pair after trust, no retries."
     print(f"{plan} Review folder trust in cmux. Evidence in {directory}", flush=True)

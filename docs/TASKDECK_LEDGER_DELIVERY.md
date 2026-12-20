@@ -33,7 +33,7 @@ projection. The app reads no provider-private histories or terminal captures
 for this feature. Shared reports should never contain secrets. Automated
 redaction cannot recognize every possible secret.
 
-Taskdeck shares a small amount of recent history. Choose **Use in new task**
+AgentPane shares a small amount of recent history. Choose **Use in new task**
 to point to a specific earlier finding. Automatic extraction and matching of
 lessons is a [future proposal](TASKDECK_SHARED_MEMORY_PLAN.html).
 
@@ -66,7 +66,7 @@ first, choose **View accepted changes**. See [the comparison window](OPERATIONS.
    original checkout on its starting commit, with no staged or local changes.
 2. Choose **Apply to project**. Read the complete file list, including any
    setup files hidden in the normal comparison. Confirm the destination.
-3. Use **Show in Finder** to inspect the project. Taskdeck creates no commit
+3. Use **Show in Finder** to inspect the project. AgentPane creates no commit
    and pushes nothing. **Undo** restores the original contents only if the
    applied files, checkout, branch and starting commit still match.
 
@@ -82,7 +82,7 @@ integrate a result separately.
 ## If delivery stops
 
 **Check project again** rechecks the checkout. Preserve any later edits before
-retrying. Taskdeck saves a private backup under the instance’s
+retrying. AgentPane saves a private backup under the instance’s
 `artifacts/delivery-<operation-id>` directory. The zero-based list in
 `files.json` maps each path to its `before-<index>` backup, if previously
 present. Keep these folders private and intact while investigating a failure.
@@ -90,7 +90,7 @@ present. Keep these folders private and intact while investigating a failure.
 Delivery moves one file at a time. An interrupted operation can leave some
 changes in place. Its durable reservation keeps queued work from starting on
 that repository. Archiving the task and relinking its project must also wait.
-Reopen the same task and choose **Resume Apply** or **Resume Undo**. Taskdeck
+Reopen the same task and choose **Resume Apply** or **Resume Undo**. AgentPane
 checks the complete backup, staged files and every destination before moving
 another file. If changes conflict, compare the project and backup. **Keep current
 files and stop delivery** explicitly releases the reservation while preserving

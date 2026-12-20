@@ -635,7 +635,7 @@ mod tests {
 
     async fn diagnostics_export_cli(paths: &InstancePaths, output: &Path) -> Result<()> {
         let cli = crate::cli::Cli::try_parse_from([
-            OsStr::new("llmrelay"),
+            OsStr::new("agentpane"),
             OsStr::new("diagnostics"),
             OsStr::new("export"),
             OsStr::new("--data-dir"),
@@ -832,7 +832,7 @@ mod tests {
     #[test]
     fn public_export_omits_inspected_configuration_and_path_errors() {
         let root = std::env::temp_dir().join(format!(
-            "llmrelay-export-inspection-{}",
+            "agentpane-export-inspection-{}",
             uuid::Uuid::new_v4()
         ));
         let repository = root.join("PRIVATE-INSPECTION-ROOT");
@@ -955,7 +955,7 @@ mod tests {
     #[tokio::test]
     async fn public_export_omits_freeform_aliases_and_corrupt_log_bytes() {
         let root =
-            std::env::temp_dir().join(format!("llmrelay-export-private-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("agentpane-export-private-{}", uuid::Uuid::new_v4()));
         let paths = InstancePaths::resolve(Some(root.clone())).unwrap();
         std::fs::create_dir_all(&paths.state).unwrap();
         let store = Store::open(&paths.database).unwrap();
@@ -1513,7 +1513,7 @@ mod tests {
         assert_eq!(aliases["attention"]["target"]["task_id"], "export-task");
         let sink = DiagnosticSink::new(paths.logs.clone()).unwrap();
         std::fs::write(
-            paths.logs.join("agenticjira.jsonl"),
+            paths.logs.join("agentpane.jsonl"),
             b"{\"private\":\"CORRUPT-PRIVATE-BYTES\xf0\x9f",
         )
         .unwrap();
@@ -1533,7 +1533,7 @@ mod tests {
         )
         .unwrap();
         assert!(!String::from_utf8_lossy(
-            &std::fs::read(paths.logs.join("agenticjira.jsonl")).unwrap()
+            &std::fs::read(paths.logs.join("agentpane.jsonl")).unwrap()
         )
         .contains("PRIVATE-DIAGNOSTIC-PASSWORD"));
         let local_logs = offline_logs(&paths, 2_000).unwrap();

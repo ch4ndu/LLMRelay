@@ -238,14 +238,14 @@ impl ObservedSession {
 
     fn with_store(name: &str, open: fn(&std::path::Path) -> Result<Store>) -> Self {
         let root = std::env::temp_dir().join(format!(
-            "llmrelay-attention-{name}-{}",
+            "agentpane-attention-{name}-{}",
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&root).unwrap();
         let store = open(&root.join("state.sqlite3")).unwrap();
         store.lock().unwrap().execute_batch(&format!(
                 "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
-                   VALUES('p','p','/tmp/llmrelay-attention','attention-fixture','base','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+                   VALUES('p','p','/tmp/agentpane-attention','attention-fixture','base','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
                  INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
                    VALUES('t','p','t','in_progress','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
                  INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
@@ -1786,11 +1786,11 @@ fn stage_b_usage_conflicts_reach_visible_alternates_and_keep_zero_distinct() -> 
         .any(|group| group.key == "single_agent"));
     for (identity, expected) in [
         (crate::trip::WORKFLOW_ID, "trip"),
-        ("trip-explorer-0.12.0-llmrelay-1", "trip"),
-        ("trip-explorer-0.11.0-llmrelay-1", "trip"),
-        ("trip-explorer-0.9.0-llmrelay-1", "trip"),
+        ("trip-explorer-0.12.0-agentpane-1", "trip"),
+        ("trip-explorer-0.11.0-agentpane-1", "trip"),
+        ("trip-explorer-0.9.0-agentpane-1", "trip"),
         ("trip-v1", "trip"),
-        ("trip-explorer-0.99.0-llmrelay-1", "unknown"),
+        ("trip-explorer-0.99.0-agentpane-1", "unknown"),
         ("", "unknown"),
     ] {
         session

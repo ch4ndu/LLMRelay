@@ -92,7 +92,7 @@ pub(crate) fn require_structured_package(executable: &Path, version: &str) -> Re
 pub const IMPLEMENTER_NATIVE_POLICY_STATUS: &str = "unknown_unattested";
 pub const IMPLEMENTER_NATIVE_POLICY_REASON: &str = "Codex Implementer requires exact current functional qualification with an owned workspace write and retained native continuity; real native approvals remain subject to authenticated user decisions and app revocation affects only app-owned rules";
 pub const DENIED_READ_FLOOR_VERSION: &str = "codex-denied-read-floor-v3";
-pub const DENIED_READ_FLOOR_PROFILE: &str = "agenticjira_role";
+pub const DENIED_READ_FLOOR_PROFILE: &str = "agentpane_role";
 pub const LEGACY_DENIED_READ_FLOOR_GAP: &str = "historical Codex configuration does not match the current canonical control-socket denied-read and restricted-proxy contract; fresh exact-version native validation is required";
 pub const MCP_COVERAGE_REVISION: &str = "codex-local-mcp-coverage-v2-0.162.1";
 pub const MCP_COVERAGE_CLASS: &str = "personal_ineligible_observed_prelaunch";
@@ -106,7 +106,7 @@ pub const EXACT_CODEX_VERSION: &str = "codex-cli 0.162.1";
 pub(crate) fn interactive_blocker(version: &str) -> Option<String> {
     matches!(version, "codex-cli 0.177.1" | "codex-cli 0.177.4").then(|| {
         format!(
-            "{version} removed the control LLMRelay uses to disable realtime conversation. Interactive TRIP roles and terminal writers require that control. Use {EXACT_CODEX_VERSION} or update LLMRelay when a compatible release is available."
+            "{version} removed the control AgentPane uses to disable realtime conversation. Interactive TRIP roles and terminal writers require that control. Use {EXACT_CODEX_VERSION} or update AgentPane when a compatible release is available."
         )
     })
 }
@@ -385,7 +385,7 @@ pub(crate) fn prepare_with_bundles(
             "revision": APPROVAL_OWNERSHIP_REVISION,
             "native_approvals": "honored",
             "new_native_requests": "existing_approval_inbox",
-            "revocation_scope": "agenticjira_rules_only",
+            "revocation_scope": "agentpane_rules_only",
         });
     }
     Ok(PreparedLaunch {
@@ -399,16 +399,16 @@ pub(crate) fn prepare_with_bundles(
             cwd: cwd.to_path_buf(),
             argv: arguments.clone(),
             environment_keys: vec![
-                "AGENTICJIRA_PROVIDER".to_owned(),
-                "AGENTICJIRA_ROLE_SOCKET".to_owned(),
-                "AGENTICJIRA_ROLE_TOKEN".to_owned(),
-                "AGENTICJIRA_ROLE_GENERATION_ID".to_owned(),
-                "AGENTICJIRA_SESSION_ID".to_owned(),
+                "AGENTPANE_PROVIDER".to_owned(),
+                "AGENTPANE_ROLE_SOCKET".to_owned(),
+                "AGENTPANE_ROLE_TOKEN".to_owned(),
+                "AGENTPANE_ROLE_GENERATION_ID".to_owned(),
+                "AGENTPANE_SESSION_ID".to_owned(),
             ],
             permission_policy: if role == RoleKind::Implementer {
                 format!("codex denied-read floor {DENIED_READ_FLOOR_VERSION}; named {permission_base} profile {DENIED_READ_FLOOR_PROFILE}; canonical control socket {} denied; restricted proxy enabled with no allowed domains and only canonical role socket {} allowed; local binding, upstream proxy, SOCKS5, credential broker, non-loopback proxy, and arbitrary Unix sockets disabled; configured local MCP servers disabled under {MCP_COVERAGE_REVISION}; approvals on-request with user reviewer; native approvals honored and new emitted requests use the existing inbox; app revocation affects app-owned rules only; additive permission features disabled; exact native validation required; no sandbox or hook-trust bypass", canonical_control_socket.display(), canonical_role_socket.display())
             } else {
-                format!("codex denied-read floor {DENIED_READ_FLOOR_VERSION}; named {permission_base} profile {DENIED_READ_FLOOR_PROFILE}; canonical control socket {} denied; restricted proxy enabled with no allowed domains and only canonical role socket {} allowed; local binding, upstream proxy, SOCKS5, credential broker, non-loopback proxy, and arbitrary Unix sockets disabled; configured local MCP servers disabled under {MCP_COVERAGE_REVISION}; approvals never with user reviewer; additive permission features disabled; native Allow may skip the AgenticJira inbox but cannot discard the local-command sandbox; no sandbox or hook-trust bypass", canonical_control_socket.display(), canonical_role_socket.display())
+                format!("codex denied-read floor {DENIED_READ_FLOOR_VERSION}; named {permission_base} profile {DENIED_READ_FLOOR_PROFILE}; canonical control socket {} denied; restricted proxy enabled with no allowed domains and only canonical role socket {} allowed; local binding, upstream proxy, SOCKS5, credential broker, non-loopback proxy, and arbitrary Unix sockets disabled; configured local MCP servers disabled under {MCP_COVERAGE_REVISION}; approvals never with user reviewer; additive permission features disabled; native Allow may skip the AgentPane inbox but cannot discard the local-command sandbox; no sandbox or hook-trust bypass", canonical_control_socket.display(), canonical_role_socket.display())
             },
             security_policy,
             hook_revision: format!("{CODEX_HOOK_REVISION}:{}", assets.codex_revision_hash),
@@ -524,7 +524,7 @@ fn native_arguments(spec: &NativeArguments<'_>) -> Result<Vec<String>> {
 
 /// The Single agent writer's native Codex invocation under its own compiled
 /// policy: the workspace-write floor, approval requests a person decides
-/// through LLMRelay, and no TRIP role contract, role prompt or capability.
+/// through AgentPane, and no TRIP role contract, role prompt or capability.
 pub(crate) fn single_agent_native(
     request: &super::SingleAgentLaunchRequest<'_>,
 ) -> Result<super::SingleAgentNative> {
@@ -895,11 +895,11 @@ pub fn require_native_policy_identity(identity: &CapabilityIdentity) -> Result<(
         bail!(LEGACY_MCP_COVERAGE_GAP)
     }
     let expected_environment = [
-        "AGENTICJIRA_PROVIDER",
-        "AGENTICJIRA_ROLE_SOCKET",
-        "AGENTICJIRA_ROLE_TOKEN",
-        "AGENTICJIRA_ROLE_GENERATION_ID",
-        "AGENTICJIRA_SESSION_ID",
+        "AGENTPANE_PROVIDER",
+        "AGENTPANE_ROLE_SOCKET",
+        "AGENTPANE_ROLE_TOKEN",
+        "AGENTPANE_ROLE_GENERATION_ID",
+        "AGENTPANE_SESSION_ID",
     ];
     if identity
         .environment_contract
@@ -931,7 +931,7 @@ pub fn require_native_policy_identity(identity: &CapabilityIdentity) -> Result<(
             "revision": APPROVAL_OWNERSHIP_REVISION,
             "native_approvals": "honored",
             "new_native_requests": "existing_approval_inbox",
-            "revocation_scope": "agenticjira_rules_only",
+            "revocation_scope": "agentpane_rules_only",
         });
         if identity.security_policy.get("native_approval_ownership") != Some(&expected) {
             bail!(LEGACY_APPROVAL_OWNERSHIP_GAP)
@@ -1129,7 +1129,7 @@ fn inspect_single_agent_compatibility(
         bail!("Codex local compatibility does not support managed Codex configuration or requirements preferences")
     }
     if path_exists(&codex_home.join("cloud-config-bundle-cache.json"))? {
-        bail!("Codex local compatibility requires cloud-config-bundle-cache.json to be absent; AgenticJira never deletes or parses it")
+        bail!("Codex local compatibility requires cloud-config-bundle-cache.json to be absent; AgentPane never deletes or parses it")
     }
     // Interactive --no-daemon selects standalone execution without attaching.
     // Observation exec retains strict absence until separately qualified.
@@ -1253,7 +1253,7 @@ fn validate_conversation_config(value: &toml::Value) -> Result<()> {
         .and_then(|permissions| permissions.get(policy))
         .is_some()
     {
-        bail!("Conversation configuration defines reserved permissions.{policy}; remove that profile definition from system, user, or repository ancestor Codex configuration before preparing or resuming a conversation. LLMRelay supplies this profile.")
+        bail!("Conversation configuration defines reserved permissions.{policy}; remove that profile definition from system, user, or repository ancestor Codex configuration before preparing or resuming a conversation. AgentPane supplies this profile.")
     }
     if value
         .get("model_provider")
@@ -1382,7 +1382,7 @@ fn account_observation(compatibility: NativeCompatibility) -> super::ProviderAcc
 
 fn require_local_executor_home(codex_home: &Path) -> Result<()> {
     if path_exists(&codex_home.join("environments.toml"))? {
-        bail!("Codex local compatibility requires environments.toml to be absent; configured executor environments are not qualified and LLMRelay never removes them")
+        bail!("Codex local compatibility requires environments.toml to be absent; configured executor environments are not qualified and AgentPane never removes them")
     }
     Ok(())
 }
@@ -1857,7 +1857,8 @@ mod executor_environment_tests {
     const CAPACITY_TURN: &str = "01a0fad1-a06e-7da3-8bfc-1a96b443ad5d";
 
     fn capacity_fixture() -> (PathBuf, PathBuf, Vec<serde_json::Value>) {
-        let root = std::env::temp_dir().join(format!("llmrelay-capacity-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("agentpane-capacity-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(root.join("sessions/day")).unwrap();
         let root = root.canonicalize().unwrap();
         let path = root.join("sessions/day/rollout.jsonl");
@@ -2280,7 +2281,7 @@ mod executor_environment_tests {
     #[test]
     fn configured_executor_is_rejected_without_reading_or_modifying_it() {
         let root =
-            std::env::temp_dir().join(format!("llmrelay-environments-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("agentpane-environments-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
         require_local_executor_home(&root).unwrap();
         let path = root.join("environments.toml");
@@ -2606,16 +2607,16 @@ fn environment(
     session: &str,
 ) -> Vec<(String, String)> {
     vec![
-        ("AGENTICJIRA_PROVIDER".to_owned(), provider.to_string()),
+        ("AGENTPANE_PROVIDER".to_owned(), provider.to_string()),
         (
-            "AGENTICJIRA_ROLE_SOCKET".to_owned(),
+            "AGENTPANE_ROLE_SOCKET".to_owned(),
             socket.to_string_lossy().into_owned(),
         ),
-        ("AGENTICJIRA_ROLE_TOKEN".to_owned(), token.to_owned()),
+        ("AGENTPANE_ROLE_TOKEN".to_owned(), token.to_owned()),
         (
-            "AGENTICJIRA_ROLE_GENERATION_ID".to_owned(),
+            "AGENTPANE_ROLE_GENERATION_ID".to_owned(),
             generation.to_owned(),
         ),
-        ("AGENTICJIRA_SESSION_ID".to_owned(), session.to_owned()),
+        ("AGENTPANE_SESSION_ID".to_owned(), session.to_owned()),
     ]
 }

@@ -1,9 +1,10 @@
-# Taskdeck roadmap and next task
+# AgentPane roadmap and next task
 
 ## Native release walkthrough
 
-- Upgrade an idle copy of an existing instance. Check task links, draft recovery,
-  approvals, the local ledger and service shutdown. The service uses private sockets.
+- Start the beta with a fresh instance. Confirm that earlier installations and
+  their data stay untouched. Check task links, draft recovery, approvals, the
+  local ledger and service shutdown. The service uses private sockets.
 - Import a repository and save a team preset. With a TRIP team qualified
   for **Original folder**, queue two tasks and pause automatic start. Start
   again, review the first, and check that the next waits until completion.
@@ -19,8 +20,7 @@
   bridge and that older structured sessions remain activity-only.
 - Before reclaiming development storage, inventory live worktrees, running
   services, release receipts and unfinished evidence. Keep local drafts, active
-  checkouts, recovery records and installed binaries. Old browser drafts remain
-  in the previous browser profile.
+  checkouts, recovery records and installed binaries.
 
 
 ## Native usability verification
@@ -35,7 +35,7 @@ Keep these checks in the release walkthrough for the December 17 audit.
   **View agent check**, cancellation and a separately authorized retry.
   Use **Review permission** for a matching request and **Open session** for
   a terminal prompt. Change the request or replace the session before
-  opening it and confirm Taskdeck refuses the stale selection.
+  opening it and confirm AgentPane refuses the stale selection.
 - Save a team for a recipe, edit the preset and verify the recipe still
   points to the original team. Confirm draft schedules start no agents.
 - Trace a waiting permission, an unavailable terminal, review of a saved

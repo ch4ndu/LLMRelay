@@ -3,8 +3,8 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 case "${1:-}" in
     '') ;;
-    --verified-receipt) [ "$#" -eq 1 ] || exit 2 ;;
-    *) echo "Usage: package.sh [--verified-receipt]" >&2; exit 2 ;;
+    --verified-receipt|--verified-dmg) [ "$#" -eq 1 ] || exit 2 ;;
+    *) echo "Usage: package.sh [--verified-receipt|--verified-dmg]" >&2; exit 2 ;;
 esac
 python3 - "$root" "${1:-}" <<'PY'
 import fcntl, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile
@@ -16,7 +16,7 @@ for directory in (dist.parent, dist):
     if directory.is_symlink():
         raise SystemExit(f'Package output path must not be a symlink: {directory}')
     directory.mkdir(exist_ok=True)
-stage = dist / f'Taskdeck-{version}-macos'
+stage = dist / f'AgentPane-{version}-macos'
 archive = dist / f'{stage.name}.zip'
 ownership = dist / f'.{stage.name}.owned.json'
 publication = dist / f'.{stage.name}.publishing.json'
@@ -125,14 +125,13 @@ def resume_publication():
 def prepare_package(work, bundle):
     candidate = work / stage.name
     (candidate / 'bin').mkdir(parents=True)
-    share = candidate / 'share/llmrelay'
+    share = candidate / 'share/agentpane'
     share.mkdir(parents=True)
-    for name in ('llmrelay', 'agenticjira'):
-        shutil.copy2(root / 'target/release' / name, candidate / 'bin' / name)
+    shutil.copy2(root / 'target/release/agentpane', candidate / 'bin/agentpane')
     for name in ('README.md', 'RESEARCH_AND_PLAN.md', 'THIRD_PARTY_NOTICES.md'):
         shutil.copy2(root / name, share / name)
     shutil.copytree(root / 'docs', share / 'docs')
-    shutil.copytree(bundle, candidate / 'Taskdeck.app')
+    shutil.copytree(bundle, candidate / bundle.name)
     files = inventory(candidate)
     zip_path = work / archive.name
     subprocess.run(['/usr/bin/ditto', '-c', '-k', '--sequesterRsrc', '--keepParent',
@@ -164,6 +163,29 @@ def publish(bundle):
     resume_publication()
 
 
+def local_image(bundle):
+    output = dist / f'AgentPane-{version}-macOS-{os.uname().machine}.dmg'
+    if present(output):
+        raise SystemExit(f'Move the existing disk image aside before packaging: {output}')
+    with tempfile.TemporaryDirectory(dir=dist, prefix='.AgentPane-image-') as directory:
+        content = pathlib.Path(directory) / 'content'
+        app = content / bundle.name
+        shutil.copytree(bundle, app)
+        if inventory(app) != inventory(bundle):
+            raise SystemExit('Disk image copy differs from the verified app')
+        # Sign the nested helper before sealing the app, keeping the verified bundle intact.
+        for target in (app / 'Contents/Helpers/agentpane', app):
+            subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', '--timestamp=none', target], check=True)
+        subprocess.run(['/usr/bin/codesign', '--verify', '--deep', '--strict', app], check=True)
+        (content / 'Applications').symlink_to('/Applications')
+        image = content.parent / output.name
+        subprocess.run(['/usr/bin/hdiutil', 'create', '-quiet', '-volname', 'AgentPane',
+                        '-srcfolder', content, '-format', 'UDZO', '-fs', 'HFS+', image], check=True)
+        subprocess.run(['/usr/bin/hdiutil', 'verify', '-quiet', image], check=True)
+        os.link(image, output)
+    return output
+
+
 # Hold the output directory lock across verification and recovery so packaging
 # invocations cannot race on either the verified products or the publication.
 lock = os.open(dist, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -171,10 +193,19 @@ try:
     fcntl.flock(lock, fcntl.LOCK_EX)
     if not sys.argv[2]:
         subprocess.run(['sh', str(root / 'scripts/verify.sh')], check=True)
-    bundle = subprocess.check_output(['sh', str(root / 'scripts/build-macos-menu.sh'), 'validate'],
-                                     text=True).rstrip('\n')
-    publish(bundle)
+    validation = subprocess.run(['sh', str(root / 'scripts/build-macos-menu.sh'), 'validate'],
+                                stdout=subprocess.PIPE, text=True)
+    if validation.returncode:
+        raise SystemExit(validation.returncode)
+    bundle = pathlib.Path(validation.stdout.rstrip('\n'))
+    if not bundle.is_absolute() or bundle.name != 'AgentPane.app':
+        raise SystemExit('Expected a verified AgentPane.app bundle')
+    if sys.argv[2] == '--verified-dmg':
+        output = local_image(bundle)
+    else:
+        publish(bundle)
+        output = archive
 finally:
     os.close(lock)
-print(archive)
+print(output)
 PY

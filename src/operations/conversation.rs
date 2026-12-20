@@ -796,7 +796,7 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let parent = std::env::temp_dir().join(format!(
-            "llmrelay-guidance-boundary-{}",
+            "agentpane-guidance-boundary-{}",
             uuid::Uuid::new_v4()
         ));
         let repository = parent.join("repository");
@@ -843,7 +843,7 @@ mod tests {
         let email = configured_identity("user.email")?;
         let root = project_root
             .join(".local")
-            .join(format!("llmrelay-guidance-{}", uuid::Uuid::new_v4()));
+            .join(format!("agentpane-guidance-{}", uuid::Uuid::new_v4()));
         let repository = root.join("repository");
         std::fs::create_dir_all(&repository)?;
         let repository = repository.canonicalize()?;

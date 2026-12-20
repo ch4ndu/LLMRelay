@@ -1,6 +1,6 @@
-# Taskdeck Project Instructions
+# AgentPane Project Instructions
 
-Taskdeck is a native SwiftUI and AppKit macOS app with a local Rust workflow host and SQLite state.
+AgentPane is a native SwiftUI and AppKit macOS app with a local Rust workflow host and SQLite state.
 Read the current implementation and only the guides relevant to the task.
 
 ## Contract Routing

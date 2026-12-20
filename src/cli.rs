@@ -17,7 +17,7 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Parser)]
-#[command(name = "llmrelay", version, about = "Local Taskdeck workflow host")]
+#[command(name = "agentpane", version, about = "Local AgentPane workflow host")]
 pub struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -25,7 +25,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run the local Taskdeck service on its private sockets.
+    /// Run the local AgentPane service on its private sockets.
     Serve(ServeArgs),
     /// Review an unsigned catalog or validate a signed release offline.
     #[command(subcommand)]
@@ -214,7 +214,7 @@ struct AttachArgs {
     cmux_binding_revision: Option<i64>,
 }
 
-/// Shows the generated output export of one Taskdeck history pane in
+/// Shows the generated output export of one AgentPane history pane in
 /// a read-only pager. It accepts a view ID only, never a file path.
 #[derive(Debug, Args)]
 struct HistoryArgs {
@@ -1386,7 +1386,7 @@ async fn run_history(args: HistoryArgs) -> Result<()> {
     let error = history_pager_command(export, term.as_deref()).exec();
     Err(error).with_context(|| {
         format!(
-            "could not start the secure pager {}; read this output in Taskdeck instead",
+            "could not start the secure pager {}; read this output in AgentPane instead",
             crate::cmux::HISTORY_PAGER
         )
     })
@@ -1795,7 +1795,7 @@ async fn run_capability(args: CapabilityArgs) -> Result<()> {
                             &base64::engine::general_purpose::STANDARD.decode(frame.data)?,
                         )?;
                     } else {
-                        println!("\n[LLMRelay capture gap: {}]", frame.data);
+                        println!("\n[AgentPane capture gap: {}]", frame.data);
                     }
                 }
             } else {
@@ -1906,7 +1906,7 @@ struct RawTerminal {
 impl RawTerminal {
     fn enter() -> Result<Self> {
         if unsafe { libc::isatty(std::io::stdin().as_raw_fd()) } != 1 {
-            bail!("llmrelay attach requires a terminal on standard input")
+            bail!("agentpane attach requires a terminal on standard input")
         }
         // `dup` would retain stdin's open-file description, including its
         // status flags. Open the controlling terminal instead so making input
@@ -2092,12 +2092,12 @@ async fn return_role_keyboard(
     }
     match record["role_tool_inventory"].as_str() {
         Some("keyboard_returned") => {
-            println!("LLMRelay already has keyboard control.");
+            println!("AgentPane already has keyboard control.");
             return Ok(());
         }
         Some("listed") => {}
         _ => bail!(
-            "Open /mcp in the running role terminal and wait for its LLMRelay tools to appear."
+            "Open /mcp in the running role terminal and wait for the agentpane server to list its tools."
         ),
     }
     let binding: AttachmentBinding = serde_json::from_value(serde_json::json!({
@@ -2133,7 +2133,7 @@ async fn return_role_keyboard(
         },
     )
     .await?;
-    println!("Returned keyboard control to LLMRelay.");
+    println!("Returned keyboard control to AgentPane.");
     Ok(())
 }
 
@@ -2173,7 +2173,7 @@ async fn catch_up_attachment(
     for frame in &page.frames {
         if frame.gap {
             output
-                .write_all(format!("\r\n[LLMRelay capture gap: {}]\r\n", frame.data).as_bytes())?;
+                .write_all(format!("\r\n[AgentPane capture gap: {}]\r\n", frame.data).as_bytes())?;
         } else if frame.encoding == "base64" {
             output.write_all(&base64::engine::general_purpose::STANDARD.decode(&frame.data)?)?;
         } else {
@@ -2270,7 +2270,7 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
         Ok(response) => response,
         Err(error) => {
             // This is the only failure report a cmux-created client emits.
-            // It records no provider action and lets a later retry in Taskdeck
+            // It records no provider action and lets a later retry in AgentPane
             // create a fresh owned surface instead of using this one.
             if let (Some(route_id), Some(binding), Some(binding_revision)) = (
                 args.cmux_surface_route_id.as_deref(),
@@ -2316,11 +2316,11 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
             "attached with input ownership; Ctrl-] detaches without stopping the provider",
         );
     } else if attached.result["control_available"] == false {
-        attachment_notice("This session is view only. Review permission requests in LLMRelay. Press Ctrl-] to detach without stopping the provider.");
+        attachment_notice("This session is view only. Review permission requests in AgentPane. Press Ctrl-] to detach without stopping the provider.");
     } else if persistent_cmux_surface {
-        attachment_notice("attached view-only to the persistent cmux surface; Taskdeck Take or Release changes a revision on this same authenticated connection. Ctrl-] detaches without stopping the provider");
+        attachment_notice("attached view-only to the persistent cmux surface; AgentPane Take or Release changes a revision on this same authenticated connection. Ctrl-] detaches without stopping the provider");
     } else if args.view_only {
-        attachment_notice("attached read-only; output remains connected without an input lease. Ctrl-] detaches, and Taskdeck Take keyboard control opens a separate explicit control attachment");
+        attachment_notice("attached read-only; output remains connected without an input lease. Ctrl-] detaches, and AgentPane Take keyboard control opens a separate explicit control attachment");
     } else {
         attachment_notice(
             "Attached in view-only mode because another terminal has keyboard control. Rerun with --takeover to take control.",
@@ -2441,7 +2441,7 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
                                 ));
                             }
                         } else if next_owns_input && !owns_input {
-                            attachment_notice("Taskdeck keyboard-control intent is active on this authenticated attachment; Ctrl-] detaches and releases it without stopping the provider");
+                            attachment_notice("AgentPane keyboard-control intent is active on this authenticated attachment; Ctrl-] detaches and releases it without stopping the provider");
                             if let Some((rows, cols)) = terminal_size() {
                                 attachment_request(
                                     &mut connection,
@@ -2452,7 +2452,7 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
                             last_renewal = Instant::now();
                         } else if !next_owns_input && owns_input {
                             attachment_notice(response.result["message"].as_str().unwrap_or(
-                                "keyboard control returned to view-only; submit a new explicit Taskdeck Take request to try again",
+                                "keyboard control returned to view-only; submit a new explicit AgentPane Take request to try again",
                             ));
                         }
                         persistent_authority = next_authority;
@@ -2486,7 +2486,7 @@ async fn run_attach(args: AttachArgs) -> Result<()> {
                         if connection.is_poisoned() {
                             return Err(error);
                         }
-                        attachment_notice(&format!("input ownership ended ({error:#}); this attachment is now view-only; submit a new explicit Taskdeck Take request to try again"));
+                        attachment_notice(&format!("input ownership ended ({error:#}); this attachment is now view-only; submit a new explicit AgentPane Take request to try again"));
                     }
                 }
             }
@@ -2841,9 +2841,9 @@ fn missing_acceptance_bracket_is_diagnosed_but_never_submitted() {
 }
 
 async fn run_role(args: RoleArgs) -> Result<()> {
-    let socket = env_path("AGENTICJIRA_ROLE_SOCKET")?;
+    let socket = env_path("AGENTPANE_ROLE_SOCKET")?;
     let credential =
-        std::env::var("AGENTICJIRA_ROLE_TOKEN").context("AGENTICJIRA_ROLE_TOKEN is not set")?;
+        std::env::var("AGENTPANE_ROLE_TOKEN").context("AGENTPANE_ROLE_TOKEN is not set")?;
     let operation = match args.command {
         RoleCommand::Mcp { tools, for_role } => {
             return crate::providers::agy_role_tools::serve(
@@ -3027,7 +3027,7 @@ async fn run_hook(args: HookArgs) -> Result<()> {
                 serde_json::json!({"hookSpecificOutput":{
                     "hookEventName":"PreToolUse",
                     "permissionDecision":"deny",
-                    "permissionDecisionReason":"LLMRelay could not verify this tool call inside the assigned writer worktree."
+                    "permissionDecisionReason":"AgentPane could not verify this tool call inside the assigned writer worktree."
                 }})
             );
         }
@@ -3079,7 +3079,7 @@ async fn run_permission_hook(args: HookArgs) -> Result<()> {
                 serde_json::to_string(&crate::permissions::provider_response(
                     false,
                     Some(&format!(
-                        "LLMRelay denied malformed PermissionRequest input ({diagnostic}); no action was authorized"
+                        "AgentPane denied malformed PermissionRequest input ({diagnostic}); no action was authorized"
                     ))
                 ))?
             );
@@ -3109,9 +3109,9 @@ async fn run_hook_bridge(
         }
     };
     let bridge = async {
-        let socket = env_path("AGENTICJIRA_ROLE_SOCKET")?;
+        let socket = env_path("AGENTPANE_ROLE_SOCKET")?;
         let credential =
-            std::env::var("AGENTICJIRA_ROLE_TOKEN").context("AGENTICJIRA_ROLE_TOKEN is not set")?;
+            std::env::var("AGENTPANE_ROLE_TOKEN").context("AGENTPANE_ROLE_TOKEN is not set")?;
         task_cli::request(
             &socket,
             &RoleRequest {
@@ -3130,10 +3130,10 @@ async fn run_hook_bridge(
         outcome if permission_request => {
             let message = match outcome {
                 Ok(Err(_)) => {
-                    "LLMRelay could not bind this request to live permission authority; use the faithful native terminal prompt"
+                    "AgentPane could not bind this request to live permission authority; use the faithful native terminal prompt"
                 }
                 Err(_) => {
-                    "LLMRelay permission decision timed out; no action was authorized and native input is required"
+                    "AgentPane permission decision timed out; no action was authorized and native input is required"
                 }
                 Ok(Ok(_)) => unreachable!(),
             };
@@ -3147,7 +3147,7 @@ async fn run_hook_bridge(
             Ok(())
         }
         Ok(Err(error)) => Err(error),
-        Err(_) => bail!("LLMRelay hook acknowledgment timed out after two seconds"),
+        Err(_) => bail!("AgentPane hook acknowledgment timed out after two seconds"),
     }
 }
 
@@ -3186,7 +3186,7 @@ mod attach_input_tests {
     #[test]
     fn desktop_accepts_only_one_bounded_stdin_request() -> anyhow::Result<()> {
         let cli = Cli::try_parse_from([
-            "llmrelay",
+            "agentpane",
             "service",
             "--data-dir",
             "/selected instance",
@@ -3222,7 +3222,7 @@ mod attach_input_tests {
     #[test]
     fn desktop_workspace_accepts_the_bundled_service_arguments() {
         let cli = Cli::try_parse_from([
-            "llmrelay",
+            "agentpane",
             "service",
             "--data-dir",
             "/selected instance",
@@ -3243,7 +3243,7 @@ mod attach_input_tests {
     #[tokio::test]
     async fn desktop_service_rejects_a_redirected_instance_before_dispatch() -> anyhow::Result<()> {
         let (root, selected) = tokio::task::spawn_blocking(|| -> anyhow::Result<_> {
-            let root = std::env::temp_dir().join(format!("llmrelay-{}", uuid::Uuid::new_v4()));
+            let root = std::env::temp_dir().join(format!("agentpane-{}", uuid::Uuid::new_v4()));
             let path = root.join("selected");
             std::fs::create_dir_all(&path)?;
             let selected = super::InstancePaths::resolve(Some(path.clone()))?;
@@ -3254,7 +3254,7 @@ mod attach_input_tests {
         .await??;
         let key = selected.root_key();
         let cli = Cli::try_parse_from([
-            "llmrelay",
+            "agentpane",
             "service",
             "--data-dir",
             selected.root.to_str().unwrap(),
@@ -3273,7 +3273,7 @@ mod attach_input_tests {
         use crate::domain::{LaunchHandshake, ProcessGenerationAnchor};
         use std::os::unix::process::ExitStatusExt;
         let directory =
-            std::env::temp_dir().join(format!("llmrelay-anchor-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("agentpane-anchor-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&directory)?;
         let path = directory.join("anchor.json");
         let leader = ProcessGenerationAnchor {
@@ -3322,7 +3322,7 @@ mod attach_input_tests {
     #[test]
     fn agy_qualification_helper_accepts_expected_role_and_tool_subset() {
         let cli = Cli::try_parse_from([
-            "llmrelay",
+            "agentpane",
             "role",
             "mcp",
             "--for-role",
@@ -3341,25 +3341,34 @@ mod attach_input_tests {
     #[test]
     fn role_context_cli_preserves_bare_and_separates_index_and_page() {
         for arguments in [
-            vec!["llmrelay", "role", "context"],
-            vec!["llmrelay", "role", "context", "--index"],
-            vec!["llmrelay", "role", "context", "--page", "cursor"],
+            vec!["agentpane", "role", "context"],
+            vec!["agentpane", "role", "context", "--index"],
+            vec!["agentpane", "role", "context", "--page", "cursor"],
         ] {
             assert!(Cli::try_parse_from(arguments).is_ok());
         }
         assert_eq!(
-            Cli::try_parse_from(["llmrelay", "role", "context", "--index", "--page", "cursor"])
-                .unwrap_err()
-                .kind(),
+            Cli::try_parse_from([
+                "agentpane",
+                "role",
+                "context",
+                "--index",
+                "--page",
+                "cursor"
+            ])
+            .unwrap_err()
+            .kind(),
             clap::error::ErrorKind::ArgumentConflict
         );
-        assert!(Cli::try_parse_from(["llmrelay", "role", "context", "--section", "task"]).is_err());
+        assert!(
+            Cli::try_parse_from(["agentpane", "role", "context", "--section", "task"]).is_err()
+        );
     }
 
     #[test]
     fn functional_reports_require_their_own_marker_and_exclude_legacy_fields() {
         let mut args = vec![
-            "llmrelay".to_owned(),
+            "agentpane".to_owned(),
             "role".into(),
             "report".into(),
             "--functional-v2".into(),
@@ -3388,7 +3397,7 @@ mod attach_input_tests {
         }
 
         let runtime_args = vec![
-            "llmrelay".to_owned(),
+            "agentpane".to_owned(),
             "role".into(),
             "report".into(),
             "--runtime-v1".into(),
@@ -3411,9 +3420,9 @@ mod attach_input_tests {
             );
         }
 
-        assert!(Cli::try_parse_from(["llmrelay", "role", "report"]).is_ok());
+        assert!(Cli::try_parse_from(["agentpane", "role", "report"]).is_ok());
         for source in ["--json={}", "--file=report.json"] {
-            assert!(Cli::try_parse_from(["llmrelay", "role", "report", source]).is_ok());
+            assert!(Cli::try_parse_from(["agentpane", "role", "report", source]).is_ok());
         }
         for (source, typed_field) in [
             (
@@ -3425,7 +3434,7 @@ mod attach_input_tests {
             ("--file=report.json", "--session-mode=retained"),
         ] {
             assert_eq!(
-                Cli::try_parse_from(["llmrelay", "role", "report", source, typed_field])
+                Cli::try_parse_from(["agentpane", "role", "report", source, typed_field])
                     .unwrap_err()
                     .kind(),
                 clap::error::ErrorKind::ArgumentConflict,
@@ -3437,7 +3446,7 @@ mod attach_input_tests {
     #[test]
     fn runtime_report_accepts_the_missing_observation_flag_only_in_runtime_mode() {
         let Command::Role(args) = Cli::try_parse_from([
-            "llmrelay",
+            "agentpane",
             "role",
             "report",
             "--runtime-v1",
@@ -3461,7 +3470,7 @@ mod attach_input_tests {
         };
         assert_eq!(missing_observation.as_deref(), Some("model_evidence"));
         assert!(Cli::try_parse_from([
-            "llmrelay",
+            "agentpane",
             "role",
             "report",
             "--missing-observation=model_evidence"
@@ -3471,7 +3480,7 @@ mod attach_input_tests {
 
     #[test]
     fn serve_backup_flags_are_default_off_and_reject_orphans_and_out_of_range_intervals() {
-        let Command::Serve(defaults) = Cli::try_parse_from(["llmrelay", "serve"]).unwrap().command
+        let Command::Serve(defaults) = Cli::try_parse_from(["agentpane", "serve"]).unwrap().command
         else {
             panic!("serve command was not parsed")
         };
@@ -3479,12 +3488,12 @@ mod attach_input_tests {
         assert!(defaults.backup_dir.is_none());
         for hours in ["1", "24", "720"] {
             let Command::Serve(args) = Cli::try_parse_from([
-                "llmrelay",
+                "agentpane",
                 "serve",
                 "--backup-every-hours",
                 hours,
                 "--backup-dir",
-                "/tmp/llmrelay-backups",
+                "/tmp/agentpane-backups",
             ])
             .unwrap()
             .command
@@ -3492,18 +3501,18 @@ mod attach_input_tests {
                 panic!("serve command was not parsed")
             };
             assert_eq!(args.backup_every_hours, Some(hours.parse().unwrap()));
-            assert_eq!(args.backup_dir, Some("/tmp/llmrelay-backups".into()));
+            assert_eq!(args.backup_dir, Some("/tmp/agentpane-backups".into()));
         }
         for hours in ["0", "721", "-1", "1.5", "bad"] {
             assert!(
-                Cli::try_parse_from(["llmrelay", "serve", "--backup-every-hours", hours]).is_err()
+                Cli::try_parse_from(["agentpane", "serve", "--backup-every-hours", hours]).is_err()
             );
         }
         assert!(Cli::try_parse_from([
-            "llmrelay",
+            "agentpane",
             "serve",
             "--backup-dir",
-            "/tmp/llmrelay-backups"
+            "/tmp/agentpane-backups"
         ])
         .is_err());
     }
@@ -3512,17 +3521,17 @@ mod attach_input_tests {
     fn history_pane_command_takes_a_view_id_and_pages_only_generated_exports_securely() {
         let view = uuid::Uuid::new_v4().to_string();
         let Command::History(args) =
-            Cli::try_parse_from(["llmrelay", "history", "--view-id", &view])
+            Cli::try_parse_from(["agentpane", "history", "--view-id", &view])
                 .unwrap()
                 .command
         else {
             panic!("history command was not parsed")
         };
         assert_eq!(args.view_id, view);
-        assert!(Cli::try_parse_from(["llmrelay", "history", "--path", "/etc/passwd"]).is_err());
+        assert!(Cli::try_parse_from(["agentpane", "history", "--path", "/etc/passwd"]).is_err());
 
         let root =
-            std::env::temp_dir().join(format!("llmrelay-history-cli-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("agentpane-history-cli-{}", uuid::Uuid::new_v4()));
         let paths = crate::config::InstancePaths::resolve(Some(root.clone())).unwrap();
         let directory = paths.artifacts.join("history-exports");
         std::fs::create_dir_all(&directory).unwrap();

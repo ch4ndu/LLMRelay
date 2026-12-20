@@ -1,24 +1,15 @@
 [package]
-name = "agenticjira"
+name = "agentpane"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.86"
 license = "MIT"
-description = "Taskdeck local task and agent workflow host"
+description = "AgentPane local task and agent workflow host"
 build = "build.rs"
-default-run = "llmrelay"
 
 [features]
 # Build an isolated bridge for opt-in qualification. No candidate release packs.
 codex-qualification = []
-
-[[bin]]
-name = "llmrelay"
-path = "src/main.rs"
-
-[[bin]]
-name = "agenticjira"
-path = "src/main.rs"
 
 [dependencies]
 anyhow = "=1.0.98"

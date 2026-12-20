@@ -55,12 +55,12 @@ pub(crate) fn verify_runtime(
         }
     }
     let hash = json_hash(report)?;
-    let mut expected = vec!["mcp_llmrelay_context", "read_file"];
+    let mut expected = vec!["mcp_agentpane_context", "read_file"];
     if role == RoleKind::Implementer {
         expected.push("write_file");
     }
     if !retained {
-        expected.push("mcp_llmrelay_report_functional");
+        expected.push("mcp_agentpane_report_functional");
     }
     // Only the first invocation starts the conversation. Resume is established
     // above by the exact process, prior epoch and native conversation ID.
@@ -70,7 +70,7 @@ pub(crate) fn verify_runtime(
     );
     verify_turn(&first, &expected, &hash, retained || exited)?;
     if retained {
-        verify_turn(&recall, &["mcp_llmrelay_report_functional"], &hash, exited)?;
+        verify_turn(&recall, &["mcp_agentpane_report_functional"], &hash, exited)?;
     }
     Ok(())
 }
@@ -121,7 +121,7 @@ fn verify_turn(
                         && expected.get(calls) == Some(&tool),
                     "AGY qualification tool order or authorization differs"
                 );
-                if tool == "mcp_llmrelay_report_functional" {
+                if tool == "mcp_agentpane_report_functional" {
                     let native_hash = payload["report_hash"]
                         .as_str()
                         .context("AGY native report arguments could not be decoded")?;
@@ -172,7 +172,7 @@ fn verify_turn(
             && calls == expected.len()
             && (!stopped || idle)
             && (pending.is_none()
-                || (!stopped && expected.last() == Some(&"mcp_llmrelay_report_functional"))),
+                || (!stopped && expected.last() == Some(&"mcp_agentpane_report_functional"))),
         "AGY qualification is missing a required tool completion or stop"
     );
     Ok(())
@@ -194,9 +194,9 @@ mod tests {
             ),
         ];
         let expected = [
-            "mcp_llmrelay_context",
+            "mcp_agentpane_context",
             "read_file",
-            "mcp_llmrelay_report_functional",
+            "mcp_agentpane_report_functional",
         ];
         for (id, name) in expected.iter().enumerate() {
             let call = json!({"id":id.to_string(),"name":name,"arguments_hash":hash});
@@ -215,7 +215,7 @@ mod tests {
         events.push(("Stop".into(), json!({"active_turn":true,"fullyIdle":true})));
         verify_turn(&events, &expected, &hash, true)?;
         let mut recall = [&events[1..2], &events[6..]].concat();
-        let recall_tools = ["mcp_llmrelay_report_functional"];
+        let recall_tools = ["mcp_agentpane_report_functional"];
         verify_turn(&recall, &recall_tools, &hash, true)?;
         recall.last_mut().unwrap().1["terminationReason"] = "ERROR".into();
         let error = verify_turn(&recall, &recall_tools, &hash, true).unwrap_err();

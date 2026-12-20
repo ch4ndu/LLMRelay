@@ -109,7 +109,7 @@ impl RoleSession {
         let Some(name) = call["name"].as_str() else {
             return false;
         };
-        if let Some(tool) = name.strip_prefix("mcp_llmrelay_") {
+        if let Some(tool) = name.strip_prefix("mcp_agentpane_") {
             return self.tools.iter().any(|allowed| allowed == tool);
         }
         let writing = matches!(
@@ -281,8 +281,8 @@ pub(crate) fn prepare(
             .map(|(_, v)| v.as_str())
             .with_context(|| format!("Missing {key} in reserved role"))
     };
-    let model = env("LLMRELAY_AGY_MODEL")?;
-    let effort = env("LLMRELAY_AGY_EFFORT")?;
+    let model = env("AGENTPANE_AGY_MODEL")?;
+    let effort = env("AGENTPANE_AGY_EFFORT")?;
     ensure!(
         launch.arguments == agy::interactive_arguments(&profile, model, effort, prior_native)?,
         "AGY arguments differ from the reserved interactive policy"
@@ -298,7 +298,7 @@ pub(crate) fn prepare(
     let helper = launch.supervision_executable.canonicalize()?;
     ensure!(
         !helper.starts_with(&checkout),
-        "Install LLMRelay outside the test checkout"
+        "Install AgentPane outside the test checkout"
     );
     let area = root.join("run/agy");
     directory(&area)?;
@@ -307,7 +307,7 @@ pub(crate) fn prepare(
     ensure!(
         !workspace.starts_with(&checkout)
             && (!checkout.starts_with(root) || managed_checkout(root, &checkout, actor)),
-        "Select a disposable checkout outside the LLMRelay data directory"
+        "Select a disposable checkout outside the AgentPane data directory"
     );
     let config = workspace.join(".agents");
     directory(&config)?;
@@ -334,7 +334,7 @@ pub(crate) fn prepare(
             && metadata.uid() == unsafe { libc::geteuid() },
         "Unexpected AGY conversation storage"
     );
-    let socket = Path::new(env("AGENTICJIRA_ROLE_SOCKET")?).canonicalize()?;
+    let socket = Path::new(env("AGENTPANE_ROLE_SOCKET")?).canonicalize()?;
     let tools = scope.names(actor)?;
     let mut helper_args = vec![
         "role".to_owned(),
@@ -347,11 +347,11 @@ pub(crate) fn prepare(
             helper_args.extend(["--tool".to_owned(), tool.clone()]);
         }
     }
-    let role_env = json!({"AGENTICJIRA_ROLE_SOCKET":socket,"AGENTICJIRA_ROLE_TOKEN": format!("agy-role-{session_id}")});
+    let role_env = json!({"AGENTPANE_ROLE_SOCKET":socket,"AGENTPANE_ROLE_TOKEN": format!("agy-role-{session_id}")});
     atomic_write_mode(
         &config.join("mcp_config.json"),
         &serde_json::to_vec(&json!({"mcpServers":{
-            "llmrelay":{"command":helper,"args":helper_args,"env":role_env}
+            "agentpane":{"command":helper,"args":helper_args,"env":role_env}
         }}))?,
         Some(0o600),
     )?;
@@ -371,13 +371,13 @@ pub(crate) fn prepare(
     }
     atomic_write_mode(
         &config.join("hooks.json"),
-        &serde_json::to_vec(&json!({"llmrelay-role":hooks}))?,
+        &serde_json::to_vec(&json!({"agentpane-role":hooks}))?,
         Some(0o600),
     )?;
 
     let mut allow: Vec<String> = tools
         .iter()
-        .map(|tool| format!("mcp(llmrelay/{tool})"))
+        .map(|tool| format!("mcp(agentpane/{tool})"))
         .collect();
     allow.push(format!("read_file({})", path_string(&checkout)?));
     let mut deny = vec![
@@ -431,7 +431,7 @@ pub(crate) fn prepare(
         home.join(".claude.json"),
         socket.with_file_name("control.sock"),
     ];
-    let extra: Vec<PathBuf> = serde_json::from_str(env("LLMRELAY_AGY_DENIALS")?)?;
+    let extra: Vec<PathBuf> = serde_json::from_str(env("AGENTPANE_AGY_DENIALS")?)?;
     protected.extend(extra);
     let mut canonical_protected = Vec::new();
     if !checkout.starts_with(root) {
@@ -499,16 +499,16 @@ pub(crate) fn prepare(
             workspace,
             native_id,
             model: model.into(),
-            marker: format!("LLMRelay role {epoch}"),
+            marker: format!("AgentPane role {epoch}"),
             prompt: Some(match scope {
-                ToolScope::Isolated | ToolScope::SetupDiscovery => format!("{prompt}\n\nIn this AGY session, use the LLMRelay context tool for direct role context and the LLMRelay report tool for structured role reports. Any authorized setup-read uses setup_read. These tool names replace shell command spellings in the task. Keep all timing, recall, evidence, and approval requirements."),
+                ToolScope::Isolated | ToolScope::SetupDiscovery => format!("{prompt}\n\nIn this AGY session, use the AgentPane context tool for direct role context and the AgentPane report tool for structured role reports. Any authorized setup-read uses setup_read. These tool names replace shell command spellings in the task. Keep all timing, recall, evidence, and approval requirements."),
                 ToolScope::Workflow if actor == ExecutionActor::SingleAgent => format!("{prompt}\nTo discover files, call context with directory set to . or a checkout-relative subdirectory. Use next_after as after for more entries."),
-                ToolScope::Workflow => format!("{prompt}\n\nUse the LLMRelay MCP tools for workflow actions. Read the task with context_index and follow every context_page cursor. Use the role's report and other authorized workflow tools directly. For file discovery, call context_index with directory set to . or a checkout-relative subdirectory. Use next_after as after for more entries. Native file tools take absolute paths in the assigned checkout at {}.",checkout.display()),
+                ToolScope::Workflow => format!("{prompt}\n\nUse the AgentPane MCP tools for workflow actions. Read the task with context_index and follow every context_page cursor. Use the role's report and other authorized workflow tools directly. For file discovery, call context_index with directory set to . or a checkout-relative subdirectory. Use next_after as after for more entries. Native file tools take absolute paths in the assigned checkout at {}.",checkout.display()),
                 _ => prompt,
             }),
             submitted: false,
             conversation_mismatch: false,
-            credential: env("AGENTICJIRA_ROLE_TOKEN")?.into(),
+            credential: env("AGENTPANE_ROLE_TOKEN")?.into(),
             actor,
             tools,
             scope,
@@ -536,7 +536,7 @@ pub(crate) async fn run_hook(connection: &Path) -> Result<()> {
     let fallback = match payload["hookEventName"].as_str() {
         Some("PreInvocation") => json!({"terminationBehavior":"terminate"}),
         Some("PreToolUse") => {
-            json!({"decision":"deny","reason":"LLMRelay could not verify the active role"})
+            json!({"decision":"deny","reason":"AgentPane could not verify the active role"})
         }
         _ => json!({}),
     };
@@ -556,14 +556,14 @@ pub(crate) async fn run_hook(connection: &Path) -> Result<()> {
 async fn relay_hook(connection: &Path, payload: Value) -> Result<Value> {
     let env: Value = serde_json::from_slice(&fs::read(connection)?)?;
     let request = crate::task_cli::RoleRequest {
-        credential: env["AGENTICJIRA_ROLE_TOKEN"]
+        credential: env["AGENTPANE_ROLE_TOKEN"]
             .as_str()
             .context("Missing role credential")?
             .into(),
         operation: crate::task_cli::RoleOperation::AgyHook { payload },
     };
     let socket = Path::new(
-        env["AGENTICJIRA_ROLE_SOCKET"]
+        env["AGENTPANE_ROLE_SOCKET"]
             .as_str()
             .context("Missing role socket")?,
     );
@@ -637,8 +637,8 @@ mod tests {
         turn.scope = ToolScope::FunctionalRecall;
         turn.tools = turn.scope.names(actor)?;
         assert!(!turn.allows_tool(&read_call) && !turn.allows_tool(&write_call));
-        assert!(!turn.allows_tool(&json!({"name":"mcp_llmrelay_context"})));
-        assert!(turn.allows_tool(&json!({"name":"mcp_llmrelay_report_functional"})));
+        assert!(!turn.allows_tool(&json!({"name":"mcp_agentpane_context"})));
+        assert!(turn.allows_tool(&json!({"name":"mcp_agentpane_report_functional"})));
         assert_eq!(ToolScope::Isolated.names(actor)?, ["context", "report"]);
         fs::remove_file(read)?;
         fs::remove_dir(root)?;

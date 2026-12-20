@@ -645,7 +645,7 @@ pub(crate) fn trusted_config(
 }
 
 pub(crate) fn initialize(id: &str) -> Value {
-    json!({"id":id,"method":"initialize","params":{"clientInfo":{"name":"llmrelay","version":crate::VERSION},"capabilities":{"experimentalApi":false}}})
+    json!({"id":id,"method":"initialize","params":{"clientInfo":{"name":"agentpane","version":crate::VERSION},"capabilities":{"experimentalApi":false}}})
 }
 
 pub(crate) fn thread_request(

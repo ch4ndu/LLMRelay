@@ -140,13 +140,13 @@ fn package_helpers_are_required_beside_the_resolved_cli() -> Result<()> {
 #[ignore = "explicit candidate binary on macOS, no model turns or admission"]
 async fn candidate_policy() -> Result<()> {
     let executable = PathBuf::from(
-        std::env::var_os("LLMRELAY_CODEX_CANDIDATE").context("Set LLMRELAY_CODEX_CANDIDATE")?,
+        std::env::var_os("AGENTPANE_CODEX_CANDIDATE").context("Set AGENTPANE_CODEX_CANDIDATE")?,
     );
     ensure!(
         executable.is_absolute() && executable.is_file(),
         "Expected an absolute path to the candidate Codex binary"
     );
-    let release = std::env::var("LLMRELAY_CODEX_CANDIDATE_VERSION")?;
+    let release = std::env::var("AGENTPANE_CODEX_CANDIDATE_VERSION")?;
     ensure!(
         release.split('.').count() == 3
             && release
@@ -283,7 +283,7 @@ fn structured_tool_requires_a_live_exact_call() {
 #[test]
 fn structured_writer_rejects_layered_overrides() {
     for value in [
-        "[permissions.agenticjira_role]\nextends=':workspace'",
+        "[permissions.agentpane_role]\nextends=':workspace'",
         "features.network_proxy.enabled=true",
         "shell_environment_policy.set.PATH='other'",
         "shell_environment_policy.inherit='all'",
@@ -460,7 +460,7 @@ async fn upgrade_replay_binds_the_bridge_to_its_reserved_release() -> Result<()>
         assert_eq!(expected, release);
         assert_eq!(json!(fingerprint), json!(executable));
         for observed in [original, candidate] {
-            let agent = format!("llmrelay/{} (macOS)", observed.number());
+            let agent = format!("agentpane/{} (macOS)", observed.number());
             let mut server =
                 replay(&[json!({"id":"init","result":{"userAgent":agent,"codexHome":home}})]);
             let result = server.initialize(release.number(), &home).await;
@@ -476,7 +476,7 @@ async fn upgrade_replay_resume_needs_exact_release_and_idle_thread() -> Result<(
     let id = uuid::Uuid::new_v4().to_string();
     let home = PathBuf::from(std::env::var_os("HOME").context("Missing HOME")?).join(".codex");
     let release = reviewed_release(ORIGINAL_BRIDGE_VERSION)?;
-    let agent = format!("llmrelay/{} (macOS)", release.number());
+    let agent = format!("agentpane/{} (macOS)", release.number());
     let mut resumed = writer_thread(&cwd, &id);
     // The 0.178.0 response can carry an opaque item revision alongside the thread.
     resumed["itemsRevision"] = json!("opaque");
@@ -503,7 +503,7 @@ async fn upgrade_replay_resume_needs_exact_release_and_idle_thread() -> Result<(
 
     let sibling = StructuredRelease::parse("codex-cli 0.178.0").unwrap();
     let mut newer = frames.clone();
-    newer[0]["result"]["userAgent"] = format!("llmrelay/{} (macOS)", sibling.number()).into();
+    newer[0]["result"]["userAgent"] = format!("agentpane/{} (macOS)", sibling.number()).into();
     assert_eq!(
         replay(&newer)
             .start(sibling.version(), Some(&id), &cwd, false, Channel::Writer)
@@ -516,7 +516,7 @@ async fn upgrade_replay_resume_needs_exact_release_and_idle_thread() -> Result<(
         .is_err());
 
     for (index, path, value, reason) in [
-        (0, "/result/userAgent", "llmrelay/0.0.0", "installation"),
+        (0, "/result/userAgent", "agentpane/0.0.0", "installation"),
         (
             1,
             "/result/approvalPolicy",

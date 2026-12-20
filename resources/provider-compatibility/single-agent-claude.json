@@ -27,7 +27,7 @@
           ],
           "qualification": {
             "state": "unqualified",
-            "reason": "Model checks for this Claude Code version are not qualified yet. LLMRelay inspects the installation locally, but sends no model request until a release includes reviewed native evidence for this exact check."
+            "reason": "Model checks for this Claude Code version are not qualified yet. AgentPane inspects the installation locally, but sends no model request until a release includes reviewed native evidence for this exact check."
           }
         },
         {

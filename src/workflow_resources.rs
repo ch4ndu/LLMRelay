@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 
 pub const WORKFLOW_VERSION: &str = crate::trip::WORKFLOW_ID;
 pub const WORKFLOW: &str =
-    include_str!("../resources/workflows/trip-explorer-0.15.3-llmrelay-1.json");
+    include_str!("../resources/workflows/trip-explorer-0.15.3-agentpane-1.json");
 pub const OVERLAY: &str = include_str!("../resources/prompts/trip-overlay.md");
 
 pub fn workflow_hash() -> String {
@@ -40,9 +40,9 @@ pub fn prompt_hash(role: RoleKind) -> String {
 pub const SINGLE_AGENT_DEFINITION: &str =
     include_str!("../resources/workflows/single-agent-v1.json");
 pub const SINGLE_AGENT_PROMPT: &str = include_str!("../resources/prompts/single-agent.md");
-pub const SINGLE_AGENT_DEFINITION_ID: &str = "llmrelay-single-agent-v1";
+pub const SINGLE_AGENT_DEFINITION_ID: &str = "agentpane-single-agent-v1";
 pub const SINGLE_AGENT_DEFINITION_VERSION: &str = "1";
-pub const SINGLE_AGENT_EVALUATOR_ID: &str = "llmrelay-single-agent-evaluator";
+pub const SINGLE_AGENT_EVALUATOR_ID: &str = "agentpane-single-agent-evaluator";
 pub const SINGLE_AGENT_EVALUATOR_REVISION: i64 = 1;
 pub const SINGLE_AGENT_RESULT_SCHEMA_REVISION: i64 = 1;
 
@@ -86,8 +86,8 @@ pub fn preset_for_definition(id: &str) -> Result<crate::domain::SingleAgentPrese
     use crate::domain::SingleAgentPreset;
     match id {
         SINGLE_AGENT_DEFINITION_ID => Ok(SingleAgentPreset::SingleAgent),
-        "llmrelay-repository-research-v1" => Ok(SingleAgentPreset::RepositoryResearch),
-        "llmrelay-build-and-review-v1" => Ok(SingleAgentPreset::BuildAndReview),
+        "agentpane-repository-research-v1" => Ok(SingleAgentPreset::RepositoryResearch),
+        "agentpane-build-and-review-v1" => Ok(SingleAgentPreset::BuildAndReview),
         _ => anyhow::bail!("This workflow definition is unavailable in the installed release"),
     }
 }

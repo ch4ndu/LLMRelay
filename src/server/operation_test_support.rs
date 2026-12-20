@@ -11,8 +11,8 @@ use std::sync::Mutex;
 use subtle::{Choice, ConstantTimeEq};
 use tokio::sync::Semaphore;
 
-const SESSION_HEADER: &str = "x-llmrelay-session";
-const SESSION_COOKIE_ID_HEADER: &str = "x-llmrelay-session-cookie-id";
+const SESSION_HEADER: &str = "x-agentpane-session";
+const SESSION_COOKIE_ID_HEADER: &str = "x-agentpane-session-cookie-id";
 const MAX_SESSION_COOKIE_VALUE_BYTES: usize = 256;
 #[derive(Clone)]
 struct WebState {
@@ -49,8 +49,8 @@ fn browser_session_cookie_names(data_dir: &std::path::Path) -> (String, String) 
     let digest = hex::encode(Sha256::digest(data_dir.as_os_str().as_encoded_bytes()));
     let prefix = &digest[..20];
     (
-        format!("llmrelay_session_{prefix}"),
-        format!("llmrelay_sid_{prefix}"),
+        format!("agentpane_session_{prefix}"),
+        format!("agentpane_sid_{prefix}"),
     )
 }
 

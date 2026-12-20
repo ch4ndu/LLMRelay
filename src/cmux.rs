@@ -168,7 +168,7 @@ fn open_attachment_with_binding(
             state: "failed".to_owned(),
             mode,
             message: format!(
-                "Automatic cmux routing has no current process proof. No route was reserved. Start foreground `llmrelay serve` in cmux, or run `llmrelay service pair-cmux --data-dir <instance>` there for a background service. Pair again after either process restarts; endpoint access remains independently required. Manual attachment command: {fallback_command}"
+                "Automatic cmux routing has no current process proof. No route was reserved. Start foreground `agentpane serve` in cmux, or run `agentpane service pair-cmux --data-dir <instance>` there for a background service. Pair again after either process restarts; endpoint access remains independently required. Manual attachment command: {fallback_command}"
             ),
             retry_available: false,
             attachment_command: Some(fallback_command),
@@ -198,12 +198,12 @@ fn open_attachment_with_binding(
         return open_existing_route(app, route, route_command, fallback_command);
     }
 
-    let title = format!("LLMRelay attachment {}", short_id(&binding.session_id));
+    let title = format!("AgentPane attachment {}", short_id(&binding.session_id));
     let cwd = app
         .paths
         .root
         .to_str()
-        .ok_or_else(|| anyhow!("LLMRelay data directory is not valid UTF-8"))?;
+        .ok_or_else(|| anyhow!("AgentPane data directory is not valid UTF-8"))?;
     let create = cmux_rpc(
         app,
         "surface.create",
@@ -265,7 +265,7 @@ fn open_attachment_with_binding(
     // This command contains an exact, short-lived process binding and route
     // token. Registering it as cmux resume metadata both prompts the user on
     // every new surface and risks restoring a stale capability after the
-    // provider changes. LLMRelay owns restoration from its durable session and
+    // provider changes. AgentPane owns restoration from its durable session and
     // transcript state, so the cmux surface deliberately has no resume command.
     let route = app
         .store
@@ -275,7 +275,7 @@ fn open_attachment_with_binding(
         state: "opened".to_owned(),
         mode: route.mode,
         message: format!(
-            "{} Review approvals in Taskdeck. The ephemeral attachment command is not registered for cmux auto-restore; LLMRelay recreates terminal access from the current session binding.",
+            "{} Review approvals in AgentPane. The ephemeral attachment command is not registered for cmux auto-restore; AgentPane recreates terminal access from the current session binding.",
             attachment_opened_message(route.mode),
         ),
         retry_available: true,
@@ -371,7 +371,7 @@ fn unknown_live_route_outcome(route: CmuxAttachmentRoute) -> CmuxRouteOutcome {
     CmuxRouteOutcome {
         state: "open".to_owned(),
         mode: route.mode,
-        message: "The exact cmux attachment client is live even though the create response did not provide a validated surface identity. Its output and control connection remain active, but LLMRelay cannot focus, address, discard, or reuse the unidentified surface. No create request was retried.".to_owned(),
+        message: "The exact cmux attachment client is live even though the create response did not provide a validated surface identity. Its output and control connection remain active, but AgentPane cannot focus, address, discard, or reuse the unidentified surface. No create request was retried.".to_owned(),
         retry_available: false,
         attachment_command: None,
         route: Some(route),
@@ -433,12 +433,12 @@ fn attachment_command(
     let executable = app
         .executable_path()
         .to_str()
-        .ok_or_else(|| anyhow!("LLMRelay executable path is not valid UTF-8"))?;
+        .ok_or_else(|| anyhow!("AgentPane executable path is not valid UTF-8"))?;
     let data_dir = app
         .paths
         .root
         .to_str()
-        .ok_or_else(|| anyhow!("LLMRelay data directory is not valid UTF-8"))?;
+        .ok_or_else(|| anyhow!("AgentPane data directory is not valid UTF-8"))?;
     let mut argv = vec![
         executable.to_owned(),
         "attach".to_owned(),
@@ -847,7 +847,7 @@ fn view_fresh(
         let manual = attachment_command(app, binding, None, CmuxAttachmentMode::Watch)?;
         return Ok(CmuxViewOutcome {
             state: "failed".to_owned(),
-            message: format!("Automatic cmux presentation has no current process proof. Pair this background instance from a cmux terminal with llmrelay service pair-cmux --data-dir <instance>, or start the foreground service there. Manual attachment: {manual}"),
+            message: format!("Automatic cmux presentation has no current process proof. Pair this background instance from a cmux terminal with agentpane service pair-cmux --data-dir <instance>, or start the foreground service there. Manual attachment: {manual}"),
             retry_available: false,
             surface: None,
             recorded_output: None,
@@ -935,7 +935,7 @@ fn create_reserved_surface(
                 .paths
                 .root
                 .to_str()
-                .ok_or_else(|| anyhow!("LLMRelay data directory is not valid UTF-8"))?;
+                .ok_or_else(|| anyhow!("AgentPane data directory is not valid UTF-8"))?;
             let result = cmux_rpc(
                 app,
                 "workspace.create",
@@ -1049,7 +1049,7 @@ fn create_targeted_surface(
         .paths
         .root
         .to_str()
-        .ok_or_else(|| anyhow!("LLMRelay data directory is not valid UTF-8"))?;
+        .ok_or_else(|| anyhow!("AgentPane data directory is not valid UTF-8"))?;
     let result = cmux_rpc(
         app,
         "surface.create",
@@ -1533,12 +1533,12 @@ fn persistent_attachment_command(
     let executable = app
         .executable_path()
         .to_str()
-        .ok_or_else(|| anyhow!("LLMRelay executable path is not valid UTF-8"))?;
+        .ok_or_else(|| anyhow!("AgentPane executable path is not valid UTF-8"))?;
     let data_dir = app
         .paths
         .root
         .to_str()
-        .ok_or_else(|| anyhow!("LLMRelay data directory is not valid UTF-8"))?;
+        .ok_or_else(|| anyhow!("AgentPane data directory is not valid UTF-8"))?;
     let argv = vec![
         executable.to_owned(),
         "attach".to_owned(),
@@ -1572,7 +1572,7 @@ fn persistent_attachment_command(
 }
 
 /// The only pager a history pane runs. It is started in secure mode with a
-/// cleared environment by `llmrelay history`, never through a user pager.
+/// cleared environment by `agentpane history`, never through a user pager.
 pub(crate) const HISTORY_PAGER: &str = "/usr/bin/less";
 
 pub(crate) fn history_pager_available() -> bool {
@@ -1632,7 +1632,7 @@ pub(crate) fn open_history_pane(
         json!({
             "type": "terminal",
             "cwd": cwd,
-            "title": format!("LLMRelay history {}", short_id(request.session_id)),
+            "title": format!("AgentPane history {}", short_id(request.session_id)),
             "initial_command": command,
             "focus": true,
         }),
@@ -1658,7 +1658,7 @@ pub(crate) fn open_history_pane(
             &view.id,
             HistoryPaneFinish::Unknown {
                 reason: &format!(
-                    "LLMRelay could not confirm whether cmux opened the history pane: {}. Check cmux before opening another history pane.",
+                    "AgentPane could not confirm whether cmux opened the history pane: {}. Check cmux before opening another history pane.",
                     bounded_detail(&error.message())
                 ),
             },
@@ -1734,13 +1734,13 @@ fn prepare_history_pane(
         })?;
     if !history_pager_available() {
         return Err(NotDelivered::new(
-            format!("The secure pager {HISTORY_PAGER} is unavailable, so no cmux pane was created. Read the output in Taskdeck instead."),
+            format!("The secure pager {HISTORY_PAGER} is unavailable, so no cmux pane was created. Read the output in AgentPane instead."),
             false,
         ));
     }
     if !app.automatic_cmux_routing_permitted() {
         return Err(NotDelivered::new(
-            "Automatic cmux access needs a current foreground ancestry proof or explicit service pair-cmux pairing, plus independent endpoint access. No pane was created; read the output in Taskdeck instead.",
+            "Automatic cmux access needs a current foreground ancestry proof or explicit service pair-cmux pairing, plus independent endpoint access. No pane was created; read the output in AgentPane instead.",
             false,
         ));
     }
@@ -1755,7 +1755,7 @@ fn prepare_history_pane(
     })?;
     let cwd = app.paths.root.to_str().map(str::to_owned).ok_or_else(|| {
         NotDelivered::new(
-            "The LLMRelay data directory is not valid UTF-8, so no cmux pane was created. Read the output in Taskdeck instead.",
+            "The AgentPane data directory is not valid UTF-8, so no cmux pane was created. Read the output in AgentPane instead.",
             false,
         )
     })?;
@@ -1769,7 +1769,7 @@ pub(crate) fn history_export_for_view(app: &Application, view_id: &str) -> Resul
     let view = app.store.history_pane_view(view_id)?;
     if view.service_boot_id != app.service_boot_id() {
         return Err(anyhow!(
-            "This history pane belongs to an earlier Taskdeck start. Reopen the pane from History in Taskdeck."
+            "This history pane belongs to an earlier AgentPane start. Reopen the pane from History in AgentPane."
         ));
     }
     if !matches!(
@@ -1779,7 +1779,7 @@ pub(crate) fn history_export_for_view(app: &Application, view_id: &str) -> Resul
             | HistoryPaneViewState::Unknown
     ) {
         return Err(anyhow!(
-            "This history pane is no longer current. Reopen the pane from History in Taskdeck."
+            "This history pane is no longer current. Reopen the pane from History in AgentPane."
         ));
     }
     let export_hash = view
@@ -1810,7 +1810,7 @@ fn history_pane_outcome(view: HistoryPaneView) -> HistoryPaneOutcome {
             "Opened a read-only history pane in cmux. It shows saved output only and cannot send input to the agent."
         }
         HistoryPaneViewState::Unknown => {
-            "LLMRelay could not confirm whether the history pane opened. Check cmux before opening another history pane; the output is still readable here."
+            "AgentPane could not confirm whether the history pane opened. Check cmux before opening another history pane; the output is still readable here."
         }
         HistoryPaneViewState::Failed if view.retry_allowed => {
             "The history pane was not created. You can try again, or read the output here."
@@ -1831,12 +1831,12 @@ fn history_command(app: &Application, view_id: &str) -> Result<String> {
     let executable = app
         .executable_path()
         .to_str()
-        .ok_or_else(|| anyhow!("LLMRelay executable path is not valid UTF-8"))?;
+        .ok_or_else(|| anyhow!("AgentPane executable path is not valid UTF-8"))?;
     let data_dir = app
         .paths
         .root
         .to_str()
-        .ok_or_else(|| anyhow!("LLMRelay data directory is not valid UTF-8"))?;
+        .ok_or_else(|| anyhow!("AgentPane data directory is not valid UTF-8"))?;
     Ok([
         executable,
         "history",
@@ -2523,7 +2523,7 @@ fn drain_limited(mut reader: impl Read) -> LimitedRead {
 
 fn unavailable_message(error: &CmuxCommandError, attachment_command: &str) -> String {
     format!(
-        "{}. Start the foreground `llmrelay serve` host from a cmux terminal, then retry. Manual attachment command: {}",
+        "{}. Start the foreground `agentpane serve` host from a cmux terminal, then retry. Manual attachment command: {}",
         error.message(),
         attachment_command
     )
@@ -3046,7 +3046,7 @@ mod g14_tests {
 
     fn cmux_test_application() -> (std::path::PathBuf, Application) {
         let root =
-            std::env::temp_dir().join(format!("agenticjira-cmux-g14-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("agentpane-cmux-g14-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let paths = InstancePaths::resolve(Some(root.clone())).unwrap();
         paths.create().unwrap();
@@ -4356,7 +4356,7 @@ mod tests {
     #[test]
     fn command_timeout_kills_descendant_holding_both_pipes() {
         let pid_path =
-            std::env::temp_dir().join(format!("llmrelay-cmux-pid-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("agentpane-cmux-pid-{}", uuid::Uuid::new_v4()));
         let mut command = Command::new("/bin/sh");
         command
             .args([

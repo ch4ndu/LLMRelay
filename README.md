@@ -1,13 +1,13 @@
-# Taskdeck
+# AgentPane
 
-Open a Git project, describe a task and review the result. Taskdeck is a native macOS app with a board, a persistent queue and live agent sessions. You can use one agent for a small fix and a saved team for a larger change in the same project.
+Open a Git project, describe a task and review the result. AgentPane is a native macOS app with a board, a persistent queue and live agent sessions. You can use one agent for a small fix and a saved team for a larger change in the same project.
 
-Taskdeck uses Codex, Claude Code and Google Antigravity (AGY) through their command-line tools. Sign in with each tool you want to use. Model calls use your account’s allowance. The Mac app connects to a local service through private sockets. There’s no web dashboard or browser sign-in.
+AgentPane uses Codex, Claude Code and Google Antigravity (AGY) through their command-line tools. Sign in with each tool you want to use. Model calls use your account’s allowance. The Mac app connects to a local service through private sockets. There’s no web dashboard or browser sign-in.
 
-## Start Taskdeck
+## Start AgentPane
 
-1. Open **Taskdeck.app** from the extracted [Mac package](docs/BUILDING.md). Check the data folder and choose **Set up and start**. If you’re upgrading, wait for work to finish, stop the old service, then choose **Update service** and **Start service**.
-2. Choose **Add project** in the sidebar. Select an existing local Git repository or paste its full path. Use a repository without submodules. Keep Taskdeck and its data folder outside the project.
+1. Extract the [ZIP](docs/BUILDING.md#package-contents) or open the disk image and drag **AgentPane.app** to **Applications**. Open the app, check the data folder and choose **Set up and start**.
+2. Choose **Add project** in the sidebar. Select an existing local Git repository or paste its full path. Use a repository without submodules. Keep AgentPane and its data folder outside the project.
 3. Choose **Review project**. Check the name, folder, branch, starting commit and local changes, then confirm **Add project**. Importing opens the board with automatic start off and uses no model credits.
 4. Choose **New task** (⌘N). If you’re viewing **All projects**, select the project first. Describe what you want to change and how you’ll know it works.
 
@@ -20,7 +20,7 @@ Choose a workflow and a workspace **on each task**. The default in **Project set
 | **Single agent** | One agent makes the change in a separate workspace. | The result and any checks you selected. |
 | **TRIP** | A Manager coordinates an Explorer, Plan Reviewer, Implementer, Code Reviewer and a fresh Final Verifier. | The plan, permission to change files, checks and final result. |
 
-Save a team in **Team presets**, then select it on a TRIP task. Mix providers or choose the same one for all six roles. A preset saves the provider, model and effort for each role. Access checks stay with the project. Taskdeck includes its own TRIP workflow. You can leave standalone skills and CLI preferences alone.
+Save a team in **Team presets**, then select it on a TRIP task. Mix providers or choose the same one for all six roles. A preset saves the provider, model and effort for each role. Access checks stay with the project. AgentPane includes its own TRIP workflow. You can leave standalone skills and CLI preferences alone.
 
 Under **Where to work**, choose where edits should appear.
 
@@ -35,9 +35,9 @@ Under **Where to work**, choose where edits should appear.
 
 Choose **Save draft** to keep editing later. Choose **Add to To do** to prepare and queue the task. For a saved project draft, open **Task settings → Prepare and queue**.
 
-### When Taskdeck asks to check access
+### When AgentPane asks to check access
 
-Stay on the task while Taskdeck prepares it. The app reuses matching checks and asks before starting paid checks. **A check can make several paid requests even with automatic start off.**
+Stay on the task while AgentPane prepares it. The app reuses matching checks and asks before starting paid checks. **A check can make several paid requests even with automatic start off.**
 
 - **Single agent** tests the selected agent on a separate copy. After a successful test, review and approve activation for this project. Choose **View agent check** from the task to inspect a waiting test.
 - **TRIP** starts the Manager and collects the team’s reports after you approve the check. Review the suggested test commands, keep only commands you trust and choose **Use these checks**. Confirm the team and review the separate request to check access for real tasks.
@@ -58,7 +58,7 @@ Open any board card, including a task in progress. **Overview** shows the reques
 - **Decisions** shows what needs your input. For TRIP, **Approve plan** confirms the scope and **Allow file changes** authorizes edits. Read the command and folder before choosing **Allow one check**. Typing in Watch cannot grant these approvals.
 - **Changes → View changes** opens a separate comparison window. Compare the edits and check results with your request. Choose **Request changes** to give feedback or **Mark done** to accept the result.
 
-**Mark done** records your decision. Taskdeck never automatically commits, merges or pushes changes. Original-folder edits are already in the project. For a separate workspace, open the completed task’s **Accepted changes**. With the original project idle, clean and still at the starting commit, choose **Apply to project** and confirm the file list. You can also use **Save copy…** or, for supported text changes, **Save patch…**. See [Apply, Undo and recovery](docs/TASKDECK_LEDGER_DELIVERY.md#applying-a-result).
+**Mark done** records your decision. AgentPane never automatically commits, merges or pushes changes. Original-folder edits are already in the project. For a separate workspace, open the completed task’s **Accepted changes**. With the original project idle, clean and still at the starting commit, choose **Apply to project** and confirm the file list. You can also use **Save copy…** or, for supported text changes, **Save patch…**. See [Apply, Undo and recovery](docs/TASKDECK_LEDGER_DELIVERY.md#applying-a-result).
 
 ## Reuse what the team learned
 
@@ -68,9 +68,9 @@ Agents receive recent and cited findings. The Final Verifier starts fresh, so in
 
 ## After updating a provider CLI
 
-Open **Providers → Check for compatibility updates**. This downloads a signed file from [LLMRelay Compatibility](https://github.com/ch4ndu/LLMRelay-Compatibility/releases) without using model credits. You can enable daily checks or use **Import signed update…** with `compatibility.signed.json` offline. Inspect the provider again and start a new session if its files changed.
+Open **Providers → Check for compatibility updates**. This downloads a signed file from the [provider compatibility repository](https://github.com/ch4ndu/LLMRelay-Compatibility/releases) without using model credits. You can enable daily checks or use **Import signed update…** with `compatibility.signed.json` offline. Inspect the provider again and start a new session if its files changed.
 
-Sign-in, writing files and managing a team have separate checks. These are examples of verified profiles for **Separate workspace** on macOS. Each project still needs matching access checks.
+Sign-in, writing files and managing a team have separate checks. The table summarizes earlier **Separate workspace** checks on macOS. Each project still needs matching access checks.
 
 | Provider | Model at high effort | Versions and limits |
 | --- | --- | --- |
@@ -83,15 +83,17 @@ Earlier TRIP checks covered a different interaction path. [Full interactive Mana
 ## Pause, restart and recover
 
 - **Pause now** or **Cancel task** stops work on a task. Wait for confirmation. Turning off automatic start leaves running tasks and preparation requests active.
-- **Close window** (⌘W) leaves the service running. **Quit Taskdeck** (⌘Q) stops the selected service and waits for it to exit. **Stop service** keeps the app open.
+- **Close window** (⌘W) leaves the service running. **Quit AgentPane** (⌘Q) stops the selected service and waits for it to exit. **Stop service** keeps the app open.
 - After restarting, open the task and choose **Resume after restart** when offered. If an action’s outcome is unclear, refresh and inspect the recorded result before trying again. See [restart and recovery](docs/OPERATIONS.md#restart-and-restore).
 - If the database is incompatible, **Start fresh…** creates a separate empty instance and preserves the old folder. Use **Service details** to inspect a startup problem.
 
-### Existing installations and command-line tools
+### Data and command-line tools
 
-New instances use `~/Library/Application Support/LLMRelay/Instances/Default`. Existing `AgenticJira` data folders remain usable. Save any browser-only drafts in the old version before switching. Those drafts stay in the browser profile.
+This first beta starts with an empty workspace in `~/Library/Application Support/AgentPane/Instances/Default`. It leaves earlier installations and their data alone. Use a new folder if you choose a custom location.
 
-The Mac package keeps `bin/llmrelay` and the legacy `bin/agenticjira` name for scripts. Run `llmrelay serve` for a foreground service. Use `llmrelay status`, `llmrelay service workspace` and `llmrelay diagnostics` to inspect it. Use `llmrelay stop --drain` for a planned shutdown. Use the same `--data-dir` for every command if you selected a custom folder.
+The ZIP includes `bin/agentpane`. The app also includes the same CLI at `AgentPane.app/Contents/Helpers/agentpane`. Add the directory containing the CLI to your PATH or use the full path.
+
+Use `agentpane status`, `agentpane service workspace` and `agentpane diagnostics` to inspect the service. To run it in the foreground, stop the background service first and run `agentpane serve`. For a planned shutdown, use `agentpane stop --drain`. Use the same `--data-dir` for every command if you selected a custom folder.
 
 ## More help
 
@@ -101,7 +103,7 @@ The Mac package keeps `bin/llmrelay` and the legacy `bin/agenticjira` name for s
 | [Tasks and workflows](docs/WORKFLOWS.md) | Change an unstarted task, follow reviews and request rework. |
 | [Permissions](docs/SECURITY.md#what-you-are-allowing) | Understand file access, approvals and provider limits. |
 | [Operations](docs/OPERATIONS.md) | Inspect sessions, search history, back up and recover. |
-| [Building](docs/BUILDING.md) | Build, test and package Taskdeck from source. |
+| [Building](docs/BUILDING.md) | Build, test and package AgentPane from source. |
 | [Current progress and limits](docs/NEXT_MILESTONE_PLAN.md) | See what still needs verification. |
 | [Architecture plan](docs/MULTI_WORKFLOW_PLAN.md) | Read the original TRIP and Single agent design. |
 | [Native verification record](docs/provider-qualification-20261011.md) | Inspect provider test evidence and its limits. |

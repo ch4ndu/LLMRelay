@@ -423,7 +423,7 @@ fn check_sign_in(executable: &Path, version: &str) -> anyhow::Result<SignIn> {
     let home = Path::new(&home);
     anyhow::ensure!(home.is_absolute(), "relative home");
     let relative =
-        Path::new("Library/Caches").join(format!("llmrelay-agy-{}", uuid::Uuid::new_v4()));
+        Path::new("Library/Caches").join(format!("agentpane-agy-{}", uuid::Uuid::new_v4()));
     let root = home.join(&relative);
     fs::DirBuilder::new().mode(0o700).create(&root)?;
     let result = (|| {
@@ -563,7 +563,7 @@ fn with_acp<T>(
     let init = request(
         1,
         "initialize",
-        json!({"protocolVersion":1, "clientInfo":{"name":"llmrelay","version":env!("CARGO_PKG_VERSION")}, "clientCapabilities":{}}),
+        json!({"protocolVersion":1, "clientInfo":{"name":"agentpane","version":env!("CARGO_PKG_VERSION")}, "clientCapabilities":{}}),
     );
     let init = init?;
     if init["result"]["protocolVersion"] != 1
@@ -682,20 +682,20 @@ pub(crate) fn single_agent_native(
     }
     let environment = vec![
         (
-            "AGENTICJIRA_ROLE_SOCKET".into(),
+            "AGENTPANE_ROLE_SOCKET".into(),
             socket.to_string_lossy().into_owned(),
         ),
-        ("AGENTICJIRA_ROLE_TOKEN".into(), request.token.into()),
-        ("LLMRELAY_AGY_MODEL".into(), request.model.into()),
-        ("LLMRELAY_AGY_EFFORT".into(), request.effort.into()),
+        ("AGENTPANE_ROLE_TOKEN".into(), request.token.into()),
+        ("AGENTPANE_AGY_MODEL".into(), request.model.into()),
+        ("AGENTPANE_AGY_EFFORT".into(), request.effort.into()),
         (
-            "LLMRELAY_AGY_DENIALS".into(),
+            "AGENTPANE_AGY_DENIALS".into(),
             serde_json::to_string(&scope.denied_roots)?,
         ),
         (
-            "LLMRELAY_AGY_PROMPT".into(),
+            "AGENTPANE_AGY_PROMPT".into(),
             format!(
-                "{}\n\nUse the LLMRelay MCP context and report tools for this Single agent task. Use absolute paths for native file tools. The assigned checkout is {}.",
+                "{}\n\nUse the AgentPane MCP context and report tools for this Single agent task. Use absolute paths for native file tools. The assigned checkout is {}.",
                 request.prompt, scope.worktree.display()
             ),
         ),
@@ -1015,7 +1015,7 @@ mod tests {
             Installation::InspectionFailed
         );
         assert_eq!(
-            inspect_command(Command::new("/nonexistent-llmrelay-agy")),
+            inspect_command(Command::new("/nonexistent-agentpane-agy")),
             Installation::Unavailable
         );
         assert_eq!(fixture("exit 1"), Installation::InspectionFailed);

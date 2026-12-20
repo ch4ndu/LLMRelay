@@ -24,7 +24,7 @@ async fn native_manager_steer_and_follow_up() -> Result<()> {
             "createdAt":1,"updatedAt":1,"recencyAt":1},
         "cwd":home, "sandbox":{"type":"readOnly","networkAccess":false}
     });
-    let init = json!({"userAgent":"llmrelay/0.178.0","codexHome":home,
+    let init = json!({"userAgent":"agentpane/0.178.0","codexHome":home,
         "platformFamily":"unix","platformOs":"macos"});
     let mut terminal = ManagerTerminal::open(&executable, &home, launch, init).await?;
     let (client, provider) = duplex(65536);

@@ -2,14 +2,14 @@
 
 The [public repository](https://github.com/ch4ndu/LLMRelay-Compatibility)
 distributes one signed data file per release. Each entry maps an exact CLI
-build and feature to a profile shipped in Taskdeck. Protocol, launcher and
+build and feature to a profile shipped in AgentPane. Protocol, launcher and
 permission changes outside those profiles still need an app release. A new
 catalog cannot sign a user in, grant folder trust or carry project verification
 to a changed executable.
 
 ## Check an installed CLI
 
-In Taskdeck, open **Providers** and choose **Check for compatibility updates**.
+In AgentPane, open **Providers** and choose **Check for compatibility updates**.
 For an offline update, choose **Import signed update…** and select the signed
 JSON file. Sign in through the provider’s own CLI. In **New task**, check the
 selected agent or team and workspace again before authorizing any paid checks.
@@ -51,7 +51,11 @@ remove a compromised key from older installations.
 
 ## Prepare and review
 
-Run from this repository using a reviewed release build of Taskdeck. Pass
+Keep the original `pack_id` and revision values such as `launch_revision`
+even when they contain a former product name. They identify the exact
+contracts covered by the [qualification evidence](provider-qualification-20261011.md).
+
+Run from this repository using a reviewed release build of AgentPane. Pass
 `--host PATH` before the command to select a different release executable.
 For **every command** after the first release, add
 `--previous PATH` with the latest signed asset. The previous file must pass
@@ -127,7 +131,7 @@ and sufficiency.
 
 Set `APPROVED` to the exact payload SHA-256 from the independent decision.
 The signer uses the [DSSE envelope](https://github.com/ch4ndu/LLMRelay-Compatibility/blob/master/SIGNING.md).
-Taskdeck verifies the resulting file before the upload.
+AgentPane verifies the resulting file before the upload.
 
 ```sh
 python3 scripts/provider-compatibility.py sign .local/catalog.json \

@@ -4787,7 +4787,7 @@ pub fn execute_with_runtime(
                      AND NOT EXISTS(SELECT 1 FROM attempts a WHERE a.task_id=t.id)
                      AND COALESCE(json_extract(t.legacy_json,'$.source_status'),
                          json_extract(t.legacy_json,'$.frontmatter.status')) IN ('in_progress','implemented')
-                     AND json_extract(t.legacy_json,'$.llmrelay_normalization.state') IS NULL
+                     AND json_extract(t.legacy_json,'$.agentpane_normalization.state') IS NULL
                  )",
                 params![task_id, expected_version],
                 |row| row.get(0),
@@ -4798,7 +4798,7 @@ pub fn execute_with_runtime(
             transaction.execute(
                 "UPDATE tasks SET lifecycle='backlog',attention='needs_input',ready_at=NULL,
                         legacy_json=json_set(COALESCE(legacy_json,'{}'),
-                          '$.llmrelay_normalization',
+                          '$.agentpane_normalization',
                           json_object('state','normalized','normalized_at',?1)),
                         version=version+1,updated_at=?1 WHERE id=?2 AND version=?3",
                 params![now, task_id, expected_version],
@@ -6388,7 +6388,7 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
                     crate::trip::start_baseline_problem(&connection, &task.project_id, false)
                         .unwrap_or_else(|error| {
                             Some(format!(
-                                "LLMRelay could not check the project's workflow files: {error:#}"
+                                "AgentPane could not check the project's workflow files: {error:#}"
                             ))
                         });
                 start_baselines.insert(task.project_id.clone(), problem);
@@ -6619,7 +6619,7 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
                     .err()
                     .filter(|error| {
                         error.explanation().action
-                            == crate::provider_compatibility::SafeAction::UpdateLlmrelayRelease
+                            == crate::provider_compatibility::SafeAction::UpdateAgentPaneRelease
                     });
                 let explanation = if let Some(observed) = observed {
                     observed.get("compatibility").cloned()
@@ -7335,7 +7335,7 @@ fn permanent_resume_rejection_route(
     match category {
         "provider_compatibility_invalid_manifest" => (
             ContinuationActionKind::TerminalIncomplete, false,
-            "LLMRelay's built-in agent support information is invalid. Update LLMRelay.",
+            "AgentPane's built-in agent support information is invalid. Update AgentPane.",
             "external", "terminal_incomplete", Some("No retry is available from this release."),
         ),
         "provider_compatibility_unsupported" | "provider_compatibility_contract_changed" => (
@@ -7349,7 +7349,7 @@ fn permanent_resume_rejection_route(
             "This session's approval has already been used, so it cannot be resumed. A new approval is needed before the role can continue.",
             "external",
             "authorization_required",
-            Some("LLMRelay never reuses an approval that was already used."),
+            Some("AgentPane never reuses an approval that was already used."),
         ),
         "profile_authority_changed"
         | "native_history_unavailable"
@@ -7367,7 +7367,7 @@ fn permanent_resume_rejection_route(
         _ => (
             ContinuationActionKind::TerminalIncomplete,
             false,
-            "This session can't be resumed for a reason this version of LLMRelay doesn't recognize.",
+            "This session can't be resumed for a reason this version of AgentPane doesn't recognize.",
             "external",
             "terminal_incomplete",
             Some("Keep the record and ask the person who manages this installation before replacing the session."),
@@ -8205,13 +8205,13 @@ pub(crate) fn provider_failure_hold_message(
     let (cause, remedy) = native_turn_failure_explanation(kind.as_str());
     let role = role.label();
     if cooldown {
-        format!("The provider reported a failure for {role} ({cause}). LLMRelay paused automatic work for this role for a short cooldown of its own, which is not the provider's reset time. {remedy} Work that is already allowed may continue after the cooldown. To end the hold sooner, first confirm the invocation has stopped, then choose Release provider hold on the agent's session; releasing it sends no input.")
+        format!("The provider reported a failure for {role} ({cause}). AgentPane paused automatic work for this role for a short cooldown of its own, which is not the provider's reset time. {remedy} Work that is already allowed may continue after the cooldown. To end the hold sooner, first confirm the invocation has stopped, then choose Release provider hold on the agent's session; releasing it sends no input.")
     } else {
-        format!("The provider reported a failure for {role} ({cause}). This needs your action: LLMRelay will not start, resume or send input to this role while the hold stands. {remedy} After the invocation is confirmed stopped, choose Release provider hold on the agent's session; releasing it sends no input. Then open task controls to check whether Continue or Run next is available under the existing checks.")
+        format!("The provider reported a failure for {role} ({cause}). This needs your action: AgentPane will not start, resume or send input to this role while the hold stands. {remedy} After the invocation is confirmed stopped, choose Release provider hold on the agent's session; releasing it sends no input. Then open task controls to check whether Continue or Run next is available under the existing checks.")
     }
 }
 
-/// How long after LLMRelay writes guidance or reserves a resumed turn the
+/// How long after AgentPane writes guidance or reserves a resumed turn the
 /// dashboard waits for a trusted acceptance before saying it is unconfirmed.
 /// It times presentation only; nothing is resent, submitted or relaunched.
 pub(crate) const ACCEPTANCE_OBSERVATION_SECONDS: i64 = 30;
@@ -8464,20 +8464,20 @@ fn failed_step_reason(
     guidance_not_ready: bool,
 ) -> String {
     if guidance_not_ready {
-        return "LLMRelay could not deliver instructions to the agent because the task's reviewed instruction files changed or are not ready. Retrying would fail the same way, so Retry step stays unavailable. Restore the files to their approved content, or approve a planned documentation update under Review changed instruction files; Retry step becomes available once they are ready. You can also cancel the task.".into();
+        return "AgentPane could not deliver instructions to the agent because the task's reviewed instruction files changed or are not ready. Retrying would fail the same way, so Retry step stays unavailable. Restore the files to their approved content, or approve a planned documentation update under Review changed instruction files; Retry step becomes available once they are ready. You can also cancel the task.".into();
     }
     if json_text(detail, "effect_certainty") == Some("none") {
-        return "An automatic step for this task failed before it could start any agent action, so LLMRelay stopped advancing the task. Describe what you checked, then choose Retry step to let LLMRelay re-check the task, or Cancel task.".into();
+        return "An automatic step for this task failed before it could start any agent action, so AgentPane stopped advancing the task. Describe what you checked, then choose Retry step to let AgentPane re-check the task, or Cancel task.".into();
     }
     if blocked_by.is_empty() {
-        return "An automatic step for this task failed after it may have started an agent action. Every action LLMRelay recorded for this task now has a known outcome, so Retry step re-checks the task from its current state without repeating what already happened. Refresh and review the task first, then describe what you checked and choose Retry step, or Cancel task.".into();
+        return "An automatic step for this task failed after it may have started an agent action. Every action AgentPane recorded for this task now has a known outcome, so Retry step re-checks the task from its current state without repeating what already happened. Refresh and review the task first, then describe what you checked and choose Retry step, or Cancel task.".into();
     }
     let open = blocked_by
         .iter()
         .filter_map(serde_json::Value::as_str)
         .collect::<Vec<_>>()
         .join("; ");
-    format!("An automatic step for this task failed after it may have started an agent action, and LLMRelay does not yet know the outcome of: {open}. Resolve those items first; Retry step stays unavailable until then.")
+    format!("An automatic step for this task failed after it may have started an agent action, and AgentPane does not yet know the outcome of: {open}. Resolve those items first; Retry step stays unavailable until then.")
 }
 
 /// Plain next step for an uncertain workspace reservation. A workspace always
@@ -8499,15 +8499,15 @@ fn workspace_recovery_reason(detail: &serde_json::Value) -> String {
         .nth(1)
     {
         let path = path.split_whitespace().next().unwrap_or(path);
-        return format!("The guidance file {path} has uncommitted changes, so the task's workspace, which starts from the last commit, does not match it. LLMRelay did not overwrite anything. Restore {path} to its committed version and choose Inspect and retry workspace reservation, or choose Verify and cancel reservation, which cancels this task.");
+        return format!("The guidance file {path} has uncommitted changes, so the task's workspace, which starts from the last commit, does not match it. AgentPane did not overwrite anything. Restore {path} to its committed version and choose Inspect and retry workspace reservation, or choose Verify and cancel reservation, which cancels this task.");
     }
     if failure.contains("policy materialization collision")
         || failure.contains("activated manifest drifted")
         || failure.contains("activated package file drifted")
     {
-        return "The project's workflow files were changed again after setup without being committed, so this task's workspace, which starts from the last commit, cannot be prepared without overwriting them. LLMRelay did not overwrite anything, and retrying cannot fix this reservation. Choose Verify and cancel reservation (this cancels the task), commit the workflow changes, choose Validate and relink in Project settings, then create the task again.".into();
+        return "The project's workflow files were changed again after setup without being committed, so this task's workspace, which starts from the last commit, cannot be prepared without overwriting them. AgentPane did not overwrite anything, and retrying cannot fix this reservation. Choose Verify and cancel reservation (this cancels the task), commit the workflow changes, choose Validate and relink in Project settings, then create the task again.".into();
     }
-    "LLMRelay could not confirm that this task's workspace was set up correctly. Check the folder shown in Technical details, then choose Inspect and retry workspace reservation, or Verify and cancel reservation, which cancels this task.".into()
+    "AgentPane could not confirm that this task's workspace was set up correctly. Check the folder shown in Technical details, then choose Inspect and retry workspace reservation, or Verify and cancel reservation, which cancels this task.".into()
 }
 
 fn runtime_probe_identity_matches(
@@ -8729,7 +8729,7 @@ fn continuation_actions(
             .and_then(serde_json::Value::as_str);
         let legacy_normalized = task
             .legacy
-            .get("llmrelay_normalization")
+            .get("agentpane_normalization")
             .and_then(|value| value.get("state"))
             .and_then(serde_json::Value::as_str)
             == Some("normalized");
@@ -8742,7 +8742,7 @@ fn continuation_actions(
             actions.push(continuation(
                 ContinuationActionKind::StartManagedLegacyAttempt,
                 true,
-                "This imported task has no LLMRelay history yet. Start a fresh attempt to run it through the normal workflow.",
+                "This imported task has no AgentPane history yet. Start a fresh attempt to run it through the normal workflow.",
                 "human",
                 None,
                 None,
@@ -8759,7 +8759,7 @@ fn continuation_actions(
             actions.push(continuation(
                 ContinuationActionKind::RecoverSetupApply,
                 state == Some("recovery_required"),
-                "Setup was interrupted while installing workflow files. Recover the installation so LLMRelay can check every file before continuing.",
+                "Setup was interrupted while installing workflow files. Recover the installation so AgentPane can check every file before continuing.",
                 "human",
                 (state == Some("applying")).then_some("startup reconciliation"),
                 setup.get("updated_at").and_then(serde_json::Value::as_str).map(str::to_owned),
@@ -8996,13 +8996,13 @@ fn continuation_actions(
                     None,
                     "force_stop_exact_process",
                     binding,
-                    Some("Force stop never happens automatically; LLMRelay still confirms the process has stopped afterwards."),
+                    Some("Force stop never happens automatically; AgentPane still confirms the process has stopped afterwards."),
                 ));
             } else {
                 actions.push(continuation(
                     ContinuationActionKind::RefreshAndReconcile,
                     true,
-                    "The session for this stop request is no longer shown. Refresh and review the record in Technical details; LLMRelay cannot act on it without that session.",
+                    "The session for this stop request is no longer shown. Refresh and review the record in Technical details; AgentPane cannot act on it without that session.",
                     "human",
                     None,
                     record.get("updated_at").and_then(serde_json::Value::as_str).map(str::to_owned),
@@ -9037,7 +9037,7 @@ fn continuation_actions(
                 None,
                 "resolve_recovery",
                 binding,
-                Some("Retry step only lets LLMRelay evaluate the task again from its current state; it never repeats a step whose outcome is unknown."),
+                Some("Retry step only lets AgentPane evaluate the task again from its current state; it never repeats a step whose outcome is unknown."),
             ));
         } else {
             let exact_process_or_check = record
@@ -9064,7 +9064,7 @@ fn continuation_actions(
                 },
                 true,
                 if exact_process_or_check {
-                    "LLMRelay must confirm that the agent's processes have stopped before automatic work can continue. Describe what you saw, then choose Check recovery and continue."
+                    "AgentPane must confirm that the agent's processes have stopped before automatic work can continue. Describe what you saw, then choose Check recovery and continue."
                 } else {
                     "This earlier request can no longer be recovered here. Refresh the task and use its current controls to submit a corrected request."
                 },
@@ -9117,7 +9117,7 @@ fn continuation_actions(
             actions.push(continuation(
                 ContinuationActionKind::WaitForExit,
                 false,
-                "Waiting for the agent to stop. It can be replaced or resumed only after LLMRelay confirms it has exited.",
+                "Waiting for the agent to stop. It can be replaced or resumed only after AgentPane confirms it has exited.",
                 "service",
                 Some("the agent to exit"),
                 since.clone(),
@@ -9654,7 +9654,7 @@ fn continuation_actions(
                         },
                         current_binding,
                         if current_binding {
-                            "The first check finished. Taskdeck will resume the same session for its report. If preparation stopped, choose Prepare and queue on the draft."
+                            "The first check finished. AgentPane will resume the same session for its report. If preparation stopped, choose Prepare and queue on the draft."
                         } else {
                             "The selected agent settings or project configuration no longer match this verification. Return to the draft and choose Prepare and queue to check access again."
                         },
@@ -9736,14 +9736,14 @@ fn continuation_actions(
                     } else if resumable {
                         "The session stopped before reporting its result. You can resume the same session where it left off."
                     } else if !quiescent {
-                        "The session stopped before reporting its result. It can be resumed once LLMRelay confirms it has fully exited."
+                        "The session stopped before reporting its result. It can be resumed once AgentPane confirms it has fully exited."
                     } else if !native_session {
                         "The agent has fully exited without a resumable conversation. Its session recovery must be checked before a replacement can be authorized; waiting for exit will not resolve this."
                     } else {
                         "The agent has fully exited, but the current profile verification does not authorize resuming it. Review the team on the task and check provider access."
                     },
                     if resumable || quiescent { "human" } else { "service" },
-                    (!quiescent).then_some("LLMRelay to confirm the session has fully exited"),
+                    (!quiescent).then_some("AgentPane to confirm the session has fully exited"),
                     session.get("updated_at").and_then(serde_json::Value::as_str).map(str::to_owned),
                     None,
                     if resumable {
@@ -9786,7 +9786,7 @@ fn continuation_actions(
                     .first()
                     .and_then(|prerequisite| prerequisite.message.as_deref())
             })
-            .unwrap_or("LLMRelay must recheck this session after the restart.");
+            .unwrap_or("AgentPane must recheck this session after the restart.");
         let owner = match next_action.owner {
             DecisionOwner::Service => "service",
             DecisionOwner::Human => "human",
@@ -10069,7 +10069,7 @@ fn task_progress(
         Some(DecisionOwner::Human) => "you",
         Some(DecisionOwner::Provider) => "agent",
         Some(DecisionOwner::External) => "external",
-        _ => "llmrelay",
+        _ => "agentpane",
     };
     let responsible_role = blocker
         .and_then(|blocker| json_text(&blocker.evidence, "role"))
@@ -10269,7 +10269,7 @@ impl AttentionSources<'_> {
                 id: format!("coordinator_deferred:{}", task.id),
                 category: AttentionCategory::Blocked,
                 title: "Automatic progress is paused for this task".into(),
-                reason: "The next workflow step for this task failed on every try. LLMRelay keeps retrying it and continues on its own once it succeeds. Open the task to see its current state; Technical details has the failure.".into(),
+                reason: "The next workflow step for this task failed on every try. AgentPane keeps retrying it and continues on its own once it succeeds. Open the task to see its current state; Technical details has the failure.".into(),
                 task_title: Some(task.title.clone()),
                 role: None,
                 action: AttentionActionKind::ResolveIssue.into(),
@@ -10282,7 +10282,7 @@ impl AttentionSources<'_> {
             id: "coordinator_deferred".into(),
             category: AttentionCategory::Blocked,
             title: "Automatic progress is paused".into(),
-            reason: "A service step failed on every try, so waiting work is not advancing. LLMRelay keeps retrying it and continues on its own once it succeeds. Diagnostics lists the failure.".into(),
+            reason: "A service step failed on every try, so waiting work is not advancing. AgentPane keeps retrying it and continues on its own once it succeeds. Diagnostics lists the failure.".into(),
             task_title: None,
             role: None,
             action: AttentionActionKind::OpenDiagnostics.into(),
@@ -10350,7 +10350,7 @@ impl AttentionSources<'_> {
                 let earlier_attempt = self.setup_owning_recovery(recovery_id).is_none()
                     && attempt_id.is_some_and(|id| self.task_with_active_attempt(id).is_none());
                 let reason = if earlier_attempt {
-                    "This unresolved record belongs to an earlier attempt of the task, so no current page can resolve it. LLMRelay keeps it as a safety record; its details are below.".to_owned()
+                    "This unresolved record belongs to an earlier attempt of the task, so no current page can resolve it. AgentPane keeps it as a safety record; its details are below.".to_owned()
                 } else {
                     self.continuation_actions
                         .iter()
@@ -10359,7 +10359,7 @@ impl AttentionSources<'_> {
                         })
                         .map_or_else(
                             || {
-                                "LLMRelay must confirm what happened before automatic work can continue."
+                                "AgentPane must confirm what happened before automatic work can continue."
                                     .to_owned()
                             },
                             |action| action.reason.clone(),
@@ -10674,7 +10674,7 @@ impl AttentionSources<'_> {
             }
             (Some(phase @ "awaiting_human"), "none") => {
                 let run = task.workflow.as_ref()?.run.as_ref()?;
-                // A probe's result is admission evidence LLMRelay settles itself.
+                // A probe's result is admission evidence AgentPane settles itself.
                 if run.probe_admission_id.is_some() {
                     return None;
                 }
@@ -10760,7 +10760,7 @@ impl AttentionSources<'_> {
                     format!("task:{}:{attention}", task.id),
                     AttentionCategory::Recovery,
                     if attention == "restart_parked" {
-                        "Paused after LLMRelay restarted".to_owned()
+                        "Paused after AgentPane restarted".to_owned()
                     } else {
                         "Needs recovery before it can continue".to_owned()
                     },
@@ -10841,7 +10841,7 @@ impl AttentionSources<'_> {
                 )),
                 (ObservationKind::ResumeFailureAfterAcceptance, "resume_failed")
                     if self.observed_session_target(observation).is_some() => Some((
-                    "LLMRelay later saw the agent accept a turn in the resumed session, which superseded this failure, and nothing else explains the hold. Check the agent's output before choosing Continue.".to_owned(),
+                    "AgentPane later saw the agent accept a turn in the resumed session, which superseded this failure, and nothing else explains the hold. Check the agent's output before choosing Continue.".to_owned(),
                     format!(
                         "Superseded resume rejection {} · reconciled turn {} · confirmed on two checks · observed {}",
                         observation.source_id.as_deref().unwrap_or("unknown"),
@@ -10917,7 +10917,7 @@ impl AttentionSources<'_> {
                     ObservationKind::ProcessWithoutAcceptedTurn => (
                         format!("attention_observation:{}", observation.id),
                         format!("{who}'s acceptance has not been observed"),
-                        format!("{who}'s session has been running for more than {ACCEPTANCE_OBSERVATION_SECONDS} seconds, but LLMRelay has not seen it accept its instructions. This is an observation, not proof that anything failed. Open agent output to see what the agent shows."),
+                        format!("{who}'s session has been running for more than {ACCEPTANCE_OBSERVATION_SECONDS} seconds, but AgentPane has not seen it accept its instructions. This is an observation, not proof that anything failed. Open agent output to see what the agent shows."),
                         self.observed_session_target(observation),
                         format!(
                             "Session started {} · no accepted prompt after {ACCEPTANCE_OBSERVATION_SECONDS} seconds, confirmed on two checks · session {session} · invocation {} · observed {}",
@@ -10930,9 +10930,9 @@ impl AttentionSources<'_> {
                         format!("attention_observation:{}", observation.id),
                         format!("{who} has been quiet for a while"),
                         format!(
-                            "{who}'s current turn started more than 10 minutes ago, and LLMRelay has seen no new output or activity from it for 5 minutes. This does not prove the agent is stuck; it may be working quietly. Open agent output to check.{}",
+                            "{who}'s current turn started more than 10 minutes ago, and AgentPane has seen no new output or activity from it for 5 minutes. This does not prove the agent is stuck; it may be working quietly. Open agent output to check.{}",
                             if observation.uncertain {
-                                " LLMRelay cannot currently confirm the agent's process or output, so this may be out of date."
+                                " AgentPane cannot currently confirm the agent's process or output, so this may be out of date."
                             } else {
                                 ""
                             }
@@ -10948,7 +10948,7 @@ impl AttentionSources<'_> {
                     ObservationKind::AttemptWithoutLiveSession => (
                         format!("attention_observation:{}", observation.id),
                         "No agent session is running for this task".to_owned(),
-                        "This task is waiting on its manager, but LLMRelay has not seen any running agent session for more than a minute. Open the task's Activity to check its agents.".to_owned(),
+                        "This task is waiting on its manager, but AgentPane has not seen any running agent session for more than a minute. Open the task's Activity to check its agents.".to_owned(),
                         observation
                             .attempt_id
                             .as_deref()
@@ -10967,7 +10967,7 @@ impl AttentionSources<'_> {
                             observation.source_id.as_deref().unwrap_or(&observation.id)
                         ),
                         format!("{who} has not confirmed your guidance yet"),
-                        "LLMRelay typed the guidance into the agent's terminal and pressed Enter once, but the agent has not reported receiving it. This does not mean the agent is stuck. Open agent output to check whether the text is still in its input box; LLMRelay will not press Enter again or resend it.".to_owned(),
+                        "AgentPane typed the guidance into the agent's terminal and pressed Enter once, but the agent has not reported receiving it. This does not mean the agent is stuck. Open agent output to check whether the text is still in its input box; AgentPane will not press Enter again or resend it.".to_owned(),
                         self.observed_session_target(observation),
                         format!(
                             "Guidance written at {}; no acceptance from the agent was recorded within {ACCEPTANCE_OBSERVATION_SECONDS} seconds · session {session} · observed {}",
@@ -10978,7 +10978,7 @@ impl AttentionSources<'_> {
                     ObservationKind::BusyAfterExit => (
                         format!("attention_observation:{}", observation.id),
                         format!("{who} exited while still recorded as working"),
-                        format!("{who}'s session exited while LLMRelay still recorded it as working, and no report or stop request explains it. Its last turn may not have finished. Open agent output to see where it stopped."),
+                        format!("{who}'s session exited while AgentPane still recorded it as working, and no report or stop request explains it. Its last turn may not have finished. Open agent output to see where it stopped."),
                         self.observed_session_target(observation),
                         format!(
                             "Exited {} with readiness {} · confirmed on two checks · session {session} · observed {}",
@@ -10995,7 +10995,7 @@ impl AttentionSources<'_> {
                         (
                             format!("attention_observation:{}", observation.id),
                             "A permission request outlived its session".to_owned(),
-                            "LLMRelay previously observed an unanswered request after the agent exited. The original request is unavailable now. Refresh to check its current state.".to_owned(),
+                            "AgentPane previously observed an unanswered request after the agent exited. The original request is unavailable now. Refresh to check its current state.".to_owned(),
                             None,
                             format!("Request {} · observed {}", observation.source_id.as_deref().unwrap_or("unknown"), observation.opened_at),
                         )
@@ -11013,14 +11013,14 @@ impl AttentionSources<'_> {
                         (
                             format!("attention_observation:{}", observation.id),
                             "An earlier observation needs a refresh".to_owned(),
-                            "LLMRelay cannot currently show the original hold this observation described. Refresh to check its current state.".to_owned(),
+                            "AgentPane cannot currently show the original hold this observation described. Refresh to check its current state.".to_owned(),
                             None,
                             format!("Kind {} · source {} · observed {}", observation.kind.as_str(), observation.source_id.as_deref().unwrap_or("unknown"), observation.opened_at),
                         )
                     }
                 };
                 let reason = if observation.uncertain && observation.kind != ObservationKind::QuietTurn {
-                    format!("{reason} LLMRelay cannot currently confirm the latest evidence, so this observation may be out of date.")
+                    format!("{reason} AgentPane cannot currently confirm the latest evidence, so this observation may be out of date.")
                 } else {
                     reason
                 };
@@ -11082,9 +11082,9 @@ impl AttentionSources<'_> {
                     "Every allowed review for this attempt has been used. Open the task to decide how to continue.".into()
                 }
                 "needs_recovery" => {
-                    "LLMRelay must confirm what happened to this task's agents before automatic work can continue.".into()
+                    "AgentPane must confirm what happened to this task's agents before automatic work can continue.".into()
                 }
-                "restart_parked" => "This task was paused when LLMRelay restarted. Open it to resume or continue.".into(),
+                "restart_parked" => "This task was paused when AgentPane restarted. Open it to resume or continue.".into(),
                 "paused" => "Automatic progress is paused for this task. Choose Continue when you want it to go on.".into(),
                 "pause_requested" => "The task will pause when the current step finishes.".into(),
                 "queued_capacity" => "The task is waiting for a free agent slot and will continue automatically.".into(),
@@ -11116,7 +11116,7 @@ impl AttentionSources<'_> {
                     role.map_or("The agent", RoleKind::label)
                 ),
                 reason: format!(
-                    "The provider ended the agent's turn ({cause}). The session is still open. LLMRelay does not retry or switch models in response to this notice. {next_step}"
+                    "The provider ended the agent's turn ({cause}). The session is still open. AgentPane does not retry or switch models in response to this notice. {next_step}"
                 ),
                 task_title: Some(task.title.clone()),
                 role,
@@ -11278,7 +11278,7 @@ impl AttentionSources<'_> {
                     role.map_or("The agent", RoleKind::label)
                 ),
                 reason: format!(
-                    "{} LLMRelay cannot see or answer this prompt itself. Open agent output to respond there.",
+                    "{} AgentPane cannot see or answer this prompt itself. Open agent output to respond there.",
                     match kind {
                         NativePromptKind::PermissionPrompt => "The agent's terminal is asking for a permission, for example a network or tool approval.",
                         NativePromptKind::ElicitationDialog => "A tool connected to the agent is asking for input in its terminal.",
@@ -11349,13 +11349,13 @@ impl AttentionSources<'_> {
                     UnacceptedInputKind::Guidance => (
                         "guidance_unaccepted",
                         format!("{who} has not confirmed your guidance yet"),
-                        "LLMRelay typed the guidance into the agent's terminal and pressed Enter once, but the agent has not reported receiving it. This does not mean the agent is stuck. Open agent output to check whether the text is still in its input box; LLMRelay will not press Enter again or resend it.",
+                        "AgentPane typed the guidance into the agent's terminal and pressed Enter once, but the agent has not reported receiving it. This does not mean the agent is stuck. Open agent output to check whether the text is still in its input box; AgentPane will not press Enter again or resend it.",
                         "Guidance written",
                     ),
                     UnacceptedInputKind::Resume => (
                         "resume_unaccepted",
                         format!("{who} has not confirmed its resumed instructions yet"),
-                        "LLMRelay resumed this agent session with its instructions, but the agent has not reported receiving them. This does not mean the agent is stuck. Open agent output to see what it shows; LLMRelay will not restart it or send the instructions again.",
+                        "AgentPane resumed this agent session with its instructions, but the agent has not reported receiving them. This does not mean the agent is stuck. Open agent output to see what it shows; AgentPane will not restart it or send the instructions again.",
                         "Resume reserved",
                     ),
                 };
@@ -11570,7 +11570,7 @@ fn continuation_title(
             format!("Waiting for {} to stop", who.to_lowercase())
         }
         ContinuationActionKind::WaitForCapacity => "Waiting for a free agent slot".into(),
-        ContinuationActionKind::WaitForService => "Waiting for LLMRelay to be ready".into(),
+        ContinuationActionKind::WaitForService => "Waiting for AgentPane to be ready".into(),
         ContinuationActionKind::RecoverOwnership => {
             format!("Confirm that {} has stopped", who.to_lowercase())
         }
@@ -11925,7 +11925,7 @@ pub(crate) fn insert_task_rows(
         bail!("role_overrides must be a role-keyed JSON object")
     }
     let id = format!(
-        "AJ-{}",
+        "AP-{}",
         &uuid::Uuid::new_v4().simple().to_string()[..8].to_ascii_uppercase()
     );
     transaction.execute(
@@ -13105,7 +13105,7 @@ fn profile_revision_values(
     }))?;
     Ok(ProfileRevisionValues {
         provider: profile.provider,
-        adapter_id: format!("llmrelay-{}-single-agent", profile.provider),
+        adapter_id: format!("agentpane-{}-single-agent", profile.provider),
         adapter_hash,
         model: profile.model.clone(),
         effort: profile.effort.clone(),
@@ -13496,7 +13496,7 @@ pub(crate) fn task_execution_retirement_problem(
         "SELECT EXISTS(SELECT 1 FROM task_workflow_selections
            WHERE task_id=?1 AND family='single_agent' AND preset IN ('repository_research','build_and_review'))
            OR EXISTS(SELECT 1 FROM attempts a JOIN workflow_run_bindings b ON b.attempt_id=a.id
-             WHERE a.task_id=?1 AND b.definition_id IN ('llmrelay-repository-research-v1','llmrelay-build-and-review-v1'))
+             WHERE a.task_id=?1 AND b.definition_id IN ('agentpane-repository-research-v1','agentpane-build-and-review-v1'))
            OR EXISTS(SELECT 1 FROM recipe_schedule_fires WHERE task_id=?1 AND authorization_id IS NOT NULL)",
         [task_id], |row| row.get(0),
     )?;
@@ -13831,7 +13831,7 @@ pub(crate) fn single_agent_resume_target_for_verification(
         Some(SingleAgentResumeMode::Automatic) => {
             if status != "running" || attention != "none" || !desired_running {
                 return refuse(
-                    "Only a writer LLMRelay stopped at a planned shutdown resumes on its own",
+                    "Only a writer AgentPane stopped at a planned shutdown resumes on its own",
                 );
             }
             if resume_count >= MAX_AUTOMATIC_SINGLE_AGENT_RESUMES {
@@ -13945,7 +13945,7 @@ pub(crate) fn single_agent_probe_value(admission_id: &str, task_id: &str) -> Res
     )
 }
 
-const SINGLE_AGENT_PROBE_FILE: &str = ".llmrelay-probe";
+const SINGLE_AGENT_PROBE_FILE: &str = ".agentpane-probe";
 
 pub(crate) fn single_agent_primary_slot(connection: &Connection, attempt: &str) -> Result<String> {
     Ok(connection.query_row("SELECT slot_key FROM workflow_run_profiles WHERE attempt_id=?1 ORDER BY slot_key='single_agent' DESC LIMIT 1", [attempt], |row| row.get(0))?)
@@ -14687,7 +14687,7 @@ pub(crate) fn task_workflow_projection(
                 (_, "review_running", _) => (SingleAgentStage::ReviewRunning, "The fresh read-only reviewer is inspecting the frozen candidate. Its processes must stop before a decision.".into()),
                 (_, "awaiting_human", _) if probe_admission_id.is_some() => (
                     SingleAgentStage::ResultSubmittedWaitingForStop,
-                    "The probe's result was captured; LLMRelay is checking it as admission evidence.".into(),
+                    "The probe's result was captured; AgentPane is checking it as admission evidence.".into(),
                 ),
                 (_, "awaiting_human", _) => (SingleAgentStage::AwaitingHuman, "Waiting for you to accept the result or request changes.".into()),
                 _ => (SingleAgentStage::Blocked, format!("The run is {status} in {phase}.")),
@@ -15239,7 +15239,7 @@ fn workflow_execution_projection(
                     } else if run.as_ref().is_some_and(|run| run.stage == crate::domain::SingleAgentStage::NeedsAction) {
                         "The agent needs your input. Choose View agent check on the draft to respond."
                     } else if lifecycle == "ready" {
-                        "The agent check is queued. Taskdeck needs the result before this agent can start."
+                        "The agent check is queued. AgentPane needs the result before this agent can start."
                     } else {
                         "The agent check is still open. Choose View agent check on the draft to review or cancel it."
                     }.into());
@@ -16347,7 +16347,7 @@ fn decidable_single_agent_result(
         bail!("The task, its current Single agent attempt, result or candidate changed; reload before deciding")
     };
     if single_agent_probe_admission(connection, decision.task_id)?.is_some() {
-        bail!("A profile probe's result is admission evidence; LLMRelay settles it and a person activates the admission instead")
+        bail!("A profile probe's result is admission evidence; AgentPane settles it and a person activates the admission instead")
     }
     if attempt_candidate != decision.candidate_hash {
         bail!("The attempt's frozen candidate differs from the result being decided")

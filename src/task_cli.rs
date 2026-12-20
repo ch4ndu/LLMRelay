@@ -894,10 +894,8 @@ mod tests {
     }
 
     fn test_application() -> (std::path::PathBuf, Application) {
-        let root = std::env::temp_dir().join(format!(
-            "agenticjira-role-admission-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("agentpane-role-admission-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let paths = InstancePaths::resolve(Some(root.clone())).unwrap();
         paths.create().unwrap();

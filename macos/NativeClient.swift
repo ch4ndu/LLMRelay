@@ -159,6 +159,20 @@ enum DesktopPage: String, CaseIterable {
     case inbox, board, ledger, presets, overview, tickets, decisions, sessions, conversations, projects, providers, history, automation, diagnostics
 }
 
+enum BundledCLI {
+    static let url = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/agentpane")
+
+    static func quoted(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    static func databaseCommand(for root: String) -> String? {
+        guard root.hasPrefix("/"), root.rangeOfCharacter(from: .controlCharacters) == nil,
+              url.path.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+        return "\(quoted(url.path)) database --data-dir \(quoted(root))"
+    }
+}
+
 struct DesktopIdentity: Codable, Equatable {
     let instanceKey: String
     let incarnation: String
@@ -176,7 +190,7 @@ enum DesktopError: LocalizedError {
         case .invalid: return "The service returned an unexpected response. Refresh or check for a service update."
         case .unavailable: return "The service did not respond. Check its status and refresh."
         case .tooLarge: return "The request or response exceeds the native size limit. Try a smaller selection."
-        case .storage: return "Taskdeck could not verify private request storage. Keep the saved files and refresh before making changes."
+        case .storage: return "AgentPane could not verify private request storage. Keep the saved files and refresh before making changes."
         case .pending: return "Check the saved request before submitting another change."
         case .uncertain: return "The outcome is uncertain. Refresh and check the saved request before trying again."
         case .refused: return "The service refused this request. Refresh and review the current requirements before continuing."
@@ -1875,7 +1889,7 @@ private struct DesktopForms: Codable {
 }
 
 struct DesktopJournal: Sendable {
-    private static let queue = DispatchQueue(label: "com.llmrelay.desktop.recovery")
+    private static let queue = DispatchQueue(label: "com.agentpane.desktop.recovery")
     private static let limit = 2 * 1024 * 1024
     private let root: URL
 
@@ -2152,19 +2166,26 @@ struct DesktopJournal: Sendable {
         }
     }
 
-    private func locked<T>(_ key: String, _ work: (URL) throws -> T) throws -> T {
+    func menuDirectory(for key: String) throws -> URL {
         guard key.utf8.count == 64, key.allSatisfy({ $0.isHexDigit }) else { throw DesktopError.storage }
         var directory = self.root
         var parent = stat()
         guard lstat(directory.path, &parent) == 0, parent.st_mode & S_IFMT == S_IFDIR,
               parent.st_uid == getuid() else { throw DesktopError.storage }
-        for component in ["LLMRelayMenu", key] {
+        for component in ["AgentPane", "Menu", key] {
             directory.appendPathComponent(component, isDirectory: true)
             guard Darwin.mkdir(directory.path, 0o700) == 0 || errno == EEXIST else { throw DesktopError.storage }
             var info = stat()
+            // The host shares AgentPane with Instances and Services. Menu and its journals are private.
+            let forbidden: mode_t = component == "AgentPane" ? 0o022 : 0o077
             guard lstat(directory.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
-                  info.st_uid == getuid(), info.st_mode & 0o077 == 0 else { throw DesktopError.storage }
+                  info.st_uid == getuid(), info.st_mode & forbidden == 0 else { throw DesktopError.storage }
         }
+        return directory
+    }
+
+    private func locked<T>(_ key: String, _ work: (URL) throws -> T) throws -> T {
+        let directory = try menuDirectory(for: key)
         // Serialize compare-and-replace across windows and app processes, only during local file access.
         let lock = directory.appendingPathComponent("requests.lock")
         let fd = Darwin.open(lock.path, O_RDWR | O_CREAT | O_EXLOCK | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0o600)

@@ -515,7 +515,7 @@ fn evaluate_ready_task(
         crate::trip::start_baseline_problem(connection, &task.project_id, runtime.is_some())
             .unwrap_or_else(|error| {
                 Some(format!(
-                    "LLMRelay could not check the project's workflow files: {error:#}"
+                    "AgentPane could not check the project's workflow files: {error:#}"
                 ))
             });
     if let Some(problem) = start_baseline {
