@@ -98,7 +98,12 @@ the path before installing or starting the service.
 Choose **All projects** for a summary of work across projects. Select a
 project to see its board and queue. **New task** uses the selected
 project or asks you to choose one. Choose the workflow, team and work location
-for this task. **Settings** controls the app’s appearance.
+for this task.
+
+In the sidebar, open **Settings** to change the appearance. Under **App icon**,
+choose a color to update the Dock and sidebar immediately. The app remembers
+your choice on this Mac. Choose **Flare** to return to the default. Finder
+and the Dock when the app is closed use Flare.
 
 Open any card for the full task, including its request, decisions, evidence,
 changes and activity. Choose **Watch** to see the task’s agents. **Return control**

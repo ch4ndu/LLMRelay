@@ -222,6 +222,7 @@ struct DesktopShell: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage("workspaceAppearance") private var appearance = "system"
+    @AppStorage("workspaceIcon") private var appIcon: AppIcon = .flare
 
     private var accent: Color {
         if contrast == .increased { return Color(nsColor: .controlAccentColor) }
@@ -290,10 +291,14 @@ struct DesktopShell: View {
         }
         .accentColor(accent)
         .disabled(workspace.shutdown != nil)
-        .onAppear { applyAppearance() }
+        .onAppear {
+            applyAppearance()
+            appIcon.apply()
+        }
         .onChange(of: offline) { if !$0 { offlinePage = nil } }
         .onChange(of: workspace.path) { _ in offlinePage = nil }
         .onChange(of: appearance) { _ in applyAppearance() }
+        .onChange(of: appIcon) { $0.apply() }
         .sheet(item: Binding(get: { model.confirmation }, set: { if $0 == nil { model.cancelConfirmation() } })) { review in
             confirmation(review).desktopDialog()
         }
@@ -340,7 +345,9 @@ struct DesktopShell: View {
     private var navigation: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Image(systemName: "square.stack.3d.up.fill").foregroundColor(.accentColor).accessibilityHidden(true)
+                if let image = appIcon.image {
+                    Image(nsImage: image).resizable().frame(width: 28, height: 28).accessibilityHidden(true)
+                }
                 Text("Taskdeck").font(.title3.bold())
                 Spacer()
                 DesktopHelp("Workspace", "Press ⌘N for a new task, ⌘F to search the board and ⌘R to refresh. ⌘W closes this window. ⌘1 reopens it. Quitting stops the local service and can interrupt active work.")
@@ -400,7 +407,7 @@ struct DesktopShell: View {
     private var preferences: some View {
         ScrollView {
             preferenceControls.frame(maxWidth: .infinity, alignment: .leading).padding(16)
-        }.frame(width: 372, height: 406)
+        }.frame(width: 372, height: 520)
     }
 
     private var preferenceControls: some View {
@@ -411,6 +418,7 @@ struct DesktopShell: View {
                 Text("Light").tag("light")
                 Text("Dark").tag("dark")
             }.pickerStyle(.segmented)
+            AppIconPicker(selection: $appIcon)
             Divider()
             Label(workspace.serviceLabel, systemImage: "server.rack")
             Text("Closing this window keeps the service running. Stop service leaves the app open. Quit Taskdeck stops both.")

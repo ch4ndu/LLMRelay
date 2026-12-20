@@ -49,6 +49,13 @@ test service. It leaves the default instance and start at login unchanged.
 On failure, the script reports the retained test path and instance-specific
 commands. To check a packaged copy, pass the path to its `Contents/MacOS/llmrelay`.
 
+The app bundles the six icon palettes in `macos/Icons/`. Flare is the default
+in `macos/Info.plist`. The bundle check compares each packaged icon with its
+source and records its hash in the verification receipt. When replacing a
+palette, export the standalone ICNS from Icon Composer with
+`xcrun actool --standalone-icon-behavior all` to include all ten sizes.
+Check the file icon in Finder on macOS 26 for an extra frame around the tile.
+
 The service communicates through private local sockets. Building Taskdeck requires no JavaScript toolchain or web assets.
 
 Reuse a successful verification to create the local ZIP.
