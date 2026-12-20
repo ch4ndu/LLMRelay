@@ -17,6 +17,54 @@ use std::{
 };
 
 mod files;
+pub(crate) use files::{lesson_file_matches, lesson_root_id};
+
+// None withholds delivery. Original-folder results need no Apply ID.
+pub(crate) fn lesson_delivery(
+    db: &Connection,
+    target: &crate::ledger::LessonTarget,
+) -> Result<Option<Option<String>>> {
+    let Some((repository, original)) = super::lesson_row(db, target, true, |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?.is_some(),
+        ))
+    })?
+    else {
+        return Ok(None);
+    };
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operation_receipts
+          WHERE actor_key=?1 AND operation_kind='taskdeck_delivery_pending')",
+        [&repository],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(None);
+    }
+    if original {
+        return Ok(Some(None));
+    }
+    let request = Request {
+        project_id: Some(target.source.project_id.clone()),
+        task_id: target.source.task_id.clone(),
+        attempt_id: target.source.attempt_id.clone(),
+        snapshot_id: target.snapshot_id.clone(),
+        candidate_hash: target.candidate_hash.clone(),
+        index: None,
+    };
+    let Some((operation, raw)) = latest_receipt(db, &repository, &request)? else {
+        return Ok(None);
+    };
+    let last: Value = serde_json::from_str(&raw)?;
+    if last["state"] != "applied"
+        || last["action"] != "apply"
+        || last["operation_id"] != operation
+        || last["target"] != serde_json::to_value(&request)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(Some(operation)))
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("The project or saved result changed. Review the project again.")]
@@ -189,15 +237,22 @@ impl Plan {
     }
 }
 
-fn latest(db: &Connection, repo: &str, target: &Request) -> Result<Value> {
-    let result:Option<String>=db.query_row(
-        "SELECT result_json FROM operation_receipts WHERE actor_key=?1 AND
+fn latest_receipt(
+    db: &Connection,
+    repo: &str,
+    target: &Request,
+) -> Result<Option<(String, String)>> {
+    Ok(db.query_row(
+        "SELECT operation_id,result_json FROM operation_receipts WHERE actor_key=?1 AND
          (operation_kind='taskdeck_delivery_pending' OR
            (operation_kind='taskdeck_delivery' AND json_extract(result_json,'$.target.snapshot_id')=?2))
          ORDER BY rowid DESC LIMIT 1",
-        params![repo,target.snapshot_id],|row|row.get(0)).optional()?;
-    Ok(result
-        .map(|s| serde_json::from_str(&s))
+        params![repo,target.snapshot_id],|row|Ok((row.get(0)?, row.get(1)?))).optional()?)
+}
+
+fn latest(db: &Connection, repo: &str, target: &Request) -> Result<Value> {
+    Ok(latest_receipt(db, repo, target)?
+        .map(|(_, raw)| serde_json::from_str(&raw))
         .transpose()?
         .unwrap_or(Value::Null))
 }

@@ -120,7 +120,25 @@ pub(crate) enum RoleContextSection {
     StructuredPlan,
     ImplementationCapsule,
     ProjectLedger,
+    Lessons,
     Ledger,
+}
+
+impl RoleOperation {
+    pub(crate) fn wants_lessons(&self) -> Result<bool> {
+        match self {
+            Self::Context | Self::ContextIndex => Ok(true),
+            Self::ContextPage { cursor } => {
+                let cursor = RoleContextCursor::parse(cursor)?;
+                Ok(cursor.page == 0
+                    && matches!(
+                        cursor.section,
+                        RoleContextSection::Index | RoleContextSection::Lessons
+                    ))
+            }
+            _ => Ok(false),
+        }
+    }
 }
 
 impl RoleContextSection {
@@ -190,6 +208,18 @@ pub struct RoleResponse {
     pub ok: bool,
     pub result: serde_json::Value,
     pub error: Option<String>,
+}
+
+const RESPONSE_FRAME_BYTES: usize = 1024 * 1024;
+
+pub(crate) fn context_payload_limit() -> Result<usize> {
+    let envelope = RoleResponse {
+        ok: true,
+        result: serde_json::Value::Null,
+        error: None,
+    };
+    let overhead = serde_json::to_vec(&envelope)?.len() - "null".len() + 1;
+    Ok(RESPONSE_FRAME_BYTES - overhead)
 }
 
 pub fn bind(app: &Application) -> Result<UnixListener> {
@@ -287,15 +317,6 @@ async fn handle(
     drop(first_frame_permit);
     let request: RoleRequest = serde_json::from_str(&line)?;
     let waiting = matches!(request.operation, RoleOperation::WaitForManagerNotice);
-    let cancelled_wait = |error: &std::io::Error| {
-        waiting
-            && matches!(
-                error.kind(),
-                std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::ConnectionAborted
-            )
-    };
     let operation_kind = match &request.operation {
         RoleOperation::Context => "context",
         RoleOperation::ContextRole => "context_role",
@@ -337,7 +358,7 @@ async fn handle(
             let (reason, message) = match read {
                 // A terminal keystroke can win the bridge's select and drop its wait.
                 Ok(0) if waiting => return Ok(()),
-                Err(error) if cancelled_wait(&error) => return Ok(()),
+                Err(error) if cancelled_wait(waiting, &error) => return Ok(()),
                 Ok(0) => (
                     "permission IPC connection disconnected before response delivery",
                     "role IPC client disconnected before response delivery".to_owned(),
@@ -356,12 +377,18 @@ async fn handle(
         }
         result = &mut dispatch => result,
     };
-    let response = match dispatched {
-        Ok(result) => RoleResponse {
-            ok: true,
+    let (response, attribution) = match dispatched {
+        Ok(DispatchResult {
             result,
-            error: None,
-        },
+            attribution,
+        }) => (
+            RoleResponse {
+                ok: true,
+                result,
+                error: None,
+            },
+            attribution,
+        ),
         Err(error) => {
             if let Err(sink_error) = app.diagnostics.record(
                 "warn", "role.ipc.rejected", "task_cli", "rejected", None,
@@ -371,43 +398,157 @@ async fn handle(
                     app.diagnostics.root(), &format!("role IPC rejection log failed: {sink_error:#}"),
                 );
             }
-            RoleResponse {
-                ok: false,
-                result: serde_json::Value::Null,
-                error: Some(format!("{error:#}")),
-            }
+            (
+                RoleResponse {
+                    ok: false,
+                    result: serde_json::Value::Null,
+                    error: Some(format!("{error:#}")),
+                },
+                None,
+            )
         }
     };
-    let encoded = match serde_json::to_vec(&response) {
+    send_response(
+        &app,
+        &mut writer,
+        &connection_nonce,
+        waiting,
+        response,
+        attribution,
+    )
+    .await
+}
+
+fn cancelled_wait(waiting: bool, error: &std::io::Error) -> bool {
+    waiting
+        && matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionAborted
+        )
+}
+
+async fn response_store<T: Send + 'static>(
+    app: &Application,
+    operation: impl FnOnce(&crate::store::Store) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let permit = Arc::clone(&app.blocking_operations).acquire_owned().await?;
+    let store = app.store.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        operation(&store)
+    })
+    .await?
+}
+
+async fn send_response(
+    app: &Application,
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    connection_nonce: &str,
+    waiting: bool,
+    mut response: RoleResponse,
+    attribution: Option<(ExecutionContext, crate::ledger::LessonResponse)>,
+) -> Result<()> {
+    let mut frame = match serde_json::to_vec(&response) {
         Ok(encoded) => encoded,
         Err(error) => {
-            crate::permissions::mark_response_delivery_unknown(
-                &app.store,
-                &connection_nonce,
-                "permission response serialization failed before local delivery completed",
-            )?;
+            let nonce = connection_nonce.to_owned();
+            response_store(app, move |store| {
+                crate::permissions::mark_response_delivery_unknown(
+                    store,
+                    &nonce,
+                    "permission response serialization failed before local delivery completed",
+                )
+            })
+            .await?;
             return Err(error.into());
         }
     };
+    // Hash the complete frame, including the delimiter consumed by read_line.
+    frame.push(b'\n');
+    let receipt = if let Some((context, lesson)) = attribution.filter(|_| {
+        response.ok
+            && (response.result["section"] == "lessons" || response.result.get("lessons").is_some())
+    }) {
+        anyhow::ensure!(
+            lesson.request_id == connection_nonce,
+            "lesson request identity changed"
+        );
+        let deadline = crate::ledger::lesson_deadline();
+        let reserve = response_store(app, move |store| {
+            if std::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            Ok(
+                crate::ledger::reserve_lesson_response(store, &context, &lesson, &frame, deadline)?
+                    .map(|receipt| (frame, receipt)),
+            )
+        });
+        let reserved = match tokio::time::timeout_at(deadline.into(), reserve).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => {
+                tracing::warn!(error = %error, "lesson reservation unavailable");
+                None
+            }
+            Err(_) => None,
+        };
+        if let Some((bytes, receipt)) = reserved {
+            frame = bytes;
+            Some(receipt)
+        } else {
+            if response.result["section"] == "lessons" {
+                response = RoleResponse {
+                    ok: false,
+                    result: serde_json::Value::Null,
+                    error: Some("role context is stale; restart context retrieval".into()),
+                };
+            } else {
+                response
+                    .result
+                    .as_object_mut()
+                    .context("expected direct context")?
+                    .remove("lessons");
+            }
+            frame = serde_json::to_vec(&response)?;
+            frame.push(b'\n');
+            None
+        }
+    } else {
+        None
+    };
     let write_result = async {
-        writer.write_all(&encoded).await?;
-        writer.write_all(b"\n").await?;
+        writer.write_all(&frame).await?;
         writer.flush().await
     }
     .await;
     if let Err(error) = write_result {
-        if cancelled_wait(&error) {
+        if cancelled_wait(waiting, &error) {
             return Ok(());
         }
-        crate::permissions::mark_response_delivery_unknown(
-            &app.store,
-            &connection_nonce,
-            "permission response socket write or flush failed; delivery is unknown and replay is prohibited",
-        )?;
+        // A reserved lesson without a successful flush stays unknown.
+        if receipt.is_none() {
+            let nonce = connection_nonce.to_owned();
+            response_store(app, move |store| {
+                crate::permissions::mark_response_delivery_unknown(
+                    store, &nonce,
+                    "permission response socket write or flush failed; delivery is unknown and replay is prohibited",
+                )
+            }).await?;
+        }
         return Err(error.into());
     }
-    if !waiting {
-        crate::permissions::mark_response_delivered(&app.store, &connection_nonce)?;
+    if let Some(receipt) = receipt {
+        response_store(app, move |store| {
+            crate::ledger::confirm_lesson_response(store, receipt)
+        })
+        .await?;
+    } else if !waiting {
+        let nonce = connection_nonce.to_owned();
+        response_store(app, move |store| {
+            crate::permissions::mark_response_delivered(store, &nonce)
+        })
+        .await?;
     }
     Ok(())
 }
@@ -511,10 +652,11 @@ async fn dispatch_single_agent(
     connection_nonce: &str,
 ) -> Result<serde_json::Value> {
     match request.operation {
-        RoleOperation::Context => app.store.single_agent_context_payload(&context),
         RoleOperation::McpToolsListed | RoleOperation::AgyToolsListed { .. } => Ok(serde_json::Value::Null),
         RoleOperation::ContextRole => Ok(serde_json::json!("single_agent")),
-        RoleOperation::Report { report } => app.store.save_single_agent_result(&context, &report),
+        RoleOperation::Report { report } => {
+            response_store(app, move |store| store.save_single_agent_result(&context, &report)).await
+        }
         RoleOperation::Hook { envelope } => {
             app.store
                 .save_single_agent_hook_event(&context, &envelope, &provenance)
@@ -542,12 +684,85 @@ async fn dispatch_single_agent(
     }
 }
 
+struct DispatchResult {
+    result: serde_json::Value,
+    attribution: Option<(ExecutionContext, crate::ledger::LessonResponse)>,
+}
+
+impl DispatchResult {
+    fn plain(result: serde_json::Value) -> Self {
+        Self {
+            result,
+            attribution: None,
+        }
+    }
+}
+
+async fn dispatch_context(
+    app: &Application,
+    context: ExecutionContext,
+    operation: RoleOperation,
+    connection_nonce: &str,
+) -> Result<DispatchResult> {
+    let application = app.clone();
+    let (base, context, operation, projection_changes) = response_store(app, move |store| {
+        // A connection-local guard for this response only. Cursor revisions remain content based.
+        let projection_changes = store.lock()?.total_changes();
+        let base = application.context_base(&context, &operation)?;
+        Ok((base, context, operation, projection_changes))
+    })
+    .await?;
+    let recall = if base.get("project_ledger").is_some() && operation.wants_lessons()? {
+        let actor = context.clone();
+        let deadline = crate::ledger::lesson_deadline();
+        let read = response_store(app, move |store| {
+            Ok(crate::ledger::recall_lessons(store, &actor, deadline))
+        });
+        match tokio::time::timeout_at(deadline.into(), read).await {
+            Ok(result) => result?,
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let application = app.clone();
+    let request_id = connection_nonce.to_owned();
+    response_store(app, move |_| {
+        let (result, selection) = application.finish_context(&context, &operation, base, recall)?;
+        let attribution = if let Some(selection) = selection {
+            let projection_revision = match operation {
+                RoleOperation::Context => crate::store::json_hash(&result)?,
+                _ => result["revision"]
+                    .as_str()
+                    .context("missing lesson page revision")?
+                    .to_owned(),
+            };
+            Some((
+                context,
+                crate::ledger::LessonResponse {
+                    request_id,
+                    projection_revision,
+                    projection_changes,
+                    selection,
+                },
+            ))
+        } else {
+            None
+        };
+        Ok(DispatchResult {
+            result,
+            attribution,
+        })
+    })
+    .await
+}
+
 async fn dispatch(
     mut request: RoleRequest,
     app: &Application,
     peer: RolePeer,
     connection_nonce: &str,
-) -> Result<serde_json::Value> {
+) -> Result<DispatchResult> {
     let agy_connection = request
         .credential
         .strip_prefix("agy-role-")
@@ -604,7 +819,8 @@ async fn dispatch(
                     let _permit = permit;
                     supervisor.agy_directory(&session, &epoch, query)
                 })
-                .await?;
+                .await?
+                .map(DispatchResult::plain);
             }
         }
         match &request.operation {
@@ -620,7 +836,8 @@ async fn dispatch(
                     let _permit = permit;
                     supervisor.agy_hook(&bound, &provenance, &payload)
                 })
-                .await?;
+                .await?
+                .map(DispatchResult::plain);
             }
             RoleOperation::AgyToolsListed { .. }
             | RoleOperation::ContextRole
@@ -639,15 +856,21 @@ async fn dispatch(
             crate::providers::agy_role_tools::attended_operation(&role, name, arguments)?
         };
     }
+    if matches!(
+        request.operation,
+        RoleOperation::Context | RoleOperation::ContextIndex | RoleOperation::ContextPage { .. }
+    ) {
+        return dispatch_context(app, context, request.operation, connection_nonce).await;
+    }
     let context = match context {
         ExecutionContext::Trip(context) => context,
         ExecutionContext::SingleAgent(context) => {
             return dispatch_single_agent(request, app, context, provenance, connection_nonce)
-                .await;
+                .await
+                .map(DispatchResult::plain);
         }
     };
     match request.operation {
-        RoleOperation::Context => app.role_context_payload(&context),
         RoleOperation::WaitForManagerNotice if manager_notice => {
             app.supervisor
                 .wait_for_manager_notice(
@@ -679,11 +902,12 @@ async fn dispatch(
             Ok(serde_json::Value::Null)
         }
         RoleOperation::ContextRole => Ok(serde_json::json!(context.role.to_string())),
-        RoleOperation::ContextIndex => app.role_context_delivery_payload(&context, None),
-        RoleOperation::ContextPage { cursor } => {
-            app.role_context_delivery_payload(&context, Some(&cursor))
+        RoleOperation::Context
+        | RoleOperation::ContextIndex
+        | RoleOperation::ContextPage { .. } => bail!("context operation already dispatched"),
+        RoleOperation::Report { report } => {
+            response_store(app, move |store| store.save_role_result(&context, &report)).await
         }
-        RoleOperation::Report { report } => app.store.save_role_result(&context, &report),
         RoleOperation::Hook { envelope } => {
             app.store.save_hook_event(&context, &envelope, &provenance)
         }
@@ -736,6 +960,7 @@ async fn dispatch(
             crate::trip::submit_conformance(&app.store, &context, &input)
         }
     }
+    .map(DispatchResult::plain)
 }
 
 pub async fn request(socket: &Path, request: &RoleRequest) -> Result<RoleResponse> {
@@ -746,7 +971,7 @@ pub async fn request(socket: &Path, request: &RoleRequest) -> Result<RoleRespons
     stream.write_all(b"\n").await?;
     let mut line = String::new();
     BufReader::new(stream)
-        .take(1024 * 1024)
+        .take(RESPONSE_FRAME_BYTES as u64)
         .read_line(&mut line)
         .await?;
     let response: RoleResponse = serde_json::from_str(&line)?;
@@ -902,6 +1127,396 @@ mod tests {
         let store = Store::open(&paths.database).unwrap();
         let app = Application::new(paths, store, std::env::current_exe().unwrap()).unwrap();
         (root, app)
+    }
+
+    #[tokio::test]
+    async fn lesson_receipt_tracks_the_flushed_frame_and_leaves_failed_delivery_unknown(
+    ) -> Result<()> {
+        use crate::domain::{Provider, RoleContext, RoleKind};
+        use crate::ledger::LessonResponse;
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        let (root, app) = test_application();
+        let context = ExecutionContext::Trip(RoleContext {
+            project_id: "p".into(),
+            task_id: "t".into(),
+            attempt_id: "a".into(),
+            role_generation_id: "g".into(),
+            session_id: "s".into(),
+            credential_id: "c".into(),
+            transcript_epoch: "epoch".into(),
+            role: RoleKind::Manager,
+            provider: Provider::Codex,
+            configuration_revision: 1,
+            lane_id: "default".into(),
+            permissions: vec![],
+        });
+        {
+            let db = app.store.lock()?;
+            db.execute_batch(
+                "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,created_at,updated_at)
+                 VALUES('p','Project','/unavailable','repo','base','now','now');
+                 INSERT INTO tasks(id,project_id,title,lifecycle,created_at,updated_at)
+                 VALUES('t','p','Readiness','in_progress','now','now');
+                 INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
+                 VALUES('a','t','ctx','planning','base',1,'running','now','now');
+                 INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at)
+                 VALUES('w','a','repo','/unavailable','base','base','{}','ready','now','now');
+                 INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at)
+                 VALUES('g','a','manager','codex',1,1,'running','auth','now','now');
+                 INSERT INTO sessions(id,role_generation_id,provider,status,launch_config_json,executable_version,transcript_epoch,created_at,updated_at)
+                 VALUES('s','g','codex','running','{}','1','epoch','now','now');
+                 INSERT INTO role_credentials(id,role_generation_id,token_hash,permissions_json,created_at)
+                 VALUES('c','g','synthetic',json_array('read_context'),'now');"
+            )?;
+        }
+        let recall = crate::ledger::seed_lesson_selection(&app.store, &root, &context)?;
+        let latest: i64 = app.store.lock()?.query_row(
+            "SELECT max(sequence) FROM project_ledger WHERE project_id='p'",
+            [],
+            |row| row.get(0),
+        )?;
+        let mut base = json!({"task":"required".repeat(700),"project_ledger":{"latest":latest}});
+        for name in [
+            "identity",
+            "attempt",
+            "task_profiles",
+            "project_policy",
+            "verification_catalog",
+            "selected_checks",
+            "explorer_decisions",
+            "approved_plan",
+            "active_review",
+            "completed_final_review",
+            "review_feedback",
+            "review_budgets",
+            "check_results",
+            "guidance",
+            "guidance_contract",
+            "setup_contract",
+            "commands",
+            "current_explorer_evidence",
+            "ordinary_review_evidence",
+            "human_approval_context",
+            "final_repair_recheck",
+            "manager_feedback",
+            "manager_feedback_blocker",
+        ] {
+            base[name] = json!(name);
+        }
+        let (index, index_selection) = app.finish_context(
+            &context,
+            &RoleOperation::ContextIndex,
+            base.clone(),
+            Some(recall.clone()),
+        )?;
+        assert!(index_selection.is_none());
+        let required_revision = crate::store::json_hash(&base)?;
+        assert_eq!(index["revision"], required_revision);
+        assert!(index["next"].is_string());
+        let mut changed = base.clone();
+        changed["task"] = json!("revised");
+        for initially_present in [true, false] {
+            let (mut current, _) = app.finish_context(
+                &context,
+                &RoleOperation::ContextIndex,
+                base.clone(),
+                initially_present.then(|| recall.clone()),
+            )?;
+            assert_eq!(current["next"], index["next"]);
+            let mut entries = Vec::new();
+            loop {
+                assert_eq!(current["revision"], required_revision);
+                assert!(serde_json::to_vec(&current)?.len() < 4096);
+                let visible = current["entries"].as_array().unwrap();
+                let expected = initially_present && current["page"] == 0;
+                assert_eq!(
+                    visible.iter().filter(|e| e["name"] == "lessons").count(),
+                    expected as usize
+                );
+                entries.extend(visible.iter().filter(|e| e["name"] != "lessons").cloned());
+                let Some(cursor) = current["next"].as_str() else {
+                    break;
+                };
+                let request = RoleOperation::ContextPage {
+                    cursor: cursor.into(),
+                };
+                assert!(!request.wants_lessons()?);
+                (current, _) = app.finish_context(
+                    &context,
+                    &request,
+                    base.clone(),
+                    (!initially_present).then(|| recall.clone()),
+                )?;
+            }
+            let mut names = base
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            names.sort_unstable();
+            assert_eq!(
+                entries
+                    .iter()
+                    .map(|e| e["name"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                names
+            );
+
+            let task = entries.iter().find(|e| e["name"] == "task").unwrap();
+            assert!(task["pages"].as_u64().unwrap() > 1);
+            let mut next = task["first"].clone();
+            let mut available = !initially_present;
+            let mut text = String::new();
+            while let Some(cursor) = next.as_str() {
+                let request = RoleOperation::ContextPage {
+                    cursor: cursor.into(),
+                };
+                assert!(!request.wants_lessons()?);
+                let (part, attribution) = app.finish_context(
+                    &context,
+                    &request,
+                    base.clone(),
+                    available.then(|| recall.clone()),
+                )?;
+                assert!(attribution.is_none());
+                assert_eq!(part["revision"], required_revision);
+                text.push_str(part["chunk"].as_str().unwrap());
+                next = part["next"].clone();
+                available = !available;
+            }
+            assert_eq!(text, serde_json::to_string(&base["task"])?);
+        }
+        let search = RoleOperation::ContextPage {
+            cursor: format!(
+                "v1:ledger:0:{}:{}:startup",
+                &required_revision[..32],
+                index["scope"].as_str().unwrap()
+            ),
+        };
+        assert!(!search.wants_lessons()?);
+        let (history, _) = app.finish_context(&context, &search, base.clone(), None)?;
+        assert_eq!(history["section"], "ledger");
+        assert_eq!(
+            app.finish_context(&context, &search, base.clone(), Some(recall.clone()))?
+                .0,
+            history
+        );
+        let entry = index["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "lessons")
+            .unwrap();
+        assert_eq!(entry["pages"], 1);
+        let operation = RoleOperation::ContextPage {
+            cursor: entry["first"].as_str().unwrap().to_owned(),
+        };
+        let (result, selection) =
+            app.finish_context(&context, &operation, base.clone(), Some(recall.clone()))?;
+        assert_ne!(result["revision"], index["revision"]);
+        assert_eq!(
+            RoleContextCursor::parse(entry["first"].as_str().unwrap())?.revision,
+            &result["revision"].as_str().unwrap()[..32]
+        );
+        let mut revised = recall.clone();
+        revised.hints[0]["observation"] = json!("The observation changed.");
+        assert!(app
+            .finish_context(&context, &operation, base.clone(), Some(revised))
+            .unwrap_err()
+            .to_string()
+            .contains("stale"));
+        let required = RoleOperation::ContextPage {
+            cursor: index["entries"][0]["first"].as_str().unwrap().into(),
+        };
+        let continuation = RoleOperation::ContextPage {
+            cursor: index["next"].as_str().unwrap().into(),
+        };
+        for request in [&operation, &required, &search, &continuation] {
+            assert!(app
+                .finish_context(&context, request, changed.clone(), Some(recall.clone()))
+                .unwrap_err()
+                .to_string()
+                .contains("stale"));
+        }
+        assert!(app
+            .finish_context(&context, &operation, base.clone(), None)
+            .unwrap_err()
+            .to_string()
+            .contains("stale"));
+        let selection = selection.unwrap();
+        let revision = result["revision"].as_str().unwrap().to_owned();
+        let attribution = |request: &str| {
+            Some((
+                context.clone(),
+                LessonResponse {
+                    request_id: request.into(),
+                    projection_revision: revision.clone(),
+                    projection_changes: app.store.lock().unwrap().total_changes(),
+                    selection: selection.clone(),
+                },
+            ))
+        };
+        let page = RoleResponse {
+            ok: true,
+            error: None,
+            result,
+        };
+        let (server, client) = UnixStream::pair()?;
+        let (_, mut writer) = server.into_split();
+        send_response(
+            &app,
+            &mut writer,
+            "served",
+            false,
+            page.clone(),
+            attribution("served"),
+        )
+        .await?;
+        drop(writer);
+        let mut frame = Vec::new();
+        BufReader::new(client).read_until(b'\n', &mut frame).await?;
+        let received: RoleResponse = serde_json::from_slice(&frame)?;
+        assert_eq!(received.result, page.result);
+        let content: serde_json::Value =
+            serde_json::from_str(received.result["chunk"].as_str().unwrap())?;
+        let receipt: String = app.store.lock()?.query_row(
+            "SELECT json_array(project_id,task_id,attempt_id,role_generation_id,session_id,transcript_epoch,
+                role,provider,json(references_json),projection_revision,response_digest)
+             FROM lesson_receipts WHERE request_id='served' AND served_at IS NOT NULL",
+            [], |r| r.get(0))?;
+        let hint = &content[0];
+        assert!(hint.get("root_id").is_none());
+        assert!(received.result.get("projection_changes").is_none());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&receipt)?,
+            json!([
+                "p","t","a","g","s","epoch","manager","codex",
+                [{"entry_id":hint["reference"],"revision":hint["revision"],"apply_id":null,
+                  "root_id":selection.references[0].root_id}],
+                received.result["revision"],hex::encode(Sha256::digest(&frame))
+            ])
+        );
+
+        let (server, client) = UnixStream::pair()?;
+        let (_, mut writer) = server.into_split();
+        let stale = attribution("stale");
+        app.store
+            .lock()?
+            .execute("UPDATE tasks SET version=version+1 WHERE id='t'", [])?;
+        send_response(&app, &mut writer, "stale", false, page.clone(), stale).await?;
+        drop(writer);
+        let mut rejected = String::new();
+        BufReader::new(client).read_line(&mut rejected).await?;
+        assert!(!serde_json::from_str::<RoleResponse>(&rejected)?.ok);
+        assert!(!rejected.contains(hint["reference"].as_str().unwrap()));
+
+        let (server, client) = UnixStream::pair()?;
+        let (_, mut writer) = server.into_split();
+        let (result, direct_selection) = app.finish_context(
+            &context,
+            &RoleOperation::Context,
+            base.clone(),
+            Some(recall),
+        )?;
+        assert_eq!(direct_selection.as_ref(), Some(&selection));
+        assert_eq!(crate::store::json_hash(&result)?, revision);
+        assert_eq!(result["lessons"], content);
+        let direct = RoleResponse {
+            ok: true,
+            error: None,
+            result,
+        };
+        let (direct_server, direct_client) = UnixStream::pair()?;
+        let (_, mut direct_writer) = direct_server.into_split();
+        send_response(
+            &app,
+            &mut direct_writer,
+            "direct-ok",
+            false,
+            direct.clone(),
+            attribution("direct-ok"),
+        )
+        .await?;
+        drop(direct_writer);
+        let mut direct_frame = Vec::new();
+        BufReader::new(direct_client)
+            .read_until(b'\n', &mut direct_frame)
+            .await?;
+        assert_eq!(
+            serde_json::from_slice::<RoleResponse>(&direct_frame)?.result,
+            direct.result
+        );
+        let direct_digest: String = app.store.lock()?.query_row(
+            "SELECT response_digest FROM lesson_receipts WHERE request_id='direct-ok' AND served_at IS NOT NULL",
+            [], |row| row.get(0))?;
+        assert_eq!(direct_digest, hex::encode(Sha256::digest(&direct_frame)));
+        let (actor, mut stale) = attribution("direct").unwrap();
+        stale.selection.memory_revision = "superseded".into();
+        send_response(
+            &app,
+            &mut writer,
+            "direct",
+            false,
+            direct,
+            Some((actor, stale)),
+        )
+        .await?;
+        drop(writer);
+        let mut fallback = String::new();
+        BufReader::new(client).read_line(&mut fallback).await?;
+        let fallback: RoleResponse = serde_json::from_str(&fallback)?;
+        assert!(fallback.ok);
+        assert_eq!(fallback.result, base);
+
+        let (server, client) = UnixStream::pair()?;
+        drop(client);
+        let (_, mut writer) = server.into_split();
+        let error = send_response(
+            &app,
+            &mut writer,
+            "failed",
+            false,
+            page,
+            attribution("failed"),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.is::<std::io::Error>());
+        let (server, client) = UnixStream::pair()?;
+        let (_, mut writer) = server.into_split();
+        let index = RoleResponse {
+            ok: true,
+            error: None,
+            result: index,
+        };
+        send_response(
+            &app,
+            &mut writer,
+            "index",
+            false,
+            index,
+            attribution("index"),
+        )
+        .await?;
+        drop(writer);
+        let mut line = String::new();
+        BufReader::new(client).read_line(&mut line).await?;
+        assert_eq!(
+            serde_json::from_str::<RoleResponse>(&line)?.result["section"],
+            "index"
+        );
+        let counts = app.store.lock()?.query_row(
+            "SELECT count(*),sum(request_id='failed' AND served_at IS NULL) FROM lesson_receipts",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )?;
+        assert_eq!(counts, (3, 1));
+        drop(app);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]

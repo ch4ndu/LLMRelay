@@ -1,11 +1,12 @@
 //! Read-only desktop comparisons. The saved inventory supplies every path,
 //! including deletions. Never recapture the live worktree for display.
 use super::{SnapshotEntry, SnapshotManifest};
+use crate::ledger::{LessonFile, LessonTarget};
 use crate::{store::Store, workspace};
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use nix::{dir::Dir, fcntl::OFlag, sys::stat::Mode};
-use rusqlite::params;
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -14,10 +15,12 @@ use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::time::Instant;
 
 const TEXT_LIMIT: u64 = 512 * 1024;
 
 pub(crate) mod delivery;
+pub(crate) use delivery::{lesson_delivery, lesson_file_matches, lesson_root_id};
 mod patch;
 #[cfg(test)]
 mod tests;
@@ -39,10 +42,11 @@ pub(crate) struct Request {
 // ?5 requires the additional acceptance and isolation checks for both exports.
 const CURRENT: &str = "
     SELECT s.manifest_json, p.repository_identity, a.base_revision,
-           b.id, b.manifest_hash, b.manifest_json,
+           b.id AS baseline_id, b.manifest_hash, b.manifest_json,
            CASE WHEN a.parent_attempt_id IS NULL AND COALESCE(run.family,'trip')='trip'
                      AND json_extract(w.policy_json,'$.kind')='activated_project'
-                     AND b.id IS NULL THEN w.policy_json END
+                     AND b.id IS NULL THEN w.policy_json END,
+           p.repository_path, w.policy_json
     FROM tasks t JOIN projects p ON p.id=t.project_id
     JOIN attempts a ON a.task_id=t.id
     JOIN workspaces w ON w.attempt_id=a.id AND w.repository_identity=p.repository_identity
@@ -76,6 +80,227 @@ const CURRENT: &str = "
           WHEN a.accepted_snapshot_id IS NOT NULL THEN
               s.kind='accepted' AND s.id=a.accepted_snapshot_id
           ELSE s.kind='candidate' END";
+
+struct LessonInventory {
+    repository: String,
+    root: String,
+    base: String,
+    raw: String,
+    baseline: Option<(String, String, String)>,
+    policy: String,
+}
+
+// Reuse comparison's latest-attempt and baseline checks. Acceptance of a
+// Single agent candidate changes its binding state without changing its kind.
+fn lesson_row<T>(
+    db: &Connection,
+    target: &LessonTarget,
+    accepted: bool,
+    read: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Option<T>> {
+    let source = &target.source;
+    let mut sql = format!(
+        "{CURRENT}
+        AND t.archived_at IS NULL AND p.internal_purpose IS NULL
+        AND w.base_revision=a.base_revision
+        AND (sel.family IS NULL OR sel.family=COALESCE(run.family,'trip'))
+        AND (?7=0 OR (t.lifecycle='done' AND a.status='done'
+             AND a.human_acceptance_at IS NOT NULL AND a.accepted_snapshot_id=s.id))
+        AND ((COALESCE(run.family,'trip')='trip' AND s.kind='accepted')
+          OR (run.family='single_agent' AND EXISTS(
+            SELECT 1 FROM workflow_result_bindings r
+            WHERE r.attempt_id=a.id AND r.snapshot_id=s.id AND r.candidate_hash=s.manifest_hash
+              AND r.role_result_id=?8 AND r.session_id=?9 AND r.role_generation_id=?10
+              AND r.transcript_epoch=?11 AND r.selected_check_revision=?12
+              AND r.id=(SELECT id FROM workflow_result_bindings WHERE attempt_id=a.id
+                        ORDER BY created_at DESC,rowid DESC LIMIT 1)
+              AND ((r.state='accepted' AND a.accepted_snapshot_id=s.id)
+                OR (?7=0 AND r.state='awaiting_human' AND a.accepted_snapshot_id IS NULL)))))"
+    );
+    if accepted {
+        // Serving a reference must not fetch the two inventory payloads.
+        sql = format!("SELECT repository_identity,baseline_id FROM ({sql})");
+    }
+    Ok(db
+        .query_row(
+            &sql,
+            params![
+                source.task_id,
+                source.attempt_id,
+                target.snapshot_id,
+                target.candidate_hash,
+                false,
+                source.project_id,
+                accepted,
+                source.result_id,
+                source.session_id,
+                source.role_generation_id,
+                source.transcript_epoch,
+                source.selected_revision
+            ],
+            read,
+        )
+        .optional()?)
+}
+
+fn remaining(deadline: Instant) -> Result<std::time::Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .context("Lesson file deadline expired")
+}
+
+pub(crate) fn prepare_lesson_file(
+    store: &Store,
+    target: &LessonTarget,
+    deadline: Instant,
+) -> Result<Option<LessonFile>> {
+    remaining(deadline)?;
+    let inventory = {
+        let db = store
+            .connection
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("Lesson database unavailable"))?;
+        lesson_row(&db, target, false, |row| {
+            Ok(LessonInventory {
+                repository: row.get(1)?,
+                root: row.get(7)?,
+                base: row.get(2)?,
+                raw: row.get(0)?,
+                baseline: match row.get(3)? {
+                    Some(id) => Some((id, row.get(4)?, row.get(5)?)),
+                    None => None,
+                },
+                policy: row.get(8)?,
+            })
+        })?
+    };
+    remaining(deadline)?;
+    let Some(inventory) = inventory else {
+        return Ok(None);
+    };
+    let target = target.clone();
+    bounded_read(deadline, move || inventory.proof(&target, deadline))
+}
+
+// Synchronous callers already run on blocking capacity. A late read retains
+// its permit until it exits and has no access to the store or a write path.
+fn bounded_read<T: Send + 'static>(
+    deadline: Instant,
+    read: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    remaining(deadline)?;
+    let permit = READS.try_acquire().context("Lesson file reads busy")?;
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    let work = move || {
+        let _permit = permit;
+        let _ = send.send(remaining(deadline).and_then(|_| read()));
+    };
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn_blocking(work);
+    } else {
+        std::thread::Builder::new().spawn(work)?;
+    }
+    let result = receive.recv_timeout(remaining(deadline)?)?;
+    remaining(deadline)?;
+    result
+}
+
+impl LessonInventory {
+    fn proof(self, target: &LessonTarget, deadline: Instant) -> Result<Option<LessonFile>> {
+        remaining(deadline)?;
+        let candidate = manifest(
+            &target.snapshot_id,
+            &self.raw,
+            &target.candidate_hash,
+            &self.repository,
+        )?;
+        ensure!(
+            candidate.original_base == self.base,
+            "Incorrect lesson base"
+        );
+        let path = target.source.path.as_str();
+        let Ok(index) = candidate
+            .entries
+            .binary_search_by(|e| e.path.as_str().cmp(path))
+        else {
+            return Ok(None);
+        };
+        let entry = &candidate.entries[index];
+        if !valid_saved_path(path)
+            || entry.deleted
+            || entry.kind != "file"
+            || entry.symlink_target.is_some()
+            || entry.bytes > TEXT_LIMIT
+            || !matches!(entry.mode, 0o100644 | 0o100755)
+        {
+            return Ok(None);
+        }
+        let hash = entry.hash.as_ref().context("Missing lesson file hash")?;
+        let policy: Value = serde_json::from_str(&self.policy)?;
+        if policy["files"].get(path).and_then(Value::as_str) == Some(hash.as_str()) {
+            return Ok(None);
+        }
+        remaining(deadline)?;
+        let root = Path::new(&self.root);
+        let repo = workspace::inspect_for_registration(root)?;
+        ensure!(
+            repo.identity == self.repository,
+            "Lesson repository changed"
+        );
+        remaining(deadline)?;
+        let changed = if let Some((id, baseline_hash, raw)) = self.baseline {
+            ensure!(
+                candidate.baseline_snapshot_id.as_ref() == Some(&id),
+                "Incorrect lesson baseline"
+            );
+            if let Some(identity) = policy.get("checkout_identity") {
+                ensure!(
+                    *identity == workspace::checkout_identity(&repo)?,
+                    "Lesson checkout changed"
+                );
+            }
+            let baseline = manifest(&id, &raw, &baseline_hash, &self.repository)?;
+            let before = baseline
+                .entries
+                .binary_search_by(|e| e.path.as_str().cmp(path))
+                .ok()
+                .map(|i| &baseline.entries[i])
+                .filter(|e| !e.deleted);
+            let listed = candidate
+                .task_changed_paths
+                .binary_search_by(|p| p.as_str().cmp(path))
+                .is_ok();
+            ensure!(
+                listed == (before != Some(entry)),
+                "Inconsistent lesson checkout delta"
+            );
+            listed
+                && before.is_none_or(|e| e.kind == "file" && matches!(e.mode, 0o100644 | 0o100755))
+        } else {
+            ensure!(
+                candidate.baseline_snapshot_id.is_none(),
+                "Missing lesson baseline"
+            );
+            let mut changed = false;
+            isolated_changes(&candidate, Some(index), TEXT_LIMIT, |changes| {
+                changed = changes.iter().any(|change| {
+                    change.before_bytes <= TEXT_LIMIT
+                        && change
+                            .before_mode
+                            .is_none_or(|m| matches!(m, 0o100644 | 0o100755))
+                });
+                Ok(())
+            })?;
+            changed
+        };
+        Ok(changed.then(|| LessonFile {
+            hash: hash.clone(),
+            size: entry.bytes,
+            mode: entry.mode,
+        }))
+    }
+}
 
 fn manifest(id: &str, raw: &str, hash: &str, repository: &str) -> Result<SnapshotManifest> {
     let saved: SnapshotManifest = serde_json::from_str(raw)?;

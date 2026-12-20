@@ -2839,6 +2839,7 @@ const MIGRATION_050: &str = include_str!("../migrations/050_retire_unqualified_e
 const MIGRATION_051: &str = include_str!("../migrations/051_trip_integration_dispatch.sql");
 const MIGRATION_053: &str = include_str!("../migrations/053_agy_writer_profile.sql");
 const MIGRATION_052: &str = include_str!("../migrations/052_audit_indexes_and_triggers.sql");
+const MIGRATION_056: &str = include_str!("../migrations/056_project_lessons.sql");
 const MIGRATION_055: &str = include_str!("../migrations/055_task_workspace_reservations.sql");
 const MIGRATION_054: &str = include_str!("../migrations/054_project_ledger.sql");
 
@@ -4063,6 +4064,35 @@ impl Store {
                AND json_extract(s.launch_config_json,'$.security_policy.qualification_contract')='functional-v2')",
             params![context.attempt_id,context.session_id,context.role_generation_id,report.operation_id], |row| row.get(0),
         )?;
+        let stored_receipt: Option<(String, String)> = transaction
+            .query_row(
+                "SELECT request_hash, result_json FROM operation_receipts
+             WHERE operation_id = ?1 AND actor_key = ?2 AND operation_kind = 'role_report'",
+                params![report.operation_id, context.role_generation_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        if stored_receipt
+            .as_ref()
+            .is_some_and(|(hash, _)| hash != &request_hash)
+        {
+            bail!("operation ID was already used with different input")
+        }
+        let ordinary = !functional_main
+            && !isolated_validation
+            && !workflow_validation
+            && validation_cell.is_none();
+        let (clean, proposal) = if ordinary && stored_receipt.is_none() {
+            crate::ledger::split_lesson(
+                &transaction,
+                &context.attempt_id,
+                report,
+                context.role == RoleKind::CodeReviewer && report.outcome == "approved",
+            )?
+        } else {
+            (std::borrow::Cow::Borrowed(report), None)
+        };
+        let report = clean.as_ref();
         if !functional_main {
             validate_role_report_contract(
                 context.role,
@@ -4072,14 +4102,6 @@ impl Store {
                 report,
             )?;
         }
-        let stored_receipt: Option<(String, String)> = transaction
-            .query_row(
-                "SELECT request_hash, result_json FROM operation_receipts
-             WHERE operation_id = ?1 AND actor_key = ?2 AND operation_kind = 'role_report'",
-                params![report.operation_id, context.role_generation_id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()?;
         if context.role.is_reviewer() && !functional_main && report.outcome != "capability_observed"
         {
             let expected_kind = match context.role {
@@ -4120,10 +4142,7 @@ impl Store {
                 bail!("review result does not match the exact current delivered review request, kind, candidate, session, and generation")
             }
         }
-        if let Some((stored_hash, result)) = stored_receipt {
-            if stored_hash != request_hash {
-                bail!("operation ID was already used with different input")
-            }
+        if let Some((_, result)) = stored_receipt {
             let result: serde_json::Value = serde_json::from_str(&result)?;
             if let Some(rejection) = result["rejection_code"]
                 .as_str()
@@ -4148,7 +4167,8 @@ impl Store {
                JOIN attempts a ON a.id=rg.attempt_id
                WHERE rg.id=?1 AND rg.status='running' AND s.status='running'
                  AND EXISTS(SELECT 1 FROM role_credentials rc
-                   WHERE rc.role_generation_id=rg.id AND rc.revoked_at IS NULL)
+                   WHERE rc.role_generation_id=rg.id AND rc.revoked_at IS NULL
+                     AND (NOT ?3 OR (rc.id=?4 AND s.transcript_epoch=?5)))
                  AND (a.status='capability_validation' OR EXISTS(
                    SELECT 1 FROM role_settings rs
                    WHERE rs.task_id=a.task_id AND rs.role=rg.role
@@ -4156,7 +4176,13 @@ impl Store {
                    (rg.role='implementer' AND rg.lane_id!='default' AND EXISTS(
                      SELECT 1 FROM lane_generations lg WHERE lg.lane_id=rg.lane_id
                        AND lg.effective_generation_id=rg.id))))",
-            params![context.role_generation_id, context.session_id],
+            params![
+                context.role_generation_id,
+                context.session_id,
+                ordinary,
+                context.credential_id,
+                context.transcript_epoch
+            ],
             |row| row.get(0),
         )?;
         if !current_authority {
@@ -4307,6 +4333,12 @@ impl Store {
                 report.outcome, report.summary, serde_json::to_string(&report.evidence)?,
                 serde_json::to_string(&report.metadata)?, now,
             ],
+        )?;
+        crate::ledger::capture_lesson(
+            &transaction,
+            &result_id,
+            &context.transcript_epoch,
+            proposal,
         )?;
         let result = serde_json::json!({
             "accepted": true,
@@ -15266,6 +15298,14 @@ impl Store {
             &context.attempt_id,
             &mut value,
         )?;
+        if value.get("project_ledger").is_some() && !selected_checks.is_empty() {
+            value["result_outcomes"]["optional_lesson"] = crate::domain::SINGLE_AGENT_LESSON.into();
+            if serde_json::to_vec(&value)?.len() > crate::task_cli::context_payload_limit()? {
+                if let Some(outcomes) = value["result_outcomes"].as_object_mut() {
+                    outcomes.remove("optional_lesson");
+                }
+            }
+        }
         Ok(value)
     }
 
@@ -15333,7 +15373,8 @@ impl Store {
                     AND eb.actor=?9 AND eb.policy_hash=rp.policy_hash AND eb.policy_hash=?8
                     AND EXISTS(SELECT 1 FROM profile_admissions pa WHERE pa.id=rp.admission_id
                       AND (pa.state='activated' OR (pa.state='pending' AND pa.probe_task_id=a.task_id)))
-                    AND EXISTS(SELECT 1 FROM role_credentials rc WHERE rc.role_generation_id=rg.id AND rc.revoked_at IS NULL)
+                    AND EXISTS(SELECT 1 FROM role_credentials rc
+                      WHERE rc.role_generation_id=rg.id AND rc.revoked_at IS NULL AND rc.id=?10)
              FROM role_generations rg JOIN sessions s ON s.id=?2 AND s.role_generation_id=rg.id
              JOIN execution_bindings eb ON eb.role_generation_id=rg.id
              JOIN attempts a ON a.id=rg.attempt_id JOIN tasks t ON t.id=a.task_id
@@ -15349,7 +15390,8 @@ impl Store {
                 context.profile_revision_id,
                 context.admission_id,
                 context.policy_hash,
-                context.purpose.slot()
+                context.purpose.slot(),
+                context.credential_id
             ],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
@@ -15358,6 +15400,13 @@ impl Store {
         }
         let criteria: Vec<String> = serde_json::from_str(&criteria)?;
         let result_id = uuid::Uuid::new_v4().to_string();
+        let (clean, proposal) = crate::ledger::split_lesson(
+            &transaction,
+            &context.attempt_id,
+            report,
+            report.outcome == "result_ready",
+        )?;
+        let report = clean.as_ref();
         let binding = if report.outcome == "result_ready" {
             let metadata = validated_single_agent_result(context, report, &criteria)?;
             let recorded: bool = transaction.query_row(
@@ -15396,6 +15445,12 @@ impl Store {
                 serde_json::to_string(&report.metadata)?,
                 now
             ],
+        )?;
+        crate::ledger::capture_lesson(
+            &transaction,
+            &result_id,
+            &context.transcript_epoch,
+            proposal,
         )?;
         let binding_id = match binding {
             Some((criteria_hash, evidence_hash, profile_binding_hash, check_revision)) => {
@@ -16164,7 +16219,7 @@ fn existing_schedule_reservation_in(
     Ok(true)
 }
 
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 55;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 56;
 
 /// Reads the durable state cursor. It is committed state only when the
 /// connection is in autocommit mode.
@@ -16176,8 +16231,9 @@ pub(crate) fn read_state_revision(connection: &Connection) -> rusqlite::Result<i
 
 /// The prior schemas an existing database may be migrated from at service
 /// start. Every other non-current version is left unchanged and refused.
-pub(crate) const SERVICE_UPGRADABLE_SCHEMA_VERSIONS: [i64; 24] = [
+pub(crate) const SERVICE_UPGRADABLE_SCHEMA_VERSIONS: [i64; 25] = [
     31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54,
+    55,
 ];
 
 pub(crate) fn require_maintenance_schema(connection: &Connection) -> Result<i64> {
@@ -16894,6 +16950,12 @@ fn migrate(connection: &mut Connection) -> Result<()> {
         transaction
             .commit()
             .context("commit task workspace reservations")?;
+    }
+    if version <= 55 {
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute_batch(MIGRATION_056)?;
+        transaction.pragma_update(None, "user_version", 56)?;
+        transaction.commit().context("commit project lessons")?;
     }
     Ok(())
 }

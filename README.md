@@ -64,7 +64,7 @@ Open any board card, including a task in progress. **Overview** shows the reques
 
 Search **Project ledger** for a file, agent or earlier task. Open the source, **Add correction** or **Use in new task** within the same project. The ledger draws on reports, checks, decisions and approved notes. Private provider histories and terminal recordings stay out of it.
 
-Agents receive recent and cited findings. The Final Verifier starts fresh, so include every requirement in the task or approved plan. Check that earlier findings still match today’s files. See [shared project history](docs/TASKDECK_LEDGER_DELIVERY.md#shared-project-history) and [Project notes](docs/WORKFLOWS.md#project-knowledge-with-explicit-provenance).
+Agents receive cited findings and may get up to three observations from accepted work when a related task has matching files. The Final Verifier starts fresh, so include every requirement in the task or approved plan. Check that earlier findings still match today’s files. See [shared project history](docs/TASKDECK_LEDGER_DELIVERY.md#shared-project-history) and [Project notes](docs/WORKFLOWS.md#project-knowledge-with-explicit-provenance).
 
 ## After updating a provider CLI
 

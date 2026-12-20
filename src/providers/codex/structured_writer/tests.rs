@@ -661,6 +661,49 @@ fn patch_update_requires_an_active_file_change_on_this_turn() {
     assert!(validate_patch_update(&update, "thread", "turn", &active).is_err());
 }
 
+#[tokio::test]
+async fn manager_returns_reference_page_as_dynamic_tool_text() -> Result<()> {
+    use crate::providers::agy_role_tools::tests::{
+        assert_returned_page, reference_page, reply_with_page,
+    };
+
+    // Role::tool requires child pipes even though context_page only uses role IPC.
+    let mut child = Command::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut server = Server {
+        input: child.stdin.take().context("Missing stdin pipe")?,
+        output: BufReader::new(child.stdout.take().context("Missing stdout pipe")?),
+    };
+    let role = Role {
+        channel: Channel::trip(crate::domain::RoleKind::Manager, false, None)?,
+        socket: std::env::temp_dir().join(format!("mgr-{}.sock", uuid::Uuid::new_v4().simple())),
+        credential: "fixture".into(),
+        cwd: PathBuf::from("/fixture"),
+        thread: "thread".into(),
+    };
+    let listener = tokio::net::UnixListener::bind(&role.socket)?;
+    let (cursor, page) = reference_page();
+    let params = json!({"tool":"context_page","arguments":{"cursor":cursor}});
+    let mut profile_write = None;
+    let result = timeout(Duration::from_secs(5), async {
+        tokio::try_join!(
+            role.tool(&mut server, &params, "turn", "call", &mut profile_write),
+            reply_with_page(listener, RoleOperation::ContextPage { cursor }, &page)
+        )
+    })
+    .await;
+    drop(server);
+    child.wait().await?;
+    tokio::fs::remove_file(&role.socket).await?;
+    let (returned, ()) = result??;
+    assert_eq!(returned["success"], true);
+    assert_eq!(returned["contentItems"][0]["type"], "inputText");
+    assert_returned_page(&returned["contentItems"][0]["text"], &page)
+}
+
 #[test]
 fn trip_channels_separate_worker_permissions_and_recall() -> Result<()> {
     use crate::domain::RoleKind::*;
