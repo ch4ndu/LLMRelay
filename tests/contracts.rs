@@ -38000,11 +38000,11 @@ fn check_claude_readonly_permissions(version: &str) {
     let context = fixture.store.role_context("credential").unwrap();
     assert_eq!(context.role, RoleKind::Manager);
     let report = serde_json::json!({"operation_id":"native-plan-report","outcome":"plan_ready",
-        "summary":"Permission delivery is not report execution","evidence":[],"metadata":{}});
+        "summary":"Permission delivery is not report execution","evidence":[],"metadata":{"documents":[{"path":"note.md","content":"Don't expose private-inline-body"}]}});
     let command = format!(
-        "{} role report --json '{}'",
+        "{} role report --json {}",
         providers::shell_quote(&executable.to_string_lossy()),
-        report
+        providers::shell_quote(&report.to_string())
     );
     let begin = |label: &str, tool: &str, command: &str| {
         let mut payload = permission_payload(
@@ -38029,6 +38029,18 @@ fn check_claude_readonly_permissions(version: &str) {
         AND state='pending' AND family_json IS NULL AND policy_fingerprint='{policy}' AND cwd!=''"
         ),
         1,
+    );
+    let projected = || {
+        workflow::state(&fixture.store)
+            .unwrap()
+            .permission_requests
+            .into_iter()
+            .find(|row| row.id == request)
+            .unwrap()
+    };
+    assert_eq!(
+        projected().command_display.as_deref(),
+        Some(command.as_str())
     );
     let always = HumanCommand::DecidePermission {
         operation_id: "report-always".into(),
@@ -38085,6 +38097,10 @@ fn check_claude_readonly_permissions(version: &str) {
         "SELECT COUNT(*) FROM operation_receipts WHERE operation_kind='role_report'",
         0,
     );
+
+    assert!(!serde_json::to_string(&projected())
+        .unwrap()
+        .contains("private-inline-body"));
 
     let cursor = format!("v1:task:0:{}:{}", "ab".repeat(16), "cd".repeat(16));
     let page_command = format!(
@@ -38343,6 +38359,11 @@ fn check_claude_readonly_permissions(version: &str) {
     .contains("not the exact read-only role report"));
 
     for (label, tool, input) in [
+        (
+            "report-nbsp",
+            "Bash",
+            command.replace("private-inline-body", "denied\u{a0}inline-sentinel"),
+        ),
         ("checks-pipe", "Bash", format!("{selection} | /usr/bin/cat")),
         ("checks-redirect", "Bash", format!("{selection} > output")),
         (
@@ -38435,6 +38456,13 @@ fn check_claude_readonly_permissions(version: &str) {
         "UPDATE sessions SET launch_config_json=?1,executable_version=?2,capability_key=?3 WHERE id='session'",
         params![serde_json::to_string(&prepared.config).unwrap(), prepared.config.executable_version, policy],
     );
+    let denied: String = fixture
+        .scalar("SELECT id FROM permission_requests WHERE hook_invocation_nonce='report-nbsp'");
+    let history = workflow::state(&fixture.store).unwrap().permission_requests;
+    let row = history.iter().find(|row| row.id == denied).unwrap();
+    assert!(!serde_json::to_string(row)
+        .unwrap()
+        .contains("inline-sentinel"));
     let altered = match begin("alter-before-decision", "Bash", &command) {
         agentpane::permissions::BridgeStart::Pending { request_id } => request_id,
         _ => panic!("expected pending report"),
@@ -41571,11 +41599,13 @@ fn prove_single_agent_admission(fixture: &Fixture, project_id: &str, admission_i
     let agent = single_agent_channel(fixture, &context);
     let mut probe_context = agent.clone();
     probe_context.provider = agentpane::domain::Provider::Claude;
-    assert!(fixture
+    let probe_payload = fixture
         .store
         .single_agent_context_payload(&probe_context)
-        .unwrap()
-        .get("worktree_guidance")
+        .unwrap();
+    assert!(probe_payload.get("worktree_guidance").is_none());
+    assert!(probe_payload["result_outcomes"]
+        .get("optional_documents")
         .is_none());
     single_agent_session_start(fixture, &context);
     let criterion: String = fixture.scalar(&format!(
@@ -45999,6 +46029,7 @@ fn single_agent_runs_without_trip_and_completes_only_on_exact_acceptance() {
     };
     let payload = fixture.store.single_agent_context_payload(&agent).unwrap();
     assert!(payload.get("worktree_guidance").is_none());
+    assert!(payload["result_outcomes"]["optional_documents"].is_string());
     let mut claude = agent.clone();
     claude.provider = agentpane::domain::Provider::Claude;
     let isolated = fixture.store.single_agent_context_payload(&claude).unwrap();
@@ -46040,17 +46071,54 @@ fn single_agent_runs_without_trip_and_completes_only_on_exact_acceptance() {
             .to_string();
         assert!(error.contains(expected), "{error}");
     }
-    let report = single_agent_report(
+    let mut report = single_agent_report(
         "result-1",
         &context.attempt_id,
         &context.profile_revision_id,
         "The fixture says done",
         "met",
     );
+    report.metadata["documents"] =
+        serde_json::json!([{"path":"note.md","content":"x".repeat(32769)}]);
+    assert!(fixture
+        .store
+        .save_single_agent_result(&agent, &report)
+        .unwrap_err()
+        .to_string()
+        .contains("smaller"));
+    let file = context.workspace.join("saved note.md");
+    std::fs::write(&file, "# Submitted").unwrap();
+    let restricted = context.workspace.join("auth-audit.md");
+    std::fs::write(&restricted, "workspace only").unwrap();
+    for (doc, reason) in [
+        (
+            serde_json::json!({"path":"../auth.md","content":"unsafe"}),
+            "relative",
+        ),
+        (serde_json::json!({"path":"auth-audit.md"}), "restricted"),
+    ] {
+        report.metadata["documents"] = serde_json::json!([doc]);
+        let error = fixture
+            .store
+            .save_single_agent_result(&agent, &report)
+            .unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+    std::fs::remove_file(&restricted).unwrap();
+    report.summary.push_str(concat!(
+        r#" [Saved](<saved%20note.md#title>) SAVED\ NOTE.md "#,
+        r#"[old.md](linked/live.md "title.md") [see [hidden.md]](https://example.org/a.md)"#,
+        "\n- [x] Should I read live.md? [Details](details.html) auth-audit.md token_usage.md"
+    ));
+    report.metadata["documents"] = serde_json::json!([
+        {"path":"saved note.md"}, {"path":"résumé.markdown","content":"Saved"},
+        {"path":"auth-audit.md","content":"Inline audit"}
+    ]);
     let recorded = fixture
         .store
         .save_single_agent_result(&agent, &report)
         .unwrap();
+    std::fs::remove_file(&file).unwrap();
     assert_eq!(
         fixture
             .store
@@ -46083,6 +46151,55 @@ fn single_agent_runs_without_trip_and_completes_only_on_exact_acceptance() {
         .unwrap();
     assert_eq!(captured["state"], "awaiting_human");
     let candidate = captured["manifest_hash"].as_str().unwrap().to_owned();
+    let read_reference = |project: &str, path: &str| {
+        agentpane::store::task_reports::read(
+            &fixture.store,
+            serde_json::from_value(serde_json::json!({
+                "kind":"reference","project_id":project,"task_id":task_id,
+                "attempt_id":context.attempt_id,"source_kind":"single",
+                "source_id":binding_id,"reference":path
+            }))
+            .unwrap(),
+        )
+    };
+    assert!(read_reference("wrong-project", "saved%20note.md#title").is_err());
+    let reference = |path: &str| read_reference(&agent.project_id, path).unwrap();
+    std::fs::write(&restricted, "workspace only").unwrap();
+    assert_eq!(reference("auth-audit.md")["content"], "Inline audit");
+    std::fs::remove_file(&restricted).unwrap();
+    let denied = context.workspace.join("token_usage.md");
+    std::fs::write(&denied, "workspace only").unwrap();
+    assert_eq!(reference("token_usage.md")["unavailable"], "unsafe");
+    std::fs::remove_file(&denied).unwrap();
+    let saved = reference("saved%20note.md#title");
+    assert_eq!(saved["content"], "# Submitted");
+    assert_eq!(saved["document"]["revision"], candidate);
+    assert_eq!(saved["document"]["saved"], true);
+    assert_eq!(reference("../live.md")["unavailable"], "unsafe");
+    std::fs::write(&file, "newer").unwrap();
+    assert_eq!(reference("SAVED%20NOTE.md")["content"], "# Submitted");
+    std::fs::remove_file(&file).unwrap();
+    for name in ["old.md", "title.md", "hidden.md"] {
+        assert_eq!(reference(name)["unavailable"], "stale");
+    }
+    let live = context.workspace.join("live.md");
+    let details = context.workspace.join("details.html");
+    std::fs::write(&details, "<p>Details</p>").unwrap();
+    assert_eq!(reference("details.html")["content"], "<p>Details</p>");
+    std::fs::remove_file(details).unwrap();
+    std::fs::write(&live, "current").unwrap();
+    assert_eq!(reference("live.md")["document"]["saved"], false);
+    let url = format!("FiLe://LoCaLhOsT{}", live.display());
+    assert_eq!(reference(&url)["content"], "current");
+    assert_eq!(reference("live.md?view=1")["unavailable"], "unsafe");
+    let linked = context.workspace.join("linked");
+    std::os::unix::fs::symlink(".", &linked).unwrap();
+    assert_eq!(reference("linked/live.md")["unavailable"], "unsafe");
+    std::fs::remove_file(linked).unwrap();
+    std::fs::write(&live, vec![b'x'; 256 * 1024 + 1]).unwrap();
+    assert_eq!(reference("live.md")["unavailable"], "too_large");
+    std::fs::remove_file(&live).unwrap();
+    assert_eq!(reference("live.md")["unavailable"], "missing");
     let version: i64 = fixture.scalar(&format!("SELECT version FROM tasks WHERE id='{task_id}'"));
     fixture.assert_scalar(
         &format!("SELECT lifecycle FROM tasks WHERE id='{task_id}'"),
@@ -46145,6 +46262,10 @@ fn single_agent_runs_without_trip_and_completes_only_on_exact_acceptance() {
     );
     let accepted = accept("accept-1", version, &candidate).unwrap();
     assert_eq!(accepted.state, "accepted");
+    std::fs::write(&live, "after acceptance").unwrap();
+    assert!(reference("live.md")["unavailable"].is_string());
+    assert_eq!(reference("saved%20note.md")["content"], "# Submitted");
+    std::fs::remove_file(live).unwrap();
     assert_eq!(
         accept("accept-1", version, &candidate).unwrap().version,
         accepted.version
@@ -46563,6 +46684,25 @@ fn single_agent_selection_admission_and_profiles_are_exact() {
     assert!(!before.probe_available);
     assert!(before.state_reason.unwrap().contains("queued"));
     let (context, _) = running_single_agent(&fixture, probe_task);
+    let agent = single_agent_channel(&fixture, &context);
+    let mut report = single_agent_report(
+        "probe-with-document",
+        &context.attempt_id,
+        &context.profile_revision_id,
+        "probe",
+        "met",
+    );
+    report.metadata["documents"] = serde_json::json!([{"path":"missing.md"}]);
+    let error = fixture
+        .store
+        .save_single_agent_result(&agent, &report)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Omit documents from validation reports"),
+        "{error}"
+    );
     let app = single_agent_application(&fixture);
     exit_single_agent(&fixture, &context);
     tick_until(&fixture, &app, "held");
@@ -53874,7 +54014,7 @@ const STATE_PROJECTED_TABLES: [&str; 100] = [
     "workspaces",
 ];
 
-const STATE_UNPROJECTED_TABLES: [&str; 20] = [
+const STATE_UNPROJECTED_TABLES: [&str; 21] = [
     "check_processes",
     "cmux_attachment_routes",
     "cmux_task_workspaces",
@@ -53892,6 +54032,8 @@ const STATE_UNPROJECTED_TABLES: [&str; 20] = [
     "memory_operations",
     "operation_receipts",
     "reviews",
+    // Result and publication transactions advance the cursor. Documents are read separately.
+    "task_report_documents",
     "trip_apply_journal",
     // Derived dispatch decisions share the revision bumps from request creation
     // and the session and generation inserts in launch reservation.
@@ -55172,6 +55314,14 @@ fn stage_b_history_search_preserves_exact_sources_and_read_only_pages() -> anyho
             VALUES(?1,?1,?2,?3,'plan_ready','Needle %_ report','[]',?4,'2026-01-02T00:00:00Z')",
             params![format!("r{n:02}"), session, generation, metadata]);
     }
+    fixture.execute_batch("INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
+        VALUES('replacement','replacement','service','role_result.superseded','role_result','r00','{}','2026-01-03T00:00:00Z');
+        INSERT INTO task_report_documents(id,project_id,task_id,result_id,epoch,path,relative,sha256,content)
+        VALUES('doc','p','t','r00','epoch','old.md','old.md',
+        'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',x'616263');
+        INSERT INTO task_report_documents(id,project_id,task_id,result_id,epoch,path,relative,sha256,content)
+        SELECT r.id,'p','t',r.id,'epoch','new.md','new.md',d.sha256,d.content
+        FROM role_results r CROSS JOIN task_report_documents d WHERE d.id='doc' AND r.id!='r00';");
     let search = |query| workflow::history_search(&fixture.store, query, "boot");
     let query = Query {
         query: "needle %_".into(),
@@ -55186,6 +55336,44 @@ fn stage_b_history_search_preserves_exact_sources_and_read_only_pages() -> anyho
     assert_eq!(old.source.attempt_id.as_deref(), Some("a-old"));
     let source = workflow::historical_source(&fixture.store, &old.source)?.unwrap();
     assert!(source.text.contains("public plan") && !source.text.contains("SECRET-METADATA"));
+    let documents = |attempt: Option<&str>, result: Option<&str>, cursor: Option<&str>| {
+        agentpane::store::task_reports::read(
+            &fixture.store,
+            agentpane::store::task_reports::Request::List {
+                project_id: "p".into(),
+                task_id: "t".into(),
+                attempt_id: attempt.map(str::to_owned),
+                result_id: result.map(str::to_owned),
+                cursor: cursor.map(str::to_owned),
+            },
+        )
+    };
+    let newest = documents(None, None, None)?;
+    assert_eq!(newest["documents"].as_array().unwrap().len(), 32);
+    let cursor = newest["next_cursor"].as_str().unwrap();
+    assert!(documents(Some("a-old"), Some("r00"), Some(cursor)).is_err());
+    assert!(documents(Some("a"), Some("r00"), None).is_err());
+    assert!(documents(None, Some("r00"), None).is_err());
+    let list = documents(Some("a-old"), Some("r00"), None)?;
+    assert_eq!(list["documents"].as_array().unwrap().len(), 1);
+    assert!(list["next_cursor"].is_null());
+    let doc = &list["documents"][0];
+    assert_eq!(doc["result_id"], old.source.id);
+    assert_eq!(doc["superseded"], true);
+    let read = |attempt: &str| {
+        agentpane::store::task_reports::read(
+            &fixture.store,
+            agentpane::store::task_reports::Request::Document {
+                project_id: "p".into(),
+                task_id: "t".into(),
+                attempt_id: attempt.into(),
+                document_id: "doc".into(),
+                sha256: doc["sha256"].as_str().unwrap().into(),
+            },
+        )
+    };
+    assert_eq!(read("a-old")?["content"], "abc");
+    assert_eq!(read("a")?["unavailable"], "missing");
     let mut wrong = old.source.clone();
     wrong.attempt_id = Some("a".into());
     assert!(workflow::historical_source(&fixture.store, &wrong)?.is_none());
@@ -57282,19 +57470,27 @@ fn ordinary_context_pages_bind_revision_credentials_and_resumed_invocation() {
 #[test]
 fn ordinary_context_paging_refuses_validation_and_legacy_main_ownership() {
     let (fixture, _, app, _, manager) = ordinary_manager_fixture("context-page-qualification");
-    let mut ordinary = app.role_context_payload(&manager).unwrap();
-    // Qualification keeps the legacy role payload and never includes project history.
-    assert!(ordinary
+    let mut expected = app.role_context_payload(&manager).unwrap();
+    // Main-checkout qualification omits project history and task-only attachments.
+    assert!(expected
         .as_object_mut()
         .unwrap()
         .remove("project_ledger")
         .is_some());
+    assert!(expected["commands"]
+        .as_object_mut()
+        .unwrap()
+        .remove("optional_documents")
+        .is_some_and(|guidance| guidance.is_string()));
     let index = app.role_context_delivery_payload(&manager, None).unwrap();
     let cursor = index["entries"][0]["first"].as_str().unwrap();
     fixture.execute(
         "UPDATE sessions SET validation_cell='L05' WHERE id=?1",
         params![manager.session_id],
     );
+    assert!(app.role_context_payload(&manager).unwrap()["commands"]
+        .get("optional_documents")
+        .is_none());
     for page in [None, Some(cursor)] {
         assert!(app
             .role_context_delivery_payload(&manager, page)
@@ -57322,7 +57518,6 @@ fn ordinary_context_paging_refuses_validation_and_legacy_main_ownership() {
     fixture.execute("INSERT INTO controls(id,attempt_id,kind,state,expected_version,payload_json,created_at,updated_at)
         VALUES('legacy-main-page-control',?1,'main_checkout_verify','native_running',1,?2,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
         params![manager.attempt_id,serde_json::json!({"session_id":manager.session_id}).to_string()]);
-    assert_eq!(app.role_context_payload(&manager).unwrap(), ordinary);
     for state in [
         "native_running",
         "native_stopping",
@@ -57331,6 +57526,11 @@ fn ordinary_context_paging_refuses_validation_and_legacy_main_ownership() {
         fixture.execute(
             "UPDATE controls SET state=?1 WHERE id='legacy-main-page-control'",
             params![state],
+        );
+        assert_eq!(
+            app.role_context_payload(&manager).unwrap(),
+            expected,
+            "{state}"
         );
         for page in [None, Some(cursor)] {
             assert!(
@@ -58275,21 +58475,23 @@ fn a_second_candidate_after_an_implementer_question_is_frozen_exactly_once() {
         "SELECT recurrence_count FROM attention_observations WHERE kind='recurring_block'",
         1,
     );
-    // Answered, the implementer reports its candidate twice (a replayed report).
-    manager_report(
-        &fixture,
-        &implementer,
-        "first-candidate",
-        "candidate_ready",
-        serde_json::json!({}),
-    );
-    manager_report(
-        &fixture,
-        &implementer,
-        "second-candidate",
-        "candidate_ready",
-        serde_json::json!({}),
-    );
+    for name in ["first", "second"] {
+        fixture
+            .store
+            .save_role_result(
+                &implementer,
+                &RoleResultReport {
+                    operation_id: format!("{name}-candidate"),
+                    outcome: "candidate_ready".into(),
+                    summary: "See result.html".into(),
+                    evidence: vec!["causal fixture".into()],
+                    metadata: serde_json::json!({"documents":[{
+                        "path":"result.html","content":format!("<p>{name}</p>")
+                    }]}),
+                },
+            )
+            .unwrap();
+    }
     let second: String =
         fixture.scalar("SELECT id FROM role_results WHERE operation_id='second-candidate'");
     let first: String =
@@ -58405,6 +58607,44 @@ fn a_second_candidate_after_an_implementer_question_is_frozen_exactly_once() {
         dispatched_again, 0,
         "a second paid implementer call was started; ticks: {ticks:?}"
     );
+    let reports = agentpane::store::task_reports::read(
+        &fixture.store,
+        agentpane::store::task_reports::Request::List {
+            project_id: implementer.project_id.clone(),
+            task_id: plan.task_id.clone(),
+            attempt_id: None,
+            result_id: None,
+            cursor: None,
+        },
+    )
+    .unwrap();
+    let docs = &reports["documents"];
+    assert_eq!(docs[0]["result_id"], second);
+    assert_eq!(
+        docs[0]["revision"],
+        fixture.scalar::<String>(&format!(
+            "SELECT candidate_hash FROM attempts WHERE id='{}'",
+            plan.attempt_id
+        ))
+    );
+    assert_eq!(docs[1]["result_id"], first);
+    assert_eq!(docs[1]["revision"], "");
+    assert_eq!(docs[1]["superseded"], true);
+    assert_ne!(docs[0]["sha256"], docs[1]["sha256"]);
+    for (id, body) in [(&first, "<p>first</p>"), (&second, "<p>second</p>")] {
+        let saved = agentpane::store::task_reports::read(
+            &fixture.store,
+            serde_json::from_value(serde_json::json!({
+                "kind":"reference","project_id":implementer.project_id,"task_id":plan.task_id,
+                "attempt_id":plan.attempt_id,"source_kind":"report",
+                "source_id":id,"reference":"result.html"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["document"]["result_id"], id.as_str());
+        assert_eq!(saved["content"], body);
+    }
     fixture.assert_scalar::<i64>(
         &format!(
             "SELECT COUNT(*) FROM role_results WHERE id='{second}' AND consumed_at IS NOT NULL"

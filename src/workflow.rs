@@ -5941,6 +5941,85 @@ pub(crate) fn desktop_episode_key(instance_key: &str, source: &serde_json::Value
     )
 }
 
+fn recorded_report_helper(launch: &str) -> Option<std::path::PathBuf> {
+    let launch: serde_json::Value = serde_json::from_str(launch).ok()?;
+    let mut helpers = launch["security_policy"]["allowed_operations"]
+        .as_array()?
+        .iter()
+        .filter_map(|rule| {
+            rule.as_str()?
+                .strip_prefix("Bash(")?
+                .strip_suffix(" role report:*)")
+        });
+    let helper = helpers.next()?;
+    let rule = format!("Bash({helper} role report:*)");
+    (helpers.next().is_none()
+        && std::path::Path::new(helper).is_absolute()
+        && launch["argv"].as_array()?.iter().any(|arg| arg == &rule))
+    .then(|| helper.into())
+}
+
+fn redact_historical_report(
+    request: &mut PermissionRequestDto,
+    session: &mut rusqlite::Statement<'_>,
+    fallback: Option<&std::path::Path>,
+) -> Result<()> {
+    if request.actionable
+        || (request.state == "pending" && request.native_resolution.is_none())
+        || request.provider != crate::domain::Provider::Claude
+        || request.tool_name != "Bash"
+    {
+        return Ok(());
+    }
+    let stored = session
+        .query_row(
+            params![request.session_id, request.role_generation_id],
+            |row| {
+                Ok(row
+                    .get::<_, Option<String>>(0)?
+                    .and_then(|raw| recorded_report_helper(&raw)))
+            },
+        )
+        .optional()?
+        .flatten();
+    let Some(executable) = stored.as_deref().or(fallback) else {
+        return Ok(());
+    };
+    let is_report = |input: &serde_json::Value| {
+        crate::permissions::is_direct_role_command(
+            request.provider,
+            &request.tool_name,
+            input,
+            executable,
+            "report",
+        )
+    };
+    // Display only. A rejected payload can itself prevent parsing the command.
+    let report_prefix = |command: &str| {
+        let Some((head, tail)) = command.split_once("--json") else {
+            return false;
+        };
+        let tail = tail.strip_prefix(['\'', '"']).unwrap_or(tail);
+        if !tail.starts_with(char::is_whitespace) && !tail.starts_with('=') {
+            return false;
+        }
+        let head = head.strip_suffix(['\'', '"']).unwrap_or(head);
+        is_report(&serde_json::json!({"command":format!("{head}--json '{{}}'")}))
+    };
+    if is_report(&request.input)
+        || request.input["command"].as_str().is_some_and(report_prefix)
+        || request.command_display.as_deref().is_some_and(|command| {
+            report_prefix(command) || is_report(&serde_json::json!({"command":command}))
+        })
+    {
+        // Only the public projection changes. Hook and approval evidence retain the exact command.
+        let label = "Role report";
+        request.input = serde_json::json!({"command":label});
+        request.command_display = Some(label.into());
+    }
+    Ok(())
+}
+
 pub fn state(store: &Store) -> Result<AppStateDto> {
     let connection = store.lock()?;
     // Read before any projected row: without a read transaction, an external
@@ -6108,7 +6187,7 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
             }
         }
         task.role_settings = json_rows(&connection, "SELECT json_object('id',rs.id,'role',rs.role,'revision',rs.revision,'config',json(rs.config_json),'effective_generation_id',rs.effective_generation_id,'activation',(SELECT json_object('id',a.id,'source','task_override','profile_hash',a.profile_hash,'project_config_revision_id',a.project_config_revision_id,'project_configuration_hash',a.project_configuration_hash,'adapter',a.adapter_name,'adapter_hash',a.adapter_hash,'capability_id',a.capability_id,'capability_key',a.capability_key,'capability_proof_hash',a.capability_proof_hash,'activated_at',a.activated_at) FROM trip_task_profile_activations a WHERE a.settings_id=rs.id ORDER BY a.activated_at DESC LIMIT 1)) FROM role_settings rs WHERE rs.task_id=?1 ORDER BY rs.role,rs.revision", &id)?;
-        task.reviews = json_rows(&connection, "SELECT json_object('id',r.id,'attempt_id',r.attempt_id,'kind',r.review_kind,'candidate_hash',r.candidate_hash,'delivery_state',r.delivery_state,'verdict',r.verdict,'feedback',r.feedback,'session_id',r.session_id,'role_generation_id',r.role_generation_id,'settings_revision',r.settings_revision,'ambiguity_state',r.ambiguity_state) FROM review_requests r JOIN attempts a ON a.id=r.attempt_id WHERE a.task_id=?1 ORDER BY r.created_at", &id)?;
+        task.reviews = json_rows(&connection, "SELECT json_object('id',r.id,'attempt_id',r.attempt_id,'kind',r.review_kind,'created_at',r.created_at,'updated_at',r.updated_at,'candidate_hash',r.candidate_hash,'delivery_state',r.delivery_state,'verdict',r.verdict,'feedback',r.feedback,'session_id',r.session_id,'role_generation_id',r.role_generation_id,'settings_revision',r.settings_revision,'ambiguity_state',r.ambiguity_state) FROM review_requests r JOIN attempts a ON a.id=r.attempt_id WHERE a.task_id=?1 ORDER BY r.created_at", &id)?;
         task.snapshots = json_rows(&connection, "SELECT json_object('id',s.id,'attempt_id',s.attempt_id,'kind',s.kind,'manifest_hash',s.manifest_hash,'manifest',json(s.manifest_json),'complete',s.complete,'created_at',s.created_at,'original_base',s.original_base,'candidate_head',s.candidate_head,'source_role_generation_id',s.source_role_generation_id,'source_settings_revision',s.source_settings_revision,'workspace_id',s.workspace_id,'workspace_hash',s.workspace_hash) FROM snapshots s JOIN attempts a ON a.id=s.attempt_id WHERE a.task_id=?1 ORDER BY s.created_at", &id)?;
         for snapshot in &mut task.snapshots {
             let Some(manifest) = snapshot
@@ -6544,7 +6623,17 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     let restart_candidates=json_rows_no_param(&connection,"SELECT json_object('session_id',session_id,'attempt_id',attempt_id,'task_id',task_id,'source',source,'state',state,'reason',reason,'requested_by',requested_by,'result',json(result_json),'created_at',created_at,'updated_at',updated_at) FROM restart_candidates ORDER BY updated_at DESC")?;
-    let (permission_requests, permission_rules) = crate::permissions::state_rows(&connection)?;
+    let (mut permission_requests, permission_rules) = crate::permissions::state_rows(&connection)?;
+    if !permission_requests.is_empty() {
+        let executable = std::env::current_exe().ok();
+        let mut session = connection.prepare_cached(
+            "SELECT CASE WHEN json_valid(launch_config_json) THEN launch_config_json END
+             FROM sessions WHERE id=?1 AND role_generation_id=?2 AND provider='claude'",
+        )?;
+        for request in &mut permission_requests {
+            redact_historical_report(request, &mut session, executable.as_deref())?;
+        }
+    }
     let (mut trip_setups, trip_explorer, trip_lanes, trip_checks, trip_task_verification) =
         crate::trip::state_rows(&connection)?;
     let mut decisions = crate::coordinator::read_only_decisions(&connection)?;
@@ -12923,7 +13012,7 @@ pub(crate) fn validate_workspace_checkout(
     Ok(())
 }
 
-fn recorded_checkout_authorization(
+pub(crate) fn recorded_checkout_authorization(
     connection: &Connection,
     task_id: &str,
 ) -> Result<Option<crate::domain::TaskCheckoutScope>> {

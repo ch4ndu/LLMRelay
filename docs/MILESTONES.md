@@ -115,10 +115,6 @@ app requires macOS Accessibility access.
    implementations in separate workspaces with the same criteria and a
    preview of extra usage. Coordinate related work across repositories
    through separately authorized tasks.
-7. **[Task Reports and Documents](#task-reports-and-documents).** Open,
-   search and export reports from Single agent and TRIP tasks. Keep the
-   exact revision available after workspace cleanup. Deliver phases A–C
-   together and leave the additional formats in phase D for later.
 
 Automatic task breakdown into parent and child cards and conflict detection
 between parallel tasks are outside this roadmap. Existing task dependencies
@@ -172,23 +168,23 @@ and troubleshooting steps. A real logout and login remains a manual check.
 
 ## Task Reports and Documents
 
-**Planned for Single agent and TRIP, across providers.** Open a report from
+**Single agent and TRIP, across providers.** Open a report from
 the task, read it alongside the changes and find the same revision again
 after the agent’s workspace is gone. Keep the existing TRIP plan and review
-shortcuts on Overview. Deliver phases A–C together.
+shortcuts on Overview. [Read the guide](WORKFLOWS.md#task-reports-and-documents).
 
-- [ ] **A · Open report links.** Recognize Markdown links and local report
+- [x] **A · Open report links.** Recognize Markdown links and local report
   paths in task results, agent messages, Activity, Decisions and History.
   Open the matching document in AgentPane. Render Markdown headings, lists,
   tables and code blocks. Explain missing or inaccessible files and offer
   a saved copy when available.
-- [ ] **B · Read and export.** Add a **Reports** tab to both workflows.
+- [x] **B · Read and export.** Add a **Reports** tab to both workflows.
   Group workflow reports and generated documents separately. Preview HTML
   and Markdown, switch to source, search with ⌘F and open a separate window
   alongside the diff. Offer **Save As…**, **Open Externally**, **Show in
   Finder** and **Copy Path** where applicable. Preserve **Save HTML…** for
   built-in reports.
-- [ ] **C · Keep reports with the task.** Capture explicitly submitted
+- [x] **C · Keep reports with the task.** Capture explicitly submitted
   documents in app-managed storage before workspace cleanup. Record the
   task, attempt, provider, role, time, original name and path, content digest
   and applicable plan or result revision. Keep superseded versions clearly
@@ -207,7 +203,7 @@ and leaves approvals unchanged.
 previews, search across reports, stable links users can copy and optional
 project memory references that respect project scope and withdrawal.
 
-See the [planned report walkthrough](NEXT_MILESTONE_PLAN.md#task-reports-and-documents).
+See the [report walkthrough](NEXT_MILESTONE_PLAN.md#task-reports-and-documents).
 
 ## Native change review in a separate window
 

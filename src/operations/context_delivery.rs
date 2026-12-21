@@ -501,12 +501,21 @@ impl Application {
             }
             return Ok(value);
         }
-        let isolated_validation: bool = connection.query_row(
-            "SELECT a.status='capability_validation' FROM attempts a
+        let (isolated_validation, regular_session): (bool, bool) = connection.query_row(
+            "SELECT a.status='capability_validation',
+                    EXISTS(SELECT 1 FROM sessions s WHERE s.id=?4
+                           AND s.role_generation_id=?5 AND s.validation_cell IS NULL)
+             FROM attempts a
              JOIN tasks t ON t.id=a.task_id
              WHERE a.id=?1 AND t.id=?2 AND t.project_id=?3",
-            params![context.attempt_id, context.task_id, context.project_id],
-            |row| row.get(0),
+            params![
+                context.attempt_id,
+                context.task_id,
+                context.project_id,
+                context.session_id,
+                context.role_generation_id
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         let ordinary_task = setup_contract.is_none() && !isolated_validation;
         // Keep the approved plan, check results and required receipts. Exclude
@@ -1393,6 +1402,9 @@ impl Application {
             None
         };
         let mut task: Value = serde_json::from_str(&task)?;
+        let allow_documents = ordinary_task
+            && regular_session
+            && crate::ledger::ordinary_attempt(&connection, &context.attempt_id)?;
         if ordinary_task {
             crate::workflow::task_access::add_task_guidance(
                 &connection,
@@ -1518,6 +1530,9 @@ impl Application {
                     "authority":"Exact recorded approved plan and separate implementation authorization. This projection grants no broader scope, check execution, native permission or completion authority."
                 });
             }
+        }
+        if allow_documents {
+            value["commands"]["optional_documents"] = crate::domain::REPORT_DOCUMENTS.into();
         }
         if let Some(reference) = task_source_reference {
             value["task"]["untrusted_conversation_reference"] = reference;

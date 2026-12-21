@@ -12,13 +12,13 @@ cover Single agent, TRIP and a mixed team. Provider trust can still require
 input when a new folder opens. Original folder and Antigravity retain the
 usual prompts.
 
+[Task Reports and Documents](MILESTONES.md#task-reports-and-documents)
+brings report links, the reader and retained revisions together. Use the
+[native walkthrough](#task-reports-and-documents) for both workflows.
+
 Next is [Preserve work](MILESTONES.md#follow-up-milestones). Restore unsent
 line comments, flag outdated feedback, compare changes since the prior review
 and keep feedback editable when the writer is unavailable.
-
-[Task Reports and Documents](MILESTONES.md#task-reports-and-documents)
-is also on the roadmap. Use the [native walkthrough](#task-reports-and-documents)
-to verify report links, the reader and retained revisions together.
 
 ## Native release walkthrough
 
@@ -95,8 +95,8 @@ before changing CLIs.
 
 ## Task Reports and Documents
 
-Use this walkthrough when [phases A–C](MILESTONES.md#task-reports-and-documents)
-are ready for native verification.
+Verify [phases A–C](MILESTONES.md#task-reports-and-documents) with
+disposable tasks.
 
 1. Open a Markdown link from a Single agent result and an HTML report from
    a TRIP task. Find both in their respective **Reports** tabs. Confirm that

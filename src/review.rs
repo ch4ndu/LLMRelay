@@ -759,6 +759,7 @@ impl ReviewService {
             {
                 bail!("plan freeze result changed before publication")
             }
+            crate::store::task_reports::publish(&transaction, attempt_id, &result_id, &hash)?;
             transaction.execute("UPDATE controls SET state='superseded',updated_at=?1 WHERE attempt_id=?2 AND kind='transition_proposal' AND state='proposed'",params![now,attempt_id])?;
             let proposal_id = uuid::Uuid::new_v4().to_string();
             let proposal = serde_json::json!({"phase":"plan_review","evidence":["current manager plan_ready result frozen by service"],"source_phase":"planning","plan_hash":hash.clone(),"candidate_hash":null,"role_generation_id":generation_id.clone(),"expected_task_version":task_version});
@@ -842,6 +843,7 @@ impl ReviewService {
             {
                 bail!("candidate result changed before publication")
             }
+            crate::store::task_reports::publish(&transaction, attempt_id, &result_id, &hash)?;
             transaction.execute(
                 "UPDATE attempts SET candidate_hash=?1,updated_at=?2 WHERE id=?3",
                 params![hash, now, attempt_id],

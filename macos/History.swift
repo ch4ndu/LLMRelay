@@ -207,7 +207,7 @@ struct HistoryView: View {
                         .id(model.state["revision"].text)
                 } else {
                     TaskReports(model: model, task: model.task)
-                        .id(model.state["revision"].text)
+                        .id([model.task["active_attempt"].id, model.task["active_attempt"]["content_revision"].text])
                 }
             }
         case .output:
@@ -511,6 +511,12 @@ private struct HistoryRead<Content: View>: View {
 private let sourceKinds = ["task", "comment", "report", "review", "explorer_decision", "result_acceptance", "rework"]
 
 private extension J {
+    @MainActor func reportSource(_ model: DesktopModel, project: String) -> ReportSource? {
+        guard validSourceKey, let kind = ReportSource.Kind(rawValue: self["kind"].text) else { return nil }
+        return ReportScope.task(model, project: project, task: self["task_id"].text)?
+            .source(kind, id, attempt: self["attempt_id"].text)
+    }
+
     var validSourceKey: Bool {
         fields.count == 4 && historyStrings("id", "task_id") && sourceKinds.contains(self["kind"].text)
             && (self["kind"] != "task" || self["id"] == self["task_id"])
@@ -542,14 +548,19 @@ private struct HistoricalSource: View {
                         && (project.isEmpty || hit["project_id"].text == project)
                 }, guidance: "Refresh and open the saved record again. Older records may be missing.") { result in
                     let hit = result["hit"]
+                    let source = key.reportSource(model, project: hit["project_id"].text)
                     GroupBox {
                         VStack(alignment: .leading, spacing: 8) {
                             historyText(hit["task_title"].text).font(.headline)
                             historyNote(hit.historySummary(["project_name", "created_at", "archived"]))
                             DisclosureGroup("Source details") { historyFields(key, ["task_id", "attempt_id", "kind", "id"]) }
                             historyNote("This is the saved version. The task may have changed.")
+                            if let source, source.kind == .report {
+                                SavedDocuments(model: model, scope: source.scope, source: source)
+                            }
                             if result["truncated"].flag { Text("Only an excerpt is available.") }
                             historyText(result["text"].text.isEmpty ? "No text was recorded." : result["text"].text)
+                            ReportLinks(model: model, source: source, text: result["text"].text)
                             CurrentTaskLink(model: model, taskID: key["task_id"].text, projectID: hit["project_id"].text)
                         }
                     }
@@ -607,9 +618,10 @@ private struct TaskTimeline: View {
         let attempt = event["attempt_id"]
         let kind = event["entity_kind"].text
         if let source = ["role_result": "report", "review_request": "review", "comment": "comment", "task": "task"][kind] {
-            HistoricalSource(model: model, key: ["task_id": .string(task.id), "attempt_id": attempt,
-                                                  "kind": .string(source), "id": .string(entity)],
-                             project: task["project_id"].text)
+            let key: J = ["task_id": .string(task.id), "attempt_id": attempt,
+                          "kind": .string(source), "id": .string(entity)]
+            ReportLinks(model: model, source: key.reportSource(model, project: task["project_id"].text), text: event["body"].text)
+            HistoricalSource(model: model, key: key, project: task["project_id"].text)
         } else if kind == "check_run" {
             if let check = model.state["checks"].items.first(where: { $0.id == entity && $0["attempt_id"] == attempt }) {
                 DisclosureGroup("Recorded check") {
@@ -634,9 +646,13 @@ private struct TaskTimeline: View {
 private struct TaskReports: View {
     @ObservedObject var model: DesktopModel
     let task: J
+    private var scope: ReportScope? { ReportScope.task(model, project: task["project_id"].text, task: task.id) }
 
     var body: some View {
         let attempt = task["active_attempt"]
+        SavedDocuments(model: model, scope: scope)
+        Divider()
+        Text("Workflow reports").font(.headline)
         if attempt.id.isEmpty {
             Text("This task has no runs yet. Reports appear after work starts.")
         } else {
@@ -655,6 +671,8 @@ private struct TaskReports: View {
                         if input["state"] == "available", input["attempt_id"].text == attempt.id,
                            !input["report"].id.isEmpty, input["report"].id == input["result_id"].text {
                             historyText(input["report"]["summary"].text)
+                            ReportLinks(model: model, source: scope?.source(.report, input["result_id"].text, attempt: attempt.id),
+                                        text: input["report"]["summary"].text)
                         } else {
                             historyText("The exact question is unavailable. " + historyLabel(input["unavailable_reason"].text))
                         }
@@ -668,6 +686,16 @@ private struct TaskReports: View {
                 ForEach(Array(page["records"].items.reversed()), id: \.id) { row in
                     Divider()
                     report(row, attempt: attempt)
+                }
+            }
+            let run = task["workflow"]["run"]
+            let review = run["review"]
+            if run["attempt_id"].text == attempt.id, !review["findings"].items.isEmpty {
+                DisclosureGroup("Reviewer findings") {
+                    ForEach(Array(review["findings"].items.enumerated()), id: \.offset) { index, finding in
+                        historyText("\(index + 1). " + finding.text)
+                        ReportLinks(model: model, source: nil, text: finding.text)
+                    }
                 }
             }
             ForEach(model.state["controls"].items.filter {
@@ -690,17 +718,8 @@ private struct TaskReports: View {
             historyNote("Superseded by a later turn at " + row["superseded_by_native_turn"]["superseded_at"].localTime)
         }
         historyText(row["summary"].historyValue)
-        let run = task["workflow"]["run"]
-        let review = run["review"]
-        if row["role"] == "single_agent_reviewer", row["outcome"] == "review_complete",
-           run["attempt_id"].text == attempt.id, review["summary"] == row["summary"],
-           !review["findings"].items.isEmpty {
-            DisclosureGroup("Reviewer findings") {
-                ForEach(Array(review["findings"].items.enumerated()), id: \.offset) { index, finding in
-                    historyText("\(index + 1). " + finding.text)
-                }
-            }
-        }
+        ReportLinks(model: model, source: isReport ? scope?.source(.report, row.id, attempt: attempt.id) : nil,
+                    text: row["summary"].text + "\n" + row["plan"].text)
         if !row["plan"].text.isEmpty && row["plan"] != row["summary"] {
             DisclosureGroup("Plan") { historyText(row["plan"].text) }
         }
@@ -786,6 +805,8 @@ private struct SavedSearch: View {
                 historyNote(historyLabel(hit["source"]["kind"].text) + "  ·  " + hit["project_name"].text
                     + "  ·  " + hit["created_at"].localTime + (hit["archived"].flag ? "  ·  Archived" : ""))
                 historyText(hit["snippet"].text)
+                ReportLinks(model: model, source: hit["source"].reportSource(model, project: hit["project_id"].text),
+                            text: hit["snippet"].text)
                 HistoricalSource(model: model, key: hit["source"], project: hit["project_id"].text)
             }
         }

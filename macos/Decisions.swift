@@ -943,6 +943,7 @@ private struct TaskDecisions: View {
                     let report = source["report"]
                     prose("\(source["role"].words) · \(source["kind"].words) · \(report["created_at"].localTime)").font(.headline)
                     prose(report["summary"].text)
+                    context.recordLinks(report)
                     facts("Report \(report.id) · generation \(source["role_generation_id"].text)")
                     if context.single {
                         Text("Use Resume agent below to send an answer when the service offers it.")
@@ -1002,6 +1003,7 @@ private struct TaskDecisions: View {
                                 prose("A later turn superseded this report at \(record["superseded_by_native_turn"]["superseded_at"].localTime).")
                             }
                             prose(record["summary"].text)
+                            context.recordLinks(record)
                             if record["plan"].filled && record["plan"] != record["summary"] {
                                 DisclosureGroup("Plan in this report") { prose(record["plan"].text) }
                             }
@@ -1050,7 +1052,12 @@ private struct PlanReader: View {
                 DisclosureGroup("Plan details") {
                     facts("Plan \(attempt["plan_hash"].text)\nRun \(attempt.id) · content \(attempt["content_revision"].text)")
                 }
-                ScrollView { prose(attempt["plan"].text).padding(8) }
+                ScrollView {
+                    VStack(alignment: .leading) {
+                        prose(attempt["plan"].text)
+                        current.planLinks
+                    }.padding(8)
+                }
             } else {
                 Text("The task or plan changed. The earlier text has been withdrawn.")
                 if sameTask && attempt["plan"].filled {
@@ -2001,6 +2008,7 @@ private struct TripDecisions: View {
         panel("TRIP plan") {
             if attempt["plan"].filled {
                 DisclosureGroup("Read the complete plan here") { prose(attempt["plan"].text) }
+                context.planLinks
                 DisclosureGroup("Plan details") {
                     facts("Plan SHA-256 · \(attempt["plan_hash"].text)\nContent revision · \(attempt["content_revision"].text)")
                 }
@@ -2099,6 +2107,7 @@ private struct TripDecisions: View {
                 }
                 if final["feedback"].filled {
                     DisclosureGroup("Final verifier’s report") { prose(final["feedback"].text) }
+                    context.reviewLinks(final)
                 }
             } else {
                 Text("Current final verification is unconfirmed. Check the review history below.")
@@ -2158,6 +2167,7 @@ private struct TripDecisions: View {
                     DisclosureGroup(review["kind"].words.capitalized + " review · " + outcome) {
                         VStack(alignment: .leading, spacing: 5) {
                             if review["feedback"].filled { prose(review["feedback"].text) }
+                            context.reviewLinks(review)
                             facts("Reviewed hash \(review["candidate_hash"].text)\nRequest \(review.id) · \(review["delivery_state"].words) · \(review["ambiguity_state"].words)\nSession \(review["session_id"].text) · generation \(review["role_generation_id"].text)")
                         }
                     }
@@ -2280,6 +2290,7 @@ private struct SingleRun: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Agent’s report").font(.headline)
             Text(verbatim: result["summary"].text).lineLimit(3).textSelection(.enabled)
+            context.resultLinks
             DisclosureGroup("Full report and evidence") { AgentResultSummary(result: result) }
             DisclosureGroup("Result details") {
                 facts("Result \(result.id) · \(result["state"].words) · \(result["created_at"].localTime)\nSnapshot \(result["snapshot_id"].text)\nCandidate \(result["candidate_hash"].text)\nCheck selection \(result["selected_check_revision"].digits)")
@@ -2294,6 +2305,8 @@ private struct SingleRun: View {
             prose(review["summary"].text)
             if review["reason"].filled { prose(review["reason"].text) }
             rows(review["findings"].items) { prose("• " + $0.text) }
+            ReportLinks(model: context.model, source: nil,
+                        text: ([review["summary"].text, review["reason"].text] + review["findings"].items.map(\.text)).joined(separator: "\n"))
             facts("Delivery \(review["delivery_id"].text) · \(review["remaining_deliveries"].digits) left · repair used \(review["repair_used"].flag ? "yes" : "no")\nResult \(review["result_binding_id"].text) · candidate \(review["candidate_hash"].text)")
         }
     }
@@ -2803,10 +2816,12 @@ private struct GuidancePanel: View {
                     if context.reviewingResult {
                         DisclosureGroup("Message details · \(item["created_at"].localTime)") {
                             prose(item["body"].text)
+                            ReportLinks(model: context.model, source: nil, text: item["body"].text)
                             facts("\(item["state"].words) · revision \(item["message_revision"].digits)")
                         }
                     } else {
                         prose(item["body"].text)
+                        ReportLinks(model: context.model, source: nil, text: item["body"].text)
                         facts("\(item["state"].words) · \(item["created_at"].localTime) · revision \(item["message_revision"].digits)")
                     }
                     if item["state"] == "delivery_unknown" {

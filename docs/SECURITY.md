@@ -5,6 +5,25 @@
 AgentPane checks the selected agents and their access for the task. A local
 sign-in check alone cannot confirm either. See [preparing a task](PROJECT_SETUP.md).
 
+## Task documents
+
+Submitted Markdown and HTML stay with the task in the local database and
+its backups. Removing a worktree does not delete saved copies. A link to a
+current workspace file requires an explicit click and a matching task,
+source and authorized folder. AgentPane refuses unsafe paths and symlinks.
+An old link cannot switch to the latest file of the same name.
+An inline document name labels the submitted text. It grants no access to
+a file with that name on disk.
+
+Keep secrets out of reports. When a provider submits a document in a shell
+command, the full command can appear in a permission prompt. AgentPane keeps
+the original request and related events locally to verify what you approved.
+
+Previews disable page scripts, block external resources and prevent
+automatic navigation. **Save As…** preserves the original source, including
+any scripts. An external browser can run that code and load resources.
+Opening a report never approves a plan, accepts changes or grants access.
+
 ## Local drafts on this Mac
 
 Task drafts and older saved forms can contain private project text. The Mac app saves them in a private folder under

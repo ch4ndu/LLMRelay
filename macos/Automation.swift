@@ -2009,17 +2009,49 @@ private struct RecipeEditor: View {
     private var rows: [String] {
         criteria.components(separatedBy: .newlines).map(\.trimmed).filter { !$0.isEmpty }
     }
-    private var canSave: Bool {
-        guard scope.editable(base, .recipe), !name.trimmed.isEmpty, name.unicodeScalars.count <= 100,
-              !title.trimmed.isEmpty, title.unicodeScalars.count <= 200, description.utf8.count <= 16384,
-              rows.count <= 32, rows.allSatisfy({ $0.utf8.count <= 2000 }), Int64(priority) != nil, !profile.isEmpty,
-              missing.isEmpty, selected.count <= 32, Set(selected).count == selected.count else { return false }
-        if single {
-            return !rows.isEmpty && !config.isNull && agentReady
-                && writers.contains { $0["current_revision"].id == profile }
+    private var setupIssue: String? {
+        guard scope.editable(base, .recipe), single || configuration == scope.tripConfig.text else {
+            return "This recipe or its settings changed. Copy your edits and reopen the recipe."
         }
-        return scope.ready && scope.tripConfig.text == configuration && !team.isNull
+        guard !single && !scope.ready else { return nil }
+        switch scope.project["trip"]["readiness"].text {
+        case "setup_in_progress":
+            return "Finish saving the project team and checks. Reopen your TRIP draft and choose Prepare and queue."
+        case "recovery_required":
+            return "TRIP setup needs attention. Open Project settings and review Repository & defaults."
+        case "ready":
+            return "The saved team settings are missing. Refresh the project and reopen this recipe."
+        default:
+            return "This recipe needs a team and checks saved for this project. Set them up in a TRIP draft before saving."
+        }
     }
+
+    private var fieldIssue: String? {
+        if name.trimmed.isEmpty { return "Enter a recipe name." }
+        if name.unicodeScalars.count > 100 { return "Shorten the recipe name to 100 characters." }
+        if title.trimmed.isEmpty { return "Enter a task title." }
+        if title.unicodeScalars.count > 200 { return "Shorten the task title to 200 characters." }
+        if description.utf8.count > 16384 { return "Shorten the description to fit 16 KB." }
+        if rows.count > 32 { return "Use at most 32 acceptance criteria." }
+        if rows.contains(where: { $0.utf8.count > 2000 }) { return "Shorten each acceptance criterion to fit 2,000 bytes." }
+        if Int64(priority) == nil { return "Enter a whole number for priority." }
+        if single {
+            if rows.isEmpty { return "Enter at least one acceptance criterion." }
+            if config.isNull { return "Choose project settings." }
+            if profile.isEmpty || !writers.contains(where: { $0["current_revision"].id == profile }) {
+                return "Choose an available agent."
+            }
+            if !agentReady { return "Choose an agent checked for these project settings." }
+        } else if profile.isEmpty || team.isNull {
+            return "Choose a team for this recipe."
+        }
+        if !missing.isEmpty { return "Remove unavailable checks before saving." }
+        if selected.count > 32 { return "Select at most 32 checks." }
+        if Set(selected).count != selected.count { return "Remove duplicate checks." }
+        return nil
+    }
+
+    private var canSave: Bool { setupIssue == nil && fieldIssue == nil }
 
     var body: some View {
         AutomationScroll { fields }
@@ -2046,21 +2078,36 @@ private struct RecipeEditor: View {
             configuration = value ? "" : scope.tripConfig.text
             selected = []
         }
+        if let issue = setupIssue {
+            HStack(alignment: .top) {
+                Label(issue, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundColor(.red).fixedSize(horizontal: false, vertical: true)
+                if !single, scope.editable(base, .recipe), configuration == scope.tripConfig.text,
+                   scope.project["trip"]["readiness"].oneOf("not_initialized", "setup_in_progress", "needs_upgrade_review", "invalid") {
+                    DesktopHelp("Set up a TRIP recipe", """
+                    Copy your edits before leaving. Open a TRIP draft and choose Prepare and queue, or choose New task → TRIP → Add to To do.
+
+                    Review the team and checks, then choose Save this team for the project. Team checks can use quota. You can stop before queueing the task.
+                    """)
+                }
+            }
+        }
         VStack(alignment: .leading) {
+            Text("Recipe name")
             TextField("Recipe name", text: $name)
+            Text("Task title")
             TextField("Task title", text: $title)
             noteEditor("Description", $description)
             noteEditor("Acceptance criteria, one per line", $criteria)
-            TextField("Priority", text: $priority).accessibilityLabel("Priority")
+            Text("Priority")
+            TextField("Priority", text: $priority)
         }
-        if single { writerFields } else { tripFields }
-        checkFields
-        if !scope.editable(base, .recipe) || (!single && configuration != scope.tripConfig.text) {
-            Text("This recipe or its configuration changed. Copy any edits and reopen the recipe.")
-        } else if !canSave {
-            Text(single
-                ? "Enter a name, title, whole-number priority and at least one acceptance criterion. Choose a checked agent."
-                : "Enter a name, title and whole-number priority. Choose a team and review the checks.").font(.callout)
+        if setupIssue == nil {
+            if single { writerFields } else { tripFields }
+            checkFields
+            if let issue = fieldIssue {
+                Text(verbatim: issue).font(.callout).foregroundColor(.red)
+            }
         }
     }
 
@@ -2129,10 +2176,8 @@ private struct RecipeEditor: View {
                 DisclosureGroup("Team details") { noteText(teamSummary(roles)) }
             }
             Text("Recipes keep a copy of the team you choose. Editing a preset later won’t change this recipe.")
-        } else {
-            Text("Prepare a TRIP task in this project before saving a team recipe.")
         }
-        Text("Choose which project checks the Manager must include.")
+        if !checks.isEmpty { Text("Choose any checks the Manager must include. You can leave them all off.") }
         if !base.isNull { noteText("Previously required · \(base["required_check_ids"].stringList)").font(.caption) }
     }
 

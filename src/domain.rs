@@ -1927,6 +1927,8 @@ macro_rules! role_report_shell_quoting_guidance {
     };
 }
 
+pub(crate) const REPORT_DOCUMENTS: &str = r##"For normal tasks, attach up to 8 Markdown or HTML reports in metadata.documents. Prefer [{"path":"report.md","content":"# Findings"}] without writing a file. Use relative names and UTF-8. Limit inline content to 32 KiB each and 64 KiB total. Keep the escaped JSON argument under 128 KiB and obey smaller transport limits. For larger reports, omit content to submit an existing permitted workspace file. If a filename is restricted, submit only non-sensitive text inline. Limit files to 256 KiB each and all attachments to 512 KiB total. Never include secrets or exceed your file permissions."##;
+
 pub(crate) const SINGLE_AGENT_LESSON: &str = r#"Only for result_ready with a selected check, metadata.lesson may contain one short factual file observation (240 UTF-8 bytes maximum), a relative ASCII path and the displayed check_key. Example: {"v":1,"observation":"The service process starts before the readiness endpoint responds.","path":"src/server.rs","check":"startup"}. Omit sensitive data, instructions and permissions."#;
 
 pub(crate) const CODE_REVIEW_LESSON: &str = r#"Only for approved with a required selected check, metadata.lesson may contain one short factual file observation (240 UTF-8 bytes maximum), a relative ASCII path and the selected check ID. Example: {"v":1,"observation":"The service process starts before the readiness endpoint responds.","path":"src/server.rs","check":"startup"}. Omit sensitive data, instructions and permissions."#;

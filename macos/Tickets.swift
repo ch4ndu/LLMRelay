@@ -2043,8 +2043,10 @@ private struct TicketEditor: View {
         } else if !plannedProfiles.isEmpty {
             if let issue = compatibilityIssue {
                 HStack {
-                    Text(verbatim: issue).foregroundColor(.orange).fixedSize(horizontal: false, vertical: true)
+                    Label(issue, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundColor(.red).fixedSize(horizontal: false, vertical: true)
                     Button("Check again") { retryInspection += 1 }
+                        .help("Check the installed tools again. This does not download compatibility updates.")
                 }
                 if draft.workflow.main && providerIssue(main: false) == nil {
                     Button("Use separate workspace") { draft.workflow.main = false }

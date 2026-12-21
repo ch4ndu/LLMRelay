@@ -1080,6 +1080,7 @@ private struct ConversationThread: View {
         return VStack(alignment: .leading, spacing: 6) {
             Text(verbatim: entry.heading).font(.headline)
             Text(verbatim: entry.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            ReportLinks(model: model, source: nil, text: entry.text)
             if !message.isNull && !message["selectable"].flag {
                 Text("Incomplete or unconfirmed. Unavailable as a source.").font(.caption)
             } else if message["selectable"].flag {
@@ -1126,6 +1127,7 @@ private struct ConversationThread: View {
                         VStack(alignment: .leading) {
                             Text(message["source"]["kind"] == "user" ? "You" : "Assistant").font(.headline)
                             Text(verbatim: message["text"].text).textSelection(.enabled)
+                            ReportLinks(model: model, source: nil, text: message["text"].text)
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }

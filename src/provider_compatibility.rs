@@ -1235,18 +1235,16 @@ impl BundleSet {
                 }
                 _ => None,
             };
+            // The installation check shares this failure across the team. Only
+            // the caller knows which role the user assigned to this provider.
             let message = blocker.unwrap_or_else(|| {
-                let reviewed = self.trip_supported_versions(provider);
-                let guidance = if reviewed.is_empty() {
-                    "Check for compatibility updates in Providers.".into()
-                } else {
-                    let versions = reviewed.join(", ");
-                    format!("Check for compatibility updates in Providers or use a reviewed version ({versions}).")
+                let version = safe_version(version).unwrap_or_else(|| "(unrecognized)".into());
+                let installed = match provider {
+                    Provider::Codex => format!("Codex {}", version.trim_start_matches("codex-cli ")),
+                    Provider::Claude => format!("Claude Code {}", version.trim_end_matches(" (Claude Code)")),
+                    Provider::Agy => format!("AGY {version}"),
                 };
-                format!(
-                    "Provider version {} has no reviewed contract for {role}. {guidance}",
-                    safe_version(version).as_deref().unwrap_or("(unrecognized)")
-                )
+                format!("{installed} isn’t supported for TRIP yet. Choose another provider for this task or check Providers for updates.")
             });
             return Err(CompatibilityError::Unsupported {
                 explanation: CompatibilityExplanation {
@@ -2756,12 +2754,28 @@ mod tests {
                 error.explanation().status,
                 CompatibilityStatus::UnknownVersion
             );
-            assert!(error.to_string().contains(version));
-            assert!(error.to_string().contains(CODEX_EXACT_VERSION));
+            assert_eq!(
+                error.explanation().observed_version.as_deref(),
+                Some(version)
+            );
             assert!(error
                 .to_string()
-                .contains("Check for compatibility updates in Providers"));
+                .contains(version.trim_start_matches("codex-cli ")));
+            assert!(error.to_string().contains("check Providers for updates"));
         }
+        assert!(embedded
+            .trip_supported_versions(Provider::Codex)
+            .iter()
+            .any(|v| v == CODEX_EXACT_VERSION));
+        let agy_issue = |role| {
+            embedded
+                .resolve(Provider::Agy, "9.99.99", role)
+                .unwrap_err()
+                .to_string()
+        };
+        let issue = agy_issue(RoleKind::Manager);
+        assert_eq!(issue, agy_issue(RoleKind::FinalReviewer));
+        assert!(issue.contains("AGY 9.99.99") && !issue.to_lowercase().contains("manager"));
         assert!(matches!(
             embedded.resolve(Provider::Claude, "unqualified", RoleKind::Manager),
             Err(CompatibilityError::Unsupported { .. })

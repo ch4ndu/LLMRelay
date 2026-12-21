@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 mod conversation;
 mod manager_notice;
+pub mod task_reports;
 
 pub(crate) use conversation::{
     conversation_attention_in, freeze_conversation_source_in, task_source_reference_in,
@@ -3847,7 +3848,7 @@ impl Store {
         // Closing the last writable connection can checkpoint and remove a WAL.
         // Refuse an incompatible database before any writable connection opens.
         drop(Self::open_current_readonly(path)?);
-        let connection = Connection::open_with_flags(
+        let mut connection = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
@@ -3855,7 +3856,10 @@ impl Store {
         connection.busy_timeout(STATE_DATABASE_BUSY_TIMEOUT)?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         connection.pragma_update(None, "synchronous", "FULL")?;
-        require_current_schema(&connection)?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_current_schema(&tx)?;
+        tx.execute_batch(task_reports::SCHEMA)?;
+        tx.commit()?;
         Ok(Self::from_connection(connection))
     }
 
@@ -3962,6 +3966,16 @@ impl Store {
         context: &RoleContext,
         report: &RoleResultReport,
     ) -> Result<serde_json::Value> {
+        self.save_role_result_inner(context, report, None)
+    }
+
+    fn save_role_result_inner(
+        &self,
+        context: &RoleContext,
+        original: &RoleResultReport,
+        staged: Option<task_reports::Batch>,
+    ) -> Result<serde_json::Value> {
+        let report = original;
         if !context
             .permissions
             .iter()
@@ -4023,6 +4037,11 @@ impl Store {
             && !isolated_validation
             && !workflow_validation
             && validation_cell.is_none();
+        let allow_documents = stored_receipt.is_some()
+            || report.metadata.get("documents").is_none()
+            || (ordinary && crate::ledger::ordinary_attempt(&transaction, &context.attempt_id)?);
+        let stripped = task_reports::strip(report, allow_documents)?;
+        let report = stripped.as_ref();
         let (clean, proposal) = if ordinary && stored_receipt.is_none() {
             crate::ledger::split_lesson(
                 &transaction,
@@ -4263,6 +4282,19 @@ impl Store {
                 }
             }
         }
+        let documents = task_reports::Batch::prepare(
+            &transaction,
+            original,
+            &context.attempt_id,
+            &context.session_id,
+            staged,
+        )?;
+        if documents.needs_capture() {
+            // Repeat receipt, credential and workflow checks after the unlocked read.
+            drop(transaction);
+            drop(connection);
+            return self.save_role_result_inner(context, original, Some(documents.capture()?));
+        }
         crate::trip::record_structured_plan(&transaction, context, report)?;
         crate::trip::record_explorer_outcome(&transaction, context, report)?;
         let result_id = uuid::Uuid::new_v4().to_string();
@@ -4275,6 +4307,7 @@ impl Store {
                 serde_json::to_string(&report.metadata)?, now,
             ],
         )?;
+        documents.persist(&transaction, &result_id, &context.transcript_epoch)?;
         crate::ledger::capture_lesson(
             &transaction,
             &result_id,
@@ -15216,6 +15249,10 @@ impl Store {
             |row| row.get(0),
         )?;
         if ordinary_task {
+            if crate::ledger::ordinary_attempt(&connection, &context.attempt_id)? {
+                value["result_outcomes"]["optional_documents"] =
+                    crate::domain::REPORT_DOCUMENTS.into();
+            }
             crate::workflow::task_access::add_task_guidance(
                 &connection,
                 &context.attempt_id,
@@ -15287,6 +15324,16 @@ impl Store {
         context: &crate::domain::SingleAgentContext,
         report: &RoleResultReport,
     ) -> Result<serde_json::Value> {
+        self.save_single_agent_result_inner(context, report, None)
+    }
+
+    fn save_single_agent_result_inner(
+        &self,
+        context: &crate::domain::SingleAgentContext,
+        original: &RoleResultReport,
+        staged: Option<task_reports::Batch>,
+    ) -> Result<serde_json::Value> {
+        let report = original;
         if context.review_delivery_id.is_some() || !context.purpose.is_writer() {
             bail!("Reader and reviewer reports have been retired.")
         }
@@ -15370,6 +15417,10 @@ impl Store {
         }
         let criteria: Vec<String> = serde_json::from_str(&criteria)?;
         let result_id = uuid::Uuid::new_v4().to_string();
+        let allow_documents = report.metadata.get("documents").is_none()
+            || crate::ledger::ordinary_attempt(&transaction, &context.attempt_id)?;
+        let stripped = task_reports::strip(report, allow_documents)?;
+        let report = stripped.as_ref();
         let (clean, proposal) = crate::ledger::split_lesson(
             &transaction,
             &context.attempt_id,
@@ -15401,6 +15452,23 @@ impl Store {
         } else {
             None
         };
+        let documents = task_reports::Batch::prepare(
+            &transaction,
+            original,
+            &context.attempt_id,
+            &context.session_id,
+            staged,
+        )?;
+        if documents.needs_capture() {
+            // Repeat receipt, credential and workflow checks after the unlocked read.
+            drop(transaction);
+            drop(connection);
+            return self.save_single_agent_result_inner(
+                context,
+                original,
+                Some(documents.capture()?),
+            );
+        }
         transaction.execute(
             "INSERT INTO role_results(id,operation_id,session_id,role_generation_id,outcome,summary,evidence_json,metadata_json,created_at)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
@@ -15416,6 +15484,7 @@ impl Store {
                 now
             ],
         )?;
+        documents.persist(&transaction, &result_id, &context.transcript_epoch)?;
         crate::ledger::capture_lesson(
             &transaction,
             &result_id,
@@ -16322,6 +16391,7 @@ fn initialize_schema(connection: &mut Connection) -> Result<()> {
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
     }
     require_current_schema(&tx)?;
+    tx.execute_batch(task_reports::SCHEMA)?;
     tx.commit().context("open AgentPane database")
 }
 

@@ -719,7 +719,7 @@ fn observation_key(text: &str) -> Option<String> {
     Some(terms.join(" "))
 }
 
-fn ordinary_attempt(db: &Connection, attempt: &str) -> Result<bool> {
+pub(crate) fn ordinary_attempt(db: &Connection, attempt: &str) -> Result<bool> {
     Ok(db.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM attempts a JOIN tasks t ON t.id=a.task_id JOIN projects p ON p.id=t.project_id
          WHERE a.id=?1 AND t.lifecycle!='validation' AND p.internal_purpose IS NULL

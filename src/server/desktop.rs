@@ -231,6 +231,10 @@ fn post_json(
     body: Value,
 ) -> Result<Response, Response> {
     match path {
+        "/api/task-reports/read" => Ok(read_result(
+            crate::store::task_reports::read(&app.store, typed(body)?),
+            StatusCode::CONFLICT,
+        )),
         "/api/compatibility/refresh"
         | "/api/compatibility/import"
         | "/api/compatibility/settings" => Ok(super::compatibility_response(

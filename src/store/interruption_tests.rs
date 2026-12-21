@@ -528,7 +528,7 @@ fn committed_role_report_replays_receipt_without_duplicate_result_or_audit() {
         outcome: "blocked".into(),
         summary: "fixture report".into(),
         evidence: vec![],
-        metadata: serde_json::json!({"lesson":{
+        metadata: serde_json::json!({"documents":[{"path":"note.md","content":"# Saved"}],"lesson":{
             "v":1,"observation":"The service starts before the readiness endpoint responds.",
             "path":"src/server.rs","check":"startup"
         }}),
@@ -590,13 +590,28 @@ fn committed_role_report_replays_receipt_without_duplicate_result_or_audit() {
         serde_json::from_str::<serde_json::Value>(&committed_json).unwrap()
     );
     assert_eq!(receipt["accepted"], true);
+    let saved = super::task_reports::read(
+        &reopened,
+        super::task_reports::Request::List {
+            project_id: "p".into(),
+            task_id: "t".into(),
+            attempt_id: None,
+            result_id: None,
+            cursor: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(saved["documents"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["documents"][0]["result_id"], receipt["result_id"]);
+    let mut changed_document = report.clone();
+    changed_document.metadata["documents"][0]["content"] = "changed".into();
     let mut changed_lesson = report.clone();
     changed_lesson.metadata["lesson"]["check"] = "different".into();
     let changed_summary = RoleResultReport {
         summary: "changed payload".into(),
         ..report.clone()
     };
-    for changed in [changed_summary, changed_lesson] {
+    for changed in [changed_summary, changed_lesson, changed_document] {
         assert!(reopened
             .save_role_result(&context, &changed)
             .unwrap_err()

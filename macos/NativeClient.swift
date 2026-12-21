@@ -269,6 +269,7 @@ struct DesktopRequest: Codable, Equatable {
             }
             return parts.count == 7 && route.hasPrefix("/api/providers/agy/sessions/") && parts.last == "startup"
         }
+        if path == "/api/task-reports/read" { return true }
         if ["/api/permission-coverage", "/api/delivery/preview", "/api/ledger/read", "/api/ledger/lessons",
             "/api/knowledge/read", "/api/knowledge/preview", "/api/snapshot-diff",
             "/api/accepted-patch", "/api/accepted-files", "/api/project-inspection"].contains(path) { return true }
@@ -688,6 +689,9 @@ private extension DesktopRequest {
                     ($0["withheld"].flag || ($0["text"].present &&
                         (body["task_id"].isNull || $0["task_id"] == body["task_id"])))
             }
+        case "/api/task-reports/read":
+            guard let body else { return false }
+            return value.matchesTaskReport(body)
         case "/api/snapshot-diff": return matchesDiff(value)
         case "/api/accepted-patch": return matchesAcceptedPatch(value)
         case "/api/accepted-files": return matchesAcceptedFiles(value)
@@ -4477,5 +4481,50 @@ final class DesktopModel: ObservableObject {
             return result["detail"]["authorization"] == task["workflow"]["checkout_scope"]
         default: return true
         }
+    }
+}
+
+private extension J {
+    var validReportEntry: Bool {
+        let digest = self["sha256"].text.utf8
+        return fields.count == 13 && has("id", "attempt_id", "result_id", "provider", "role", "path", "name")
+            && self["created_at"].timestampDate != nil && ReportFormat(rawValue: self["format"].text) != nil
+            && digest.count == 64 && digest.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+            && self["revision"].isString && self["superseded"].isBool && self["saved"].isBool
+    }
+
+    func matchesTaskReport(_ request: J) -> Bool {
+        guard request.has("project_id", "task_id"), matches(request, "kind", "project_id", "task_id") else { return false }
+        switch request["kind"] {
+        case "list":
+            let scoped = request.fields["attempt_id"] != nil || request.fields["result_id"] != nil
+            guard !scoped || request.has("attempt_id", "result_id") else { return false }
+            guard fields.count == 5, case .array(let documents) = self["documents"],
+                  nullableStrings("next_cursor"), self["next_cursor"].isNull ||
+                    self["next_cursor"].text == documents.last?.id
+            else { return false }
+            return Set(documents.map(\.id)).count == documents.count && documents.allSatisfy {
+                $0.validReportEntry && $0["saved"].flag && $0["id"] != request["cursor"]
+                    && (!scoped || $0.matches(request, "attempt_id", "result_id"))
+            }
+        case "document":
+            guard request.has("attempt_id", "document_id", "sha256") else { return false }
+        case "reference":
+            guard request.has("attempt_id", "source_id", "reference"),
+                  ReportSource.Kind(rawValue: request["source_kind"].text) != nil else { return false }
+        default: return false
+        }
+        if let reason = fields["unavailable"] {
+            return fields.count == 4 && ReportUnavailable(rawValue: reason.text) != nil
+        }
+        let document = self["document"]
+        guard fields.count == 5, document.validReportEntry, document.matches(request, "attempt_id"),
+              case .string(let content) = self["content"], content.utf8.count <= 256 * 1024,
+              desktopDigest(content) == document["sha256"].text else { return false }
+        if request["kind"] == "document" {
+            return document["saved"].flag && document["id"] == request["document_id"] && document.matches(request, "sha256")
+        }
+        return (document["saved"].flag || !document["superseded"].flag) &&
+            (request["source_kind"] != "report" || document["result_id"] == request["source_id"])
     }
 }

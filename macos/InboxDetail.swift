@@ -8,7 +8,7 @@ struct InboxDetail: View {
     var body: some View {
         let context = DecisionContext(model, page: .inbox)
         if context.task == ticket.task && context.project.id == ticket.task["project_id"].text && !context.project.id.isEmpty {
-            TaskPage(context: context, ticket: ticket)
+            TaskPage(context: context, ticket: ticket, tab: model.ticketFilters.taskTab)
                 .id(context.key)
                 .reviewTicketFolder(model, project: ticket.project)
         } else {
@@ -18,13 +18,14 @@ struct InboxDetail: View {
 }
 
 enum TaskTab: String, CaseIterable {
-    case overview = "Overview", changes = "Changes", activity = "Activity", context = "Context"
+    case overview = "Overview", changes = "Changes", reports = "Reports", activity = "Activity", context = "Context"
 }
 
 @MainActor
 private struct TaskPage: View {
     let context: DecisionContext
     let ticket: WorkspaceTicket
+    let tab: TaskTab
     @State private var reports: J = .null
     @State private var readError = ""
     @State private var reload = 0
@@ -33,7 +34,6 @@ private struct TaskPage: View {
     private var model: DesktopModel { context.model }
     private var task: J { ticket.task }
     private var attempt: J { context.attempt }
-    private var tab: TaskTab { model.ticketFilters.taskTab }
     private var attention: [J] {
         context.attention.filter {
             !context.sessionRequests.contains($0) &&
@@ -66,6 +66,8 @@ private struct TaskPage: View {
                             case .changes:
                                 savedFiles(compact: false).taskPanel()
                                 AcceptedChanges(context: context)
+                            case .reports:
+                                TaskDocuments(context: context, openedReport: $openedReport)
                             case .activity:
                                 activity
                             case .context: EmptyView()
@@ -82,7 +84,7 @@ private struct TaskPage: View {
         }
         .background(Color(nsColor: .textBackgroundColor))
         .sheet(item: $openedReport) { report in
-            ReportReader(model: model, report: report).desktopDialog()
+            ReportReader(model: model, report: report)
         }
         .task(id: [model.page.rawValue, revision, attempt["content_revision"].text, String(reload)]) {
             guard model.page == .inbox, !attempt.id.isEmpty,
@@ -128,7 +130,7 @@ private struct TaskPage: View {
 
     private var tabs: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 20) {
+            HStack(spacing: 12) {
                 ForEach(TaskTab.allCases, id: \.self) { item in
                     Button {
                         guard tab != item, tab != .context || model.canDiscardEdits() else { return }
@@ -180,12 +182,18 @@ private struct TaskPage: View {
                 if context.boundResult {
                     Text("Agent’s result").font(.headline)
                     Text(verbatim: context.run["result"]["summary"].text).textSelection(.enabled)
+                    context.resultLinks
                     DisclosureGroup("Full report and evidence") { AgentResultSummary(result: context.run["result"]) }
+                } else if let input = currentInput {
+                    Text("Current request").font(.headline)
+                    Text(verbatim: input["summary"].text).textSelection(.enabled)
+                    context.recordLinks(input)
                 } else if let manager = reportRecords.last(where: {
                     $0["role"] == "manager" && $0["superseded_by_native_turn"].isNull && !$0["summary"].text.isEmpty
                 }) {
                     Text("Latest Manager report").font(.headline)
                     Text(verbatim: manager["summary"].text).textSelection(.enabled)
+                    context.recordLinks(manager)
                 } else {
                     Text(context.terminal ? "Outcome" : "What’s happening").font(.headline)
                     Text(verbatim: ticket.status)
@@ -315,6 +323,10 @@ private struct TaskPage: View {
         if reports["truncated"].flag {
             Text("Showing recent reports. Open Full task history for earlier work.").foregroundColor(.secondary)
         }
+        if let input = currentInput, !reportRecords.contains(where: { $0.id == input.id }) {
+            Text(verbatim: input["summary"].text).textSelection(.enabled)
+            context.recordLinks(input)
+        }
         ForEach(reportRecords, id: \.id) { record in
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
@@ -325,6 +337,7 @@ private struct TaskPage: View {
                 }
                 if !record["superseded_by_native_turn"].isNull { Text("Superseded").foregroundColor(.secondary) }
                 Text(verbatim: record["summary"].text)
+                context.recordLinks(record)
                 if !record["plan"].text.isEmpty && record["summary"] != record["plan"] {
                     DisclosureGroup("Plan from this report") { Text(verbatim: record["plan"].text) }
                 }
@@ -343,6 +356,14 @@ private struct TaskPage: View {
             Text(context.snapshot.isNull ? "No saved changes yet." : "This result can’t be verified. Refresh to check the saved files.")
                 .foregroundColor(.secondary)
         }
+    }
+
+    private var currentInput: J? {
+        let input = reports["current_input"]
+        guard reports["task_id"] == task["id"], reports["content_revision"] == attempt["content_revision"],
+              input["attempt_id"] == attempt["id"], input["state"] == "available",
+              input["report"]["id"] == input["result_id"] else { return nil }
+        return input["report"]
     }
 
     @ViewBuilder private var nextActions: some View {

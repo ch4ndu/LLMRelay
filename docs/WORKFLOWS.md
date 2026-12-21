@@ -290,6 +290,7 @@ shows the request and its current status.
   or review under **Reports** to read it or choose **Save HTML…**.
 - **Changes** shows the saved files. **View changes** opens the full diff
   in a separate window when a comparison is available.
+- **Reports** groups the workflow’s reports and [documents submitted by agents](#task-reports-and-documents).
 - **Activity** shows recent sessions and reports. Use **More → History**
   for older records.
 - **Context** shows task instructions and the [project ledger](#project-ledger).
@@ -474,6 +475,53 @@ needed. Explain the missing check and choose **Request a new plan…** in
 Decisions. The linked attempt starts from the reviewed files and requires
 a new plan, check selection, reviews and your approval.
 
+## Task reports and documents
+
+Open a task and select **Reports**. **Workflow reports** contains the
+Single agent result or the current TRIP plan and reviews. **Generated
+documents** contains the files agents submitted. Check the role, date
+and revision when two files have the same name. Use **More → History →
+Reports** for earlier runs. Select a report there to see just the documents
+submitted with it. A **Superseded** copy shows what the agent submitted at
+that point.
+
+Select a document or a link next to an agent’s message. AgentPane prefers
+the copy saved with that exact report. **Current workspace file** means
+you are viewing a file that can still change. A mention alone does not
+save a copy. If a link no longer works, look in **History → Reports**.
+If there is no saved copy, ask the agent to attach the document.
+
+Use **Preview** to read the document. Switch to **Source** to select and
+copy text or open a web link.
+Press **⌘F**, then use **Next** or **Previous**. Choose **Open in New Window**
+to compare a report with **Changes → View changes**.
+
+Choose **Save As…** and a new filename to export the source. AgentPane
+accepts `.md` or `.markdown` for Markdown and `.html` or `.htm` for HTML.
+It never replaces an existing file. Built-in reports also offer
+**Save HTML…**. After saving, use **Copy Path**,
+**Show in Finder** or **Open Externally** on that copy. Only open HTML
+from a source you trust in another app.
+
+### Attaching a report
+
+Ask the agent to attach a Markdown or HTML document to its task result.
+For example, the reporting tool accepts this optional field in `metadata`.
+
+```json
+{"documents":[{"path":"findings.md","content":"# Findings\nAll checks passed."}]}
+```
+
+Inline documents stay in the task database and require no Git commit.
+Use a relative name such as `auth-audit.md`. A name that AgentPane
+blocks for workspace reads can still label non-sensitive inline text.
+To submit an existing permitted workspace file, omit `content` and provide
+its path. That file still goes through normal change review. Keep secrets
+out of reports. Each submission accepts up to eight UTF-8 documents.
+Inline content is limited to 32 KiB each and 64 KiB total, with the escaped
+report argument under 128 KiB. Files can be up to 256 KiB each. All
+attachments together must fit in 512 KiB. Provider message limits also apply.
+
 ## TRIP verification
 
 TRIP preparation asks you to review at least one project check before
@@ -555,10 +603,15 @@ Choose **More → Automation → Recipes → New recipe**. Enter the task text,
 acceptance criteria and priority. A recipe saves literal text, with no
 executable substitutions.
 
-- For **TRIP**, choose the current project team, a saved preset or a team
+- For **TRIP**, a recipe needs a team and checks saved for this project.
+  If setup is incomplete, copy your edits before leaving. Open a TRIP
+  draft and choose **Prepare and queue…**. Review the team and checks,
+  then choose **Save this team for the project**. Team checks can use
+  quota. You can stop before queueing or running the task.
+  Return to Recipes and choose the current project team, a saved preset or a team
   already saved for recipes. If needed, confirm saving a copy in this
-  project. Saving starts no agents. Choose which checks the Manager must
-  include in the plan.
+  project. Saving starts no agents. You can optionally require specific
+  checks in the Manager’s plan.
 - For **Single agent**, choose a checked agent, the matching project
   settings and any required checks. If a pairing is missing, first prepare
   a Single agent task with those choices in a separate workspace.
