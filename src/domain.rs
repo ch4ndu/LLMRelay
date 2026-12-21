@@ -893,6 +893,8 @@ pub enum WorkflowCommand {
     /// Queues a disposable probe run proving a pending admission natively.
     /// Refused while the release has not qualified the writer contract.
     ProbeProfileAdmission {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expectation: Option<ProbeExpectation>,
         operation_id: String,
         project_id: String,
         admission_id: String,
@@ -1223,7 +1225,21 @@ pub struct AgentProfileDto {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeExpectation {
+    pub profile_revision_id: String,
+    pub execution_config_revision_id: String,
+    pub prepared_scope_hash: String,
+    pub base_revision: String,
+    pub writer_installation_key: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProfileAdmissionDto {
+    #[serde(default)]
+    pub prepared_scope_hash: String,
+    #[serde(default)]
+    pub probe_binding: Option<serde_json::Value>,
     pub id: String,
     pub profile_revision_id: String,
     pub execution_config_revision_id: String,
@@ -4249,6 +4265,8 @@ pub struct AppStateDto {
     /// App-wide provider checks, outside every project.
     #[serde(default)]
     pub provider_validation: ProviderValidationStateDto,
+    #[serde(default)]
+    pub scoped_writer_probes: bool,
     /// Per-project Single agent setup: default workflow, execution
     /// configurations, agent profiles and their admissions.
     #[serde(default)]

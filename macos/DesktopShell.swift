@@ -386,11 +386,13 @@ struct DesktopShell: View {
                 }.buttonStyle(.plain)
                     .popover(isPresented: $settings, arrowEdge: .trailing) { preferences.desktopDialog() }
                 HStack(spacing: 8) {
-                    if model.busy || (model.refreshing && !offline) {
-                        ProgressView().controlSize(.small).accessibilityLabel(model.busy ? "Working" : "Refreshing")
-                    } else {
-                        Circle().fill(statusColor).frame(width: 8, height: 8).accessibilityHidden(true)
-                    }
+                    Group {
+                        if model.busy || (model.showingRefresh && !offline) {
+                            ProgressView().controlSize(.small).accessibilityLabel(model.busy ? "Working" : "Refreshing")
+                        } else {
+                            Circle().fill(statusColor).frame(width: 8, height: 8).accessibilityHidden(true)
+                        }
+                    }.frame(width: 16, height: 16)
                     Button { openDestination(.overview) } label: {
                         Text(verbatim: workspace.serviceLabel).font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
                     }.buttonStyle(.plain).help("Service status and recovery")

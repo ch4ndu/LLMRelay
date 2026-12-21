@@ -69,7 +69,7 @@ See [local inspection](PROJECT_SETUP.md#providers-local-inspection) for coverage
 | AgentPane cannot reach the service | Check the selected data folder, start the matching AgentPane service and refresh. |
 | The board has no New task button | Choose **Finish setup**. Verify one workflow for this project. |
 | A task in To do has not started | Open its card. Check whether it is a draft, starts are Manual, an earlier task holds the folder or a check is missing. |
-| An agent requests permission for an action | Choose **Review permission** when offered or open **More → Sessions → Needs you**. Check the project, task, session and command before deciding. |
+| An agent requests permission for an action | Check the command, role and folder in setup, or choose **Review permission**. Find pending requests under **More → Sessions → Needs you**. |
 | An agent asks for folder trust or terminal input | Open its session in **Watch**, choose **Take keyboard** and review the request. Choose **Finish typing** when finished. |
 | A task needs a decision | Open **All projects → Needs you** and follow the action for that task. |
 | A request timed out or its result is unknown | Refresh and inspect the current result before submitting it again. |
@@ -77,10 +77,12 @@ See [local inspection](PROJECT_SETUP.md#providers-local-inspection) for coverage
 | An agent appears finished but the task is still active | Read the task's reason. Terminal text alone does not confirm completion. Use an explicit stop or recovery control only when appropriate to the displayed state. |
 
 Keep AgentPane open. Approved project and task checks can continue while
-you use other screens. For a provider prompt, choose **Open terminal** in
-the preparation banner. **Watch activity** opens read-only output. If the
-banner offers **Open session**, check the matching project, role and folder
-there. You can also find the session under **More → Sessions**.
+you use other screens. To respond to a tool prompt, choose **Check session**
+or **Open terminal** in the banner. Both open Watch for that session.
+**Watch activity** opens read-only output. If the session has changed,
+use **Choose a session** or **Return to setup** to find the current role.
+If a command needs approval, review it in setup or **Needs you** first.
+While a decision is being delivered, wait for its status before typing.
 Choose **Take keyboard** only for the matching live session. If AGY
 needs its role tools, enter `/mcp`, wait for them to appear and press Escape
 to close the panel. Choose **Finish typing** to release the keyboard. Use

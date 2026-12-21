@@ -424,32 +424,47 @@ fn quiesce_one_resolved_implementer_turn(app: &Application) -> Result<Option<ser
 }
 
 fn quiesce_one_completed_probe_report(app: &Application) -> Result<Option<serde_json::Value>> {
-    let receipt = {
-        let connection = app.store.lock()?;
-        crate::store::eligible_completed_probe_report(&connection, None)?
+    stop_one_completed_probe(
+        &app.store,
+        |id| app.retained_session_native_idle_ready(id),
+        |receipt| app.interrupt_completed_probe_report(receipt),
+    )
+}
+
+pub(crate) fn stop_one_completed_probe(
+    store: &crate::store::Store,
+    mut native_idle: impl FnMut(&str) -> Result<bool>,
+    mut interrupt: impl FnMut(&crate::store::StoppedTurnReceipt) -> Result<bool>,
+) -> Result<Option<serde_json::Value>> {
+    // Release the database lock before native inspection. Reservation rechecks
+    // each exact receipt, and new candidates wait for the next tick.
+    let receipts = {
+        let connection = store.lock()?;
+        crate::store::eligible_completed_probe_reports(&connection)?
     };
-    let Some(receipt) = receipt else {
-        return Ok(None);
-    };
-    if !matches!(
-        app.retained_session_native_idle_ready(&receipt.session_id),
-        Ok(true)
-    ) {
-        return Ok(None);
+    for receipt in receipts {
+        match native_idle(&receipt.session_id) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                tracing::warn!(session_id = %receipt.session_id, error = %error, "could not verify completed probe idle");
+                continue;
+            }
+        }
+        let stopped = interrupt(&receipt).map_err(|error| {
+            subject_failure(error, &receipt.attempt_id, SubjectStep::AttemptAdvance, StepEffect::Possible,
+                serde_json::json!({"operation":"completed_probe_report_stop","session_id":receipt.session_id,
+                    "transcript_epoch":receipt.transcript_epoch,"stop_event_rowid":receipt.stop_rowid}))
+        })?;
+        if stopped {
+            return Ok(Some(serde_json::json!({
+                "action":if receipt.scope == "runtime_report" { "quiescing_completed_runtime_report" } else { "quiescing_completed_setup_report" },"attempt_id":receipt.attempt_id,
+                "session_id":receipt.session_id,"accepted_result_id":receipt.accepted_result_id,
+                "replacement_started":false
+            })));
+        }
     }
-    let stopped = app.interrupt_completed_probe_report(&receipt).map_err(|error| {
-        subject_failure(error, &receipt.attempt_id, SubjectStep::AttemptAdvance, StepEffect::Possible,
-            serde_json::json!({"operation":"completed_probe_report_stop","session_id":receipt.session_id,
-                "transcript_epoch":receipt.transcript_epoch,"stop_event_rowid":receipt.stop_rowid}))
-    })?;
-    if !stopped {
-        return Ok(None);
-    }
-    Ok(Some(serde_json::json!({
-        "action":if receipt.scope == "runtime_report" { "quiescing_completed_runtime_report" } else { "quiescing_completed_setup_report" },"attempt_id":receipt.attempt_id,
-        "session_id":receipt.session_id,"accepted_result_id":receipt.accepted_result_id,
-        "replacement_started":false
-    })))
+    Ok(None)
 }
 
 fn complete_one_setup_retained_first_turn(app: &Application) -> Result<Option<serde_json::Value>> {
@@ -5898,11 +5913,16 @@ fn advance_one_single_agent_attempt(app: &Application) -> Result<Option<serde_js
                     if launched {
                         return Err(failure(error, StepEffect::Possible));
                     }
+                    let hold = if error.is::<crate::store::ProbeRefused>() {
+                        SingleAgentHold::ProbeRefused
+                    } else {
+                        SingleAgentHold::FailedStep
+                    };
                     return hold_single_agent_attempt(
                         app,
                         &attempt_id,
                         &format!("The agent could not start: {error:#}"),
-                        SingleAgentHold::FailedStep,
+                        hold,
                     )
                     .map_err(|error| failure(error, StepEffect::None));
                 }
@@ -5999,6 +6019,7 @@ fn advance_one_single_agent_attempt(app: &Application) -> Result<Option<serde_js
 enum SingleAgentHold<'a> {
     Waiting,
     FailedStep,
+    ProbeRefused,
     Reported(&'a WriterReport),
 }
 
@@ -6024,7 +6045,13 @@ fn hold_single_agent_attempt(
     if changed != 1 {
         return Ok(None);
     }
-    if matches!(source, SingleAgentHold::FailedStep) {
+    if matches!(source, SingleAgentHold::ProbeRefused) {
+        detail["probe_refused"] = true.into();
+    }
+    if matches!(
+        source,
+        SingleAgentHold::FailedStep | SingleAgentHold::ProbeRefused
+    ) {
         transaction.execute(
             "UPDATE automatic_task_starts SET outcome='failure' WHERE attempt_id=?1 AND outcome IS NULL",
             [attempt_id],

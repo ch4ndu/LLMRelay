@@ -75,11 +75,27 @@ struct AgentSession: Identifiable {
     let currentSetup: Bool
     var id: String { session.id }
     var isSetup: Bool { !session["setup_operation_id"].isNull }
+    var runtimeOwner: J? {
+        guard session["validation_cell"] == "trip_runtime_probe", session["runtime_admission_id"].present,
+              setup["state"] == "activated", setup["project_id"] == project["id"],
+              setup["validation_task_id"] == session["task_id"] else { return nil }
+        let groups = setup["runtime_admissions"].items.filter { $0["id"] == session["runtime_admission_id"] }
+        guard groups.count == 1, let group = groups.first, group["project_id"] == project["id"],
+              group.fields["task_id"] == J.null || group["task_id"].present else { return nil }
+        let probes = group["probes"].items.filter { $0["role"] == session["role"] || $0["session_id"] == session["id"] }
+        guard probes.count == 1, let probe = probes.first,
+              probe["role"] == session["role"], probe["session_id"] == session["id"],
+              probe["attempt_id"] == session["attempt_id"], probe["session_status"] == session["status"],
+              probe["profile"]["provider"] == session["provider"], TicketRole(probe["profile"]) == TicketRole(session["launch"]),
+              probe["project_config_revision_id"].present, probe["project_config_revision_id"] == project["trip"]["active_config_revision_id"],
+              probe["capability_key"].present, group["scope_hash"].present, group["authorized_at"].present,
+              group["task_id"].isNull ? probe.fields["settings_revision"] == J.null : probe["settings_revision"].number != nil
+        else { return nil }
+        return group
+    }
     var ownerTaskID: String {
         guard isSetup else { return session["task_id"].text }
-        return setup["runtime_admissions"].items.first {
-            $0["id"] == session["runtime_admission_id"] && $0["project_id"] == project["id"]
-        }?["task_id"].text ?? ""
+        return runtimeOwner?["task_id"].text ?? ""
     }
     var currentTask: Bool {
         !task.isNull && task["project_id"] == project["id"] && task["active_attempt"]["id"] == session["attempt_id"]
@@ -92,6 +108,9 @@ struct AgentSession: Identifiable {
     var currentOwner: Bool {
         guard project.containsText("id", "repository_path") else { return false }
         if !isSetup { return currentTask }
+        if session["runtime_admission_id"].present || session["validation_cell"] == "trip_runtime_probe" {
+            guard runtimeOwner != nil else { return false }
+        }
         return setup.containsText("setup_operation_id", "validation_task_id")
             && currentSetup
             && setup["validation_task_id"] == session["task_id"]
@@ -133,6 +152,55 @@ struct AgentSession: Identifiable {
     }
 }
 
+// The fixture owns the wire request. Only its current setup can supply a visible destination.
+extension J {
+    func setupAgent(for request: J) -> AgentSession? {
+        let session = row("active_sessions", request["session_id"].text)
+        let setups = self["trip_setups"].items.filter { $0["setup_operation_id"] == session["setup_operation_id"] }
+        guard request.containsText("id", "session_id", "task_id", "project_id", "attempt_id", "role_generation_id",
+                                   "native_session_id", "actor", "provider", "tool_name"),
+              request["revision"].revisionValid,
+              self["permission_requests"].items.filter({ $0.id == request.id }) == [request],
+              self["active_sessions"].items.filter({ $0.id == session.id }).count == 1,
+              request.belongsTo(session), request["native_session_id"] == session["native_session_id"],
+              request["actor"] == session["role"], request["provider"] == session["provider"],
+              request["role"].isNull || request["role"] == session["role"],
+              session["setup_operation_id"].present, setups.count == 1, let setup = setups.first,
+              setup["fixture_project_id"] == request["project_id"], setup["validation_task_id"] == request["task_id"],
+              setup["fixture_project_id"] != setup["project_id"],
+              self["projects"].items.filter({ $0["id"] == setup["project_id"] }).count == 1,
+              ["cwd", "workdir"].allSatisfy({ request["input"].fields[$0] == nil ||
+                  request["input"][$0] == session["launch"]["cwd"] }) else { return nil }
+        let members = setup["sessions"].items.filter { $0.id == session.id }
+        guard members.count == 1, let member = members.first,
+              member["generation"].isNull || member["generation"] == session["generation"],
+              member["has_native_session"] != false,
+              self["trip_setups"].items.filter({ setup in
+                  setup["sessions"].items.contains { $0.id == session.id }
+              }).count == 1 else { return nil }
+        let project = row("projects", setup["project_id"].text)
+        let agent = AgentSession(session: session, task: .null, setup: setup, project: project,
+                                 currentSetup: matchesTripSetup(session["setup_operation_id"], for: project))
+        guard agent.live, !project["archived"].flag,
+              !setup["state"].oneOf("aborted", "superseded") else { return nil }
+        if !session["runtime_admission_id"].isNull {
+            guard let owner = agent.runtimeOwner,
+                  owner.fields["task_id"] == J.null || (owner["task_id"].present &&
+                      row("tasks", agent.ownerTaskID)["project_id"] == project["id"]) else { return nil }
+        }
+        return agent
+    }
+
+    func setupRequest(for session: J) -> J? {
+        let pending = self["permission_requests"].items.filter {
+            $0["session_id"] == session["id"] && ($0["actionable"].flag || $0.permissionDeliveryPending)
+        }
+        guard pending.count == 1, let request = pending.first,
+              setupAgent(for: request)?.session == session else { return nil }
+        return request
+    }
+}
+
 @MainActor
 struct SessionScope {
     let model: DesktopModel
@@ -142,8 +210,14 @@ struct SessionScope {
     let sessionID: String
     let target: J
     let identity: DesktopIdentity?
+    private let route: DesktopBinding
+    private let tab: Int?
+    private let preparationID: ObjectIdentifier?
 
     init(_ model: DesktopModel) {
+        route = model.preparationRoute
+        tab = model.sessionTab
+        preparationID = model.preparation.map(ObjectIdentifier.init)
         self.model = model
         state = model.state
         projectID = model.projectID
@@ -158,6 +232,32 @@ struct SessionScope {
             && state["incarnation"].text == identity?.incarnation
             && state["revision"] == model.state["revision"] && model.target == target
             && model.projectID == projectID && model.taskID == taskID && model.sessionID == sessionID
+    }
+
+    func setupDecision(_ request: J, decision: String? = nil) -> Bool {
+        guard model.preparationRoute == route, model.sessionTab == tab, let agent = state.setupAgent(for: request),
+              state.setupRequest(for: agent.session) == request,
+              model.identity == identity, identity != nil, state["incarnation"].text == identity?.incarnation,
+              !model.readOnly, model.terminalOwner.isEmpty,
+              model.state == state, model.pending == nil, agent.session["input_control"].isNull,
+              request["state"] == "pending", request["actionable"].flag, request["native_resolution"].isNull,
+              request["delivery_state"] == "not_reserved", let deadline = request["deadline_at"].timestampDate,
+              deadline > Date() else { return false }
+        if let decision {
+            guard decision == "deny" || (decision == "approve_once" && permissionCommand(request) != nil &&
+                !["input", "requested_access", "reason", "command_display"].contains {
+                    sensitivePermissionText(permissionFields(request[$0]))
+                }) else { return false }
+        }
+        if current {
+            return includes(project: agent.project.id, task: agent.ownerTaskID) &&
+                (sessionID.isEmpty || sessionID == agent.id) &&
+                (target["kind"] != "permission_request" || (target["request_id"] == request["id"] && state.resolves(target)))
+        }
+        guard let run = model.preparation, ObjectIdentifier(run) == preparationID,
+              run.selected(model), !run.blocked, run.projectID == agent.project.id,
+              run.liveSession(model) == agent.session else { return false }
+        return model.page == .projects && run.projectSetup || model.page == .inbox || model.page == .tickets
     }
 
     func includes(project: String, task: String) -> Bool {
@@ -187,9 +287,10 @@ struct SessionScope {
 
     func agent(_ session: J) -> AgentSession {
         let task = state["tasks"].items.first { $0["id"] == session["task_id"] } ?? .null
-        let setup = state["trip_setups"].items.first {
+        let setups = state["trip_setups"].items.filter {
             !$0["setup_operation_id"].isNull && $0["setup_operation_id"] == session["setup_operation_id"]
-        } ?? .null
+        }
+        let setup = setups.count == 1 ? setups[0] : J.null
         let owner = setup.isNull ? task["project_id"] : setup["project_id"]
         let project = state["projects"].items.first { $0["id"] == owner } ?? .null
         return AgentSession(session: session, task: task, setup: setup, project: project,
@@ -203,7 +304,12 @@ struct SessionScope {
               task.isEmpty || state["tasks"].items.contains(where: { $0.id == task && $0["project_id"].text == project })
         else { model.showError(DesktopError.stale.localizedDescription); return false }
         let active = state["active_sessions"].items.first { $0.id == session } ?? .null
-        if page == .sessions && (session.isEmpty || (active["status"] == "running" && active["task_id"].text == task)) {
+        let setup = agent(active)
+        if page == .sessions && setup.isSetup && active["status"] == "running" {
+            guard setup.live, setup.project.id == project, setup.ownerTaskID == task else { return false }
+        }
+        if page == .sessions && (session.isEmpty ||
+            (active["status"] == "running" && (setup.isSetup || active["task_id"].text == task))) {
             if project == projectID && task == taskID && session == sessionID && target.isNull && !model.canDiscardEdits() {
                 return false
             }
@@ -222,7 +328,9 @@ struct SessionScope {
     func submit(_ path: String, _ input: J, _ title: String, _ detail: String,
                 operationID: String = UUID().uuidString, onSuccess: ((J) -> Void)? = nil,
                 receipt: @escaping (J) -> String?) {
-        guard current, state == model.state else { model.showError(DesktopError.stale.localizedDescription); return }
+        let inline = path == "/api/command" && input["kind"] == "decide_permission" &&
+            setupDecision(state.row("permission_requests", input["request_id"].text), decision: input["decision"].text)
+        guard (current || inline), state == model.state else { model.showError(DesktopError.stale.localizedDescription); return }
         var body = input
         let id = J.string(operationID)
         if body["kind"] == "workflow" {
@@ -266,15 +374,16 @@ struct SessionsView: View {
     @ObservedObject var model: DesktopModel
 
     var body: some View {
-        SessionBrowser(scope: SessionScope(model))
+        SessionBrowser(model: model, scope: SessionScope(model))
             .id(model.state["incarnation"].text)
     }
 }
 
 @MainActor
 private struct SessionBrowser: View {
+    @ObservedObject var model: DesktopModel
     let scope: SessionScope
-    private var inbox: Bool { scope.model.sessionTab == 2 }
+    private var inbox: Bool { model.sessionTab == 2 }
     @State private var search = ""
     @State private var otherRun = ""
 
@@ -291,7 +400,12 @@ private struct SessionBrowser: View {
 
     private var requests: [J] {
         scope.state["permission_requests"].items.filter { request in
-            guard scope.includes(project: request["project_id"].text, task: request["task_id"].text),
+            let owner = scope.state.setupAgent(for: request)
+            if !scope.state.row("active_sessions", request["session_id"].text)["setup_operation_id"].isNull && owner == nil {
+                return false
+            }
+            guard scope.includes(project: owner?.project.id ?? request["project_id"].text,
+                                 task: owner?.ownerTaskID ?? request["task_id"].text),
                   scope.sessionID.isEmpty || request["session_id"].text == scope.sessionID else { return false }
             let target = scope.target
             return target["kind"] != "permission_request" || (request["id"] == target["request_id"]
@@ -333,9 +447,12 @@ private struct SessionBrowser: View {
         }
     }
 
-    private func sessionsTab(watching: Bool) -> Binding<Int> {
-        Binding(get: { inbox ? 2 : watching ? 0 : 1 }) { index in
-            guard scope.model.canDiscardEdits() else { return }
+    private func sessionsTab(_ selected: Int) -> Binding<Int> {
+        Binding(get: { selected }) { index in
+            guard scope.current, model.terminalOwner.isEmpty, model.canDiscardEdits() else { return }
+            if index == 0, !scope.sessionID.isEmpty, model.requestedWatch == nil {
+                model.requestedWatch = live.first.flatMap { model.preparationWatch($0.session, projectID: $0.project.id) }
+            }
             scope.model.sessionTab = index
         }
     }
@@ -371,9 +488,8 @@ private struct SessionBrowser: View {
     private func openRequestedWatch() {
         guard let requested = scope.model.requestedWatch, scope.current, scope.target.isNull,
               requested.sessionID == scope.sessionID else { return }
-        scope.model.requestedWatch = nil
         let session = scope.state.row("active_sessions", requested.sessionID)
-        guard scope.model.preparationWatch(session, projectID: scope.projectID) == requested else {
+        guard scope.model.preparationWatch(session, projectID: scope.agent(session).project.id) == requested else {
             scope.model.showError("The session changed. Review its current status before opening the terminal.")
             return
         }
@@ -384,8 +500,13 @@ private struct SessionBrowser: View {
         let selected = agents.first { $0.id == scope.sessionID }
         let focused = scope.target["kind"] == "permission_request"
         let running = live
-        let preferWatch = scope.model.sessionTab.map { $0 == 0 } ?? (scope.target.isNull && scope.sessionID.isEmpty)
-        let watching = !focused && !running.isEmpty && preferWatch
+        let changedWatch = model.requestedWatch.map { requested in
+            guard running.count == 1, let agent = running.first else { return true }
+            return model.preparationWatch(agent.session, projectID: agent.project.id) != requested
+        } ?? false
+        let preferWatch = model.sessionTab.map { $0 == 0 } ?? (scope.target.isNull && scope.sessionID.isEmpty)
+        let tab = focused || inbox ? 2 : preferWatch && (!running.isEmpty || model.sessionTab == 0) ? 0 : 1
+        let watching = tab == 0
         let waiting = requests.filter {
             $0["actionable"].flag && ($0["deadline_at"].timestampDate ?? .distantPast) > Date()
         }.count + checks.filter {
@@ -400,8 +521,8 @@ private struct SessionBrowser: View {
                         if scope.model.target.isNull { scope.model.sessionTab = 2 }
                     }.desktopAction(.navigation)
                 } else {
-                    Picker("Sessions and requests", selection: sessionsTab(watching: watching)) {
-                        if !running.isEmpty { Text("Watch").tag(0) }
+                    Picker("Sessions and requests", selection: sessionsTab(tab)) {
+                        if !running.isEmpty || watching { Text("Watch").tag(0) }
                         Text("Sessions").tag(1)
                         Text(waiting > 0 ? "Needs you (\(waiting))" : "Needs you").tag(2)
                     }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 370)
@@ -411,7 +532,7 @@ private struct SessionBrowser: View {
                 Spacer()
                 if !scope.projectID.isEmpty || !scope.taskID.isEmpty || !scope.sessionID.isEmpty {
                     Button("All sessions") {
-                        if scope.open(.sessions, project: ""), focused { scope.model.sessionTab = 2 }
+                        if scope.open(.sessions, project: "") { model.sessionTab = focused || inbox ? 2 : 1 }
                     }.desktopAction(.navigation).disabled(!scope.model.terminalOwner.isEmpty)
                         .help("Show all projects, agents and approvals")
                 }
@@ -421,7 +542,24 @@ private struct SessionBrowser: View {
                 Button("Search history") { searchHistory(selected) }
                     .desktopAction(.navigation).disabled(!scope.model.terminalOwner.isEmpty)
             }
-            if watching {
+            if watching && (running.isEmpty || !scope.current || changedWatch || model.watchInvalidated) {
+                Text("This session changed or is unavailable. Choose Check again or return to setup to review the current run.")
+                Button("Choose a session") {
+                    guard scope.current, model.terminalOwner.isEmpty, model.canDiscardEdits() else { return }
+                    model.sessionTab = 1
+                    model.sessionID = ""
+                    model.requestedWatch = nil
+                }.disabled(!model.terminalOwner.isEmpty)
+                if let run = model.preparation, run.projectSetup {
+                    Button("Return to setup") {
+                        model.openOverview(.projects, revision: scope.state["revision"].text, project: run.projectID)
+                    }.disabled(!model.terminalOwner.isEmpty)
+                }
+            } else if watching {
+                if running.count == 1, let agent = running.first, agent.isSetup {
+                    SetupWatchGuide(scope: scope, agent: agent)
+                        .id([agent.id, agent.session.epoch, agent.session["role_generation_id"].text])
+                }
                 WatchDeck(scope: scope, agents: running) { id in
                     guard scope.model.terminalOwner.isEmpty else { return }
                     scope.selectAgent(id)
@@ -475,7 +613,8 @@ private struct SessionBrowser: View {
                     }
                 } else if let selected {
                     SessionDetail(scope: scope, agent: selected, requests: requests) {
-                        guard scope.model.canDiscardEdits() else { return }
+                        guard scope.current, model.terminalOwner.isEmpty, scope.model.canDiscardEdits() else { return }
+                        model.requestedWatch = model.preparationWatch(selected.session, projectID: selected.project.id)
                         scope.model.sessionTab = 0
                     }
                         .id([selected.id, selected.session.epoch, selected.session["role_generation_id"].text])
@@ -855,7 +994,7 @@ private struct WatchPane: View {
         if owner { return "Typing to \(role) · Choose Finish typing before leaving" }
         if !terminal.run.interactive { return "Live activity · View only" }
         if !agent.session["input_control"].isNull { return "Watching · Keyboard in use" }
-        if agent.session["provider"] == "agy" { return "For folder trust or /mcp, take the keyboard." }
+        if agent.session["provider"] == "agy" { return "Check AGY session status before typing." }
         if agent.session["provider"] == "claude", agent.session["readiness"] == "unknown" {
             return "For folder trust, choose Take keyboard. After answering, choose Finish typing."
         }
@@ -1177,9 +1316,9 @@ private enum AGYStartup: String {
     var guidance: String {
         switch self {
         case .starting: return "Antigravity is starting. Wait for the session to connect, then check again."
-        case .tools: return "Waiting for Antigravity to list the role tools. Open /mcp in this session."
-        case .reconnect: return "The role tools disconnected. Reconnect them in this session."
-        case .handBack: return "Role tools connected. Return keyboard control to let AGY continue."
+        case .tools: return "Choose Take keyboard. Enter /mcp and wait for the role tools to appear. Press Escape, then choose Finish typing."
+        case .reconnect: return "Open /mcp and reconnect the role tools in this session. Press Escape, then choose Finish typing."
+        case .handBack: return "Role tools connected. Press Escape to close the menu, then choose Finish typing."
         case .conversation: return "Waiting for Antigravity to confirm the conversation. Check AGY session status again shortly."
         case .released: return "Antigravity received the task. It hasn’t confirmed a model request yet."
         case .accepted: return "Antigravity started a model request for this task."
@@ -1193,6 +1332,74 @@ private enum AGYStartup: String {
         case .failed: return "Antigravity couldn’t start. Check launch details and the installed version in Providers."
         case .unavailable: return "Session status is unavailable. Choose Check again, then check AGY session status."
         }
+    }
+}
+
+@MainActor
+private struct SetupWatchGuide: View {
+    let scope: SessionScope
+    let agent: AgentSession
+    @State private var stage = AGYStartup.unavailable
+    @State private var check = 0
+
+    var body: some View {
+        let session = agent.session
+        let request = scope.state.setupRequest(for: session)
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(verbatim: agent.providerName + " · " + session.roleKey.roleTitle).font(.headline)
+                Spacer()
+                if let request {
+                    Button(request["actionable"].flag ? "Review permission" : "Check delivery") {
+                        guard scope.current, scope.model.terminalOwner.isEmpty,
+                              scope.model.state.setupRequest(for: session) == request,
+                              scope.model.canDiscardEdits() else { return }
+                        scope.model.sessionTab = 2
+                    }.disabled(!scope.model.terminalOwner.isEmpty)
+                }
+                // A task-initiated check keeps its return action in the preparation banner.
+                if scope.model.preparation?.liveSession(scope.model) != session || scope.model.preparation?.projectSetup == true {
+                    Button("Return to setup") {
+                        guard scope.current, scope.model.terminalOwner.isEmpty else { return }
+                        scope.model.openOverview(.projects, revision: scope.state["revision"].text, project: agent.project.id)
+                        if scope.model.page == .projects { scope.model.projectSetupPanel = "Setup" }
+                    }.disabled(!scope.model.terminalOwner.isEmpty)
+                }
+            }
+            if let folder = agent.terminalFolder(scope.identity) {
+                Text(verbatim: "Expected terminal folder · " + folder).textSelection(.enabled)
+                if folder != session["launch"]["cwd"].text {
+                    Text(verbatim: "Test checkout · " + session["launch"]["cwd"].text).textSelection(.enabled)
+                }
+            } else {
+                Text("Can’t verify the test folder. Choose Check again before typing.")
+            }
+            if request != nil {
+                Text("Review the request in Needs you. Wait for delivery before taking the keyboard.")
+            } else if !session.acceptsTerminalInput {
+                Text("View only. Open Sessions to check the available controls.")
+            } else if scope.model.preparation?.liveSession(scope.model) == session,
+                      scope.model.preparation?.verifierProgress(scope.model)?.needsReview == true {
+                Text("Review the saved check. If no work remains, take the keyboard, exit Antigravity and choose Finish typing.")
+            } else if session["provider"] == "agy" {
+                if !session["input_control"].isNull && scope.model.terminalOwner.isEmpty {
+                    Text("Keyboard in use. Release it in the other terminal, then choose Check again.")
+                }
+                HStack {
+                    Text(verbatim: stage.guidance)
+                    Button("Check AGY session status") { check += 1 }
+                }.task(id: check) {
+                    let path = "/api/providers/agy/sessions/\(desktopSegment(agent.id))/\(desktopSegment(session.epoch))/startup"
+                    let reply = try? await scope.model.read(path)
+                    guard !Task.isCancelled, scope.current else { return }
+                    stage = AGYStartup(rawValue: reply?["stage"].text ?? "") ?? .unavailable
+                }
+            } else if !session["input_control"].isNull && scope.model.terminalOwner.isEmpty {
+                Text("Keyboard in use. Release it in the other terminal, then choose Check again.")
+            } else {
+                Text("Verify the folder before answering. Choose Take keyboard to type and Finish typing before leaving.")
+            }
+        }.fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -2242,6 +2449,7 @@ private struct PermissionInbox: View {
     let checks: [J]
     let focused: Bool
     let hasTerminalRequests: Bool
+    private var setupSession: Bool { !scope.state.row("active_sessions", scope.sessionID)["setup_operation_id"].isNull }
     let openedSession: () -> Void
 
     var body: some View {
@@ -2262,7 +2470,7 @@ private struct PermissionInbox: View {
                 .id([request.id, request["revision"].valueLabel, request["session_id"].text])
         }
         if !focused {
-            if !scope.sessionID.isEmpty {
+            if !scope.sessionID.isEmpty && !setupSession {
                 Text("Rules include this session and project rules for its role and provider. Choose All agents to see task checks and other sessions.").font(.callout)
             }
             if !service.isEmpty {
@@ -2276,7 +2484,7 @@ private struct PermissionInbox: View {
                     }
                 }
             }
-            SavedPermissionRules(scope: scope)
+            if !setupSession { SavedPermissionRules(scope: scope) }
             history("Answered in the agent", answered)
             history("Recent decisions", decisions.filter { !$0.permissionDeliveryPending })
         }
@@ -2359,7 +2567,7 @@ private struct SavedPermissionRules: View {
 }
 
 @MainActor
-private struct PermissionCard: View {
+struct PermissionCard: View {
     let scope: SessionScope
     let request: J
     let openedSession: (() -> Void)?
@@ -2368,7 +2576,10 @@ private struct PermissionCard: View {
     @State private var sample = ""
     @State private var showingOutput = false
 
-    private var project: J { scope.state["projects"].items.first { $0["id"] == request["project_id"] } ?? .null }
+    private var project: J {
+        if agent.isSetup { return scope.state.setupAgent(for: request)?.project ?? .null }
+        return scope.state.row("projects", request["project_id"].text)
+    }
     private var task: J { scope.state["tasks"].items.first { $0["id"] == request["task_id"] } ?? .null }
     private var session: J { scope.state["active_sessions"].items.first { $0["id"] == request["session_id"] } ?? .null }
     private var agent: AgentSession { scope.agent(session) }
@@ -2389,7 +2600,8 @@ private struct PermissionCard: View {
         """
     }
     private var eligible: Bool {
-        scope.current && request["actionable"].flag && request["state"] == "pending" && request["native_resolution"].isNull
+        if agent.isSetup { return scope.setupDecision(request) }
+        return scope.current && request["actionable"].flag && request["state"] == "pending" && request["native_resolution"].isNull
             && request["delivery_state"] == "not_reserved" && request["revision"].revisionValid
             && request.containsText("id", "project_id", "session_id", "task_id", "attempt_id", "role_generation_id", "native_session_id", "actor", "provider", "tool_name")
             && agent.live && agent.project.id == project.id && request.belongsTo(session)
@@ -2402,7 +2614,8 @@ private struct PermissionCard: View {
             && scope.includes(project: project.id, task: request["task_id"].text)
     }
     private var scopes: [String] {
-        ["session", "project"].filter { key in
+        guard !agent.isSetup else { return [] }
+        return ["session", "project"].filter { key in
             let preview = request["family_preview"][key]
             guard preview["lifetime"].text == key, preview["arguments"] == "all",
                   preview["role"] == request["actor"], preview["provider"] == request["provider"],
@@ -2602,7 +2815,7 @@ private struct PermissionCard: View {
             DisclosureGroup("Allow future commands…", isExpanded: $showingRule) {
                 rulePreview
             }
-        } else if reviewable {
+        } else if reviewable && !agent.isSetup {
             Text("No lasting permission is available for this command.").foregroundColor(.secondary)
             if request.containsText("family_unavailable_reason") {
                 DisclosureGroup("Why a rule is unavailable") {

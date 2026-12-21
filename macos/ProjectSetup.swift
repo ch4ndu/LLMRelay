@@ -293,7 +293,7 @@ struct ProjectSetupProgress: View {
         if run.checkingAccess {
             return "Check what the agent can do on a real task. This separate check can use credits. Your original folder stays unchanged."
         }
-        return "You can leave this page. Checking pauses when a step needs you. Open the terminal if a tool asks you to trust a folder."
+        return "You can leave this page. Checking pauses when a step needs you. Open the terminal to check the tool or test folder."
     }
 
     var body: some View {
@@ -302,9 +302,13 @@ struct ProjectSetupProgress: View {
             if run.choosingChecks && !run.blocked {
                 ProjectSetupTests(model: model, run: run)
             } else {
-                TaskPreparationBanner(model: model, run: run)
-                    .background(Color.secondary.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
-                if !run.singleAgent { roleProgress }
+                TimelineView(.periodic(from: .now, by: 15)) { clock in
+                    VStack(alignment: .leading, spacing: 16) {
+                        TaskPreparationBanner(model: model, run: run, now: clock.date)
+                            .background(Color.secondary.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
+                        if !run.singleAgent { roleProgress(now: clock.date) }
+                    }
+                }
                 if run.blocked {
                     HStack {
                         Button("View providers") { model.navigate(.providers) }
@@ -318,14 +322,18 @@ struct ProjectSetupProgress: View {
         }.onAppear { run.advance(model) }
     }
 
-    private var roleProgress: some View {
+    private func roleProgress(now: Date) -> some View {
+        let active = run.liveSession(model)
+        let request = active.flatMap { model.state.setupRequest(for: $0) }
+        let verifier = run.verifierProgress(model, now: now)
+        let prompt = active.flatMap { preparationPrompt($0, now: now) }
         let access = model.teamAccess(model.project)
         let verified = Set(setupRoles.filter { key in
+            if run.waitingRole == key { return false }
             if run.checkingAccess { return access.saved && !access.missing.contains(key) }
-            if run.waitingSession?["role"].text == key { return false }
             return !setup.receipt(key).isNull && TicketRole(setup.selection(key)["profile"]) == run.projectRoles[key]
         })
-        let current = run.waitingSession?["role"].text
+        let current = run.waitingRole
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text(run.checkingAccess ? "Work access" : "Team connections").font(.headline)
@@ -341,14 +349,33 @@ struct ProjectSetupProgress: View {
                             .help(member.summary)
                     }
                     Spacer()
-                    if key == current {
-                        Text(run.permission == nil ? "Checking" : "Needs you").foregroundColor(.orange)
-                    } else if verified.contains(key) {
-                        Label(run.reusedRoles.contains(key) ? "Reused" : "Verified", systemImage: "checkmark.circle")
-                            .foregroundColor(.green)
-                    } else {
-                        Text("Waiting").foregroundColor(.secondary)
-                    }
+                    Group {
+                        if key == current {
+                            if run.blocked {
+                                Text("Blocked").foregroundColor(.red)
+                            } else if let request {
+                                let pending = request["actionable"].flag
+                                let expired = (request["deadline_at"].timestampDate ?? .distantPast) <= now
+                                Text(pending ? (expired ? "Check session" : "Review permission") : "Check delivery")
+                                    .foregroundColor(.orange)
+                            } else if verifier?.needsReview == true {
+                                Text("Check session").foregroundColor(.orange)
+                            } else if let verifier {
+                                Text(verifier == .closing ? "Saved · Closing" : "Result saved")
+                            } else if active == nil {
+                                Text(run.waitingSession == nil ? "Starting" : "Waiting")
+                            } else if prompt != nil {
+                                Text("Check session").foregroundColor(.orange)
+                            } else {
+                                Text("Running")
+                            }
+                        } else if verified.contains(key) {
+                            Label(run.reusedRoles.contains(key) ? "Reused" : "Verified", systemImage: "checkmark.circle")
+                                .foregroundColor(.green)
+                        } else {
+                            Text("Waiting").foregroundColor(.secondary)
+                        }
+                    }.frame(width: 160, height: 24, alignment: .trailing)
                 }
             }
         }.padding(16).background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))

@@ -2560,6 +2560,7 @@ async fn run_workflow(args: WorkflowArgs) -> Result<()> {
         },
         WorkflowCliCommand::ProbeAdmission { project, admission } => {
             WorkflowCommand::ProbeProfileAdmission {
+                expectation: None,
                 operation_id,
                 project_id: project,
                 admission_id: admission,

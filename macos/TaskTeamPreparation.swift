@@ -152,6 +152,23 @@ func teamPreparationStep(_ scope: PreparationScope) -> PreparationStep {
     return TeamPreparation(scope: scope, setup: setup).next()
 }
 
+extension J {
+    func hasSavedVerifier(_ row: J) -> Bool {
+        guard self["state"] == "probing", row["role"] == "final_verifier", row["provider"] == "agy",
+              row["validation_cell"] == "trip_setup_probe", row["resume_count"] == 0,
+              row.has("id", "attempt_id", "role_generation_id", "transcript_epoch", "native_session_id", "setup_permit_id"),
+              row["setup_operation_id"] == self["setup_operation_id"], row["task_id"] == self["validation_task_id"],
+              row["attempt_id"] == self["probe_attempt_id"], row["has_newer_generation"] == 0 || row["has_newer_generation"] == false,
+              row["latest_invocation_report"]["outcome"] == "capability_observed",
+              row["native_turn"]["accepted_hook_event_id"].isNull, row["native_turn"]["failure"].isNull else { return false }
+        let sessions = self["sessions"].items.filter { $0.id == row.id }
+        let proof = receipt("final_verifier")
+        return sessions.count == 1 && sessions[0].matches(row, "attempt_id", "status", "provider", "role", "generation", "resume_count")
+            && proof["provider"] == "agy" && proof["reused_from_receipt_id"].isNull
+            && proof["generation_id"] == row["role_generation_id"] && proof["capability_key"] == row["capability_key"]
+    }
+}
+
 private struct TeamPreparation {
     let scope: PreparationScope
     let setup: J
@@ -266,6 +283,14 @@ private struct TeamPreparation {
     }
 
     func next() -> PreparationStep {
+        if sessions.contains(where: { session in
+            session["role"] == "final_verifier" && session["provider"] == "agy" &&
+                (session["status"] == "recovery_required" ||
+                    (session["status"] == "exited" && !session["process_group_quiescent"].flag)) &&
+                setup.hasSavedVerifier(scope.state.row("active_sessions", session.id))
+        }) {
+            return recovery("Final Verifier result saved. AgentPane couldn’t confirm that Antigravity stopped.")
+        }
         guard setup["recoveries"].items.isEmpty else { return recovery("An earlier check needs attention.") }
         if let active = sessions.first(where: { !["exited", "launch_failed"].contains($0["status"].text) }) {
             guard ["launch_reserved", "running", "interrupt_requested"].contains(active["status"].text) else {
@@ -275,7 +300,10 @@ private struct TeamPreparation {
             let live = scope.state.row("active_sessions", active.id)
             guard !active.id.isEmpty, live["setup_operation_id"] == setup["setup_operation_id"],
                   live["task_id"] == setup["validation_task_id"], live["attempt_id"] == active["attempt_id"],
-                  live["role"] == active["role"], live["status"] == "running" else { return .wait(status) }
+                  live["role"] == active["role"], live["status"] == active["status"],
+                  live["status"] == "running" || (live["status"] == "interrupt_requested" && setup.hasSavedVerifier(live)) else {
+                return .wait(status, role: active["role"].text)
+            }
             return .session(active.id, status)
         }
         guard let manager = scope.roles["manager"] else { return .blocked("Choose a team for this project.") }
@@ -306,7 +334,7 @@ private struct TeamPreparation {
                 }
                 return check("manager", discovery: true)
             }
-            guard setup["manager_control"]["quiescent"].flag else { return .wait("Waiting for the Manager to finish…") }
+            guard setup["manager_control"]["quiescent"].flag else { return .wait("Waiting for the Manager to finish…", role: "manager") }
             if scope.checks == nil {
                 let suggestions = setup.receipt("manager")["evidence"]["setup_proposal_summary"]["verification"]
                 var seen = Set<String>()

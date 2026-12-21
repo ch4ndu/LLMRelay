@@ -65,6 +65,7 @@ struct PreparationCommand {
     let path: String
     var grant: PreparationGrant?
     var runtimeBatch: RuntimeCheckBatch?
+    var writerControl: WriterControl?
     let validate: ((J) -> Bool)?
 
     init(_ id: String, _ title: String, _ body: J, operation: Bool = false,
@@ -85,7 +86,7 @@ enum PreparationStep {
     case chooseChecks([String])
     case reviewPermission(J)
     case session(String, String)
-    case wait(String)
+    case wait(String, role: String? = nil)
     case blocked(String)
 }
 
@@ -194,11 +195,106 @@ final class TaskPreparation: ObservableObject {
     private var planning: Task<Void, Never>?
     private var reviewedFolder = false
     private var inspectedTeam = false
+    private var retriedWriterRead = false
+    private var blockedProbe: WriterProbeTarget?
     fileprivate private(set) var waitingRevision: J = .null
     var requestID: UUID?
-    @Published private(set) var status = "Checking what this task needs…"
-    @Published private(set) var permission: J?
-    @Published private(set) var waitingSession: J?
+    private struct Progress: Equatable {
+        var text: String
+        var permission: J?
+        var session: J?
+        var role: String?
+    }
+    @Published private var progress = Progress(text: "Checking what this task needs…")
+    var status: String {
+        get { progress.text }
+        set { update(newValue) }
+    }
+    var permission: J? { progress.permission }
+    var waitingSession: J? { progress.session }
+    var waitingRole: String? { progress.role }
+
+    private func update(_ text: String, permission: J? = nil, session: J? = nil, role: String? = nil, runtimeOwner: J? = nil) {
+        let identity = session.map { row -> J in
+            var identity: J = [:]
+            for key in ["id", "task_id", "attempt_id", "provider", "role", "role_generation_id", "transcript_epoch",
+                        "runtime_admission_id", "setup_operation_id"] {
+                identity[key] = row[key]
+            }
+            if let runtimeOwner {
+                identity["runtime_scope_hash"] = runtimeOwner["scope_hash"]
+                identity["runtime_task_id"] = runtimeOwner["task_id"]
+            }
+            return identity
+        }
+        let next = Progress(text: text, permission: permission, session: identity, role: role)
+        if next != progress { progress = next }
+    }
+
+    private func matchedSession(_ model: DesktopModel) -> AgentSession? {
+        guard let prior = waitingSession, !prior.id.isEmpty, current(model) else { return nil }
+        let row = model.state.row("active_sessions", prior.id)
+        let agent = SessionScope(model).agent(row)
+        guard agent.project.id == projectID,
+              row.matches(prior, "task_id", "attempt_id", "role_generation_id", "transcript_epoch", "provider", "role"),
+              row["setup_operation_id"] == prior["setup_operation_id"],
+              row["runtime_admission_id"] == prior["runtime_admission_id"] else { return nil }
+        if agent.isSetup {
+            if let owner = agent.runtimeOwner {
+                let role = row["role"].text
+                let defaults = TicketRole(agent.project["settings"]["roles"][role])
+                guard let chosen = roles[role], chosen == TicketRole(row["launch"]),
+                      owner.fields["task_id"] == (chosen == defaults ? J.null : .string(taskID)),
+                      owner["scope_hash"] == prior["runtime_scope_hash"],
+                      owner["task_id"] == prior["runtime_task_id"] else { return nil }
+            } else if row["runtime_admission_id"].present || !taskID.isEmpty { return nil }
+        }
+        return agent
+    }
+
+    func liveSession(_ model: DesktopModel) -> J? {
+        guard let agent = matchedSession(model), agent.live else { return nil }
+        return agent.session
+    }
+
+    enum VerifierProgress {
+        case saved, closing, review, activity, delayed
+
+        var needsReview: Bool { self == .review || self == .activity || self == .delayed }
+
+        var message: String {
+            switch self {
+            case .saved: return "Final Verifier result saved. Checking whether Antigravity can close safely."
+            case .closing: return "Final Verifier result saved. Antigravity is closing. Waiting for exit confirmation."
+            case .review: return "Final Verifier result saved. Keyboard control changed after the check started. Open the terminal, review the session and exit Antigravity when it’s safe."
+            case .activity: return "Final Verifier result saved. Antigravity recorded more activity. Check the session and exit Antigravity when it’s safe."
+            case .delayed: return "Final Verifier result saved. Antigravity is still open. Check the session for a prompt or connection problem before exiting."
+            }
+        }
+    }
+
+    // An interrupt keeps the result visible but never makes a stopped session interactive.
+    func verifierProgress(_ model: DesktopModel, now: Date = Date()) -> VerifierProgress? {
+        guard waitingRole == "final_verifier", !blocked, !checkingAccess,
+              let agent = matchedSession(model), agent.isSetup, agent.currentOwner else { return nil }
+        let row = agent.session
+        guard agent.setup["recoveries"].items.isEmpty, agent.setup.hasSavedVerifier(row),
+              row["generation_status"] == "running", row["readiness"] == "idle_candidate", row["input_control"].isNull,
+              model.state.setupRequest(for: row) == nil else { return nil }
+        if row["status"] == "interrupt_requested" { return .closing }
+        guard agent.live, row["native_prompt"].isNull || row["native_prompt"]["dismissed"].flag else { return nil }
+        if row["agy_verifier_activity_changed"].flag || row["agy_verifier_activity_changed"] == 1 { return .activity }
+        if row["agy_verifier_keyboard_changed"].flag || row["agy_verifier_keyboard_changed"] == 1 { return .review }
+        return preparationInactive(row, now: now) ? .delayed : .saved
+    }
+
+    func scope(in state: J) -> PreparationScope {
+        PreparationScope(state: state, project: state.row("projects", projectID),
+                         task: projectSetup ? .null : state.row("tasks", taskID), roles: roles, writer: writer,
+                         configurationID: configurationID, profileID: profileID, main: main, replies: replies,
+                         checks: checks, fullAccess: fullAccess, grants: grants, runtimeBatch: runtimeBatch,
+                         projectSetup: projectSetup, replacement: replacement)
+    }
     @Published private(set) var needsReview = false
     @Published private(set) var blocked = false
     @Published var checkText = ""
@@ -406,13 +502,19 @@ final class TaskPreparation: ObservableObject {
         waitingRevision = .null
     }
 
-    func block(_ reason: String) {
+    func queuedCancellation(_ model: DesktopModel, in state: J) -> J? {
+        guard blocked, selected(model), current(model), model.preparation === self,
+              model.pending == nil, model.terminalOwner.isEmpty, state["scoped_writer_probes"] == true,
+              let blockedProbe, WriterProbeTarget(scope(in: state)) == blockedProbe else { return nil }
+        return blockedProbe.cancellation
+    }
+
+    func block(_ reason: String, probe: WriterProbeTarget? = nil) {
+        blockedProbe = probe
         requestID = nil
-        permission = nil
-        waitingSession = nil
         needsReview = false
         blocked = true
-        status = reason
+        update(reason, role: waitingRole)
     }
 
     func cancel() {
@@ -424,8 +526,12 @@ final class TaskPreparation: ObservableObject {
     // against a verified snapshot, even when its revision hasn't advanced.
     func pauseForRefresh() {
         planning?.cancel()
-        permission = nil
-        waitingSession = nil
+        guard !blocked else { return }
+        if singleAgent && replies["writer-prepare"] != nil && requestID == nil {
+            block("The connection changed. Refresh and review the agent test in Project setup before continuing.")
+            return
+        }
+        update("Reconnect and check the current setup step.")
         waitingRevision = .null
         reviewedFolder = false
         inspectedTeam = false
@@ -439,7 +545,7 @@ final class TaskPreparation: ObservableObject {
             return
         }
         guard model.pending == nil, requestID == nil else {
-            block("Check the last request before continuing. It won’t be sent again automatically.")
+            block("Delivery paused. Check the saved request before continuing. Don’t send it again.")
             return
         }
         guard current(model) else {
@@ -452,11 +558,8 @@ final class TaskPreparation: ObservableObject {
         }
         let revision = model.state["revision"]
         guard revision != waitingRevision || (needsReview && selected(model)) else { return }
-        let scope = PreparationScope(state: model.state, project: model.state.row("projects", projectID),
-                                     task: !projectSetup ? model.state.row("tasks", taskID) : .null,
-                                     roles: roles, writer: writer, configurationID: configurationID,
-                                     profileID: profileID, main: main, replies: replies, checks: checks, fullAccess: fullAccess,
-                                     grants: grants, runtimeBatch: runtimeBatch, projectSetup: projectSetup, replacement: replacement)
+        let scope = self.scope(in: model.state)
+        let route = model.preparationRoute
         planning = Task { [weak self, weak model] in
             guard let self, let model else { return }
             var readCancelled = false
@@ -469,11 +572,31 @@ final class TaskPreparation: ObservableObject {
             do {
                 let step = try await self.next(scope, model: model)
                 guard !Task.isCancelled, model.preparation === self, !self.blocked,
-                      self.current(model), model.state["revision"] == revision, !model.busy,
-                      model.confirmation == nil, model.pending == nil else { return }
-                self.permission = nil
-                self.waitingSession = nil
-                self.needsReview = false
+                      self.current(model), !model.busy, model.confirmation == nil, model.pending == nil else { return }
+                if case .send(let command) = step, let control = command.writerControl {
+                    guard route == model.preparationRoute, self.selected(model),
+                          control.matches(self.scope(in: model.state)) else {
+                        self.block("The project, agent or permission changed. Review the test in Project setup.")
+                        return
+                    }
+                } else if case .blocked(let reason) = step, self.singleAgent, self.replies["writer-prepare"] != nil {
+                    let target = WriterProbeTarget(scope)
+                    if model.state["revision"] != revision {
+                        guard route == model.preparationRoute, target != nil,
+                              target == WriterProbeTarget(self.scope(in: model.state)) else {
+                            if !self.retriedWriterRead {
+                                self.retriedWriterRead = true
+                                return
+                            }
+                            self.block("The agent check changed during inspection. Refresh and review it in Project setup.")
+                            return
+                        }
+                    }
+                    self.block(reason, probe: target)
+                    return
+                } else if model.state["revision"] != revision { return }
+                self.retriedWriterRead = false
+                if self.needsReview { self.needsReview = false }
                 switch step {
                 case .ready:
                     if self.replacement != nil {
@@ -487,7 +610,6 @@ final class TaskPreparation: ObservableObject {
                     else { self.block("Couldn’t verify this task. Check the agent settings.") }
                 case .writer: self.block("Refresh the project and check your agent selection.")
                 case .send(let command):
-                    self.status = command.title
                     let requiresApproval = command.grant.map { !self.approved($0) } ?? false
                     let differentProject = self.projectSetup && (self.projectID != model.projectID || model.addProjectRequest != nil)
                     if !self.selected(model), requiresApproval || differentProject {
@@ -498,6 +620,8 @@ final class TaskPreparation: ObservableObject {
                         self.waitingRevision = revision
                         return
                     }
+                    let role = command.body["role"].text
+                    self.update(command.title, role: role.isEmpty ? nil : role)
                     model.submitPreparation(command, for: self)
                 case .chooseChecks(let suggestions):
                     self.waitingRevision = .null
@@ -506,15 +630,15 @@ final class TaskPreparation: ObservableObject {
                     self.status = "Return to setup to choose project tests."
                     self.choosingChecks = true
                 case .reviewPermission(let item):
-                    self.permission = item
-                    self.status = "The agent needs permission to continue."
+                    self.update("The agent needs permission to continue.", permission: item)
                     self.waitingRevision = revision
                 case .session(let id, let text):
-                    self.waitingSession = scope.state.row("active_sessions", id)
-                    self.status = text
+                    let session = scope.state.row("active_sessions", id)
+                    self.update(text, session: session, role: session["role"].text,
+                                runtimeOwner: SessionScope(model).agent(session).runtimeOwner)
                     self.waitingRevision = revision
-                case .wait(let text):
-                    self.status = text
+                case .wait(let text, let role):
+                    self.update(text, role: role)
                     self.waitingRevision = revision
                     if self.checkingFolder && scope.task["lifecycle"] == "ready" &&
                         scope.task["workflow"]["queued_checkout_actor"] == "manager" {
@@ -527,9 +651,17 @@ final class TaskPreparation: ObservableObject {
                 // Navigation can invalidate a read without cancelling this task
                 // or changing the service revision. Replan after releasing the
                 // in-flight read. advance still guards every pending request.
+                if self.singleAgent, self.replies["writer-prepare"] != nil, !Task.isCancelled {
+                    if self.retriedWriterRead {
+                        self.block("The agent inspection was interrupted. Refresh and review the test in Project setup.")
+                        return
+                    }
+                    self.retriedWriterRead = true
+                }
                 readCancelled = true
             } catch {
-                if !Task.isCancelled && model.preparation === self && model.state["revision"] == revision {
+                if !Task.isCancelled && model.preparation === self &&
+                    (model.state["revision"] == revision || (self.singleAgent && self.replies["writer-prepare"] != nil)) {
                     // Planning only reads. A failed delivery is handled by
                     // the request journal and never retried from this path.
                     if case DesktopError.unavailable = error { model.pollInterrupted() }
@@ -583,7 +715,7 @@ final class TaskPreparation: ObservableObject {
         }
         if checkingFolder { return try await nextCheckoutPreparation(scope, model: model) }
         if writer != nil {
-            if projectSetup && (scope.checks != nil || !(scope.execution["configurations"].items.first?["checks"].items ?? []).isEmpty) {
+            if projectSetup && !checkingAccess && (scope.checks != nil || !(scope.execution["configurations"].items.first?["checks"].items ?? []).isEmpty) {
                 checkingAccess = true
             }
             let step = try await nextWriterPreparation(scope, model: model)
@@ -600,7 +732,7 @@ final class TaskPreparation: ObservableObject {
         } else {
             let team = try await nextTeamPreparation(scope, model: model)
             guard case .ready = team else { return team }
-            if projectSetup { checkingAccess = true }
+            if projectSetup && !checkingAccess { checkingAccess = true }
             // An already active team can skip setup entirely. Inspect local CLI
             // eligibility once before asking for task-specific runtime evidence.
             if !inspectedTeam, let issue = try await teamAccessIssue(model) { return .blocked(issue) }
@@ -730,29 +862,39 @@ struct TaskPreparationBanner: View {
     @ObservedObject var model: DesktopModel
     @ObservedObject var run: TaskPreparation
 
-    private var session: J? {
-        guard let previous = run.waitingSession, !previous.id.isEmpty, run.current(model) else { return nil }
-        let row = model.state.row("active_sessions", previous.id)
-        guard row["status"] == "running", row.matches(previous, "task_id", "attempt_id", "role_generation_id", "transcript_epoch"),
-              row["setup_operation_id"] == previous["setup_operation_id"],
-              row["runtime_admission_id"] == previous["runtime_admission_id"] else { return nil }
-        return row
+    private var session: J? { run.liveSession(model) }
+
+    private var permission: J? {
+        guard let item = run.permission, run.current(model),
+              model.state.offers(item["target"], attentionID: item.id), model.state.resolves(item["target"])
+        else { return nil }
+        return item
     }
 
     private func open(_ active: J, revision: J, watch: WatchBinding?) {
-        guard model.preparation === run, session == active, model.state["revision"] == revision else {
+        guard model.preparation === run, session == active, model.state["revision"] == revision,
+              model.terminalOwner.isEmpty, model.preparationWatch(active, projectID: run.projectID) == watch else {
             model.showError(DesktopError.stale.localizedDescription)
             return
         }
-        let task = active["setup_operation_id"].isNull ? active["task_id"].text : ""
+        let task = SessionScope(model).agent(active).ownerTaskID
         model.openOverview(.sessions, revision: revision.text, project: run.projectID, task: task, session: active.id)
         if model.page == .sessions, model.projectID == run.projectID, model.sessionID == active.id,
-           model.target.isNull, model.terminalOwner.isEmpty { model.requestedWatch = watch }
+           model.taskID == task, model.target.isNull, model.terminalOwner.isEmpty,
+           session == active, !model.readOnly {
+            model.sessionTab = 0
+            model.requestedWatch = watch
+        }
     }
 
+    var now: Date?
+
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 15)) { context in
-            banner(now: context.date)
+        if let now { banner(now: now) }
+        else {
+            TimelineView(.periodic(from: .now, by: 15)) { context in
+                banner(now: context.date)
+            }
         }
     }
 
@@ -760,63 +902,108 @@ struct TaskPreparationBanner: View {
         let revision = model.state["revision"]
         let active = session
         let watch = active.flatMap { model.preparationWatch($0, projectID: run.projectID) }
-        let prompt = active.flatMap { preparationPrompt($0, now: now) }
-        return HStack(spacing: 12) {
-            if run.blocked || run.needsReview || run.permission != nil || prompt != nil {
-                Image(systemName: "exclamationmark.triangle").foregroundColor(.orange)
-            } else if !run.choosingChecks {
-                ProgressView().controlSize(.small)
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                Text(verbatim: run.title).font(.headline).lineLimit(1)
-                Text(verbatim: run.status).foregroundColor(run.blocked ? .red : .primary)
-                    .fixedSize(horizontal: false, vertical: true)
-                if let prompt {
-                    Text(verbatim: prompt).foregroundColor(.orange).font(.callout)
+        let request = active.flatMap { model.state.setupRequest(for: $0) }
+        let verifier = run.verifierProgress(model, now: now)
+        let prompt = request == nil && verifier == nil ? active.flatMap { preparationPrompt($0, now: now) } : nil
+        let stale = (run.waitingSession != nil && active == nil) || (run.permission != nil && permission == nil)
+        return VStack(alignment: .leading) {
+            HStack(spacing: 12) {
+                Group {
+                    if run.blocked || run.needsReview || permission != nil || prompt != nil || request != nil || verifier?.needsReview == true {
+                        Image(systemName: "exclamationmark.triangle").foregroundColor(.orange)
+                    } else if !run.choosingChecks {
+                        ProgressView().controlSize(.small)
+                    }
+                }.frame(width: 20, height: 20)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: run.title).font(.headline).lineLimit(1)
+                    Text(verbatim: verifier?.message ?? (stale ? "Checking the latest session status…" : run.status))
+                        .foregroundColor(run.blocked ? .red : .primary)
                         .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            Spacer()
-            if !run.selected(model), run.projectSetup {
-                Button("Return to setup") {
-                    model.openOverview(.projects, revision: model.state["revision"].text, project: run.projectID)
-                    if run.selected(model) { run.advance(model) }
-                }
-            } else if let check = run.replacement, !run.selected(model) {
-                Button("Return to handoff") {
-                    model.openOverview(.sessions, revision: revision.text, project: run.projectID, task: run.taskID)
-                    if model.page == .sessions, model.projectID == run.projectID, model.taskID == run.taskID,
-                       model.terminalOwner.isEmpty, run.current(model) {
-                        model.sessionID = check.sessionID
-                        model.sessionTab = 1
-                        model.refresh()
+                    if let prompt {
+                        Text(verbatim: prompt).foregroundColor(.orange).font(.callout)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-            } else if !run.selected(model), !run.taskID.isEmpty {
-                Button("Return to task") {
-                    model.openOverview(.inbox, revision: model.state["revision"].text,
-                                       project: run.projectID, task: run.taskID)
-                    if run.selected(model) { model.refresh() }
-                }
-            }
-            if let item = run.permission, run.waitingRevision == revision {
-                Button("Review permission") {
-                    guard model.preparation === run, run.current(model), run.permission == item,
-                          model.state["revision"] == revision else {
-                        model.showError(DesktopError.stale.localizedDescription)
-                        return
+                Spacer()
+                returnAction(revision)
+                Group {
+                    if let cancellation = run.queuedCancellation(model, in: model.state) {
+                        Button("Cancel queued check") {
+                            guard model.state["revision"] == revision,
+                                  run.queuedCancellation(model, in: model.state) == cancellation else {
+                                model.showError(DesktopError.stale.localizedDescription)
+                                return
+                            }
+                            var body = cancellation
+                            body["operation_id"] = .string(UUID().uuidString)
+                            model.submit("/api/command", body: body, confirm: "Cancel this queued agent check?",
+                                detail: "Cancel only the unstarted check for \(model.project["display_name"].text). No replacement will start. Review a fresh test in Project setup.") { _ in
+                                if model.preparation === run { run.block("Agent check cancelled. Dismiss this message and review a fresh test in Project setup.") }
+                            }
+                        }.desktopAction(.secondary)
+                    } else if let item = permission {
+                        Button("Review permission") {
+                            guard model.preparation === run, run.current(model), permission == item,
+                                  model.state["revision"] == revision else {
+                                model.showError(DesktopError.stale.localizedDescription)
+                                return
+                            }
+                            model.openAttention(item["target"], id: item.id)
+                        }
+                    } else if let active, request == nil, model.page != .sessions {
+                        let label = watch?.interactive == true ? "Open terminal" : "Watch activity"
+                        Button(prompt != nil || watch == nil || verifier?.needsReview == true ? "Check session" : label) {
+                            open(active, revision: revision, watch: watch)
+                        }
+                    } else {
+                        Color.clear.frame(height: 1)
                     }
-                    model.openAttention(item["target"], id: item.id)
-                }
-            } else if let active {
-                Button(watch == nil ? "Open session" : watch?.interactive == true ? "Open terminal" : "Watch activity") {
-                    open(active, revision: revision, watch: watch)
+                }.frame(width: 152)
+                Button(run.blocked ? "Dismiss" : run.projectSetup ? "Stop setup" : "Stop preparing") {
+                    model.stopPreparation()
+                }.help("Stop the next check. Sessions already running will continue.")
+            }
+            if let request, run.selected(model) {
+                if model.pending != nil {
+                    Text("Delivery paused. Check the saved request before continuing. Don’t send it again.")
+                } else {
+                    PermissionCard(scope: SessionScope(model), request: request, openedSession: nil)
+                        .id([request.id, String(request["revision"].number ?? -1), active?["transcript_epoch"].text ?? ""])
                 }
             }
-            Button(run.blocked ? "Dismiss" : run.projectSetup ? "Stop setup" : "Stop preparing") { model.stopPreparation() }
-                .help("Stop the next check. Sessions already running will continue.")
         }.padding(12).disabled(model.busy || model.confirmation != nil || model.readOnly)
     }
+
+    @ViewBuilder private func returnAction(_ revision: J) -> some View {
+        if !run.selected(model), run.projectSetup {
+            Button("Return to setup") {
+                model.openOverview(.projects, revision: model.state["revision"].text, project: run.projectID)
+                if run.selected(model) { run.advance(model) }
+            }
+        } else if let check = run.replacement, !run.selected(model) {
+            Button("Return to handoff") {
+                model.openOverview(.sessions, revision: revision.text, project: run.projectID, task: run.taskID)
+                if model.page == .sessions, model.projectID == run.projectID, model.taskID == run.taskID,
+                   model.terminalOwner.isEmpty, run.current(model) {
+                    model.sessionID = check.sessionID
+                    model.sessionTab = 1
+                    model.refresh()
+                }
+            }
+        } else if !run.selected(model), !run.taskID.isEmpty {
+            Button("Return to task") {
+                model.openOverview(.inbox, revision: model.state["revision"].text,
+                                   project: run.projectID, task: run.taskID)
+                if run.selected(model) { model.refresh() }
+            }
+        }
+    }
+}
+
+private func preparationInactive(_ session: J, now: Date) -> Bool {
+    guard let updated = session["updated_at"].timestampDate else { return false }
+    return now.timeIntervalSince(updated) >= 120
 }
 
 func preparationPrompt(_ session: J, now: Date = Date()) -> String? {
@@ -827,13 +1014,14 @@ func preparationPrompt(_ session: J, now: Date = Date()) -> String? {
         guard session.promptMatchesCurrentRun else {
             return "This notice belongs to an earlier run. Review the current session."
         }
-        return "\(provider) is waiting for your response. Review the request to continue."
+        return "Check the current \(provider) session for a prompt."
     }
     if session["provider"].oneOf("claude", "agy"), session["readiness"] == "unknown",
        session["native_turn"]["accepted_hook_event_id"].isNull {
+        if session["provider"] == "agy" { return "Open the terminal to check Antigravity tools or the test folder." }
         return "\(provider) may be asking you to trust a folder. Check the terminal and verify the path before answering."
     }
-    if let updated = session["updated_at"].timestampDate, now.timeIntervalSince(updated) >= 120 {
+    if preparationInactive(session, now: now) {
         return "No update from \(provider) for at least two minutes. Check the session for a prompt or a connection problem."
     }
     return nil

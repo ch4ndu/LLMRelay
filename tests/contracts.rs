@@ -69065,6 +69065,14 @@ fn single_agent_main_workspace_recovery_preserves_baseline_and_prepare_hold() {
 }
 
 fn queue_replacement_probe(fixture: &Fixture, setup: &SingleAgentSetup) -> String {
+    bound_replacement_probe(fixture, setup, false).0
+}
+
+fn bound_replacement_probe(
+    fixture: &Fixture,
+    setup: &SingleAgentSetup,
+    changed: bool,
+) -> (String, serde_json::Value) {
     let original: String =
         fixture.scalar("SELECT id FROM profile_admissions WHERE state='activated'");
     let pending = workflow_command(fixture, serde_json::json!({
@@ -69072,11 +69080,217 @@ fn queue_replacement_probe(fixture: &Fixture, setup: &SingleAgentSetup) -> Strin
         "profile_revision_id":setup.profile_revision_id,"execution_config_revision_id":setup.config_id,
         "replace_admission_id":original
     })).unwrap();
+    let state = workflow::state(&fixture.store).unwrap();
+    assert!(state.scoped_writer_probes);
+    let proof = state
+        .capabilities
+        .iter()
+        .find(|row| row["proof"]["admission_id"] == original)
+        .unwrap();
+    let key = proof["writer_installation_key"].as_str().unwrap();
+    assert_eq!(key.len(), 64);
+    let base: String = fixture.scalar("SELECT base_revision FROM projects LIMIT 1");
+    let scope: String =
+        fixture.scalar("SELECT prepared_scope_hash FROM profile_admissions WHERE state='pending'");
+    let expected = serde_json::json!({
+        "profile_revision_id":setup.profile_revision_id,"execution_config_revision_id":setup.config_id,
+        "prepared_scope_hash":scope,"base_revision":base,
+        "writer_installation_key":if changed { "0".repeat(64) } else { key.to_owned() }
+    });
     let queued = workflow_command(fixture, serde_json::json!({
+        "expectation":expected,
         "kind":"probe_profile_admission","operation_id":"queue-replacement","project_id":setup.project_id,
         "admission_id":pending.entity_id
     })).unwrap();
-    queued.detail["probe_task_id"].as_str().unwrap().to_owned()
+    let payload = serde_json::json!({"probe":expected,"admission_id":pending.entity_id,
+        "project_id":setup.project_id,"attempt_id":null});
+    (
+        queued.detail["probe_task_id"].as_str().unwrap().to_owned(),
+        payload,
+    )
+}
+
+#[test]
+fn single_agent_changed_installation_holds_automatic_probe_before_reservation() {
+    let (fixture, repository) = single_agent_fixture("changed-writer-installation");
+    let setup = admitted_single_agent_project(&fixture, &repository);
+    let (task, mut payload) = bound_replacement_probe(&fixture, &setup, true);
+    let app = single_agent_application(&fixture);
+    let plan = scheduler(&fixture, instance_paths(&fixture).artifacts)
+        .claim_next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.task_id, task);
+    let held = tick_until(&fixture, &app, "held");
+    assert!(
+        held["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Cancel this test"),
+        "{held}"
+    );
+    app.coordinator_tick().unwrap();
+    fixture.assert_scalar(
+        &format!(
+            "SELECT count(*) FROM role_generations WHERE attempt_id='{}'",
+            plan.attempt_id
+        ),
+        0_i64,
+    );
+    fixture.assert_scalar(&format!("SELECT count(*) FROM sessions WHERE role_generation_id IN (SELECT id FROM role_generations WHERE attempt_id IN (SELECT id FROM attempts WHERE task_id='{task}'))"), 0_i64);
+    let state = workflow::state(&fixture.store).unwrap();
+    let decision = state
+        .decisions
+        .iter()
+        .find(|d| d.subject.task_id.as_deref() == Some(task.as_str()))
+        .unwrap();
+    assert!(!decision
+        .control_policy
+        .allowed_controls
+        .iter()
+        .any(|control| control == "continue"));
+    payload["attempt_id"] = plan.attempt_id.into();
+    let error = workflow::execute(
+        &fixture.store,
+        &HumanCommand::Control {
+            operation_id: "continue-refused".into(),
+            expected_version: fixture
+                .scalar(&format!("SELECT version FROM tasks WHERE id='{task}'")),
+            task_id: task,
+            action: "continue".into(),
+            payload,
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("Cancel this test"));
+}
+
+#[test]
+fn single_agent_cancel_queued_probe_is_exact_replayable_and_allows_fresh_review() {
+    let (fixture, repository) = single_agent_fixture("cancel-queued-probe");
+    let setup = admitted_single_agent_project(&fixture, &repository);
+    fixture.execute(
+        "UPDATE projects SET queue_paused=1 WHERE id=?1",
+        params![setup.project_id],
+    );
+    let (ordinary, version) = single_agent_task(&fixture, &setup);
+    let ordinary_version = make_ready(&fixture, &ordinary, version).unwrap();
+    let (task, binding) = bound_replacement_probe(&fixture, &setup, true);
+    let cancel = |id: &str, task: &str, version: i64, admission: &str| {
+        workflow::execute(
+            &fixture.store,
+            &HumanCommand::Control {
+                operation_id: id.into(),
+                task_id: task.into(),
+                expected_version: version,
+                action: "cancel".into(),
+                payload: serde_json::json!({"queued_probe":admission}),
+            },
+        )
+    };
+    let admission = binding["admission_id"].as_str().unwrap();
+    let version = fixture.scalar(&format!("SELECT version FROM tasks WHERE id='{task}'"));
+    assert!(cancel("ordinary", &ordinary, ordinary_version, admission).is_err());
+    assert!(cancel("changed", &task, version, "another").is_err());
+    assert!(cancel("stale", &task, version + 1, admission).is_err());
+    let result = cancel("cancel-probe", &task, version, admission).unwrap();
+    assert_eq!(result.state, "queued_probe_cancelled");
+    assert_eq!(result.version, Some(version + 1));
+    assert_eq!(result.detail["admission_id"], admission);
+    fixture.assert_scalar(
+        &format!("SELECT lifecycle FROM tasks WHERE id='{task}'"),
+        "cancelled".to_owned(),
+    );
+    let mut fresh = binding["probe"].clone();
+    fresh["writer_installation_key"] = workflow::state(&fixture.store)
+        .unwrap()
+        .capabilities
+        .iter()
+        .find(|row| row["writer_installation_key"].is_string())
+        .unwrap()["writer_installation_key"]
+        .clone();
+    assert_ne!(
+        fresh["writer_installation_key"],
+        binding["probe"]["writer_installation_key"]
+    );
+    let replacement = workflow_command(&fixture, serde_json::json!({
+        "kind":"probe_profile_admission","operation_id":"fresh-review","project_id":setup.project_id,
+        "admission_id":admission,"expectation":fresh
+    })).unwrap();
+    assert_ne!(replacement.detail["probe_task_id"], task);
+    assert_eq!(
+        cancel("cancel-probe", &task, version, admission)
+            .unwrap()
+            .version,
+        result.version
+    );
+    // Relink while the replacement is still queued, keeping its installation
+    // and admission unchanged. Only the starting commit has moved.
+    let queued = replacement.detail["probe_task_id"].as_str().unwrap();
+    let queued_version = fixture.scalar(&format!("SELECT version FROM tasks WHERE id='{queued}'"));
+    std::fs::write(repository.join("new-base.txt"), "new starting commit").unwrap();
+    commit_all(&repository, "advance the queued check's base");
+    let head = output(&repository, &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+    assert_ne!(fresh["base_revision"], head);
+    workflow::execute(
+        &fixture.store,
+        &HumanCommand::RelinkProject {
+            operation_id: "relink-queued-probe".into(),
+            project_id: setup.project_id.clone(),
+            path: repository,
+            expected_head: Some(head.clone()),
+            expected_version: fixture.scalar("SELECT version FROM projects"),
+        },
+    )
+    .unwrap();
+    let mut payload = binding.clone();
+    payload["probe"] = fresh.clone();
+    let error = workflow::execute(
+        &fixture.store,
+        &HumanCommand::Control {
+            operation_id: "run-old-base".into(),
+            task_id: queued.into(),
+            expected_version: queued_version,
+            action: "run_next".into(),
+            payload,
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("Cancel this test"), "{error}");
+
+    let set_recorded_base = |base: &str| {
+        fixture.execute(
+            "UPDATE audit_events SET detail_json=json_set(detail_json,'$.binding.base_revision',?1)
+             WHERE operation_id='fresh-review' AND event_code='single_agent.probe.queued'",
+            params![base],
+        );
+    };
+    set_recorded_base(&head);
+    assert!(cancel("altered-proof", queued, queued_version, admission).is_err());
+    set_recorded_base(fresh["base_revision"].as_str().unwrap());
+    let cancelled = cancel("cancel-old-base", queued, queued_version, admission).unwrap();
+    assert_eq!(cancelled.state, "queued_probe_cancelled");
+    assert_eq!(cancelled.version, Some(queued_version + 1));
+    fresh["base_revision"] = head.into();
+    let next = workflow_command(&fixture, serde_json::json!({
+        "kind":"probe_profile_admission","operation_id":"review-new-base","project_id":setup.project_id,
+        "admission_id":admission,"expectation":fresh
+    })).unwrap();
+    assert_ne!(next.detail["probe_task_id"], queued);
+    assert_eq!(
+        cancel("cancel-old-base", queued, queued_version, admission)
+            .unwrap()
+            .version,
+        cancelled.version
+    );
+    fixture.assert_scalar(
+        &format!("SELECT version FROM tasks WHERE id='{queued}' AND lifecycle='cancelled'"),
+        queued_version + 1,
+    );
+    fixture.assert_scalar("SELECT queue_paused FROM projects", 1_i64);
+    fixture.assert_scalar("SELECT count(*) FROM tasks WHERE lifecycle='ready'", 2_i64);
 }
 
 #[test]
@@ -69089,11 +69303,11 @@ fn preparing_a_writer_test_leaves_the_project_paused_and_other_tickets_untouched
     );
     let (other, version) = single_agent_task(&fixture, &setup);
     let queued_version = make_ready(&fixture, &other, version).unwrap();
-    let probe = queue_replacement_probe(&fixture, &setup);
+    let (probe, payload) = bound_replacement_probe(&fixture, &setup, false);
     let probe = probe.as_str();
     let before: i64 = fixture.scalar("SELECT COUNT(*) FROM sessions");
     let version: i64 = fixture.scalar(&format!("SELECT version FROM tasks WHERE id='{probe}'"));
-    let prepare = |id: &str| {
+    let submit = |id: &str, payload| {
         workflow::execute(
             &fixture.store,
             &HumanCommand::Control {
@@ -69101,14 +69315,39 @@ fn preparing_a_writer_test_leaves_the_project_paused_and_other_tickets_untouched
                 task_id: probe.into(),
                 expected_version: version,
                 action: "run_next".into(),
-                payload: serde_json::json!({}),
+                payload,
             },
         )
     };
+    let mut changed = payload.clone();
+    changed["probe"]["profile_revision_id"] = "different-profile".into();
+    for (id, input) in [
+        ("missing", serde_json::json!({})),
+        ("changed-selection", changed),
+    ] {
+        let error = submit(id, input).unwrap_err();
+        assert!(error.to_string().contains("Cancel this test"), "{error}");
+    }
+    let mut stale = payload.clone();
+    stale["attempt_id"] = "other".into();
+    assert!(submit("changed-attempt", stale).is_err());
+    let prepare = |id: &str| submit(id, payload.clone());
     let prepared = prepare("prepare-writer-test").unwrap();
-    let plan = claim(&fixture, fixture.root.join("artifacts"));
+    let plan = claim(&fixture, instance_paths(&fixture).artifacts);
     assert_eq!(plan.task_id, probe);
     assert_eq!(plan.state, "ready_held");
+    assert!(workflow::execute(
+        &fixture.store,
+        &HumanCommand::Control {
+            operation_id: "cancel-after-claim".into(),
+            task_id: probe.into(),
+            expected_version: fixture
+                .scalar(&format!("SELECT version FROM tasks WHERE id='{probe}'")),
+            action: "cancel".into(),
+            payload: serde_json::json!({"queued_probe":payload["admission_id"]}),
+        },
+    )
+    .is_err());
     assert_eq!(
         prepare("prepare-writer-test").unwrap().version,
         prepared.version
@@ -69132,6 +69371,33 @@ fn preparing_a_writer_test_leaves_the_project_paused_and_other_tickets_untouched
         "SELECT COUNT(*) FROM tasks WHERE id='{other}' AND version={queued_version} AND lifecycle='ready'
           AND NOT EXISTS(SELECT 1 FROM attempts WHERE task_id='{other}')"
     ), 1_i64);
+    let continue_test = |id: &str, payload| HumanCommand::Control {
+        operation_id: id.into(),
+        task_id: probe.into(),
+        expected_version: fixture.scalar(&format!("SELECT version FROM tasks WHERE id='{probe}'")),
+        action: "continue".into(),
+        payload,
+    };
+    let stale = continue_test("absent-attempt", payload.clone());
+    assert!(workflow::execute(&fixture.store, &stale)
+        .unwrap_err()
+        .to_string()
+        .contains("Cancel this test"));
+    let mut current = payload;
+    current["attempt_id"] = plan.attempt_id.clone().into();
+    let command = continue_test("start-prepared-probe", current);
+    let result = workflow::execute(&fixture.store, &command).unwrap();
+    assert_eq!(result.state, "continued");
+    assert_eq!(
+        workflow::execute(&fixture.store, &command).unwrap().version,
+        result.version
+    );
+    let context = fixture
+        .store
+        .single_agent_launch_context(&plan.attempt_id)
+        .unwrap();
+    start_single_agent_fixture_turn(&fixture, context);
+    fixture.assert_scalar("SELECT COUNT(*) FROM sessions", before + 1);
 }
 
 #[test]

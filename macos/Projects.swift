@@ -363,7 +363,7 @@ struct ProjectsView: View {
                 if !addedID.isEmpty {
                     Text("Project added. Loading \(name.trimmed)…").font(.headline)
                     Text(verbatim: folder?.path ?? path).textSelection(.enabled)
-                    Button("Refresh projects") { model.refresh() }.disabled(model.refreshing)
+                    Button("Refresh projects") { model.refresh() }.disabled(model.busy || model.showingRefresh)
                     Button("Close") { model.finishAddingProject(request, created: true) }
                 } else if !showSheet {
                     Text(model.busy ? "Adding \(name.trimmed)…" : "Review \(name.trimmed)").font(.headline)
@@ -628,7 +628,7 @@ private struct ProjectDetails: View {
             HStack(spacing: 12) {
                 Text(verbatim: project["display_name"].text).font(.title2.bold()).lineLimit(1)
                 Spacer()
-                Button("Refresh") { model.refresh() }.disabled(model.refreshing)
+                Button("Refresh") { model.refresh() }.disabled(model.busy || model.showingRefresh)
                 if model.task["project_id"] == project["id"] {
                     Button("Return to task") {
                         model.openOverview(.inbox, revision: context.state["revision"].text, project: project.id, task: model.taskID)

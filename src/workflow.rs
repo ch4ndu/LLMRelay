@@ -461,6 +461,9 @@ fn prepared_single_agent_continue_allowed(
     let Some(definition) = definition else {
         return Ok(false);
     };
+    if probe_refused(connection, attempt_id)? {
+        return Ok(false);
+    }
     let definition = crate::workflow_resources::single_agent_definition(
         crate::workflow_resources::preset_for_definition(&definition)?,
     )?;
@@ -681,6 +684,10 @@ pub(crate) fn ordinary_control_policy(
         }
         if crate::store::failure_stop_fence(connection, attempt_id)? == Some(false) {
             controls.retain(|control| !matches!(control.as_str(), "continue" | "run_next"));
+        }
+        if phase.as_deref() == Some("agent_execution") && probe_refused(connection, attempt_id)? {
+            controls
+                .retain(|control| !matches!(control.as_str(), "continue" | "run_next" | "retry"));
         }
         if pending_continue(connection, attempt_id, None)? {
             controls.retain(|control| control != "continue");
@@ -3361,7 +3368,75 @@ pub fn execute_with_runtime(
                     bail!("{reason}")
                 }
             }
-            if lifecycle == "ready" {
+            if matches!(action.as_str(), "run_next" | "continue")
+                && (payload.get("probe").is_some()
+                    || single_agent_probe_admission(&transaction, task_id)?.is_some())
+            {
+                let attempt: Option<String> = transaction
+                    .query_row(
+                        "SELECT id FROM attempts WHERE task_id=?1 ORDER BY created_at DESC LIMIT 1",
+                        [task_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let eligible = match attempt.as_deref() {
+                    None => {
+                        action == "run_next"
+                            && lifecycle == "ready"
+                            && attention != "run_next_requested"
+                            && single_agent_selection_problem(&transaction, task_id, true)?
+                                .is_none()
+                    }
+                    Some(id) => {
+                        action == "continue"
+                            && prepared_single_agent_continue_allowed(&transaction, task_id, id)?
+                    }
+                };
+                if !eligible
+                    || !check_probe(
+                        &transaction,
+                        task_id,
+                        attempt.as_deref(),
+                        None,
+                        Some(payload),
+                    )?
+                {
+                    bail!("{PROBE_CHANGED}")
+                }
+            }
+            // A queued-check cancellation must never fall through to cancelling
+            // an attempt that won the claim race.
+            if action == "cancel" && payload.get("queued_probe").is_some() {
+                let admission = single_agent_probe_admission(&transaction, task_id)?
+                    .context("This task is not an agent check")?;
+                if lifecycle != "ready"
+                    || *payload != serde_json::json!({"queued_probe": admission})
+                    || task_access::queue_authorized_in(&transaction, task_id)?.is_some()
+                    || verified_probe_receipt(&transaction, task_id, &admission, None)?.is_none()
+                {
+                    bail!("The queued agent check changed. Review its current status before cancelling.")
+                }
+                let changed = transaction.execute(
+                    "UPDATE tasks SET lifecycle='cancelled',attention='none',version=version+1,updated_at=?1
+                     WHERE id=?2 AND version=?3 AND lifecycle='ready'
+                       AND NOT EXISTS(SELECT 1 FROM claims WHERE task_id=?2)
+                       AND EXISTS(SELECT 1 FROM task_workflow_selections WHERE task_id=?2
+                         AND admission_state='admitted' AND admitted_task_version=?3)",
+                    params![now, task_id, expected_version],
+                )?;
+                if changed != 1 {
+                    bail!("The agent check is no longer queued. Refresh Project setup.")
+                }
+                let mut cancelled = result(
+                    operation_id,
+                    "task",
+                    task_id.clone(),
+                    Some(expected_version + 1),
+                    "queued_probe_cancelled",
+                );
+                cancelled.detail = serde_json::json!({"admission_id": admission});
+                cancelled
+            } else if lifecycle == "ready" {
                 if task_access::queue_authorized_in(&transaction, task_id)?.is_some() {
                     bail!("This task already has its own start authorization. Revoke full access to change it.")
                 }
@@ -3388,6 +3463,9 @@ pub fn execute_with_runtime(
                     .optional()?;
                 let attempt =
                     attempt.ok_or_else(|| anyhow!("task has no attempt for control {action}"))?;
+                if action == "retry" && probe_refused(&transaction, &attempt)? {
+                    bail!("{PROBE_CHANGED}")
+                }
                 if matches!(action.as_str(), "continue" | "run_next") {
                     crate::store::require_failure_stop_continuation_ready(&transaction, &attempt)?;
                 }
@@ -6441,7 +6519,8 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
         .collect::<Vec<_>>();
     let active_sessions = json_rows(
         &connection,
-        r#"
+        &format!(
+            r#"
         SELECT json_object(
             'id',s.id,'role_generation_id',s.role_generation_id,'provider',s.provider,
             'status',s.status,'launch_state',s.launch_state,'launch_error',s.launch_error,
@@ -6507,7 +6586,7 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
                 ORDER BY latest_capability.checked_at DESC,latest_capability.rowid DESC LIMIT 1)
                 AND current_capability.config_hash=s.capability_key
                 AND current_capability.status='supported'
-                AND current_capability.proof_json!='{}'),
+                AND current_capability.proof_json!='{{}}'),
             'cmux_surface',json((
                 SELECT json_object(
                     'id',r.id,'task_workspace_id',r.task_workspace_id,
@@ -6533,6 +6612,9 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
                     ELSE 1
                 END,r.created_at DESC,r.binding_revision DESC LIMIT 1
             )),
+            'agy_verifier_keyboard_changed',CASE WHEN s.provider='agy' AND rg.role='final_verifier'
+                AND s.validation_cell='trip_setup_probe' AND s.resume_count=0 THEN {late_keyboard} ELSE 0 END,
+            'agy_verifier_activity_changed',{activity},
             'input_control',json((
                 SELECT json_object('owner_kind',lease.owner_kind,'expires_at',lease.expires_at)
                 FROM input_leases lease
@@ -6542,6 +6624,7 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
         )
         FROM sessions s JOIN role_generations rg ON rg.id=s.role_generation_id
         JOIN attempts a ON a.id=rg.attempt_id JOIN tasks t ON t.id=a.task_id
+        LEFT JOIN trip_setup_permits sp ON sp.id=s.setup_permit_id
         -- Sessions an open observation names stay reachable beyond the newest 200.
         WHERE s.id IN (SELECT newest.id FROM sessions newest
                          JOIN role_generations newest_generation
@@ -6554,6 +6637,9 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
            OR s.id IN (SELECT value FROM json_each(?1))
         ORDER BY s.created_at DESC,s.id
     "#,
+            late_keyboard = crate::store::AGY_LATE_KEYBOARD_SQL,
+            activity = crate::store::AGY_VERIFIER_ACTIVITY_SQL
+        ),
         &serde_json::to_string(&capacity_sessions)?,
     )?;
     let mut active_sessions = active_sessions;
@@ -7156,6 +7242,7 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
         task_actions,
         attention,
         provider_validation,
+        scoped_writer_probes: true,
         workflow_execution,
     })
 }
@@ -14376,6 +14463,162 @@ pub(crate) fn single_agent_primary_slot(connection: &Connection, attempt: &str) 
     Ok(connection.query_row("SELECT slot_key FROM workflow_run_profiles WHERE attempt_id=?1 ORDER BY slot_key='single_agent' DESC LIMIT 1", [attempt], |row| row.get(0))?)
 }
 
+pub(crate) const PROBE_CHANGED: &str =
+    "The agent installation or test settings changed. Cancel this test and review a fresh test in Project setup.";
+
+fn probe_refused(connection: &Connection, attempt: &str) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM audit_events WHERE entity_kind='attempt' AND entity_id=?1
+         AND event_code='single_agent.attempt.held' AND json_extract(detail_json,'$.probe_refused')=1)",
+        [attempt], |row| row.get(0),
+    )?)
+}
+
+fn probe_binding(
+    connection: &Connection,
+    task: &str,
+    admission: &str,
+) -> Result<Option<serde_json::Value>> {
+    let value: Option<String> = connection.query_row(
+        "SELECT CASE WHEN count(*)=1 AND entity_id=?2 AND json_type(detail_json,'$.binding')='object'
+                THEN json_extract(detail_json,'$.binding') END
+         FROM audit_events WHERE event_code='single_agent.probe.queued' AND entity_kind='profile_admission'
+           AND json_extract(detail_json,'$.probe_task_id')=?1",
+        params![task, admission], |row| row.get(0),
+    )?;
+    value
+        .map(|json| serde_json::from_str(&json))
+        .transpose()
+        .map_err(Into::into)
+}
+
+pub(crate) fn check_probe(
+    connection: &Connection,
+    task: &str,
+    attempt: Option<&str>,
+    installation: Option<&str>,
+    payload: Option<&serde_json::Value>,
+) -> Result<bool> {
+    let Some(admission) = single_agent_probe_admission(connection, task)? else {
+        return Ok(payload.is_none_or(|value| value.get("probe").is_none()));
+    };
+    let Some(receipt) = verified_probe_receipt(connection, task, &admission, attempt)? else {
+        return Ok(false);
+    };
+    let Some(expected) = receipt.expectation else {
+        return Ok(payload.is_none_or(|value| value.get("probe").is_none()));
+    };
+    if expected.base_revision != receipt.current_base
+        || installation.is_some_and(|value| value != expected.writer_installation_key)
+    {
+        return Ok(false);
+    }
+    if let Some(value) = payload {
+        let exact = serde_json::json!({"probe": expected, "project_id": receipt.project,
+            "admission_id": admission, "attempt_id": attempt});
+        return Ok(*value == exact);
+    }
+    Ok(true)
+}
+
+struct ProbeReceipt {
+    project: String,
+    current_base: String,
+    expectation: Option<crate::domain::ProbeExpectation>,
+}
+
+// Relinking can change the execution base without changing which queued check
+// the user can cancel. Authenticate its original base against the command hash.
+fn verified_probe_receipt(
+    connection: &Connection,
+    task: &str,
+    admission: &str,
+    attempt: Option<&str>,
+) -> Result<Option<ProbeReceipt>> {
+    let row = connection.query_row(
+        "SELECT pa.project_id,pa.profile_revision_id,pa.execution_config_revision_id,
+                pa.prepared_scope_hash,p.base_revision,e.operation_id,r.request_hash
+         FROM profile_admissions pa JOIN projects p ON p.id=pa.project_id
+         JOIN tasks t ON t.id=pa.probe_task_id AND t.project_id=p.id
+         JOIN task_workflow_selections s ON s.task_id=t.id AND s.family='single_agent'
+           AND s.profile_revision_id=pa.profile_revision_id
+           AND s.execution_config_revision_id=pa.execution_config_revision_id
+           AND s.selection_revision=1 AND s.workspace_mode='isolated_worktree'
+           AND s.preset='single_agent' AND s.reviewer_profile_revision_id IS NULL
+           AND s.check_ids_json='[]' AND s.allow_parallel=0
+         JOIN audit_events e ON e.entity_id=pa.id AND e.entity_kind='profile_admission'
+           AND e.event_code='single_agent.probe.queued' AND json_extract(e.detail_json,'$.probe_task_id')=t.id
+         JOIN operation_receipts r ON r.operation_id=e.operation_id AND r.actor_key='human_control'
+           AND r.operation_kind=?3 AND json_extract(r.result_json,'$.entity_id')=pa.id
+           AND json_extract(r.result_json,'$.detail.probe_task_id')=t.id
+         WHERE pa.id=?1 AND t.id=?2 AND pa.state='pending' AND t.archived_at IS NULL
+           AND (SELECT count(*) FROM profile_admissions WHERE probe_task_id=t.id)=1
+           AND (SELECT count(*) FROM audit_events WHERE event_code='single_agent.probe.queued'
+                AND json_extract(detail_json,'$.probe_task_id')=t.id)=1
+           AND ((?4 IS NULL AND NOT EXISTS(SELECT 1 FROM attempts WHERE task_id=t.id))
+             OR EXISTS(SELECT 1 FROM attempts a JOIN workflow_run_profiles rp ON rp.attempt_id=a.id
+                JOIN workflow_run_bindings b ON b.attempt_id=a.id
+                WHERE a.id=?4 AND a.task_id=t.id AND a.base_revision=p.base_revision
+                  AND a.id=(SELECT id FROM attempts WHERE task_id=t.id ORDER BY created_at DESC LIMIT 1)
+                  AND b.family=s.family AND b.definition_id=s.definition_id
+                  AND rp.policy_hash=pa.policy_hash AND rp.slot_key='single_agent'
+                  AND rp.admission_id=pa.id AND rp.profile_revision_id=s.profile_revision_id
+                  AND b.selection_hash=s.selection_hash AND b.execution_config_revision_id=s.execution_config_revision_id))",
+        params![admission, task, WORKFLOW_COMMAND_RECEIPT, attempt],
+        |row| Ok((
+            row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?,
+            row.get::<_, String>(6)?,
+        )),
+    ).optional()?;
+    let Some((project, profile, config, scope, base, operation_id, hash)) = row else {
+        return Ok(None);
+    };
+    let binding = probe_binding(connection, task, admission)?;
+    let expectation = if let Some(binding) = binding {
+        let (Some(key), Some(recorded_base)) = (
+            binding["writer_installation_key"].as_str(),
+            binding["base_revision"].as_str(),
+        ) else {
+            return Ok(None);
+        };
+        if recorded_base.is_empty()
+            || binding["prepared_scope_hash"] != scope
+            || admission_scope_hash(
+                connection,
+                &project,
+                &profile,
+                &writer_profile_revision(connection, &project, &profile)?,
+                &config,
+                &execution_configuration_hash(connection, &project, &config)?,
+            )? != scope
+        {
+            return Ok(None);
+        }
+        Some(crate::domain::ProbeExpectation {
+            profile_revision_id: profile,
+            execution_config_revision_id: config,
+            prepared_scope_hash: scope,
+            base_revision: recorded_base.to_owned(),
+            writer_installation_key: key.to_owned(),
+        })
+    } else {
+        // Legacy only if the original command hash also omitted the expectation.
+        None
+    };
+    let command = crate::domain::WorkflowCommand::ProbeProfileAdmission {
+        operation_id,
+        project_id: project.clone(),
+        admission_id: admission.to_owned(),
+        expectation: expectation.clone(),
+    };
+    Ok((hash == json_hash(&command)?).then_some(ProbeReceipt {
+        project,
+        current_base: base,
+        expectation,
+    }))
+}
+
 struct ProbeInputs {
     profile_revision_id: String,
     config_id: String,
@@ -14461,6 +14704,7 @@ fn start_single_agent_probe(
     operation_id: &str,
     project_id: &str,
     admission_id: &str,
+    expectation: Option<&crate::domain::ProbeExpectation>,
     now: &str,
 ) -> Result<OperationResult> {
     let ProbeInputs {
@@ -14483,6 +14727,30 @@ fn start_single_agent_probe(
         false,
         now,
     )?;
+    let mut detail = serde_json::json!({"probe_task_id": task_id});
+    if let Some(expected) = expectation {
+        let valid: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM profile_admissions pa JOIN projects p ON p.id=pa.project_id
+             WHERE pa.id=?1 AND pa.prepared_scope_hash=?2 AND p.base_revision=?3)",
+            params![admission_id, expected.prepared_scope_hash, expected.base_revision],
+            |row| row.get(0),
+        )?;
+        let key = &expected.writer_installation_key;
+        if !valid
+            || expected.profile_revision_id != profile_revision_id
+            || expected.execution_config_revision_id != config_id
+            || expected.base_revision.is_empty()
+            || key.len() != 64
+            || !key.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            bail!("The project or agent changed. Review the test again in Project setup.")
+        }
+        detail["binding"] = serde_json::json!({
+            "prepared_scope_hash": expected.prepared_scope_hash,
+            "base_revision": expected.base_revision,
+            "writer_installation_key": key
+        });
+    }
     let value = single_agent_probe_value(admission_id, &task_id)?;
     let criteria = vec![format!(
         "The file {SINGLE_AGENT_PROBE_FILE} at the worktree root contains exactly {value}"
@@ -14532,7 +14800,7 @@ fn start_single_agent_probe(
             uuid::Uuid::new_v4().to_string(),
             operation_id,
             admission_id,
-            serde_json::json!({"probe_task_id": task_id}).to_string(),
+            detail.to_string(),
             now
         ],
     )?;
@@ -15087,6 +15355,8 @@ pub(crate) fn task_workflow_projection(
                 ),
                 ("done", _, _) => (SingleAgentStage::Accepted, "You accepted this result. Integration into the repository is recorded separately.".to_owned()),
                 (_, _, Some("changes_requested")) => (SingleAgentStage::ChangesRequested, "You requested changes; a linked new run continues the work.".to_owned()),
+                ("needs_input", _, _) if probe_refused(connection, &attempt_id)? =>
+                    (SingleAgentStage::Blocked, PROBE_CHANGED.to_owned()),
                 ("needs_input", _, _) if probe_admission_id.is_some()
                     && held_reason.as_deref().is_some_and(|reason| reason.starts_with("The probe did not prove the profile:")) => (
                     SingleAgentStage::Blocked,
@@ -15646,7 +15916,7 @@ fn workflow_execution_projection(
         let mut admissions = {
             let mut statement = connection.prepare(
                 "SELECT id,profile_revision_id,execution_config_revision_id,state,state_reason,activated_at,updated_at,
-                        probe_task_id
+                        probe_task_id,prepared_scope_hash
                  FROM profile_admissions WHERE project_id=?1 AND (state='activated'
                    OR id IN (SELECT id FROM profile_admissions WHERE project_id=?1
                        ORDER BY updated_at DESC,state='activated' DESC,rowid DESC LIMIT 50))
@@ -15661,6 +15931,8 @@ fn workflow_execution_projection(
                         state: row.get(3)?,
                         state_reason: row.get(4)?,
                         probe_task_id: row.get(7)?,
+                        prepared_scope_hash: row.get(8)?,
+                        probe_binding: None,
                         probe_available: false,
                         probe_unavailable_reason: None,
                         activated_at: row.get(5)?,
@@ -15673,6 +15945,7 @@ fn workflow_execution_projection(
         for admission in &mut admissions {
             if admission.state == "pending" {
                 if let Some(task_id) = &admission.probe_task_id {
+                    admission.probe_binding = probe_binding(connection, task_id, &admission.id)?;
                     let lifecycle: String = connection.query_row(
                         "SELECT lifecycle FROM tasks WHERE id=?1",
                         params![task_id],
@@ -16170,6 +16443,7 @@ pub fn execute_workflow_command(
             prepared
         }
         WorkflowCommand::ProbeProfileAdmission {
+            expectation,
             project_id,
             admission_id,
             ..
@@ -16179,6 +16453,7 @@ pub fn execute_workflow_command(
             operation_id,
             project_id,
             admission_id,
+            expectation.as_ref(),
             &now,
         )?,
         WorkflowCommand::ActivateProfileAdmission {

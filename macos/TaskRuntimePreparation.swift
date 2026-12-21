@@ -382,7 +382,7 @@ private func runtimeAction(_ role: TaskRuntimeRole, setup: J, scope: Preparation
             let status = "Checking \(role.name) access…"
             let live = scope.state.row("active_sessions", session.id)
             guard live["runtime_admission_id"] == group["id"], live["attempt_id"] == probe["attempt_id"],
-                  live["role"] == probe["role"], live["status"] == "running" else { return .wait(status) }
+                  live["role"] == probe["role"], live["status"] == "running" else { return .wait(status, role: probe["role"].text) }
             return .session(session.id, status)
         }
         guard session["status"] == "exited" else { return stopped }

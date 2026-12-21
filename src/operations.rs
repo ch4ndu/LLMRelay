@@ -7836,7 +7836,27 @@ impl Application {
                 checkout_scope: checkout_scope.as_ref(),
             },
             selected.as_ref(),
-        )?;
+        )
+        .map_err(|error| {
+            if context.core_capability_key.is_none()
+                && error.is::<providers::ProviderFilesChanged>()
+            {
+                error.context(crate::store::ProbeRefused)
+            } else {
+                error
+            }
+        })?;
+        if context.core_capability_key.is_none() && !self.store.compatibility_bundles.is_synthetic()
+        {
+            providers::require_unchanged_artifact(
+                &self.store.compatibility_bundles,
+                prepared.identity.provider,
+                &prepared.identity.executable_version,
+                &prepared.identity.executable,
+                "writer",
+            )
+            .context(crate::store::ProbeRefused)?;
+        }
         prepared.record["prompt_hash"] = serde_json::json!(json_hash(&prompt)?);
         let origin = std::time::Instant::now();
         let mut clocks = self

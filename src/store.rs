@@ -14793,6 +14793,45 @@ pub struct SingleAgentLaunchContext {
     pub resume: Option<crate::workflow::SingleAgentResumeTarget>,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{}", crate::workflow::PROBE_CHANGED)]
+pub(crate) struct ProbeRefused;
+
+fn verify_probe_launch(
+    transaction: &Transaction<'_>,
+    context: &SingleAgentLaunchContext,
+    launch: &crate::providers::SingleAgentLaunch,
+) -> Result<()> {
+    let Some(admission) =
+        crate::workflow::single_agent_probe_admission(transaction, &context.task_id)?
+    else {
+        if context.core_capability_key.is_none() {
+            return Err(ProbeRefused.into());
+        }
+        return Ok(());
+    };
+    let native = &launch.identity;
+    let key = writer_installation_key(
+        native.provider,
+        &native.executable_version,
+        &native.executable,
+        &native.policy_binding_hash,
+    )
+    .ok_or(ProbeRefused)?;
+    if admission != context.admission_id
+        || !crate::workflow::check_probe(
+            transaction,
+            &context.task_id,
+            Some(&context.attempt_id),
+            Some(&key),
+            None,
+        )?
+    {
+        return Err(ProbeRefused.into());
+    }
+    Ok(())
+}
+
 impl SingleAgentLaunchContext {
     pub(crate) fn core_capability_key_for(
         &self,
@@ -15882,6 +15921,7 @@ impl Store {
         let now = Utc::now().to_rfc3339();
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_probe_launch(&transaction, context, launch)?;
         if existing_schedule_reservation_in(&transaction, context, launch, true)? {
             return Ok(());
         }
@@ -16126,6 +16166,7 @@ impl Store {
         let now = Utc::now().to_rfc3339();
         let mut connection = self.lock()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_probe_launch(&transaction, context, launch)?;
         if existing_schedule_reservation_in(&transaction, context, launch, false)? {
             return Ok(());
         }
@@ -20092,15 +20133,10 @@ pub(crate) fn eligible_resolved_implementer_turn(
     )
 }
 
-pub(crate) fn eligible_completed_probe_report(
+pub(crate) fn eligible_completed_probe_reports(
     connection: &rusqlite::Connection,
-    session_id: Option<&str>,
-) -> Result<Option<StoppedTurnReceipt>> {
-    eligible_stopped_turn(
-        connection,
-        session_id,
-        StoppedTurnPurpose::CompletedProbeReport,
-    )
+) -> Result<Vec<StoppedTurnReceipt>> {
+    eligible_stopped_turns(connection, None, StoppedTurnPurpose::CompletedProbeReport)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -20110,13 +20146,110 @@ enum StoppedTurnPurpose {
     CompletedProbeReport,
 }
 
+// The fresh verifier never resumes. Only its own consumed profile permit and
+// original success proof can close it, even when other roles reuse receipts.
+const AGY_FINAL_PROBE_BINDING_SQL: &str = "rg.provider='agy' AND s.launch_state='started'
+    AND s.process_identity_json IS NOT NULL AND s.interrupt_requested_at IS NULL AND s.transcript_epoch!=''
+    AND s.validation_cell='trip_setup_probe' AND sp.state='consumed'
+    AND sp.approved_action='nonce_only_profile_invocation' AND sp.nonce!=''
+    AND sp.settings_revision=rg.config_revision AND rs.revision=rg.config_revision
+    AND a.phase='planning' AND a.status='held' AND t.lifecycle='validation'
+    AND t.attention='paused' AND t.archived_at IS NULL AND t.project_id=sp.fixture_project_id
+    AND NOT EXISTS(SELECT 1 FROM resume_invocations resumed WHERE resumed.session_id=s.id)
+    AND NOT EXISTS(SELECT 1 FROM sessions other WHERE other.role_generation_id=rg.id AND other.id!=s.id)
+    AND NOT EXISTS(SELECT 1 FROM role_credentials other
+      WHERE other.role_generation_id=rg.id AND other.id!=rc.id AND other.revoked_at IS NULL)
+    AND EXISTS(SELECT 1 FROM trip_setup_operations so
+      JOIN trip_project_state current ON current.project_id=so.project_id AND current.setup_operation_id=so.id
+      JOIN trip_setup_profile_selections selected ON selected.setup_operation_id=so.id AND selected.role=rg.role
+      JOIN trip_preflight_receipts proof ON proof.setup_operation_id=so.id AND proof.project_id=so.project_id
+      JOIN workspaces w ON w.attempt_id=so.probe_attempt_id
+      JOIN projects fixture ON fixture.id=so.fixture_project_id
+      WHERE so.id=sp.setup_operation_id AND so.id=a.setup_operation_id AND so.state='probing'
+        AND so.probe_attempt_id=a.id AND so.validation_task_id=t.id AND so.fixture_project_id=t.project_id
+        AND fixture.internal_purpose='trip_setup_fixture' AND fixture.repository_identity=sp.fixture_repository_identity
+        AND w.state='ready' AND w.repository_identity=sp.fixture_repository_identity
+        AND selected.selection_state='selected' AND selected.profile_hash=sp.profile_hash
+        AND proof.profile_id=json_extract(so.proposal_json,'$.roles.final_verifier.profile')
+        AND proof.profile_hash=sp.profile_hash AND proof.provider=s.provider AND proof.role=rg.role
+        AND proof.generation_id=rg.id AND proof.result='success' AND proof.session_mode='fresh'
+        AND proof.created_at=sp.consumed_at
+        AND proof.authority='read-only' AND proof.capability_key=s.capability_key AND s.capability_key!=''
+        AND proof.capability_identity_json=s.capability_identity_json
+        AND json_extract(proof.evidence_json,'$.nonce')=sp.nonce)";
+
+// A later lease can leave terminal input even after handback. Shared by
+// stop reservation and the session snapshot, with s bound to the launch.
+pub(crate) const AGY_LATE_KEYBOARD_SQL: &str = "EXISTS(
+    SELECT 1 FROM input_leases lease JOIN hook_events submitted ON submitted.session_id=lease.session_id
+    WHERE lease.session_id=s.id AND submitted.role_generation_id=s.role_generation_id
+      AND submitted.provider='agy' AND submitted.native_session_id=s.native_session_id
+      AND submitted.rowid>s.initial_hook_event_boundary_rowid AND submitted.event_name='PreInvocation'
+      AND json_extract(submitted.payload_json,'$.task_release')=1
+      AND json_extract(submitted.payload_json,'$.epoch')=s.transcript_epoch
+      AND (lease.revoked_at IS NULL OR julianday(lease.updated_at) IS NULL
+        OR lease.updated_at>=submitted.received_at))";
+
+// A later Stop cannot undo a tool request after proof or a new user turn.
+// Both selection and the session snapshot bind s and its consumed permit sp.
+pub(crate) const AGY_VERIFIER_ACTIVITY_SQL: &str = "CASE WHEN s.provider='agy' AND rg.role='final_verifier'
+    AND s.validation_cell='trip_setup_probe' AND s.resume_count=0
+    AND sp.purpose='profile_probe' AND sp.state='consumed' THEN EXISTS(
+    SELECT 1 FROM hook_events h WHERE h.session_id=s.id
+      AND h.rowid>s.initial_hook_event_boundary_rowid AND (
+        (h.event_name='PreToolUse' AND (julianday(h.received_at) IS NULL OR h.received_at>=sp.consumed_at))
+        OR (h.event_name='PreInvocation'
+          AND NOT (json_extract(h.payload_json,'$.task_release') IS 0
+            AND json_type(h.payload_json,'$.invocationNum') IS 'integer'
+            AND json_extract(h.payload_json,'$.invocationNum')>0)
+          AND h.rowid>(SELECT MIN(initial.rowid) FROM hook_events initial
+            WHERE initial.session_id=s.id AND initial.rowid>s.initial_hook_event_boundary_rowid
+              AND initial.event_name='PreInvocation')))) ELSE 0 END";
+
+const AGY_FINAL_PROBE_TURN_SQL: &str = "bounded_turn.later_hooks=0
+    AND julianday(bounded_turn.proof_at) BETWEEN julianday(bounded_turn.submit_at) AND julianday(bounded_turn.stop_at)
+    AND EXISTS(SELECT 1 FROM hook_events submitted
+      WHERE submitted.rowid=bounded_turn.submit_rowid AND submitted.event_name='PreInvocation'
+        AND json_extract(submitted.payload_json,'$.invocationNum')=0
+        AND json_extract(submitted.payload_json,'$.released_input_hash')!='')
+    AND EXISTS(SELECT 1 FROM hook_events stop WHERE stop.rowid=bounded_turn.stop_rowid
+      AND json_extract(stop.payload_json,'$.fullyIdle')=1
+      AND json_extract(stop.payload_json,'$.terminationReason') IS NOT 'ERROR')
+    AND 1=(SELECT COUNT(*) FROM hook_events start WHERE start.session_id=bounded_turn.session_id
+      AND start.event_name='SessionStart' AND start.rowid>bounded_turn.boundary
+      AND start.rowid<bounded_turn.submit_rowid)
+    AND NOT EXISTS(SELECT 1 FROM hook_events h WHERE h.session_id=bounded_turn.session_id
+      AND h.rowid>bounded_turn.boundary AND (
+        h.role_generation_id IS NOT bounded_turn.generation_id OR h.provider IS NOT 'agy'
+        OR h.native_session_id IS NOT bounded_turn.native_session_id
+        OR h.provenance_state IS NOT 'managed_process_group_untrusted_payload'
+        OR json_extract(h.payload_json,'$.epoch') IS NOT bounded_turn.transcript_epoch
+        OR json_extract(h.payload_json,'$.conversationId') IS NOT bounded_turn.native_session_id
+        OR json_extract(h.payload_json,'$.matched') IS NOT 1
+        OR (h.rowid>=bounded_turn.submit_rowid AND json_extract(h.payload_json,'$.active_turn') IS NOT 1)
+        OR (h.rowid<bounded_turn.submit_rowid AND h.event_name!='SessionStart')
+        OR (h.rowid>bounded_turn.submit_rowid AND h.rowid<bounded_turn.stop_rowid
+          AND h.event_name NOT IN ('PreToolUse','PostToolUse','PostInvocation','PreInvocation'))))
+    AND NOT EXISTS(SELECT 1 FROM role_result_supersessions retired WHERE retired.role_result_id=accepted_result_id)
+    AND EXISTS(SELECT 1 FROM role_results report WHERE report.id=accepted_result_id
+      AND json_extract(report.metadata_json,'$.validation_observation.nonce')=bounded_turn.probe_nonce)";
+
 fn eligible_stopped_turn(
     connection: &rusqlite::Connection,
     session_id: Option<&str>,
     purpose: StoppedTurnPurpose,
 ) -> Result<Option<StoppedTurnReceipt>> {
-    connection
-        .query_row(
+    Ok(eligible_stopped_turns(connection, session_id, purpose)?
+        .into_iter()
+        .next())
+}
+
+fn eligible_stopped_turns(
+    connection: &rusqlite::Connection,
+    session_id: Option<&str>,
+    purpose: StoppedTurnPurpose,
+) -> Result<Vec<StoppedTurnReceipt>> {
+    let mut statement = connection.prepare(
             &format!("WITH current_session AS (
                SELECT s.id AS session_id,rg.id AS generation_id,rc.id AS credential_id,
                       s.transcript_epoch,s.native_session_id,s.provider,rg.role,s.resume_count,a.id AS attempt_id,COALESCE(t.version,0) AS task_version,
@@ -20137,7 +20270,9 @@ fn eligible_stopped_turn(
                       COALESCE((SELECT ri.hook_event_boundary_rowid FROM resume_invocations ri
                         WHERE ri.session_id=s.id AND ri.transcript_epoch=s.transcript_epoch
                         ORDER BY ri.resume_ordinal DESC LIMIT 1),s.initial_hook_event_boundary_rowid,0) AS boundary,
-                      s.readiness_state
+                      s.readiness_state,sp.nonce AS probe_nonce,sp.consumed_at AS proof_at,
+                      (?3 AND s.provider='agy' AND sp.purpose='profile_probe'
+                        AND rg.role='final_verifier' AND s.resume_count=0) AS agy_final
                FROM sessions s
                JOIN role_generations rg ON rg.id=s.role_generation_id
                JOIN attempts a ON a.id=rg.attempt_id
@@ -20147,9 +20282,11 @@ fn eligible_stopped_turn(
                JOIN role_credentials rc ON rc.role_generation_id=rg.id AND rc.revoked_at IS NULL
                LEFT JOIN trip_setup_permits sp ON sp.id=s.setup_permit_id
                WHERE (?1 IS NULL OR s.id=?1)
-                 AND (s.provider='codex' OR (?3 AND (s.provider='claude' OR (s.provider='agy' AND sp.purpose='runtime_probe'))))
+                 AND (s.provider='codex' OR (?3 AND (s.provider='claude' OR (s.provider='agy' AND sp.purpose='runtime_probe')))
+                   OR (agy_final AND {AGY_FINAL_PROBE_BINDING_SQL} AND NOT {AGY_LATE_KEYBOARD_SQL}
+                     AND NOT {AGY_VERIFIER_ACTIVITY_SQL}))
                  AND rg.status='running' AND s.status='running'
-                 AND (rg.role!='final_verifier' OR (?3 AND (s.provider='claude' OR sp.purpose='runtime_probe') AND s.resume_count=0))
+                 AND (rg.role!='final_verifier' OR agy_final OR (?3 AND (s.provider='claude' OR sp.purpose='runtime_probe') AND s.resume_count=0))
                  AND s.native_session_id IS NOT NULL AND s.native_session_id!=''
                  AND s.id=(SELECT latest.id FROM sessions latest
                    WHERE latest.role_generation_id=rg.id
@@ -20157,7 +20294,7 @@ fn eligible_stopped_turn(
                  AND ((s.setup_permit_id IS NOT NULL
                        AND ((s.resume_count=0 AND sp.state='issued'
                              AND s.readiness_state='busy_unresolved_hook_work')
-                         OR ((s.resume_count=1 OR (?3 AND (s.provider='claude' OR sp.purpose='runtime_probe') AND rg.role='final_verifier' AND s.resume_count=0))
+                         OR ((s.resume_count=1 OR agy_final OR (?3 AND (s.provider='claude' OR sp.purpose='runtime_probe') AND rg.role='final_verifier' AND s.resume_count=0))
                              AND sp.state='consumed'
                              AND (s.readiness_state IN ('busy_unresolved_hook_work','busy')
                                OR (?3 AND s.readiness_state='idle_candidate'))))
@@ -20199,7 +20336,7 @@ fn eligible_stopped_turn(
                       (SELECT MAX(submit.rowid) FROM hook_events submit
                        WHERE submit.session_id=latest_stop.session_id
                          AND submit.role_generation_id=latest_stop.generation_id
-                         AND (submit.event_name='UserPromptSubmit' OR (latest_stop.provider='agy'
+                         AND ((submit.event_name='UserPromptSubmit' AND NOT latest_stop.agy_final) OR (latest_stop.provider='agy'
                            AND submit.event_name='PreInvocation' AND submit.provider='agy'
                            AND json_extract(submit.payload_json,'$.task_release')=1
                            AND json_extract(submit.payload_json,'$.epoch')=latest_stop.transcript_epoch))
@@ -20293,6 +20430,7 @@ fn eligible_stopped_turn(
                      ORDER BY rejection.rowid DESC LIMIT 1) AS rejected_runtime_report_id
              FROM bounded_turn
              WHERE bounded_turn.submit_rowid IS NOT NULL AND {hold_absent}
+               AND (NOT bounded_turn.agy_final OR ({AGY_FINAL_PROBE_TURN_SQL}))
                AND bounded_turn.later_hooks=bounded_turn.late_terminal_hooks+bounded_turn.late_setup_terminal_hooks
                -- Each late completion closes a different unmatched tool.
                AND bounded_turn.late_terminal_hooks=bounded_turn.late_terminal_tools
@@ -20314,7 +20452,7 @@ fn eligible_stopped_turn(
                  AND bounded_turn.readiness_state='idle_candidate'))
                AND (bounded_turn.scope NOT IN ('setup_report','runtime_report') OR (
                  ((bounded_turn.resume_count=1 AND bounded_turn.resume_invocation_id IS NOT NULL AND bounded_turn.resume_state='running')
-                   OR ((bounded_turn.provider='claude' OR bounded_turn.scope='runtime_report') AND bounded_turn.role='final_verifier'
+                   OR ((bounded_turn.provider='claude' OR bounded_turn.scope='runtime_report' OR bounded_turn.agy_final) AND bounded_turn.role='final_verifier'
                      AND bounded_turn.resume_count=0 AND bounded_turn.resume_invocation_id IS NULL))
                  AND (rejected_runtime_report_id IS NOT NULL OR EXISTS(SELECT 1 FROM role_results result WHERE result.id=accepted_result_id
                    AND result.outcome='capability_observed'
@@ -20407,34 +20545,39 @@ fn eligible_stopped_turn(
                  AND NOT EXISTS(SELECT 1 FROM check_runs check_run
                    WHERE check_run.attempt_id=bounded_turn.attempt_id
                      AND check_run.status IN ('launch_reserved','running','recovery_required','launch_ambiguous')))
-             ORDER BY bounded_turn.stop_rowid LIMIT 1",
+             ORDER BY bounded_turn.stop_rowid LIMIT CASE WHEN ?3 AND ?1 IS NULL THEN -1 ELSE 1 END",
                 hold_absent = crate::coordinator::coordinator_hold_absent("bounded_turn.attempt_id"),
             ),
-            params![session_id, purpose == StoppedTurnPurpose::ResolvedImplementer, purpose == StoppedTurnPurpose::CompletedProbeReport],
-            |row| {
-                Ok(StoppedTurnReceipt {
-                    session_id: row.get(0)?,
-                    generation_id: row.get(1)?,
-                    credential_id: row.get(2)?,
-                    transcript_epoch: row.get(3)?,
-                    resume_invocation_id: row.get(4)?,
-                    invocation_boundary_rowid: row.get(5)?,
-                    native_session_id: row.get(6)?,
-                    stop_rowid: row.get(7)?,
-                    scope: row.get(8)?,
-                    attempt_id: row.get(9)?,
-                    task_version: row.get(10)?,
-                    late_terminal_hooks: row.get(11)?,
-                    accepted_result_id: row.get(12)?,
-                    rejected_runtime_report_id: row.get(16)?,
-                    phase: row.get(13)?,
-                    plan_hash: row.get(14)?,
-                    candidate_hash: row.get(15)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(Into::into)
+        )?;
+    let rows = statement.query_map(
+        params![
+            session_id,
+            purpose == StoppedTurnPurpose::ResolvedImplementer,
+            purpose == StoppedTurnPurpose::CompletedProbeReport
+        ],
+        |row| {
+            Ok(StoppedTurnReceipt {
+                session_id: row.get(0)?,
+                generation_id: row.get(1)?,
+                credential_id: row.get(2)?,
+                transcript_epoch: row.get(3)?,
+                resume_invocation_id: row.get(4)?,
+                invocation_boundary_rowid: row.get(5)?,
+                native_session_id: row.get(6)?,
+                stop_rowid: row.get(7)?,
+                scope: row.get(8)?,
+                attempt_id: row.get(9)?,
+                task_version: row.get(10)?,
+                late_terminal_hooks: row.get(11)?,
+                accepted_result_id: row.get(12)?,
+                rejected_runtime_report_id: row.get(16)?,
+                phase: row.get(13)?,
+                plan_hash: row.get(14)?,
+                candidate_hash: row.get(15)?,
+            })
+        },
+    )?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 // A runtime stop can only target the exact authorized fixture session. Stopping
@@ -21922,6 +22065,220 @@ pub fn role_permissions(role: RoleKind) -> Vec<String> {
         permissions.push("request_next_role".to_owned());
     }
     permissions
+}
+
+#[test]
+fn agy_completed_setup_report_reserves_only_the_released_fresh_verifier_turn() -> Result<()> {
+    let store = Store::open(Path::new(":memory:"))?;
+    let seed = |n: u32| -> Result<()> {
+        store.lock()?.execute_batch(&format!(
+        r#"INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,internal_purpose,created_at,updated_at)
+             VALUES('owner{n}','Owner','/owner{n}','owner{n}','base',NULL,'now','now'),
+                   ('fixture{n}','Fixture','/fixture{n}','repo{n}','base','trip_setup_fixture','now','now');
+           INSERT INTO tasks(id,project_id,title,lifecycle,attention,created_at,updated_at)
+             VALUES('task{n}','fixture{n}','Test','validation','paused','now','now');
+           INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,setup_operation_id,created_at,updated_at)
+             VALUES('attempt{n}','task{n}','context{n}','planning','base',1,'held','setup{n}','now','now');
+           INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,policy_json,state,created_at,updated_at)
+             VALUES('workspace{n}','attempt{n}','repo{n}','/test{n}','base','base','{{}}','ready','now','now');
+           INSERT INTO trip_setup_operations(id,project_id,fixture_project_id,validation_task_id,probe_attempt_id,state,
+             target_inventory_json,proposal_json,created_at,updated_at)
+             VALUES('setup{n}','owner{n}','fixture{n}','task{n}','attempt{n}','probing','{{}}','{{"roles":{{"final_verifier":{{"profile":"final"}}}}}}','now','now');
+           INSERT INTO trip_project_state(project_id,readiness,reason,detected_installation,setup_operation_id,updated_at)
+             VALUES('owner{n}','setup_in_progress','','none','setup{n}','now');
+           INSERT INTO trip_setup_profile_selections(setup_operation_id,role,selection_state,profile_hash)
+             VALUES('setup{n}','final_verifier','selected','profile');
+           INSERT INTO trip_setup_permits(id,setup_operation_id,attempt_id,fixture_project_id,fixture_repository_identity,
+             role,profile_hash,settings_revision,purpose,approved_action,nonce,state,created_at,consumed_at)
+             VALUES('permit{n}','setup{n}','attempt{n}','fixture{n}','repo{n}','final_verifier','profile',1,'profile_probe',
+               'nonce_only_profile_invocation','nonce{n}','consumed','now','now');
+           INSERT INTO role_generations(id,attempt_id,role,provider,generation,config_revision,status,authority_generation,created_at,updated_at)
+             VALUES('g{n}','attempt{n}','final_verifier','agy',1,1,'running','authority{n}','now','now');
+           INSERT INTO role_settings(id,task_id,role,revision,config_json,effective_generation_id,created_at)
+             VALUES('settings{n}','task{n}','final_verifier',1,'{{}}','g{n}','now');
+           INSERT INTO role_credentials(id,role_generation_id,token_hash,permissions_json,created_at)
+             VALUES('credential{n}','g{n}','hash{n}','[]','now');
+           INSERT INTO sessions(id,role_generation_id,provider,status,launch_state,launch_config_json,executable_version,
+             transcript_epoch,process_identity_json,setup_permit_id,validation_cell,capability_key,capability_identity_json,created_at,updated_at)
+             VALUES('s{n}','g{n}','agy','running','started','{{}}','fixture','epoch{n}','{{"pid":4{n}}}','permit{n}','trip_setup_probe','key','{{}}','now','now');"#,
+        ))?;
+        Ok(())
+    };
+    let hook = |n: u32, event: &str, invocation: u32, prompt: Option<&str>| {
+        let context = crate::domain::HookInvocation {
+            project_id: format!("fixture{n}"),
+            attempt_id: format!("attempt{n}"),
+            role_generation_id: format!("g{n}"),
+            session_id: format!("s{n}"),
+            credential_id: format!("credential{n}"),
+            transcript_epoch: format!("epoch{n}"),
+            provider: Provider::Agy,
+        };
+        let peer = RolePeerProvenance {
+            peer_pid: 50 + n,
+            peer_process_group_id: 40 + n as i32,
+            peer_start_marker: "peer".into(),
+            managed_root_pid: 40 + n,
+            managed_root_start_marker: "root".into(),
+            state: "managed_process_group_untrusted_payload".into(),
+        };
+        let native = uuid::Uuid::from_u128(n.into()).to_string();
+        let payload = serde_json::json!({"hookEventName":event,"conversationId":native,
+            "invocationNum":invocation,"fullyIdle":true,"terminationReason":"NORMAL"});
+        store.record_agy_hook(
+            &context,
+            &peer,
+            &payload,
+            true,
+            prompt,
+            event != "SessionStart",
+            (event == "PreToolUse").then_some(false),
+        )
+    };
+    let eligible = || -> Result<Option<StoppedTurnReceipt>> {
+        let connection = store.lock()?;
+        eligible_stopped_turn(
+            &connection,
+            Some("s1"),
+            StoppedTurnPurpose::CompletedProbeReport,
+        )
+    };
+    let complete = |n: u32| -> Result<()> {
+        seed(n)?;
+        hook(n, "SessionStart", 0, None)?;
+        hook(n, "PreInvocation", 0, Some("check"))?;
+        hook(n, "PreInvocation", 1, None)?;
+        store.lock()?.execute(
+        r#"INSERT INTO role_results(id,operation_id,session_id,role_generation_id,outcome,summary,evidence_json,metadata_json,created_at)
+           VALUES('report'||?2,'operation'||?2,'s'||?2,'g'||?2,'capability_observed','Test','[]',
+             json_object('validation_observation',json_object('nonce','nonce'||?2)),?1)"#,
+            params![Utc::now().to_rfc3339(), n],
+        )?;
+        hook(n, "Stop", 1, None)?;
+        if n == 1 {
+            assert!(eligible()?.is_none());
+        }
+        store.lock()?.execute_batch(&format!(
+        r#"UPDATE trip_setup_permits SET consumed_at=(SELECT created_at FROM role_results WHERE id='report{n}') WHERE id='permit{n}';
+           INSERT INTO trip_preflight_receipts(id,project_id,setup_operation_id,profile_id,profile_hash,provider,role,authority,
+             session_mode,generation_id,result,model_evidence,evidence_json,created_at,capability_key,capability_identity_json)
+           VALUES('proof{n}','owner{n}','setup{n}','final','profile','agy','final_verifier','read-only','fresh','g{n}','success',
+             'test','{{"nonce":"nonce{n}"}}',(SELECT consumed_at FROM trip_setup_permits WHERE id='permit{n}'),'key','{{}}');"#,
+        ))?;
+        Ok(())
+    };
+    complete(1)?;
+    let receipt = eligible()?.expect("fresh AGY report");
+    assert_eq!(receipt.accepted_result_id.as_deref(), Some("report1"));
+    {
+        let connection = store.lock()?;
+        assert!(eligible_codex_stop_idle_reconciliation(&connection, None)?.is_none());
+    }
+    for change in [
+        "UPDATE trip_preflight_receipts SET generation_id='another'",
+        "UPDATE trip_project_state SET setup_operation_id=NULL",
+        "UPDATE sessions SET resume_count=1",
+        "UPDATE sessions SET validation_cell=NULL",
+        "UPDATE hook_events SET event_name='UserPromptSubmit' WHERE event_name='PreInvocation'",
+        "UPDATE hook_events SET event_name='PreToolUse',received_at=(SELECT consumed_at FROM trip_setup_permits)
+           WHERE event_name='PreInvocation' AND json_extract(payload_json,'$.invocationNum')=1",
+        "UPDATE hook_events SET payload_json=json_set(payload_json,'$.invocationNum',0) WHERE json_extract(payload_json,'$.invocationNum')=1 AND event_name='PreInvocation'",
+        "UPDATE hook_events SET native_session_id='another' WHERE event_name='SessionStart'",
+        "UPDATE hook_events SET payload_json=json_set(payload_json,'$.epoch','old') WHERE event_name='Stop'",
+        "INSERT INTO hook_events SELECT 'later',session_id,role_generation_id,provider,event_name,native_session_id,
+           payload_json,peer_pid,peer_process_group_id,peer_start_marker,provenance_state,received_at
+           FROM hook_events WHERE event_name='PreInvocation' AND json_extract(payload_json,'$.invocationNum')=1",
+    ] {
+        store.lock()?.execute_batch("SAVEPOINT mismatch")?;
+        assert!(store.lock()?.execute(change, [])? > 0);
+        assert!(eligible()?.is_none(), "{change}");
+        store.lock()?.execute_batch("ROLLBACK TO mismatch; RELEASE mismatch")?;
+    }
+    // The keyboard changes hands between selection and transactional reservation.
+    let keyboard_changed = || -> Result<bool> {
+        Ok(store.lock()?.query_row(
+            &format!("SELECT {AGY_LATE_KEYBOARD_SQL} FROM sessions s WHERE s.id='s1'"),
+            [],
+            |row| row.get::<_, bool>(0),
+        )?)
+    };
+    assert!(!keyboard_changed()?);
+    store.lock()?.execute_batch(
+        r#"INSERT INTO input_leases(session_id,lease_id_hash,owner_kind,owner_id,role_generation_id,process_identity_json,
+             expires_at,created_at,updated_at)
+           VALUES('s1','lease','human','watch','g1','{"pid":41}','2099-01-01','2025-01-01','2025-01-01');"#,
+    )?;
+    assert!(!store.reserve_completed_probe_report_stop(&receipt)?);
+    store.lock()?.execute(
+        "UPDATE input_leases SET revoked_at=?1,updated_at=?1",
+        params![Utc::now().to_rfc3339()],
+    )?;
+    assert!(keyboard_changed()?);
+    assert!(!store.reserve_completed_probe_report_stop(&receipt)?);
+    store
+        .lock()?
+        .execute_batch("UPDATE input_leases SET revoked_at='2025-01-01',updated_at='2025-01-01'")?;
+    assert!(!keyboard_changed()?);
+    complete(2)?;
+    let mut inspected = Vec::new();
+    let mut tick = || {
+        crate::coordinator::stop_one_completed_probe(
+            &store,
+            |id| {
+                inspected.push(id.to_owned());
+                Ok(id != "s1")
+            },
+            |candidate| store.reserve_completed_probe_report_stop(candidate),
+        )
+    };
+    assert_eq!(
+        tick()?.expect("second verifier can close")["session_id"],
+        "s2"
+    );
+    assert!(tick()?.is_none());
+    assert_eq!(inspected, ["s1", "s2", "s1"]);
+    assert_eq!(eligible()?.as_ref(), Some(&receipt));
+    assert!(store.reserve_completed_probe_report_stop(&receipt)?);
+    assert!(!store.reserve_completed_probe_report_stop(&receipt)?);
+    assert!(eligible()?.is_none());
+    let counts: (i64, i64, i64, i64) = store.lock()?.query_row(
+        "SELECT COUNT(*),SUM(status='interrupt_requested' AND resume_count=0),
+          (SELECT COUNT(*) FROM audit_events WHERE event_code='setup.completed_report.stop_reserved' AND entity_id='s2'),
+          (SELECT COUNT(*) FROM resume_invocations) FROM sessions",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    assert_eq!(counts, (2, 2, 1, 0));
+
+    let activity = |id: &str| -> Result<bool> {
+        Ok(store.lock()?.query_row(
+            &format!(
+                "SELECT {AGY_VERIFIER_ACTIVITY_SQL} FROM sessions s
+                JOIN role_generations rg ON rg.id=s.role_generation_id
+                LEFT JOIN trip_setup_permits sp ON sp.id=s.setup_permit_id
+                WHERE s.id=?1 AND s.readiness_state='idle_candidate'"
+            ),
+            [id],
+            |row| row.get(0),
+        )?)
+    };
+    for (n, event, invocation) in [(3, "PreToolUse", 1), (4, "PreInvocation", 0)] {
+        complete(n)?;
+        let id = format!("s{n}");
+        let candidates = || {
+            let connection = store.lock()?;
+            eligible_completed_probe_reports(&connection)
+        };
+        let selected = candidates()?.pop().expect("eligible before later activity");
+        assert_eq!(selected.session_id, id);
+        assert!(!activity(&id)?);
+        hook(n, event, invocation, None)?;
+        hook(n, "Stop", invocation, None)?;
+        assert!(activity(&id)?, "{event}");
+        assert!(candidates()?.is_empty());
+        assert!(!store.reserve_completed_probe_report_stop(&selected)?);
+    }
+    Ok(())
 }
 
 #[test]

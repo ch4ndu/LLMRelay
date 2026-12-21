@@ -983,6 +983,8 @@ private extension DesktopRequest {
             case "stop_manager": return state == "manager_stop_held"
             case "change_manager_interrupt": return state == "manager_change_interrupt_requested"
             case "change_manager_safe_boundary": return state == "manager_change_waiting_safe_boundary"
+            case "cancel" where command["payload"]["queued_probe"].present:
+                return state == "queued_probe_cancelled" && detail["admission_id"] == command["payload"]["queued_probe"]
             case "pause_after_role", "pause_now", "retry", "cancel", "checkpoint_switch": return state == "control_requested"
             default: return false
             }
@@ -1418,7 +1420,9 @@ private extension J {
         default: return nil
         }
     }
+}
 
+extension J {
     func offers(_ target: J, attentionID: String?) -> Bool {
         guard !target.isNull else { return false }
         return self["attention"].items.contains { item in
@@ -1431,9 +1435,7 @@ private extension J {
             }
         }
     }
-}
 
-extension J {
     func matchesTripSetup(_ id: J, for project: J) -> Bool {
         guard id.boundedIdentifier else { return false }
         return id.matchesIdentifier(project["trip"]["setup_operation_id"]) ||
@@ -1444,6 +1446,14 @@ extension J {
         let kind = target["kind"].text
         if kind == "diagnostics" { return true }
         let project = row("projects", target["project_id"].text)
+        if kind == "permission_request" {
+            let request = row("permission_requests", target["request_id"].text)
+            if !row("active_sessions", request["session_id"].text)["setup_operation_id"].isNull {
+                return setupAgent(for: request) != nil && request["actionable"].flag &&
+                    request["revision"] == target["request_revision"] &&
+                    request.matches(target, "project_id", "task_id", "attempt_id", "session_id")
+            }
+        }
         guard !project.isNull else { return false }
         switch kind {
         case "conversation":
@@ -1718,7 +1728,7 @@ struct SavedMutation: Codable, Equatable {
     fileprivate(set) var formID: UUID?
     fileprivate var formPhase: FormJournalPhase?
     let identity: DesktopIdentity
-    let revision: String
+    fileprivate(set) var revision: String
     let projectID: String
     let taskID: String
     let operationID: String
@@ -2491,7 +2501,7 @@ struct DesktopActivation: Equatable {
     }
 }
 
-private struct DesktopBinding: Equatable {
+struct DesktopBinding: Equatable {
     let generation: UUID
     let freshness: UUID
     var revision: String
@@ -2500,13 +2510,29 @@ private struct DesktopBinding: Equatable {
     let target: J
 }
 
+private struct SetupPermissionReview: Equatable {
+    let request, session: J
+    let project, ownerTask: String
+    let preparation: ObjectIdentifier?
+    let tab: Int?
+}
+
 struct DesktopConfirmation: Identifiable {
     let id = UUID()
     let title: String
     let detail: String
     var technicalDetail: String = ""
     fileprivate var binding: DesktopBinding
-    fileprivate let action: Action
+    fileprivate var action: Action
+    var writerControl: WriterControl?
+    fileprivate var setupPermission: SetupPermissionReview?
+
+    fileprivate mutating func rebindWriter(to revision: String) {
+        guard writerControl != nil, case .send(let request, var saved, nil, let validate, let success) = action else { return }
+        saved.revision = revision
+        binding.revision = revision
+        action = .send(request, saved, nil, validate, success)
+    }
 
     var isDestructive: Bool {
         switch action {
@@ -2695,6 +2721,7 @@ final class DesktopModel: ObservableObject {
 
     @Published private(set) var busy = false
     @Published private(set) var refreshing = false
+    @Published private(set) var showingRefresh = false
     @Published private(set) var page = DesktopPage.overview {
         didSet {
             if oldValue != page {
@@ -2702,6 +2729,7 @@ final class DesktopModel: ObservableObject {
                 clearReceipt()
                 if oldValue == .sessions {
                     requestedWatch = nil
+                    watchInvalidated = false
                     sessionTab = nil
                 }
                 if oldValue == .projects {
@@ -2806,8 +2834,16 @@ final class DesktopModel: ObservableObject {
         }
     }
     @Published var requestedWatch: WatchBinding?
+    @Published private(set) var watchInvalidated = false
     @Published var sessionID = "" {
-        didSet { if sessionID != oldValue { requestedWatch = nil; clearReceipt(); clearTarget() } }
+        didSet {
+            if sessionID != oldValue {
+                requestedWatch = nil
+                watchInvalidated = false
+                clearReceipt()
+                clearTarget()
+            }
+        }
     }
 
     var task: J { state.row("tasks", taskID) }
@@ -2873,6 +2909,12 @@ final class DesktopModel: ObservableObject {
     private var awaitingServicePoll = false
     private var activation: DesktopActivation?
     private var targetAttentionID: String?
+    var preparationRoute: DesktopBinding {
+        var route = binding
+        route.revision = ""
+        return route
+    }
+
     private var binding: DesktopBinding {
         DesktopBinding(generation: generation, freshness: freshness, revision: state["revision"].text, page: page,
                        project: projectID, task: taskID, session: sessionID, target: target)
@@ -3223,7 +3265,9 @@ final class DesktopModel: ObservableObject {
         }
         self.client = client
         awaitingServicePoll = false
-        if force || problem != nil || state.isNull || state["revision"].text != revision { refresh() }
+        if force || problem != nil || state.isNull || state["revision"].text != revision {
+            refresh(feedback: force || problem != nil || state.isNull)
+        }
     }
 
     func disconnect() { suspend() }
@@ -3261,6 +3305,7 @@ final class DesktopModel: ObservableObject {
         refreshQueued = false
         awaitingServicePoll = false
         refreshing = false
+        showingRefresh = false
         busy = false
         activation = nil
         checkedRequest = nil
@@ -3282,6 +3327,7 @@ final class DesktopModel: ObservableObject {
     }
 
     func readFailed(_ error: DesktopError = .unavailable) {
+        showingRefresh = false
         checkedRequest = nil
         if case .changed = error {
             suspend(changed: true)
@@ -3410,8 +3456,11 @@ final class DesktopModel: ObservableObject {
         }
     }
 
-    func refresh() {
+    func refresh() { refresh(feedback: true) }
+
+    private func refresh(feedback: Bool) {
         guard let client, !awaitingServicePoll else { return }
+        if feedback && !showingRefresh { showingRefresh = true }
         guard !busy, !refreshing else { refreshQueued = true; return }
         refreshQueued = false
         refreshing = true
@@ -3423,8 +3472,11 @@ final class DesktopModel: ObservableObject {
                 if generation == self.generation {
                     self.refreshing = false
                     self.refreshTask = nil
-                    if self.refreshQueued { self.refresh() }
-                    else { self.continuePreparation() }
+                    if self.refreshQueued { self.refresh(feedback: false) }
+                    else {
+                        if self.showingRefresh { self.showingRefresh = false }
+                        self.continuePreparation()
+                    }
                 }
             }
             do {
@@ -3481,7 +3533,10 @@ final class DesktopModel: ObservableObject {
         // Preserve the open sheet and its scroll position only when a newer
         // snapshot leaves the exact access decision unchanged.
         var retainedReview: DesktopConfirmation?
-        if changed, !staleTarget, var review = confirmation, canRefreshAccessReview(review, in: snapshot) {
+        if changed, !staleTarget, var review = confirmation, matchesWriter(review, in: snapshot) {
+            review.rebindWriter(to: snapshot["revision"].text)
+            retainedReview = review
+        } else if changed, !staleTarget, var review = confirmation, canRefreshAccessReview(review, in: snapshot) {
             review.binding.revision = snapshot["revision"].text
             retainedReview = review
         }
@@ -3517,18 +3572,28 @@ final class DesktopModel: ObservableObject {
             }
         }
         if changed { returnRoutes.removeAll { !isCurrentRoute($0) } }
-        if !session.isNull {
+        // Keep an explicit Watch pinned. Clearing its session would select
+        // every running agent under the current task.
+        if !sessionID.isEmpty {
             let current = state.row("active_sessions", sessionID)
-            if current.isNull || !current.matches(session, "role_generation_id", "transcript_epoch") { sessionID = "" }
-        } else if changed && !sessionID.isEmpty {
-            sessionID = ""
+            let pinned = page == .sessions && (requestedWatch != nil || sessionTab == 0 || watchInvalidated)
+            if pinned {
+                if current.isNull || current["status"] != "running" || current["process_identity"] != session["process_identity"] ||
+                    !current.matches(session, "role_generation_id", "transcript_epoch") {
+                    watchInvalidated = true
+                }
+            } else if session.isNull ? changed : !current.matches(session, "role_generation_id", "transcript_epoch") {
+                sessionID = ""
+            }
         }
         if staleTarget {
             // Keep the receipt in view only for the same request in the same live session.
             let request = snapshot.row("permission_requests", target["request_id"].text)
+            let owner = snapshot.setupAgent(for: request)
             let answered = page == .sessions && target["kind"] == "permission_request" &&
                 !sessionID.isEmpty && sessionID == target["session_id"].text &&
-                projectID == target["project_id"].text && taskID == target["task_id"].text &&
+                projectID == (owner?.project.id ?? target["project_id"].text) &&
+                taskID == (owner?.ownerTaskID ?? target["task_id"].text) &&
                 request.matches(target, "project_id", "task_id", "session_id", "attempt_id") &&
                 request["actionable"] == false
             // Completing the exact review removes its attention item. Keep the
@@ -3554,6 +3619,10 @@ final class DesktopModel: ObservableObject {
         } else if let confirmation, confirmation.binding != binding {
             self.confirmation = nil
             if let run = preparation, run.requestID == confirmation.id {
+                if confirmation.writerControl != nil {
+                    run.block("The test, agent or permission changed. Review the current test in Project setup.")
+                    return
+                }
                 // An obsolete sheet was never accepted or submitted. Recompute
                 // the next step against the new snapshot, including its consent.
                 run.requestID = nil
@@ -3955,7 +4024,9 @@ final class DesktopModel: ObservableObject {
             showError(DesktopError.stale.localizedDescription)
             return
         }
-        select(page, project: target["project_id"].text, task: target["task_id"].text,
+        let owner = target["kind"] == "permission_request" ?
+            state.setupAgent(for: state.row("permission_requests", target["request_id"].text)) : nil
+        select(page, project: owner?.project.id ?? target["project_id"].text, task: owner?.ownerTaskID ?? target["task_id"].text,
                session: target["session_id"].text, target: target)
     }
 
@@ -3973,7 +4044,9 @@ final class DesktopModel: ObservableObject {
                          project: target["project_id"].text, task: target["task_id"].text)
             return
         }
-        select(page, project: target["project_id"].text, task: target["task_id"].text,
+        let owner = target["kind"] == "permission_request" ?
+            state.setupAgent(for: state.row("permission_requests", target["request_id"].text)) : nil
+        select(page, project: owner?.project.id ?? target["project_id"].text, task: owner?.ownerTaskID ?? target["task_id"].text,
                session: target["session_id"].text, target: target, attentionID: id)
     }
 
@@ -3991,9 +4064,11 @@ final class DesktopModel: ObservableObject {
     func openOverview(_ page: DesktopPage, revision: String, project: String, task: String = "", session: String = "") {
         let active = state.row("active_sessions", session)
         let matchesTask = !task.isEmpty && active["task_id"].text == task
-        let matchesSetup = task.isEmpty && (project.isEmpty ||
-            state.matchesTripSetup(active["setup_operation_id"], for: state.row("projects", project)))
-        let matchesSession = active.isNull || (active["status"] == "running" && (matchesTask || matchesSetup))
+        let agent = SessionScope(self).agent(active)
+        let matchesSetup = agent.isSetup && agent.live && (project.isEmpty || agent.project.id == project) &&
+            (task.isEmpty || agent.ownerTaskID == task)
+        let matchesSession = active.isNull || (active["status"] == "running" &&
+            (agent.isSetup ? matchesSetup : matchesTask || (project.isEmpty && task.isEmpty)))
         guard !state.isNull, state["revision"].text == revision,
               project.isEmpty || !state.row("projects", project).isNull,
               task.isEmpty || (!project.isEmpty && state.row("tasks", task)["project_id"].text == project),
@@ -4182,7 +4257,7 @@ final class DesktopModel: ObservableObject {
         if body["kind"] == "workflow" { body["command"]["operation_id"] = id }
         else { body["operation_id"] = id }
         stage(step.path, body: body, confirm: review?.title ?? step.title, detail: detail,
-              validate: step.validate, preparationRun: run, approvedStep: review == nil,
+              validate: step.validate, preparationRun: run, approvedStep: review == nil, writerControl: step.writerControl,
               onSuccess: { [weak self, weak run] response in
                   guard let self, let run, self.preparation === run else { return }
                   run.record(step, response: response)
@@ -4193,7 +4268,7 @@ final class DesktopModel: ObservableObject {
     private func stage(_ path: String, body: J, confirm: String, detail: String, technicalDetail: String = "",
                        paneGeneration: String? = nil,
                        form: DesktopForm? = nil, validate: ((J) -> Bool)? = nil,
-                       preparationRun: TaskPreparation? = nil, approvedStep: Bool = false,
+                       preparationRun: TaskPreparation? = nil, approvedStep: Bool = false, writerControl: WriterControl? = nil,
                        onSuccess: ((J) -> Void)?) {
         guard let identity, !state.isNull, !readOnly, !busy, confirmation == nil else { return }
         guard storageAvailable else { showError(DesktopError.storage.localizedDescription); return }
@@ -4206,8 +4281,9 @@ final class DesktopModel: ObservableObject {
                                           taskID: preparationRun?.taskID ?? taskID, request: request, title: confirm, detail: detail, snapshot: state,
                                           paneGeneration: paneGeneration)
             saved.formID = form?.id
-            let review = DesktopConfirmation(title: confirm, detail: detail, technicalDetail: technicalDetail, binding: binding,
-                                             action: .send(request, saved, form, validate, onSuccess))
+            var review = DesktopConfirmation(title: confirm, detail: detail, technicalDetail: technicalDetail, binding: binding,
+                                             action: .send(request, saved, form, validate, onSuccess), writerControl: writerControl)
+            review.setupPermission = setupPermissionReview(request, in: state)
             preparationRun?.requestID = review.id
             if approvedStep && (form != nil || (preparationRun != nil && preparationRun === preparation)) {
                 performReview(review)
@@ -4258,6 +4334,13 @@ final class DesktopModel: ObservableObject {
     }
 
     private func validateCancellation(_ request: DesktopRequest, in snapshot: J) throws {
+        if let body = request.body, request.kind == "control", body["payload"]["queued_probe"].present {
+            guard request.path == "/api/command", let run = preparation,
+                  var expected = run.queuedCancellation(self, in: snapshot) else { throw DesktopError.stale }
+            expected["operation_id"] = body["operation_id"]
+            guard body == expected else { throw DesktopError.stale }
+            return
+        }
         guard let body = request.body, request.kind == "trip", body["action"] == "cancel_setup_preparation" else { return }
         let setups = snapshot["trip_setups"].items.filter { $0.matches(body, "project_id", "setup_operation_id") }
         guard request.path == "/api/command", body["project_id"].text == projectID, setups.count == 1,
@@ -4267,6 +4350,19 @@ final class DesktopModel: ObservableObject {
 
     // The service revision covers all projects. Keep the original journal
     // record and all selection checks, including the specific grant or scope.
+    private func matchesWriter(_ review: DesktopConfirmation, in snapshot: J) -> Bool {
+        guard let control = review.writerControl, let run = preparation, run.requestID == review.id,
+              run.current(self), run.selected(self), !reconnecting, pending == nil,
+              review.binding == binding, case .send(let request, let saved, nil, _, _) = review.action,
+              saved.identity == identity, saved.taskID == run.taskID, saved.projectID == run.projectID,
+              saved.revision == binding.revision, snapshot["incarnation"].text == saved.identity.incarnation,
+              let old = Int64(binding.revision), let latest = Int64(snapshot["revision"].text), latest >= old,
+              request.path == "/api/command", let body = request.body else { return false }
+        var expected = control.body
+        expected["operation_id"] = body["operation_id"]
+        return body == expected && control.matches(run.scope(in: snapshot))
+    }
+
     private func canRefreshAccessReview(_ review: DesktopConfirmation, in snapshot: J) -> Bool {
         guard review.binding == binding, case .send(let request, let saved, nil, _, _) = review.action,
               request.path == "/api/command", let body = request.body,
@@ -4313,7 +4409,35 @@ final class DesktopModel: ObservableObject {
         }
     }
 
+    private func setupPermissionReview(_ request: DesktopRequest, in snapshot: J) -> SetupPermissionReview? {
+        guard request.kind == "decide_permission", let body = request.body else { return nil }
+        let row = snapshot.row("permission_requests", body["request_id"].text)
+        guard let agent = snapshot.setupAgent(for: row) else { return nil }
+        return SetupPermissionReview(request: row, session: agent.session, project: agent.project.id,
+                                     ownerTask: agent.ownerTaskID,
+                                     preparation: page == .sessions ? nil : preparation.map(ObjectIdentifier.init),
+                                     tab: sessionTab)
+    }
+
+    private func validateSetupDecision(_ request: DesktopRequest, in snapshot: J) throws {
+        guard request.kind == "decide_permission", let body = request.body else { return }
+        let original = state.row("permission_requests", body["request_id"].text)
+        let session = state.row("active_sessions", original["session_id"].text)
+        let latest = snapshot.row("permission_requests", original.id)
+        guard !session["setup_operation_id"].isNull ||
+                !snapshot.row("active_sessions", latest["session_id"].text)["setup_operation_id"].isNull else { return }
+        guard snapshot["incarnation"] == state["incarnation"], snapshot["revision"] == state["revision"],
+              original == latest, latest["revision"] == body["expected_revision"],
+              let owner = snapshot.setupAgent(for: latest), owner.session == session,
+              owner.project.id == state.setupAgent(for: original)?.project.id,
+              owner.ownerTaskID == state.setupAgent(for: original)?.ownerTaskID,
+              snapshot.setupRequest(for: session) == latest,
+              SessionScope(self).setupDecision(original, decision: body["decision"].text)
+        else { throw DesktopError.stale }
+    }
+
     private func validateSelection(_ request: DesktopRequest) throws {
+        try validateSetupDecision(request, in: state)
         guard let body = request.body else { throw DesktopError.invalid }
         try validateCancellation(request, in: state)
         try validateCheckpoint(request, in: state)
@@ -4403,7 +4527,7 @@ final class DesktopModel: ObservableObject {
                 if generation == origin.generation {
                     busy = false
                     mutationTask = nil
-                    if refreshQueued { refresh() }
+                    if refreshQueued { refresh(feedback: false) }
                 }
             }
             do {
@@ -4543,6 +4667,7 @@ final class DesktopModel: ObservableObject {
         busy = true
         message = ""
         mutationTask = Task {
+            var review = review
             defer {
                 if self.generation == review.binding.generation {
                     self.busy = false
@@ -4553,9 +4678,22 @@ final class DesktopModel: ObservableObject {
             do {
                 switch review.action {
                 case .discardDraft: return
-                case .send(let request, let saved, let form, let validate, let success):
+                case .send(let request, var saved, let form, let validate, let success):
                     let current: J
                     do {
+                        if let control = review.writerControl {
+                            guard self.matchesWriter(review, in: self.state), let run = self.preparation else {
+                                throw DesktopError.stale
+                            }
+                            let local = try await inspectWriterProbe(control.writer, model: self, fullAccess: run.fullAccess)
+                            guard local.issue == nil, local.installationKey == control.inspection.installationKey,
+                                  local.version == control.inspection.version else {
+                                guard self.matchesWriter(review, in: self.state) else { throw DesktopError.stale }
+                                run.block(local.issue ?? "The installed agent changed. Cancel the test and review a fresh test.",
+                                          probe: WriterProbeTarget(run.scope(in: self.state)))
+                                return
+                            }
+                        }
                         current = try await client.read("/api/state")
                     } catch {
                         guard self.generation == review.binding.generation, !Task.isCancelled else { return }
@@ -4572,13 +4710,24 @@ final class DesktopModel: ObservableObject {
                         throw error
                     }
                     if self.reconnecting, let run = self.preparation, run.requestID == review.id {
-                        run.requestID = nil
+                        if review.writerControl != nil {
+                            run.block("The connection changed. Refresh and review the agent test in Project setup.")
+                        } else {
+                            run.requestID = nil
+                        }
                         return
                     }
                     guard self.binding == review.binding,
                           self.target.isNull || (current.offers(self.target, attentionID: self.targetAttentionID)
                               && current.resolves(self.target)) else {
                         throw DesktopError.stale
+                    }
+                    if review.writerControl != nil {
+                        guard self.matchesWriter(review, in: current) else { throw DesktopError.stale }
+                        try self.apply(current, selectInitial: false)
+                        review.rebindWriter(to: current["revision"].text)
+                        saved.revision = review.binding.revision
+                        guard self.matchesWriter(review, in: self.state) else { throw DesktopError.stale }
                     }
                     let sameRevision = current["revision"].text == saved.revision && self.binding.revision == saved.revision
                     if !sameRevision && !self.canRefreshAccessReview(review, in: current) {
@@ -4593,6 +4742,10 @@ final class DesktopModel: ObservableObject {
                         run.requestID = nil
                         return
                     }
+                    guard review.setupPermission == self.setupPermissionReview(request, in: current) else {
+                        throw DesktopError.stale
+                    }
+                    try self.validateSetupDecision(request, in: current)
                     try self.validateCheckpoint(request, in: current)
                     try self.validateCancellation(request, in: current)
                     try self.validateTaskAccess(request, in: current)
@@ -4618,6 +4771,19 @@ final class DesktopModel: ObservableObject {
                         throw error
                     }
                     try Task.checkCancellation()
+                    if review.writerControl != nil || review.setupPermission != nil {
+                        do {
+                            guard self.binding == review.binding,
+                                  review.writerControl == nil || self.matchesWriter(review, in: self.state),
+                                  review.setupPermission == self.setupPermissionReview(request, in: self.state)
+                            else { throw DesktopError.stale }
+                            try self.validateSetupDecision(request, in: self.state)
+                        } catch {
+                            self.pending = saved
+                            try await self.release(saved, resolution: .refused)
+                            throw error
+                        }
+                    }
                     self.pending = saved
                     self.checkedRequest = nil
                     if let id = saved.formID, let index = self.localForms.firstIndex(where: { $0.id == id }) {
@@ -4686,7 +4852,15 @@ final class DesktopModel: ObservableObject {
                 default: break
                 }
                 if let run = self.preparation, run.requestID == review.id {
-                    run.block(problem.localizedDescription)
+                    if self.pending != nil {
+                        run.block("Delivery paused. Check the saved request and the current test in History. Don’t send it again.")
+                    } else if review.writerControl != nil, case .stale = problem {
+                        run.block("The project, agent or permission changed. Review the current test in Project setup.")
+                    } else {
+                        run.block(problem.localizedDescription)
+                    }
+                } else if review.setupPermission != nil && self.pending != nil {
+                    self.showError("Delivery paused. Check the saved request and Needs you. Don’t send the decision again.")
                 } else {
                     self.showError(problem.localizedDescription)
                 }

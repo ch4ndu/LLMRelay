@@ -36,11 +36,13 @@ and [choosing a workspace](#choose-a-task-checkout).
 Keep the app open during checks. You can browse while they run. To continue,
 choose **Return to setup** or **Return to task** in the banner.
 
-- **Review permission** opens the exact request. If it changed, check
-  **More → Sessions → Needs you**.
-- For a provider prompt, choose **Open terminal → Take keyboard**. Review
-  the folder and any hooks, then choose **Finish typing** after answering.
-  **Watch activity** shows read-only output. **Open session** shows details.
+- During team setup, review the command and folder on the setup page.
+  Choose **Allow once…** or **Deny…** and confirm. The choice applies to
+  that request only. For a Single agent check, choose **Review permission**.
+- For a prompt from the tool itself, choose **Check session** or
+  **Open terminal**. In Watch, check the role and folder before choosing
+  **Take keyboard**. Choose **Finish typing** after answering.
+  **Watch activity** opens read-only output.
 - **Stop setup** or **Stop preparing** prevents the next step. Sessions already
   running can continue. Review the [remaining checks](#interruptions-during-preparation)
   before resuming. Each approved start or follow-up may use credits.
@@ -327,6 +329,18 @@ For an interactive role, use the managed terminal when AgentPane reports that it
 3. Press Escape to close the panel. Choose **Finish typing** in Watch.
    In an external terminal attachment, use Control–] to detach.
 
+When the Final Verifier shows **Result saved**, it has reported back.
+Leave the terminal open. AgentPane waits for an idle session and asks
+Antigravity to close it. **Saved · Closing** means exit is still pending.
+You can save the team after exit is confirmed.
+
+If someone takes the keyboard after the check starts, or Antigravity starts
+more work after reporting, AgentPane leaves the session open. Choose
+**Check session** and review the terminal. This option also appears if the
+saved check stays idle for two minutes without closing. Look for a prompt
+or a connection problem. Exit Antigravity only when it is safe. If AgentPane
+cannot confirm the exit, review the existing session before retrying.
+
 A resumed session may need these steps again. Closing the window leaves the
 role tools waiting. Ctrl-C goes directly to AGY and can close the session
 before the role receives its task.
@@ -402,6 +416,12 @@ If you closed setup with a test still queued, select the same saved agent
 and project tests, then choose **Check connection**. **Resume agent test?**
 continues the existing check. Check **Project settings → History** for
 earlier results. A replacement test needs fresh approval.
+
+Updates elsewhere in AgentPane leave the same queued test ready to confirm.
+If your tool changed before the test started, choose **Cancel queued check**
+when offered. Confirm to cancel just that check. Review the new settings
+before starting a replacement. If a request was sent but its result is
+unknown, check its status before trying again.
 
 A saved agent and its project settings have separate revisions. Checks
 apply to that exact pair, provider and project. Existing configurations
