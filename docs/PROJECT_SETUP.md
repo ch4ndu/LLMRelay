@@ -397,9 +397,11 @@ does not commit or merge changes.
    verified agent available to tasks in this project. Activation starts
    no work.
 
-If a test pauses, use **Return to setup** to review the request. Check
-**Project settings → History** for earlier results. A replacement test
-needs fresh approval.
+If a test needs your input, use **Return to setup** to review the request.
+If you closed setup with a test still queued, select the same saved agent
+and project tests, then choose **Check connection**. **Resume agent test?**
+continues the existing check. Check **Project settings → History** for
+earlier results. A replacement test needs fresh approval.
 
 A saved agent and its project settings have separate revisions. Checks
 apply to that exact pair, provider and project. Existing configurations

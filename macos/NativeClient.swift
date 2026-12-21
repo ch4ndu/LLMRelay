@@ -4575,11 +4575,23 @@ final class DesktopModel: ObservableObject {
                         run.requestID = nil
                         return
                     }
-                    let sameRevision = current["revision"].text == saved.revision && self.binding.revision == saved.revision
-                    guard self.binding == review.binding, sameRevision || self.canRefreshAccessReview(review, in: current),
+                    guard self.binding == review.binding,
                           self.target.isNull || (current.offers(self.target, attentionID: self.targetAttentionID)
                               && current.resolves(self.target)) else {
                         throw DesktopError.stale
+                    }
+                    let sameRevision = current["revision"].text == saved.revision && self.binding.revision == saved.revision
+                    if !sameRevision && !self.canRefreshAccessReview(review, in: current) {
+                        // Recording a scheduler decision can advance the revision during a CLI check.
+                        // Nothing was journaled or sent. Let the deferred refresh plan a new step
+                        // using only grants from successful commands.
+                        guard let run = self.preparation, run.requestID == review.id,
+                              form == nil, self.pending == nil, saved.identity == client.identity,
+                              saved.revision == self.binding.revision,
+                              let previous = Int64(saved.revision), let latest = Int64(current["revision"].text),
+                              latest > previous else { throw DesktopError.stale }
+                        run.requestID = nil
+                        return
                     }
                     try self.validateCheckpoint(request, in: current)
                     try self.validateCancellation(request, in: current)
@@ -4668,15 +4680,16 @@ final class DesktopModel: ObservableObject {
             } catch {
                 guard !Task.isCancelled, self.generation == review.binding.generation else { return }
                 let problem = error as? DesktopError ?? .unavailable
-                if self.preparation?.requestID == review.id {
-                    self.preparation?.block(problem.localizedDescription)
-                }
                 switch problem {
                 case .storage, .pending: self.storageAvailable = false
                 case .changed: self.readFailed(.changed)
                 default: break
                 }
-                self.showError(problem.localizedDescription)
+                if let run = self.preparation, run.requestID == review.id {
+                    run.block(problem.localizedDescription)
+                } else {
+                    self.showError(problem.localizedDescription)
+                }
             }
         }
     }

@@ -347,8 +347,11 @@ private struct WriterTest {
             } else {
                 existing = ""
             }
-            let grant = PreparationGrant("test-\(key)-\(existing)", "Run one agent test?",
-                "\(details)\n\nThe agent can read and edit a separate copy. This test replaces any earlier unapproved result. It can make multiple paid requests and start immediately, even in Manual mode. Your queue settings won’t change." + scope.checkNotice)
+            let title = existing.isEmpty ? "Run one agent test?" : "Resume agent test?"
+            let effect = existing.isEmpty ? "This test replaces any earlier unapproved result." :
+                "This continues the existing check. No new test will be queued."
+            let grant = PreparationGrant("test-\(key)-\(existing)", title,
+                "\(details)\n\n\(effect) The agent can read and edit a separate copy. It can make multiple paid requests and start immediately, even in Manual mode. Your queue settings won’t change." + scope.checkNotice)
             if case .control(let name, let title) = action {
                 return .send(PreparationCommand("writer-\(name)-\(probe.id)", title,
                     ["kind": "control", "task_id": probe["id"], "action": .string(name),
