@@ -3880,9 +3880,10 @@ impl Store {
         )
         .with_context(|| format!("open state database read-only {}", path.display()))?;
         connection.busy_timeout(STATE_DATABASE_BUSY_TIMEOUT)?;
-        connection.pragma_update(None, "query_only", "ON")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         require_current_schema(&connection)?;
+        crate::scheduler::run_controls::prepare_readonly(&connection)?;
+        connection.pragma_update(None, "query_only", "ON")?;
         Ok(Self::from_connection(connection))
     }
 
@@ -3900,7 +3901,7 @@ impl Store {
         connection.pragma_update(None, "synchronous", "FULL")?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         require_current_schema(&tx)?;
-        tx.execute_batch(task_reports::SCHEMA)?;
+        install_current_extensions(&tx)?;
         tx.commit()?;
         Ok(Self::from_connection(connection))
     }
@@ -16423,6 +16424,12 @@ pub(crate) fn reserve_browser_launch_receipt_in(
     Ok(BrowserLaunchReservation::Reserved)
 }
 
+fn install_current_extensions(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(task_reports::SCHEMA)?;
+    tx.execute_batch(include_str!("scheduler/run_controls.sql"))?;
+    Ok(())
+}
+
 fn initialize_schema(connection: &mut Connection) -> Result<()> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Never initialize over another SQLite database, including an unversioned one.
@@ -16440,7 +16447,7 @@ fn initialize_schema(connection: &mut Connection) -> Result<()> {
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
     }
     require_current_schema(&tx)?;
-    tx.execute_batch(task_reports::SCHEMA)?;
+    install_current_extensions(&tx)?;
     tx.commit().context("open AgentPane database")
 }
 

@@ -143,6 +143,7 @@ fn runtime_failure_attention_tracks_exact_published_replacements() {
         repository_identity: "/tmp/project".into(),
         base_revision: "base".into(),
         queue_paused: false,
+        run_controls: Default::default(),
         version: 1,
         settings: json!({}),
         trip: json!({"readiness":"ready","setup_operation_id":"setup"}),

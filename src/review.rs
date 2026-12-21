@@ -924,6 +924,13 @@ impl ReviewService {
     }
 
     pub fn verify(&self, snapshot_id: &str) -> Result<bool> {
+        Ok(self.verify_with_missing_files(snapshot_id)?.0)
+    }
+
+    pub(crate) fn verify_with_missing_files(
+        &self,
+        snapshot_id: &str,
+    ) -> Result<(bool, Vec<String>)> {
         let (kind, manifest_hash, manifest_json, workspace_path, repository_path): (
             String,
             String,
@@ -936,7 +943,7 @@ impl ReviewService {
         };
         if kind == "plan" {
             let bytes = std::fs::read(self.snapshots_root.join(snapshot_id).join("plan.md"))?;
-            return Ok(hex::encode(Sha256::digest(bytes)) == manifest_hash);
+            return Ok((hex::encode(Sha256::digest(bytes)) == manifest_hash, vec![]));
         }
         let expected: SnapshotManifest = serde_json::from_str(&manifest_json)?;
         let temp = self
@@ -959,7 +966,24 @@ impl ReviewService {
             self.bind_checkout_delta(&attempt, &mut observed)?;
         }
         std::fs::remove_dir_all(temp)?;
-        Ok(serde_json::to_vec(&expected)? == serde_json::to_vec(&observed)?)
+        let verified = serde_json::to_vec(&expected)? == serde_json::to_vec(&observed)?;
+        if verified || kind != "checkpoint" {
+            return Ok((verified, vec![]));
+        }
+        let present = observed
+            .entries
+            .iter()
+            .filter(|file| !file.deleted)
+            .map(|file| file.path.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        let missing = expected
+            .entries
+            .iter()
+            .filter(|file| !file.deleted && !present.contains(file.path.as_str()))
+            .take(20)
+            .map(|file| file.path.clone())
+            .collect();
+        Ok((false, missing))
     }
 
     pub fn materialize_rework(&self, snapshot_id: &str, destination: &Path) -> Result<()> {

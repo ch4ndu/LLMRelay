@@ -14,8 +14,18 @@ views, search, or adjust the display settings.
 
 For a result eligible for rework, select line numbers to draft comments.
 Choose **Review feedback → Open task feedback** to review comments and
-the request together. Choose **Send feedback** to request changes. Comments
-stay in memory until you send or discard them. Quitting loses unsent comments.
+the request together. Choose **Send feedback** to request changes.
+Saved feedback stays on this Mac through a restart. If the result changed,
+open **Decisions → Saved feedback** and review the old text before using it.
+When the Single agent writer is unavailable, use **Prepare follow-up**
+to put feedback in a separate draft. Check the new agent and files before
+queueing it.
+
+After rework, **Since last review** compares the new files with the result
+you returned. It appears when both versions can be identified. A file
+restored to its original contents can still appear here. Return to
+**All changes** to comment on lines. Acceptance and delivery always cover
+the full result.
 
 Choose **Accept result** when the work meets your request.
 Acceptance records your decision. An **Original folder** task already changed
@@ -416,6 +426,39 @@ do not transfer. The original stays available. For an unresolved save, check
 the saved request before starting another task.
 
 Use **Finish later** to keep edits on this Mac. If AgentPane cannot confirm a save, keep the form open and copy the text before leaving.
+
+## Continue with another agent
+
+In **Watch → Progress** or **More → Sessions**, select the relevant
+agent and choose **Save progress**. Add a note about unfinished work.
+Leaving the note blank keeps your previous note. While the app receives
+live updates it also saves changing task summaries on this Mac. A provider
+can stop without a quota warning. A summary alone does not save files.
+
+For a separate question, choose **Side question → Review in Conversations**.
+Read the proposed text, choose a read-only Codex profile and decide whether
+to send it. Sending can use credits. Replies stay in Conversations.
+Use Watch to steer a live Manager or **Queue guidance** to leave instructions
+for a safe pause.
+
+To replace a stopped TRIP Implementer in a single lane, use a separate
+workspace and revoke any Full access grant first.
+
+1. In session details, choose **Save file checkpoint** once the agent and
+   its processes have stopped. Choose **Verify checkpoint**.
+2. Review the saved files, omissions and message for the next agent.
+   Edit the message, choose a different provider, model and effort, then
+   **Save provider choice**.
+3. Choose **Check replacement access**. If needed, approve a check for
+   this task and **Activate for this task**. Check access again.
+4. Review and confirm **Change provider**. The service checks the files
+   again before dispatch. If the files changed, inspect the workspace and
+   save a new checkpoint where available.
+
+Single agent keeps its provider. If the previous agent was replaced or a
+safe checkpoint is unavailable, use **Continue in a new draft** where
+offered. Review the new request and make sure the new workspace has the
+files it needs. The draft carries no worktree, private chat or permissions.
 
 ## Restart and restore
 

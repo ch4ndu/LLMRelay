@@ -199,16 +199,22 @@ struct ProjectBoard: View {
                 if !model.workspaceTickets.isEmpty { search }
                 actions
             }
-            if workflow.canCreateTasks || !model.workspaceTickets.isEmpty {
-                HStack(spacing: 16) {
+            if workflow.canCreateTasks || !model.workspaceTickets.isEmpty || project["run_controls"]["enabled"].flag ||
+                model.state["tasks"].items.contains(where: {
+                    $0["project_id"].text == project.id && $0["lifecycle"] == "ready" && !$0["archived"].flag
+                }) {
+                HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("Start queued tasks").fontWeight(.semibold)
-                        Text(project["queue_paused"].flag
-                             ? "You choose when to start. Separate approvals still apply."
-                             : "Ready tasks can start as space opens and use credits.")
+                        Text(project["run_controls"]["enabled"].flag
+                             ? QueueLimits.status(project["run_controls"])
+                             : project["queue_paused"].flag ? "You choose when to start." : "Starts can use credits.")
                             .font(.callout).foregroundColor(.secondary)
                     }
                     Spacer()
+                    WhileAwayButton(model: model)
+                    QueuePreviewButton(model: model, project: project)
+                        .id([model.state["incarnation"].text, project.id])
                     Picker("Start queued tasks", selection: Binding(
                         get: { !project["queue_paused"].flag },
                         set: { automatic in
@@ -219,7 +225,7 @@ struct ProjectBoard: View {
                             Text("Manual").tag(false)
                             Text("Automatic").tag(true)
                         }.labelsHidden().pickerStyle(.segmented).frame(width: 194)
-                        .disabled(project.id != model.projectID || model.pending != nil || model.busy)
+                        .disabled(project.id != model.projectID || model.pending != nil || model.busy || model.readOnly)
                     DesktopHelp("Start queued tasks", "This setting applies to this project’s current and future queue. Drafts stay drafts. Switching to Manual doesn’t stop running work, individual starts, checks you’ve approved or tasks with Full access.")
                 }
                 .padding(12).background(Color.secondary.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))

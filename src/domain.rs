@@ -2023,6 +2023,48 @@ pub struct RoleOverride {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RunControlSettings {
+    pub enabled: bool,
+    pub paused: bool,
+    pub start_limit: i64,
+    pub failure_limit: i64,
+    pub concurrency_limit: i64,
+    pub hold_checks: bool,
+}
+
+impl Default for RunControlSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            paused: false,
+            start_limit: 5,
+            failure_limit: 2,
+            concurrency_limit: 2,
+            hold_checks: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStopReason {
+    Paused,
+    StartLimit,
+    FailureLimit,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RunControls {
+    #[serde(flatten)]
+    pub settings: RunControlSettings,
+    pub started_at: Option<String>,
+    pub starts: i64,
+    pub consecutive_failures: i64,
+    pub active_tasks: i64,
+    pub stop_reason: Option<RunStopReason>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProjectDto {
     pub id: String,
     pub display_name: String,
@@ -2030,6 +2072,8 @@ pub struct ProjectDto {
     pub repository_identity: PathBuf,
     pub base_revision: String,
     pub queue_paused: bool,
+    #[serde(default)]
+    pub run_controls: RunControls,
     pub version: i64,
     pub settings: serde_json::Value,
     pub trip: serde_json::Value,
@@ -4602,6 +4646,14 @@ pub enum HumanCommand {
         expected_version: i64,
         paused: bool,
     },
+    SetRunControls {
+        operation_id: String,
+        project_id: String,
+        expected_version: i64,
+        #[serde(flatten)]
+        settings: RunControlSettings,
+        reset: bool,
+    },
     UpdateProjectSettings {
         operation_id: String,
         project_id: String,
@@ -4902,6 +4954,7 @@ impl HumanCommand {
             | Self::RevokeTaskAccess { operation_id, .. }
             | Self::MakeReady { operation_id, .. }
             | Self::SetQueuePaused { operation_id, .. }
+            | Self::SetRunControls { operation_id, .. }
             | Self::AddDependency { operation_id, .. }
             | Self::RemoveDependency { operation_id, .. }
             | Self::UpdateProjectSettings { operation_id, .. }

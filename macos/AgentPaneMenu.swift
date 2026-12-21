@@ -301,6 +301,10 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         updateMenuIcon()
         center.delegate = self
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(displayWillSleep(_:)),
+            name: NSWorkspace.screensDidSleepNotification, object: nil
+        )
         installMainMenu()
         do {
             runner = try CommandRunner()
@@ -430,12 +434,15 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     func windowWillClose(_ notification: Notification) { suspendWorkspace() }
     func windowDidMiniaturize(_ notification: Notification) { suspendWorkspace() }
     func windowDidDeminiaturize(_ notification: Notification) { refresh() }
+    @objc private func displayWillSleep(_ notification: Notification) { desktop.noteLeavingWorkspace() }
+    func applicationDidResignActive(_ notification: Notification) { desktop.noteLeavingWorkspace() }
     func applicationDidBecomeActive(_ notification: Notification) { checkNotificationAccess() }
     func applicationDidHide(_ notification: Notification) { suspendWorkspace() }
     func applicationDidUnhide(_ notification: Notification) { if workspaceVisible { refresh() } }
 
     private func suspendWorkspace() {
-        guard desktop.terminalOwner.isEmpty else { return }
+        desktop.noteLeavingWorkspace()
+        guard desktop.terminalOwner.isEmpty, ChangesWindow.editing == nil else { return }
         generation += 1
         waitingActivation = nil
         desktop.suspend()
@@ -1010,6 +1017,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         }
     }
     @objc private func stop() {
+        if let editing = ChangesWindow.editing { editing.makeKeyAndOrderFront(nil); return }
         guard workspace.canStop, !busy, !shuttingDown, !desktop.busy, desktop.confirmation == nil, desktop.flushForms(),
               let runner, let identity, status?.instance_key == identity.instance_key, status?.data_dir == identity.data_dir else { return }
         requestShutdown(runner, identity, terminating: nil)
@@ -1035,6 +1043,10 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !shuttingDown, window?.attachedSheet == nil else { return .terminateCancel }
+        if let editing = ChangesWindow.editing {
+            editing.makeKeyAndOrderFront(nil)
+            return .terminateCancel
+        }
         guard !desktop.busy, !workspace.busy, !workspace.settingUp else {
             presentWorkspace()
             notice = "Wait for the current action to finish, then quit again."
@@ -1045,7 +1057,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             let alert = NSAlert()
             alert.messageText = "AgentPane couldn’t identify the selected service"
             alert.informativeText = "Quitting the app may leave a service running." +
-                (desktop.hasDraft || hasComments ? " You’ll lose unsaved changes." : "")
+                (desktop.hasDraft ? " You’ll lose unsaved changes." : "")
             alert.addButton(withTitle: "Keep open")
             alert.addButton(withTitle: "Quit app only")
             return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
@@ -1053,8 +1065,6 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         requestShutdown(runner, identity, terminating: sender)
         return .terminateLater
     }
-
-    private var hasComments: Bool { desktop.hasComments }
 
     private func requestShutdown(_ runner: CommandRunner, _ identity: InstanceIdentity, terminating sender: NSApplication?) {
         timer?.invalidate()
@@ -1096,7 +1106,6 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         if desktop.pending != nil {
             details.append("A saved request has an unknown outcome. Stopping cannot undo it. Check the workspace before repeating it.")
         }
-        if hasComments { details.append("You’ll lose unsent line comments.") }
         guard !details.isEmpty else { return true }
         if quitting { details.append("Closing the window instead leaves the service running.") }
         let alert = NSAlert()
@@ -1115,10 +1124,10 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             list.documentView = tickets
             alert.accessoryView = list
         }
-        alert.addButton(withTitle: discard || hasComments ? "Keep editing" : (verifying ? "Cancel" : "Keep running"))
+        alert.addButton(withTitle: discard ? "Keep editing" : (verifying ? "Cancel" : "Keep running"))
         let stop = verifying ? "Verify stop" : (quitting ? "Stop work and quit" : "Stop service")
         let discardAndStop = quitting ? "Discard, stop service and quit" : "Discard and stop service"
-        alert.addButton(withTitle: discard || hasComments ? discardAndStop : stop).hasDestructiveAction = true
+        alert.addButton(withTitle: discard ? discardAndStop : stop).hasDestructiveAction = true
         return alert.runModal() == .alertSecondButtonReturn
     }
 
@@ -1148,7 +1157,6 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             switch result {
             case .success:
                 if let sender { sender.reply(toApplicationShouldTerminate: true); return }
-                desktop.reviewNotes.removeAll()
                 suspendWorkspace()
                 workspace.status = nil
                 workspace.startFailure = nil

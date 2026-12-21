@@ -30,6 +30,7 @@ private struct TaskPage: View {
     @State private var readError = ""
     @State private var reload = 0
     @State private var openedReport: TaskReport?
+    @State private var evidenceResult: EvidenceResult?
 
     private var model: DesktopModel { context.model }
     private var task: J { ticket.task }
@@ -87,6 +88,9 @@ private struct TaskPage: View {
         .background(Color(nsColor: .textBackgroundColor))
         .sheet(item: $openedReport) { report in
             ReportReader(model: model, report: report)
+        }
+        .sheet(item: $evidenceResult) { result in
+            RequirementEvidenceView(model: model, result: result)
         }
         .task(id: [model.page.rawValue, revision, attempt["content_revision"].text, String(reload)]) {
             guard model.page == .inbox, !attempt.id.isEmpty,
@@ -448,6 +452,11 @@ private struct TaskPage: View {
             HStack {
                 Text("Verification").font(.headline)
                 DesktopHelp("Verification", "Only checks and reviews linked to this result count. Open a row to inspect the evidence in Decisions.")
+            }
+            if let result = EvidenceResult.current(context) {
+                Button("Evidence by requirement…") { evidenceResult = result }.desktopAction(.navigation)
+            } else if !context.attempt["candidate_hash"].text.isEmpty {
+                Text("Requirement evidence is unavailable. Refresh to check the saved result.").foregroundColor(.orange)
             }
             if rows.isEmpty {
                 if context.single, context.currentRun, case .array(let checks) = context.run["selected_check_ids"], checks.isEmpty {

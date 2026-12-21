@@ -5,6 +5,20 @@
 AgentPane checks the selected agents and their access for the task. A local
 sign-in check alone cannot confirm either. See [preparing a task](PROJECT_SETUP.md).
 
+## Private review and progress data
+
+The Mac app keeps unsent feedback, progress summaries and evidence links
+in its private local storage. Treat notes and file paths as sensitive.
+AgentPane retains up to 32 automatic and 32 manual progress summaries.
+It saves identifiers and fingerprints for **While away** in local
+preferences. These local records are separate from service backups.
+
+Linking local evidence records the path and fingerprint of a PNG, JPEG,
+HEIC, MOV or MP4 file up to 512 MiB. AgentPane checks the file before
+revealing it in Finder. It does not upload the file or turn a manual
+link into a passing test. Review the actual text before sending a side
+question, passing instructions to another provider or queueing a draft.
+
 ## Task documents
 
 Submitted Markdown and HTML stay with the task in the local database and

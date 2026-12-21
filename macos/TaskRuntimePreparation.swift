@@ -188,7 +188,9 @@ private struct TaskRuntimeRole {
         ])
         return .send(PreparationCommand(activationID, "Applying \(name) to this task", body, grant: grant, validate: {
             let result = $0["result"]
-            return result["entity_id"] == scope.task["id"] && result["state"] == "task_profile_activated" &&
+            let expected = scope.replacement == nil ? "task_profile_activated" : "replacement_eligible_at_safe_boundary"
+            return result["entity_id"] == scope.task["id"] && result["state"].text == expected &&
+                (scope.replacement == nil || result["detail"]["capability_key"] == row["capability_key"]) &&
                 result["detail"]["role"] == row["role"] && result["detail"]["settings_revision"] == row["requested_revision"]
         }))
     }
@@ -210,6 +212,9 @@ private func runtimeGrant(_ scope: PreparationScope, team: [TaskRuntimeRole]) th
     let key = desktopDigest(String(decoding: try encoder.encode(binding), as: UTF8.self))
     var lines = [scope.projectSetup ? "Check access for future tasks in a separate workspace." :
         scope.project["display_name"].text + " · " + scope.task["title"].text]
+    if scope.replacement != nil {
+        lines.append("Check only this replacement Implementer. The handoff requires a separate confirmation.")
+    }
     if !checks.isEmpty {
         let followUps = checks.filter { $0.role != "final_verifier" }.count
         let starts = checks.count == 1 ? "one test" : "\(checks.count) tests"
@@ -237,9 +242,10 @@ private func runtimeGrant(_ scope: PreparationScope, team: [TaskRuntimeRole]) th
 func taskRuntimeStep(_ scope: PreparationScope, rows: [J]) throws -> PreparationStep {
     let task = scope.task, project = scope.project, trip = project["trip"]
     let setup = activatedSetup(scope), configuration = trip["configuration"]
-    let validTask = !task.id.isEmpty && task["project_id"] == project["id"] && task["lifecycle"] == "backlog" &&
+    let validDraft = !task.id.isEmpty && task["project_id"] == project["id"] && task["lifecycle"] == "backlog" &&
         !task["archived"].flag && task["active_attempt"].isNull &&
         (task["workflow"]["family"] == "trip" || (task["workflow"].isNull && !scope.main))
+    let validTask = scope.replacement?.matches(task, state: scope.state) ?? validDraft
     guard !project.id.isEmpty, scope.projectSetup ? task.isNull && !scope.main : validTask,
           trip["readiness"] == "ready", !setup.isNull,
           !configuration.id.isEmpty, configuration["id"] == trip["active_config_revision_id"],
@@ -247,7 +253,8 @@ func taskRuntimeStep(_ scope: PreparationScope, rows: [J]) throws -> Preparation
           rows.count == RunRole.tripOrder.count, scope.roles.count == rows.count else { throw DesktopError.stale }
 
     var team: [TaskRuntimeRole] = []
-    for key in RunRole.tripOrder {
+    let keys = scope.replacement == nil ? RunRole.tripOrder : ["implementer"]
+    for key in keys {
         let setting = task.setting(key)
         guard let row = rows.first(where: { $0["role"].text == key }),
               let chosen = scope.roles[key], chosen.complete, TicketRole(row["config"]) == chosen else { throw DesktopError.stale }
@@ -314,7 +321,8 @@ func taskRuntimeStep(_ scope: PreparationScope, rows: [J]) throws -> Preparation
         }) else { throw DesktopError.stale }
     }
     if let missing {
-        let allDefaults = outstanding.count == team.count && outstanding.allSatisfy { !$0.custom && $0.link.isNull }
+        let allDefaults = scope.replacement == nil && outstanding.count == team.count &&
+            outstanding.allSatisfy { !$0.custom && $0.link.isNull }
         return missing.prepare(scope, allDefaults: allDefaults)
     }
     let grant = try runtimeGrant(scope, team: team)

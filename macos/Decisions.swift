@@ -173,7 +173,7 @@ struct DecisionContext {
         if page == .inbox {
             return boundResult && run["guidance_changes"] == .array([]) && offersRun("accept_result")
         }
-        return reviewingResult || offersRun("accept_result") || offersRun("request_rework")
+        return reviewingResult || offersRun("accept_result") || offersRun("request_rework") || (boundResult && inactiveWriter)
     }
     var retired: Bool {
         single && [task["workflow"]["preset"], run["preset"]].contains { !$0.isNull && $0 != "single_agent" }
@@ -498,6 +498,7 @@ struct DecisionContext {
     }
 
     fileprivate func submit(_ title: String, _ request: J, _ effect: String, route: DecisionRoute = .command,
+                feedbackFor reviewTarget: ChangeTarget? = nil,
                 success: (() -> Void)? = nil) {
         let access = task["task_access"]
         let accessControl = access["state"].oneOf("active", "blocked") && access["grant_id"].present &&
@@ -536,7 +537,8 @@ struct DecisionContext {
             detail += "\n" + technical
             technical = ""
         }
-        model.submit(path, body: payload, confirm: title, detail: detail, technicalDetail: technical, validate: { reply in
+        model.submit(path, body: payload, confirm: title, detail: detail, technicalDetail: technical,
+                     feedbackFor: reviewTarget, validate: { reply in
             matchesOutcome(reply["result"], for: request)
         }) { reply in
             let result = reply["result"]
@@ -617,7 +619,7 @@ struct DecisionsView: View {
                 TextField("Find a task by title or ID", text: $search).desktopFind(priority: 1)
                     .textFieldStyle(.roundedBorder).accessibilityLabel("Find a task")
                 if !search.isEmpty { Button("Clear") { search = "" } }
-                UnsentReviewDrafts(model: model, excluding: context.showsResultDecision ? ChangeTarget(context)?.key : nil)
+                UnsentReviewDrafts(model: model, excluding: context.showsResultDecision ? ChangeTarget(context)?.reviewScope : nil)
                 Button("Refresh") { model.refresh() }.disabled(model.refreshing)
             }.padding(.horizontal, 16).padding(.top, 12)
             if context.task.isNull || (!search.trimmed.isEmpty && context.target["kind"] == "recovery_record") {
@@ -904,6 +906,10 @@ private struct TaskDecisions: View {
 
     private var checks: some View {
         panel("Selected checks") {
+            if context.project.checksHeld {
+                Label("New checks are on hold. Open Queue preview → Run limits on the board to release them. Running checks continue.",
+                      systemImage: "pause.circle")
+            }
             if context.single {
                 SingleChecks(context: context)
             } else {
@@ -1592,7 +1598,7 @@ private extension DecisionContext {
     var changesBlock: String? {
         if let reviewBlock { return reviewBlock }
         if providerHeld { return "Review the stopped agent in Sessions before requesting changes." }
-        if inactiveWriter { return "This agent is no longer active. Start a follow-up task with another agent." }
+        if inactiveWriter { return "The original agent is unavailable. You can copy your feedback into a new task and choose another agent." }
         if single && !offersRun("request_rework") { return "This result doesn’t allow a new run. Copy your feedback for a follow-up task." }
         return nil
     }
@@ -1627,8 +1633,7 @@ private struct ResultActions: View {
     @StateObject private var comparison: SavedComparison
     @State private var carry = false
     @State private var showNotes = false
-    @State private var acceptanceID: UUID?
-    @State private var discarding: String?
+    @State private var decisionID: UUID?
 
     init(context: DecisionContext, target: ChangeTarget) {
         self.context = context
@@ -1636,11 +1641,18 @@ private struct ResultActions: View {
         _comparison = StateObject(wrappedValue: SavedComparison.review(target))
     }
 
-    private var draft: String { ReviewNote.payload(comparison.feedback, notes: context.lineNotes) }
+    private var target: ChangeTarget { comparison.target }
+    private var review: ReviewDraft { model.review(for: target) }
+    private var draft: String { review.text }
     private var byteCount: Int { draft.utf8.count }
-    private var canSend: Bool { context.changesBlock == nil && !draft.isEmpty && byteCount <= ReviewNote.limit }
+    private var canEdit: Bool {
+        !comparison.commentSheetOpen && target.isCurrent(model) && context.reviewBlock == nil && model.reviewIssue(target) == nil &&
+            model.confirmation == nil && !model.busy && (context.changesBlock == nil || context.inactiveWriter)
+    }
+    private var canSend: Bool { canEdit && context.changesBlock == nil && !draft.isEmpty && byteCount <= ReviewNote.limit }
     private var canAccept: Bool {
-        draft.isEmpty && context.acceptanceBlock == nil && comparison.target.isCurrent(model) && comparison.verified
+        !comparison.commentSheetOpen && draft.isEmpty && model.formsAvailable && context.acceptanceBlock == nil &&
+            target.isCurrent(model) && comparison.verified
     }
     private var acceptanceEffect: String {
         let effect = context.main ? "Changes stay in your original folder. Nothing is committed." :
@@ -1674,13 +1686,23 @@ private struct ResultActions: View {
                 }.font(.callout).foregroundColor(.secondary)
                 Spacer(minLength: 0)
                 if !draft.isEmpty {
-                    Button(comparison.feedbackTitle(context.lineNotes)) { showNotes.toggle() }
-                        .popover(isPresented: $showNotes) {
+                    Button(review.title) { showNotes.toggle() }.disabled(comparison.commentSheetOpen)
+                        .sheet(isPresented: $showNotes) {
                             ReviewNotes(model: model, comparison: comparison).padding().frame(width: 420)
                         }
                 }
             }
             PreviewStatus(comparison: comparison)
+            if context.page == .inbox {
+                UnsentReviewDrafts(model: model, excluding: target.reviewScope, taskID: context.task.id)
+            }
+            ReviewSaveStatus(model: model, target: target)
+            if comparison.commentSheetOpen {
+                Text("Finish the open comment in Changes before deciding.").foregroundColor(.orange)
+            }
+            if let issue = model.reviewIssue(target) {
+                Text(verbatim: issue).foregroundColor(.orange)
+            }
             if comparison.loading {
                 Text("Verifying files before acceptance…").foregroundColor(.secondary)
             } else if !comparison.error.isEmpty || !comparison.unverified.isEmpty {
@@ -1708,16 +1730,17 @@ private struct ResultActions: View {
                 }
                 Text(verbatim: acceptanceEffect)
                 if !draft.isEmpty {
-                    Text("Send or discard the unsent feedback before accepting.").foregroundColor(.orange)
+                    Text("Finish or discard your saved feedback before accepting.").foregroundColor(.orange)
                 }
                 HStack {
-                    if !draft.isEmpty {
-                        Button("Discard feedback…", role: .destructive) { discarding = draft }
-                            .disabled(model.pending != nil || model.busy || model.readOnly || model.confirmation != nil)
+                    if let form = model.reviewForm(target) {
+                        Button("Discard feedback…", role: .destructive) { _ = model.discardForm(form) }
+                            .disabled(comparison.commentSheetOpen || model.pending != nil || model.busy || model.readOnly || model.confirmation != nil)
                     }
                     Spacer()
-                    Button(draft.isEmpty ? "Request changes…" : "Edit and send…") { comparison.editingFeedback = true }
-                        .desktopAction(.secondary).disabled(context.changesBlock != nil)
+                    Button(context.inactiveWriter ? "Prepare follow-up…" : draft.isEmpty ? "Request changes…" : "Edit and send…") {
+                        comparison.editingFeedback = true
+                    }.desktopAction(.secondary).disabled(!canEdit)
                     Button("Accept result…") { submit(rework: false) }
                         .desktopAction(.primary).disabled(!canAccept)
                 }
@@ -1725,49 +1748,52 @@ private struct ResultActions: View {
         }
         .font(.callout)
         .onAppear { comparison.load(model) }
-        .onDisappear {
-            comparison.feedback = ""
-            comparison.editingFeedback = false
-        }
-        .alert("Discard unsent feedback?", isPresented: Binding(get: { discarding != nil }, set: {
-            if !$0 { discarding = nil }
-        }), presenting: discarding) { snapshot in
-            Button("Keep feedback", role: .cancel) {}
-            Button("Discard feedback", role: .destructive) {
-                guard draft == snapshot, comparison.target.isCurrent(model), model.pending == nil, !model.busy,
-                      model.confirmation == nil else { model.showError(DesktopError.stale.localizedDescription); return }
-                comparison.feedback = ""
-                model.reviewNotes[comparison.target.key] = nil
-            }
-        } message: { _ in
-            Text("This removes your message and line comments for this result. You can’t undo it.")
-        }
         .onChange(of: comparison.verified) { verified in
             // The separate window can discover a verification failure while the sheet is open.
-            guard !verified, let acceptanceID, model.confirmation?.id == acceptanceID else { return }
+            guard !verified, draft.isEmpty, let decisionID, model.confirmation?.id == decisionID else { return }
             model.cancelConfirmation()
             model.showError("Acceptance stopped. Retry the comparison before deciding.")
         }
-        .protectEdits(model, name: "review feedback", when: !comparison.feedback.isEmpty)
+        .onChange(of: comparison.commentSheetOpen) { open in
+            guard open, let decisionID, model.confirmation?.id == decisionID else { return }
+            model.cancelConfirmation()
+            model.showError("Finish the open comment in Changes before deciding.")
+        }
     }
 
     @ViewBuilder private var editor: some View {
-        entry("Feedback for the agent", $comparison.feedback)
+        entry("Feedback for the agent", Binding(get: { review.feedback }, set: { value in
+            model.updateReview(target) { $0.feedback = value }
+        })).disabled(!canEdit)
         if !context.single {
             Toggle("Keep plan approval if scope and role settings are unchanged", isOn: $carry)
                 .disabled(!context.attempt["plan_hash"].filled)
             if !context.attempt["plan_hash"].filled { Text("No approved plan is available to keep.") }
         }
         if let reason = context.changesBlock { Text(verbatim: reason).foregroundColor(.orange) }
+        if context.inactiveWriter {
+            Text("The new draft includes the task and result IDs. Files and permissions stay with this task. Your feedback stays here too.")
+        }
         if draft.isEmpty { Text("Describe what to change or add a line comment.") }
         ReviewBudget(bytes: byteCount)
         HStack {
             if !draft.isEmpty { CopyReviewText(title: "Copy feedback", text: draft) }
-            DesktopHelp("Send feedback", "Sending starts another run and can use provider credits. Your feedback and line comments, including file names and line numbers, use \(byteCount) of \(ReviewNote.limit) bytes.")
+            if !context.inactiveWriter {
+                DesktopHelp("Send feedback", "Sending starts another run and can use provider credits. Your feedback and line comments, including file names and line numbers, use \(byteCount) of \(ReviewNote.limit) bytes.")
+            }
             Spacer()
             Button("Hide feedback") { comparison.editingFeedback = false }.keyboardShortcut(.cancelAction)
-                .help("Keep editing later on this screen.")
-            Button("Send feedback…") { submit(rework: true) }.desktopAction(.primary).disabled(!canSend)
+                .help("Keep editing later on this Mac.")
+            if context.inactiveWriter {
+                Button("Draft follow-up") {
+                    guard canEdit, !draft.isEmpty, model.flushForms() else { return }
+                    model.newFollowUpDraft(projectID: context.project.id, taskID: context.task.id,
+                                           request: review.followUpRequest(context.task),
+                                           criteria: context.task["acceptance_criteria"].items.map(\.text))
+                }.desktopAction(.primary).disabled(!canEdit || draft.isEmpty || byteCount > ReviewNote.limit)
+            } else {
+                Button("Send feedback…") { submit(rework: true) }.desktopAction(.primary).disabled(!canSend)
+            }
         }
     }
 
@@ -1780,7 +1806,6 @@ private struct ResultActions: View {
         let title = rework ? "Send feedback" : "Accept result"
         let result = context.run["result"]
         let attempt = context.attempt
-        let notes = context.lineNotes
         let request: J
         var effect = rework ? "Start another run for this task. This can use provider credits." : acceptanceSummary
         if context.single {
@@ -1807,12 +1832,11 @@ private struct ResultActions: View {
                 effect += "\n\n" + draft
             }
         }
-        context.submit(title, request, effect, route: context.single ? .workflow : .command) {
-            comparison.feedback = ""
+        context.submit(title, request, effect, route: context.single ? .workflow : .command,
+                       feedbackFor: rework ? target : nil) {
             comparison.editingFeedback = false
-            model.reviewNotes[comparison.target.key]?.removeAll { notes.contains($0) }
         }
-        if !rework { acceptanceID = model.confirmation?.id }
+        decisionID = model.confirmation?.id
     }
 }
 
@@ -2575,7 +2599,7 @@ private struct TripCheck: View {
             Text(context.allows("retry")
                  ? "This check didn’t pass. Read the evidence, then choose Retry in Controls to run it again."
                  : "This check didn’t pass. Read the evidence and review the available actions in Controls.")
-        } else if !run.checkInProgress {
+        } else if !run.checkInProgress && !context.project.checksHeld {
             Text("Approved for this task. AgentPane runs this check automatically.")
         }
     }
@@ -2616,7 +2640,7 @@ private struct TripCheck: View {
                 context.submit(title, ["kind": "check_run", "attempt_id": selection["attempt_id"], "check_id": selection["check_id"],
                     "expected_candidate_hash": context.attempt["candidate_hash"]],
                                "Request a service check using the existing permission.\n" + scope, route: .operation)
-            }.desktopAction(.primary)
+            }.desktopAction(.primary).disabled(context.project.checksHeld)
         }
         if familyAllowed {
             DisclosureGroup("Allow future checks in this project…") {
@@ -2670,6 +2694,8 @@ private struct SingleChecks: View {
         } else {
             if context.singleChecksComplete {
                 Text("All selected checks passed on this result.")
+            } else if context.project.checksHeld {
+                Text("Approved checks will wait until you release the hold.")
             } else if context.task["task_access"]["state"] == "active" {
                 Text("The selected checks can run automatically under this task’s full access.")
             } else {
@@ -2747,7 +2773,8 @@ private struct SingleChecks: View {
                 } else if !context.boundResult {
                     Text("Refresh to verify the saved result before allowing a check.")
                 } else if check["authorization"] == "authorized" && !failed {
-                    Text("Permission granted. Waiting for the check to finish.")
+                    Text(context.project.checksHeld ? "Permission granted. New checks are on hold."
+                         : "Permission granted. Waiting for the check to finish.")
                 } else {
                     Text("No current request matches this check. Refresh before deciding.")
                 }

@@ -3032,6 +3032,31 @@ pub fn execute_with_runtime(
                 if *paused { "paused" } else { "running" },
             )
         }
+        HumanCommand::SetRunControls {
+            project_id,
+            expected_version,
+            settings,
+            reset,
+            ..
+        } => {
+            let controls = crate::scheduler::run_controls::update(
+                &transaction,
+                project_id,
+                *expected_version,
+                settings,
+                *reset,
+                &now,
+            )?;
+            let mut updated = result(
+                operation_id,
+                "project",
+                project_id.clone(),
+                Some(expected_version + 1),
+                "run_controls_updated",
+            );
+            updated.detail = serde_json::json!({"run_controls":controls});
+            updated
+        }
         HumanCommand::UpdateProjectSettings {
             project_id,
             expected_version,
@@ -6122,8 +6147,10 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
             FROM projects p WHERE p.internal_purpose IS NULL ORDER BY p.display_name")?;
         let rows = statement
             .query_map([], |row| {
+                let id = row.get::<_, String>(0)?;
                 Ok(ProjectDto {
-                    id: row.get(0)?,
+                    run_controls: crate::scheduler::run_controls::load(&connection, &id)?,
+                    id,
                     display_name: row.get(1)?,
                     repository_path: row.get::<_, String>(2)?.into(),
                     repository_identity: row.get::<_, String>(3)?.into(),
@@ -6192,6 +6219,14 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
                 ORDER BY s.created_at DESC LIMIT 1
             ),
             'candidate_hash',a.candidate_hash,'accepted_snapshot_id',a.accepted_snapshot_id,
+            'candidate_publication',(
+                SELECT json_object('id',f.id,'snapshot_id',s.id,'completed_at',f.updated_at)
+                FROM freeze_intents f JOIN snapshots s ON s.id=f.result_snapshot_id
+                  AND s.attempt_id=a.id AND s.kind='candidate' AND s.complete=1
+                  AND s.manifest_hash=a.candidate_hash
+                WHERE f.rowid=(SELECT rowid FROM freeze_intents WHERE attempt_id=a.id
+                    AND kind='candidate' AND state='complete' ORDER BY rowid DESC LIMIT 1)
+            ),
             'parent_attempt_id',a.parent_attempt_id,'workflow_version',a.workflow_version,
             'workflow_hash',a.workflow_hash,'structured_plan_id',a.structured_plan_id,
             'config_revision_id',(SELECT active_config_revision_id FROM trip_project_state
@@ -6426,6 +6461,12 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
             'attempt_id',a.id,'role',rg.role,'generation',rg.generation,
             'config_revision',rg.config_revision,'lane_id',rg.lane_id,
             'generation_status',rg.status,
+            'latest_checkpoint_id',CASE WHEN rg.role='implementer' AND s.status='exited' THEN (
+                SELECT f.result_snapshot_id FROM freeze_intents f
+                WHERE f.attempt_id=a.id AND f.source_role_generation_id=rg.id
+                  AND f.kind='checkpoint' AND f.state='complete'
+                ORDER BY f.updated_at DESC,f.rowid DESC LIMIT 1
+            ) END,
             'has_newer_generation',EXISTS(
                 SELECT 1 FROM role_generations newer
                  WHERE newer.attempt_id=rg.attempt_id AND newer.role=rg.role
@@ -6618,7 +6659,13 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
     }
     let check_suites=json_rows_no_param(&connection,"SELECT json_object('id',id,'project_id',project_id,'name',name,'position',position,'executable',executable,'arguments',json(arguments_json),'timeout_seconds',timeout_seconds,'enabled',enabled,'version',version) FROM check_suites ORDER BY project_id,position,name")?;
     let checks=json_rows_no_param(&connection,"SELECT json_object('id',id,'attempt_id',attempt_id,'candidate_hash',candidate_hash,'check_id',check_id,'selected_check_revision',selected_check_revision,'suite_name',suite_name,'suite_version',check_suite_version,'executable',executable,'arguments',json(arguments_json),'status',status,'launch_state',launch_state,'launch_error',launch_error,'failure_category',json_extract(evidence_json,'$.failure_category'),'exit_code',exit_code,'inputs_hash',inputs_hash,'acceptance_coverage',json(acceptance_coverage_json),'elapsed_millis',elapsed_millis,'freshness_state',freshness_state,'evidence',json(evidence_json),'created_at',created_at,'finished_at',finished_at) FROM check_runs ORDER BY created_at DESC LIMIT 200")?;
-    let switches=json_rows_no_param(&connection,"SELECT json_object('id',si.id,'attempt_id',si.attempt_id,'role',si.role,'lane_id',COALESCE((SELECT lane_id FROM role_generations WHERE id=si.old_generation_id),(SELECT lane_id FROM role_generations WHERE id=si.new_generation_id),'default'),'old_generation_id',si.old_generation_id,'new_generation_id',si.new_generation_id,'requested_settings_revision',si.requested_settings_revision,'checkpoint_snapshot_id',si.checkpoint_snapshot_id,'handoff',CASE WHEN json_valid(si.handoff_json) THEN json(si.handoff_json) ELSE json_object('malformed_handoff',1) END,'state',si.state,'updated_at',si.updated_at) FROM switch_intents si ORDER BY si.created_at DESC LIMIT 200")?;
+    let switches=json_rows_no_param(&connection,"SELECT json_object('id',si.id,'attempt_id',si.attempt_id,'role',si.role,'lane_id',COALESCE((SELECT lane_id FROM role_generations WHERE id=si.old_generation_id),(SELECT lane_id FROM role_generations WHERE id=si.new_generation_id),'default'),'old_generation_id',si.old_generation_id,'new_generation_id',si.new_generation_id,'requested_settings_revision',si.requested_settings_revision,'checkpoint_snapshot_id',si.checkpoint_snapshot_id,'handoff',CASE WHEN json_valid(si.handoff_json) THEN json(si.handoff_json) ELSE json_object('malformed_handoff',1) END,'state',si.state,'updated_at',si.updated_at,
+        'rejection',CASE WHEN si.role='implementer' AND si.state='rejected' THEN (
+            SELECT json_extract(event.detail_json,'$.reason')
+            FROM audit_events event WHERE event.entity_kind='switch_intent' AND event.entity_id=si.id
+              AND event.event_code='switch.dispositioned_after_failure' AND json_valid(event.detail_json)
+            ORDER BY event.rowid DESC LIMIT 1
+        ) END) FROM switch_intents si ORDER BY si.created_at DESC LIMIT 200")?;
     let mut recovery = json_rows_no_param(
         &connection,
         r#"
@@ -11059,7 +11106,13 @@ impl AttentionSources<'_> {
                             .as_ref()
                             .is_some_and(|blocker| blocker.owner == DecisionOwner::Human)
                 })?;
-                if decision.reason_code == "scheduler.queue_paused" {
+                if matches!(
+                    decision.reason_code.as_str(),
+                    "scheduler.queue_paused"
+                        | "scheduler.run_paused"
+                        | "scheduler.start_limit"
+                        | "scheduler.failure_limit"
+                ) {
                     return None;
                 }
                 let reason = decision
@@ -11857,6 +11910,18 @@ pub(crate) fn plain_scheduler_reason(reason_code: &str) -> Option<String> {
         }
         "scheduler.queue_paused" => {
             "Automatic start is off for this project. You can prepare just this ticket, then choose Continue to start it."
+        }
+        "scheduler.run_paused" => {
+            "You paused automatic starts for this run. Resume starts in the queue."
+        }
+        "scheduler.start_limit" => {
+            "This run reached its automatic start limit. Raise the limit or reset the counts in the queue."
+        }
+        "scheduler.failure_limit" => {
+            "This run reached its consecutive failure limit. Review the failures, then reset the counts in the queue."
+        }
+        "scheduler.project_capacity_full" => {
+            "This project has reached its task limit. Wait for a slot or raise the limit in the queue."
         }
         "scheduler.repository_claim_active" => {
             "Another task is using this repository. This task starts automatically when that task finishes."
@@ -15296,8 +15361,14 @@ fn single_agent_check_projection(
             .query_row(
                 "SELECT id,status,exit_code,freshness_state FROM check_runs
                  WHERE attempt_id=?1 AND candidate_hash=?2 AND check_id=?3
+                   AND selected_check_revision=?4
                  ORDER BY created_at DESC,rowid DESC LIMIT 1",
-                params![attempt_id, identity.candidate_hash, check_id],
+                params![
+                    attempt_id,
+                    identity.candidate_hash,
+                    check_id,
+                    result.selected_check_revision
+                ],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;

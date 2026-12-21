@@ -398,7 +398,6 @@ struct WorkspaceRecovery: View {
         }
         if status.login_pending != nil || status.login_enabled { return "Finish any login change and disable start at login first." }
         if desktop.hasDraft { return "Save or discard open edits first." }
-        if desktop.hasComments { return "Finish your unsent comments first." }
         if !desktop.storageAvailable { return "Refresh to check saved requests first." }
         return status.canStartFresh ? nil : "Refresh to check the service status."
     }
@@ -421,7 +420,7 @@ struct WorkspaceRecovery: View {
                     Text("One action is still unconfirmed in this workspace. Keep this folder and its saved request. Nothing is sent again when you check the connection.")
                     Text("Reconnect to this workspace and choose Check request status. If it stays offline, copy the recovery details for support. Don’t repeat the action.")
                 }
-                if desktop.hasComments { UnsentReviewDrafts(model: desktop) }
+                UnsentReviewDrafts(model: desktop)
                 if let diagnostic = model.installFailure?.recoveryDiagnostic {
                     recoveryHold(diagnostic)
                 } else if desktop.workspaceIndex.restoreHeld {

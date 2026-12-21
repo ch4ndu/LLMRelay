@@ -315,6 +315,7 @@ fn post_json(
                 "Couldn’t check this project or preview the guide. Refresh the project and choose a committed text file.")),
         "/api/snapshot-diff" | "/api/accepted-patch" | "/api/accepted-files" => {
             use crate::snapshot::comparison::{read, View};
+            let mut body = body;
             let view = if path == "/api/accepted-files" {
                 if body.get("index").and_then(Value::as_u64).is_none() {
                     return Err(error(
@@ -331,6 +332,8 @@ fn post_json(
                     ));
                 }
                 View::AcceptedPatch
+            } else if let Some(id) = body.as_object_mut().and_then(|b| b.remove("review_snapshot_id")) {
+                View::SinceReview(typed(id)?)
             } else {
                 View::Comparison
             };

@@ -11,6 +11,8 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+pub(crate) mod run_controls;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DispatchPlan {
     pub task_id: String,
@@ -52,6 +54,7 @@ struct ReadyTask {
     task_version: i64,
     project_version: i64,
     queue_paused: bool,
+    controls_enabled: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -121,8 +124,19 @@ fn recorded_admission_hold(
     Ok(explanation.filter(|explanation| {
         explanation.reason_code.starts_with("scheduler.")
             && explanation.disposition != DecisionDisposition::Ready
+            && !is_run_control_hold(&explanation.reason_code)
             && explanation.observed_revision.task_version == Some(version)
     }))
+}
+
+fn is_run_control_hold(reason: &str) -> bool {
+    matches!(
+        reason,
+        "scheduler.run_paused"
+            | "scheduler.start_limit"
+            | "scheduler.failure_limit"
+            | "scheduler.project_capacity_full"
+    )
 }
 
 fn scheduler_capacity(connection: &Connection) -> Result<(i64, Vec<serde_json::Value>)> {
@@ -158,9 +172,11 @@ fn load_ready_tasks(connection: &Connection) -> Result<Vec<ReadyTask>> {
         "SELECT t.id,p.id,p.repository_identity,p.repository_path,p.base_revision,
                 t.attention='run_next_requested',t.version,p.version,p.queue_paused,
                 EXISTS(SELECT 1 FROM task_access_grants
-                    WHERE task_id=t.id AND state IN ('queued','active'))
+                    WHERE task_id=t.id AND state IN ('queued','active')),
+                controls.started_at IS NOT NULL
          FROM tasks t JOIN projects p ON p.id=t.project_id
          LEFT JOIN scheduler_projects sp ON sp.project_id=p.id
+         LEFT JOIN project_run_controls controls ON controls.project_id=p.id
          WHERE t.lifecycle='ready' AND t.archived_at IS NULL
          ORDER BY COALESCE(sp.last_claimed_at,''),t.priority DESC,t.manual_order,t.created_at,t.rowid",
     )?;
@@ -177,6 +193,7 @@ fn load_ready_tasks(connection: &Connection) -> Result<Vec<ReadyTask>> {
                 project_version: row.get(7)?,
                 queue_paused: row.get(8)?,
                 has_task_access: row.get(9)?,
+                controls_enabled: row.get(10)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -308,6 +325,24 @@ fn evaluate_ready_task(
             None,
             Vec::new(),
         ));
+    }
+    if task.controls_enabled {
+        let controls = run_controls::load(connection, &task.project_id)?;
+        let automatic = !task.single_step && (!task.queue_paused || task.has_task_access);
+        if let Some((reason, owner)) = run_controls::hold(&controls, automatic) {
+            return Ok(blocked_scheduler_evaluation(
+                &task,
+                reason,
+                DecisionEvidenceState::Pending,
+                owner,
+                serde_json::to_value(controls)?,
+                None,
+                prerequisites,
+                SchedulerMutation::None,
+                None,
+                Vec::new(),
+            ));
+        }
     }
     if global_active >= 2 {
         return Ok(blocked_scheduler_evaluation(
@@ -927,7 +962,9 @@ fn blocked_scheduler_evaluation(
     let blocker = scheduler_prerequisite(reason_code, state, owner, evidence, message);
     let disposition = if matches!(
         reason_code,
-        "scheduler.global_capacity_full" | "scheduler.manager_capacity_full"
+        "scheduler.global_capacity_full"
+            | "scheduler.manager_capacity_full"
+            | "scheduler.project_capacity_full"
     ) {
         DecisionDisposition::RetryDeferred
     } else if state == DecisionEvidenceState::Pending {
@@ -1036,10 +1073,11 @@ fn scheduler_decision(
         },
         observed_revision: DecisionObservedRevision {
             task_version: Some(task.task_version),
-            project_version: matches!(
-                reason_code,
-                "scheduler.queue_paused" | "scheduler.ready_for_admission"
-            )
+            project_version: (is_run_control_hold(reason_code)
+                || matches!(
+                    reason_code,
+                    "scheduler.queue_paused" | "scheduler.ready_for_admission"
+                ))
             .then_some(task.project_version),
             ..DecisionObservedRevision::default()
         },
@@ -1212,6 +1250,7 @@ impl Scheduler {
             base_revision,
             single_step,
             has_task_access,
+            controls_enabled,
             ..
         } = candidate;
         crate::workflow::require_workspace_execution_supported(&transaction, &task_id)?;
@@ -1318,6 +1357,12 @@ impl Scheduler {
         transaction.execute("INSERT INTO claims(id,task_id,attempt_id,repository_identity,state,created_at,updated_at,separate_workspace)
             VALUES(?1,?2,?3,?4,'reserved',?5,?5,?6)",
             params![claim_id,task_id,attempt_id,repository_identity,now,separate.then_some(&workspace_id)])?;
+        if controls_enabled && !single_step {
+            transaction.execute(
+                "INSERT INTO automatic_task_starts(attempt_id,project_id) VALUES(?1,?2)",
+                params![attempt_id, project_id],
+            )?;
+        }
         if has_task_access {
             task_access::bind_attempt_in(&transaction, &task_id, &attempt_id)?;
         }

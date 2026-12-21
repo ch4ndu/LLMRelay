@@ -214,6 +214,7 @@ struct WorkspaceTicket: Identifiable {
             if task["task_access"]["state"] == "active" { return (.queued, "Queued · Full access") }
             return (.queued, project["queue_paused"].flag ? "Queued · Manual starts" : "Queued")
         }
+        if task["progress"]["reason_code"] == "workflow.checks_held" { return (.running, "Checks on hold") }
         switch stage.isEmpty ? phase : stage {
         case "awaiting_plan_approval": return (.attention, "Approve plan")
         case "awaiting_implementation_authorization": return (.attention, "Allow file changes")

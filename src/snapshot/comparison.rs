@@ -321,12 +321,76 @@ fn manifest(id: &str, raw: &str, hash: &str, repository: &str) -> Result<Snapsho
 #[derive(PartialEq)]
 pub(crate) enum View {
     Comparison,
+    SinceReview(String),
     AcceptedPatch,
     AcceptedFiles,
 }
 
+#[derive(PartialEq)]
+struct PreviousReview {
+    id: String,
+    hash: String,
+    base: String,
+    raw: String,
+}
+
+// Walk past a terminal replan only when its own event confirms the link.
+// A parent attempt by itself does not establish a user review.
+fn previous_review(
+    db: &Connection,
+    request: &Request,
+    repository: &str,
+    include_files: bool,
+) -> Result<Option<PreviousReview>> {
+    Ok(db.query_row(
+        "WITH RECURSIVE lineage(id) AS (
+             SELECT id FROM attempts WHERE id=?1 AND task_id=?2
+             UNION
+             SELECT parent.id FROM lineage
+             JOIN attempts child ON child.id=lineage.id
+             JOIN rework_intents i ON i.new_attempt_id=child.id AND i.state='completed'
+             JOIN attempts parent ON parent.id=i.parent_attempt_id AND parent.id=child.parent_attempt_id
+                 AND parent.task_id=?2 AND parent.status='reworked'
+             JOIN audit_events e ON e.operation_id=i.operation_id AND e.entity_id=child.id
+                 AND e.entity_kind='attempt' AND e.event_code='rework.terminal_replan.created'
+         )
+         SELECT s.id,s.manifest_hash,parent.base_revision,CASE WHEN ?4 THEN s.manifest_json ELSE '' END
+         FROM lineage JOIN attempts child ON child.id=lineage.id
+         JOIN rework_intents i ON i.new_attempt_id=child.id AND i.state='completed'
+         JOIN attempts parent ON parent.id=i.parent_attempt_id AND parent.id=child.parent_attempt_id
+             AND parent.task_id=?2 AND parent.status='reworked'
+         JOIN workspaces w ON w.attempt_id=parent.id AND w.repository_identity=?3
+         JOIN snapshots s ON s.id=i.snapshot_id AND s.attempt_id=parent.id AND s.workspace_id=w.id
+             AND s.complete=1 AND s.manifest_hash=parent.candidate_hash AND s.original_base=parent.base_revision
+         LEFT JOIN workflow_run_bindings run ON run.attempt_id=child.id
+         LEFT JOIN workflow_run_bindings prior ON prior.attempt_id=parent.id
+         WHERE NOT EXISTS(SELECT 1 FROM audit_events e WHERE e.operation_id=i.operation_id
+             AND e.event_code='rework.terminal_replan.created')
+         AND ((COALESCE(run.family,'trip')='trip' AND COALESCE(prior.family,'trip')='trip'
+              AND s.kind='accepted' AND s.id=parent.accepted_snapshot_id
+              AND EXISTS(SELECT 1 FROM audit_events e WHERE e.operation_id=i.operation_id
+                  AND e.entity_id=child.id AND e.actor_kind='human' AND e.entity_kind='attempt'
+                  AND e.event_code='rework.lineage.created'))
+           OR (run.family='single_agent' AND prior.family='single_agent'
+              AND run.parent_attempt_id=parent.id AND run.source_snapshot_id=s.id AND s.kind='candidate'
+              AND EXISTS(SELECT 1 FROM workflow_result_acceptances d
+                  JOIN workflow_result_bindings b ON b.id=d.result_binding_id AND b.attempt_id=parent.id
+                  WHERE d.operation_id=i.operation_id AND d.child_attempt_id=child.id
+                    AND d.decision='changes_requested' AND b.state='changes_requested'
+                    AND d.candidate_hash=s.manifest_hash AND b.candidate_hash=s.manifest_hash AND b.snapshot_id=s.id)
+              AND NOT EXISTS(SELECT 1 FROM single_agent_repair_receipts WHERE child_attempt_id=child.id)))",
+        params![request.attempt_id, request.task_id, repository, include_files],
+        |row| Ok(PreviousReview {
+            id: row.get(0)?,
+            hash: row.get(1)?,
+            base: row.get(2)?,
+            raw: row.get(3)?,
+        }),
+    ).optional()?)
+}
+
 pub(crate) fn read(store: &Store, artifacts: &Path, request: Request, view: View) -> Result<Value> {
-    let export = view != View::Comparison;
+    let export = matches!(view, View::AcceptedFiles | View::AcceptedPatch);
     ensure!(
         request.project_id.is_some() == (view == View::AcceptedFiles),
         "Invalid project binding"
@@ -366,10 +430,26 @@ pub(crate) fn read(store: &Store, artifacts: &Path, request: Request, view: View
     ensure!(candidate.original_base == base, "Incorrect attempt base");
     let mut response = serde_json::to_value(&request)?;
     response["baseline"] = json!(original.as_ref().map_or(&base, |(id, _, _)| id));
+    let previous = match &view {
+        View::SinceReview(id) => {
+            let review = previous_review(&*store.lock()?, &request, &repository, true)?
+                .filter(|v| &v.id == id)
+                .context("Previous review changed")?;
+            response["baseline"] = json!(id);
+            Some(review)
+        }
+        View::Comparison if request.index.is_none() => {
+            if let Some(review) = previous_review(&*store.lock()?, &request, &repository, false)? {
+                response["review_snapshot_id"] = json!(review.id);
+            }
+            None
+        }
+        _ => None,
+    };
     let mut files = Vec::new();
     let mut patch = patch::Patch::default();
     let mut visit = |changes: &mut [Change<'_>]| -> Result<()> {
-        if !export {
+        if view == View::Comparison {
             if let Some(policy) = policy.as_deref() {
                 identify_setup_files(changes, policy);
             }
@@ -390,7 +470,23 @@ pub(crate) fn read(store: &Store, artifacts: &Path, request: Request, view: View
         }
         Ok(())
     };
-    if view == View::AcceptedFiles {
+    if let Some(review) = &previous {
+        let saved = manifest(&review.id, &review.raw, &review.hash, &repository)?;
+        ensure!(
+            saved.original_base == review.base
+                && saved.baseline_snapshot_id == candidate.baseline_snapshot_id
+                && candidate.baseline_snapshot_id.as_ref() == original.as_ref().map(|b| &b.0),
+            "Inconsistent review baseline"
+        );
+        let paths = super::task_changed_paths(&saved, &candidate)?;
+        visit(&mut saved_changes(
+            &review.id,
+            &saved,
+            &candidate,
+            &paths,
+            request.index,
+        ))?;
+    } else if view == View::AcceptedFiles {
         ensure!(
             original.is_none() && candidate.baseline_snapshot_id.is_none(),
             "Not isolated"
@@ -413,14 +509,15 @@ pub(crate) fn read(store: &Store, artifacts: &Path, request: Request, view: View
             .context("Missing request")?
             .remove("index");
         patch.finish(&mut response);
-    } else if view == View::Comparison && request.index.is_some() {
+    } else if !export && request.index.is_some() {
         ensure!(response.get("file").is_some(), "No such change");
-    } else if view == View::Comparison {
+    } else if !export {
         response["files"] = Value::Array(files);
     }
     // The store lock is released during filesystem and Git reads.
+    let db = store.lock()?;
     ensure!(
-        store.lock()?.query_row(CURRENT, args, |row| {
+        db.query_row(CURRENT, args, |row| {
             Ok(
                 row.get_ref(0)? == rusqlite::types::ValueRef::Text(raw.as_bytes())
                     && row.get::<_, String>(1)? == repository
@@ -430,6 +527,12 @@ pub(crate) fn read(store: &Store, artifacts: &Path, request: Request, view: View
         })?,
         "Candidate changed"
     );
+    if previous.is_some() {
+        ensure!(
+            previous_review(&db, &request, &repository, true)? == previous,
+            "Previous review changed"
+        );
+    }
     Ok(response)
 }
 
@@ -658,6 +761,22 @@ fn main_changes<'a>(
         candidate.task_changed_paths == super::task_changed_paths(baseline, candidate)?,
         "Inconsistent checkout delta"
     );
+    Ok(saved_changes(
+        baseline_id,
+        baseline,
+        candidate,
+        &candidate.task_changed_paths,
+        index,
+    ))
+}
+
+fn saved_changes<'a>(
+    baseline_id: &'a str,
+    baseline: &'a SnapshotManifest,
+    candidate: &'a SnapshotManifest,
+    paths: &'a [String],
+    index: Option<usize>,
+) -> Vec<Change<'a>> {
     let lookup = |manifest: &'a SnapshotManifest, path: &str| {
         manifest
             .entries
@@ -666,8 +785,7 @@ fn main_changes<'a>(
             .map(|index| &manifest.entries[index])
             .filter(|entry| !entry.deleted)
     };
-    Ok(candidate
-        .task_changed_paths
+    paths
         .iter()
         .enumerate()
         .filter(|(i, _)| index.is_none_or(|wanted| wanted == *i))
@@ -676,7 +794,7 @@ fn main_changes<'a>(
                 .map_or(Before::Missing, |entry| Before::Saved(baseline_id, entry));
             Change::new(i, path, before, lookup(candidate, path), true)
         })
-        .collect())
+        .collect()
 }
 
 fn isolated_changes(

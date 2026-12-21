@@ -93,20 +93,23 @@ app requires macOS Accessibility access.
 
 ### Follow-up milestones
 
-1. **Preserve work.** Restore unsent line comments after quitting, flag
-   outdated comments, compare changes since the last review and turn an
-   unavailable writer's feedback into an editable linked draft.
-2. **Manage unattended work.** Preview what can run, what will wait and
-   why. Show known usage limits, cap starts and repeated failures, and
-   summarize changes since the user left. Let users hold new builds or
-   reduce concurrency while lightweight work continues.
-3. **Show evidence for each requirement.** Link checks, screenshots and
-   recordings to the reviewed result. Flag unverified behavior, explain
-   reused or repeated checks and offer a focused regression check after a fix.
-4. **Continue across agents.** Save progress before limits, preview a
-   provider handoff with missing context or files clearly identified, and
-   offer side questions in Watch separately from steering and queued notes.
-   Revalidate access before changing providers.
+The native beta includes A through D. The [walkthrough](NEXT_MILESTONE_PLAN.md#native-release-walkthrough)
+lists the checks for each path.
+
+1. **A · [Preserve work](OPERATIONS.md#review-a-saved-result).** Reopen
+   saved feedback, review stale notes and compare files with the last
+   result returned for changes. An unavailable Single agent writer can
+   leave the feedback in a separate editable draft.
+2. **B · [Manage unattended work](WORKFLOWS.md#manage-unattended-work).**
+   Preview queued work and known usage, limit starts and failures, hold
+   managed checks, reduce concurrency and see changes while away.
+3. **C · [Show evidence for each requirement](WORKFLOWS.md#review-requirement-evidence).**
+   Inspect matching, repeated and reused checks, link local media, flag
+   unverified requirements and prepare a focused regression task.
+4. **D · [Continue across agents](OPERATIONS.md#continue-with-another-agent).**
+   Keep local progress summaries and ask separate questions. Preview and
+   recheck a stopped TRIP Implementer's files and replacement access before
+   switching providers in a separate, single-lane workspace.
 5. **Connect native tools.** Turn screenshots, selected text, logs and
    GitHub or Linear issues into editable drafts. Add Mac Shortcuts, save
    successful tasks as recipes, reuse them from New task and prepare a

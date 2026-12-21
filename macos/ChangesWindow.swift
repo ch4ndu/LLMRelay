@@ -3,7 +3,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct ReviewNote: Identifiable, Equatable {
-    let id = UUID()
+    var id = UUID()
     let path, side: String
     let start, end: Int
     var text: String
@@ -34,12 +34,18 @@ struct ChangeTarget {
     let main: Bool
     let single: Bool
     let resultID: String
+    let reviewScope: DesktopForm.Scope?
 
     init?(_ context: DecisionContext) {
-        guard context.exactSnapshot, context.identity != nil, !context.attempt.id.isEmpty,
+        guard context.exactSnapshot, let identity = context.identity, !context.attempt.id.isEmpty,
               !context.single || context.boundResult else { return nil }
         resultID = context.run["result"].id
-        key = context.key + [context.snapshot.id, context.attempt["candidate_hash"].text, resultID]
+        reviewScope = DesktopForm.Scope.review(identity: identity, project: context.project, task: context.task)
+        let publication = context.attempt["candidate_publication"]
+        key = context.key + [context.snapshot.id, context.attempt["candidate_hash"].text, resultID,
+                             publication.id, publication["completed_at"].text, publication["snapshot_id"].text,
+                             context.project["repository_identity"].text, context.project["repository_path"].text,
+                             context.project["base_revision"].text, reviewScope == nil ? "view" : "review"]
         request = ["task_id": context.task["id"], "attempt_id": context.attempt["id"],
                    "snapshot_id": context.snapshot["id"], "candidate_hash": context.attempt["candidate_hash"]]
         main = context.main
@@ -48,10 +54,14 @@ struct ChangeTarget {
     }
 
     func isCurrent(_ model: DesktopModel) -> Bool {
-        guard !model.readOnly, model.identity?.instanceKey == key[0], model.identity?.incarnation == key[1],
+        guard !model.readOnly, let identity = model.identity, identity.instanceKey == key[0], identity.incarnation == key[1],
               let task = model.state["tasks"].items.first(where: { $0["id"] == request["task_id"] }),
               task["project_id"].text == key[2] else { return false }
         let attempt = task["active_attempt"], result = task["workflow"]["run"]["result"]
+        if let reviewScope,
+           reviewScope != DesktopForm.Scope.review(identity: identity, project: model.state.row("projects", key[2]), task: task) {
+            return false
+        }
         guard attempt["id"] == request["attempt_id"], attempt["candidate_hash"] == request["candidate_hash"],
               task["snapshots"].items.contains(where: {
                   $0["id"] == request["snapshot_id"] && $0["attempt_id"] == request["attempt_id"] &&
@@ -70,15 +80,19 @@ struct ChangeTarget {
 @MainActor
 final class SavedComparison: ObservableObject {
     let target: ChangeTarget
-    @Published var feedback = ""
+    fileprivate let previous: String?
     @Published var editingFeedback = false
+    @Published fileprivate(set) var commentSheetOpen = false
     @Published fileprivate var selectedFile: Int64?
     @Published private(set) var listing: J = .null
     @Published private(set) var error = ""
     @Published private(set) var loading = false
     @Published private(set) var unverified = Set<Int64>()
 
-    private init(target: ChangeTarget) { self.target = target }
+    fileprivate init(target: ChangeTarget, previous: String? = nil) {
+        self.target = target
+        self.previous = previous
+    }
 
     // Task, review controls and the diff window must observe the same verified
     // listing and the same preview failures. Release it with the final view.
@@ -120,11 +134,6 @@ final class SavedComparison: ObservableObject {
         return unknown == 0 ? counts : counts + " · \(unknown) unknown"
     }
 
-    func feedbackTitle(_ notes: [ReviewNote]) -> String {
-        let count = notes.count + (feedback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0 : 1)
-        return "Review feedback (\(count))"
-    }
-
     func load(_ model: DesktopModel, retry: Bool = false) {
         guard !loading, target.isCurrent(model), retry || (listing.isNull && error.isEmpty) else { return }
         loading = true
@@ -132,7 +141,7 @@ final class SavedComparison: ObservableObject {
         Task {
             defer { loading = false }
             do {
-                let page = try await model.readChanges(target)
+                let page = try await model.readChanges(target, previous: previous)
                 guard listing.isNull || (listing["baseline"] == page["baseline"] && listing["files"] == page["files"])
                 else { throw DesktopError.invalid }
                 listing = page
@@ -147,7 +156,7 @@ final class SavedComparison: ObservableObject {
 
     func fetch(_ item: J, model: DesktopModel) async throws -> J {
         do {
-            let result = try await model.readChanges(target, index: item.indexForDiff)
+            let result = try await model.readChanges(target, index: item.indexForDiff, previous: previous)
             try Task.checkCancellation()
             guard result["file"] == item, result["file"]["path"].text.utf8.elementsEqual(item["path"].text.utf8),
                   result["baseline"] == listing["baseline"] else { throw DesktopError.invalid }
@@ -165,13 +174,6 @@ final class SavedComparison: ObservableObject {
         case .refused, .invalid: return "Couldn’t match this result to the saved files. Check that the correct project folder is open, then try again."
         default: return "Couldn’t verify the comparison. Check the service and retry."
         }
-    }
-}
-
-extension DecisionContext {
-    var lineNotes: [ReviewNote] {
-        guard let target = ChangeTarget(self), target.isCurrent(model) else { return [] }
-        return model.reviewNotes[target.key] ?? []
     }
 }
 
@@ -515,11 +517,19 @@ private struct AcceptedReceipt: View {
 }
 
 @MainActor
-private final class ChangesWindow: NSObject, NSWindowDelegate {
+final class ChangesWindow: NSObject, NSWindowDelegate {
     static private var open: [[String]: ChangesWindow] = [:]
     private let window: NSWindow
     private let key: [String]
     private let comparison: SavedComparison
+
+    static var editing: NSWindow? {
+        open.values.first(where: { $0.window.attachedSheet != nil })?.window
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool { sender.attachedSheet == nil }
+    func windowWillBeginSheet(_ notification: Notification) { comparison.commentSheetOpen = true }
+    func windowDidEndSheet(_ notification: Notification) { comparison.commentSheetOpen = false }
 
     static func show(model: DesktopModel, comparison: SavedComparison) {
         let target = comparison.target
@@ -545,7 +555,7 @@ private final class ChangesWindow: NSObject, NSWindowDelegate {
         window.delegate = self
         window.title = "Changes — \(target.title)"
         window.collectionBehavior.insert(.fullScreenPrimary)
-        window.contentViewController = NSHostingController(rootView: ChangesView(model: model, comparison: comparison)
+        window.contentViewController = NSHostingController(rootView: ComparisonRange(model: model, original: comparison)
             .background(Color(nsColor: .windowBackgroundColor)))
         window.contentMinSize = NSSize(width: 860, height: 490)
         let screen = window.screen?.visibleFrame.size ?? NSSize(width: 1200, height: 800)
@@ -556,6 +566,33 @@ private final class ChangesWindow: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         Self.open[key] = nil
+    }
+}
+
+// Only the original comparison participates in review, acceptance and delivery.
+@MainActor
+private struct ComparisonRange: View {
+    @ObservedObject var model: DesktopModel
+    @ObservedObject var original: SavedComparison
+    @State private var history: SavedComparison?
+
+    var body: some View {
+        let previous = original.listing["review_snapshot_id"].text
+        let selected = history?.previous == previous ? history ?? original : original
+        VStack(spacing: 0) {
+            if !previous.isEmpty && original.target.isCurrent(model) {
+                Picker("Compare changes", selection: Binding(
+                    get: { selected.previous != nil },
+                    set: { history = $0 ? SavedComparison(target: original.target, previous: previous) : nil }
+                )) {
+                    Text("All changes").tag(false)
+                    Text("Since last review").tag(true)
+                }.labelsHidden().pickerStyle(.segmented).frame(width: 300).padding(.top, 12)
+                    .help("Compare the latest result with the version you last sent back for changes.")
+            }
+            ChangesView(model: model, comparison: selected).id(ObjectIdentifier(selected))
+        }
+        .onChange(of: original.selectedFile) { if $0 != nil { history = nil } }
     }
 }
 
@@ -602,7 +639,7 @@ private struct ChangesView: View {
     @State private var query = ""
     @State private var result: ChangeSearch?
 
-    private var notes: [ReviewNote] { model.reviewNotes[target.key] ?? [] }
+    private var review: ReviewDraft { model.review(for: target) }
     private var accent: Color {
         if contrast == .increased { return Color(nsColor: .controlAccentColor) }
         return colorScheme == .dark ? Color(red: 0.30, green: 0.80, blue: 0.55)
@@ -617,6 +654,9 @@ private struct ChangesView: View {
         return rows.first { $0["index"].number == selected } ?? rows.first ?? .null
     }
     private var commentBlock: String? {
+        if comparison.previous != nil {
+            return "Compared with the result you sent back. Choose All changes to review feedback and add comments."
+        }
         guard model.confirmation == nil, !model.busy, model.pending == nil else {
             return "Finish the current request before adding a draft."
         }
@@ -625,12 +665,10 @@ private struct ChangesView: View {
             return "This task is read-only."
         }
         let run = task["workflow"]["run"]
-        if run["rework_unavailable_reason"] == "admission_inactive" {
-            return "This agent is no longer active. Check the agent in Project setup before starting a follow-up task."
-        }
-        let offered = target.single ? run["probe_admission_id"].isNull && run["available_actions"].items.contains("request_rework")
+        let offered = target.single ? run["probe_admission_id"].isNull &&
+            (run["available_actions"].items.contains("request_rework") || run["rework_unavailable_reason"] == "admission_inactive")
             : task["active_attempt"]["phase"] == "awaiting_human_review" && task["lifecycle"] == "awaiting_review"
-        return offered ? nil : "Line drafts are available when you can request changes to this result."
+        return offered ? model.reviewIssue(target) : "Line drafts are available when you can request changes to this result."
     }
 
     var body: some View {
@@ -644,21 +682,27 @@ private struct ChangesView: View {
                         .buttonStyle(.borderless).desktopIcon("About this comparison")
                         .popover(isPresented: $showDetails) { comparisonDetails.desktopDialog() }
                     Spacer()
-                    UnsentReviewDrafts(model: model, excluding: target.key)
-                    if !notes.isEmpty || !comparison.feedback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Button(comparison.feedbackTitle(notes)) { showNotes.toggle() }.popover(isPresented: $showNotes) {
-                            ReviewNotes(model: model, comparison: comparison, returnToTask: reviewFeedback)
-                                .padding(16).frame(width: 420)
-                        }
+                    UnsentReviewDrafts(model: model, excluding: target.reviewScope)
+                    if comparison.previous == nil && !review.text.isEmpty {
+                        Button(review.title) { showNotes.toggle() }
+                            .disabled(model.confirmation != nil || model.busy)
+                            .sheet(isPresented: $showNotes) {
+                                ReviewNotes(model: model, comparison: comparison, returnToTask: reviewFeedback)
+                                    .padding(16).frame(width: 420)
+                            }
                     }
                 }.padding(12)
                 PreviewStatus(comparison: comparison)
+                if comparison.previous == nil {
+                    ReviewSaveStatus(model: model, target: target).font(.callout)
+                }
                 if let commentBlock {
                     Text(verbatim: commentBlock).font(.callout).foregroundColor(.secondary).padding(.bottom, 8)
                 }
                 if !comparison.unverified.isEmpty && comparison.error.isEmpty && fileError.isEmpty {
                     HStack {
-                        Text("Some files couldn’t be verified. Retry before accepting this result.").foregroundColor(.orange)
+                        Text(comparison.previous == nil ? "Some files couldn’t be verified. Retry before accepting this result."
+                             : "Some files couldn’t be compared with the last review.").foregroundColor(.orange)
                         Button("Retry verification") { comparison.load(model, retry: true) }.disabled(comparison.loading)
                     }.padding(.bottom, 8)
                 }
@@ -689,8 +733,8 @@ private struct ChangesView: View {
                 Text("Comparison unavailable").font(.headline)
                 Text(model.readOnly ? "Reconnect to the service to check the saved files." :
                         "This result changed. Reopen View changes from the task to review the latest version.")
-                if !notes.isEmpty && model.identity?.instanceKey == target.key[0] && model.identity?.incarnation == target.key[1] {
-                    Text("Your comments stay with this result. Find them in Decisions until you quit.")
+                if !review.text.isEmpty {
+                    Text("Your feedback stays with the original result. Find it in Decisions.")
                     UnsentReviewDrafts(model: model)
                 }
                 Button("Close") { ChangesWindow.close(target) }.keyboardShortcut(.cancelAction)
@@ -716,7 +760,8 @@ private struct ChangesView: View {
                 if setupCount > 0 {
                     Text("Unchanged setup files already existed when work started. Include them to see the full Git comparison.")
                 }
-                Text(verbatim: "\(target.main ? "Starting snapshot" : "Base commit") \(listing["baseline"].text)\nResult \(target.request["candidate_hash"].text)")
+                let source = comparison.previous != nil ? "Last review" : (target.main ? "Starting snapshot" : "Base commit")
+                Text(verbatim: "\(source) \(listing["baseline"].text)\nResult \(target.request["candidate_hash"].text)")
                     .font(.caption.monospaced()).foregroundColor(.secondary).textSelection(.enabled)
             }
             Button("Close") { showDetails = false }.keyboardShortcut(.cancelAction)
@@ -791,8 +836,9 @@ private struct ChangesView: View {
         guard target.isCurrent(model), model.confirmation == nil, model.pending == nil, !model.busy else { return }
         showNotes = false
         let task = target.request["task_id"].text
-        if model.taskID != task || ![.inbox, .decisions].contains(model.page) {
-            model.openOverview(.inbox, revision: model.state["revision"].text, project: target.key[2], task: task)
+        if model.taskID != task || ![.inbox, .decisions].contains(model.page) ||
+            !DecisionContext(model, page: model.page).showsResultDecision {
+            model.openOverview(.decisions, revision: model.state["revision"].text, project: target.key[2], task: task)
         }
         if let workspace = NSApp.windows.first(where: { $0.identifier?.rawValue == "AgentPaneWorkspace" }) {
             if workspace.isMiniaturized { workspace.deminiaturize(nil) }
@@ -828,7 +874,7 @@ private struct ChangesView: View {
         } else if listing.isNull {
             ProgressView("Comparing saved files…")
         } else if files.isEmpty {
-            Text("No changes from the starting version.")
+            Text(comparison.previous == nil ? "No changes from the starting version." : "No files changed since your last review.")
         } else if searching {
             ProgressView("Searching listed files…")
         } else if file.isNull {
@@ -894,13 +940,12 @@ private struct ChangesView: View {
             let item = file
             let path = file["path"].text
             DiffViewer(path: path, before: before, after: after,
-                       usedBytes: ReviewNote.payload(comparison.feedback, notes: notes).utf8.count, onComment: { note in
+                       usedBytes: review.text.utf8.count, onComment: { note in
                 guard target.isCurrent(model), commentBlock == nil, file == item, content["file"] == item,
                       comparison.error.isEmpty, fileError.isEmpty,
                       !comparison.unverified.contains(item.indexForDiff),
-                      ReviewNote.payload(comparison.feedback, notes: notes + [note]).utf8.count <= ReviewNote.limit else { return false }
-                model.reviewNotes[target.key, default: []].append(note)
-                showNotes = true
+                      ReviewNote.payload(review.feedback, notes: review.notes + [note]).utf8.count <= ReviewNote.limit,
+                      model.updateReview(target, { $0.notes.append(note) }) else { return false }
                 return true
             }, initialSearch: filter.search, canComment: commentBlock == nil)
             .id([String(file.indexForDiff), filter.search])
@@ -993,75 +1038,68 @@ struct CopyReviewText: View {
 @MainActor
 struct UnsentReviewDrafts: View {
     @ObservedObject var model: DesktopModel
-    var excluding: [String]? = nil
+    var excluding: DesktopForm.Scope?
+    var taskID: String?
     @State private var showing = false
-    @State private var discarding: DraftGroup?
-
-    private struct DraftGroup: Identifiable {
-        let id: [String]
-        let notes: [ReviewNote]
-    }
-
-    private var groups: [DraftGroup] {
-        guard let identity = model.identity else { return [] }
-        return model.reviewNotes.compactMap { key, notes -> DraftGroup? in
-            guard !notes.isEmpty, key != excluding, key.count == 8,
-                  key[0] == identity.instanceKey, key[1] == identity.incarnation else { return nil }
-            return DraftGroup(id: key, notes: notes)
-        }.sorted { $0.id.lexicographicallyPrecedes($1.id) }
-    }
 
     private var locked: Bool { model.confirmation != nil || model.busy || model.pending != nil }
 
     var body: some View {
-        let drafts = groups
+        let drafts = model.reviewForms.filter { form in
+            (taskID == nil || taskID == form.scope.taskID) &&
+                (excluding.map { !form.scope.sameReview(as: $0) } ?? true)
+        }
         if !drafts.isEmpty {
-            Button("Unsent comments (\(drafts.reduce(0) { $0 + $1.notes.count }))") { showing = true }
+            let label = taskID == nil ? "Saved feedback" : "Earlier feedback"
+            Button("\(label) (\(drafts.count))") { showing = true }
                 .popover(isPresented: $showing) {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("Unsent line comments").font(.headline)
-                        Text("Comments stay with their original result until you send or discard them. Quitting also discards them.")
+                        Text("Saved feedback").font(.headline)
+                        Text("Feedback stays on this Mac with its original result. Open the task to finish a current review.")
                             .font(.callout).foregroundColor(.secondary)
                         ScrollView {
                             VStack(alignment: .leading, spacing: 10) {
-                                ForEach(drafts) { draft in group(draft) }
+                                ForEach(drafts) { form in group(form) }
                             }.frame(maxWidth: .infinity, alignment: .leading)
                         }.frame(maxHeight: 300)
-                        if locked { Text("Finish the current request before discarding comments.").font(.callout) }
+                        if locked { Text("Finish the current request before discarding feedback.").font(.callout) }
                         Button("Close") { showing = false }.keyboardShortcut(.cancelAction)
                     }.padding().frame(width: 440).desktopDialog()
-                    .alert(item: $discarding) { draft in
-                        Alert(title: Text("Discard these unsent comments?"),
-                              message: Text("You can’t undo this. Copy the comments first if you want to keep them."),
-                              primaryButton: .cancel(Text("Keep comments")),
-                              secondaryButton: .destructive(Text("Discard")) {
-                                  guard !locked, groups.contains(where: { $0.id == draft.id && $0.notes == draft.notes }) else { return }
-                                  model.reviewNotes[draft.id] = nil
-                              })
-                    }
                 }
         }
     }
 
-    @ViewBuilder private func group(_ draft: DraftGroup) -> some View {
-        let key = draft.id
-        let task = model.state["tasks"].items.first { $0.id == key[3] && $0["project_id"].text == key[2] }
-        let project = model.state["projects"].items.first { $0.id == key[2] }
-        let title = task?["title"].text ?? key[3]
-        let result = key[7].isEmpty ? key[5] : key[7]
-        let text = ReviewNote.payload("", notes: draft.notes)
+    @ViewBuilder private func group(_ form: DesktopForm) -> some View {
+        let scope = form.scope
+        let task = model.state.row("tasks", scope.taskID)
+        let project = model.state.row("projects", scope.projectID)
+        let text = ReviewDraft(form.fields)?.text ?? ""
+        let status = model.formStatus(form)
         Divider()
-        Text(verbatim: (project?["display_name"].text ?? key[2]) + " · " + title).font(.headline)
-        if task?["active_attempt"].id != key[4] || task?["active_attempt"]["candidate_hash"].text != key[6] ||
-            task?["workflow"]["run"]["result"].id != key[7] {
-            Text("These comments belong to an earlier result. They won’t be sent with new work.")
-                .font(.callout).foregroundColor(.secondary)
+        Text(verbatim: (project.isNull ? scope.projectID : project["display_name"].text) + " · " +
+            (task.isNull ? scope.taskID : task["title"].text)).font(.headline)
+        switch status {
+        case .stale:
+            Text("Outdated feedback. These comments belong to an earlier result and won’t transfer to a new one.")
+                .foregroundColor(.orange)
+        case .uncertain:
+            Text("Delivery unknown. Check the request and task history before repeating it.").foregroundColor(.orange)
+        case .failed: Text("Couldn’t save these edits. Copy them before leaving.").foregroundColor(.red)
+        case .saving: Text("Saving…")
+        default: EmptyView()
         }
-        Text(verbatim: "Result " + result).font(.caption).textSelection(.enabled)
+        Text(verbatim: "Result " + (scope.reviewedResult?.result ?? "")).font(.caption).textSelection(.enabled)
         Text(verbatim: text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
         HStack {
             CopyReviewText(title: "Copy all", text: text)
-            Button("Discard comments…") { discarding = draft }.disabled(locked)
+            if status == .saved {
+                Button("Open task") {
+                    showing = false
+                    model.openOverview(.decisions, revision: model.state["revision"].text,
+                                       project: scope.projectID, task: scope.taskID)
+                }.disabled(locked || model.readOnly)
+            }
+            Button("Discard feedback…") { _ = model.discardForm(form) }.disabled(locked)
         }
     }
 }
@@ -1071,19 +1109,29 @@ struct ReviewNotes: View {
     @ObservedObject var model: DesktopModel
     @ObservedObject var comparison: SavedComparison
     var returnToTask: (() -> Void)? = nil
+    @Environment(\.dismiss) private var dismiss
     @State private var removing: ReviewNote?
     @State private var editing: ReviewNote?
     @State private var edit = ""
-    private var key: [String] { comparison.target.key }
-
-    private var locked: Bool { model.readOnly || model.confirmation != nil || model.busy || model.pending != nil }
+    private var target: ChangeTarget { comparison.target }
+    private var locked: Bool {
+        !target.isCurrent(model) || model.confirmation != nil || model.busy || model.pending != nil || model.reviewIssue(target) != nil
+    }
 
     var body: some View {
-        let notes = model.reviewNotes[key] ?? []
-        let text = ReviewNote.payload(comparison.feedback, notes: notes)
+        let review = model.review(for: target)
+        let notes = review.notes
+        let text = review.text
         VStack(alignment: .leading, spacing: 6) {
-            Text("Unsent feedback").font(.headline)
-            Text("Review and send feedback on the task. Sending starts another run and can use credits.")
+            HStack {
+                Text("Review feedback").font(.headline)
+                Spacer()
+                if editing == nil {
+                    Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
+                }
+            }
+            ReviewSaveStatus(model: model, target: target)
+            Text("Open the task to review your comments. Sending feedback can start a run and use credits.")
                 .font(.callout).foregroundColor(.secondary)
             if let editing {
                 editor(editing, notes: notes)
@@ -1092,12 +1140,15 @@ struct ReviewNotes: View {
                     CopyReviewText(title: "Copy all", text: text)
                     if let returnToTask {
                         Spacer()
-                        Button("Open task feedback", action: returnToTask).desktopAction(.primary).disabled(locked)
+                        Button("Open task feedback") {
+                            dismiss()
+                            returnToTask()
+                        }.desktopAction(.primary).disabled(locked)
                     }
                 }
                 ScrollView {
-                    if !comparison.feedback.isEmpty {
-                        Text(verbatim: comparison.feedback).textSelection(.enabled)
+                    if !review.feedback.isEmpty {
+                        Text(verbatim: review.feedback).textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         Divider()
                     }
@@ -1116,11 +1167,12 @@ struct ReviewNotes: View {
             } else { Text("No unsent feedback remains.").foregroundColor(.secondary) }
         }
         .desktopDialog()
+        .interactiveDismissDisabled(editing != nil)
         .alert(item: $removing) { note in
             Alert(title: Text("Remove draft comment?"), message: Text(verbatim: note.location),
                   primaryButton: .cancel(Text("Keep draft")), secondaryButton: .destructive(Text("Remove")) {
-                      guard !locked else { return }
-                      model.reviewNotes[key]?.removeAll { $0 == note }
+                      guard !locked, model.review(for: target).notes.contains(note) else { return }
+                      model.updateReview(target) { $0.notes.removeAll { $0 == note } }
                   })
         }
     }
@@ -1132,7 +1184,7 @@ struct ReviewNotes: View {
             if item == note { changed.text = text }
             return changed
         }
-        let bytes = ReviewNote.payload(comparison.feedback, notes: revised).utf8.count
+        let bytes = ReviewNote.payload(model.review(for: target).feedback, notes: revised).utf8.count
         let stale = !notes.contains(note) || !comparison.target.isCurrent(model)
         Text(verbatim: note.location).font(.callout)
         TextEditor(text: $edit).frame(height: 90).accessibilityLabel("Edit draft comment")
@@ -1141,10 +1193,9 @@ struct ReviewNotes: View {
         HStack {
             Button("Cancel") { editing = nil }.keyboardShortcut(.cancelAction)
             Button("Save edit") {
-                guard !locked, comparison.target.isCurrent(model), model.reviewNotes[key] == notes,
+                guard !locked, model.review(for: target).notes == notes,
                       notes.contains(note), !text.isEmpty, bytes <= ReviewNote.limit else { return }
-                model.reviewNotes[key] = revised
-                editing = nil
+                if model.updateReview(target, { $0.notes = revised }) { editing = nil }
             }.desktopAction(.primary).disabled(locked || stale || text.isEmpty || bytes > ReviewNote.limit)
         }
     }

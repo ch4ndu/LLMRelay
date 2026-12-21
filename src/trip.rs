@@ -14956,8 +14956,9 @@ fn task_verification_rows(connection: &Connection) -> Result<Vec<serde_json::Val
                     'acceptance_coverage',json(acceptance_coverage_json),'elapsed_millis',elapsed_millis,
                     'freshness_state',freshness_state,'evidence',json(evidence_json),'created_at',created_at,'finished_at',finished_at)
              FROM check_runs WHERE attempt_id=?1 AND check_id=?2 AND selected_check_revision=?3
-             ORDER BY created_at DESC LIMIT 1",
-            params![attempt_id,check_id,revision],|row|row.get::<_,String>(0)
+                 AND candidate_hash=?4
+             ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            params![attempt_id,check_id,revision,candidate],|row|row.get::<_,String>(0)
         ).optional()?.and_then(|value|serde_json::from_str(&value).ok());
         let active = current_attempt
             && phase == "checks"

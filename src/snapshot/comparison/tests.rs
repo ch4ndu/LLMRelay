@@ -185,9 +185,9 @@ fn snapshot_diff(fixture: Fixture) -> Result<()> {
     }
     let destination = snapshots.join(&id);
     let (mut candidate, _) = capture(&source, &repo, &destination)?;
-    if let Some(original) = baseline {
+    if let Some(original) = &baseline {
         candidate.baseline_snapshot_id = Some(before.clone());
-        candidate.task_changed_paths = task_changed_paths(&original, &candidate)?;
+        candidate.task_changed_paths = task_changed_paths(original, &candidate)?;
     }
     let hash = write_manifest(&candidate, &destination)?;
     {
@@ -424,6 +424,11 @@ fn snapshot_diff(fixture: Fixture) -> Result<()> {
     };
     let list = get(args.clone())?;
     assert_eq!(list.get("index"), Some(&Value::Null));
+    assert!(list["review_snapshot_id"].is_null());
+    let mut unknown = args.clone();
+    unknown["review_snapshot_id"] = json!(before);
+    assert_eq!(send(unknown.clone()), StatusCode::CONFLICT);
+    assert_eq!(patch(unknown), StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(
         list["baseline"],
         if main {
@@ -495,6 +500,106 @@ fn snapshot_diff(fixture: Fixture) -> Result<()> {
         let mut unchanged = args.clone();
         unchanged["index"] = json!(0);
         assert_eq!(send(unchanged), StatusCode::CONFLICT);
+    }
+    if main || single {
+        // The previous result removed a file which the current result restores.
+        // That path is absent from the original diff.
+        let previous = uuid::Uuid::new_v4().to_string();
+        fs::remove_file(repo.join("a1"))?;
+        fs::write(&answer, "edit\n")?;
+        let directory = snapshots.join(&previous);
+        let (mut saved, _) = capture(&source, &repo, &directory)?;
+        if let Some(original) = &baseline {
+            saved.baseline_snapshot_id = Some(before.clone());
+            saved.task_changed_paths = task_changed_paths(original, &saved)?;
+        }
+        let digest = write_manifest(&saved, &directory)?;
+        {
+            let db = app.store.lock()?;
+            if single {
+                db.execute(
+                    "INSERT INTO attempts(id,task_id,context_id,phase,base_revision,configuration_revision,status,created_at,updated_at)
+                     VALUES('prior','task','prior','awaiting_human',?1,1,'reworked','2025-01-01','2025-01-01')",
+                    [&source.head],
+                )?;
+                db.execute("INSERT INTO workspaces SELECT 'prior','prior',repository_identity,path,base_revision,
+                    worktree_head,policy_json,'released',created_at,updated_at FROM workspaces WHERE id='attempt'", [])?;
+            }
+            db.execute("UPDATE attempts SET status='reworked',candidate_hash=?1,base_revision=?2,accepted_snapshot_id=?3
+                        WHERE id='prior'", params![digest,source.head,main.then_some(&previous)])?;
+            db.execute(
+                "UPDATE attempts SET parent_attempt_id='prior' WHERE id='attempt'",
+                [],
+            )?;
+        }
+        save(
+            &previous,
+            if main { "accepted" } else { "candidate" },
+            "prior",
+            &saved,
+            &digest,
+        )?;
+        {
+            let db = app.store.lock()?;
+            db.execute("INSERT INTO rework_intents(id,operation_id,parent_attempt_id,new_attempt_id,snapshot_id,
+                        feedback,carry_plan_approval,scope_hash,configuration_hash,state,created_at,updated_at)
+                        VALUES('intent','op','prior','attempt',?1,'change it',0,'scope','config','completed','now','now')",
+                       [&previous])?;
+            if single {
+                db.execute_batch("INSERT INTO workflow_run_bindings(attempt_id,family,definition_state,evaluator_revision,
+                    selection_hash,scope_hash,created_at) VALUES('prior','single_agent','unavailable',1,'selection','scope','then');
+                    INSERT INTO role_results(id,operation_id,session_id,role_generation_id,outcome,summary,evidence_json,metadata_json,created_at)
+                    SELECT 'first','prior_op',session_id,role_generation_id,outcome,summary,evidence_json,metadata_json,'then'
+                    FROM role_results WHERE id='report';")?;
+                db.execute("UPDATE workflow_run_bindings SET parent_attempt_id='prior',source_snapshot_id=?1
+                            WHERE attempt_id='attempt'", [&previous])?;
+                db.execute("INSERT INTO workflow_result_bindings(id,attempt_id,role_result_id,role_generation_id,session_id,transcript_epoch,
+                        snapshot_id,candidate_hash,criteria_hash,evidence_hash,profile_binding_hash,selected_check_revision,state,created_at,updated_at)
+                        SELECT 'first_result','prior','first',role_generation_id,session_id,transcript_epoch,?1,?2,
+                        'criteria','evidence','profile',0,'changes_requested','then','then' FROM workflow_result_bindings WHERE id='result'",
+                        params![previous,digest])?;
+            }
+        }
+        assert!(
+            get(args.clone())?["review_snapshot_id"].is_null(),
+            "Lineage alone is insufficient"
+        );
+        if main {
+            app.store.lock()?.execute("INSERT INTO audit_events(id,operation_id,actor_kind,event_code,entity_kind,entity_id,detail_json,created_at)
+                VALUES('review','op','human','rework.lineage.created','attempt','attempt','{}','then')", [])?;
+        } else {
+            app.store.lock()?.execute("INSERT INTO workflow_result_acceptances(id,result_binding_id,operation_id,request_hash,decision,
+                expected_task_version,candidate_hash,definition_hash,profile_binding_hash,criteria_hash,check_receipts_json,feedback,child_attempt_id,created_at)
+                VALUES('review','first_result','op','request','changes_requested',1,?1,'definition','profile','criteria','[]','change it','attempt','then')",
+                [&digest])?;
+        }
+        assert_eq!(get(args.clone())?["review_snapshot_id"], previous);
+        let delta = |request: Value| {
+            read(
+                &app.store,
+                &app.paths.artifacts,
+                serde_json::from_value(request)?,
+                View::SinceReview(previous.clone()),
+            )
+        };
+        let listing = delta(args.clone())?;
+        assert_eq!(listing["files"].as_array().unwrap().len(), 2);
+        assert_eq!(listing["files"][0]["path"], "a1");
+        assert_eq!(listing["files"][0]["status"], "added");
+        assert_eq!(listing["baseline"], previous);
+        let mut preview = args.clone();
+        preview["index"] = json!(1);
+        assert_eq!(
+            delta(preview.clone())?["content"],
+            json!({"kind":"text","before":"edit\n","after":"done\n"})
+        );
+        preview["review_snapshot_id"] = json!(previous);
+        assert_eq!(send(preview.clone()), StatusCode::OK);
+        app.store
+            .lock()?
+            .execute("UPDATE snapshots SET complete=0 WHERE id=?1", [&previous])?;
+        assert_eq!(send(preview), StatusCode::CONFLICT);
+        assert_eq!(get(args.clone())?, list);
     }
     fs::write(destination.join("docs/answer"), "fake\n")?;
     assert!(selected("docs/answer").is_err());

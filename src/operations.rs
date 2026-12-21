@@ -4489,18 +4489,31 @@ impl Application {
     }
 
     pub fn dispatch_switch(&self, intent_id: &str, prompt: &str) -> Result<ValidationLaunchResult> {
-        let (attempt, role_kind, handoff) = {
+        let (attempt, role_kind, handoff, checkpoint) = {
             let connection = self.store.lock()?;
             let selected = connection.query_row(
-                "SELECT attempt_id,role,handoff_json FROM switch_intents WHERE id=?1 AND state='ready_for_dispatch'",
+                "SELECT attempt_id,role,handoff_json,checkpoint_snapshot_id
+                 FROM switch_intents WHERE id=?1 AND state='ready_for_dispatch'",
                 rusqlite::params![intent_id],
-                |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?,row.get::<_, String>(2)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                },
             )?;
             crate::store::require_switch_dispatch_unpaused(&connection, &selected.0)?;
             selected
         };
         let role_kind: crate::domain::RoleKind =
             role_kind.parse().map_err(|error: String| anyhow!(error))?;
+        if role_kind == crate::domain::RoleKind::Implementer {
+            // A paused attempt may wait a long time between confirmation and dispatch.
+            let snapshot_id = checkpoint.context("The Implementer has no file checkpoint.")?;
+            self.verify_handoff_files(&attempt, &snapshot_id)?;
+        }
         let mut invocation_prompt = prompt.to_owned();
         let review_request = if role_kind.is_reviewer() {
             let kind = match role_kind {
@@ -4533,6 +4546,33 @@ impl Application {
         )
     }
 
+    fn verify_handoff_files(&self, attempt_id: &str, snapshot_id: &str) -> Result<()> {
+        {
+            let db = self.store.lock()?;
+            let eligible: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM snapshots s
+                  JOIN workspaces w ON w.id=s.workspace_id AND w.attempt_id=s.attempt_id
+                  WHERE s.id=?1 AND s.attempt_id=?2 AND s.kind='checkpoint'
+                    AND s.complete=1 AND s.workspace_hash=s.manifest_hash AND w.state='ready')
+                 AND NOT EXISTS(SELECT 1 FROM task_access_grants
+                  WHERE attempt_id=?2 AND state='active')",
+                [snapshot_id, attempt_id],
+                |row| row.get(0),
+            )?;
+            let active: bool =
+                db.query_row(crate::review::ACTIVE_WRITER_SQL, [attempt_id], |row| {
+                    row.get(0)
+                })?;
+            if !eligible || active {
+                bail!("Review the stopped Implementer, its file checkpoint and task access before changing providers.")
+            }
+        }
+        if !self.reviews.verify(snapshot_id)? {
+            bail!("Workspace files changed. Inspect the changes and save a new file checkpoint before changing providers.")
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn request_role_switch(
         &self,
@@ -4545,6 +4585,18 @@ impl Application {
         handoff: serde_json::Value,
         expected_task_version: i64,
     ) -> Result<String> {
+        if role == "implementer" {
+            // Exact retries are receipt lookups, even if the replacement has since edited files.
+            let recorded: bool = self.store.lock()?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM operation_receipts WHERE operation_id=?1
+                  AND operation_kind='role_switch' AND actor_key='human_control')",
+                [operation_id],
+                |row| row.get(0),
+            )?;
+            if !recorded {
+                self.verify_handoff_files(attempt_id, snapshot_id)?;
+            }
+        }
         self.roles.request_switch(
             operation_id,
             attempt_id,

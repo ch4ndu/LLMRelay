@@ -290,6 +290,57 @@ and confirmed exit of the earlier process. A quiet terminal is insufficient.
 See [interrupted checks](PROJECT_SETUP.md#interruptions-during-preparation)
 for project preparation issues.
 
+## Manage unattended work
+
+On the project board, open **Queue preview** to see the whole queue,
+including agent checks. A ready task still needs a final check of access,
+files and capacity. Missing provider usage means the limit is unknown.
+**Prepare this task only** stops before launch. Choose **Continue** in
+Decisions when you want the agent to start.
+
+Choose **Run limits → Use run limits for this project**, then **Review
+changes → Apply run limits**. These controls stay in effect across restarts.
+
+- Limit automatic starts, including tasks with Full access and automatic
+  agent checks. A start counts when the service reserves its workspace.
+  Manual preparation leaves the count unchanged. This is a task count.
+  A single task may use many model requests.
+- Set a consecutive failure limit. Each counted attempt contributes once.
+  A failed launch, failed check, provider failure or recovery stop can count.
+  Reaching result review or passing an agent check breaks the streak.
+  Once the limit stops the queue, review the cause and reset the counts,
+  raise the limit or disable the controls to resume.
+- Allow one or two tasks at a time. Existing folder and service limits
+  still apply. Lowering this setting leaves running work alone.
+- **Pause automatic starts** stops new automatic reservations.
+  **Hold new AgentPane builds and tests** also holds approved checks.
+  Running commands continue. Agents can still use their permitted tools.
+
+Open **While away** to compare current task states with the last departure
+from the app on this Mac. **Track from now** sets a starting point.
+**Mark as read** advances it. Opening a task leaves unread changes intact.
+The summary compares two points in time. See **Activity** for events
+between them.
+
+## Review requirement evidence
+
+On a task with a saved result, open **Overview → Evidence by requirement**.
+A matching pass needs the same result files and selected checks, plus
+coverage that matches a single requirement exactly. If two requirements
+have identical wording, verify each separately. A claim in a report,
+a manually linked run or a screenshot leaves the requirement unverified.
+
+Expand the saved result to check its identity. The view explains when a
+pass still applies, when a run was repeated and when a previous result
+no longer matches. History comparisons are limited to recent runs.
+**Link evidence** keeps a reference on this Mac. Keep the original file
+in place. **Remove link** leaves it untouched.
+
+**Draft regression check** copies the requirement into an editable task.
+When the Single agent project offers that same test, the draft selects
+only that test. Review the selection after changing agents. TRIP proposes
+its checks during planning. Saving a draft starts no work.
+
 ## Task page and Watch
 
 Select a card while work is running or after it finishes. The same page

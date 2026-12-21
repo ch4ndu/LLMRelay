@@ -1440,9 +1440,12 @@ fn execute_operation(
                 _ => bail!("The reviewed checkpoint source is required"),
             }
         }
-        WebOperation::SnapshotVerify { snapshot_id } => Ok(
-            serde_json::json!({"snapshot_id":snapshot_id,"verified":app.reviews.verify(&snapshot_id)?}),
-        ),
+        WebOperation::SnapshotVerify { snapshot_id } => {
+            let (verified, missing) = app.reviews.verify_with_missing_files(&snapshot_id)?;
+            Ok(serde_json::json!({
+                "snapshot_id":snapshot_id, "verified":verified, "missing_files":missing
+            }))
+        }
         WebOperation::RoleDispatch {
             attempt_id,
             role,
@@ -2684,6 +2687,59 @@ pub(crate) mod web_operation_tests {
             knowledge_response_json(content).await["attempt_id"],
             "attempt"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_switch_rejects_file_drift_after_preview() -> Result<()> {
+        let (root, app, _, _) = server_test_application();
+        let repository = server_test_repository(&root, 1);
+        let (manifest, hash) =
+            crate::snapshot::capture(&repository, &repository.root, &root.join("checkpoint"))?;
+        {
+            let db = app.store.lock()?;
+            db.execute(
+                "UPDATE projects SET repository_path=?1,repository_identity=?2 WHERE id='project'",
+                params![repository.root.to_string_lossy(), repository.identity],
+            )?;
+            db.execute(
+                "INSERT INTO workspaces(id,attempt_id,repository_identity,path,base_revision,worktree_head,
+                   policy_json,state,created_at,updated_at)
+                 VALUES('workspace','attempt',?1,?2,?3,?3,'{}','ready','now','now')",
+                params![repository.identity, repository.root.to_string_lossy(), repository.head],
+            )?;
+            db.execute(
+                "INSERT INTO snapshots(id,attempt_id,kind,snapshot_base,manifest_hash,manifest_json,
+                   complete,created_at,workspace_id,workspace_hash)
+                 VALUES('saved','attempt','checkpoint',?1,?2,?3,1,'now','workspace',?2)",
+                params![repository.head, hash, serde_json::to_string(&manifest)?],
+            )?;
+        }
+        assert!(app.reviews.verify("saved")?);
+        std::fs::remove_file(repository.root.join("file-0"))?;
+        let (verified, missing) = app.reviews.verify_with_missing_files("saved")?;
+        assert!(!verified);
+        assert_eq!(missing, ["file-0"]);
+        let error = app
+            .request_role_switch(
+                "switch",
+                "attempt",
+                "implementer",
+                "writer",
+                2,
+                "saved",
+                serde_json::json!({"summary":"Continue"}),
+                1,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("Workspace files changed"));
+        let intents: i64 =
+            app.store
+                .lock()?
+                .query_row("SELECT count(*) FROM switch_intents", [], |row| row.get(0))?;
+        assert_eq!(intents, 0);
+        std::fs::remove_dir(&app.paths.socket_dir)?;
+        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 

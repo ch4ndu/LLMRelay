@@ -33,6 +33,7 @@ struct PreparationScope {
     var grants: [String: PreparationGrant] = [:]
     var runtimeBatch: RuntimeCheckBatch?
     var projectSetup = false
+    var replacement: ReplacementCheck?
     var execution: J { state["workflow_execution"].items.first { $0["project_id"].text == project.id } ?? .null }
     var usesClaude: Bool { writer.map { $0.provider == "claude" } ?? roles.values.contains { $0.provider == "claude" } }
     var checkNotice: String { fullAccess ? "\n\n" + taskAccessNotice(usesClaude: usesClaude) : "" }
@@ -173,6 +174,7 @@ final class TaskPreparation: ObservableObject {
     let taskID: String
     let title: String
     let projectSetup: Bool
+    let replacement: ReplacementCheck?
     var singleAgent: Bool { writer != nil }
     var projectRoles: [String: TicketRole] { roles }
     private let identity: DesktopIdentity
@@ -229,8 +231,9 @@ final class TaskPreparation: ObservableObject {
 
     init(identity: DesktopIdentity, project: J, task: J,
          writer: TicketRole?, configuration: String, profile: String, main: Bool, fullAccess: Bool = false,
-         setupRoles: [String: TicketRole]? = nil) {
+         setupRoles: [String: TicketRole]? = nil, replacement: ReplacementCheck? = nil) {
         self.identity = identity
+        self.replacement = replacement
         self.projectSetup = setupRoles != nil
         self.folder = TicketFolderReview.binding(project, identity)
         self.projectID = project.id
@@ -257,6 +260,9 @@ final class TaskPreparation: ObservableObject {
     func selected(_ model: DesktopModel) -> Bool {
         if projectSetup { return model.projectID == projectID && model.page == .projects && model.addProjectRequest == nil }
         guard model.projectID == projectID, model.taskID == taskID else { return false }
+        if let replacement {
+            return model.page == .sessions && model.sessionID == replacement.sessionID && model.terminalOwner.isEmpty
+        }
         return !model.ticketHasEdits && (model.page == .inbox || model.page == .tickets)
     }
 
@@ -269,6 +275,11 @@ final class TaskPreparation: ObservableObject {
         let task = model.state.row("tasks", taskID)
         guard !taskID.isEmpty, task.id == taskID, task["project_id"].text == projectID, !task["archived"].flag else {
             return false
+        }
+        if let replacement {
+            return !main && !fullAccess && writer == nil && task["version"] == version &&
+                replacement.matches(task, state: model.state) &&
+                roles["implementer"] == TicketRole(task.setting("implementer")["config"])
         }
         if checkingFolder {
             let workflow = task["workflow"]
@@ -317,6 +328,24 @@ final class TaskPreparation: ObservableObject {
         if let grant = step.grant {
             guard !grant.key.isEmpty, !grant.title.isEmpty, !grant.detail.isEmpty,
                   grants[grant.key] == nil || approved(grant) else { return false }
+        }
+        if let replacement {
+            guard step.id.hasPrefix("runtime:") else { return false }
+            switch command["kind"].text {
+            case "trip":
+                if command["action"] == "prepare_runtime_admission" {
+                    return command["role"] == "implementer" && (command["task_id"].isNull ||
+                        (command["task_id"].text == taskID && command["settings_revision"] == replacement.revision))
+                }
+                return step.grant != nil && (command["action"] == "authorize_runtime_admission" ||
+                    (command["action"] == "publish_runtime_proof" && command["role"] == "implementer"))
+            case "runtime_probe_launch", "runtime_probe_resume":
+                return step.grant != nil && command["role"] == "implementer"
+            case "activate_task_profile":
+                return step.grant != nil && command["task_id"].text == taskID && command["role"] == "implementer" &&
+                    command["settings_revision"] == replacement.revision && command["expected_version"] == version
+            default: return false
+            }
         }
         if checkingFolder {
             guard step.grant != nil, step.path == "/api/operation" else { return false }
@@ -427,7 +456,7 @@ final class TaskPreparation: ObservableObject {
                                      task: !projectSetup ? model.state.row("tasks", taskID) : .null,
                                      roles: roles, writer: writer, configurationID: configurationID,
                                      profileID: profileID, main: main, replies: replies, checks: checks, fullAccess: fullAccess,
-                                     grants: grants, runtimeBatch: runtimeBatch, projectSetup: projectSetup)
+                                     grants: grants, runtimeBatch: runtimeBatch, projectSetup: projectSetup, replacement: replacement)
         planning = Task { [weak self, weak model] in
             guard let self, let model else { return }
             var readCancelled = false
@@ -447,7 +476,10 @@ final class TaskPreparation: ObservableObject {
                 self.needsReview = false
                 switch step {
                 case .ready:
-                    if self.projectSetup {
+                    if self.replacement != nil {
+                        model.preparation = nil
+                        model.showError("Implementer verification finished. Check replacement access in Sessions before choosing Change provider.")
+                    } else if self.projectSetup {
                         let key = ProjectSetupDraft.key(project: scope.project, identity: self.identity)
                         UserDefaults.standard.removeObject(forKey: key)
                         model.preparation = nil
@@ -523,6 +555,9 @@ final class TaskPreparation: ObservableObject {
     }
 
     private func next(_ scope: PreparationScope, model: DesktopModel) async throws -> PreparationStep {
+        if replacement != nil {
+            return try await nextRuntimePreparation(scope, model: model)
+        }
         if fullAccess {
             let providers = writer.map { [$0.provider] } ?? roles.values.map(\.provider)
             if let issue = taskAccessIssue(main: main, providers: providers) { return .blocked(issue) }
@@ -604,6 +639,17 @@ extension DesktopModel {
     private var canStartPreparation: Bool {
         preparation == nil && pending == nil && !busy && confirmation == nil && !readOnly &&
             storageAvailable && !projectID.isEmpty && project.id == projectID && !project["archived"].flag
+    }
+
+    func prepareReplacement(_ check: ReplacementCheck) {
+        guard canStartPreparation, let identity, page == .sessions, sessionID == check.sessionID,
+              terminalOwner.isEmpty, task["project_id"] == project["id"], check.matches(task, state: state) else {
+            showError("Review the stopped Implementer and finish any pending request before checking access.")
+            return
+        }
+        preparation = TaskPreparation(identity: identity, project: project, task: task, writer: nil,
+                                      configuration: "", profile: "", main: false, replacement: check)
+        preparation?.advance(self)
     }
 
     func beginProjectSetup(roles: [String: TicketRole], writer: TicketRole?, profile: String = "") {
@@ -735,6 +781,16 @@ struct TaskPreparationBanner: View {
                 Button("Return to setup") {
                     model.openOverview(.projects, revision: model.state["revision"].text, project: run.projectID)
                     if run.selected(model) { run.advance(model) }
+                }
+            } else if let check = run.replacement, !run.selected(model) {
+                Button("Return to handoff") {
+                    model.openOverview(.sessions, revision: revision.text, project: run.projectID, task: run.taskID)
+                    if model.page == .sessions, model.projectID == run.projectID, model.taskID == run.taskID,
+                       model.terminalOwner.isEmpty, run.current(model) {
+                        model.sessionID = check.sessionID
+                        model.sessionTab = 1
+                        model.refresh()
+                    }
                 }
             } else if !run.selected(model), !run.taskID.isEmpty {
                 Button("Return to task") {

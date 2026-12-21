@@ -65,13 +65,17 @@ Look for a queue number on cards in **To do**. On the project board, **Start que
 
 Two tasks using the original folder take turns. After you accept the first result, the next eligible task can start. To run another task alongside it, choose **Separate workspace** and enable **Allow this task to run alongside another task**. The service also checks available agent slots.
 
+Before stepping away, open **Queue preview**. Review what can start, what’s waiting and any known provider limits. **Run limits** lets you cap starts and consecutive failures, reduce parallel work or hold new builds and tests. **While away** summarizes changes when you return. [How the limits work](docs/WORKFLOWS.md#manage-unattended-work).
+
 ## Follow the work and review the result
 
 Open any board card, including a task in progress. **Overview** shows the request, reports and checks. **Activity** shows what happened. **Context** shows the information attached to the task.
 
 - **Watch** appears when sessions are live. In a supported [Manager terminal](docs/TASKDECK_MANAGER.md), choose **Take keyboard** to ask a question or redirect the current turn. Choose **Finish typing** so automatic steps can continue. Closing a pane leaves the agent running. If you disconnect, check the latest output before typing again.
 - **Decisions** shows what needs your input. With the usual prompts in TRIP, **Approve plan** confirms the scope and **Allow file changes** authorizes edits. Read the command and folder before choosing **Allow one check**. Typing in Watch cannot grant these approvals.
-- **Changes → View changes** opens a separate comparison window. Compare the edits and check results with your request. Use **Request changes** to ask for revisions or **Accept result** to finish the task.
+- **Progress** in Watch opens saved notes and [options for continuing with another agent](docs/OPERATIONS.md#continue-with-another-agent). Use **Side question** for a separate read-only conversation.
+- **Overview → Evidence by requirement** shows which expectations have matching tests. Link a local screenshot or recording for reference, or draft a focused follow-up.
+- **Changes → View changes** opens a separate comparison window. Check all edits or compare with the last result you returned for changes. [Save comments](docs/OPERATIONS.md#review-a-saved-result), request revisions or accept the result.
 - **Reports** collects the workflow’s reports and the Markdown and HTML documents agents submit. Choose **Open in New Window** to read one beside the diff. Press **⌘F** to find text. **History → Reports** keeps [earlier copies](docs/WORKFLOWS.md#task-reports-and-documents) after the workspace is gone.
 
 **Accept result** records your decision. AgentPane never automatically commits, merges or pushes changes. Original-folder edits are already in the project. For a separate workspace, open the completed task’s **Accepted changes**. With the original project idle, clean and still at the starting commit, choose **Apply to project** and confirm the file list. You can also use **Save copy…** or, for supported text changes, **Save patch…**. See [Apply, Undo and recovery](docs/TASKDECK_LEDGER_DELIVERY.md#applying-a-result).

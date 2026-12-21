@@ -16,11 +16,23 @@ usual prompts.
 brings report links, the reader and retained revisions together. Use the
 [native walkthrough](#task-reports-and-documents) for both workflows.
 
-Next is [Preserve work](MILESTONES.md#follow-up-milestones). Restore unsent
-line comments, flag outdated feedback, compare changes since the prior review
-and keep feedback editable when the writer is unavailable.
+The current [follow-up milestones](MILESTONES.md#follow-up-milestones)
+cover [unattended work and requirement evidence](WORKFLOWS.md#manage-unattended-work),
+[continuing with another agent](OPERATIONS.md#continue-with-another-agent)
+and [preserving reviews](OPERATIONS.md#review-a-saved-result).
+**Connect native tools** is next.
 
 ## Native release walkthrough
+
+- Open **Queue preview**, set run limits and hold new tests. Reopen the
+  project and verify that running work and manual preparation keep their
+  own rules. Review **While away** after a status change.
+- Link a run and local media to a requirement. Check what remains
+  unverified. Draft a regression task and review its selected tests.
+- Save progress, preview a separate question, then verify a stopped
+  Implementer's checkpoint. Check that file changes block a stale switch.
+- Reopen a saved review after restart. Request a revision and compare it
+  with the prior result. Confirm old notes stay with their original files.
 
 - Start the beta with an empty workspace. Reopen that same workspace after
   a restart and check task links, drafts, approvals and the local ledger.

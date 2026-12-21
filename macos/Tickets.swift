@@ -354,6 +354,16 @@ struct TicketQueueState {
             (code == "scheduler.awaiting_admission" || code == "scheduler.ready_for_admission")
     }
 
+    var queueReadiness: QueueReadiness {
+        if decision.isNull || task["version"].number == nil || project["version"].number == nil { return .unknown }
+        if canPrepare { return .manual }
+        guard code == "scheduler.awaiting_admission" || code == "scheduler.ready_for_admission" else { return .waiting }
+        let individual = task["attention"] == "run_next_requested"
+        guard decision["primary_blocker"].isNull, task.editable, task["task_access"]["state"] != "blocked",
+              individual || eligibleForChecks else { return .unknown }
+        return .eligible
+    }
+
     enum Remedy { case project, workflow, content, dependencies, knowledge, conversations, decisions, refresh }
 
     var label: String {
@@ -387,6 +397,9 @@ struct TicketQueueState {
         case "scheduler.task_access_stale": return ("Full access no longer matches. Revoke it and review the task settings.", nil)
         case "scheduler.main_checkout_pending": return ("Verify original folder access", nil)
         case "scheduler.queue_paused": return ("Waiting for you to start", nil)
+        case "scheduler.run_paused", "scheduler.start_limit", "scheduler.failure_limit", "scheduler.project_capacity_full":
+            let message = desktopWords(code)
+            return (message.prefix(1).uppercased() + message.dropFirst(), nil)
         case "scheduler.delivery_pending": return ("Finish applying or undoing the previous result first.", nil)
         case "scheduler.original_queue_wait":
             let message = decision["primary_blocker"]["message"].text
@@ -454,29 +467,7 @@ private struct TicketScope {
     }
 
     var queueSummary: String {
-        let queued = model.state["tasks"].items.filter {
-            $0["project_id"].text == project.id && $0["lifecycle"] == "ready" && !$0["archived"].flag
-        }
-        let decisions = Dictionary(grouping: model.state["decisions"].items, by: { $0["subject"]["task_id"].text })
-        let access = model.teamAccess(project)
-        let rows = queued.map { TicketQueueState(task: $0, project: project, decisions: decisions[$0.id] ?? [], access: access) }
-        let eligible = rows.filter(\.eligibleForChecks).count
-        let unknown = rows.filter { $0.decision.isNull }.count
-        let checks = model.state.agentCheckTaskIDs
-        var summary = "\(queued.count) queued · \(eligible) ready for final checks"
-        if unknown > 0 { summary += " · \(unknown) unknown" }
-        let exceptions: [String] = queued.compactMap { task in
-            let reason: String
-            if checks.contains(task.id) { reason = "Agent check" }
-            else if task["task_access"]["state"] == "active" { reason = "Full access" }
-            else if task["attention"] == "run_next_requested" { reason = "Individual start" }
-            else { return nil }
-            return "• \(task["title"].text) · \(reason)"
-        }
-        if !exceptions.isEmpty {
-            summary += "\n\nCan run even in Manual mode\n" + exceptions.joined(separator: "\n") + "\n"
-        }
-        return summary
+        QueuePreview(model: model, project: project).summary
     }
 
     var automaticStartChange: TicketRequest {
@@ -485,8 +476,8 @@ private struct TicketScope {
                           "expected_version": project["version"], "paused": .bool(!turnOn)]
         let title = turnOn ? "Start queued tasks automatically" : "Switch to manual starts"
         let effect = turnOn
-            ? "Ready tasks in this project can start now and use credits. This includes future queued tasks. Drafts stay drafts."
-            : "Queued tasks will wait for you. Running work continues. Individual starts, checks you approve and tasks with Full access can still run."
+            ? "Eligible tasks in this project can start now and use credits. This includes future queued tasks. Drafts stay drafts. Run limits and final checks still apply."
+            : "Ordinary queued tasks will wait for you. Running work continues. Individual starts, approved checks and tasks with Full access still follow the project’s run limits."
         return TicketRequest(command, title, "\(queueSummary)\n\(effect)")
     }
 
@@ -616,6 +607,7 @@ private struct TicketDraft: Equatable {
     var criteria: String
     var priority: Int64
     var workflow: TicketWorkflow
+    var regressionChecks: [String]?
     var roles: [String: TicketRole] = [:]
     var teamPreset: J = .null
     var ledgerReference: J = .null
@@ -720,6 +712,7 @@ private struct TicketDraft: Equatable {
             fields["profile"] = .string(workflow.profile)
             if let writer = workflow.writerChoice { fields["writerChoice"] = writer.config }
             fields["checks"] = .array(workflow.checks.map(J.string))
+            if let regressionChecks { fields["regressionChecks"] = .array(regressionChecks.map(J.string)) }
         }
         if !roles.isEmpty { fields["roles"] = .object(roles.mapValues(\.config)) }
         if !teamPreset.isNull { fields["teamPreset"] = teamPreset }
@@ -759,6 +752,7 @@ private struct TicketDraft: Equatable {
                 workflow.writerChoice = choice
             }
             workflow.checks = fields["checks"].items.map(\.text)
+            if !fields["regressionChecks"].isNull { regressionChecks = fields["regressionChecks"].items.map(\.text) }
         }
         if edit == .create, !fields["ledgerReference"].isNull {
             guard fields["ledgerReference"]["project_id"].text == project.id else { return nil }
@@ -1114,13 +1108,14 @@ struct TicketsView: View {
 
     private func beginRequestedTicket() {
         guard model.creatingTicket, model.page == .tickets else { return }
+        let followUp = model.followUpDraft
         model.creatingTicket = false
         guard !model.hasDraft, !model.state["projects"].items.isEmpty else { return }
         closeDrafts()
         model.choosingTaskProject = model.project.isNull
         let scope = TicketScope(model)
         if !model.choosingTaskProject {
-            begin(.create, scope: scope)
+            begin(.create, scope: scope, followUp: followUp)
         }
     }
 
@@ -1172,7 +1167,12 @@ struct TicketsView: View {
         return nil
     }
 
-    private func begin(_ edit: TicketEdit, scope: TicketScope, promotion: J = .null, copyingTextFrom saved: DesktopForm? = nil) {
+    private func begin(_ edit: TicketEdit, scope: TicketScope, promotion: J = .null,
+                       copyingTextFrom saved: DesktopForm? = nil, followUp: DesktopModel.FollowUpDraft? = nil) {
+        if let followUp, followUp.identity != model.identity || followUp.projectID != scope.project.id {
+            model.showError("The project changed. Open the original task to create a follow-up.")
+            return
+        }
         guard scope.current, editor == nil, !model.ticketHasEdits, !scope.project.isNull,
               !model.busy, model.confirmation == nil, promotion == model.promotion,
               promotion.isNull || promotion["project_id"].text == scope.project.id else {
@@ -1210,6 +1210,13 @@ struct TicketsView: View {
                 draft.title = saved.fields["title"].text
                 draft.description = saved.fields["description"].text
                 draft.criteria = saved.fields["criteria"].text
+            } else if let followUp {
+                draft.setRequest(followUp.request)
+                draft.criteria = followUp.criteria.joined(separator: "\n")
+                if let selected = followUp.regressionChecks {
+                    draft.regressionChecks = selected
+                    draft.workflow.checks = draft.workflow.checks.filter { selected.contains($0) }
+                }
             } else if !promotion.isNull {
                 if !promotion["link_only"].flag { draft.setRequest(promotion["original_request"].text) }
             } else {
@@ -1220,7 +1227,7 @@ struct TicketsView: View {
             }
             model.ledgerCitation = nil
         }
-        if edit != .create || saved != nil || !promotion.isNull || !draft.ledgerReference.isNull {
+        if edit != .create || saved != nil || followUp != nil || !promotion.isNull || !draft.ledgerReference.isNull {
             model.saveForm(form, fields: draft.localFields)
         }
         closeDrafts()
@@ -1952,6 +1959,19 @@ private struct TicketEditor: View {
             TextEditor(text: Binding(get: { draft.description }, set: { draft.setRequest($0) }))
                 .focused($writingRequest).frame(minHeight: 78).border(Color.secondary.opacity(0.3))
                 .accessibilityLabel("Task description")
+            if let requested = draft.regressionChecks {
+                if !draft.workflow.single {
+                    Text("TRIP plans its own checks. Review the proposed checks before approving the plan.")
+                        .font(.callout).foregroundColor(.secondary)
+                } else if draft.workflow.checks.isEmpty {
+                    Text(requested.isEmpty ? "No project tests selected. Use Change to review available tests."
+                         : "The original test isn’t selected. Use Change to review available tests.")
+                        .font(.callout).foregroundColor(.secondary)
+                } else if draft.workflow.checks != requested {
+                    Text("The selected tests have changed. Review Project tests before starting.")
+                        .font(.callout).foregroundColor(.secondary)
+                }
+            }
             if !draft.ledgerReference.isNull {
                 HStack {
                     Label(draft.ledgerReference["title"].text, systemImage: "book.closed").lineLimit(2)

@@ -5,6 +5,7 @@ use crate::domain::{
     DecisionSubject, RoleKind, DECISION_SCHEMA_V1,
 };
 use crate::operations::Application;
+use crate::scheduler::run_controls::{checks_held, ChecksHeld};
 use crate::store::ProviderFailureHeld;
 use crate::workflow::task_access;
 use anyhow::{anyhow, bail, Context, Result};
@@ -217,6 +218,7 @@ fn tick_steps(app: &Application) -> Result<serde_json::Value> {
         };
         let value = match advanced {
             Ok(value) => value,
+            Err(error) if error.is::<ChecksHeld>() => continue,
             Err(error) if ProviderFailureHeld::in_error(&error).is_some() => {
                 let refreshed = refreshed_attempt_decision(app, &attempt.id)?;
                 if fallback_decision.is_none() {
@@ -1067,6 +1069,7 @@ fn single_agent_decision(
         SingleAgentStep::StopWriter(_) => ready("coordinator.single_agent.stop_writer"),
         SingleAgentStep::FreezeResult => ready("coordinator.single_agent.capture_result"),
         SingleAgentStep::RunCheck { .. } => ready("coordinator.single_agent.run_check"),
+        SingleAgentStep::ChecksHeld => held_check_decision(attempt, Vec::new()),
         SingleAgentStep::CompleteChecks => ready("coordinator.single_agent.checks_passed"),
         SingleAgentStep::SettleProbe => ready("coordinator.single_agent.settle_probe"),
         SingleAgentStep::Hold { reason } => {
@@ -2676,12 +2679,37 @@ fn classify_checks(connection: &Connection, attempt: &Attempt) -> Result<ChecksS
     )?))
 }
 
+fn held_check_decision(
+    attempt: &Attempt,
+    prerequisites: Vec<DecisionPrerequisite>,
+) -> AttemptDecision {
+    blocked_attempt_decision(
+        attempt,
+        "workflow.checks_held",
+        DecisionDisposition::Waiting,
+        DecisionEvidenceState::Pending,
+        DecisionOwner::Human,
+        serde_json::json!({"hold_checks":true}),
+        Some(ChecksHeld.to_string()),
+        prerequisites,
+        waiting(attempt, "checks_held"),
+        AttemptDecisionFlow::Skip,
+        None,
+        Vec::new(),
+    )
+}
+
 fn evaluate_checks(
     connection: &Connection,
     attempt: &Attempt,
     prerequisites: Vec<DecisionPrerequisite>,
 ) -> Result<AttemptDecision> {
     let selection = classify_checks(connection, attempt)?;
+    if matches!(selection, ChecksSelection::RunCheck { .. })
+        && checks_held(connection, &attempt.id)?
+    {
+        return Ok(held_check_decision(attempt, prerequisites));
+    }
     let candidate = attempt.candidate_hash.as_deref();
     let mut decision = match &selection {
         ChecksSelection::MissingCandidate => phase_wait_decision(
@@ -5571,6 +5599,7 @@ enum SingleAgentStep {
     StopWriter(crate::store::SingleAgentStopReceipt),
     FreezeResult,
     RunCheck { check_id: String },
+    ChecksHeld,
     CompleteChecks,
     SettleProbe,
     Hold { reason: String },
@@ -5646,7 +5675,12 @@ fn single_agent_step(connection: &Connection, attempt_id: &str) -> Result<Single
                 },
             })
         }
-        "awaiting_checks" => selected_checks_step(connection, attempt_id),
+        "awaiting_checks" => match selected_checks_step(connection, attempt_id)? {
+            SingleAgentStep::RunCheck { .. } if checks_held(connection, attempt_id)? => {
+                Ok(SingleAgentStep::ChecksHeld)
+            }
+            step => Ok(step),
+        },
         "awaiting_review" | "review_running" => Ok(SingleAgentStep::Hold {
             reason: "Independent Single agent review has been retired. This run remains available in history.".into(),
         }),
@@ -5846,7 +5880,7 @@ fn advance_one_single_agent_attempt(app: &Application) -> Result<Option<serde_js
             )
         };
         match step {
-            SingleAgentStep::Wait => continue,
+            SingleAgentStep::Wait | SingleAgentStep::ChecksHeld => continue,
             SingleAgentStep::Dispatch => match app.dispatch_single_agent(&attempt_id) {
                 Ok(value) => return Ok(Some(value)),
                 Err(error) if error.is::<crate::store::RoleLaunchCapacityError>() => continue,
@@ -5868,7 +5902,7 @@ fn advance_one_single_agent_attempt(app: &Application) -> Result<Option<serde_js
                         app,
                         &attempt_id,
                         &format!("The agent could not start: {error:#}"),
-                        None,
+                        SingleAgentHold::FailedStep,
                     )
                     .map_err(|error| failure(error, StepEffect::None));
                 }
@@ -5900,10 +5934,11 @@ fn advance_one_single_agent_attempt(app: &Application) -> Result<Option<serde_js
                 })));
             }
             SingleAgentStep::RunCheck { check_id } => {
-                let result = app
-                    .checks
-                    .run_single_agent_check(&attempt_id, &check_id)
-                    .map_err(|error| failure(error, StepEffect::Possible))?;
+                let result = match app.checks.run_single_agent_check(&attempt_id, &check_id) {
+                    Ok(result) => result,
+                    Err(error) if error.is::<ChecksHeld>() => continue,
+                    Err(error) => return Err(failure(error, StepEffect::Possible)),
+                };
                 return Ok(Some(serde_json::json!({
                     "action":"single_agent_check_finished","attempt_id":attempt_id,
                     "check_id":check_id,"result":result
@@ -5922,7 +5957,7 @@ fn advance_one_single_agent_attempt(app: &Application) -> Result<Option<serde_js
                             app,
                             &attempt_id,
                             &format!("The probe did not prove the profile: {error:#}"),
-                            None,
+                            SingleAgentHold::FailedStep,
                         )
                         .map_err(|error| failure(error, StepEffect::None));
                     }
@@ -5939,15 +5974,20 @@ fn advance_one_single_agent_attempt(app: &Application) -> Result<Option<serde_js
                 }
             }
             SingleAgentStep::Hold { reason } => {
-                return hold_single_agent_attempt(app, &attempt_id, &reason, None)
-                    .map_err(|error| failure(error, StepEffect::None));
+                return hold_single_agent_attempt(
+                    app,
+                    &attempt_id,
+                    &reason,
+                    SingleAgentHold::Waiting,
+                )
+                .map_err(|error| failure(error, StepEffect::None));
             }
             SingleAgentStep::ReportedHold(report) => {
                 return hold_single_agent_attempt(
                     app,
                     &attempt_id,
                     report.hold_reason(),
-                    Some(&report),
+                    SingleAgentHold::Reported(&report),
                 )
                 .map_err(|error| failure(error, StepEffect::None));
             }
@@ -5956,14 +5996,20 @@ fn advance_one_single_agent_attempt(app: &Application) -> Result<Option<serde_js
     Ok(None)
 }
 
+enum SingleAgentHold<'a> {
+    Waiting,
+    FailedStep,
+    Reported(&'a WriterReport),
+}
+
 fn hold_single_agent_attempt(
     app: &Application,
     attempt_id: &str,
     reason: &str,
-    source: Option<&WriterReport>,
+    source: SingleAgentHold<'_>,
 ) -> Result<Option<serde_json::Value>> {
     let mut detail = serde_json::json!({ "reason": reason });
-    if let Some(report) = source {
+    if let SingleAgentHold::Reported(report) = source {
         detail["result_id"] = serde_json::json!(report.result_id);
         detail["role_generation_id"] = serde_json::json!(report.role_generation_id);
         detail["outcome"] = serde_json::json!(report.outcome);
@@ -5977,6 +6023,12 @@ fn hold_single_agent_attempt(
     )?;
     if changed != 1 {
         return Ok(None);
+    }
+    if matches!(source, SingleAgentHold::FailedStep) {
+        transaction.execute(
+            "UPDATE automatic_task_starts SET outcome='failure' WHERE attempt_id=?1 AND outcome IS NULL",
+            [attempt_id],
+        )?;
     }
     transaction.execute(
         "UPDATE tasks SET attention='needs_input',version=version+1,updated_at=?1

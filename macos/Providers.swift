@@ -326,6 +326,17 @@ final class ProviderInspections: ObservableObject {
     @Published private(set) var failures: [String: String] = [:]
     @Published var compatibility: J = .null
 
+    var lastGeminiQuota: [String] {
+        guard let observed = results["agy"], failures["agy"] == nil else {
+            return ["AGY quota unknown. Check AGY in Providers → Overview."]
+        }
+        let when = observed.agy["gemini_quota_checked_at"]
+        let stamp = when.timestampDate == nil
+            ? "Last local check · " + observed.checked.formatted(date: .abbreviated, time: .shortened)
+            : "Quota checked · " + when.localTime
+        return observed.quota + [stamp]
+    }
+
     var conversationVersions: [String]? {
         guard !compatibility.isNull else { return nil }
         return compatibility["conversation_versions"].items.map(\.text)
@@ -1051,15 +1062,23 @@ private struct ProviderCapacity: View {
                 Text("Capacity unavailable. Choose Refresh to check again.")
             } else {
                 Text(verbatim: "Occupied globally · \(countText(capacity["occupied_global"])) of \(countText(capacity["global_processes"]))   ·   Reservations \(countText(capacity["issued_reservations"]))")
-                ForEach(providerIDs, id: \.self) { name in
-                    HStack {
-                        Text(verbatim: providerName(name)).frame(width: 160, alignment: .leading)
-                        Text(verbatim: "Invocations \(countText(capacity["occupied_by_provider"][name])) of \(countText(capacity["active_invocations_per_provider"]))")
-                        Spacer()
-                        Text(verbatim: "Managers \(countText(capacity["occupied_managers_by_provider"][name])) of \(countText(capacity["managers_per_provider"]))")
-                    }
-                }
+                ProviderCapacityRows(capacity: capacity)
                 facts("The service sets these limits. " + capacity["policy"].text)
+            }
+        }
+    }
+}
+
+struct ProviderCapacityRows: View {
+    let capacity: J
+
+    var body: some View {
+        ForEach(providerIDs, id: \.self) { name in
+            HStack {
+                Text(verbatim: providerName(name)).frame(width: 160, alignment: .leading)
+                Text(verbatim: "Invocations \(countText(capacity["occupied_by_provider"][name])) of \(countText(capacity["active_invocations_per_provider"]))")
+                Spacer()
+                Text(verbatim: "Managers \(countText(capacity["occupied_managers_by_provider"][name])) of \(countText(capacity["managers_per_provider"]))")
             }
         }
     }

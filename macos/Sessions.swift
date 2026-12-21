@@ -67,7 +67,7 @@ extension J {
     }
 }
 
-private struct AgentSession: Identifiable {
+struct AgentSession: Identifiable {
     let session: J
     let task: J
     let setup: J
@@ -134,7 +134,7 @@ private struct AgentSession: Identifiable {
 }
 
 @MainActor
-private struct SessionScope {
+struct SessionScope {
     let model: DesktopModel
     let state: J
     let projectID: String
@@ -666,6 +666,21 @@ private struct WatchDeck: View {
                 }.foregroundColor(.secondary).lineLimit(1)
             }
             Spacer()
+            if !task.isNull, agents.contains(where: { $0.currentTask && !$0.isSetup && $0.task.id == task.id }) {
+                Button("Progress…") {
+                    if let current = agents.first(where: { $0.id == expanded })
+                        ?? agents.first(where: { $0.session["role"] == "implementer" }) ?? agents.first {
+                        details(current.id)
+                    }
+                }
+                .help("Review the automatic summary, save a note or open file checkpoint controls in Details.")
+                .disabled(!scope.current || scope.model.busy || !scope.model.terminalOwner.isEmpty)
+                WatchQuestions(scope: scope, task: task)
+                    .id([task.id, task["active_attempt"].id])
+                    .disabled(!scope.model.terminalOwner.isEmpty || !scope.current || scope.model.busy)
+                    .help(scope.model.terminalOwner.isEmpty ? "Ask separately in a read-only conversation."
+                          : "Choose Finish typing before asking a side question.")
+            }
             if let terminal = connections.items.values.first(where: { $0.ownsKeyboard }) {
                 FinishTyping(terminal: terminal)
             } else if tasks.count > 1 || (!tasks.isEmpty && task.isNull) {
@@ -802,7 +817,7 @@ private struct WatchPane: View {
                 }
                 Text(verbatim: footer).lineLimit(2).foregroundColor(owner ? .green : .secondary)
                 if terminal.run.manager, terminal.run.interactive, agent.session["launch"]["argv"].items.first == "internal-codex-trip" {
-                    DesktopHelp("Talk to the Manager", "Type a question or correction and press Return. A follow-up can use quota. Use AgentPane to stop work or approve a request. Other Codex commands are unavailable here.")
+                    DesktopHelp("Talk to the Manager", "Return sends a correction or question directly to this Manager and can steer its work. A follow-up can use quota. Choose Side question to ask separately. Use AgentPane to stop work or approve a request.")
                 }
                 if agent.session["provider"] == "agy", let folder = agent.terminalFolder(model.identity) {
                     DesktopHelp("Antigravity folder trust",
@@ -904,6 +919,9 @@ private struct SessionDetail: View {
                     }
                 }
                 SessionFailures(scope: scope, agent: agent)
+                if latestAttempt && agent.currentTask {
+                    SessionProgress(scope: scope, agent: agent)
+                }
                 restartNotice
                 ForEach(recoveryRecords, id: \.id) { record in recoveryRow(record) }
                 if running || session["provider"] == "agy" {
@@ -2206,7 +2224,7 @@ private func permissionCommand(_ request: J) -> String? {
     }
 }
 
-private func sensitivePermissionText(_ text: String) -> Bool {
+func sensitivePermissionText(_ text: String) -> Bool {
     let pattern = #"(?i)(?:\bbearer\s+\S+|(?:password|passwd|api[_-]?key|token|secret|authorization|cookie|credential)["']?\s*[:=·]\s*\S|--(?:password|token|api-key|secret)\s+\S|://[^/\s:]+:[^/\s]+@|-----BEGIN [^\n]*PRIVATE KEY-----|\b(?:sk-|gh[pousr]_)[a-z0-9_-]{20,})"#
     return text.range(of: pattern, options: .regularExpression) != nil
 }

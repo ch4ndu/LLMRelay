@@ -42517,6 +42517,32 @@ fn taskdeck_parallel_work_requires_explicit_selection_and_distinct_checked_out_p
         "execution_config_revision_id":setup.config_id,"profile_revision_id":setup.profile_revision_id,"check_ids":[]}
     })).unwrap();
     make_ready(&fixture, &parallel, selected.version.unwrap()).unwrap();
+    let limit = |concurrency_limit| {
+        workflow::execute(
+            &fixture.store,
+            &HumanCommand::SetRunControls {
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                project_id: setup.project_id.clone(),
+                expected_version: fixture.scalar("SELECT version FROM projects"),
+                settings: agentpane::domain::RunControlSettings {
+                    enabled: true,
+                    concurrency_limit,
+                    ..Default::default()
+                },
+                reset: false,
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(limit(1).detail["run_controls"]["active_tasks"], 1);
+    assert!(claim().is_none());
+    assert!(workflow::state(&fixture.store)
+        .unwrap()
+        .decisions
+        .iter()
+        .any(|d| d.subject.task_id.as_ref() == Some(&parallel)
+            && d.reason_code == "scheduler.project_capacity_full"));
+    assert_eq!(limit(2).detail["run_controls"]["starts"], 0);
     let additional = claim().unwrap();
     assert_eq!(additional.task_id, parallel);
     assert_ne!(existing.workspace_path, additional.workspace_path);
@@ -48370,9 +48396,35 @@ fn task_access_single_agent_stops_at_a_checked_result() -> anyhow::Result<()> {
         "/bin/sh -lc \"grep -q DONE result.txt\"\nFolder \".\" · 30 seconds"
     );
     app.execute_human_command(&task_access_command(&fixture, &task, "one-grant"))?;
+    let hold = |hold_checks| HumanCommand::SetRunControls {
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        project_id: setup.project_id.clone(),
+        expected_version: fixture.scalar("SELECT version FROM projects"),
+        settings: agentpane::domain::RunControlSettings {
+            enabled: true,
+            hold_checks,
+            ..Default::default()
+        },
+        reset: false,
+    };
+    app.execute_human_command(&hold(true))?;
     let (context, _) = running_single_agent(&fixture, &task);
     single_agent_session_start(&fixture, &context);
     finish_single_agent_writer(&fixture, &app, &context, "result.txt", "DONE\n");
+    app.coordinator_tick()?;
+    assert!(workflow::state(&fixture.store)?
+        .decisions
+        .iter()
+        .any(|d| d.subject.task_id.as_ref() == Some(&task)
+            && d.reason_code == "workflow.checks_held"));
+    let error = app
+        .checks
+        .run_single_agent_check(&context.attempt_id, &check)
+        .unwrap_err();
+    assert!(error.to_string().contains("on hold"), "{error:#}");
+    fixture.assert_scalar("SELECT count(*) FROM check_runs", 0_i64);
+    fixture.assert_scalar("SELECT count(*) FROM workflow_check_authorizations", 0_i64);
+    app.execute_human_command(&hold(false))?;
     let finished = tick_until(&fixture, &app, "single_agent_check_finished");
     assert_eq!(finished["result"]["passed"], true, "{finished}");
     tick_until(&fixture, &app, "single_agent_checks_passed");
@@ -48491,6 +48543,17 @@ fn single_agent_selected_checks_run_only_under_exact_human_authorization() {
     tick_until(&fixture, &app, "single_agent_checks_passed");
     let run_state = single_agent_run(&fixture, &task_id);
     assert_eq!(run_state.checks[0].latest_run_passed, Some(true));
+    fixture.execute(
+        "UPDATE check_runs SET selected_check_revision=selected_check_revision+1 WHERE attempt_id=?1",
+        params![context.attempt_id],
+    );
+    let stale = single_agent_run(&fixture, &task_id);
+    assert_eq!(stale.checks[0].latest_run_id, None);
+    assert_eq!(stale.checks[0].latest_run_passed, None);
+    fixture.execute(
+        "UPDATE check_runs SET selected_check_revision=selected_check_revision-1 WHERE attempt_id=?1",
+        params![context.attempt_id],
+    );
     assert!(run_state
         .available_actions
         .contains(&"accept_result".to_owned()));
@@ -49465,6 +49528,21 @@ fn trip_lesson_binds_only_the_reviewed_freeze_even_after_same_byte_repair() {
         )
         .unwrap();
         assert_eq!(accepted.state, "accepted");
+        let active_attempt = workflow::state(&fixture.store)
+            .unwrap()
+            .tasks
+            .into_iter()
+            .find(|row| row.id == task)
+            .unwrap()
+            .active_attempt
+            .unwrap();
+        let publication = &active_attempt["candidate_publication"];
+        let latest: String = fixture.scalar(
+            "SELECT id FROM freeze_intents WHERE kind='candidate' AND state='complete' ORDER BY rowid DESC LIMIT 1",
+        );
+        assert_eq!(publication["id"], latest);
+        assert_eq!(publication["snapshot_id"], frozen["snapshot_id"]);
+        assert_eq!(publication["id"] != freeze, repair);
         if repair {
             fixture.assert_scalar("SELECT count(*) FROM lesson_evidence", 0_i64);
         } else {
@@ -54293,7 +54371,9 @@ fn mb14_stale_exit_cannot_mutate_reserved_or_running_replacement_generation() {
 }
 
 /// Tables read directly or through helper decisions by `workflow::state`.
-const STATE_PROJECTED_TABLES: [&str; 100] = [
+const STATE_PROJECTED_TABLES: [&str; 102] = [
+    "project_run_controls",
+    "automatic_task_starts",
     "task_access_grants",
     "recipe_schedule_authorizations",
     "single_agent_admission_challenges",
@@ -68984,6 +69064,21 @@ fn single_agent_main_workspace_recovery_preserves_baseline_and_prepare_hold() {
     }
 }
 
+fn queue_replacement_probe(fixture: &Fixture, setup: &SingleAgentSetup) -> String {
+    let original: String =
+        fixture.scalar("SELECT id FROM profile_admissions WHERE state='activated'");
+    let pending = workflow_command(fixture, serde_json::json!({
+        "kind":"prepare_profile_admission","operation_id":"prepare-replacement","project_id":setup.project_id,
+        "profile_revision_id":setup.profile_revision_id,"execution_config_revision_id":setup.config_id,
+        "replace_admission_id":original
+    })).unwrap();
+    let queued = workflow_command(fixture, serde_json::json!({
+        "kind":"probe_profile_admission","operation_id":"queue-replacement","project_id":setup.project_id,
+        "admission_id":pending.entity_id
+    })).unwrap();
+    queued.detail["probe_task_id"].as_str().unwrap().to_owned()
+}
+
 #[test]
 fn preparing_a_writer_test_leaves_the_project_paused_and_other_tickets_untouched() {
     let (fixture, repository) = single_agent_fixture("prepare-one-writer-test");
@@ -68994,18 +69089,8 @@ fn preparing_a_writer_test_leaves_the_project_paused_and_other_tickets_untouched
     );
     let (other, version) = single_agent_task(&fixture, &setup);
     let queued_version = make_ready(&fixture, &other, version).unwrap();
-    let original: String =
-        fixture.scalar("SELECT id FROM profile_admissions WHERE state='activated'");
-    let pending = workflow_command(&fixture, serde_json::json!({
-        "kind":"prepare_profile_admission","operation_id":"prepare-replacement","project_id":setup.project_id,
-        "profile_revision_id":setup.profile_revision_id,"execution_config_revision_id":setup.config_id,
-        "replace_admission_id":original
-    })).unwrap();
-    let queued = workflow_command(&fixture, serde_json::json!({
-        "kind":"probe_profile_admission","operation_id":"queue-replacement","project_id":setup.project_id,
-        "admission_id":pending.entity_id
-    })).unwrap();
-    let probe = queued.detail["probe_task_id"].as_str().unwrap();
+    let probe = queue_replacement_probe(&fixture, &setup);
+    let probe = probe.as_str();
     let before: i64 = fixture.scalar("SELECT COUNT(*) FROM sessions");
     let version: i64 = fixture.scalar(&format!("SELECT version FROM tasks WHERE id='{probe}'"));
     let prepare = |id: &str| {
@@ -72802,6 +72887,237 @@ fn task_access_command(fixture: &Fixture, task_id: &str, operation_id: &str) -> 
         expected_version: task.version,
         scope_hash: task.task_access["scope_hash"].as_str().unwrap().into(),
     }
+}
+
+#[test]
+fn run_controls_allow_offline_export_before_first_writable_open() -> anyhow::Result<()> {
+    let (fixture, repository) = task_access_fixture("run-controls-export");
+    workflow::execute(
+        &fixture.store,
+        &HumanCommand::AddProject {
+            operation_id: "add-project".into(),
+            path: repository,
+            display_name: "Existing project".into(),
+        },
+    )?;
+    fixture.execute_batch("DROP TABLE automatic_task_starts; DROP TABLE project_run_controls;");
+    let readonly = Store::open_current_readonly(&fixture.database)?;
+    assert!(
+        !workflow::state(&readonly)?.projects[0]
+            .run_controls
+            .settings
+            .enabled
+    );
+    agentpane::export::export_sanitized(
+        &instance_paths(&fixture),
+        &fixture.root.join("state.zip"),
+    )?;
+    fixture.assert_scalar(
+        "SELECT count(*) FROM sqlite_schema WHERE name IN ('automatic_task_starts','project_run_controls')",
+        0_i64,
+    );
+    Ok(())
+}
+
+#[test]
+fn run_controls_count_unreported_writer_exits_and_failed_probe_settlement() -> anyhow::Result<()> {
+    let (fixture, repository) = single_agent_fixture("run-controls-probe");
+    let setup = admitted_single_agent_project(&fixture, &repository);
+    let app = single_agent_application(&fixture);
+    workflow::execute(
+        &fixture.store,
+        &HumanCommand::SetRunControls {
+            operation_id: "enable".into(),
+            project_id: setup.project_id.clone(),
+            expected_version: fixture.scalar("SELECT version FROM projects"),
+            settings: agentpane::domain::RunControlSettings {
+                enabled: true,
+                ..Default::default()
+            },
+            reset: false,
+        },
+    )?;
+    let nonzero_exit = |context: &agentpane::store::SingleAgentLaunchContext| {
+        fixture.store.update_session_exit(
+            &context.session_id,
+            &context.transcript_epoch,
+            SINGLE_AGENT_PROCESS,
+            r#"{"success":false,"code":1,"process_group_quiescent":true}"#,
+        )
+    };
+    let streak = "SELECT consecutive_failures FROM project_run_controls";
+    for requested in [true, false] {
+        let (task, version) = single_agent_task(&fixture, &setup);
+        make_ready(&fixture, &task, version)?;
+        let (context, _) = running_single_agent(&fixture, &task);
+        if requested {
+            fixture
+                .store
+                .mark_interrupt_requested(&context.session_id)?;
+        }
+        assert!(nonzero_exit(&context)?);
+        fixture.assert_scalar(streak, if requested { 0_i64 } else { 1_i64 });
+        app.execute_human_command(&HumanCommand::Control {
+            operation_id: format!("cancel-{task}"),
+            task_id: task.clone(),
+            expected_version: fixture
+                .scalar(&format!("SELECT version FROM tasks WHERE id='{task}'")),
+            action: "cancel".into(),
+            payload: serde_json::Value::Null,
+        })?;
+        tick_until(&fixture, &app, "cancel");
+    }
+
+    let probe = queue_replacement_probe(&fixture, &setup);
+    let (context, _) = running_single_agent(&fixture, &probe);
+    let agent = single_agent_channel(&fixture, &context);
+    single_agent_session_start(&fixture, &context);
+    let criterion: String = fixture.scalar(&format!(
+        "SELECT json_extract(acceptance_criteria_json,'$[0]') FROM tasks WHERE id='{probe}'"
+    ));
+    std::fs::write(context.workspace.join(".agentpane-probe"), "wrong value")?;
+    fixture.store.save_single_agent_result(
+        &agent,
+        &single_agent_report(
+            "probe-report",
+            &context.attempt_id,
+            &context.profile_revision_id,
+            &criterion,
+            "met",
+        ),
+    )?;
+    // A reported result still needs validation, even after a nonzero exit.
+    assert!(nonzero_exit(&context)?);
+    tick_until(&fixture, &app, "single_agent_result_captured");
+    fixture.assert_scalar(streak, 1_i64);
+    let held = tick_until(&fixture, &app, "held");
+    assert!(
+        held["reason"].as_str().unwrap().contains("probe value"),
+        "{held}"
+    );
+    let controls = workflow::state(&fixture.store)?
+        .projects
+        .remove(0)
+        .run_controls;
+    assert_eq!(controls.consecutive_failures, 2);
+    assert!(matches!(
+        controls.stop_reason,
+        Some(agentpane::domain::RunStopReason::FailureLimit)
+    ));
+    Ok(())
+}
+
+#[test]
+fn run_controls_stop_automatic_claims_and_preserve_manual_preparation() -> anyhow::Result<()> {
+    let (fixture, repository) = task_access_fixture("run-controls");
+    let setup = admitted_single_agent_project(&fixture, &repository);
+    let app = single_agent_application(&fixture);
+    let (task, _) = single_agent_task(&fixture, &setup);
+    let (manual, version) = single_agent_task(&fixture, &setup);
+    let manual_version = make_ready(&fixture, &manual, version)?;
+    fixture.execute("UPDATE projects SET queue_paused=1", []);
+    let initial = workflow::state(&fixture.store)?.projects.remove(0);
+    assert!(!initial.run_controls.settings.enabled);
+    let limits = |op: &str, paused: bool, start_limit: i64, reset: bool| -> HumanCommand {
+        serde_json::from_value(serde_json::json!({
+            "kind":"set_run_controls","operation_id":op,"project_id":setup.project_id,
+            "expected_version":fixture.scalar::<i64>("SELECT version FROM projects"),
+            "enabled":true,"paused":paused,"start_limit":start_limit,"failure_limit":2,
+            "concurrency_limit":1,"hold_checks":false,"reset":reset
+        }))
+        .unwrap()
+    };
+    assert!(workflow::execute(&fixture.store, &limits("invalid", false, 0, false)).is_err());
+    let stale = limits("stale", false, 1, false);
+    app.execute_human_command(&limits("pause-budget", true, 1, false))?;
+    assert!(workflow::execute(&fixture.store, &stale).is_err());
+    fixture.assert_scalar("SELECT count(*) FROM task_access_grants", 0_i64);
+    app.execute_human_command(&task_access_command(&fixture, &task, "grant-task"))?;
+    assert!(app.scheduler.claim_next()?.is_none());
+    let state = workflow::state(&fixture.store)?;
+    for (id, expected) in [
+        (&task, "scheduler.run_paused"),
+        (&manual, "scheduler.queue_paused"),
+    ] {
+        assert!(state
+            .decisions
+            .iter()
+            .any(|d| d.subject.task_id.as_ref() == Some(id) && d.reason_code == expected));
+    }
+    let start = limits("start-budget", false, 1, true);
+    let saved = app.execute_human_command(&start)?;
+    assert_eq!(saved.state, "run_controls_updated");
+    assert_eq!(saved.detail["run_controls"]["starts"], 0);
+    let first = app.scheduler.claim_next()?.unwrap();
+    assert_eq!(first.task_id, task);
+    app.execute_human_command(&start)?;
+    let (next, _) = single_agent_task(&fixture, &setup);
+    app.execute_human_command(&task_access_command(&fixture, &next, "grant-next"))?;
+    fixture.execute(
+        "UPDATE claims SET state='released' WHERE attempt_id=?1",
+        [&first.attempt_id],
+    );
+    assert!(app.scheduler.claim_next()?.is_none());
+    let state = workflow::state(&Store::open(&fixture.database)?)?;
+    let controls = &state.projects[0].run_controls;
+    assert_eq!(controls.starts, 1);
+    assert!(controls.started_at.is_some());
+    assert!(state
+        .decisions
+        .iter()
+        .any(|d| d.subject.task_id.as_ref() == Some(&next)
+            && d.reason_code == "scheduler.start_limit"));
+    fixture.execute(
+        "UPDATE attempts SET status='needs_recovery' WHERE id=?1",
+        [&first.attempt_id],
+    );
+    fixture.execute(
+        "UPDATE attempts SET status='failed' WHERE id=?1",
+        [&first.attempt_id],
+    );
+    let raised = app.execute_human_command(&limits("raise", false, 5, false))?;
+    assert_eq!(raised.detail["run_controls"]["consecutive_failures"], 1);
+    let second = app.scheduler.claim_next()?.unwrap();
+    assert_eq!(second.task_id, next);
+    fixture.execute(
+        "UPDATE attempts SET status='failed' WHERE id=?1",
+        [&second.attempt_id],
+    );
+    fixture.execute(
+        "UPDATE claims SET state='failed' WHERE attempt_id=?1",
+        [&second.attempt_id],
+    );
+    let (last, _) = single_agent_task(&fixture, &setup);
+    app.execute_human_command(&task_access_command(&fixture, &last, "grant-last"))?;
+    assert!(app.scheduler.claim_next()?.is_none());
+    let state = workflow::state(&fixture.store)?;
+    assert!(state
+        .decisions
+        .iter()
+        .any(|d| d.subject.task_id.as_ref() == Some(&last)
+            && d.reason_code == "scheduler.failure_limit"));
+    let reset = app.execute_human_command(&limits("reset", false, 1, true))?;
+    assert_eq!(reset.detail["run_controls"]["consecutive_failures"], 0);
+    let final_claim = app.scheduler.claim_next()?.unwrap();
+    assert_eq!(final_claim.task_id, last);
+    app.execute_human_command(&HumanCommand::Control {
+        operation_id: "manual-only".into(),
+        task_id: manual.clone(),
+        expected_version: manual_version,
+        action: "run_next".into(),
+        payload: serde_json::json!({}),
+    })?;
+    assert!(app.scheduler.claim_next()?.is_none());
+    fixture.execute(
+        "UPDATE claims SET state='released' WHERE attempt_id=?1",
+        [&final_claim.attempt_id],
+    );
+    let prepared = app.scheduler.claim_next()?.unwrap();
+    assert_eq!(prepared.task_id, manual);
+    assert!(prepared.single_step);
+    fixture.assert_scalar("SELECT count(*) FROM automatic_task_starts", 1_i64);
+    fixture.assert_scalar("SELECT queue_paused FROM projects", 1_i64);
+    Ok(())
 }
 
 #[test]

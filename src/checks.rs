@@ -1,6 +1,7 @@
 use crate::{
     domain::same_process_start,
     operations::CheckedOperationRefused,
+    scheduler::run_controls::{checks_held, ChecksHeld},
     snapshot::SnapshotManifest,
     store::{
         browser_launch_receipt_in, reserve_browser_launch_receipt_in, BrowserLaunchReceipt,
@@ -1803,6 +1804,9 @@ impl CheckService {
             }
             request.require_candidate(&tx, attempt)?;
         }
+        if checks_held(&tx, attempt)? {
+            return Err(ChecksHeld.into());
+        }
         if let Some(limit) = selected.and_then(|value| value.schedule_limit.as_ref()) {
             self.require_schedule_check_in(&tx, limit, true)?;
         } else {
@@ -2113,12 +2117,15 @@ impl CheckService {
             limit.require_runtime()?;
         }
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let attempt: String = tx.query_row(
+            "SELECT attempt_id FROM check_runs WHERE id=?1 AND (?2 IS NULL OR check_id=?2)",
+            params![id, selected.map(|binding| &binding.check_id)],
+            |row| row.get(0),
+        )?;
+        if checks_held(&tx, &attempt)? {
+            return Err(ChecksHeld.into());
+        }
         if let Some(binding) = selected {
-            let attempt: String = tx.query_row(
-                "SELECT attempt_id FROM check_runs WHERE id=?1 AND check_id=?2",
-                params![id, binding.check_id],
-                |row| row.get(0),
-            )?;
             if !task_access::can_advance_in(&tx, &attempt)? {
                 bail!(TASK_CHECK_STOP)
             }
@@ -3699,6 +3706,26 @@ mod tests {
             store.original_schedule_deadline("occurrence").unwrap(),
             origin + Duration::from_secs(30)
         );
+    }
+
+    #[test]
+    fn run_controls_recheck_a_project_hold_before_check_spawn() -> Result<()> {
+        let (root, _cleanup) = temp_root("project-check-hold");
+        let (store, service) = seeded_service(&root, "prepared");
+        store.lock()?.execute_batch(
+            "UPDATE check_runs SET launch_state='reserved';
+             INSERT INTO project_run_controls(project_id,started_at,paused,start_limit,
+                    failure_limit,concurrency_limit,hold_checks) VALUES('p','now',0,5,2,1,1);",
+        )?;
+        let marker = root.join("spawned");
+        let mut command = Command::new("/usr/bin/touch");
+        command.arg(&marker);
+        let error = service
+            .spawn_reserved_check("prepared", "causal", &mut command, None, None)
+            .unwrap_err();
+        assert!(error.is::<ChecksHeld>(), "{error:#}");
+        assert!(!marker.exists());
+        Ok(())
     }
 
     #[test]

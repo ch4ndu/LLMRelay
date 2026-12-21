@@ -171,6 +171,7 @@ private struct ConversationProject: View {
     @State private var recorded: ConversationLink?
     @State private var writingNote: J = .null
     @State private var checkingVersion = false
+    @State private var sideQuestion = false
 
     private var key: J { ["context": model.conversationKey, "reload": .int(Int64(reload))] }
     private var current: Bool { catalog.key == key && !model.busy }
@@ -234,7 +235,18 @@ private struct ConversationProject: View {
         .protectEdits(model, name: "conversation", when: instructions != defaultConversationInstructions || !drafts.isEmpty)
         .task(id: key) { await load(key) }
         .onChange(of: model.pending?.id) { _ in rememberRequest() }
-        .onAppear { rememberRequest() }
+        .onAppear {
+            if let draft = model.watchQuestion {
+                model.watchQuestion = nil
+                if draft.identity == model.identity, draft.project == project, draft.task == model.taskID,
+                   model.target.isNull, drafts[""] == nil {
+                    drafts[""] = draft.text
+                    sideQuestion = true
+                    page = .start
+                }
+            }
+            rememberRequest()
+        }
         .task(id: [key, J.string(saved?.id.uuidString ?? "")]) { await inspectSavedRequest() }
     }
 
@@ -274,7 +286,10 @@ private struct ConversationProject: View {
         case .start:
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("New conversation").font(.title2.bold())
+                    Text(sideQuestion ? "Side question from Watch" : "New conversation").font(.title2.bold())
+                    if sideQuestion {
+                        Text("Review your question here. The running task receives no message. This conversation does not include the task’s terminal output or separate workspace.")
+                    }
                     Text("Ask Codex about your files without changing them. Sending a message can use credits.")
                     if current && currentAdmissions.isEmpty {
                         starter
@@ -583,6 +598,7 @@ private struct ConversationProject: View {
             guard model.projectID == project else { return }
             saved = nil
             clearDraft(action)
+            if action["action"] == "start" { sideQuestion = false }
             reload += 1
             let result = response["result"]
             if ["start", "probe", "resume"].contains(action["action"].text), result.hasIDs("conversation_id", "generation") {
