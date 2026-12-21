@@ -14,6 +14,48 @@ use std::{
 pub(crate) const INTERACTIVE_VERSION: &str = "1.5.25";
 pub(crate) const EMBEDDED_SERVER_VERSION: &str = "1.6.0";
 
+pub(crate) fn check_local_compatibility(
+    installation: &super::ProviderInstallation,
+    diagnostics: bool,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        installation.provider == crate::domain::Provider::Agy,
+        "Expected an AGY installation"
+    );
+    let cli = super::local_cli_help(installation, &[])?;
+    if !diagnostics {
+        return super::require_help_entries(
+            &cli,
+            "Usage of agy:",
+            &[
+                "--conversation",
+                "--model",
+                "--effort",
+                "--sandbox",
+                "--settings",
+                "--log-file",
+                "--no-server",
+            ],
+        );
+    }
+    super::require_help_entries(&cli, "Available subcommands:", &["acp"])?;
+    let acp = super::local_cli_help(installation, &["acp"])?;
+    super::require_help_entries(
+        &acp,
+        "Flags:",
+        &[
+            "--stdio",
+            "--process-per-session",
+            "--sandbox",
+            "--include-default-customizations",
+            "--disable-telemetry",
+            "--gemini-dir",
+            "--app-data-dir",
+            "--log-file",
+        ],
+    )
+}
+
 pub(crate) fn supports_interactive(version: &str) -> bool {
     matches!(
         version,
@@ -171,6 +213,7 @@ fn inspection_command(executable: &Path) -> Option<Command> {
     let mut command = Command::new(executable);
     command
         .env_clear()
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .env("HOME", std::env::var_os("HOME")?)
         .env("PATH", inspection_path().ok()?)
         .env("CMUX_ANTIGRAVITY_HOOKS_DISABLED", "1")
@@ -198,6 +241,9 @@ pub(crate) fn models(bundles: &crate::provider_compatibility::BundleSet) -> Mode
             executable,
             executable_version: version,
         };
+        if let Some(catalog) = bundles.catalog() {
+            let _ = catalog.inspect_local(&installation);
+        }
         super::checked_profile(bundles, &installation, "diagnostics")
     });
     if !profile.is_ok_and(|v| {
@@ -330,7 +376,10 @@ fn inspect_with(
 
 fn inspect_version(command: &mut Command) -> Result<String, Installation> {
     let result = bounded_inspection(
-        command.current_dir("/").arg("--version"),
+        command
+            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+            .current_dir("/")
+            .arg("--version"),
         "inspect AGY version",
         Duration::from_secs(4),
     );
@@ -366,21 +415,21 @@ fn inspect_with_profiles(
     };
     let version = version.as_str();
     let provider = crate::domain::Provider::Agy;
-    let executable = super::provider_fingerprint(provider, Path::new(command.get_program())).ok();
+    let installation = super::provider_fingerprint(provider, Path::new(command.get_program()))
+        .ok()
+        .map(|executable| super::ProviderInstallation {
+            provider,
+            executable,
+            executable_version: version.to_owned(),
+        });
+    if let (Some(catalog), Some(installation)) = (bundles.catalog(), installation.as_ref()) {
+        let _ = catalog.inspect_local(installation);
+    }
     let profile_for = |scope: &str| {
         if bundles.catalog().is_none() {
             return Some(version.to_owned());
         }
-        super::checked_profile(
-            bundles,
-            &super::ProviderInstallation {
-                provider,
-                executable: executable.clone()?,
-                executable_version: version.to_owned(),
-            },
-            scope,
-        )
-        .ok()
+        super::checked_profile(bundles, installation.as_ref()?, scope).ok()
     };
     let runtime = match (cfg!(target_os = "macos"), version) {
         (true, "1.5.20") => Runtime::ManagedSignInBlockedInQualification,
@@ -439,6 +488,7 @@ fn check_sign_in(executable: &Path, version: &str) -> anyhow::Result<SignIn> {
         let mut command = Command::new(executable);
         command
             .env_clear()
+            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
             .env("HOME", home)
             .env("PATH", inspection_path()?)
             .env("TMPDIR", &root)
@@ -608,6 +658,7 @@ pub(crate) fn reserve_conversation(
     let mut command = Command::new(executable);
     command
         .env_clear()
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .env(
             "HOME",
             std::env::var_os("HOME").context("Missing CLI home")?,
@@ -1024,7 +1075,9 @@ mod tests {
             Installation::InspectionFailed
         );
         assert_eq!(
-            fixture("test \"$#\" = 1 && test \"$1\" = --version && echo 1.5.21"),
+            fixture(
+                r#"test "$#" = 1 && test "$1" = --version && test "$AGY_CLI_DISABLE_AUTO_UPDATE" = true && echo 1.5.21"#
+            ),
             Installation::Installed {
                 version: "1.5.21".into(),
                 runtime: Runtime::Unqualified,

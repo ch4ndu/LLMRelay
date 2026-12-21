@@ -37,12 +37,12 @@ Choose **Save draft** to keep editing later. Choose **Add to To do** to prepare 
 
 ### When AgentPane asks to check access
 
-Stay on the task while AgentPane prepares it. The app reuses matching checks and asks before starting paid checks. **A check can make several paid requests even with automatic start off.**
+Keep AgentPane open. Once you approve the checks for a saved task, you can browse the board or write another draft. The banner shows progress. Choose **Return to task** when a decision is needed. **A check can make several paid requests even with automatic start off.**
 
 - **Single agent** tests the selected agent on a separate copy. After a successful test, review and approve activation for this project. Choose **View agent check** from the task to inspect a waiting test.
-- **TRIP** starts the Manager and collects the team’s reports after you approve the check. Review the suggested test commands, keep only commands you trust and choose **Use these checks**. Confirm the team and review the separate request to check access for real tasks.
+- **TRIP** starts the Manager and collects the team’s reports after you approve the check. Keep only test commands you trust and choose **Use these checks**. When saving the team, you can choose **Also check task access automatically** if offered. This covers one extra set of checks for this task. You still review queueing.
 
-Choose **Review permission** for a waiting request or **Open session** for a provider prompt. Check the exact folder and any hooks before granting trust. A separate workspace can require its own trust decision. Choose **Return control**, then **Return to task**. **Stop preparing** prevents the next step. Sessions already running can continue. See [preparation recovery](docs/PROJECT_SETUP.md#interruptions-during-preparation).
+Choose **Review permission** for a waiting request. For a provider prompt, choose **Open terminal** or **Open session** in the banner. Check the exact folder and any hooks before granting trust. A separate workspace can require its own trust decision. Choose **Return control** when finished. **Stop preparing** prevents the next step. Sessions already running can continue. See [preparation recovery](docs/PROJECT_SETUP.md#interruptions-during-preparation).
 
 ### Let one task run through review
 
@@ -50,7 +50,7 @@ In **New task**, select **Separate workspace** and a supported Codex or Claude w
 
 Check the folder, agents and exact commands, then choose **Authorize and queue**. This task can start even with **Automatic start** off. Project checks run directly on your Mac and can execute scripts the agent edits. Only authorize checks you trust. If you prefer to approve each step, leave full access off.
 
-Open the card to **Pause** or **Revoke access**. For a failed check, open **Decisions**. For a folder trust or sign-in prompt during preparation, choose **Open session**. A provider may ask about the test folder and task folder separately. Access ends at **Review**. You still decide whether to mark the task done and apply the changes. See [what the grant covers](docs/SECURITY.md#full-access-for-this-task).
+Open the card to **Pause** or **Revoke access**. For a failed check, open **Decisions**. A provider may ask about the test folder and task folder separately. Access ends at **Review**. You still decide whether to mark the task done and apply the changes. See [what the grant covers](docs/SECURITY.md#full-access-for-this-task).
 
 To find an unfinished request, choose **Local drafts** beside the project’s queue counts. If a restart left the draft read-only, **Copy text to new draft** keeps the original and lets you review the agent and permissions again.
 
@@ -81,13 +81,15 @@ Open a task’s **Context → Lesson delivery history** to see which hints Agent
 
 ## After updating a provider CLI
 
-Open **Providers → Check for compatibility updates**. This downloads a signed file from the [provider compatibility repository](https://github.com/ch4ndu/LLMRelay-Compatibility/releases) without using model credits. You can enable daily checks or use **Import signed update…** with `compatibility.signed.json` offline. Inspect the provider again and start a new session if its files changed.
+Choose **Providers → Overview → Check again** beside the provider, or choose it on a new task. AgentPane checks eligible newer versions on your Mac without using model credits. You can turn off **Check new CLI versions on this Mac** in Providers. Keep the previous installation intact while tasks still use it.
+
+Check each feature separately. A Codex version can work for writing while **Conversations** still needs its own read-only profile. If a feature stays unavailable, try **Check for compatibility updates** and check the provider again. See [local checks and signed updates](docs/PROVIDER_COMPATIBILITY.md#check-an-installed-cli).
 
 Sign-in, writing files and managing a team have separate checks. The table summarizes earlier **Separate workspace** checks on macOS. Each project still needs matching access checks.
 
 | Provider | Model at high effort | Versions and limits |
 | --- | --- | --- |
-| Codex | `gpt-6.3-astra` | [0.177.4](docs/provider-qualification-20261011.md#codex-01774-structured-writer) and [0.178.0](docs/provider-qualification-20261011.md#codex-01780-structured-writer) support Single agent. Interactive Watch uses the 0.178.0 Manager profile. [0.179.0](docs/provider-qualification-20261011.md#december-20-compatibility-checks) needs signed update 2 on Apple Silicon for sign-in checks, Single agent and all six TRIP roles. Update the app and service for interactive Watch and recheck the team. |
+| Codex | `gpt-6.3-astra` | [0.177.4](docs/provider-qualification-20261011.md#codex-01774-structured-writer) and [0.178.0](docs/provider-qualification-20261011.md#codex-01780-structured-writer) support Single agent. Interactive Watch uses the 0.178.0 Manager profile. Signed update 2 covered [0.179.0](docs/provider-qualification-20261011.md#december-20-compatibility-checks) on Apple Silicon for sign-in checks, Single agent and all six TRIP roles. Update the app and service for interactive Watch and recheck the team. |
 | Claude Code | `claude-opus-5-5` | [2.1.347](docs/provider-qualification-20261011.md#claude-21347-trip) and [2.1.351](docs/provider-qualification-20261011.md#claude-21351-trip) have Single agent and TRIP checks. [2.1.325](docs/provider-qualification-20261011.md#claude-21325-single-agent-writer) and [2.1.346](docs/provider-qualification-20261011.md#claude-21346-single-agent-writer) support Single agent only. For [2.1.352](docs/provider-qualification-20261011.md#december-20-compatibility-checks) on Apple Silicon, signed update 2 adds six TRIP roles to the [earlier sign-in and Single agent checks](docs/provider-qualification-20261011.md#claude-21352-single-agent-writer). Update the app and service for automatic Manager shutdown at Review. |
 | Google Antigravity | `gemini-4-neon-high` | 1.5.25, 1.5.30, 1.5.31, [1.5.32 and 1.6.0](docs/provider-qualification-20261011.md#antigravity-1532-and-160-trip-verification) have Single agent and TRIP checks. Check each selected role. |
 

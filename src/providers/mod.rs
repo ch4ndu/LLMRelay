@@ -172,6 +172,9 @@ impl ProviderProcess<'_> {
         command.args(&wrapper_arguments);
         command.args(self.arguments);
         command.cwd(self.cwd);
+        if self.provider == Provider::Agy {
+            command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+        }
         for (key, value) in self.environment {
             if self.provider != Provider::Agy || key == "TMPDIR" {
                 command.env(key, value);
@@ -186,6 +189,12 @@ pub struct ProviderInstallation {
     pub provider: Provider,
     pub executable: ExecutableFingerprint,
     pub executable_version: String,
+}
+
+impl ProviderInstallation {
+    pub(crate) fn path_and_version(&self) -> (&Path, &str) {
+        (&self.executable.canonical_path, &self.executable_version)
+    }
 }
 
 /// Shared by the zero-call preview and role preparation after exact version resolution.
@@ -267,6 +276,40 @@ pub fn inspect_installation(provider: Provider) -> Result<ProviderInstallation> 
     Ok(ProviderInstallation {
         provider,
         executable: provider_fingerprint(provider, &path)?,
+        executable_version,
+    })
+}
+
+/// A package manager can retarget the CLI symlink between turns. Check the
+/// reserved package before executing even its version command, then recheck
+/// the package in case an updater ran during inspection.
+pub(crate) fn inspect_pinned_installation(
+    bundles: &crate::provider_compatibility::BundleSet,
+    provider: Provider,
+    version: &str,
+    expected: &ExecutableFingerprint,
+    scope: &str,
+) -> Result<ProviderInstallation> {
+    let missing = |error: anyhow::Error| {
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound)
+        {
+            error.context(ProviderFilesChanged)
+        } else {
+            error
+        }
+    };
+    let verify =
+        || require_unchanged_artifact(bundles, provider, version, expected, scope).map_err(missing);
+    verify()?;
+    let executable_version =
+        provider_executable_version(provider, &expected.canonical_path).map_err(missing)?;
+    anyhow::ensure!(executable_version == version, ProviderFilesChanged);
+    verify()?;
+    Ok(ProviderInstallation {
+        provider,
+        executable: expected.clone(),
         executable_version,
     })
 }
@@ -1557,16 +1600,33 @@ impl SingleAgentLaunch {
 pub fn prepare_single_agent_launch(
     request: &SingleAgentLaunchRequest<'_>,
 ) -> Result<SingleAgentLaunch> {
+    prepare_single_agent_launch_at(request, None)
+}
+
+pub(crate) fn prepare_single_agent_launch_at(
+    request: &SingleAgentLaunchRequest<'_>,
+    selected: Option<&ProviderInstallation>,
+) -> Result<SingleAgentLaunch> {
     require_provider_word("model", request.model)?;
     require_provider_word("effort", request.effort)?;
     if !request.purpose.is_writer() {
         bail!("Repository reader and reviewer execution has been retired.")
     }
+    if selected.is_some_and(|cli| cli.provider != request.provider) {
+        bail!("The saved installation belongs to a different provider. Check this agent again.")
+    }
     let native = match request.provider {
-        Provider::Codex => codex::single_agent_native(request)?,
-        Provider::Claude => claude::single_agent_native(request)?,
+        Provider::Codex => codex::single_agent_native(request, selected)?,
+        Provider::Claude => claude::single_agent_native(request, selected)?,
         Provider::Agy => {
-            let installation = inspect_installation(Provider::Agy)?;
+            let discovered;
+            let installation = match selected {
+                Some(cli) => cli,
+                None => {
+                    discovered = inspect_installation(Provider::Agy)?;
+                    &discovered
+                }
+            };
             let binding = request.bundles.resolve_policy(
                 Provider::Agy,
                 &installation.executable_version,
@@ -1575,7 +1635,7 @@ pub fn prepare_single_agent_launch(
             if let Some(reason) = binding.native_calls_disabled_reason() {
                 bail!("{reason}")
             }
-            agy::single_agent_native(request, &installation)?
+            agy::single_agent_native(request, installation)?
         }
     };
     let binding = request.bundles.resolve_policy(
@@ -1590,7 +1650,14 @@ pub fn prepare_single_agent_launch(
     if let Some(reason) = binding.native_calls_disabled_reason() {
         bail!("{reason}")
     }
-    assemble_single_agent_launch(request, native, &binding)
+    let launch = assemble_single_agent_launch(request, native, &binding)?;
+    if selected.is_some_and(|cli| {
+        cli.executable != launch.identity.executable
+            || cli.executable_version != launch.identity.executable_version
+    }) {
+        return Err(ProviderFilesChanged.into());
+    }
+    Ok(launch)
 }
 
 /// Production launches must pass the qualification check in
@@ -1940,6 +2007,46 @@ pub fn require_current_capability_identity_with_bundles(
     cwd: &Path,
     bundles: &crate::provider_compatibility::BundleSet,
 ) -> Result<()> {
+    require_current_role_binding(identity, bundles)?;
+    if !bundles.is_synthetic() {
+        require_unchanged_artifact(
+            bundles,
+            identity.provider,
+            &identity.executable_version,
+            &identity.executable,
+            &format!("trip:{}", identity.role),
+        )?;
+    }
+    match identity.provider {
+        Provider::Codex => codex::require_current_native_policy(identity, cwd),
+        Provider::Claude => claude::require_current_native_policy(identity),
+        Provider::Agy => agy_launch::require_candidate(identity),
+    }
+}
+
+pub(crate) fn inspect_pinned_role(
+    bundles: &crate::provider_compatibility::BundleSet,
+    provider: Provider,
+    role: RoleKind,
+    identity: &CapabilityIdentity,
+) -> Result<ProviderInstallation> {
+    if identity.provider != provider || identity.role != role {
+        bail!("The saved installation belongs to a different role. Check the team again.")
+    }
+    require_current_role_binding(identity, bundles)?;
+    inspect_pinned_installation(
+        bundles,
+        provider,
+        &identity.executable_version,
+        &identity.executable,
+        &format!("trip:{role}"),
+    )
+}
+
+fn require_current_role_binding(
+    identity: &CapabilityIdentity,
+    bundles: &crate::provider_compatibility::BundleSet,
+) -> Result<()> {
     crate::domain::QualificationContract::from_record(&identity.security_policy)
         .map_err(anyhow::Error::msg)?;
     let current = bundles.resolve(
@@ -1968,20 +2075,7 @@ pub fn require_current_capability_identity_with_bundles(
             .into(),
         );
     }
-    if !bundles.is_synthetic() {
-        require_unchanged_artifact(
-            bundles,
-            identity.provider,
-            &identity.executable_version,
-            &identity.executable,
-            &format!("trip:{}", identity.role),
-        )?;
-    }
-    match identity.provider {
-        Provider::Codex => codex::require_current_native_policy(identity, cwd),
-        Provider::Claude => claude::require_current_native_policy(identity),
-        Provider::Agy => agy_launch::require_candidate(identity),
-    }
+    Ok(())
 }
 
 pub fn capability_identity_key(identity: &CapabilityIdentity) -> Result<String> {
@@ -2281,6 +2375,9 @@ pub(crate) fn locate_provider_executable(provider: Provider) -> Result<PathBuf> 
 pub(crate) fn provider_executable_version(provider: Provider, path: &Path) -> Result<String> {
     let mut version_command = Command::new(path);
     version_command.arg("--version");
+    if provider == Provider::Agy {
+        version_command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+    }
     if provider == Provider::Claude {
         version_command
             .env("DISABLE_AUTOUPDATER", "1")
@@ -2304,22 +2401,90 @@ pub(crate) fn provider_executable_version(provider: Provider, path: &Path) -> Re
 const INSPECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const INSPECTION_OUTPUT_LIMIT: usize = 64 * 1024;
 
+enum InspectionStream {
+    Stdout,
+    Stderr,
+}
+
+/// Inspect only the CLI's command surface, without project or account settings.
+fn local_cli_help(installation: &ProviderInstallation, subcommands: &[&str]) -> Result<String> {
+    let (stream, heading) = match (installation.provider, subcommands) {
+        (Provider::Agy, []) => (InspectionStream::Stderr, "Usage of agy:"),
+        (Provider::Agy, ["acp"]) => (InspectionStream::Stderr, "Usage: agy acp "),
+        (Provider::Claude, []) => (InspectionStream::Stdout, "Usage: claude ["),
+        (Provider::Claude, ["auth"]) => (InspectionStream::Stdout, "Usage: claude auth ["),
+        (Provider::Claude, ["auth", "status"]) => {
+            (InspectionStream::Stdout, "Usage: claude auth status [")
+        }
+        _ => bail!("Unsupported local CLI inspection"),
+    };
+    let (status, output) = bounded_inspection_stream(
+        Command::new(&installation.executable.canonical_path)
+            .env_clear()
+            .env("HOME", "/var/empty")
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("LANG", "en_US.UTF-8")
+            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+            .env("DISABLE_AUTOUPDATER", "1")
+            .env("DISABLE_UPDATES", "1")
+            .current_dir("/")
+            .args(subcommands)
+            .arg("--help"),
+        "read local CLI help",
+        std::time::Duration::from_secs(3),
+        stream,
+    )?;
+    anyhow::ensure!(status.success(), "Could not read local CLI help");
+    let help = String::from_utf8(output).context("Invalid local CLI help")?;
+    anyhow::ensure!(help.starts_with(heading), "Unexpected local CLI help");
+    Ok(help)
+}
+
+/// Only declarations count. Wrapped descriptions often mention other flags.
+fn require_help_entries(help: &str, section: &str, required: &[&str]) -> Result<()> {
+    let declared: std::collections::BTreeSet<_> = help
+        .lines()
+        .skip_while(|line| *line != section)
+        .skip(1)
+        .take_while(|line| line.starts_with("  "))
+        .filter_map(|line| line.strip_prefix("  ")?.split("  ").next())
+        .flat_map(|syntax| syntax.split(", "))
+        .filter_map(|alias| alias.split_ascii_whitespace().next())
+        .collect();
+    for name in required {
+        anyhow::ensure!(declared.contains(name), "Missing CLI capability {name}");
+    }
+    Ok(())
+}
+
 /// Runs one short local inspection command with bounded time and stdout. It
 /// runs in its own process group so a timeout or oversized output kills
 /// every process it started before the child is reaped.
-fn bounded_inspection(
+pub(crate) fn bounded_inspection(
     command: &mut Command,
     label: &str,
     timeout: std::time::Duration,
 ) -> Result<(std::process::ExitStatus, Vec<u8>)> {
+    bounded_inspection_stream(command, label, timeout, InspectionStream::Stdout)
+}
+
+fn bounded_inspection_stream(
+    command: &mut Command,
+    label: &str,
+    timeout: std::time::Duration,
+    stream: InspectionStream,
+) -> Result<(std::process::ExitStatus, Vec<u8>)> {
     use std::io::Read;
+    use std::os::fd::OwnedFd;
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
     let deadline = std::time::Instant::now() + timeout;
+    match stream {
+        InspectionStream::Stdout => command.stdout(Stdio::piped()).stderr(Stdio::null()),
+        InspectionStream::Stderr => command.stdout(Stdio::null()).stderr(Stdio::piped()),
+    };
     let mut child = command
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
         .process_group(0)
         .spawn()
         .with_context(|| format!("{label}: could not start"))?;
@@ -2328,14 +2493,18 @@ fn bounded_inspection(
         unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
         let _ = child.wait();
     };
-    let Some(mut stdout) = child.stdout.take() else {
+    let captured = match stream {
+        InspectionStream::Stdout => child.stdout.take().map(OwnedFd::from),
+        InspectionStream::Stderr => child.stderr.take().map(OwnedFd::from),
+    };
+    let Some(mut output) = captured.map(std::fs::File::from) else {
         stop(&mut child);
         bail!("{label}: output was not captured")
     };
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        let read = (&mut stdout)
+        let read = (&mut output)
             .take(INSPECTION_OUTPUT_LIMIT as u64 + 1)
             .read_to_end(&mut bytes)
             .map(|_| bytes);
@@ -2613,6 +2782,75 @@ mod tests {
             launch.environment.clear();
             assert!(launch.request_prompt_hash(recall).is_err());
         }
+    }
+
+    #[test]
+    fn local_compatibility_reads_only_help_and_requires_declared_flags() -> Result<()> {
+        fn check(provider: Provider, body: &str, diagnostics: bool) -> Result<()> {
+            let path =
+                std::env::temp_dir().join(format!("agentpane-help-{}", uuid::Uuid::new_v4()));
+            let script = format!("#!/bin/sh\nset -eu\n{body}\n");
+            atomic_write_mode(&path, script.as_bytes(), Some(0o700))?;
+            let installation = ProviderInstallation {
+                provider,
+                executable: provider_fingerprint(provider, &path)?,
+                executable_version: "fixture".into(),
+            };
+            let result = match provider {
+                Provider::Agy => agy::check_local_compatibility(&installation, diagnostics),
+                Provider::Claude => claude::check_local_compatibility(&installation, diagnostics),
+                Provider::Codex => unreachable!(),
+            };
+            std::fs::remove_file(path)?;
+            result
+        }
+
+        let claude = r#"
+test "$DISABLE_AUTOUPDATER:$DISABLE_UPDATES" = "1:1"
+case "$*" in
+  --help)
+    printf '%s\n' 'Usage: claude [options]' 'Options:'
+    printf '  %s\n' --model --effort --restricted --permission-mode --tools \
+      '--allowedTools, --allowed-tools <tools...>' --disallowedTools --settings \
+      --strict-mcp-config --disable-slash-commands --no-chrome --prompt-suggestions \
+      '-r, --resume [value]' --session-id
+    printf '\nCommands:\n  auth\n' ;;
+  'auth --help') printf 'Usage: claude auth [options]\nCommands:\n  status [options]\n' ;;
+  'auth status --help') printf 'Usage: claude auth status [options]\nOptions:\n  --json\n' ;;
+  *) exit 1 ;;
+esac"#;
+        check(Provider::Claude, claude, false)?;
+        check(Provider::Claude, claude, true)?;
+        let removed = claude.replace("--strict-mcp-config", "'      --strict-mcp-config'");
+        check(Provider::Claude, &removed, true)?;
+        assert!(check(Provider::Claude, &removed, false)
+            .unwrap_err()
+            .to_string()
+            .contains("--strict-mcp-config"));
+
+        let agy = r#"
+test "$AGY_CLI_DISABLE_AUTO_UPDATE" = true
+exec 1>&2
+case "$*" in
+  --help)
+    printf 'Usage of agy:\n'
+    printf '  %s\n' --conversation --model --effort --sandbox --settings --log-file --no-server
+    printf '\nAvailable subcommands:\n  acp\n' ;;
+  'acp --help')
+    printf 'Usage: agy acp [flags]\nFlags:\n'
+    printf '  %s\n' --stdio --process-per-session --sandbox --include-default-customizations \
+      --disable-telemetry --gemini-dir --app-data-dir --log-file ;;
+  *) exit 1 ;;
+esac"#;
+        check(Provider::Agy, agy, false)?;
+        check(Provider::Agy, agy, true)?;
+        let removed = agy.replace("--process-per-session", "--process-per-session-old");
+        check(Provider::Agy, &removed, false)?;
+        assert!(check(Provider::Agy, &removed, true)
+            .unwrap_err()
+            .to_string()
+            .contains("--process-per-session"));
+        Ok(())
     }
 
     #[test]

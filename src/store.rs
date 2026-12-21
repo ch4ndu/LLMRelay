@@ -204,6 +204,7 @@ const UNSETTLED_PROVIDER_CHECK_STATES: &str =
 #[derive(Clone, Debug)]
 pub(crate) struct ProviderLocalInspection {
     pub(crate) provider: Provider,
+    pub(crate) local_issue: Option<String>,
     pub(crate) installation: std::result::Result<crate::providers::ProviderInstallation, String>,
     pub(crate) package_issue: Option<String>,
     pub(crate) account: std::result::Result<crate::providers::ProviderAccountObservation, String>,
@@ -337,6 +338,18 @@ pub(crate) enum ProviderCheckOutcome<'a> {
     Cancelled(&'a str),
 }
 
+/// Compare the CLI package and policy without exporting more local file
+/// metadata or relying on version text alone. Launch rechecks the full proof.
+pub(crate) fn writer_installation_key(
+    provider: Provider,
+    version: &str,
+    executable: &crate::domain::ExecutableFingerprint,
+    policy_hash: &str,
+) -> Option<String> {
+    executable.sha256.as_ref()?;
+    json_hash(&(provider, version, executable, policy_hash)).ok()
+}
+
 fn provider_validation_preview_in(
     bundles: &crate::provider_compatibility::BundleSet,
     selections: &[ProviderValidationSelection],
@@ -357,7 +370,21 @@ fn provider_validation_preview_in(
         .map(|inspection| {
             let installation = inspection.installation.as_ref().ok();
             let account = inspection.account.as_ref().ok();
-            let trip_supported_versions = bundles.trip_supported_versions(inspection.provider);
+            let mut trip_supported_versions = bundles.trip_supported_versions(inspection.provider);
+            let locally_checked_scopes = installation
+                .and_then(|cli| bundles.catalog().map(|c| c.local_scopes(cli))).unwrap_or_default();
+            // Manager eligibility is shown and checked separately. A Codex
+            // worker can be paired with another provider's Manager.
+            let workers_only = installation.is_some_and(|cli| {
+                cli.provider == Provider::Codex
+                    && !trip_supported_versions.contains(&cli.executable_version)
+                    && crate::provider_compatibility::TRIP_ROLES.iter()
+                        .filter(|role| **role != RoleKind::Manager)
+                        .all(|role| locally_checked_scopes.contains(&format!("trip:{role}")))
+            });
+            if let Some(cli) = installation.filter(|_| workers_only) {
+                trip_supported_versions.push(cli.executable_version.clone());
+            }
             let writer_supported_versions = bundles.writer_supported_versions(inspection.provider);
             let unchecked_claude = installation.filter(|cli| {
                 cli.provider == Provider::Claude
@@ -368,7 +395,7 @@ fn provider_validation_preview_in(
                     && !writer_supported_versions.contains(&cli.executable_version)
             });
             let profile = |scope:&str| installation.and_then(|cli|bundles.profile_version(cli.provider, &cli.executable_version,scope)).unwrap_or_default();
-            let trip=profile("trip:manager");
+            let trip=profile(if workers_only { "trip:explorer" } else { "trip:manager" });
             let writer=profile("writer");
             let diagnostics=profile("diagnostics");
             let trip_requires_worktree = installation
@@ -381,6 +408,7 @@ fn provider_validation_preview_in(
                     Provider::Agy => true,
                 });
             ProviderInstallationDto {
+                locally_checked_scopes,
                 provider: inspection.provider,
                 ready: installation.is_some() && account.is_some() && unchecked_claude.is_none(),
                 requires_cli_sign_in: installation.map(|cli| {
@@ -395,6 +423,19 @@ fn provider_validation_preview_in(
                         .into_owned()
                 }),
                 executable_version: installation.map(|value| value.executable_version.clone()),
+                writer_installation_key: installation.and_then(|cli| {
+                    let binding = bundles.resolve_policy(
+                        cli.provider,
+                        &cli.executable_version,
+                        crate::provider_compatibility::PolicyMode::SingleAgentWriter,
+                    ).ok()?;
+                    writer_installation_key(
+                        cli.provider,
+                        &cli.executable_version,
+                        &cli.executable,
+                        &binding.effective_hash,
+                    )
+                }),
                 account_identity: account.and_then(|value| value.account_identity.clone()),
                 authentication: match (account, installation) {
                     (Some(value), _) => Some(value.authentication.clone()),
@@ -410,12 +451,12 @@ fn provider_validation_preview_in(
                 model_calls_disabled_reason: Some(PROVIDER_CHECK_PROJECT_REQUIRED.into()),
                 manager_terminal_supported: installation.is_some_and(|cli| {
                     trip_supported_versions.contains(&cli.executable_version)
-                        && (cli.provider != Provider::Codex || codex::supports_manager_terminal(&trip))
+                        && !workers_only && (cli.provider != Provider::Codex || codex::supports_manager_terminal(&trip))
                 }),
                 trip_task_access: installation.is_some_and(|cli| {
                     trip_supported_versions.contains(&cli.executable_version)
                         && crate::provider_compatibility::TRIP_ROLES.iter().all(|role| {
-                            crate::permissions::supports_task_access(
+                            (workers_only && *role == RoleKind::Manager) || crate::permissions::supports_task_access(
                                 cli.provider, &profile(&format!("trip:{role}")), false,
                             )
                         })
@@ -452,8 +493,9 @@ fn provider_validation_preview_in(
                         return Some("AGY TRIP roles require macOS.".into());
                     }
                     crate::provider_compatibility::TRIP_ROLES.into_iter().find_map(|role| {
+                        if workers_only && role == RoleKind::Manager { return None; }
                         if let Err(error)=bundles.resolve(inspection.provider,&cli.executable_version,role) {
-                            return Some(error.explanation().message.clone());
+                            return inspection.local_issue.clone().or_else(|| Some(error.explanation().message.clone()));
                         }
                         crate::providers::check_artifact(bundles,cli,&format!("trip:{role}")).err().map(|e|e.to_string())
                     })
@@ -461,7 +503,7 @@ fn provider_validation_preview_in(
                 }),
                 conversation_unavailable_reason: installation.filter(|cli|cli.provider==Provider::Codex).and_then(|cli|{
                     if !bundles.conversation_versions().contains(&cli.executable_version) {
-                        return Some("This Codex version is unavailable for conversations. Check for compatibility updates.".into());
+                        return Some(inspection.local_issue.clone().unwrap_or_else(|| "This Codex version is unavailable for conversations. Check for compatibility updates.".into()));
                     }
                     crate::providers::check_artifact(bundles,cli,"conversation").err().map(|error|error.to_string())
                 }),
@@ -472,7 +514,7 @@ fn provider_validation_preview_in(
                         &cli.executable_version,
                         crate::provider_compatibility::PolicyMode::SingleAgentWriter,
                     ) {
-                        Err(error) => Some(error.explanation().message.clone()),
+                        Err(error) => inspection.local_issue.clone().or_else(|| Some(error.explanation().message.clone())),
                         Ok(binding) => binding.native_calls_disabled_reason().map(str::to_owned)
                             .or_else(||crate::providers::check_artifact(bundles,cli,"writer").err().map(|e|e.to_string()))
                             .or_else(|| inspection.package_issue.clone()),
@@ -504,7 +546,7 @@ fn provider_validation_preview_in(
             .filter(|_| installed.trip_unavailable_reason.is_none())
             .and_then(|version| {
                 let profile =
-                    bundles.profile_version(selection.provider, version, "trip:manager")?;
+                    bundles.profile_version(selection.provider, version, "trip:explorer")?;
                 crate::providers::require_trip_selection(
                     selection.provider,
                     &profile,
@@ -14751,6 +14793,22 @@ pub struct SingleAgentLaunchContext {
 }
 
 impl SingleAgentLaunchContext {
+    pub(crate) fn core_capability_key_for(
+        &self,
+        native: &crate::providers::SingleAgentNativeIdentity,
+    ) -> Result<String> {
+        crate::workflow::single_agent_capability_key(
+            &crate::workflow::SingleAgentProfileIdentity {
+                provider: self.provider,
+                policy_hash: &self.policy_hash,
+                adapter_hash: &self.adapter_hash,
+                profile_hash: &self.profile_hash,
+                prepared_scope_hash: &self.prepared_scope_hash,
+            },
+            native,
+        )
+    }
+
     /// The capability key of the identity this launch runs with, refusing an
     /// identity other than the one an activated admission proved.
     pub fn capability_key_for(
@@ -14769,16 +14827,7 @@ impl SingleAgentLaunchContext {
                 &serde_json::to_value(native)?,
             )?
         } else {
-            crate::workflow::single_agent_capability_key(
-                &crate::workflow::SingleAgentProfileIdentity {
-                    provider: self.provider,
-                    policy_hash: &self.policy_hash,
-                    adapter_hash: &self.adapter_hash,
-                    profile_hash: &self.profile_hash,
-                    prepared_scope_hash: &self.prepared_scope_hash,
-                },
-                native,
-            )?
+            self.core_capability_key_for(native)?
         };
         if crate::workspace::policy_mode(&self.workspace_policy)?
             == crate::domain::WorkspaceMode::MainCheckout
@@ -21690,7 +21739,7 @@ pub(crate) fn require_capability_record_contract_in(
     connection: &Connection,
     id: &str,
     key: &str,
-) -> Result<()> {
+) -> Result<serde_json::Value> {
     let proof: String = connection.query_row(
         "SELECT proof_json FROM capabilities WHERE id=?1 AND config_hash=?2 AND status='supported'",
         params![id, key],
@@ -21747,7 +21796,7 @@ pub(crate) fn session_capability_is_current_in(
             bail!("session capability differs from its frozen launch identity")
         }
         crate::providers::require_qualification_contract(&launch.security_policy, &proof)?;
-        require_capability_proof_contract_in(connection, &key, &proof)
+        require_capability_proof_contract_in(connection, &key, &proof).map(|_| ())
     };
     Ok(validation().is_ok())
 }
@@ -21756,7 +21805,7 @@ fn require_capability_proof_contract_in(
     connection: &Connection,
     key: &str,
     proof: &serde_json::Value,
-) -> Result<()> {
+) -> Result<serde_json::Value> {
     let contract = QualificationContract::from_record(proof).map_err(anyhow::Error::msg)?;
     if (contract == QualificationContract::FunctionalV2 || proof.get("config_hash").is_some())
         && proof["config_hash"].as_str() != Some(key)
@@ -21787,7 +21836,8 @@ fn require_capability_proof_contract_in(
     if expected != key {
         bail!("capability proof key differs from its frozen source identity")
     }
-    crate::providers::require_qualification_contract(&identity["security_policy"], proof)
+    crate::providers::require_qualification_contract(&identity["security_policy"], proof)?;
+    Ok(identity)
 }
 
 pub(crate) fn require_supported_capability_in(

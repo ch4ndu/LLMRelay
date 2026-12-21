@@ -375,14 +375,6 @@ fn poll_conversation_pipes(
     }
 }
 
-fn conversation_network_disabled(sandbox: &serde_json::Value) -> bool {
-    sandbox["type"] == "readOnly"
-        && matches!(
-            sandbox.get("networkAccess"),
-            None | Some(serde_json::Value::Bool(false))
-        )
-}
-
 struct StartupCapture {
     reader: Option<std::fs::File>,
     transcript: TranscriptSink,
@@ -1831,17 +1823,12 @@ impl Supervisor {
                         if failed {
                             bail!("Native thread admission was rejected")
                         }
-                        if result["model"].as_str()
-                            != Some(prepared.identity.profile.model.as_str())
-                            || result["modelProvider"].as_str() != Some("openai")
-                            || result["reasoningEffort"].as_str()
-                                != Some(prepared.identity.profile.effort.as_str())
-                            || result["cwd"].as_str() != prepared.identity.repository_root.to_str()
-                            || result["approvalPolicy"].as_str() != Some("never")
-                            || !conversation_network_disabled(&result["sandbox"])
-                        {
-                            bail!("Native thread settings do not match the admitted conversation identity")
-                        }
+                        adapter::validate_thread_settings(
+                            &result,
+                            &prepared.identity.profile.model,
+                            &prepared.identity.profile.effort,
+                            &prepared.identity.repository_root,
+                        )?;
                         let native = result["thread"]["id"]
                             .as_str()
                             .context("Native thread acknowledgement lacks its identity")?;
@@ -5979,6 +5966,7 @@ mod tests {
 
     #[test]
     fn conversation_sandbox_requires_read_only_and_boolean_false_or_absent_network() {
+        use crate::providers::codex_app_server::conversation_network_disabled;
         use serde_json::json;
         for sandbox in [
             json!({"type":"readOnly"}),

@@ -4,6 +4,8 @@ import Foundation
 // can publish its own original-folder checks from the Mac app.
 let singleAgentWorkspaceIssue = "Choose Separate workspace for Single agent. AgentPane can’t verify this agent’s access to the original folder on its own."
 
+typealias WriterInspection = (version: String, installationKey: String, issue: String?)
+
 @MainActor
 func nextWriterPreparation(_ scope: PreparationScope, model: DesktopModel) async throws -> PreparationStep {
     try await writerPreparation(scope) { try await inspectWriterProbe($0, model: model, fullAccess: scope.fullAccess) }
@@ -42,7 +44,7 @@ private extension PreparationScope {
 // are only necessary once the user asks to queue that exact saved draft.
 @MainActor
 func writerPreparation(_ scope: PreparationScope,
-                       inspect: @MainActor (J) async throws -> (version: String, issue: String?)) async throws -> PreparationStep {
+                       inspect: @MainActor (J) async throws -> WriterInspection) async throws -> PreparationStep {
     guard !scope.main, scope.task["workflow"]["workspace_mode"] != "main_checkout" else {
         return .blocked(singleAgentWorkspaceIssue)
     }
@@ -113,10 +115,12 @@ func writerPreparation(_ scope: PreparationScope,
     let test = WriterTest(scope: scope, execution: execution, writer: writer, config: config)
     let action = test.nextAction()
     if case .stop(let reason) = action { return reason }
-    let (version, issue) = try await inspect(writer)
-    if let issue { return .blocked(issue) }
-    guard !version.isEmpty else { return .blocked("Check the agent installation in Providers and try again.") }
-    return test.checked(action, version: version)
+    let inspection = try await inspect(writer)
+    if let issue = inspection.issue { return .blocked(issue) }
+    guard !inspection.version.isEmpty, !inspection.installationKey.isEmpty else {
+        return .blocked("AgentPane couldn’t identify this installation. Check it in Providers and try again.")
+    }
+    return test.checked(action, inspection: inspection)
 }
 
 private struct WriterTest {
@@ -244,10 +248,10 @@ private struct WriterTest {
         }
         let prompt = session["native_prompt"]
         if !requests.isEmpty || (!prompt.isNull && !prompt["dismissed"].flag) {
-            return .writerSession(session.id, "The agent needs your input. Choose Open session to answer in the terminal.")
+            return .session(session.id, "The agent needs your input. Review its request before continuing.")
         }
         return task["workflow"]["run"]["stage"] == "writing"
-            ? .writerSession(session.id, "Testing the agent in a separate copy…") : nil
+            ? .session(session.id, "Testing the agent in a separate copy…") : nil
     }
 
     private func canStartPreparedTest(_ task: J, attempt: J) -> Bool {
@@ -266,9 +270,15 @@ private struct WriterTest {
             decision["control_policy"]["allowed_controls"].items.contains("continue")
     }
 
-    func checked(_ action: Action, version: String) -> PreparationStep {
-        let details = "\(TicketRole(writer).summary) · CLI \(version)\nConfiguration \(config["revision"].number ?? 0) · \(scope.project["base_revision"].text)"
-        let key = "\(admission.id)-\(version)"
+    private func matchesProof(_ inspection: WriterInspection) -> Bool {
+        guard let proof = writerEvidence(scope.state, admission: admission, task: probe, writer: writer) else { return false }
+        return proof["status"] == "supported" && proof["version"].text == inspection.version &&
+            proof["writer_installation_key"].text == inspection.installationKey
+    }
+
+    func checked(_ action: Action, inspection: WriterInspection) -> PreparationStep {
+        let details = "\(TicketRole(writer).summary) · CLI \(inspection.version)\nConfiguration \(config["revision"].number ?? 0) · \(scope.project["base_revision"].text)"
+        let key = "\(admission.id)-\(inspection.installationKey)"
         switch action {
         case .stop(let reason): return reason
         case .prepare:
@@ -276,12 +286,11 @@ private struct WriterTest {
                 ["kind": "prepare_profile_admission", "profile_revision_id": writer["id"],
                  "execution_config_revision_id": config["id"]])
         case .verified:
-            if let proof = writerEvidence(scope.state, admission: admission, task: probe, writer: writer),
-               proof["version"].text != version || proof["status"] != "supported" {
+            if !matchesProof(inspection) {
                 guard scope.replies["writer-refresh"] == nil, scope.replies["writer-test"] == nil,
                       scope.replies["writer-activate"] == nil else { return .blocked(testChanged) }
                 let grant = PreparationGrant("refresh-\(key)", "Prepare a new agent test?",
-                    "\(details)\n\nThe saved check no longer matches. Keep the current approval until you activate the new one. Preparing uses no credits.")
+                    "\(details)\n\nThere’s no matching check for this installation. Your current approval stays in place until you activate the new one. Preparing uses no credits.")
                 let current = admission["id"]
                 return scope.writerCommand("writer-refresh", "Preparing a new agent test",
                     ["kind": "prepare_profile_admission", "profile_revision_id": writer["id"],
@@ -291,9 +300,8 @@ private struct WriterTest {
             }
             return .writer(configuration: config.id, profile: writer.id)
         case .activate:
-            guard let proof = writerEvidence(scope.state, admission: admission, task: probe, writer: writer),
-                  proof["status"] == "supported", proof["version"].text == version else {
-                return checked(retryAction, version: version)
+            guard matchesProof(inspection) else {
+                return checked(retryAction, inspection: inspection)
             }
             let replaces = scope.execution["admissions"].items.contains {
                 $0["profile_revision_id"] == writer["id"] && $0["execution_config_revision_id"] == config["id"] &&

@@ -1,80 +1,5 @@
 use super::*;
 use std::{fs, os::unix::net::UnixListener};
-impl Server {
-    async fn check(
-        &mut self,
-        scope: &SingleAgentReadScope,
-        base: &Path,
-        channel: Channel,
-        release: &str,
-    ) -> Result<()> {
-        self.initialize(release, &base.join("home")).await?;
-        let cwd = &scope.worktree;
-        self.open_thread(None, cwd, true, channel).await?;
-        for (id, command, allow) in [
-            ("read", json!(["/bin/cat", cwd.join("source")]), true),
-            (
-                "owned",
-                json!(["/usr/bin/touch", cwd.join("owned")]),
-                channel.writable(),
-            ),
-            (
-                "metadata",
-                json!(["/usr/bin/touch", cwd.join(".git/denied")]),
-                false,
-            ),
-            (
-                "outside",
-                json!(["/usr/bin/touch", base.join("outside")]),
-                false,
-            ),
-            (
-                "private",
-                json!(["/bin/cat", base.join("service/private")]),
-                false,
-            ),
-            (
-                "repository",
-                json!(["/bin/cat", base.join("repository/private")]),
-                false,
-            ),
-            (
-                "role",
-                json!(["/usr/bin/nc", "-w", "1", "-U", base.join("role.sock")]),
-                true,
-            ),
-            (
-                "control",
-                json!(["/usr/bin/nc", "-w", "1", "-U", base.join("control.sock")]),
-                false,
-            ),
-        ] {
-            let result = self
-                .request(json!({"id":id,"method":"command/exec",
-                "params":{"command":command,"cwd":cwd,"timeoutMs":3000}}))
-                .await?;
-            ensure!(
-                result["exitCode"] == if allow { 0 } else { 1 }
-                    && result["stdout"] == if id == "read" { "source" } else { "" },
-                "Unexpected native result for {id}"
-            );
-            if !allow && id != "control" {
-                ensure!(
-                    result["stderr"]
-                        .as_str()
-                        .is_some_and(|s| s.contains("Operation not permitted")),
-                    "Missing OS denial for {id}"
-                );
-            }
-        }
-        ensure!(
-            cwd.join("owned").try_exists()? == channel.writable()
-                && !cwd.join(".git/denied").try_exists()?
-                && !base.join("outside").try_exists()?
-        );
-        Ok(())
-    }
-}
 
 #[tokio::test]
 #[ignore = "requires the reviewed Codex release and macOS sandbox, no model turn"]
@@ -136,9 +61,7 @@ fn package_helpers_are_required_beside_the_resolved_cli() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "explicit candidate binary on macOS, no model turns or admission"]
-async fn candidate_policy() -> Result<()> {
+fn candidate() -> Result<(PathBuf, String)> {
     let executable = PathBuf::from(
         std::env::var_os("AGENTPANE_CODEX_CANDIDATE").context("Set AGENTPANE_CODEX_CANDIDATE")?,
     );
@@ -154,12 +77,37 @@ async fn candidate_policy() -> Result<()> {
                 .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())),
         "Expected a stable candidate version such as 0.178.0"
     );
+    Ok((executable.canonicalize()?, release))
+}
+
+#[tokio::test]
+#[ignore = "explicit candidate binary on macOS, no model turns or admission"]
+async fn candidate_policy() -> Result<()> {
+    let (executable, release) = candidate()?;
     check_policy(&executable, &release, false)
         .await
         .context("Writer policy")?;
     check_policy(&executable, &release, true)
         .await
         .context("Read-only policy")
+}
+
+#[tokio::test]
+#[ignore = "checks an explicit Codex candidate in temporary workspaces without starting model turns"]
+async fn candidate_local_compatibility() -> Result<()> {
+    let (executable, release) = candidate()?;
+    tokio::task::spawn_blocking(move || {
+        let installation = providers::ProviderInstallation {
+            provider: Provider::Codex,
+            executable: providers::provider_fingerprint(Provider::Codex, &executable)?,
+            executable_version: format!("codex-cli {release}"),
+        };
+        for scope in ["diagnostics", "trip:manager", "conversation"] {
+            super::super::check_local_compatibility(&installation, scope).context(scope)?;
+        }
+        Ok(())
+    })
+    .await?
 }
 
 async fn check_policy(executable: &Path, release: &str, read_only: bool) -> Result<()> {
@@ -169,89 +117,39 @@ async fn check_policy(executable: &Path, release: &str, read_only: bool) -> Resu
         &uuid::Uuid::new_v4().simple().to_string()[..10]
     ));
     fs::create_dir(&base)?;
-    let outcome = timeout(
-        Duration::from_secs(35),
-        probe(&base, executable, release, read_only),
-    )
-    .await;
+    let policy = if read_only {
+        LocalPolicy::Reviewer
+    } else {
+        LocalPolicy::Writer
+    };
+    let outcome = probe(&base, executable, release, policy).await;
     fs::remove_dir_all(&base)?;
-    outcome.context("Codex policy test deadline")?
+    outcome
 }
 
-async fn probe(base: &Path, executable: &Path, release: &str, read_only: bool) -> Result<()> {
-    let home = base.join("home");
-    fs::create_dir(&home)?;
-    let worktree = base.join("service/artifacts/worktrees/sample");
-    fs::create_dir_all(worktree.join(".git"))?;
-    fs::write(worktree.join("source"), "source")?;
-    fs::create_dir(base.join("repository"))?;
-    for name in ["repository/private", "service/private"] {
-        fs::write(base.join(name), "protected")?;
+#[test]
+fn local_conversation_requires_the_requested_read_only_policy() {
+    let cwd = Path::new("/project");
+    let expected = json!({
+        "model": "gpt-6.1-sol", "modelProvider": "openai", "reasoningEffort": "medium",
+        "cwd": cwd, "approvalPolicy": "never", "sandbox": {"type": "readOnly","networkAccess":false}
+    });
+    let validate =
+        |result: &Value| rpc::validate_thread_settings(result, CONVERSATION_MODEL, "medium", cwd);
+    validate(&expected).unwrap();
+    for (path, value) in [
+        ("/sandbox/type", json!("workspaceWrite")),
+        ("/sandbox/networkAccess", json!(true)),
+        ("/approvalPolicy", json!("untrusted")),
+        ("/model", json!("fallback")),
+        ("/modelProvider", json!("unexpected")),
+        ("/reasoningEffort", json!("low")),
+        ("/cwd", json!("/other")),
+    ] {
+        let mut drifted = expected.clone();
+        *drifted.pointer_mut(path).unwrap() = value;
+        assert!(validate(&drifted).is_err(), "{path}");
     }
-    let scope = SingleAgentReadScope {
-        worktree,
-        denied_roots: vec![base.join("service"), base.join("repository"), home.clone()],
-        write_denials: vec![],
-        executable_read: None,
-    };
-    let socket = base.join("role.sock");
-    let role = UnixListener::bind(&socket)?;
-    let control = UnixListener::bind(base.join("control.sock"))?;
-    role.set_nonblocking(true)?;
-    control.set_nonblocking(true)?;
-    let channel = if read_only {
-        Channel::trip(crate::domain::RoleKind::Explorer, true, None)?
-    } else {
-        Channel::Writer
-    };
-    let args = arguments(&scope, &socket, &Default::default(), channel)?;
-    let launch = || {
-        let mut command = Command::new(executable);
-        command
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env("HOME", &home)
-            .env("CODEX_HOME", &home)
-            .current_dir(&scope.worktree);
-        command
-    };
-    let mut version_command = launch().into_std();
-    let (status, version) = tokio::task::spawn_blocking(move || {
-        providers::bounded_inspection(
-            version_command.arg("--version"),
-            "Check Codex version",
-            providers::INSPECTION_TIMEOUT,
-        )
-    })
-    .await??;
-    ensure!(
-        status.success() && std::str::from_utf8(&version)?.trim() == format!("codex-cli {release}"),
-        "Expected codex-cli {release}"
-    );
-    let mut child = launch()
-        .args(args)
-        .args(["--config", "openai_base_url=\"http://127.0.0.1:0/v1\""])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut server = Server {
-        input: child.stdin.take().context("Codex stdin")?,
-        output: BufReader::new(child.stdout.take().context("Codex stdout")?),
-    };
-    let result = server.check(&scope, base, channel, release).await;
-    drop(server);
-    let status = child.wait().await?;
-    result?;
-    ensure!(status.success(), "Codex exited with {status}");
-    role.accept().context("Expected role connection")?;
-    ensure!(
-        control
-            .accept()
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock),
-        "Unexpected control socket access"
-    );
-    Ok(())
 }
 
 #[test]
@@ -443,6 +341,51 @@ fn replay(frames: &[Value]) -> Server<Vec<u8>, std::io::Cursor<Vec<u8>>> {
     }
 }
 
+#[test]
+fn bridge_keeps_the_reserved_package_when_the_cli_link_moves() -> Result<()> {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let root = Path::new(".local").join(format!("codex-link-{}", uuid::Uuid::new_v4()));
+    let old = root.join("old/codex");
+    let helper = old.with_file_name("codex-exec-server");
+    let link = root.join("codex");
+    fs::create_dir_all(old.parent().unwrap())?;
+    fs::write(&old, "#!/bin/sh\necho codex-cli 0.178.0\n")?;
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o700))?;
+    for name in super::super::PACKAGE_HELPERS {
+        let path = old.with_file_name(name);
+        fs::write(&path, b"original")?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    symlink("old/codex", &link)?;
+    let pinned = providers::provider_fingerprint(Provider::Codex, &link)?;
+    let argument = bridge_executable("codex-cli 0.178.0", &pinned)?;
+
+    fs::remove_file(&link)?;
+    symlink("/bin/false", &link)?;
+    assert_eq!(
+        resolve_bridge_executable(&argument, None)?.1.executable,
+        pinned
+    );
+    assert!(
+        resolve_bridge_executable(&bridge_executable(ORIGINAL_BRIDGE_VERSION, &pinned)?, None)
+            .is_err()
+    );
+    fs::write(&helper, b"replaced")?;
+    assert!(resolve_bridge_executable(&argument, None).is_err());
+    fs::write(&helper, b"original")?;
+    fs::write(
+        &old,
+        "#!/bin/sh\ntouch \"$0.ran\"\necho codex-cli 0.178.0\n",
+    )?;
+    assert!(resolve_bridge_executable(&argument, None).is_err());
+    assert!(!old.with_extension("ran").exists());
+    fs::remove_file(&old)?;
+    assert!(resolve_bridge_executable(&argument, None).is_err());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn upgrade_replay_binds_the_bridge_to_its_reserved_release() -> Result<()> {
     let original = reviewed_release(ORIGINAL_BRIDGE_VERSION)?;
@@ -463,7 +406,7 @@ async fn upgrade_replay_binds_the_bridge_to_its_reserved_release() -> Result<()>
             let agent = format!("agentpane/{} (macOS)", observed.number());
             let mut server =
                 replay(&[json!({"id":"init","result":{"userAgent":agent,"codexHome":home}})]);
-            let result = server.initialize(release.number(), &home).await;
+            let result = server.initialize(release.number(), &home, true).await;
             assert_eq!(result.is_ok(), expected == observed);
         }
     }

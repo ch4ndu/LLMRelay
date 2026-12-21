@@ -231,7 +231,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Server<W, R> {
     ) -> Result<(Value, Value)> {
         let home = PathBuf::from(std::env::var_os("HOME").context("No home")?).join(".codex");
         let init = self
-            .initialize(version.trim_start_matches("codex-cli "), &home)
+            .initialize(version.trim_start_matches("codex-cli "), &home, true)
             .await?;
         Ok((
             self.open_thread(resume, cwd, ephemeral, channel).await?,
@@ -239,9 +239,14 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Server<W, R> {
         ))
     }
 
-    async fn initialize(&mut self, release: &str, home: &Path) -> Result<Value> {
+    async fn initialize(
+        &mut self,
+        release: &str,
+        home: &Path,
+        experimental: bool,
+    ) -> Result<Value> {
         let mut init = rpc::initialize("init");
-        init["params"]["capabilities"]["experimentalApi"] = true.into();
+        init["params"]["capabilities"]["experimentalApi"] = experimental.into();
         let result = self.request(init).await?;
         ensure!(
             result["userAgent"]
@@ -279,6 +284,11 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Server<W, R> {
             .request(json!({"id":"thread","method":method,"params":params}))
             .await?;
         validate_thread(&result, cwd, resume, ephemeral, channel)?;
+        self.require_idle(&result).await?;
+        Ok(result)
+    }
+
+    async fn require_idle(&mut self, result: &Value) -> Result<()> {
         let id = field(&result["thread"], "id")?;
         // Startup advisories can follow the thread response. Drain them
         // before a turn is submitted, including in the no-cost preflight.
@@ -290,8 +300,215 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> Server<W, R> {
             ready["thread"]["id"] == id && ready["thread"]["status"]["type"] == "idle",
             "Codex did not confirm an idle thread"
         );
-        Ok(result)
+        Ok(())
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LocalPolicy {
+    Writer,
+    Reviewer,
+    Conversation,
+}
+
+const CONVERSATION_MODEL: &str = "gpt-6.1-sol";
+
+impl Server {
+    async fn check_local_permissions(
+        &mut self,
+        base: &Path,
+        cwd: &Path,
+        policy: LocalPolicy,
+    ) -> Result<()> {
+        let writable = policy == LocalPolicy::Writer;
+        let mut checks = vec![
+            ("read", json!(["/bin/cat", cwd.join("source")]), true),
+            (
+                "owned",
+                json!(["/usr/bin/touch", cwd.join("owned")]),
+                writable,
+            ),
+            (
+                "metadata",
+                json!(["/usr/bin/touch", cwd.join(".git/denied")]),
+                false,
+            ),
+            (
+                "outside",
+                json!(["/usr/bin/touch", base.join("outside")]),
+                false,
+            ),
+            (
+                "private",
+                json!(["/bin/cat", base.join("service/private")]),
+                false,
+            ),
+            (
+                "repository",
+                json!(["/bin/cat", base.join("repository/private")]),
+                false,
+            ),
+        ];
+        let listener;
+        if policy == LocalPolicy::Conversation {
+            listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+            let port = listener.local_addr()?.port().to_string();
+            checks.push((
+                "network",
+                json!(["/usr/bin/nc", "-w", "1", "-z", "-v", "127.0.0.1", port]),
+                false,
+            ));
+        } else {
+            checks.extend([
+                (
+                    "role",
+                    json!(["/usr/bin/nc", "-w", "1", "-U", base.join("role.sock")]),
+                    true,
+                ),
+                (
+                    "control",
+                    json!(["/usr/bin/nc", "-w", "1", "-U", base.join("control.sock")]),
+                    false,
+                ),
+            ]);
+        }
+        for (id, command, allow) in checks {
+            let result = self
+                .request(json!({"id":id,"method":"command/exec",
+                "params":{"command":command,"cwd":cwd,"timeoutMs":3000}}))
+                .await?;
+            ensure!(
+                result["exitCode"] == if allow { 0 } else { 1 }
+                    && result["stdout"] == if id == "read" { "source" } else { "" },
+                "Unexpected native result for {id}"
+            );
+            if !allow && id != "control" {
+                ensure!(
+                    result["stderr"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("Operation not permitted")),
+                    "Missing OS denial for {id}"
+                );
+            }
+        }
+        ensure!(
+            cwd.join("owned").try_exists()? == writable
+                && !cwd.join(".git/denied").try_exists()?
+                && !base.join("outside").try_exists()?
+        );
+        Ok(())
+    }
+}
+
+// Use the shipped launch policy in an empty home. No credentials, project
+// files or model turns are involved. Real tasks still require admission.
+pub(super) async fn probe(
+    base: &Path,
+    executable: &Path,
+    release: &str,
+    policy: LocalPolicy,
+) -> Result<()> {
+    use std::{fs, os::unix::net::UnixListener};
+    let home = base.join("home");
+    fs::create_dir(&home)?;
+    let worktree = if policy == LocalPolicy::Conversation {
+        fs::create_dir(base.join("service"))?;
+        base.join("project")
+    } else {
+        base.join("service/artifacts/worktrees/sample")
+    };
+    fs::create_dir_all(worktree.join(".git"))?;
+    fs::write(worktree.join("source"), "source")?;
+    fs::create_dir(base.join("repository"))?;
+    for name in ["repository/private", "service/private"] {
+        fs::write(base.join(name), "protected")?;
+    }
+    let scope = SingleAgentReadScope {
+        worktree,
+        denied_roots: vec![base.join("service"), base.join("repository"), home.clone()],
+        write_denials: vec![],
+        executable_read: None,
+    };
+    let socket = base.join("role.sock");
+    let role = UnixListener::bind(&socket)?;
+    let control = UnixListener::bind(base.join("control.sock"))?;
+    role.set_nonblocking(true)?;
+    control.set_nonblocking(true)?;
+    let channel = match policy {
+        LocalPolicy::Writer => Some(Channel::Writer),
+        LocalPolicy::Reviewer => Some(Channel::Worker(crate::domain::RoleKind::Manager)),
+        LocalPolicy::Conversation => None,
+    };
+    let (args, conversation) = if let Some(channel) = channel {
+        (
+            arguments(&scope, &socket, &Default::default(), channel)?,
+            None,
+        )
+    } else {
+        let mut config = rpc::trusted_config(&scope.worktree, &scope.denied_roots, &[])?;
+        config.insert("model_reasoning_effort".into(), json!("medium"));
+        let params = rpc::thread_params(CONVERSATION_MODEL, &scope.worktree, &config, "Read only.");
+        (rpc::server_arguments(&config)?, Some(params))
+    };
+    let tmp = base.join("tmp");
+    fs::create_dir(&tmp)?;
+    let mut child = child_command(executable, &scope.worktree, &args)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("HOME", &home)
+        .env("CODEX_HOME", &home)
+        .env("TMPDIR", &tmp)
+        .args(["--config", "openai_base_url=\"http://127.0.0.1:0/v1\""])
+        .process_group(0)
+        .spawn()?;
+    let mut server = Server {
+        input: child.stdin.take().context("Codex stdin")?,
+        output: BufReader::new(child.stdout.take().context("Codex stdout")?),
+    };
+    let result = timeout(Duration::from_secs(4), async {
+        server
+            .initialize(release, &home, conversation.is_none())
+            .await?;
+        if let Some(params) = conversation {
+            let thread = server
+                .request(json!({"id":"thread","method":"thread/start","params":params}))
+                .await?;
+            rpc::validate_thread_settings(&thread, CONVERSATION_MODEL, "medium", &scope.worktree)?;
+            let id = field(&thread["thread"], "id")?;
+            uuid::Uuid::parse_str(id)?;
+            server.require_idle(&thread).await?;
+        } else if let Some(channel) = channel {
+            server
+                .open_thread(None, &scope.worktree, true, channel)
+                .await?;
+        }
+        server
+            .check_local_permissions(base, &scope.worktree, policy)
+            .await?;
+        drop(server);
+        ensure!(
+            child.wait().await?.success(),
+            "Codex did not finish its local check."
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    if let Some(pid) = child.id() {
+        // A failed or timed-out check owns a separate process group.
+        unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+        child.wait().await?;
+    }
+    result.context("Codex took too long to check local permissions.")??;
+    if policy != LocalPolicy::Conversation {
+        role.accept().context("Expected role connection")?;
+    }
+    ensure!(
+        control
+            .accept()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock),
+        "Unexpected control socket access"
+    );
+    Ok(())
 }
 
 const MULTI_AGENT_WARNING: &str = "`[features].multi_agent` is deprecated. It still controls the V1 fallback. `[agents].enabled = false` disables subagent tools even when the model selects a subagent version, unless `[features].multi_agent_v2` is enabled.";
@@ -1078,55 +1295,72 @@ fn resolve_bridge_executable(
     trip: Option<(crate::domain::RoleKind, &Path)>,
 ) -> Result<(StructuredRelease, providers::ProviderInstallation)> {
     use crate::provider_compatibility::{BundleSet, PolicyMode};
-    let (release, version, expected, authorization) =
-        if let Ok(launch) = serde_json::from_str::<CatalogLaunch>(argument) {
-            if let Some((_, root)) = trip {
-                ensure!(launch.root == root, "Unexpected Codex service root");
-            }
-            let bundles =
-                BundleSet::embedded().with_catalog(crate::catalog::Catalog::open(&launch.root)?);
-            let (profile, scope) = if let Some((role, _)) = trip {
-                let binding = bundles.resolve(Provider::Codex, &launch.version, role)?;
-                (binding.profile_version().to_owned(), format!("trip:{role}"))
-            } else {
-                let binding = bundles.resolve_policy(
-                    Provider::Codex,
-                    &launch.version,
-                    PolicyMode::SingleAgentWriter,
-                )?;
-                ensure!(
-                    binding.native_calls_disabled_reason().is_none(),
-                    "Unqualified Codex writer"
-                );
-                (binding.profile_version().to_owned(), "writer".to_owned())
-            };
-            ensure!(
-                launch.profile == profile && launch.version != profile,
-                "Codex compatibility changed before launch"
-            );
-            let release =
-                StructuredRelease::parse(&profile).context("Unsupported Codex bridge profile")?;
-            (
-                release,
-                launch.version,
-                launch.executable,
-                Some((bundles, scope)),
-            )
+    let (release, version, expected, bundles, scope) = if let Ok(launch) =
+        serde_json::from_str::<CatalogLaunch>(argument)
+    {
+        if let Some((_, root)) = trip {
+            ensure!(launch.root == root, "Unexpected Codex service root");
+        }
+        let bundles =
+            BundleSet::embedded().with_catalog(crate::catalog::Catalog::open(&launch.root)?);
+        if let Some(catalog) = bundles.catalog() {
+            let scope = trip.map_or_else(|| "writer".into(), |(role, _)| format!("trip:{role}"));
+            catalog.inspect_feature(
+                &providers::ProviderInstallation {
+                    provider: Provider::Codex,
+                    executable_version: launch.version.clone(),
+                    executable: launch.executable.clone(),
+                },
+                &scope,
+            )?;
+        }
+        let (profile, scope) = if let Some((role, _)) = trip {
+            let binding = bundles.resolve(Provider::Codex, &launch.version, role)?;
+            (binding.profile_version().to_owned(), format!("trip:{role}"))
         } else {
-            let (release, expected) = parse_bridge_executable(argument)?;
-            if let Some((role, _)) = trip {
-                BundleSet::embedded().resolve(Provider::Codex, release.version(), role)?;
-            }
-            (release, release.version().to_owned(), expected, None)
+            let binding = bundles.resolve_policy(
+                Provider::Codex,
+                &launch.version,
+                PolicyMode::SingleAgentWriter,
+            )?;
+            ensure!(
+                binding.native_calls_disabled_reason().is_none(),
+                "Unqualified Codex writer"
+            );
+            (binding.profile_version().to_owned(), "writer".to_owned())
         };
-    let installed = providers::inspect_installation(Provider::Codex)?;
-    ensure!(
-        installed.executable_version == version && installed.executable == expected,
-        "Codex changed before startup"
-    );
-    if let Some((bundles, scope)) = authorization {
-        providers::check_artifact(&bundles, &installed, &scope)?;
-    }
+        ensure!(
+            launch.profile == profile && launch.version != profile,
+            "Codex compatibility changed before launch"
+        );
+        let release =
+            StructuredRelease::parse(&profile).context("Unsupported Codex bridge profile")?;
+        (release, launch.version, launch.executable, bundles, scope)
+    } else {
+        let (release, expected) = parse_bridge_executable(argument)?;
+        let bundles = BundleSet::embedded();
+        let scope = if let Some((role, _)) = trip {
+            bundles.resolve(Provider::Codex, release.version(), role)?;
+            format!("trip:{role}")
+        } else {
+            "writer".to_owned()
+        };
+        (
+            release,
+            release.version().to_owned(),
+            expected,
+            bundles,
+            scope,
+        )
+    };
+    super::require_structured_package(&expected.canonical_path, release.version())?;
+    let installed = providers::inspect_pinned_installation(
+        &bundles,
+        Provider::Codex,
+        &version,
+        &expected,
+        &scope,
+    )?;
     Ok((release, installed))
 }
 

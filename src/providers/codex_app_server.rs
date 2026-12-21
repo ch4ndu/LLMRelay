@@ -644,8 +644,93 @@ pub(crate) fn trusted_config(
     Ok(config)
 }
 
+fn conversation_toml(value: &Value) -> Result<String> {
+    Ok(match value {
+        Value::String(text) => super::toml_string(text)?,
+        Value::Bool(value) => value.to_string(),
+        Value::Number(value) => value.to_string(),
+        Value::Array(values) => format!(
+            "[{}]",
+            values
+                .iter()
+                .map(conversation_toml)
+                .collect::<Result<Vec<_>>>()?
+                .join(",")
+        ),
+        Value::Object(values) => format!(
+            "{{{}}}",
+            values
+                .iter()
+                .map(|(key, value)| Ok(format!(
+                    "{}={}",
+                    super::toml_string(key)?,
+                    conversation_toml(value)?
+                )))
+                .collect::<Result<Vec<_>>>()?
+                .join(",")
+        ),
+        Value::Null => bail!("Trusted conversation configuration cannot contain null"),
+    })
+}
+
+pub(crate) fn server_arguments(config: &BTreeMap<String, Value>) -> Result<Vec<String>> {
+    let mut arguments = vec![
+        "app-server".into(),
+        "--listen".into(),
+        "stdio://".into(),
+        "--strict-config".into(),
+    ];
+    // Only app-owned keys reach CLI or thread config. JSON objects are
+    // converted to TOML values here, never supplied by an HTTP caller.
+    for (key, value) in config {
+        arguments.extend([
+            "--config".into(),
+            format!("{key}={}", conversation_toml(value)?),
+        ]);
+    }
+    Ok(arguments)
+}
+
 pub(crate) fn initialize(id: &str) -> Value {
     json!({"id":id,"method":"initialize","params":{"clientInfo":{"name":"agentpane","version":crate::VERSION},"capabilities":{"experimentalApi":false}}})
+}
+
+pub(crate) fn thread_params(
+    model: &str,
+    cwd: &Path,
+    config: &BTreeMap<String, Value>,
+    instructions: &str,
+) -> Value {
+    json!({"model":model,"modelProvider":"openai","cwd":cwd,"approvalPolicy":"never",
+        "config":config,"developerInstructions":instructions})
+}
+
+pub(crate) fn conversation_network_disabled(sandbox: &Value) -> bool {
+    sandbox["type"] == "readOnly"
+        && matches!(
+            sandbox.get("networkAccess"),
+            None | Some(Value::Bool(false))
+        )
+}
+
+/// The compatibility check and each real start or resume must agree on the
+/// settings acknowledged by the native thread.
+pub(crate) fn validate_thread_settings(
+    result: &Value,
+    model: &str,
+    effort: &str,
+    cwd: &Path,
+) -> Result<()> {
+    if result["model"] != model
+        || result["modelProvider"] != "openai"
+        || result["reasoningEffort"] != effort
+        || result["cwd"] != cwd.to_str().context("Conversation folder must be UTF-8")?
+        || result["approvalPolicy"] != "never"
+        || !conversation_network_disabled(&result["sandbox"])
+    {
+        bail!("Codex did not confirm the requested read-only conversation settings.")
+    }
+    Ok(())
 }
 
 pub(crate) fn thread_request(
@@ -653,9 +738,15 @@ pub(crate) fn thread_request(
     prepared: &PreparedConversation,
     thread: Option<&str>,
 ) -> Value {
-    let mut params = json!({"model":prepared.identity.profile.model,"modelProvider":"openai",
-        "cwd":prepared.identity.repository_root,"approvalPolicy":"never",
-        "config":prepared.config,"developerInstructions":format!("{}\n{}",prepared.identity.profile.instructions,prepared.guidance)});
+    let mut params = thread_params(
+        &prepared.identity.profile.model,
+        &prepared.identity.repository_root,
+        &prepared.config,
+        &format!(
+            "{}\n{}",
+            prepared.identity.profile.instructions, prepared.guidance
+        ),
+    );
     if let Some(thread) = thread {
         params["threadId"] = json!(thread);
     }

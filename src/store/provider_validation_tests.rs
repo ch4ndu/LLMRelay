@@ -47,6 +47,7 @@ pub(crate) fn inspection(
     ProviderLocalInspection {
         provider,
         package_issue: None,
+        local_issue: None,
         installation: Ok(ProviderInstallation {
             provider,
             executable: ExecutableFingerprint {
@@ -458,6 +459,37 @@ fn structured_writer_preview_separates_version_account_and_profile() {
     let signed_in = preview(local.clone());
     assert_eq!(signed_in.model_calls_required, 0);
     assert!(signed_in.installations[0].ready);
+    assert!(signed_in.installations[0].writer_installation_key.is_none());
+    let mut installed = local.clone();
+    let package = &mut installed.installation.as_mut().unwrap().executable;
+    package.sha256 = Some("a".repeat(64));
+    package
+        .helper_sha256
+        .insert("codex-exec-server".into(), "b".repeat(64));
+    let original = preview(installed.clone()).installations[0]
+        .writer_installation_key
+        .clone()
+        .unwrap();
+    let mut changed = installed.clone();
+    changed.installation.as_mut().unwrap().executable.sha256 = Some("c".repeat(64));
+    installed
+        .installation
+        .as_mut()
+        .unwrap()
+        .executable
+        .helper_sha256
+        .insert("codex-exec-server".into(), "d".repeat(64));
+    for replacement in [changed, installed] {
+        let current = preview(replacement);
+        assert_eq!(current.model_calls_required, 0);
+        assert_ne!(
+            current.installations[0]
+                .writer_installation_key
+                .as_ref()
+                .unwrap(),
+            &original
+        );
+    }
     #[cfg(target_os = "macos")]
     {
         let mut incomplete = local.clone();

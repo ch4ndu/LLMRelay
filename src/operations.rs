@@ -2780,6 +2780,63 @@ impl Application {
         result
     }
 
+    fn resume_installation(
+        &self,
+        prior: &LaunchConfig,
+        record: &serde_json::Value,
+    ) -> Result<Option<providers::ProviderInstallation>> {
+        let bundles = &self.store.compatibility_bundles;
+        if bundles.is_synthetic() {
+            return Ok(None);
+        }
+        let key = record["capability_key"].as_str().context(
+            "session predates frozen capability identity; exact resume requires a fresh accounted session",
+        )?;
+        let identity = serde_json::from_value(record["capability_identity"].clone())?;
+        if providers::capability_identity_key(&identity)? != key
+            || identity.executable_version != prior.executable_version
+            || identity.executable.canonical_path != prior.executable
+        {
+            return Err(anyhow!(providers::ProviderFilesChanged).context(
+                "The saved profile changed; exact resume requires a fresh accounted session",
+            ));
+        }
+        providers::inspect_pinned_role(bundles, prior.provider, prior.role, &identity).map(Some)
+    }
+
+    fn prepare_exact_role_resume(
+        &self,
+        prior: &LaunchConfig,
+        record: &serde_json::Value,
+        record_rejection: bool,
+        prepare: impl FnOnce(
+            Option<&providers::ProviderInstallation>,
+        ) -> Result<providers::PreparedLaunch>,
+    ) -> Result<providers::PreparedLaunch> {
+        match self.resume_installation(prior, record) {
+            Ok(selected) => prepare(selected.as_ref()),
+            Err(error) => {
+                if record_rejection
+                    && (error.is::<crate::provider_compatibility::CompatibilityError>()
+                        || error.is::<providers::ProviderFilesChanged>())
+                {
+                    // Recovery needs the current profile even when the prior CLI
+                    // is unsupported. Never reserve or start the replacement.
+                    let observed = prepare(None)
+                        .and_then(|current| PreparedResumeIdentity::from_launch(&current.config))
+                        .ok();
+                    self.record_permanent_resume_rejection(
+                        record["id"].as_str().context("Session id is missing")?,
+                        record["transcript_epoch"].as_str(),
+                        &error,
+                        observed.as_ref(),
+                    )?;
+                }
+                Err(error)
+            }
+        }
+    }
+
     fn resume_validation_with_instruction_inner(
         &self,
         session_id: &str,
@@ -2877,32 +2934,14 @@ impl Application {
         if runtime_policy.is_some() && !read_denials.is_empty() {
             bail!("runtime probe resume cannot inherit setup target read denials")
         }
-        let mut launch = if let Some(policy) = runtime_policy.as_ref() {
-            providers::prepare_runtime_probe_role_launch_with_bundles(
+        let launch = self.prepare_exact_role_resume(&prior, &record, true, |selected| {
+            let mut launch = providers::prepare_role_launch_with_policies(
                 prior.provider,
                 prior.role,
                 &prior.model,
                 &prior.effort,
                 &prior.cwd,
-                &resume_prompt,
-                &self.paths.role_socket,
-                &token,
-                generation,
-                session_id,
-                Some(&native_id),
-                &self.hooks,
-                &self.executable,
-                policy,
-                &self.store.compatibility_bundles,
-            )?
-        } else {
-            providers::prepare_role_launch_with_read_denials_and_bundles(
-                prior.provider,
-                prior.role,
-                &prior.model,
-                &prior.effort,
-                &prior.cwd,
-                &resume_prompt,
+                resume_prompt,
                 &self.paths.role_socket,
                 &token,
                 generation,
@@ -2911,11 +2950,14 @@ impl Application {
                 &self.hooks,
                 &self.executable,
                 &read_denials,
+                runtime_policy.as_ref(),
                 &self.store.compatibility_bundles,
-            )?
-        };
-        providers::retain_qualification_contract(&mut launch.config, &prior.security_policy)?;
-        let prompt_hash = launch.request_prompt_hash(&resume_prompt)?;
+                selected.map(providers::ProviderInstallation::path_and_version),
+            )?;
+            providers::retain_qualification_contract(&mut launch.config, &prior.security_policy)?;
+            Ok(launch)
+        })?;
+        let prompt_hash = launch.request_prompt_hash(resume_prompt)?;
         let attempted = PreparedResumeIdentity::from_launch(&launch.config)?;
         let runtime = crate::trip::CapabilityRuntime::from_store(
             &self.store,
@@ -3383,7 +3425,8 @@ impl Application {
                 crate::trip::setup_target_read_denials(&self.store, &receipt.attempt_id)?;
             // Prepare the exact profile to measure its current identity. No
             // reservation, provider spawn, or review allowance is spent here.
-            let mut prepared = providers::prepare_role_launch_with_read_denials_and_bundles(
+            let selected = self.resume_installation(&prior, &record)?;
+            let mut prepared = providers::prepare_role_launch_with_policies(
                 prior.provider,
                 prior.role,
                 &prior.model,
@@ -3398,7 +3441,11 @@ impl Application {
                 &self.hooks,
                 &self.executable,
                 &read_denials,
+                None,
                 &self.store.compatibility_bundles,
+                selected
+                    .as_ref()
+                    .map(providers::ProviderInstallation::path_and_version),
             )?;
             providers::retain_qualification_contract(&mut prepared.config, &prior.security_policy)?;
             self.store.record_unanswered_review_rejection(
@@ -3605,34 +3652,47 @@ impl Application {
         if let Some(scope) = &checkout_scope {
             read_denials = serde_json::from_value(scope["protected_roots"].clone())?;
         }
-        let mut launch = providers::prepare_role_launch_with_read_denials_and_bundles(
-            prior.provider,
-            prior.role,
-            &prior.model,
-            &prior.effort,
-            &prior.cwd,
-            &delivered_prompt,
-            &self.paths.role_socket,
-            &token,
-            &generation,
-            session_id,
-            native_id.as_deref(),
-            &self.hooks,
-            &self.executable,
-            &read_denials,
-            &self.store.compatibility_bundles,
+        let launch = self.prepare_exact_role_resume(
+            &prior,
+            &record,
+            record_permanent_rejection,
+            |selected| {
+                let mut launch = providers::prepare_role_launch_with_policies(
+                    prior.provider,
+                    prior.role,
+                    &prior.model,
+                    &prior.effort,
+                    &prior.cwd,
+                    &delivered_prompt,
+                    &self.paths.role_socket,
+                    &token,
+                    &generation,
+                    session_id,
+                    native_id.as_deref(),
+                    &self.hooks,
+                    &self.executable,
+                    &read_denials,
+                    None,
+                    &self.store.compatibility_bundles,
+                    selected.map(providers::ProviderInstallation::path_and_version),
+                )?;
+                providers::retain_qualification_contract(
+                    &mut launch.config,
+                    &prior.security_policy,
+                )?;
+                if let Some(scope) = &checkout_scope {
+                    let policy = self.main_readonly_policy(
+                        record["attempt_id"]
+                            .as_str()
+                            .context("Session attempt is missing")?,
+                        prior.role,
+                        scope,
+                    )?;
+                    providers::bind_checkout_launch(&mut launch, scope, policy.as_ref())?;
+                }
+                Ok(launch)
+            },
         )?;
-        providers::retain_qualification_contract(&mut launch.config, &prior.security_policy)?;
-        if let Some(scope) = &checkout_scope {
-            let policy = self.main_readonly_policy(
-                record["attempt_id"]
-                    .as_str()
-                    .context("Session attempt is missing")?,
-                prior.role,
-                scope,
-            )?;
-            providers::bind_checkout_launch(&mut launch, scope, policy.as_ref())?;
-        }
         let prompt_hash = launch.request_prompt_hash(&delivered_prompt)?;
         let attempted = PreparedResumeIdentity::from_launch(&launch.config)?;
         if native_id.is_none() {
@@ -4619,43 +4679,51 @@ impl Application {
                 "runtime probe policy was mixed with setup confinement",
             ));
         }
-        let prepared_launch = if let Some(policy) = runtime_probe_policy {
-            providers::prepare_runtime_probe_role_launch_with_bundles(
-                context.config.provider,
-                role,
-                &context.config.model,
-                &context.config.effort,
-                &context.workspace,
-                prompt,
-                &self.paths.role_socket,
-                &context.token,
-                &context.role_generation_id,
-                &context.session_id,
-                None,
-                &self.hooks,
-                &self.executable,
-                policy,
-                &self.store.compatibility_bundles,
-            )
+        let bundles = &self.store.compatibility_bundles;
+        let selected = if switch_intent.is_some() || bundles.is_synthetic() {
+            None
         } else {
-            providers::prepare_role_launch_with_read_denials_and_bundles(
-                context.config.provider,
-                role,
-                &context.config.model,
-                &context.config.effort,
-                &context.workspace,
-                prompt,
-                &self.paths.role_socket,
-                &context.token,
-                &context.role_generation_id,
-                &context.session_id,
-                None,
-                &self.hooks,
-                &self.executable,
-                &read_denials,
-                &self.store.compatibility_bundles,
-            )
+            let bound = self
+                .store
+                .lock()
+                .and_then(|connection| {
+                    crate::trip::attempt_launch_identity(
+                        &connection,
+                        attempt_id,
+                        role,
+                        context.settings_revision,
+                    )
+                })
+                .map_err(|error| release_permit(error, "role check could not be loaded"))?;
+            bound
+                .as_ref()
+                .map(|identity| {
+                    providers::inspect_pinned_role(bundles, context.config.provider, role, identity)
+                })
+                .transpose()
+                .map_err(|error| release_permit(error, "checked provider changed"))?
         };
+        let prepared_launch = providers::prepare_role_launch_with_policies(
+            context.config.provider,
+            role,
+            &context.config.model,
+            &context.config.effort,
+            &context.workspace,
+            prompt,
+            &self.paths.role_socket,
+            &context.token,
+            &context.role_generation_id,
+            &context.session_id,
+            None,
+            &self.hooks,
+            &self.executable,
+            &read_denials,
+            runtime_probe_policy,
+            bundles,
+            selected
+                .as_ref()
+                .map(providers::ProviderInstallation::path_and_version),
+        );
         let mut launch = match prepared_launch {
             Ok(launch) => launch,
             Err(error) => return Err(release_permit(error, "provider launch preparation failed")),
@@ -7539,6 +7607,80 @@ impl Application {
         Ok(())
     }
 
+    fn writer_installation(
+        &self,
+        context: &crate::store::SingleAgentLaunchContext,
+    ) -> Result<Option<providers::ProviderInstallation>> {
+        use crate::provider_compatibility::PolicyMode;
+        let bundles = &self.store.compatibility_bundles;
+        let native: providers::SingleAgentNativeIdentity = if let Some(target) = &context.resume {
+            let (key, json): (String, String) = self.store.lock()?.query_row(
+                "SELECT capability_key, capability_identity_json FROM sessions
+                 WHERE id=?1 AND transcript_epoch=?2 AND role_generation_id=?3 AND provider=?4",
+                rusqlite::params![
+                    target.session_id,
+                    target.transcript_epoch,
+                    target.role_generation_id,
+                    context.provider.to_string()
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let native = serde_json::from_str(&json)?;
+            if context.capability_key_for(&native)? != key {
+                return Err(providers::ProviderFilesChanged.into());
+            }
+            native
+        } else if let Some(key) = &context.core_capability_key {
+            let json: String = self
+                .store
+                .lock()?
+                .query_row(
+                    "SELECT json_extract(proof_json,'$.native_identity') FROM capabilities
+                     WHERE config_hash=?1 AND provider=?2 AND role=?3 AND mode=?4 AND status='supported'",
+                    rusqlite::params![
+                        key,
+                        context.provider.to_string(),
+                        context.purpose.slot(),
+                        PolicyMode::SingleAgentWriter.as_str()
+                    ],
+                    |row| row.get(0),
+                )
+                .context("The saved writer check is no longer available. Check this agent again.")?;
+            let native = serde_json::from_str(&json)?;
+            if context.core_capability_key_for(&native)? != *key {
+                return Err(providers::ProviderFilesChanged.into());
+            }
+            native
+        } else {
+            // An initial profile check has no prior installation to retain.
+            return Ok(None);
+        };
+        let binding = bundles.resolve_policy(
+            context.provider,
+            &native.executable_version,
+            PolicyMode::SingleAgentWriter,
+        )?;
+        if let Some(reason) = binding.native_calls_disabled_reason() {
+            bail!("{reason}")
+        }
+        if native.provider != context.provider
+            || native.policy_binding_hash != binding.effective_hash
+        {
+            bail!("The writer contract changed. Check this agent again.")
+        }
+        if bundles.is_synthetic() {
+            return Ok(None);
+        }
+        providers::inspect_pinned_installation(
+            bundles,
+            context.provider,
+            &native.executable_version,
+            &native.executable,
+            "writer",
+        )
+        .map(Some)
+    }
+
     fn launch_single_agent_turn(
         &self,
         attempt_id: &str,
@@ -7617,8 +7759,9 @@ impl Application {
         };
         let checkout_scope = self.checkout_scope(attempt_id)?;
         let executable = self.executable.canonicalize()?;
-        let mut prepared =
-            providers::prepare_single_agent_launch(&providers::SingleAgentLaunchRequest {
+        let selected = self.writer_installation(&context)?;
+        let mut prepared = providers::prepare_single_agent_launch_at(
+            &providers::SingleAgentLaunchRequest {
                 purpose: context.purpose,
                 provider: context.provider,
                 model: &context.model,
@@ -7639,7 +7782,9 @@ impl Application {
                 executable_path: &executable,
                 bundles: &self.store.compatibility_bundles,
                 checkout_scope: checkout_scope.as_ref(),
-            })?;
+            },
+            selected.as_ref(),
+        )?;
         prepared.record["prompt_hash"] = serde_json::json!(json_hash(&prompt)?);
         let origin = std::time::Instant::now();
         let mut clocks = self
@@ -7921,6 +8066,19 @@ impl Application {
             format!("{name} was not found or its version could not be read ({error:#}). Install it or fix PATH, then preview again.")
         });
         let bundles = &self.store.compatibility_bundles;
+        let local_issue = match (bundles.catalog(), &installation) {
+            (Some(catalog), Ok(_)) if !catalog.local_checks_enabled() =>
+                Some("Local CLI checks are off. Turn them on in Providers or check for a signed update.".into()),
+            (Some(catalog), Ok(cli)) => catalog.inspect_local(cli).err().map(|error| {
+                tracing::info!(provider = %provider, %error, "Local provider compatibility check failed");
+                if error.is::<providers::ProviderFilesChanged>() {
+                    "The CLI changed during the check. Choose Check again in Providers.".to_owned()
+                } else {
+                    format!("{name} didn’t pass the local check for this feature. Check for updates in Providers or reinstall the official CLI.")
+                }
+            }),
+            _ => None,
+        };
         let diagnostic_profile = installation
             .as_ref()
             .ok()
@@ -7993,6 +8151,7 @@ impl Application {
         let catalog = crate::model_catalog::read(&provider.to_string());
         crate::store::ProviderLocalInspection {
             provider,
+            local_issue,
             installation,
             package_issue,
             account,

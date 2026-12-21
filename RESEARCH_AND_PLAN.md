@@ -9,8 +9,8 @@ with a new instance in `~/Library/Application Support/AgentPane/Instances/Defaul
 
 Open a Git project, then choose **New task** on the board. Each task selects
 **Single agent** or **TRIP** and its own workspace. A saved team supplies
-reusable choices. AgentPane bundles TRIP Explorer 0.15.3 from source commit
-`01f1435`. Registering a project opens the board without a setup wizard.
+reusable choices. AgentPane bundles TRIP Explorer 0.16.0 from source commit
+`3a5a250`. Registering a project opens the board without a setup wizard.
 The app runs independently of any project or global TRIP skill.
 
 - **Original folder** is available to compatible TRIP teams. Tasks using

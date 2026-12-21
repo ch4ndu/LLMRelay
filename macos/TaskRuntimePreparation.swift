@@ -4,8 +4,12 @@ import Foundation
 /// A matching model name, a successful setup test or a general provider check is insufficient.
 @MainActor
 func nextRuntimePreparation(_ scope: PreparationScope, model: DesktopModel) async throws -> PreparationStep {
+    if let batch = scope.runtimeBatch, let step = batch.next(scope) { return step }
     let rows = try await model.read("/api/tasks/" + desktopSegment(scope.task.id) + "/role-preparations")
     try Task.checkCancellation()
+    if let batch = scope.runtimeBatch, !batch.matchesCurrent(rows.items) {
+        return .blocked("The checked installation or team changed. Review Providers and prepare the task again before starting it.")
+    }
     let step = try taskRuntimeStep(scope, rows: rows.items)
     guard case .send(let command) = step, !command.body["admission_id"].isNull else { return step }
     let setup = activatedSetup(scope)
@@ -13,7 +17,7 @@ func nextRuntimePreparation(_ scope: PreparationScope, model: DesktopModel) asyn
     let issue: String?
     if command.body["action"] == "authorize_runtime_admission" {
         issue = try await RuntimeInspection.authorizationIssue(admission, model: model, fullAccess: scope.fullAccess)
-    } else if command.path == "/api/operation" {
+    } else if command.body["kind"] == "runtime_probe_launch" {
         guard let probe = admission["probes"].items.first(where: { $0["role"] == command.body["role"] })
         else { throw DesktopError.stale }
         let profile = probe["profile"]
@@ -32,6 +36,62 @@ func nextRuntimePreparation(_ scope: PreparationScope, model: DesktopModel) asyn
     }
     try Task.checkCancellation()
     return issue.map(PreparationStep.blocked) ?? step
+}
+
+// The general role preview follows PATH. While the service is working on an
+// approved admission, use that admission's exact identities instead. The host
+// verifies the original executable and policy again at each launch or resume.
+struct RuntimeCheckBatch {
+    fileprivate let setupID: J
+    fileprivate let grant: PreparationGrant
+    fileprivate let roles: [TaskRuntimeRole]
+
+    fileprivate func matchesCurrent(_ rows: [J]) -> Bool {
+        roles.allSatisfy { role in
+            rows.contains { $0["role"] == role.row["role"] && $0["capability_key"] == role.row["capability_key"] }
+        }
+    }
+
+    fileprivate func next(_ scope: PreparationScope) -> PreparationStep? {
+        let stop = PreparationStep.blocked("The approved checks changed. Review the team and its sessions before continuing.")
+        let setup = activatedSetup(scope)
+        guard scope.grants[grant.key] == grant, setup["setup_operation_id"] == setupID,
+              let id = roles.first?.link.id, !id.isEmpty else { return stop }
+        let group = setup.row("runtime_admissions", id)
+        let probes = group["probes"].items
+        guard group["authorized_at"].present, group["state"].oneOf("authorized", "running", "awaiting_publication", "ready"),
+              !setup["recoveries"].items.contains(where: { $0["runtime_admission_id"] == group["id"] }),
+              Set(probes.map { $0["role"].text }).count == probes.count,
+              probes.allSatisfy({ probe in
+                  probe["state"].oneOf("current", "published") || roles.contains { $0.row["role"] == probe["role"] }
+              }) else { return stop }
+        var remaining: [TaskRuntimeRole] = []
+        for approved in roles {
+            guard let probe = probes.first(where: { $0["role"] == approved.row["role"] }),
+                  !probe["state"].oneOf("failed", "stale", "pending_approval"),
+                  scope.task.setting(approved.role)["revision"] == approved.row["requested_revision"],
+                  approved.link["session_id"].isNull || approved.link["session_id"] == probe["session_id"] else { return stop }
+            // Only progress fields may change under the approved scope hash.
+            var row = approved.row
+            row["runtime_admission"]["state"] = group["state"]
+            row["runtime_admission"]["probe_state"] = probe["state"]
+            row["runtime_admission"]["session_id"] = probe["session_id"]
+            let role = TaskRuntimeRole(row: row)
+            guard role.matches(group, probe: probe, scope: scope) else { return stop }
+            if probe["state"] == "published" {
+                guard let result = scope.replies[role.prefix + "publish"]?["result"],
+                      result["entity_id"] == group["id"], result["detail"]["proof"]["config_hash"] == row["capability_key"]
+                else { return stop }
+                continue
+            }
+            guard role.matchesReceipts(scope.replies),
+                  probe["session_id"].isNull || approved.link["session_id"].present || scope.replies[role.prefix + "launch"] != nil
+            else { return stop }
+            remaining.append(role)
+        }
+        guard let role = remaining.first(where: { $0.link["session_id"].present }) ?? remaining.first else { return nil }
+        return runtimeAction(role, setup: setup, scope: scope, grant: grant)
+    }
 }
 
 private func activatedSetup(_ scope: PreparationScope) -> J {
@@ -161,7 +221,9 @@ private func runtimeGrant(_ scope: PreparationScope, team: [TaskRuntimeRole]) th
     for role in team where listed.contains(role.role) {
         lines.append("\(role.name) · \(TicketRole(role.row["config"]).summary) · \(role.version.text)" + (role.custom ? " · Task only" : ""))
     }
-    return PreparationGrant("runtime:" + key, checks.isEmpty ? "Apply task choices" : "Check task access", lines.joined(separator: "\n"))
+    let automatic = !scope.main && !checks.isEmpty && activations.isEmpty && !team.contains(where: \.custom)
+    return PreparationGrant("runtime:" + key, checks.isEmpty ? "Apply task choices" : "Check task access",
+                            lines.joined(separator: "\n"), runtimeVersions: automatic ? team.map { $0.version.text } : nil)
 }
 
 func taskRuntimeStep(_ scope: PreparationScope, rows: [J]) throws -> PreparationStep {
@@ -243,7 +305,11 @@ func taskRuntimeStep(_ scope: PreparationScope, rows: [J]) throws -> Preparation
     let grant = try runtimeGrant(scope, team: team)
     // Finish any live session first. Never start a second check to get around a paused CLI.
     if let role = outstanding.first(where: { !$0.link["session_id"].isNull }) ?? outstanding.first {
-        return runtimeAction(role, setup: setup, scope: scope, grant: grant)
+        let action = runtimeAction(role, setup: setup, scope: scope, grant: grant)
+        guard case .send(var command) = action else { return action }
+        command.runtimeBatch = RuntimeCheckBatch(setupID: setup["setup_operation_id"], grant: grant,
+                                                 roles: outstanding.filter { $0.link.id == role.link.id })
+        return .send(command)
     }
     guard let role = team.first(where: { $0.needsActivation }) else { return .ready }
     return role.activate(scope, grant: grant)
@@ -291,7 +357,11 @@ private func runtimeAction(_ role: TaskRuntimeRole, setup: J, scope: Preparation
                 $0["attempt_id"] == probe["attempt_id"] && $0["status"] == probe["session_status"]
         }) else { return stopped }
         if ["launch_reserved", "running"].contains(session["status"].text) {
-            return .wait("Checking \(role.name) access. Open the session if the provider asks for input.")
+            let status = "Checking \(role.name) access…"
+            let live = scope.state.row("active_sessions", session.id)
+            guard live["runtime_admission_id"] == group["id"], live["attempt_id"] == probe["attempt_id"],
+                  live["role"] == probe["role"], live["status"] == "running" else { return .wait(status) }
+            return .session(session.id, status)
         }
         guard session["status"] == "exited" else { return stopped }
         if status == "evidence_recorded" {

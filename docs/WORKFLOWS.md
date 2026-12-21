@@ -88,11 +88,13 @@ for restart previews, capacity delays and recovery records.
 
 ### How AgentPane runs TRIP
 
-AgentPane bundles TRIP Explorer 0.15.3 from the local source commit
-`01f14352da164d508a10432fbacfd18a49b76a3f`. The source manifest pins the
+AgentPane bundles TRIP Explorer 0.16.0 from upstream commit
+`3a5a25066b800dfe1baf3de7a19c6e7d085618ff`. The source manifest pins the
 templates and optional helpers by content. A separate AgentPane overlay
 controls role launch, context, build ownership, reviews and approval gates.
-Standalone workflow tools have no authority to launch or approve managed tasks.
+Reviewers check the evidence for the selected changes and flag missing inputs.
+The Manager handles decisions through AgentPane. The app never uses standalone
+workflow helpers or their saved results to launch or approve managed tasks.
 
 The app binds each activated team to the bundled workflow, source and overlay.
 It stores that configuration in the service database and verifies the binding
@@ -702,11 +704,16 @@ for unsupported signals and reconnect behavior.
 
 Choose a project and open **More → Conversations → New conversation**.
 Conversations use a separate read-only Codex profile. Sign in through Codex.
-If there is no active profile, open **Profile setup**. Choose saved project
-settings, then **Save conversation profile…**, **Prepare this profile…**
-and **Review and test profile…**. The test starts a provider and can use
-quota. Inspect its evidence before choosing **Activate reviewed evidence…**.
-If project settings are missing, prepare a Single agent task first.
+AgentPane checks the installed Codex version automatically for a new profile.
+If the project has no settings, choose **Save project settings…** here.
+Review the defaults shared with future Single agent tasks. Saving is free
+and starts no task.
+
+If there is no active profile, open **Profile setup**. Review the project
+settings and instructions, then choose **Save conversation profile…**,
+**Prepare this profile…** and **Review and test profile…**. The test
+starts Codex and can use quota. Inspect its evidence before choosing
+**Activate reviewed evidence…**.
 See [conversation permissions](SECURITY.md#experimental-structured-conversations).
 
 Send a first message, follow up while idle, steer the active turn, or use **Interrupt turn**. **Disconnect idle session** releases capacity only after confirmed process exit; **Resume conversation** requires a valid binding and admission. Recovery items under **All projects → Needs you** open the affected conversation. Denied native requests remain history, without an Allow action. Textual questions can be answered in a follow-up. History is a bounded recorded projection, not a full native transcript.

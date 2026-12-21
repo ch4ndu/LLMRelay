@@ -3012,9 +3012,9 @@ fn seed_synthetic_installed_project(
     provider: Provider,
 ) {
     let package_root =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/trip-explorer/0.15.3");
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/trip-explorer/0.16.0");
     let source: serde_json::Value = serde_json::from_str(include_str!(
-        "../resources/trip-explorer/0.15.3/source-manifest.json"
+        "../resources/trip-explorer/0.16.0/source-manifest.json"
     ))
     .unwrap();
     let files = source["files"].as_object().unwrap();
@@ -9840,7 +9840,7 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
     .unwrap();
     assert_eq!(installed_config["reports"]["format"], "md");
     let source: serde_json::Value = serde_json::from_str(include_str!(
-        "../resources/trip-explorer/0.15.3/source-manifest.json"
+        "../resources/trip-explorer/0.16.0/source-manifest.json"
     ))
     .unwrap();
     let expected_helpers: serde_json::Map<String, serde_json::Value> = source["files"]
@@ -16785,7 +16785,7 @@ fn blocked_role_result_invalidates_transition_authority_and_acceptance() {
 #[test]
 fn source_manifest_provenance_is_portable_and_stale_workspace_or_session_pins_fail_closed() {
     let manifest: serde_json::Value = serde_json::from_str(include_str!(
-        "../resources/trip-explorer/0.15.3/source-manifest.json"
+        "../resources/trip-explorer/0.16.0/source-manifest.json"
     ))
     .unwrap();
     let repository = manifest["source_repository"].as_str().unwrap();
@@ -16793,7 +16793,17 @@ fn source_manifest_provenance_is_portable_and_stale_workspace_or_session_pins_fa
     assert_eq!(repository, "trip-explorer-workflow");
     assert!(!repository.starts_with('/'));
     assert!(!repository.contains("/Users/"));
-    assert_eq!(source_head, "01f14352da164d508a10432fbacfd18a49b76a3f");
+    assert_eq!(source_head, "3a5a25066b800dfe1baf3de7a19c6e7d085618ff");
+    let workflow: serde_json::Value = serde_json::from_str(workflow_resources::WORKFLOW).unwrap();
+    assert_eq!(workflow["id"], agentpane::trip::WORKFLOW_ID);
+    assert_eq!(workflow["package_version"], manifest["version"]);
+    assert_eq!(manifest["version"], agentpane::trip::PACKAGE_VERSION);
+    let assignment = workflow_resources::render(RoleKind::Manager, &serde_json::json!({})).unwrap();
+    assert!(assignment.contains(&format!(
+        "TRIP Explorer {}",
+        agentpane::trip::PACKAGE_VERSION
+    )));
+    assert!(assignment.contains(&agentpane::trip::source_hash()));
 
     let fixture = Fixture::new("stale-workspace-session-pins");
     let (_, _, plan) = new_task(&fixture, "pins", "pins-task");

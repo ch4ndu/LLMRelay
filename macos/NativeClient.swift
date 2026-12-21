@@ -62,7 +62,7 @@ enum J: Codable, Equatable, Sendable, ExpressibleByDictionaryLiteral, Expressibl
     fileprivate var nonnegative: Bool { (number ?? -1) >= 0 }
     func has(_ keys: String...) -> Bool { keys.allSatisfy { self[$0].present } }
     func oneOf(_ choices: String...) -> Bool { choices.contains(text) }
-    fileprivate func matches(_ other: J, _ keys: String...) -> Bool {
+    func matches(_ other: J, _ keys: String...) -> Bool {
         keys.allSatisfy { fields[$0] != nil && fields[$0] == other.fields[$0] }
     }
     fileprivate func nullableStrings(_ keys: String...) -> Bool {
@@ -249,7 +249,8 @@ struct DesktopRequest: Codable, Equatable {
         case "/api/compatibility/import":
             return fields.count == 1 && body["envelope"].present &&
                 body["envelope"].text.utf8.count <= Self.compatibilityLimit
-        case "/api/compatibility/settings": return fields.count == 1 && body["automatic"].isBool
+        case "/api/compatibility/settings":
+            return body["automatic"].isBool && (fields.count == 1 || (fields.count == 2 && body["local_checks"].isBool))
         default: return false
         }
     }
@@ -772,7 +773,9 @@ private extension DesktopRequest {
         }
         if isCompatibilityChange {
             guard response.validCompatibilityStatus,
-                  path != "/api/compatibility/settings" || response["automatic"] == body["automatic"]
+                  path != "/api/compatibility/settings" ||
+                  (response["automatic"] == body["automatic"] &&
+                   (body["local_checks"].isNull || response["local_checks"] == body["local_checks"]))
             else { throw DesktopError.uncertain }
             return
         }
@@ -2547,10 +2550,12 @@ final class DesktopModel: ObservableObject {
             if oldValue != page {
                 clearLessonNavigation()
                 clearReceipt()
+                if oldValue == .sessions { requestedWatch = nil }
                 if oldValue == .tickets {
                     choosingTaskProject = false
                     requestedDraftList = nil
                     ledgerCitation = nil
+                    editingTicketID = nil
                     ticketDestination = nil
                 }
             }
@@ -2592,8 +2597,13 @@ final class DesktopModel: ObservableObject {
     @Published private var failedForms = Set<UUID>()
     @Published private(set) var checkedRequest: UUID?
     @Published private(set) var checkedRevision = ""
-    @Published var ticketHasEdits = false {
-        didSet { if !ticketHasEdits { ticketDestination = nil } }
+    @Published var editingTicketID: UUID? {
+        didSet { if editingTicketID == nil { ticketDestination = nil } }
+    }
+    var ticketHasEdits: Bool { editingTicketID != nil }
+    var canTypeInTicket: Bool {
+        !busy || (page == .tickets && ticketHasEdits && preparation?.requestID != nil &&
+                  preparation?.draftFormID == nil)
     }
     @Published private var editedForms: [UUID: String] = [:]
     var editedForm: (id: UUID, name: String)? {
@@ -2630,8 +2640,9 @@ final class DesktopModel: ObservableObject {
             if task["project_id"].present && projectID != task["project_id"].text { projectID = task["project_id"].text }
         }
     }
+    @Published var requestedWatch: WatchBinding?
     @Published var sessionID = "" {
-        didSet { if sessionID != oldValue { clearReceipt(); clearTarget() } }
+        didSet { if sessionID != oldValue { requestedWatch = nil; clearReceipt(); clearTarget() } }
     }
 
     var task: J { state.row("tasks", taskID) }
@@ -2820,7 +2831,8 @@ final class DesktopModel: ObservableObject {
     func saveForm(_ form: DesktopForm, fields: J) {
         guard let index = localForms.firstIndex(where: { $0.id == form.id && $0.scope == form.scope }),
               localForms[index].intent == nil, pending?.formID != form.id, form.scope.identity == identity,
-              form.scope.projectID == projectID, !draftDetached, !busy, confirmation == nil else {
+              form.scope.projectID == projectID, !draftDetached, confirmation == nil,
+              !busy || (form.id == editingTicketID && canTypeInTicket) else {
             showError("These edits cannot replace the saved draft. Copy your changes before leaving.")
             return
         }
@@ -2881,14 +2893,28 @@ final class DesktopModel: ObservableObject {
               form.scope.identity.instanceKey == identity?.instanceKey,
               let current = localForms.first(where: { $0.id == form.id && $0.scope == form.scope }) else { return false }
         let origin = binding
+        func stillEditing() -> Bool {
+            var selection = binding
+            // Terminal activity can advance the service revision while this
+            // local-only confirmation is open. Keep the exact form and owner.
+            if editingTicketID == current.id, current.intent == nil,
+               current.scope == formScope(.ticket, taskID: taskID) {
+                selection.revision = origin.revision
+            }
+            return selection == origin && !busy && confirmation == nil &&
+                pending?.formID != form.id && localForms.contains(current)
+        }
         let alert = NSAlert()
         alert.messageText = "Discard this local draft?"
         alert.informativeText = current.intent == nil ? "This permanently removes the local edits. Service data stays unchanged."
             : "The outcome is unknown. This permanently removes the local copy. It cannot undo work. Check the workspace before creating another task."
         alert.addButton(withTitle: "Keep draft")
         alert.addButton(withTitle: "Discard draft").hasDestructiveAction = true
-        guard alert.runModal() == .alertSecondButtonReturn, origin == binding, !busy, confirmation == nil,
-              pending?.formID != form.id, localForms.contains(current) else { return false }
+        guard alert.runModal() == .alertSecondButtonReturn else { return false }
+        guard stillEditing() else {
+            showError("This draft changed or another request is in progress. Your edits are still here. Review them and try again.")
+            return false
+        }
         do {
             try journal.flushForm(current, previous: originals[form.id], writing: writing[form.id], discard: true)
             finishWrite(form.id, saved: nil)
@@ -2904,8 +2930,7 @@ final class DesktopModel: ObservableObject {
             unsaved.informativeText = "Storage is unavailable or the copy changed. Discard only the open edits? A saved copy may still exist."
             unsaved.addButton(withTitle: "Keep editing")
             unsaved.addButton(withTitle: "Discard open edits").hasDestructiveAction = true
-            guard unsaved.runModal() == .alertSecondButtonReturn, origin == binding, !busy, confirmation == nil,
-                  pending?.formID != form.id, localForms.contains(current) else { return false }
+            guard unsaved.runModal() == .alertSecondButtonReturn, stillEditing() else { return false }
             finishWrite(form.id, saved: nil)
             localForms.removeAll { $0.id == form.id }
             formsAvailable = false
@@ -3041,7 +3066,7 @@ final class DesktopModel: ObservableObject {
         confirmation = nil
         clearTarget()
         promotion = .null
-        ticketHasEdits = false
+        editingTicketID = nil
         editedForms.removeAll()
         returnRoutes.removeAll()
         ticketFilters = TicketFilters()
@@ -3270,12 +3295,23 @@ final class DesktopModel: ObservableObject {
     func read(_ path: String, body: J? = nil) async throws -> J {
         guard let client, !state.isNull, !readOnly else { throw DesktopError.unavailable }
         let origin = binding
+        let instance = generation
+        // A CLI inspection reads this installation, independent of incoming
+        // session output. Keep all selection and instance guards in force.
+        let inspectingCLI = (path == "/api/operation" && body?["kind"] == "provider_validation_preview") ||
+            (path == "/api/providers/agy/installation" && body == nil)
         let scoped = ["/api/ledger/lessons", "/api/ledger/read", "/api/knowledge/read", "/api/knowledge/preview"].contains(path)
         let selection = lessonGeneration
+        func stillCurrent() -> Bool {
+            var current = binding
+            if inspectingCLI { current.revision = origin.revision }
+            return current == origin && generation == instance && !readOnly &&
+                (!scoped || selection == lessonGeneration) && !Task.isCancelled
+        }
         if scoped, project.isNull || body?["project_id"].text != projectID { throw DesktopError.stale }
         do {
             let value = try await client.read(path, body: body)
-            guard origin == binding, !scoped || selection == lessonGeneration, !Task.isCancelled else { throw CancellationError() }
+            guard stillCurrent() else { throw CancellationError() }
             if path == "/api/ledger/lessons" {
                 let controls = value["controls"]
                 for key in ["revision", "sequence"] {
@@ -3286,7 +3322,7 @@ final class DesktopModel: ObservableObject {
             }
             return value
         } catch {
-            guard origin == binding, !scoped || selection == lessonGeneration, !Task.isCancelled else { throw CancellationError() }
+            guard stillCurrent() else { throw CancellationError() }
             if case DesktopError.changed = error { readFailed(.changed) }
             throw error
         }
@@ -3473,7 +3509,7 @@ final class DesktopModel: ObservableObject {
               prior.session.isEmpty || (!session.isNull && session.matches(route.session, "role_generation_id", "transcript_epoch"))
                 || (route.session.isNull && prior.revision == binding.revision),
               prior.target.isNull || (state.offers(prior.target, attentionID: route.attentionID) && state.resolves(prior.target)),
-              !ticketHasEdits || (prior.page == .tickets && prior.project == projectID && prior.task == taskID) else {
+              !ticketHasEdits || prior.page != page || (prior.page == .tickets && prior.project == projectID && prior.task == taskID) else {
             showError("The previous selection changed. Choose the item again.")
             return
         }
@@ -3646,6 +3682,12 @@ final class DesktopModel: ObservableObject {
               flushForms() else { return false }
         if ticketHasEdits && destination != page {
             if page == .tickets {
+                // A running check can need attention while another task is being
+                // drafted. Only leave after verifying that exact local copy.
+                if let run = preparation, run.draftFormID == nil,
+                   let saved = forms(.ticket).first(where: { $0.id == editingTicketID }) {
+                    return resumeForm(saved) != nil
+                }
                 ticketDestination = offerToSave ? destination : nil
                 if ticketDestination != nil { return false }
             }
@@ -3659,7 +3701,7 @@ final class DesktopModel: ObservableObject {
     private func select(_ page: DesktopPage, project: String, task: String, session: String,
                         target: J = .null, attentionID: String? = nil) -> Bool {
         guard canLeave(page) else { return false }
-        guard !ticketHasEdits else {
+        guard !ticketHasEdits || page != self.page else {
             showError(ticketWarning)
             return false
         }
@@ -3754,7 +3796,7 @@ final class DesktopModel: ObservableObject {
         }
         let review = step.grant.flatMap { run.approved($0) ? nil : $0 }
         let owner = state.row("projects", run.projectID)
-        let detail = [review?.detail ?? step.title, owner["display_name"].text, owner["repository_path"].text]
+        let detail = [review?.reviewDetail ?? step.title, owner["display_name"].text, owner["repository_path"].text]
             .joined(separator: "\n")
         var body = step.body
         let id = J.string(UUID().uuidString)

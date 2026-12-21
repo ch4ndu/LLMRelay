@@ -2,9 +2,9 @@
 
 AgentPane uses the Rust dependencies pinned in `Cargo.lock`.
 
-The current TRIP Explorer package in `resources/trip-explorer/0.15.3/` contains
+The current TRIP Explorer package in `resources/trip-explorer/0.16.0/` contains
 verbatim templates, runtime scripts and the adaptation contract from the local
-`trip-explorer-workflow` checkout at `01f14352da164d508a10432fbacfd18a49b76a3f`.
+`trip-explorer-workflow` checkout at `3a5a25066b800dfe1baf3de7a19c6e7d085618ff`.
 The source manifest records the SHA-256 of each file. AgentPane maintains its
 own workflow definition and transport overlay separately.
 

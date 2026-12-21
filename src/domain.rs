@@ -306,10 +306,15 @@ pub enum ProviderCheckPlan {
 /// What AgentPane found locally for one provider without contacting a model.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ProviderInstallationDto {
+    #[serde(default)]
+    pub locally_checked_scopes: Vec<String>,
     pub provider: Provider,
     pub ready: bool,
     pub executable_path: Option<String>,
     pub executable_version: Option<String>,
+    /// Compares this installation and writer policy with a project check.
+    #[serde(default)]
+    pub writer_installation_key: Option<String>,
     /// Allowlisted non-secret account name; `None` when it cannot be validated.
     pub account_identity: Option<String>,
     pub authentication: Option<String>,

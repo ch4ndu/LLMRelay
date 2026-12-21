@@ -15,6 +15,44 @@ pub(crate) const WRITER_VERSION_346: &str = "2.1.346 (Claude Code)";
 pub(crate) const WRITER_VERSION_347: &str = "2.1.347 (Claude Code)";
 pub(crate) const WRITER_VERSION_351: &str = "2.1.351 (Claude Code)";
 
+pub(crate) fn check_local_compatibility(
+    installation: &super::ProviderInstallation,
+    diagnostics: bool,
+) -> Result<()> {
+    anyhow::ensure!(
+        installation.provider == Provider::Claude,
+        "Expected a Claude installation"
+    );
+    let cli = super::local_cli_help(installation, &[])?;
+    if !diagnostics {
+        return super::require_help_entries(
+            &cli,
+            "Options:",
+            &[
+                "--model",
+                "--effort",
+                "--restricted",
+                "--permission-mode",
+                "--tools",
+                "--allowedTools",
+                "--disallowedTools",
+                "--settings",
+                "--strict-mcp-config",
+                "--disable-slash-commands",
+                "--no-chrome",
+                "--prompt-suggestions",
+                "--resume",
+                "--session-id",
+            ],
+        );
+    }
+    super::require_help_entries(&cli, "Commands:", &["auth"])?;
+    let auth = super::local_cli_help(installation, &["auth"])?;
+    super::require_help_entries(&auth, "Commands:", &["status"])?;
+    let status = super::local_cli_help(installation, &["auth", "status"])?;
+    super::require_help_entries(&status, "Options:", &["--json"])
+}
+
 pub(crate) fn uses_isolated_trip_policy(version: &str) -> bool {
     matches!(version, WRITER_VERSION_347 | WRITER_VERSION_351)
 }
@@ -515,6 +553,7 @@ fn single_agent_revision_and_write_denials<'a>(
 /// report commands, and permission prompts a person decides through AgentPane.
 pub(crate) fn single_agent_native(
     request: &super::SingleAgentLaunchRequest<'_>,
+    selected: Option<&super::ProviderInstallation>,
 ) -> Result<super::SingleAgentNative> {
     use sha2::Digest;
     if !request.purpose.is_writer() {
@@ -523,7 +562,12 @@ pub(crate) fn single_agent_native(
         );
     }
     let scope = super::single_agent_read_scope(request)?;
-    let (executable, version) = if request.bundles.is_synthetic() {
+    let (executable, version) = if let Some(cli) = selected {
+        (
+            cli.executable.canonical_path.clone(),
+            cli.executable_version.clone(),
+        )
+    } else if request.bundles.is_synthetic() {
         (
             request.executable_path.to_path_buf(),
             EXACT_CLAUDE_VERSION.to_owned(),
@@ -2158,7 +2202,7 @@ mod tests {
             .unwrap();
         for fault in 0..5 {
             // Use generated v3 settings without native executable discovery.
-            let mut native = single_agent_native(&request).unwrap();
+            let mut native = single_agent_native(&request, None).unwrap();
             native.executable_version = CURRENT_SINGLE_AGENT_VERSION.into();
             native.config_identity["revision"] = revision.into();
             let mut settings_identity = settings.clone();

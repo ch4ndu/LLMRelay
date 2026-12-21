@@ -238,7 +238,11 @@ fn tick_steps(app: &Application) -> Result<serde_json::Value> {
                 }
                 continue;
             }
-            Err(error) if format!("{error:#}").contains("capability") => {
+            Err(error)
+                if error.is::<crate::trip::UnverifiedRoleProfile>()
+                    || error.is::<crate::providers::ProviderFilesChanged>()
+                    || format!("{error:#}").contains("capability") =>
+            {
                 let manager = error
                     .chain()
                     .any(|cause| cause.to_string() == MANAGER_RESUME_UNAVAILABLE);

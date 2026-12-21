@@ -119,7 +119,13 @@ struct TaskCheckoutPreparation {
             switch control["state"].text {
             case "native_requested", "native_running", "native_stopping", "awaiting_native_evidence":
                 guard index == controls.count - 1 else { return review }
-                return .wait("Checking \(role.roleTitle) access in the original folder · \(index + 1) of \(order.count)")
+                let status = "Checking \(role.roleTitle) access in the original folder · \(index + 1) of \(order.count)"
+                let live = scope.state["active_sessions"].items.filter {
+                    $0["status"] == "running" && $0["role"].text == role && $0["task_id"] == task["id"] &&
+                        $0["attempt_id"] == attempt["id"] && (payload["session_id"].isNull || $0["id"] == payload["session_id"])
+                }
+                guard live.count == 1, let session = live.first else { return .wait(status) }
+                return .session(session.id, status)
             case "finished":
                 guard payload["publication_complete"].flag else { return .wait("Finishing the \(role.roleTitle) check…") }
                 guard published(payload) else { return review }
@@ -137,6 +143,12 @@ struct TaskCheckoutPreparation {
                 return .wait("Automatic start is off. Turn it on to continue this task.")
             }
         }
+        if controls.count == order.count {
+            // Every access check is already published. Resume only the bound
+            // Manager, with consent scoped to the versions that actually ran.
+            let checked = Dictionary(uniqueKeysWithValues: zip(order, controls.map { $0["payload"]["executable_version"] }))
+            return resumeManager(controls[0]["payload"], grant: try consent(controls, versions: checked))
+        }
         guard let preview else { return nil }
         var versions: [String: J] = [:]
         for (index, role) in order.enumerated() {
@@ -153,7 +165,6 @@ struct TaskCheckoutPreparation {
             versions[role] = cli["executable_version"]
         }
         let grant = try consent(controls, versions: versions)
-        if controls.count == order.count { return resumeManager(controls[0]["payload"], grant: grant) }
         let role = order[controls.count], key = "checkout:" + role
         guard scope.replies[key] == nil else { return review }
         let request = task.taskCommand("verify_main_checkout", ["role": .string(role), "publish_functional": true])

@@ -415,7 +415,11 @@ private final class ProviderInspections: ObservableObject {
                 agyFailure = "Couldn’t match AGY sign-in and quota to this installation. Check again."
             }
         }
+        // A free preview can add the installed build to the conversation list.
+        let status = try? await model.compatibility(CompatibilityUpdates.statusRequest)
+        try Task.checkCancellation()
         guard identity == model.identity, !model.readOnly else { throw DesktopError.stale }
+        compatibility = status ?? .null
         for (id, observation) in fresh {
             results[id] = observation
             previous[id] = nil
@@ -488,12 +492,13 @@ func inspectSelection(_ selection: J, model: DesktopModel) async throws -> (J, J
 }
 
 @MainActor
-func inspectWriterProbe(_ profile: J, model: DesktopModel, fullAccess: Bool) async throws -> (version: String, issue: String?) {
+func inspectWriterProbe(_ profile: J, model: DesktopModel, fullAccess: Bool) async throws -> WriterInspection {
     let (installation, check) = try await inspectSelection(profile, model: model)
     let version = installation["executable_version"].text
-    if let issue = try writerProbeIssue(installation, check: check) { return (version, issue) }
-    if fullAccess, let issue = taskAccessProfileIssue(installation, single: true) { return (version, issue) }
-    return (version, try await checkAgySignIn(installation, model: model))
+    let key = installation["writer_installation_key"].text
+    if let issue = try writerProbeIssue(installation, check: check) { return (version, key, issue) }
+    if fullAccess, let issue = taskAccessProfileIssue(installation, single: true) { return (version, key, issue) }
+    return (version, key, try await checkAgySignIn(installation, model: model))
 }
 
 func taskAccessProfileIssue(_ installation: J, single: Bool) -> String? {
@@ -514,47 +519,36 @@ private func checkAgySignIn(_ installation: J, model: DesktopModel) async throws
 @MainActor
 func preflightTripProbe(_ profile: J, model: DesktopModel, expectedVersion: String = "",
                         submit: @escaping () -> Void) {
-    checkTripCLI(profile, model: model, expectedVersion: expectedVersion, resume: false) { _ in submit() }
-}
-
-@MainActor
-func preflightTripResume(_ profile: J, model: DesktopModel, expectedVersion: String, submit: @escaping (String) -> Void) {
-    checkTripCLI(profile, model: model, expectedVersion: expectedVersion, resume: true, submit: submit)
-}
-
-@MainActor
-private func checkTripCLI(_ profile: J, model: DesktopModel, expectedVersion: String, resume: Bool,
-                          submit: @escaping (String) -> Void) {
     let project = model.projectID, revision = model.state["revision"], identity = model.identity, page = model.page
     Task {
         do {
             let (installation, check) = try await inspectSelection(profile, model: model)
-            let version = installation["executable_version"].text
-            let changed = resume && !expectedVersion.isEmpty && !version.isEmpty && version != expectedVersion
-            // Only the service can record a permanent rejection and decide if a fresh retry is available.
-            if !changed {
-                if let reason = try tripProbeIssue(installation, check: check, expectedVersion: expectedVersion) {
-                    model.showError(reason)
-                    return
-                }
-                if let reason = try await checkAgySignIn(installation, model: model) {
-                    model.showError(reason)
-                    return
-                }
+            if let reason = try tripProbeIssue(installation, check: check, expectedVersion: expectedVersion) {
+                model.showError(reason)
+                return
+            }
+            if let reason = try await checkAgySignIn(installation, model: model) {
+                model.showError(reason)
+                return
             }
             guard project == model.projectID, revision == model.state["revision"],
                   identity == model.identity, page == model.page else { throw DesktopError.stale }
-            if changed {
-                submit("This conversation used \(expectedVersion). The service now sees \(version). Request an exact resume only to check the original identity. The service may refuse and record the reason. Review recovery options in Sessions if that happens.")
-            } else {
-                submit("")
-            }
+            submit()
         } catch is CancellationError {
             return
         } catch {
             model.showError("Could not check the role’s CLI. " + error.localizedDescription)
         }
     }
+}
+
+@MainActor
+func preflightTripResume(_ profile: J, model: DesktopModel, expectedVersion: String, submit: @escaping (String) -> Void) {
+    guard !expectedVersion.isEmpty else {
+        preflightTripProbe(profile, model: model) { submit("") }
+        return
+    }
+    submit("AgentPane checks the original \(expectedVersion) installation before resuming. If its files changed, review recovery options in Sessions.")
 }
 
 // The service resolves the installed build against the current Manager profile.
@@ -667,6 +661,18 @@ private extension ProviderObservation {
     var version: String { installation["executable_version"].text }
     var provider: String { installation["provider"].text }
 
+    func checkedLocally(_ mode: String) -> Bool {
+        installation["locally_checked_scopes"].items.contains {
+            mode == "trip" ? $0.text.hasPrefix("trip:") : $0.text == mode
+        }
+    }
+
+    func conversationStatus(_ versions: [String]?) -> String {
+        ConversationSupport.status(provider: provider, version: version, versions: versions,
+                                   reason: installation["conversation_unavailable_reason"].text,
+                                   locallyChecked: checkedLocally("conversation"))
+    }
+
     var installationIssue: String {
         if installation["executable_path"].text.isEmpty {
             return "AgentPane can’t find \(providerName(provider)). Check that the tool is installed for this Mac account, then check again. Sign-in hasn’t been checked."
@@ -710,17 +716,14 @@ private extension ProviderObservation {
 
     func modeStatus(_ mode: String, choice: ModelChoice) -> String {
         guard !version.isEmpty else { return "Unavailable · Check the CLI installation." }
-        let versions = installation[mode + "_supported_versions"].items
-        if !versions.isEmpty && versions.allSatisfy({ !$0.text.isEmpty }) && !versions.contains(.string(version)) {
-            return "Version not reviewed · Check for compatibility updates or use a listed version."
-        }
         do {
             if let reason = try versionIssue(installation, mode: mode) { return "Unavailable · " + reason }
         } catch {
             return "Compatibility unknown · Check for a service update."
         }
+        let support = checkedLocally(mode) ? "Checked on this Mac" : "Supported version"
         guard let check = check(choice), let issue = check.fields[mode + "_profile_issue"] else {
-            return "Version reviewed · Check these settings locally."
+            return support + " · Check these settings locally."
         }
         if !issue.isNull {
             return issue.text.isEmpty ? "Settings unknown · Check again." :
@@ -737,7 +740,7 @@ private extension ProviderObservation {
             }
         }
         let workspace = installation[mode + "_requires_worktree"].flag ? " · Separate copy required" : ""
-        return "Compatible local settings" + workspace + " · Project verification separate"
+        return support + workspace + " · Project access checked separately"
     }
 }
 
@@ -796,9 +799,7 @@ private struct InstallationFacts: View {
                 if let issue = managerTerminalIssue(installation), installation["trip_unavailable_reason"].isNull {
                     Text(verbatim: issue).foregroundColor(.orange)
                 }
-                Text(verbatim: "Conversations · " + ConversationSupport.status(
-                    provider: item.provider, version: item.version, versions: inspections.conversationVersions,
-                    reason: installation["conversation_unavailable_reason"].text))
+                Text(verbatim: "Conversations · " + item.conversationStatus(inspections.conversationVersions))
                 if let checked = item.agy.fields["gemini_quota_checked_at"], checked.timestampDate != nil {
                     facts("Quota checked " + checked.localTime)
                 }
@@ -836,34 +837,45 @@ struct ConversationInspection: View {
     @Binding var support: ConversationSupport.Check
     @StateObject private var inspections = ProviderInspections()
 
+    private func check() {
+        guard !model.readOnly, inspections.checking.isEmpty else { return }
+        support = .unchecked
+        inspections.invalidateChecks()
+        inspections.check([ModelChoice(ConversationSupport.selection)], model: model)
+    }
+
     var body: some View {
         HStack {
-            Button(inspections.checking.isEmpty ? "Check Codex locally" : "Checking…") {
-                support = .unchecked
-                inspections.invalidateChecks()
-                inspections.check([ModelChoice(ConversationSupport.selection)], model: model)
-            }.disabled(!inspections.checking.isEmpty).onDisappear { inspections.cancel() }
+            Button(inspections.checking.isEmpty ? "Check Codex locally" : "Checking Codex…", action: check)
+                .disabled(model.readOnly || !inspections.checking.isEmpty)
             facts("Free · No model requests")
         }
-        if let error = inspections.failures["codex"] { Text(verbatim: error).foregroundColor(.orange) }
+        .task(id: model.readOnly) {
+            guard !Task.isCancelled else { return }
+            if model.readOnly {
+                inspections.reset()
+                support = .unknown
+            } else if inspections.results["codex"] == nil {
+                check()
+            }
+        }
+        .onDisappear { inspections.cancel() }
+        if let error = inspections.failures["codex"] {
+            Text(verbatim: error).foregroundColor(.orange).onAppear { support = .unknown }
+        }
         if let item = inspections.results["codex"] {
             let version = item.version.isEmpty ? "Codex version unavailable" : "Installed · " + item.version
             Text(verbatim: version + " · Last checked " + item.checked.formatted(date: .abbreviated, time: .standard))
             Text(verbatim: item.signIn)
-            Text(verbatim: ConversationSupport.status(provider: "codex", version: item.version,
-                                                      versions: inspections.conversationVersions,
-                                                      reason: item.installation["conversation_unavailable_reason"].text))
+            Text(verbatim: item.conversationStatus(inspections.conversationVersions))
                 .task(id: item.checked) {
-                    do {
-                        let status = try await model.compatibility(CompatibilityUpdates.statusRequest)
-                        guard !Task.isCancelled, inspections.results["codex"]?.checked == item.checked else { return }
-                        inspections.compatibility = status
-                        support = !item.version.isEmpty && item.installation["conversation_unavailable_reason"].text.isEmpty
-                            && inspections.conversationVersions?.contains(item.version) == true ? .supported : .unavailable
-                    } catch {
-                        guard !Task.isCancelled else { return }
-                        inspections.compatibility = .null
-                        support = item.installation["conversation_unavailable_reason"].text.isEmpty ? .unknown : .unavailable
+                    guard !Task.isCancelled, inspections.results["codex"]?.checked == item.checked else { return }
+                    if item.version.isEmpty || !item.installation["conversation_unavailable_reason"].text.isEmpty {
+                        support = .unavailable
+                    } else if let versions = inspections.conversationVersions {
+                        support = versions.contains(item.version) ? .supported : .unavailable
+                    } else {
+                        support = .unknown
                     }
                 }
         }

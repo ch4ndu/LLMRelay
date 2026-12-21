@@ -9,26 +9,36 @@ to a changed executable.
 
 ## Check an installed CLI
 
-In AgentPane, open **Providers** and choose **Check for compatibility updates**.
-For an offline update, choose **Import signed update…** and select the signed
-JSON file. Sign in through the provider’s own CLI. In **New task**, check the
-selected agent or team and workspace again before authorizing any paid checks.
+Sign in through the provider’s own CLI. Choose **Providers → Overview →
+Check again** beside the installed provider or preview your selection in
+**New task**. Check sign-in, Single agent writing, TRIP and Codex Conversations
+separately. You still review any paid checks for the project.
 
-Support is specific to the feature. Check sign-in, Single agent writing and
-each TRIP role separately.
+**Check new CLI versions on this Mac** is on by default. For an eligible
+newer release, the service checks the publisher’s Mac signature and tests
+whether it can reuse a profile shipped with AgentPane. This uses no model
+credits. The result applies on this Mac to those files and features only.
+See [what the service checks](SECURITY.md#provider-compatibility-updates).
+
+If a feature remains unavailable, choose **Check for compatibility updates**
+and inspect the provider again. **Check GitHub for signed updates daily** is
+optional. For an offline update, choose **Import signed update…** and select
+the signed JSON file. Turning off local checks leaves bundled and signed
+support available. A local check cannot reverse a signed withdrawal.
 
 - AgentPane includes the Codex 0.178.0 profile for [interactive Watch](TASKDECK_MANAGER.md).
   To use Codex 0.179.0 in Watch, update the app and service. The signed
-  catalog must map your exact build and Manager role to that profile. Recheck
-  the team before starting a new session. Earlier app versions still require
-  0.178.0 for the interactive structured Manager.
+  catalog or local check must match your exact build and Manager role to
+  that profile. Recheck the team before starting a new session. Earlier
+  app versions still require 0.178.0 for the interactive structured Manager.
 - The first Claude Code 2.1.352 update covered sign-in and Single agent on
-  Apple Silicon. TRIP requires its own entries mapping each selected role to
+  Apple Silicon. TRIP needs separate coverage for each selected role using
   the 2.1.351 profile. Update the app and service for automatic Manager
   shutdown at final handoff. Older services can retain an idle Claude session
   at Review. See the [interactive Manager checks for Claude and AGY](NEXT_MILESTONE_PLAN.md#next-after-the-redesign).
 
-The remaining steps are for maintainers publishing a catalog.
+The remaining steps are for maintainers publishing a catalog. Passing a
+local check does not qualify a build for distribution.
 
 ## Signing keys
 

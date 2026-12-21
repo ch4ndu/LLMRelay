@@ -3,20 +3,41 @@ import Foundation
 @MainActor
 func nextTeamPreparation(_ scope: PreparationScope, model: DesktopModel) async throws -> PreparationStep {
     let step = teamPreparationStep(scope)
-    guard case .send(let command) = step else { return step }
+    guard case .send(var command) = step else { return step }
     let request = command.body
     let checkingTeam = request["action"].oneOf("begin_setup", "change_setup_manager", "revise_setup_draft", "authorize_setup_probes")
     let resuming = request["kind"] == "role_resume"
     guard checkingTeam || resuming || request["kind"] == "trip_setup_dispatch" else { return step }
 
-    let session = resuming ? scope.state["active_sessions"].items.first { $0["id"] == request["session_id"] } : nil
-    let roles = checkingTeam ? setupRoles : [session?["role"].text ?? request["role"].text]
-    let expected = session?["launch"]["executable_version"].text ?? ""
+    if resuming {
+        // The service revalidates the exact session's saved executable and
+        // policy. PATH may now point to an entirely different installation.
+        let session = scope.state.row("active_sessions", request["session_id"].text)
+        let profile = session["launch"], version = profile["executable_version"].text
+        guard !version.isEmpty, let grant = command.grant, session["transcript_epoch"] == request["expected_epoch"],
+              let agent = scope.roles[session["role"].text], TicketRole(profile) == agent else {
+            return .blocked("The checked session changed. Review the team before continuing.")
+        }
+        if let previous = scope.grants[grant.key] {
+            guard previous.setupVersions[agent.provider] == version, previous.detail == grant.detail,
+                  previous.title == grant.title else {
+                return .blocked("This session no longer matches the approved team. Review the task and check again.")
+            }
+            command.grant = previous
+        } else {
+            command.grant = PreparationGrant(command.id, "Collect the \(session["role"].text.roleTitle) report",
+                "\(agent.summary) · \(version)\n\nResume this test once using its original installation. This can use quota.")
+        }
+        return .send(command)
+    }
+    let roles = checkingTeam ? setupRoles : [request["role"].text]
     let profiles = roles.compactMap { scope.roles[$0]?.config }
-    guard let manager = scope.roles["manager"], profiles.count == roles.count, !resuming || !expected.isEmpty else {
+    guard let manager = scope.roles["manager"], profiles.count == roles.count else {
         return .blocked("The session changed. Refresh and check the team before continuing.")
     }
-    let preview = try await RuntimeInspection.inspect(profiles + [manager.config], model: model)
+    let batch = command.grant?.key.hasPrefix("team-checks-") == true
+    let inspected = batch ? setupRoles.compactMap { scope.roles[$0]?.config } : profiles + [manager.config]
+    let preview = try await RuntimeInspection.inspect(inspected, model: model)
     try Task.checkCancellation()
     let local = RuntimeInspection(preview: preview, fullAccess: scope.fullAccess)
     if let issue = managerTerminalIssue(local.installation(manager.config)) { return .blocked(issue) }
@@ -24,7 +45,7 @@ func nextTeamPreparation(_ scope: PreparationScope, model: DesktopModel) async t
         return .blocked("Manager · " + issue)
     }
     for (role, profile) in zip(roles, profiles) {
-        if let issue = local.issue(profile, expectedVersion: expected) {
+        if let issue = local.issue(profile) {
             return .blocked(role.roleTitle + " · " + issue)
         }
         if scope.main, let check = preview["checks"].items.first(where: { TicketRole($0).config == profile }),
@@ -37,7 +58,17 @@ func nextTeamPreparation(_ scope: PreparationScope, model: DesktopModel) async t
         try Task.checkCancellation()
         if let issue = agyProbeIssue(local.installation(agy), status: status) { return .blocked(issue) }
     }
-    return step
+    if var grant = command.grant, batch || request["kind"] == "trip_setup_dispatch" {
+        guard preview["preview_hash"].present else { return .blocked("Check the team’s installations again in Providers.") }
+        grant.setupPreview = preview["preview_hash"].text
+        for profile in inspected {
+            let version = local.installation(profile)["executable_version"]
+            guard version.present else { return .blocked("Check each provider in Providers before testing this team.") }
+            grant.setupVersions[profile["provider"].text] = version.text
+        }
+        command.grant = grant
+    }
+    return .send(command)
 }
 
 func teamPreparationStep(_ scope: PreparationScope) -> PreparationStep {
@@ -125,7 +156,7 @@ private struct TeamPreparation {
     }
     private var checkGrant: PreparationGrant {
         PreparationGrant("team-checks-" + setupID, "Check this team",
-            "Allow up to six starts and five follow-ups for this team. Each can use quota and make several paid requests. Matching checks can be reused.\n\n" +
+            "Automatically check this team for \(scope.task["title"].text). Allow up to six starts and five follow-ups. Each can use quota and make several paid requests. Matching checks can be reused.\n\n" +
             "The Manager can read selected project files. Only the Implementer can edit the separate test folder. Project files stay unchanged. Saving the team needs your approval.\n\n" +
             project["repository_path"].text + "\n\n" + roster + scope.checkNotice)
     }
@@ -225,9 +256,12 @@ private struct TeamPreparation {
             guard ["launch_reserved", "running", "interrupt_requested"].contains(active["status"].text) else {
                 return recovery("AgentPane couldn’t confirm that the previous check stopped.")
             }
-            let action = active["provider"] == "agy" ? "Open Sessions to review any folder trust request." :
-                "Open Sessions to see progress or respond to a request."
-            return .wait("Checking \(active["role"].text.roleTitle)… " + action)
+            let status = "Checking \(active["role"].text.roleTitle)…"
+            let live = scope.state.row("active_sessions", active.id)
+            guard !active.id.isEmpty, live["setup_operation_id"] == setup["setup_operation_id"],
+                  live["task_id"] == setup["validation_task_id"], live["attempt_id"] == active["attempt_id"],
+                  live["role"] == active["role"], live["status"] == "running" else { return .wait(status) }
+            return .session(active.id, status)
         }
         guard let manager = scope.roles["manager"] else { return .blocked("Choose a team for this task.") }
         let sameManager = setup.selection("manager").matchesSetupProfile(manager.config)
@@ -418,6 +452,7 @@ private struct TeamPreparation {
         ], operation: true, grant: grant) { response in
             let result = response["result"]
             return result["status"] == "running_resumed_unverified" && result["attempt_id"] == attempt &&
+                result["session_id"] == session["id"] && result["launch"]["executable_version"] == live["launch"]["executable_version"] &&
                 result["task_id"] == live["task_id"] && result["role_generation_id"] == live["role_generation_id"] &&
                 result["launch"]["role"].text == role && TicketRole(result["launch"]) == scope.roles[role]
         })
@@ -427,11 +462,21 @@ private struct TeamPreparation {
         let id = "team-activate-" + setupID + "-" + setup["proposal_hash"].text
         let instructions = setup["proposal"]["guidance"].items.isEmpty ? "" : " Read AGENTS.md for project instructions."
         let checks = teamCommands(setup["proposal"]["verification"]).joined(separator: "\n")
+        let versions = setupRoles.map { setup.selection($0)["compatibility"]["observed_version"] }
+        let offer = !scope.main && scope.grants[checkGrant.key]?.setupPreview != nil && versions.allSatisfy(\.present) && setupRoles.allSatisfy { role in
+            let selection = setup.selection(role)
+            return selection["compatibility"]["status"] == "matched" &&
+                TicketRole(selection["profile"]) == scope.roles[role]
+        }
+        let team = offer ? setupRoles.enumerated().map { index, role in
+            role.roleTitle + " · " + (scope.roles[role]?.summary ?? "") + " · " + versions[index].text
+        }.joined(separator: "\n") : roster
         let grant = PreparationGrant(id, "Save this team for the project",
             "Use these agents as the project defaults in AgentPane. You can choose another team for each task. No project files or Git settings will change.\n\n" +
-            project["repository_path"].text + "\n\n" + roster + "\n\nModerate test coverage." + instructions +
+            project["repository_path"].text + "\n\n" + team + "\n\nModerate test coverage." + instructions +
             " Explain when documentation needs no update. External terminal automation is off.\n\n" +
-            "Save these checks. Running them needs separate approval.\n" + checks)
+            "Save these checks. Running them needs separate approval.\n" + checks,
+            runtimeVersions: offer ? versions.map(\.text) : nil)
         return .send(PreparationCommand(id, "Saving the team in AgentPane", [
             "kind": "trip", "action": "adopt_installation", "project_id": project["id"],
             "expected_project_version": project["version"], "configuration": setup["proposal"]

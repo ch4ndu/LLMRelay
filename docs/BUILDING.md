@@ -90,6 +90,11 @@ same name aside first. The image has no Developer ID signature or notarization.
 
 ## Check a Codex candidate locally
 
+This comparison is for maintainers preparing a release. For normal use,
+choose **Providers → Overview → Check again** in AgentPane. The service can
+[check an installed CLI](PROVIDER_COMPATIBILITY.md#check-an-installed-cli)
+without a separate baseline installation or a model request.
+
 Extract the complete, verified Codex package to a separate directory.
 For both the baseline and candidate on macOS, keep `codex-code-mode-host`
 and `codex-exec-server` beside the resolved CLI. Each helper must be an
@@ -208,9 +213,10 @@ Local packaging does not grant release or publication authority.
 
 AgentPane compiles provider profiles and public verification keys from
 `resources/provider-compatibility/`. New launch behavior or a key change
-requires a rebuild. A [signed compatibility update](PROVIDER_COMPATIBILITY.md)
-can enable a reviewed CLI build for a feature the app already understands.
-Fixture checks alone cannot qualify a native provider profile.
+requires a rebuild. Local compatibility checks can match newer Mac builds
+to existing profiles on the checking Mac. A [signed compatibility update](PROVIDER_COMPATIBILITY.md)
+can distribute a reviewed mapping for an exact build and feature. Local
+and fixture checks alone cannot qualify a new profile for release.
 
 ## Matched local clients
 
@@ -278,7 +284,7 @@ Neither command enables a profile or queues an app task.
 
 ## Structured conversation qualification
 
-The conversation adapter has separate exact release bindings for `codex-cli 0.167.0` and `codex-cli 0.170.0`. The 0.170.0 release admits `gpt-6.1-sol` at medium effort on macOS under the experimental `qualified_split_evidence_v1` contract. Both versions require current project admission. Host tests do not establish native permission enforcement.
+The conversation adapter has separate exact release bindings for `codex-cli 0.167.0` and `codex-cli 0.170.0`. The 0.170.0 release admits `gpt-6.1-sol` at medium effort on macOS under the experimental `qualified_split_evidence_v1` contract. Only this second profile can cover eligible newer builds. Each installation requires matching project admission. Host tests do not establish native permission enforcement.
 
 The ignored `providers::native_qualification::app_server_conversation` case reuses the existing disposable fixture. Run it only with explicit task authorization, a selected supported model/effort, compatible existing authentication, a source-matched AgentPane executable and a fresh absolute disposable directory. Build the production executable and precompile the library test with `cargo test --locked --lib --no-run --message-format=json` before starting the timed run. Resolve the exact library-test executable from Cargo artifact output:
 

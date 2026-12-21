@@ -70,16 +70,114 @@ pub(crate) fn mapped_trip_profile(
     .then_some(profile.version())
 }
 
-pub(super) const PACKAGE_HELPERS: [&str; 2] = ["codex-code-mode-host", "codex-exec-server"];
+pub(crate) const PACKAGE_HELPERS: [&str; 2] = ["codex-code-mode-host", "codex-exec-server"];
+
+#[derive(Debug, thiserror::Error)]
+#[error("This Codex installation lacks support for the Manager terminal.")]
+pub(crate) struct MissingManagerTerminal;
+
+/// Run on the inspection worker. A successful check admits an adapter for
+/// project qualification, without creating a credential or starting a turn.
+pub(crate) fn check_local_compatibility(
+    installation: &super::ProviderInstallation,
+    scope: &str,
+) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    use structured_writer::LocalPolicy;
+
+    if !cfg!(target_os = "macos") || installation.provider != Provider::Codex {
+        bail!("Local Codex checks require the Codex CLI on macOS.")
+    }
+    let executable = &installation.executable.canonical_path;
+    let release = installation
+        .executable_version
+        .strip_prefix("codex-cli ")
+        .context("Codex did not report its CLI version.")?;
+    let policies: &[LocalPolicy] = match scope {
+        "diagnostics" => &[],
+        "conversation" => &[LocalPolicy::Conversation],
+        "writer" => &[LocalPolicy::Writer],
+        _ if crate::provider_compatibility::TRIP_ROLES
+            .iter()
+            .any(|role| scope == format!("trip:{role}")) =>
+        {
+            &[LocalPolicy::Writer, LocalPolicy::Reviewer]
+        }
+        _ => bail!("Unknown Codex compatibility check."),
+    };
+    if !policies.is_empty() {
+        require_package_helpers(executable, &installation.executable_version)?;
+    }
+    let verify_files = || -> Result<()> {
+        if super::provider_fingerprint(Provider::Codex, executable)? != installation.executable {
+            bail!("Codex changed during its local check. Check the installation again.")
+        }
+        Ok(())
+    };
+    verify_files()?;
+    // Keep paths short enough for the two macOS Unix socket names.
+    let name = uuid::Uuid::new_v4().simple().to_string();
+    let base = std::env::temp_dir()
+        .canonicalize()?
+        .join(format!("ap-{}", &name[..20]));
+    fs::DirBuilder::new().mode(0o700).create(&base)?;
+    let result = (|| -> Result<()> {
+        if matches!(scope, "diagnostics" | "trip:manager") {
+            let (status, output) = super::bounded_inspection(
+                std::process::Command::new(executable)
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                    .env("HOME", &base)
+                    .env("CODEX_HOME", &base)
+                    .current_dir(&base)
+                    .arg("--help"),
+                "Check Codex commands",
+                std::time::Duration::from_secs(2),
+            )?;
+            let help = std::str::from_utf8(&output)?;
+            let has = |option| {
+                help.lines()
+                    .any(|line| line.split_whitespace().next() == Some(option))
+            };
+            if !status.success() || !has("app-server") {
+                bail!("Codex did not report support for its local app server.")
+            }
+            if scope == "trip:manager" && !(has("--remote") && has("resume")) {
+                bail!(MissingManagerTerminal)
+            }
+        }
+        if !policies.is_empty() {
+            // Inspection and bridge startup both dispatch to blocking workers.
+            // A dedicated I/O driver also supports plain synchronous callers.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            for (index, policy) in policies.iter().enumerate() {
+                let root = base.join(index.to_string());
+                fs::create_dir(&root)?;
+                runtime.block_on(structured_writer::probe(
+                    &root, executable, release, *policy,
+                ))?;
+            }
+        }
+        verify_files()
+    })();
+    fs::remove_dir_all(&base).context("Remove the temporary Codex check folder")?;
+    result
+}
 
 /// A standalone binary can report its version and sign-in but fail on turn/start.
 /// Resolve PATH symlinks before looking beside the CLI for package helpers.
 pub(crate) fn require_structured_package(executable: &Path, version: &str) -> Result<()> {
-    use nix::unistd::{access, AccessFlags};
-
     if !cfg!(target_os = "macos") || !is_structured_version(version) {
         return Ok(());
     }
+    require_package_helpers(executable, version)
+}
+
+fn require_package_helpers(executable: &Path, version: &str) -> Result<()> {
+    use nix::unistd::{access, AccessFlags};
+
     let binary = executable
         .canonicalize()
         .context("Cannot locate the Codex CLI. Check its installation and try again.")?;
@@ -530,12 +628,18 @@ fn native_arguments(spec: &NativeArguments<'_>) -> Result<Vec<String>> {
 /// through AgentPane, and no TRIP role contract, role prompt or capability.
 pub(crate) fn single_agent_native(
     request: &super::SingleAgentLaunchRequest<'_>,
+    selected: Option<&super::ProviderInstallation>,
 ) -> Result<super::SingleAgentNative> {
     let scope = super::single_agent_read_scope(request)?;
     let base = ":workspace";
     let approval = "on-request";
     let synthetic = request.bundles.is_synthetic();
-    let (executable, version) = if synthetic {
+    let (executable, version) = if let Some(cli) = selected {
+        (
+            cli.executable.canonical_path.clone(),
+            cli.executable_version.clone(),
+        )
+    } else if synthetic {
         (
             request.executable_path.to_path_buf(),
             EXACT_CODEX_VERSION.to_owned(),

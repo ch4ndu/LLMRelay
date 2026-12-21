@@ -655,6 +655,19 @@ fn release_number(provider: Provider, version: &str) -> anyhow::Result<[u32; 3]>
     Ok(numbers)
 }
 
+pub(crate) fn reusable_profile(provider: Provider, scope: &str) -> anyhow::Result<&'static str> {
+    use crate::providers::{agy, claude, codex, codex_app_server};
+    Ok(match (provider, scope) {
+        (Provider::Codex, "conversation") => codex_app_server::VERSION_0170,
+        (Provider::Codex, _) => codex::STRUCTURED_VERSIONS
+            .last()
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("Missing structured Codex profile"))?,
+        (Provider::Claude, _) => claude::WRITER_VERSION_351,
+        (Provider::Agy, _) => agy::EMBEDDED_SERVER_VERSION,
+    })
+}
+
 /// A catalog can extend only adapters designed for reuse. A release number
 /// alone never admits a version, even for a patch on the same minor line.
 pub(crate) fn validate_profile(
@@ -664,15 +677,7 @@ pub(crate) fn validate_profile(
     scope: &str,
 ) -> anyhow::Result<()> {
     use crate::providers::{agy, claude, codex, codex_app_server};
-    let supported = match (provider, scope) {
-        (Provider::Codex, "conversation") => codex_app_server::VERSION_0170,
-        (Provider::Codex, _) => codex::STRUCTURED_VERSIONS
-            .last()
-            .copied()
-            .ok_or_else(|| anyhow::anyhow!("Missing structured Codex profile"))?,
-        (Provider::Claude, _) => claude::WRITER_VERSION_351,
-        (Provider::Agy, _) => agy::EMBEDDED_SERVER_VERSION,
-    };
+    let supported = reusable_profile(provider, scope)?;
     anyhow::ensure!(
         profile == supported,
         "Unsupported {provider} profile for {scope}"

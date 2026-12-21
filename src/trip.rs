@@ -6,6 +6,7 @@ use crate::domain::{
     RoleResultReport, TripHumanAction,
 };
 use crate::store::{json_hash, Store};
+use crate::workflow_resources::{OVERLAY, WORKFLOW};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -17,8 +18,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-pub const WORKFLOW_ID: &str = "trip-explorer-0.15.3-agentpane-1";
-pub const PACKAGE_VERSION: &str = "0.15.3";
+pub const WORKFLOW_ID: &str = "trip-explorer-0.16.0-agentpane-1";
+pub const PACKAGE_VERSION: &str = "0.16.0";
 
 pub(crate) fn human_approval_context(
     connection: &Connection,
@@ -134,9 +135,7 @@ const MAX_LANE_SOURCE_BINDINGS: usize = 4096;
 const MAX_LANE_SOURCE_BINDING_BYTES: usize = 128 * 1024;
 
 const SOURCE_MANIFEST: &str =
-    include_str!("../resources/trip-explorer/0.15.3/source-manifest.json");
-const OVERLAY: &str = include_str!("../resources/prompts/trip-overlay.md");
-const WORKFLOW: &str = include_str!("../resources/workflows/trip-explorer-0.15.3-agentpane-1.json");
+    include_str!("../resources/trip-explorer/0.16.0/source-manifest.json");
 
 const DELEGATED_ROLES: [RoleKind; 5] = [
     RoleKind::Explorer,
@@ -162,33 +161,37 @@ struct PackageFile {
 }
 
 const PACKAGE_FILES: &[PackageFile] = &[
-    PackageFile { relative: "bin/agy_cli.py", bytes: include_bytes!("../resources/trip-explorer/0.15.3/bin/agy_cli.py"), sha256: "7adebc09aea891b8e76620f0459d8c9ae401a5a82bec1d31e25d2f4f3d375434" },
-    PackageFile { relative: "bin/check_evidence.py", bytes: include_bytes!("../resources/trip-explorer/0.15.3/bin/check_evidence.py"), sha256: "c7b13ecd2e0dffeaf5f6d31c94ab53492b93ba6c43575a9052e8263b86bb2250" },
-    PackageFile { relative: "bin/claude_console.py", bytes: include_bytes!("../resources/trip-explorer/0.15.3/bin/claude_console.py"), sha256: "a67970d0756dfabff7279757d86cf0ba22e98ec10032cb6c5f6abf740309c08e" },
-    PackageFile { relative: "bin/cmux_observer.py", bytes: include_bytes!("../resources/trip-explorer/0.15.3/bin/cmux_observer.py"), sha256: "8d1e554760e87005aeb15d2be9c746bb97d483572cd62053beb3ae54ff1267e6" },
-    PackageFile { relative: "bin/cmux_role_runner.py", bytes: include_bytes!("../resources/trip-explorer/0.15.3/bin/cmux_role_runner.py"), sha256: "267d1345d096623e6bfc8203f070b9a9c9172e50c35dfb73a4e94d6bd12ac946" },
-    PackageFile { relative: "bin/role_config.py", bytes: include_bytes!("../resources/trip-explorer/0.15.3/bin/role_config.py"), sha256: "7acc2c6c1a22eca94c5179270ee451999606a5712c52fbcac5cf404eb830eca9" },
-    PackageFile { relative: "bin/run_report.py", bytes: include_bytes!("../resources/trip-explorer/0.15.3/bin/run_report.py"), sha256: "bd659c7a91128b39a6aa0e46104db4efa5822bf40be8ebad9d9f3a7cfda94a46" },
-    PackageFile { relative: "bin/runtime_storage.py", bytes: include_bytes!("../resources/trip-explorer/0.15.3/bin/runtime_storage.py"), sha256: "ed85523c6edfd36091f6b66c8626725f7d92c301333aeba6a9b899998777a006" },
-    PackageFile { relative: "bin/upgrade_preview.py", bytes: include_bytes!("../resources/trip-explorer/0.15.3/bin/upgrade_preview.py"), sha256: "d39a06326481466b81652ce02352280af6a50dbde1d1c9c3c9c1572dbfc8a2a4" },
-    PackageFile { relative: "bin/validate_installed.py", bytes: include_bytes!("../resources/trip-explorer/0.15.3/bin/validate_installed.py"), sha256: "d4678136097bbf20b48e01c81fc9f303020014222050515ecc550cbdae8b2891" },
-    PackageFile { relative: "bin/workflow_doctor.py", bytes: include_bytes!("../resources/trip-explorer/0.15.3/bin/workflow_doctor.py"), sha256: "a298024fde5ef0415c628ef127292c4db60844f65e0d51bae0346e44dd9a2f3a" },
-    PackageFile { relative: "skills/trip-explorer-init/SKILL.md", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-init/SKILL.md"), sha256: "e5449611a851d31eb83c73a55d4e8d41889601990aa8aaeb75d200f141b5a998" },
-    PackageFile { relative: "skills/trip-explorer-init/agents/openai.yaml", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-init/agents/openai.yaml"), sha256: "680e238c90633f55b137807a5b7369ed278ac7b7f4b99d7f2d18105b6103a414" },
-    PackageFile { relative: "skills/trip-explorer-upgrade/SKILL.md", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-upgrade/SKILL.md"), sha256: "01858c646dbf31d5b2d03ec5ee5a910706e7e9880ee9e39608fdd7478e46fc11" },
-    PackageFile { relative: "skills/trip-explorer-upgrade/agents/openai.yaml", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-upgrade/agents/openai.yaml"), sha256: "1c6941574cf99cdcfee2f372aad1c9ad45dcf3434a654767d9f255ad8ca7c320" },
-    PackageFile { relative: "skills/trip-explorer-workflow/SKILL.md", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-workflow/SKILL.md"), sha256: "8879180294da13b41def788bf3694d1dff2f6325a1dcae669282d9d44c1b7f41" },
-    PackageFile { relative: "skills/trip-explorer-workflow/agents/openai.yaml", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-workflow/agents/openai.yaml"), sha256: "6e13b92dd5a756d1e30d68148027c4ca804bcd9de7b5396ba40202c0ab25e6b3" },
-    PackageFile { relative: "skills/trip-explorer-workflow/assets/report.html", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-workflow/assets/report.html"), sha256: "675370a72136e9b07e67498a8fe707d17f41b59cbd75108d24d56ec39457216b" },
-    PackageFile { relative: "skills/trip-explorer-workflow/references/behavior-testing.md", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-workflow/references/behavior-testing.md"), sha256: "7168535ec60a7ae124c59eec2f408734688e0204860dfbcf3f9aa77e53cfb1c0" },
-    PackageFile { relative: "skills/trip-explorer-workflow/references/cmux-recovery.md", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-workflow/references/cmux-recovery.md"), sha256: "03cac8fa2614421163e1d16293185cdd27946332638f56ae55ee6b192b8bff9d" },
-    PackageFile { relative: "skills/trip-explorer-workflow/references/engineering-baseline.md", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-workflow/references/engineering-baseline.md"), sha256: "aab5a745a5fa37fb303d0cc71506095007829a008e90512665b9e1b0bce7ea0c" },
-    PackageFile { relative: "skills/trip-explorer-workflow/references/evidence-format.md", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-workflow/references/evidence-format.md"), sha256: "56f80418dba6327643b0e7ac118e6b5376391e0099e47602f6edc9f6e34d2019" },
-    PackageFile { relative: "skills/trip-explorer-workflow/references/explorer-activation.md", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-workflow/references/explorer-activation.md"), sha256: "113ce6ba4fa286e98fc0981b0049bd6c13bfb13741f959c05204be18f233047e" },
-    PackageFile { relative: "skills/trip-explorer-workflow/references/guidance-quality.md", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-workflow/references/guidance-quality.md"), sha256: "dd3d9b09b76f80f54441e92f260cc801093830581119b7fbe923e0f84bd993ed" },
-    PackageFile { relative: "skills/trip-explorer-workflow/references/maintenance.md", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-workflow/references/maintenance.md"), sha256: "90c2de9d9fb1240324d0e30cd09a19c8b8da74e7665a4683aaf64da6199e92ae" },
-    PackageFile { relative: "skills/trip-explorer-workflow/references/reports.md", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-workflow/references/reports.md"), sha256: "75292f583687fa349458561925ca845459bed66eea3b107b34e8ef9f5747bc4e" },
-    PackageFile { relative: "skills/trip-explorer-workflow/references/review-budgets.md", bytes: include_bytes!("../resources/trip-explorer/0.15.3/skills/trip-explorer-workflow/references/review-budgets.md"), sha256: "e8b9fb80d7b6fd33b3753ad93ce06870433da92d351ffa1501aaf4e9747f5d5e" },
+    PackageFile { relative: "bin/agy_cli.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/agy_cli.py"), sha256: "7adebc09aea891b8e76620f0459d8c9ae401a5a82bec1d31e25d2f4f3d375434" },
+    PackageFile { relative: "bin/candidate.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/candidate.py"), sha256: "695a069ec6d25cf34ddd66a52c1fdf7510ac7c44e9b571133d510a5112230744" },
+    PackageFile { relative: "bin/check_evidence.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/check_evidence.py"), sha256: "c7b13ecd2e0dffeaf5f6d31c94ab53492b93ba6c43575a9052e8263b86bb2250" },
+    PackageFile { relative: "bin/claude_console.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/claude_console.py"), sha256: "a67970d0756dfabff7279757d86cf0ba22e98ec10032cb6c5f6abf740309c08e" },
+    PackageFile { relative: "bin/cmux_observer.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/cmux_observer.py"), sha256: "04560e9b43897c767976599a793ff7aaf7b58297530a0a4ca5dba6032529d2b8" },
+    PackageFile { relative: "bin/cmux_role_runner.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/cmux_role_runner.py"), sha256: "180b2d1c578ac3925541de3d8adc58cddfbb841813cb6a915237ac2d5cb34ece" },
+    PackageFile { relative: "bin/global_state.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/global_state.py"), sha256: "1a41c4ae898a5195a56c20fbea51e5049a75b4640d9f5d89722f8662ced45eda" },
+    PackageFile { relative: "bin/project_context.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/project_context.py"), sha256: "f97717f4cb97c918950c0ebcb41af2254910b83991040bb4d4fad18c5ac9b4c2" },
+    PackageFile { relative: "bin/qualify.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/qualify.py"), sha256: "2794fb23705d0292bf1a3967a99bb320ad2b5c0bcad56cc69d77802a8a1963bc" },
+    PackageFile { relative: "bin/role_config.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/role_config.py"), sha256: "b3babf22032170ce7e446bee795f8bccf25931d03b1c1c95001202b31df27ec0" },
+    PackageFile { relative: "bin/run_report.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/run_report.py"), sha256: "a99677aafdb382292a69caa7ea21a93a1e2708d9b762f9d3b7648c995518b431" },
+    PackageFile { relative: "bin/runtime_storage.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/runtime_storage.py"), sha256: "ed85523c6edfd36091f6b66c8626725f7d92c301333aeba6a9b899998777a006" },
+    PackageFile { relative: "bin/upgrade_preview.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/upgrade_preview.py"), sha256: "d39a06326481466b81652ce02352280af6a50dbde1d1c9c3c9c1572dbfc8a2a4" },
+    PackageFile { relative: "bin/validate_installed.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/validate_installed.py"), sha256: "d4678136097bbf20b48e01c81fc9f303020014222050515ecc550cbdae8b2891" },
+    PackageFile { relative: "bin/workflow_doctor.py", bytes: include_bytes!("../resources/trip-explorer/0.16.0/bin/workflow_doctor.py"), sha256: "d545b55fed8478e3edaf78a4d918c97c456c95bd16345bb2a582f0f9e46c06d8" },
+    PackageFile { relative: "skills/trip-explorer-init/SKILL.md", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-init/SKILL.md"), sha256: "e5449611a851d31eb83c73a55d4e8d41889601990aa8aaeb75d200f141b5a998" },
+    PackageFile { relative: "skills/trip-explorer-init/agents/openai.yaml", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-init/agents/openai.yaml"), sha256: "680e238c90633f55b137807a5b7369ed278ac7b7f4b99d7f2d18105b6103a414" },
+    PackageFile { relative: "skills/trip-explorer-upgrade/SKILL.md", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-upgrade/SKILL.md"), sha256: "01858c646dbf31d5b2d03ec5ee5a910706e7e9880ee9e39608fdd7478e46fc11" },
+    PackageFile { relative: "skills/trip-explorer-upgrade/agents/openai.yaml", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-upgrade/agents/openai.yaml"), sha256: "1c6941574cf99cdcfee2f372aad1c9ad45dcf3434a654767d9f255ad8ca7c320" },
+    PackageFile { relative: "skills/trip-explorer-workflow/SKILL.md", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-workflow/SKILL.md"), sha256: "173da7b3136b434c7a25bfad564c5aae1ea7e55db029d99b25967a3e4931d2ba" },
+    PackageFile { relative: "skills/trip-explorer-workflow/agents/openai.yaml", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-workflow/agents/openai.yaml"), sha256: "6e13b92dd5a756d1e30d68148027c4ca804bcd9de7b5396ba40202c0ab25e6b3" },
+    PackageFile { relative: "skills/trip-explorer-workflow/assets/report.html", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-workflow/assets/report.html"), sha256: "200c1018638988129f49a46c728c9d4dadbec095dcf17373f628416e949072df" },
+    PackageFile { relative: "skills/trip-explorer-workflow/references/behavior-testing.md", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-workflow/references/behavior-testing.md"), sha256: "7168535ec60a7ae124c59eec2f408734688e0204860dfbcf3f9aa77e53cfb1c0" },
+    PackageFile { relative: "skills/trip-explorer-workflow/references/cmux-recovery.md", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-workflow/references/cmux-recovery.md"), sha256: "9937f157f12a24c876cd96d3723519424c5786e594561a732287e7c427ff0350" },
+    PackageFile { relative: "skills/trip-explorer-workflow/references/engineering-baseline.md", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-workflow/references/engineering-baseline.md"), sha256: "9bf488d906705ca29c6754b431fb10ebaf2cc1eb2287e89e04eb22c95d97f281" },
+    PackageFile { relative: "skills/trip-explorer-workflow/references/evidence-format.md", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-workflow/references/evidence-format.md"), sha256: "56f80418dba6327643b0e7ac118e6b5376391e0099e47602f6edc9f6e34d2019" },
+    PackageFile { relative: "skills/trip-explorer-workflow/references/explorer-activation.md", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-workflow/references/explorer-activation.md"), sha256: "88b6f3d7b127fc47e2102f342829bd337d51cf081d9e26ec9f2e6d055d602ce6" },
+    PackageFile { relative: "skills/trip-explorer-workflow/references/guidance-quality.md", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-workflow/references/guidance-quality.md"), sha256: "dd3d9b09b76f80f54441e92f260cc801093830581119b7fbe923e0f84bd993ed" },
+    PackageFile { relative: "skills/trip-explorer-workflow/references/maintenance.md", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-workflow/references/maintenance.md"), sha256: "62f5810f183c04d30331821bca799d1029d7978a5f087af656aa1d282312cdd0" },
+    PackageFile { relative: "skills/trip-explorer-workflow/references/reports.md", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-workflow/references/reports.md"), sha256: "7f74764fa67a60b3bcd11d0e53b06ee059c62d3b3f36494e1058f161f323d419" },
+    PackageFile { relative: "skills/trip-explorer-workflow/references/review-budgets.md", bytes: include_bytes!("../resources/trip-explorer/0.16.0/skills/trip-explorer-workflow/references/review-budgets.md"), sha256: "68261f05e1e44c5e462834a49fbfcaf0e8fdbadd4e291ada1df1631405e6ce9d" },
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1206,6 +1209,57 @@ fn persist_attempt_profiles(
         connection.execute("INSERT INTO trip_attempt_profiles(attempt_id,role,settings_revision,activation_id,source,profile_json,profile_hash,project_config_revision_id,project_configuration_hash,adapter_name,adapter_hash,capability_id,capability_key,capability_proof_hash,bound_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",params![attempt_id,authority.role.to_string(),authority.settings_revision,authority.activation_id,authority.source,authority.profile_json.to_string(),authority.profile_hash,authority.project_config_revision_id,authority.project_configuration_hash,authority.adapter_name,authority.adapter_hash,authority.capability_id,authority.capability_key,authority.capability_proof_hash,now])?;
     }
     Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("This role’s saved check is no longer available. Check the team again.")]
+pub(crate) struct UnverifiedRoleProfile;
+
+/// Role attempts keep the installation their profile proved, including a
+/// role's first turn after another role has already started the task.
+pub(crate) fn attempt_launch_identity(
+    connection: &Connection,
+    attempt_id: &str,
+    role: RoleKind,
+    revision: i64,
+) -> Result<Option<CapabilityIdentity>> {
+    let bound: Option<(String, String, i64)> = connection
+        .query_row(
+            "SELECT capability_id, capability_key, settings_revision FROM trip_attempt_profiles
+             WHERE attempt_id=?1 AND role=?2",
+            params![attempt_id, role.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    if let Some((id, key, checked_revision)) = bound {
+        if checked_revision != revision {
+            bail!("This role changed. Review the task's team settings and try again.")
+        }
+        let identity = crate::store::require_capability_record_contract_in(connection, &id, &key)
+            .map_err(|error| match error.downcast_ref::<rusqlite::Error>() {
+            Some(rusqlite::Error::QueryReturnedNoRows) | None => {
+                error.context(UnverifiedRoleProfile)
+            }
+            Some(_) => error,
+        })?;
+        return Ok(Some(serde_json::from_value(identity)?));
+    }
+    let probe: Option<(String, String)> = connection
+        .query_row(
+            "SELECT capability_key, capability_identity_json FROM trip_runtime_probes
+             WHERE attempt_id=?1 AND role=?2",
+            params![attempt_id, role.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((key, json)) = probe else {
+        return Ok(None);
+    };
+    let identity = serde_json::from_str(&json)?;
+    if crate::providers::capability_identity_key(&identity)? != key {
+        bail!("The saved team check changed. Check the team again.")
+    }
+    Ok(Some(identity))
 }
 
 pub(crate) fn require_attempt_profile_launch_with_bundles(
@@ -4981,7 +5035,7 @@ fn current_runtime_probe_plan(
     role: RoleKind,
     requested_revision: Option<i64>,
     fixture_root: &str,
-    frozen_policy: Option<&serde_json::Value>,
+    frozen: Option<&CapabilityIdentity>,
 ) -> Result<RuntimeProbePlan> {
     let (mut plan, target_cwd) = if let Some(task) = task_id {
         let revision = requested_revision.ok_or_else(|| {
@@ -5022,13 +5076,24 @@ fn current_runtime_probe_plan(
     } else {
         project_runtime_profile(connection, project_id, role)?
     };
+    let selected = frozen
+        .filter(|_| !runtime.compatibility_bundles.is_synthetic())
+        .map(|identity| {
+            crate::providers::inspect_pinned_role(
+                &runtime.compatibility_bundles,
+                plan.config.provider,
+                role,
+                identity,
+            )
+        })
+        .transpose()?;
     let (config, identity) = prepare_ordinary_runtime_identity(
         runtime,
         &plan,
         &target_cwd,
         fixture_root,
-        frozen_policy,
-        None,
+        frozen.map(|identity| &identity.security_policy),
+        selected.as_ref().map(|cli| cli.path_and_version()),
     )?;
     plan.capability_key = crate::providers::capability_identity_key(&identity)?;
     plan.capability_identity_json = serde_json::to_string(&identity)?;
@@ -5739,11 +5804,14 @@ fn authorize_runtime_admission(
                 return Err(anyhow!(reason));
             }
         };
-        let (nonce, identity): (String, String) = store.lock()?.query_row(
-            "SELECT nonce,capability_identity_json FROM trip_runtime_probes WHERE admission_id=?1 AND role=?2",
-            params![admission_id, role_text], |row| Ok((row.get(0)?, row.get(1)?)),
+        let (nonce, identity, expected): (String, String, String) = store.lock()?.query_row(
+            "SELECT nonce,capability_identity_json,capability_key FROM trip_runtime_probes WHERE admission_id=?1 AND role=?2",
+            params![admission_id, role_text], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         let identity: CapabilityIdentity = serde_json::from_str(&identity)?;
+        if crate::providers::capability_identity_key(&identity)? != expected {
+            bail!("The saved team check changed. Check the team again.")
+        }
         if QualificationContract::from_record(&identity.security_policy)
             .map_err(anyhow::Error::msg)?
             == QualificationContract::FunctionalV2
@@ -5768,65 +5836,51 @@ fn authorize_runtime_admission(
                 Err(error) => return Err(error.into()),
             }
         }
-        let mut ordinary_launch = crate::providers::prepare_role_launch_with_bundles(
-            config.provider,
-            role,
-            &config.model,
-            &config.effort,
-            &workspace,
-            "ordinary runtime capability preparation",
-            &runtime.role_socket,
-            "normalized-runtime-token",
-            "normalized-runtime-generation",
-            "normalized-runtime-session",
-            None,
-            &runtime.hooks,
-            &runtime.executable,
-            &runtime.compatibility_bundles,
-        )?;
-        crate::providers::retain_qualification_contract(
-            &mut ordinary_launch.config,
-            &identity.security_policy,
-        )?;
-        runtime.require_current_policy(&ordinary_launch.config)?;
-        let key = crate::providers::capability_key(&ordinary_launch.config)?;
-        let expected: String = store.lock()?.query_row(
-            "SELECT capability_key FROM trip_runtime_probes WHERE admission_id=?1 AND role=?2",
-            params![admission_id, role_text],
-            |row| row.get(0),
-        )?;
+        let selected = if runtime.compatibility_bundles.is_synthetic() {
+            None
+        } else {
+            Some(crate::providers::inspect_pinned_role(
+                &runtime.compatibility_bundles,
+                config.provider,
+                role,
+                &identity,
+            )?)
+        };
+        let prepared_key = |policy: Option<&crate::providers::RuntimeProbeCommandPolicy>| {
+            let mut launch = crate::providers::prepare_role_launch_with_policies(
+                config.provider,
+                role,
+                &config.model,
+                &config.effort,
+                &workspace,
+                "ordinary runtime capability preparation",
+                &runtime.role_socket,
+                "normalized-runtime-token",
+                "normalized-runtime-generation",
+                "normalized-runtime-session",
+                None,
+                &runtime.hooks,
+                &runtime.executable,
+                &[],
+                policy,
+                &runtime.compatibility_bundles,
+                selected.as_ref().map(|cli| cli.path_and_version()),
+            )?;
+            crate::providers::retain_qualification_contract(
+                &mut launch.config,
+                &identity.security_policy,
+            )?;
+            runtime.require_current_policy(&launch.config)?;
+            crate::providers::capability_key(&launch.config)
+        };
+        let key = prepared_key(None)?;
         if key != expected {
             bail!("ordinary runtime fixture policy changed after your authorization")
         }
-        let diagnostic_key =
-            if let Some(policy) = runtime_probe_launch_policy(store, &attempt, role, None)? {
-                let mut diagnostic_launch =
-                    crate::providers::prepare_runtime_probe_role_launch_with_bundles(
-                        config.provider,
-                        role,
-                        &config.model,
-                        &config.effort,
-                        &workspace,
-                        "ordinary runtime capability preparation",
-                        &runtime.role_socket,
-                        "normalized-runtime-token",
-                        "normalized-runtime-generation",
-                        "normalized-runtime-session",
-                        None,
-                        &runtime.hooks,
-                        &runtime.executable,
-                        &policy,
-                        &runtime.compatibility_bundles,
-                    )?;
-                crate::providers::retain_qualification_contract(
-                    &mut diagnostic_launch.config,
-                    &identity.security_policy,
-                )?;
-                runtime.require_current_policy(&diagnostic_launch.config)?;
-                Some(crate::providers::capability_key(&diagnostic_launch.config)?)
-            } else {
-                None
-            };
+        let diagnostic_key = runtime_probe_launch_policy(store, &attempt, role, None)?
+            .as_ref()
+            .map(|policy| prepared_key(Some(policy)))
+            .transpose()?;
         workspace_publications.push((
             attempt.clone(),
             workspace.clone(),
@@ -6017,6 +6071,11 @@ fn validate_current_runtime_admission_scope(
             }
         }
         let frozen_identity: CapabilityIdentity = serde_json::from_str(&identity)?;
+        if crate::providers::capability_identity_key(&frozen_identity)? != capability {
+            return Ok(RuntimeScopeValidation::Drift(
+                "The saved team check changed. Check the team again.".into(),
+            ));
+        }
         let plan = current_runtime_probe_plan(
             connection,
             runtime,
@@ -6025,7 +6084,7 @@ fn validate_current_runtime_admission_scope(
             role.parse().map_err(|error: String| anyhow!(error))?,
             revision,
             &fixture_root,
-            Some(&frozen_identity.security_policy),
+            Some(&frozen_identity),
         )?;
         for (name, unchanged) in [
             ("profile", plan.profile_hash == profile),
@@ -15543,7 +15602,7 @@ fn validate_canonical_migration(
 }
 
 // Only the legacy file installer produces a standalone runner configuration.
-// Its preview and approved output must include the same 0.15 report format.
+// Its preview and approved output must include the same report format.
 fn standalone_configuration(proposal: &SetupProposal) -> Result<serde_json::Value> {
     let mut config = project_configuration(proposal)?;
     if config.get("reports").is_none() {
@@ -19196,6 +19255,25 @@ mod read_only_profile_boundary_tests {
             .unwrap();
         assert_eq!(requests, 0);
         assert_eq!(bound_revision(&store), (1, None));
+    }
+
+    #[test]
+    fn attempt_installation_uses_the_bound_revision_and_requires_its_proof() -> Result<()> {
+        let (store, _root) = fixture();
+        let connection = store.lock()?;
+        let bound =
+            |revision| attempt_launch_identity(&connection, "a", RoleKind::CodeReviewer, revision);
+        let reviewer = bound(1)?.context("missing bound reviewer")?;
+        assert_eq!(reviewer.effort, "high");
+        assert!(bound(2).is_err());
+        connection.execute(
+            "UPDATE sessions SET capability_identity_json=(
+                SELECT capability_identity_json FROM sessions WHERE id='proof-session-2'
+             ) WHERE id='proof-session-1'",
+            [],
+        )?;
+        assert!(bound(1).is_err());
+        Ok(())
     }
 
     #[test]

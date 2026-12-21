@@ -6,35 +6,6 @@ use sha2::Digest;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
-fn conversation_toml(value: &serde_json::Value) -> Result<String> {
-    Ok(match value {
-        serde_json::Value::String(text) => providers::toml_string(text)?,
-        serde_json::Value::Bool(value) => value.to_string(),
-        serde_json::Value::Number(value) => value.to_string(),
-        serde_json::Value::Array(values) => format!(
-            "[{}]",
-            values
-                .iter()
-                .map(conversation_toml)
-                .collect::<Result<Vec<_>>>()?
-                .join(",")
-        ),
-        serde_json::Value::Object(values) => format!(
-            "{{{}}}",
-            values
-                .iter()
-                .map(|(key, value)| Ok(format!(
-                    "{}={}",
-                    providers::toml_string(key)?,
-                    conversation_toml(value)?
-                )))
-                .collect::<Result<Vec<_>>>()?
-                .join(",")
-        ),
-        serde_json::Value::Null => bail!("Trusted conversation configuration cannot contain null"),
-    })
-}
-
 fn conversation_guidance(
     root: &Path,
     base_revision: &str,
@@ -291,7 +262,7 @@ impl Application {
                     return Ok(receipt);
                 }
                 let profile = self.store.conversation_profile(&profile_revision_id)?;
-                let prepared = self.prepare_conversation(profile, provisional)?;
+                let prepared = self.prepare_conversation(profile, provisional, None)?;
                 self.store.conversation_prepare_admission(
                     &operation_id,
                     &request,
@@ -307,7 +278,7 @@ impl Application {
                     return Ok(receipt);
                 }
                 let (identity, _) = self.store.conversation_admission(&admission_id)?;
-                let current = self.prepare_conversation(identity.profile.clone(), provisional)?;
+                let current = self.prepare_conversation(identity.profile.clone(), provisional, Some(&identity))?;
                 let hash = json_hash(&serde_json::to_value(&current.identity)?)?;
                 self.store.conversation_activate(
                     &operation_id,
@@ -482,7 +453,7 @@ impl Application {
                 self.supervisor.require_conversation_reader_settled(&conversation_id)?;
                 self.require_conversation_execution()?;
                 let identity = self.store.conversation_identity(&conversation_id)?;
-                let prepared = self.prepare_conversation(identity.profile.clone(), provisional)?;
+                let prepared = self.prepare_conversation(identity.profile.clone(), provisional, Some(&identity))?;
                 if json_hash(&serde_json::to_value(&identity)?)?
                     != json_hash(&serde_json::to_value(&prepared.identity)?)?
                 {
@@ -550,13 +521,30 @@ impl Application {
         &self,
         profile: crate::providers::codex_app_server::ConversationProfileRevision,
         provisional: bool,
+        pinned: Option<&crate::providers::codex_app_server::ConversationNativeIdentity>,
     ) -> Result<crate::providers::codex_app_server::PreparedConversation> {
         use crate::providers::codex_app_server as adapter;
         if self.synthetic_dispatch_for_tests || self.store.compatibility_bundles.is_synthetic() {
             bail!("Synthetic contexts cannot prepare native conversation execution")
         }
-        let installation = providers::inspect_installation(crate::domain::Provider::Codex)?;
         let bundles = &self.store.compatibility_bundles;
+        let installation = if let Some(identity) = pinned.filter(|_| !provisional) {
+            providers::inspect_pinned_installation(
+                bundles,
+                crate::domain::Provider::Codex,
+                &identity.executable_version,
+                &identity.executable,
+                "conversation",
+            )?
+        } else {
+            let cli = providers::inspect_installation(crate::domain::Provider::Codex)?;
+            if !provisional {
+                if let Some(catalog) = bundles.catalog() {
+                    catalog.inspect_feature(&cli, "conversation")?;
+                }
+            }
+            cli
+        };
         let template = bundles.profile_version(installation.provider, &installation.executable_version, "conversation")
             .context("This version of Codex is no longer available for Conversations. Check for compatibility updates.")?;
         providers::check_artifact(bundles, &installation, "conversation")?;
@@ -662,20 +650,7 @@ impl Application {
             instance_id: self.paths.root_key(),
             restore_epoch: epoch,
         };
-        let mut arguments = vec![
-            "app-server".into(),
-            "--listen".into(),
-            "stdio://".into(),
-            "--strict-config".into(),
-        ];
-        // Only app-owned keys reach CLI or thread config. JSON objects are
-        // converted to TOML values here, never supplied by an HTTP caller.
-        for (key, value) in &config {
-            arguments.extend([
-                "--config".into(),
-                format!("{key}={}", conversation_toml(value)?),
-            ]);
-        }
+        let arguments = adapter::server_arguments(&config)?;
         Ok(adapter::PreparedConversation {
             identity,
             arguments,
@@ -698,7 +673,8 @@ impl Application {
         }
         self.require_conversation_execution()?;
         let (identity, _) = self.store.conversation_admission(admission)?;
-        let prepared = self.prepare_conversation(identity.profile.clone(), provisional)?;
+        let prepared =
+            self.prepare_conversation(identity.profile.clone(), provisional, Some(&identity))?;
         if json_hash(&serde_json::to_value(&identity)?)?
             != json_hash(&serde_json::to_value(&prepared.identity)?)?
         {
@@ -750,7 +726,8 @@ impl Application {
         }
         self.require_conversation_execution()?;
         let identity = self.store.conversation_identity(id)?;
-        let current = self.prepare_conversation(identity.profile.clone(), provisional)?;
+        let current =
+            self.prepare_conversation(identity.profile.clone(), provisional, Some(&identity))?;
         if json_hash(&serde_json::to_value(&identity)?)?
             != json_hash(&serde_json::to_value(&current.identity)?)?
         {

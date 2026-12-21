@@ -6219,6 +6219,20 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
     })];
     let mut capabilities = json_rows_no_param(&connection, "SELECT json_object('id',id,'rowid',rowid,'provider',provider,'version',executable_version,'role',role,'mode',mode,'config_hash',config_hash,'hook_hash',hook_hash,'status',status,'proof',json(proof_json),'gaps',json(gaps_json),'checked_at',checked_at) FROM capabilities ORDER BY provider,role")?;
     for capability in &mut capabilities {
+        if capability["mode"] == "single_agent_writer" {
+            if let Ok(native) = serde_json::from_value::<crate::providers::SingleAgentNativeIdentity>(
+                capability["proof"]["native_identity"].clone(),
+            ) {
+                capability["writer_installation_key"] = crate::store::writer_installation_key(
+                    native.provider,
+                    &native.executable_version,
+                    &native.executable,
+                    &native.policy_binding_hash,
+                )
+                .into();
+            }
+            continue;
+        }
         let Some(provider) = capability
             .get("provider")
             .and_then(serde_json::Value::as_str)

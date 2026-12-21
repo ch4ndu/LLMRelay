@@ -33,11 +33,16 @@ versions**, select Codex, Claude Code or AGY, enter the proposed version
 and click **Compare**. The preview lists affected projects. It never
 installs a CLI or requests a model turn.
 
-After updating a provider, choose **Check for compatibility updates**, then
-**Check again** beside that provider. AGY reports sign-in and Gemini quota separately
-when supported. Open the affected draft in **Task settings** and choose
-**Prepare and queue** to review any missing checks. A new structured Codex
-Manager needs exact CLI 0.178.0 and a [rechecked team](TASKDECK_MANAGER.md).
+After updating, choose **Check again** beside that provider. AgentPane
+checks eligible new versions on this Mac by default. If the feature you
+need is unavailable, choose **Check for compatibility updates** and check
+the provider again. AGY reports sign-in and Gemini quota separately when
+supported. For Codex Conversations, choose **Check Codex locally** and
+review **Profile setup**. Writing and conversations use different permissions.
+
+Open the affected draft in **Task settings** and choose **Prepare and queue**
+to review missing checks. A new interactive Codex Manager needs the
+0.178.0 profile and a [rechecked team](TASKDECK_MANAGER.md).
 
 Repeating login or folder trust cannot add support for a new CLI version.
 If Codex reports an incomplete installation, install the complete matching
@@ -58,15 +63,17 @@ See [local inspection](PROJECT_SETUP.md#providers-local-inspection) for coverage
 | Work is waiting after restart | Open the task and use **Resume after restart** or the recovery action offered. |
 | An agent appears finished but the task is still active | Read the task's reason. Terminal text alone does not confirm completion. Use an explicit stop or recovery control only when appropriate to the displayed state. |
 
-Keep AgentPane running and the task selected during preparation. For a provider
-prompt, choose **Open session**, then **Open terminal in Watch**. If several
-sessions are waiting, use **More → Sessions** to match the project, role and
-folder. Choose **Take keyboard** only for the matching live session. If AGY
+Keep AgentPane open. Approved checks for a saved task can continue while
+you use other screens. For a provider prompt, choose **Open terminal** in
+the preparation banner. **Watch activity** opens read-only output. If the
+banner offers **Open session**, check the matching project, role and folder
+there. You can also find the session under **More → Sessions**.
+Choose **Take keyboard** only for the matching live session. If AGY
 needs its role tools, enter `/mcp`, wait for them to appear and press Escape
 to close the panel. Choose **Return control** to release the keyboard. Use
 **Check AGY session status** if the session still looks stuck.
 
-Choose **Return to task** in the preparation banner to continue. No cmux
+Choose **Return to task** in the preparation banner for decisions. No cmux
 pairing is needed. **Stop preparing** prevents the next step and leaves the
 draft and any current session in place.
 
@@ -437,7 +444,25 @@ agentpane resume-work \
   --data-dir "$PWD/.local/my-agentpane" --eligible
 ```
 
-Every selected-session response lists that session’s durable `resumed`, `queued_capacity`, `blocked`, or `failed` result and reason; the restoration list separately retains skipped candidates and their reasons. Submitting a request is not reported as a successful resume. Resume always uses the recorded provider’s exact native session, worktree, generation, candidate/review authorization, configuration, credentials, budgets, and normal capacity locks. A Claude executable changed by an external upgrade or another user-managed session legitimately fails the frozen executable check; AgentPane does not pin, downgrade, or copy the old binary, so recovery requires a fresh accounted handoff. Paused, Needs input, Awaiting review, completed, cancelled, archived, isolated-validation, stale/replaced, missing-history, incompatible-policy, or process-uncertain sessions remain stopped. There is no fresh-session fallback labeled as restoration. Auto mode retries only a capacity wait; a real preflight or proven non-delivery failure remains visible for human recovery instead of spending another provider turn automatically.
+Each selected session reports `resumed`, `queued_capacity`, `blocked` or
+`failed` with a reason. The restoration list also explains skipped sessions.
+Resume requires the recorded provider session, worktree, generation,
+candidate and review authorization, configuration, credentials, budgets
+and normal capacity locks.
+
+After a CLI update, new inspections use the current installation on the
+service’s search path. Where a session has a saved package identity, AgentPane
+checks that exact installation before resuming. Changing a shortcut to a
+newer version can leave the previous package usable. Removing or replacing
+its files, including a required helper, can block resume. Check the provider
+and review the available recovery actions on the task. AgentPane never
+copies, downgrades or silently substitutes a CLI.
+
+Paused, Needs input, Awaiting review, completed, cancelled, archived,
+isolated-validation, stale or replaced sessions stay stopped. Missing
+history, incompatible policy or uncertain process ownership also block
+restoration. Automatic resume retries only a capacity wait. A failed
+preflight or confirmed nondelivery requires a separate recovery decision.
 
 A host-restart resume includes a fixed notice identifying the host interruption
 and telling the agent to verify any in-flight command before repeating it. The
@@ -1048,10 +1073,12 @@ installed version. **Verification history** shows results tied to projects
 and tasks. A supported version still needs current evidence for the exact
 agent and access requested. Existing sessions retain their recorded binding.
 
-The app accepts [signed compatibility updates](PROVIDER_COMPATIBILITY.md)
-for the supported update channels. An update cannot add a missing adapter
-or replace a project check. If the installation is unsupported after a
-refresh, use a listed version or wait for an app update.
+With **Check new CLI versions on this Mac** enabled, the service repeats
+free checks for recent installations at startup. **Check again** inspects
+the current installation. If the feature still fails after a
+[signed compatibility update](PROVIDER_COMPATIBILITY.md), use a listed
+version or update the app and service. Neither a local check nor a signed
+update can introduce new launch behavior or replace a project check.
 
 ## Local client protocol compatibility
 

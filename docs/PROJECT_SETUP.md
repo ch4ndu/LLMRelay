@@ -39,8 +39,10 @@ Sign in through each provider’s CLI. Use [Providers](#providers-local-inspecti
 to check compatibility. **Add to To do** starts preparation for a new task.
 For an existing project draft, open **Task settings → Prepare and queue**.
 AgentPane reuses matching results and asks before paid checks. One start or
-follow-up can make several paid requests. Keep the app open with the task
-selected during preparation.
+follow-up can make several paid requests. Keep the app open. Approved checks
+for a saved task can continue while you browse or write another draft.
+Finish or stop the current checks before preparing another task. When
+preparing a Single agent profile from an open editor, keep that draft open.
 
 To let one task run unattended, choose **Separate workspace**, then turn on
 **Full access for this task** and choose **Save and review access…**. On a
@@ -56,9 +58,10 @@ decision.
 
 - Choose **Review permission** for a pending Single agent test request. If
   it has changed, find the current request in **More → Sessions → Approvals**.
-- Choose **Open session** for a provider prompt. In a live terminal, choose
-  **Take keyboard** to answer and **Return control** when finished. Choose
-  **Return to task** in the preparation banner to continue.
+- In the preparation banner, choose **Open terminal** to answer a provider
+  prompt. Choose **Take keyboard**, then **Return control** when finished.
+  **Watch activity** shows read-only output. **Open session** shows session
+  details. Choose **Return to task** to review remaining choices.
 - Confirm queueing once the checks pass. A numbered position on the board
   means the task is queued. Turn on **Automatic start** when eligible tasks
   may run and use quota. See [running one task](WORKFLOWS.md#create-and-run-tasks)
@@ -97,7 +100,8 @@ still belong to the provider. Check the folder shown before agreeing.
 Choose a team on the task. AgentPane uses its built-in TRIP workflow and
 leaves project-local skills, Git settings and CLI preferences alone.
 
-1. Review the six agents, project folder and cost in **Check this team**.
+1. Review the six agents, CLI versions, folder and cost in **Check this team**.
+   This permits up to six starts and five follow-ups for this team.
    The Manager can read selected files. The Implementer can edit a separate
    test folder. AgentPane starts and follows up with the agents automatically
    within that approval. The Final Verifier always starts fresh.
@@ -106,13 +110,15 @@ leaves project-local skills, Git settings and CLI preferences alone.
    secrets. Choose **Use these checks**. The Manager chooses applicable checks
    for each plan. Approve those commands individually or include them in
    this task’s full access confirmation.
-3. Confirm the proposed project defaults and commands. AgentPane stores the
-   team in the app after all six checks pass and the sessions stop. It reads
-   existing AGENTS.md instructions without changing them.
-4. Review the separate request to check access for real tasks. AgentPane runs
-   missing checks and records only matching results. A change to the team,
-   CLI, folder or saved task can stop preparation. Review the changed
-   selection before continuing. Never retry an uncertain request blindly.
+3. Confirm the proposed project defaults and commands. When saving a team
+   for a **Separate workspace** task, you may see **Also check task access
+   automatically**. Leave it off to review that request separately. Turning
+   it on allows one additional batch of up to six tests and five follow-ups
+   for this task and the displayed team and versions. These can use credits.
+4. AgentPane runs the approved missing checks and saves matching results.
+   Changes to the team, CLI, folder or task can require another review.
+   You still confirm queueing and any full access request. Trust prompts
+   and access to the original folder require separate decisions.
 
 ### Choose an exact model
 
@@ -124,8 +130,8 @@ preset leaves earlier tasks alone.
 
 For an interactive Codex Manager, choose **Separate workspace** and
 recheck the team. AgentPane includes the 0.178.0 Manager profile.
-For 0.179.0, update the app and service, then check **Providers** for a
-signed compatibility update covering your exact build and role.
+For 0.179.0, update the app and service, then choose **Check again** in
+**Providers** to check your exact build and role.
 Earlier structured Managers show activity only.
 Selecting a provider or seeing a model in the list does not qualify it for
 that role. See [typing in Watch](TASKDECK_MANAGER.md) and the
@@ -161,16 +167,17 @@ resumed CLI may prompt again.
 
 ### Standalone skills and earlier team configurations
 
-AgentPane includes TRIP Explorer 0.15.3. It needs no separate installation.
+AgentPane includes TRIP Explorer 0.16.0. It needs no separate installation.
 If you also run the standalone skill from a terminal, its global location is
 `~/.codex/skills/trip-explorer-workflow`. The global runner may still read
 project preferences in `.agents/trip-explorer/config.json`. That file alone
 does not indicate a local installation.
 
 Managed Claude processes set `DISABLE_AUTOUPDATER=1` and `DISABLE_UPDATES=1`
-during discovery and ordinary use. These settings suppress background and
-manual updates for the managed process only. Your normal CLI settings stay
-unchanged. See Claude Code’s [update settings](https://code.claude.com/docs/en/setup#disable-auto-updates).
+during discovery and ordinary use. Managed AGY processes set
+`AGY_CLI_DISABLE_AUTO_UPDATE=true`. These settings apply only to processes
+AgentPane starts. Your normal CLI settings stay unchanged.
+See Claude Code’s [update settings](https://code.claude.com/docs/en/setup#disable-auto-updates).
 For Claude 2.1.325, historical writer verification also requires independent
 review of the exact hooks, runner, trust settings and authenticated delivery.
 Folder trust alone is insufficient.
@@ -225,14 +232,21 @@ Open **Providers → Overview** and choose **Check all locally** or **Check
 again** beside one provider. Review the installed version and sign-in
 separately. **Compare CLI versions** checks a proposed version against
 the service’s current support list for TRIP and Single agent. Select the
-CLI, enter a version and choose **Compare**. Neither inspection starts a
-model session, installs a CLI or grants project access.
+CLI, enter a version and choose **Compare**. Neither inspection uses model
+credits, installs a CLI or grants project access.
 
-If your CLI just updated, open **Providers** and choose **Check for compatibility
-updates**. This free check reads a signed file from GitHub. To work offline,
+**Check new CLI versions on this Mac** is on by default. When AgentPane
+inspects the installed CLI in Providers or previews a task’s agents, it can
+test a newer version against the behavior the app already supports. This
+uses no model credits. The service repeats free checks for recent installations
+after a restart. Turn the option off to use only bundled and signed support.
+
+If a feature is still unavailable, choose **Check for compatibility updates**.
+This separate free check reads a signed file from GitHub. To work offline,
 download [compatibility.signed.json](https://github.com/ch4ndu/LLMRelay-Compatibility/releases/latest/download/compatibility.signed.json)
 and choose **Import signed update…**. Each service keeps its own copy.
-Offline copies can miss withdrawals. Automatic checks are optional.
+Offline copies can miss withdrawals. **Check GitHub for signed updates daily**
+is optional and independent of the local checks.
 
 Check the installed version again. If your feature is available, verify the
 changed configuration in the project before starting a new session. If it
@@ -242,17 +256,22 @@ You can keep using other providers. No update starts a paid check.
 For a paid check, return to the task. The service evaluates the exact agent,
 folder and permissions requested there.
 
-Local inspection shows TRIP version compatibility separately from Single
-agent writing. A supported TRIP version still needs project verification
-for each selected role. AgentPane checks Claude sign-in as the user running
-the service for the 2.1.346, 2.1.347 and 2.1.351 profiles. This includes
-2.1.352 with a matching diagnostics update. It keeps only the sign-in
-outcome from this check. If the check fails, run `claude auth status` in
-Terminal and sign in through Claude Code if needed.
+Local inspection shows TRIP, Single agent writing and Codex Conversations
+separately. In **Conversations**, choose **Check Codex locally**. When the
+version is compatible, use **Profile setup** to prepare, test and activate
+a read-only profile. A writer check cannot activate conversations.
 
-For Google Antigravity, choose **Check again** beside AGY. On macOS, AgentPane
-can check the CLI sign-in for AGY 1.5.20, 1.5.25, 1.5.30, 1.5.31, 1.5.32 and
-1.6.0. It asks the CLI to list sessions for an empty folder. If sign-in is
+A supported TRIP version still needs project verification for each selected
+role. AgentPane checks Claude sign-in under the service’s Mac account for
+the 2.1.346, 2.1.347 and 2.1.351 profiles, including newer versions that
+match the 2.1.351 diagnostics profile. It keeps only the sign-in outcome.
+If the check fails, run `claude auth status` in Terminal and sign in through
+Claude Code if needed.
+
+For Google Antigravity, choose **Check again** beside AGY. AgentPane checks
+CLI sign-in for AGY 1.5.20, 1.5.25, 1.5.30, 1.5.31, 1.5.32 and 1.6.0.
+This also covers newer builds that match the 1.6.0 diagnostics profile.
+It asks the CLI to list sessions for an empty folder. If sign-in is
 required, open `agy` in a terminal under the same Mac account, sign in there
 and check again. An inconclusive check leaves the sign-in state unknown.
 When the installed version has no supported sign-in check, the app can
@@ -383,7 +402,7 @@ defaults before saving them.
 ### Version-specific writer checks
 
 The following records describe tested profiles. Check the installed version
-in **Providers** for current support, including signed compatibility updates.
+in **Providers** for current support, including local checks and signed updates.
 
 The Single agent writer contracts are qualified for Codex CLI 0.162.1 and
 Claude Code 2.1.289. Claude Code [2.1.325](provider-qualification-20261011.md#claude-21325-single-agent-writer)
@@ -401,8 +420,8 @@ checks version compatibility before requesting Main checkout verification.
 The first signed [Claude Code 2.1.352 update](provider-qualification-20261011.md#claude-21352-single-agent-writer)
 covers sign-in and Single agent writing on the reviewed Apple Silicon Mac
 build. Use `claude-opus-5-5` at high effort in a separate workspace.
-Each TRIP role needs a signed entry for this build and a matching project
-check. The update grants no access to the original folder.
+Each TRIP role needs its own compatible profile and matching project check.
+The update grants no access to the original folder.
 
 For Claude Code 2.1.347 or 2.1.351 on macOS, select `claude-opus-5-5` at
 `high` effort in a separate workspace. AgentPane checks the selected model
@@ -421,8 +440,8 @@ For structured Codex, sign in through the normal CLI. Use **gpt-6.3-astra**
 at **high** effort in a separate workspace on macOS. Check **Providers →
 Overview** first. AgentPane includes [0.177.4](provider-qualification-20261011.md#codex-01774-supervised-trip)
 and [0.178.0](provider-qualification-20261011.md#codex-01780-supervised-trip).
-For 0.179.0, the [signed update](PROVIDER_COMPATIBILITY.md) must match the
-CLI and both helpers from the complete package for writing or TRIP.
+For 0.179.0, [local checks or a signed update](PROVIDER_COMPATIBILITY.md)
+must cover the CLI and both helpers from the complete package for writing or TRIP.
 
 For TRIP, the app handles discovery, access checks and follow-up reports
 within your approvals. The Final Verifier starts fresh. The structured
@@ -618,9 +637,9 @@ Final Verifier always needs a new invocation.
 
 ### After a provider CLI upgrade on macOS
 
-1. In **Providers → Overview**, check for compatibility updates. Choose
-   **Check again** beside the provider and verify CLI sign-in. Choose a
-   listed version if the installed version does not support your workflow.
+1. In **Providers → Overview**, choose **Check again** beside the provider
+   and verify CLI sign-in. If a feature stays unavailable, check for signed
+   updates and inspect the provider again, or use a listed version.
 2. Review the affected task’s agent or team. Choose **Prepare and queue**
    on the draft and review the cost of any missing checks. A previous
    project result cannot grant new task-specific or original-folder access.
@@ -628,7 +647,11 @@ Final Verifier always needs a new invocation.
    new test separately. Only the latest matching result can activate the
    replacement. The previous activation stays in place until then.
 
-Existing conversations keep their original identity. Review **More → Sessions**
+Keep the previous installation and its helpers in place for active work.
+When a task or conversation records an exact installation, AgentPane can
+reuse it on resume even if the default CLI now points elsewhere. Missing,
+changed or withdrawn files can prevent an exact resume. AgentPane never
+downloads or copies an older CLI. Review **More → Sessions**
 or open a task’s **Decisions** for an exact resume, a fresh session or an eligible replacement
 at a safe boundary. The service can reject a changed identity. A failed
 runtime probe needs a new verification. Finish existing Single agent runs

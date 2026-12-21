@@ -242,6 +242,15 @@ private struct SessionScope {
 }
 
 @MainActor
+extension DesktopModel {
+    func preparationWatch(_ row: J, projectID: String) -> WatchBinding? {
+        let agent = SessionScope(self).agent(row)
+        guard agent.project.id == projectID, agent.live else { return nil }
+        return WatchBinding(identity: identity, directory: managedDataDirectory, session: row)
+    }
+}
+
+@MainActor
 struct SessionsView: View {
     @ObservedObject var model: DesktopModel
 
@@ -322,6 +331,19 @@ private struct SessionBrowser: View {
         }
     }
 
+    private func openRequestedWatch() {
+        guard let requested = scope.model.requestedWatch, scope.current, scope.target.isNull,
+              requested.sessionID == scope.sessionID else { return }
+        scope.model.requestedWatch = nil
+        let session = scope.state.row("active_sessions", requested.sessionID)
+        guard scope.model.preparationWatch(session, projectID: scope.projectID) == requested else {
+            scope.model.showError("The session changed. Review its current status before opening the terminal.")
+            return
+        }
+        inbox = false
+        showWatch = true
+    }
+
     var body: some View {
         let selected = agents.first { $0.id == scope.sessionID }
         let focused = scope.target["kind"] == "permission_request"
@@ -379,6 +401,8 @@ private struct SessionBrowser: View {
             }
         }
         .padding(14)
+        .onAppear(perform: openRequestedWatch)
+        .onChange(of: scope.model.requestedWatch) { _ in openRequestedWatch() }
         .onChange(of: scope.target) { target in
             if target["kind"] == "session" { inbox = false }
         }
@@ -746,6 +770,9 @@ private struct WatchPane: View {
         if !terminal.run.interactive { return "Live activity · View only" }
         if !agent.session["input_control"].isNull { return "Watching · Keyboard in use" }
         if agent.session["provider"] == "agy" { return "For folder trust or /mcp, take the keyboard." }
+        if agent.session["provider"] == "claude", agent.session["readiness"] == "unknown" {
+            return "For folder trust, choose Take keyboard. After answering, choose Return control."
+        }
         return terminal.run.manager ? "Click the terminal to type" : "Watching · Terminal"
     }
 }

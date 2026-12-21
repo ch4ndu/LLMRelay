@@ -3,13 +3,15 @@ import Foundation
 
 private let conversationModel = "gpt-6.1-sol"
 private let conversationEffort = "medium"
+private let defaultConversationInstructions = "Answer questions about this project. Read files as needed and leave them unchanged."
 
 enum ConversationSupport {
     enum Check { case unchecked, supported, unavailable, unknown }
     static let selection: J = ["provider": "codex", "model": .string(conversationModel),
                                "effort": .string(conversationEffort)]
 
-    static func status(provider: String, version: String, versions: [String]?, reason: String = "") -> String {
+    static func status(provider: String, version: String, versions: [String]?, reason: String = "",
+                       locallyChecked: Bool = false) -> String {
         guard provider == "codex" else { return "Unavailable · Read-only conversations require Codex." }
         guard !version.isEmpty else { return "Version unknown. Check the Codex installation and try again." }
         if !reason.isEmpty { return "Unavailable · " + reason }
@@ -17,12 +19,14 @@ enum ConversationSupport {
             return "Conversation support unknown. Reload compatibility status in Providers or update AgentPane."
         }
         guard versions.contains(version) else {
-            return "This version isn’t reviewed for conversations. Check for compatibility updates in Providers."
+            return "This version isn’t listed for conversations. Check the installed version in Providers."
         }
-        return "Reviewed for \(conversationModel) at \(conversationEffort) effort."
+        let source = locallyChecked ? "Checked on this Mac" : "Supported version"
+        return "\(source) · \(conversationModel) at \(conversationEffort) effort · Read-only profile required"
     }
 
     @MainActor static func issue(_ model: DesktopModel) async throws -> String? {
+        let (installation, _) = try await inspectSelection(selection, model: model)
         let status: J
         do {
             status = try await model.compatibility(CompatibilityUpdates.statusRequest)
@@ -30,7 +34,6 @@ enum ConversationSupport {
             // Older services decide eligibility during their own preflight.
             return nil
         }
-        let (installation, _) = try await inspectSelection(selection, model: model)
         let version = installation["executable_version"].text
         let reason = installation["conversation_unavailable_reason"].text
         let versions = status["conversation_versions"].items.map(\.text)
@@ -160,7 +163,7 @@ private struct ConversationProject: View {
     @State private var filter = ""
     @State private var admissionID = ""
     @State private var drafts: [String: String] = [:]
-    @State private var instructions = ""
+    @State private var instructions = defaultConversationInstructions
     @State private var configID = ""
     @State private var saved: SavedMutation?
     @State private var receipt: J = .null
@@ -209,7 +212,7 @@ private struct ConversationProject: View {
             }
             if !failure.isEmpty { Text(verbatim: failure).foregroundColor(.red) }
             if checkingVersion { ProgressView("Checking Codex compatibility…").controlSize(.small) }
-            if destination == .start || destination == .setup {
+            if destination == .setup || (destination == .start && currentAdmissions.isEmpty) {
                 ConversationInspection(model: model, support: $codexSupport)
             }
             if !model.target.isNull {
@@ -227,7 +230,7 @@ private struct ConversationProject: View {
         }
         .padding(12)
         .disabled(checkingVersion)
-        .protectEdits(model, name: "conversation", when: !instructions.isEmpty || !drafts.isEmpty)
+        .protectEdits(model, name: "conversation", when: instructions != defaultConversationInstructions || !drafts.isEmpty)
         .task(id: key) { await load(key) }
         .onChange(of: model.pending?.id) { _ in rememberRequest() }
         .onAppear { rememberRequest() }
@@ -235,7 +238,7 @@ private struct ConversationProject: View {
     }
 
     private func label(_ item: J) -> String {
-        let name = item["is_probe"].flag ? "Probe" : "Conversation"
+        let name = item["is_probe"].flag ? "Profile test" : "Conversation"
         return "\(name) · \(item["state"].readable)\n\(item["created_at"].localTime) · \(item.id.prefix(8))"
     }
 
@@ -354,7 +357,8 @@ private struct ConversationProject: View {
         guard !model.busy else { return }
         failure = ""
         do {
-            if catalog.key.isNull {
+            let firstLoad = catalog.key.isNull
+            if firstLoad {
                 _ = try await model.conversationRead(["action": "workspace_identity"], project: project)
             }
             var result = ConversationCatalog()
@@ -405,6 +409,10 @@ private struct ConversationProject: View {
             result.key = origin
             catalog = result
             if !currentAdmissions.contains(where: { $0.id == admissionID }) { admissionID = "" }
+            if firstLoad, !model.conversationHeld, drafts[""] == nil, currentAdmissions.count == 1,
+               !catalog.more.contains("profiles"), !catalog.more.contains("admissions") {
+                admissionID = currentAdmissions[0].id
+            }
         } catch is CancellationError {
         } catch {
             guard origin == key, !Task.isCancelled else { return }
@@ -421,7 +429,7 @@ private struct ConversationProject: View {
         if ["start", "submit", "steer"].contains(action["action"].text), drafts[id] == nil {
             drafts[id] = action["input"].text
             if action["action"] == "start", admissionID.isEmpty { admissionID = action["admission_id"].text }
-        } else if action["action"] == "create_profile", instructions.isEmpty, configID.isEmpty {
+        } else if action["action"] == "create_profile", instructions == defaultConversationInstructions, configID.isEmpty {
             instructions = action["input"]["instructions"].text
             configID = action["input"]["execution_config_revision_id"].text
         }
@@ -515,26 +523,25 @@ private struct ConversationProject: View {
         let id = action["conversation_id"].text
         if let text = drafts[id], text.utf8.elementsEqual(action["input"].text.utf8) { drafts[id] = nil }
         if action["action"] == "create_profile", configID == action["input"]["execution_config_revision_id"].text,
-           instructions.utf8.elementsEqual(action["input"]["instructions"].text.utf8) { instructions = "" }
+           instructions.utf8.elementsEqual(action["input"]["instructions"].text.utf8) { instructions = defaultConversationInstructions }
     }
 
     private func submit(_ operation: J, _ title: String, _ detail: String) {
         guard !checkingVersion else { return }
-        let action = operation["action"] == "with_knowledge" ? operation["operation"] : operation
-        guard ["start", "probe", "resume"].contains(action["action"].text) else {
+        // Testing, starting and resuming use the installation saved at preparation.
+        // The service rechecks those exact files even if the CLI shortcut moved.
+        guard operation["action"] == "prepare" else {
             review(operation, title, detail)
             return
         }
         let origin = key, screen = destination
-        let draftAtReview = drafts[""]
         checkingVersion = true
         Task {
             defer { checkingVersion = false }
             do {
                 let issue = try await ConversationSupport.issue(model)
                 guard model.page == .conversations, project == model.projectID else { return }
-                guard origin == key, screen == destination,
-                      action["action"] != "start" || draftAtReview == drafts[""] else {
+                guard origin == key, screen == destination else {
                     model.showError(DesktopError.stale.localizedDescription)
                     return
                 }
@@ -588,22 +595,47 @@ private struct ConversationProject: View {
     }
 
     @ViewBuilder private var starter: some View {
-        Text("Conversations need their own read-only profile, even if you already have a writer.")
-        if codexSupport == .unchecked {
-            Text("Choose Check Codex locally above to see if this version can start conversations. The check is free.")
+        let saved = catalog.profiles.contains { $0.qualified && $0["execution_config_revision_id"].text == configurations.first?.id }
+        if saved {
+            Text("Review the saved read-only profile and its test before activating it.")
+            Button("Review profile") { open(.setup) }.desktopAction(.primary)
+        } else if codexSupport == .unchecked {
+            Text("Checking whether this Codex installation can prepare a read-only profile…")
         } else if codexSupport == .unavailable {
-            Text("This Codex installation can’t start conversations. Review support in Providers before setting up a profile.")
+            Text("Check Codex support for conversations in Providers. Task access is separate.")
             Button("Check provider support") { model.openProviders(.overview) }.desktopAction(.navigation)
         } else if configurations.isEmpty {
-            Text("This project has no agent settings yet. Preparing a Single agent task saves them for this project.")
-            Button("New task") { model.newTicket() }.desktopAction(.primary)
+            initialSettings
         } else if catalog.more.contains("profiles") || catalog.more.contains("admissions") {
             Text("No active profile in these results. Load the remaining records below before creating another profile.")
         } else {
-            let saved = catalog.profiles.contains { $0.qualified && $0["execution_config_revision_id"].text == configurations.first?.id }
-            Text(saved ? "Review the saved profile and its test before activating it." :
-                    "Save a conversation profile, test it, then activate it. The test uses credits.")
-            Button(saved ? "Review profile" : "Set up a profile") { open(.setup) }.desktopAction(.primary)
+            Text("Save a read-only profile, test it, then activate it. The test uses credits.")
+            Button("Set up a profile") { open(.setup) }.desktopAction(.primary)
+        }
+    }
+
+    @ViewBuilder private var initialSettings: some View {
+        if let execution = WriterScope.validatedExecution(model.state, projectID: project),
+           execution["configurations"].items.isEmpty {
+            Text("Save project settings to create a read-only profile. This is free and starts no task.")
+            Button("Save project settings…") {
+                let configuration: J = ["testing_coverage": "moderate", "documentation_policy": .string(writerDefaultDocumentationPolicy),
+                                        "guidance_paths": [], "checks": []]
+                let command: J = ["kind": "save_execution_configuration", "project_id": .string(project),
+                                  "operation_id": .string(UUID().uuidString), "expected_revision": 0, "configuration": configuration]
+                let detail = "Save settings for conversations and future Single agent tasks. Use moderate test coverage, no extra instructions and no check commands. " +
+                    writerDefaultDocumentationPolicy + "\n\n" + model.project["repository_path"].text +
+                    "\nStarting commit " + model.project["base_revision"].text + "\n\nThis starts no agent and grants no file access."
+                model.submit("/api/operation", body: ["kind": "workflow", "command": command],
+                             confirm: "Save project settings", detail: detail) { response in
+                    guard model.projectID == project else { return }
+                    configID = response["result"]["entity_id"].text
+                    page = .setup
+                    reload += 1
+                }
+            }.desktopAction(.primary).disabled(!current || model.conversationHeld)
+        } else {
+            Text("Couldn’t confirm the project settings. Refresh history before continuing.").foregroundColor(.red)
         }
     }
 
@@ -614,18 +646,19 @@ private struct ConversationProject: View {
             Text("Saving and preparing are free. Review the paid test result before activation.").font(.callout)
             DesktopHelp("Conversation access", "This profile only asks about your project. Save the settings, prepare the profile, run a paid test and review its result before activation. AgentPane checks your project, Codex version and access again before starting.")
             if codexSupport == .unavailable {
-                Text("This version can’t start conversations. Review support in Providers before testing.").foregroundColor(.orange)
+                Text("Check Providers before preparing a new profile. A previously prepared profile uses its original Codex installation.").foregroundColor(.orange)
             }
             if configurations.isEmpty {
-                Text("This project has no agent settings yet. Preparing a Single agent task saves them for this project.")
-                if !instructions.isEmpty { Text(verbatim: instructions).textSelection(.enabled) }
-                Button("New task") { model.newTicket() }.desktopAction(.navigation)
+                initialSettings
+                if instructions != defaultConversationInstructions { Text(verbatim: instructions).textSelection(.enabled) }
             } else {
-                Picker("Execution configuration", selection: $configID) {
+                Picker("Project settings", selection: $configID) {
                     Text("Choose saved settings").tag("")
                     ForEach(configurations, id: \.id) { item in
                         Text(verbatim: "Revision \(item["revision"].number ?? 0) · \(item["approved_at"].localTime)").tag(item.id)
                     }
+                }.onAppear {
+                    if configID.isEmpty, model.pending == nil { configID = configurations.first?.id ?? "" }
                 }
                 if let config = configurations.first(where: { $0.id == configID }) {
                     let settings = config["configuration"]
@@ -674,7 +707,7 @@ private struct ConversationProject: View {
                     Button("Prepare this profile…") {
                         submit(["action": "prepare", "operation_id": .string(UUID().uuidString), "profile_revision_id": profile["id"]],
                                "Prepare profile", "Check these settings locally. This uses no model quota and grants no permission to start.\n\nProfile \(profile.id)\n" + profile["instructions"].text)
-                    }.disabled(!current || model.conversationHeld)
+                    }.disabled(!current || model.conversationHeld || codexSupport == .unchecked)
                 } else {
                     Text("This historical profile uses a different model or effort. Save a supported profile to continue.")
                 }
@@ -711,7 +744,7 @@ private struct ConversationProject: View {
                 }
             }
             if probe.isIdentifier {
-                Button("Inspect probe conversation") {
+                Button("Review profile test") {
                     open(.history(ConversationLink(id: probe.text, admission: item.id, probe: true)))
                 }.disabled(!current)
             }
@@ -891,7 +924,7 @@ private struct ConversationThread: View {
                 ProgressView("Loading recorded messages…")
             } else {
                 HStack {
-                    Text(conversation["is_probe"].flag ? "Probe" : "Conversation").font(.title2.bold())
+                    Text(conversation["is_probe"].flag ? "Profile test" : "Conversation").font(.title2.bold())
                     Text(verbatim: conversation["state"].readable)
                     Spacer()
                     if !ready { ProgressView().controlSize(.small) }
@@ -932,7 +965,9 @@ private struct ConversationThread: View {
 
     private var controls: some View {
         VStack(alignment: .leading, spacing: 5) {
-            if !conversation["binding_valid"].flag || conversation["state"] == "history_only" {
+            if conversation["is_probe"].flag && history.detail["admission"]["recorded_state"] == "proven" {
+                Text("Test passed. Review the reply below, then open Profile setup and choose Activate reviewed evidence.")
+            } else if !conversation["binding_valid"].flag || conversation["state"] == "history_only" {
                 Text("History only. Start a new conversation with a verified profile.")
             } else if history.detail["unresolved_operation"].flag || conversation["state"] == "recovery_required" {
                 Text("Check the saved request and refresh history. Reconciliation checks process exit and preserves any unknown delivery.")

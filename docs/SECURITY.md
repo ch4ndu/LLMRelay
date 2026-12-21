@@ -304,9 +304,9 @@ repository and service database stayed inaccessible. The app does not supply
 this view. Introducing it would change the launch policy and require separate
 review and fresh and resumed native qualification.
 
-Other versions require a reviewed compatibility update. For example, Claude
-Code 2.1.352 needs a signed entry for each feature using the 2.1.351 profile.
-The first update covered only diagnostics and the Single agent writer.
+Newer Claude builds can use the 2.1.351 profile through local compatibility
+checks or a signed update. The first signed update for Claude Code 2.1.352
+covered only diagnostics and the Single agent writer.
 Each TRIP role requires separate coverage. Matching a profile makes it
 eligible for verification. The service still requires evidence for the exact
 executable, model, effort, role and policy. Open the draft's **Task settings** and choose
@@ -408,8 +408,8 @@ one-time command review. Approved commands remain in that sandbox. The
 adapter disallows saved approval rules and native privilege escalation.
 The service binds launch and resume to the CLI fingerprint and exact
 reported release. Checking for executable helpers alone cannot establish
-their origin. For a [signed mapping](PROVIDER_COMPATIBILITY.md) such as
-0.179.0 to 0.178.0, the writer and each TRIP role also require matching
+their origin. For a [local or signed mapping](PROVIDER_COMPATIBILITY.md) such
+as 0.179.0 to 0.178.0, the writer and each TRIP role also require matching
 SHA-256 digests for the CLI, `codex-code-mode-host` and `codex-exec-server`.
 
 TRIP uses role-specific tools over private pipes. Setup and runtime probes
@@ -493,8 +493,8 @@ accepted.
 ## App-wide provider checks
 
 **Providers** shows local installation, version, sign-in and model information
-and offers compatibility updates. It neither starts a model session nor grants project coding
-permission. New legacy app-wide coding-check starts are refused. Historical
+and offers compatibility updates. Its local checks use no model turns and
+grant no project coding permission. The old app-wide coding checks are retired. Historical
 batches retain observation, reconciliation, cancellation and settlement; their
 old evidence does not qualify a selected task checkout.
 
@@ -597,7 +597,12 @@ Registering Claude Notification changes the generated hook identity and compatib
 
 ## Experimental structured conversations
 
-The separate Codex stdio conversation policy targets exact CLI 0.167.0 and has experimental split-evidence release qualification for tested macOS with `gpt-6.1-sol` at medium effort. Ordinary operations require both release eligibility and matching project admission. An ignored test-only qualification entry can exercise a provisional selector; it is not a production environment-variable bypass or a transferable admission proof.
+The Codex stdio conversation policy has separate bindings for CLI 0.167.0
+and 0.170.0. Only the 0.170.0 profile can cover eligible newer builds.
+The experimental macOS checks use `gpt-6.1-sol` at medium effort. Ordinary
+use requires both a compatible build and matching project admission. The
+test-only qualification entry cannot grant production access or transfer
+admission evidence.
 
 The named `conversation_read_only_v1` policy restricts filesystem writes, protects service and credential paths from tool reads, disables tool network access and denies unsupported native permission requests. Provider authentication and inference traffic are distinct from tool-network permission. The experimental `qualified_split_evidence_v1` release label requires real-model lifecycle evidence and separately labeled `app_server_standalone_enforcement` observations from the same owned server under its startup policy. Disposable syscall probes must establish write, protected-read and network denials with matching positive controls. Model-tool denial is not directly observed: shared policy machinery and matching inputs support a source-reviewed rationale, but additional model-tool permission merging remains an explicitly accepted residual limitation. Policy-input hashes are not native compiled-policy attestations. Model refusal, DNS failure or unchanged bytes alone never establish enforcement. The exact label, complete reviewed summary and evidence digest are required; project probing and activation remain separate. Users cannot supply arbitrary native methods, configuration overrides or shell-execution endpoints through the conversation API.
 
@@ -618,8 +623,26 @@ Knowledge preview requests are capped at 32 KiB, preview responses at 64 KiB and
 
 ## Provider compatibility updates
 
+**Check new CLI versions on this Mac** is on by default. For an eligible
+newer build, the service verifies the Mac code signature against the expected
+publisher and executable identifier, checks the reported version and binds
+the result to exact file digests. Local Codex checks also verify both
+package helpers. Only a profile shipped with this app can be reused.
+
+Claude and AGY checks inspect command and option declarations. Codex checks
+the local app server and, for supported features, exercises file and socket
+permissions with temporary data and an empty home. These checks request no
+model turns. They cannot establish live model behavior, sign you in, accept
+folder trust, change global CLI settings or authorize project access.
+
+Local results apply to the current service process. The service remembers
+recent installation paths and fingerprints to repeat free checks at startup.
+It rechecks the recorded files before a resume. Turning local checks off
+leaves only bundled and signed support. A local result cannot override a
+signed decision for the same feature or a known withdrawal.
+
 The service checks an Ed25519 signature over the catalog bytes and file type using public keys bundled with the app. Download and offline import share the same checks. Only existing compiled behavior can be selected for an exact provider, version, platform, architecture and feature. The service checks the executable against the reviewed build. Structured Codex jobs also check both helpers. Replacing files invalidates affected proof and session bindings. Legacy proof without file hashes requires a fresh check.
 
 Each service instance stores its verified update, highest sequence and withdrawals in its private state directory. A fresh instance starts with the bundled versions. Updates cannot undo withdrawals. If an update requires newer app behavior, the service skips those entries and still applies verified withdrawals. Existing offline installations cannot see later withdrawals until they refresh. Expired entries cannot authorize a new start or resume. A withdrawal blocks new actions and outstanding permission approvals without interrupting a file write already in progress.
 
-Automatic checks are optional. A check requests the same public GitHub asset for every installation. No project paths, provider credentials or account information are included in the request. GitHub receives ordinary network connection information. See [Signing and recovery](PROVIDER_COMPATIBILITY.md) for the maintainer process.
+**Check GitHub for signed updates daily** is optional. A check requests the same public GitHub asset for every installation. No project paths, provider credentials or account information are included in the request. GitHub receives ordinary network connection information. See [Signing and recovery](PROVIDER_COMPATIBILITY.md) for the maintainer process.

@@ -3173,8 +3173,8 @@ async fn writer_turn(
     super::require_provider_word("model", request.model)?;
     super::require_provider_word("effort", request.effort)?;
     let native = match context.provider {
-        Provider::Codex => super::codex::single_agent_native(&request)?,
-        Provider::Claude => super::claude::single_agent_native(&request)?,
+        Provider::Codex => super::codex::single_agent_native(&request, None)?,
+        Provider::Claude => super::claude::single_agent_native(&request, None)?,
         Provider::Agy => {
             super::agy::single_agent_native(&request, &super::inspect_installation(Provider::Agy)?)?
         }

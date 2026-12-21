@@ -321,7 +321,7 @@ struct DesktopShell: View {
                 }
                 if !overlay || model.hasOpenWork { content.frame(maxWidth: .infinity, maxHeight: .infinity) }
             }
-            .disabled(model.busy || offline).opacity(overlay ? 0 : 1).accessibilityHidden(overlay)
+            .disabled(!model.canTypeInTicket || offline).opacity(overlay ? 0 : 1).accessibilityHidden(overlay)
             .allowsHitTesting(!overlay)
             if overlay {
                 if visiblePage == .diagnostics {
@@ -813,6 +813,9 @@ struct DesktopShell: View {
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }.frame(maxHeight: review.authorizesTaskAccess ? 460 : 330)
+            if let run = model.preparation, run.requestID == review.id, run.offersAccessChecks {
+                TaskAccessCheckOption(run: run)
+            }
             HStack {
                 Spacer()
                 Button("Cancel") { model.cancelConfirmation() }.keyboardShortcut(.cancelAction)
@@ -825,5 +828,17 @@ struct DesktopShell: View {
             }
         }
         .padding(22).frame(width: review.authorizesTaskAccess ? 640 : 520)
+    }
+}
+
+private struct TaskAccessCheckOption: View {
+    @ObservedObject var run: TaskPreparation
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle("Also check task access automatically", isOn: $run.automaticallyCheckAccess)
+            Text(verbatim: "For “\(run.title)” only. Up to six extra tests and five follow-ups with these versions can use quota. Only the Implementer can edit the test copy. You’ll still decide whether to queue the task or grant full access.")
+                .font(.callout).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
     }
 }

@@ -1,6 +1,7 @@
 //! A signed catalog may select an existing adapter. It never defines one.
 use crate::domain::Provider;
-use crate::provider_compatibility::{validate_profile, BundleSet};
+use crate::provider_compatibility::{reusable_profile, validate_profile, BundleSet, TRIP_ROLES};
+use crate::providers::{self, ProviderInstallation};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::{DateTime, Utc};
@@ -157,13 +158,14 @@ impl Payload {
         Ok(())
     }
 
-    // A trusted catalog may serve several app releases. Keep withdrawals
-    // effective even if some entries need a newer compiled adapter.
-    fn retain_applicable(&mut self) -> bool {
-        let count = self.entries.len();
-        self.entries
-            .retain(|e| validate_profile(e.provider, &e.version, &e.profile, &e.scope).is_ok());
-        count != self.entries.len()
+    // A signed row for a newer adapter still pins its build and scope. Never
+    // let a local observation supply an older adapter in its place.
+    fn separate_unsupported(&mut self) -> Vec<Entry> {
+        let (applicable, unsupported) = std::mem::take(&mut self.entries)
+            .into_iter()
+            .partition(|e| validate_profile(e.provider, &e.version, &e.profile, &e.scope).is_ok());
+        self.entries = applicable;
+        unsupported
     }
 
     fn check_profiles(&self) -> Result<()> {
@@ -327,15 +329,37 @@ impl Checkpoint {
 struct Settings {
     checkpoint: Option<Checkpoint>,
     automatic: bool,
+    #[serde(default)]
+    local_checks_disabled: bool,
+    // Hints for repeating free checks on restart. No local grant is loaded from disk.
+    #[serde(default, deserialize_with = "read_installation_hints")]
+    previously_checked: Vec<ProviderInstallation>,
     last_checked_at: Option<DateTime<Utc>>,
     updated_at: Option<DateTime<Utc>>,
     #[serde(skip)]
     problem: Option<String>,
 }
 
+// A stale hint is disposable. It must not invalidate user preferences or
+// the saved rollback checkpoint.
+fn read_installation_hints<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<ProviderInstallation>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let serde_json::Value::Array(hints) = value else {
+        return Ok(Vec::new());
+    };
+    Ok(hints
+        .into_iter()
+        .take(12)
+        .filter_map(|hint| serde_json::from_value(hint).ok())
+        .collect())
+}
+
 #[derive(Debug)]
 struct Snapshot {
-    skipped: bool,
+    local: Vec<Entry>,
+    skipped: Vec<Entry>,
     verified: Option<Verified>,
     damaged: bool,
     settings: Settings,
@@ -354,11 +378,35 @@ impl Snapshot {
             .filter(|p| p.check_time(Utc::now()).is_ok())
             .into_iter()
             .flat_map(|p| p.entries.iter())
+            .chain(self.local.iter().filter(|e| self.permits_local(e)))
             .filter(move |e| {
                 e.provider == provider
                     && e.scope == scope
                     && e.os == std::env::consts::OS
                     && e.arch == std::env::consts::ARCH
+            })
+    }
+
+    // A local check cannot override a signed decision, even if its catalog expires.
+    fn permits_local(&self, entry: &Entry) -> bool {
+        !self.settings.local_checks_disabled
+            && self.allows(entry.provider, &entry.version)
+            && self.allows(entry.provider, &entry.profile)
+            && !self.revoked_digest(&entry.sha256)
+            && entry
+                .helpers
+                .values()
+                .all(|hash| !self.revoked_digest(hash))
+            && !self.current().is_some_and(|catalog| {
+                catalog.entries.iter().chain(&self.skipped).any(|signed| {
+                    signed.provider == entry.provider
+                        && signed.version == entry.version
+                        && signed.os == entry.os
+                        && signed.arch == entry.arch
+                        && (signed.scope == entry.scope
+                            || signed.sha256 != entry.sha256
+                            || (!signed.helpers.is_empty() && signed.helpers != entry.helpers))
+                })
             })
     }
 
@@ -391,6 +439,7 @@ pub(crate) struct Catalog {
     snapshot: Arc<RwLock<Snapshot>>,
     // Do not hold the snapshot lock while fetching over the network.
     updating: Arc<Mutex<()>>,
+    checking: Arc<Mutex<()>>,
     #[cfg(test)]
     fixture: bool,
 }
@@ -402,6 +451,7 @@ pub(crate) struct Status {
     updated_at: Option<DateTime<Utc>>,
     last_checked_at: Option<DateTime<Utc>>,
     automatic: bool,
+    local_checks: bool,
     expired: bool,
     problem: Option<String>,
     conversation_versions: Vec<String>,
@@ -417,10 +467,17 @@ impl Catalog {
     fn load(root: &Path, keys: &str) -> Result<Self> {
         let directory = root.join("state");
         let cache = directory.join(CACHE);
-        let mut settings: Settings = read_bounded(&directory.join(PREFERENCES))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let preferences = directory.join(PREFERENCES);
+        let mut settings = match std::fs::symlink_metadata(&preferences) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+            _ => read_bounded(&preferences)
+                .ok().and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_else(|| Settings {
+                    local_checks_disabled: true,
+                    problem: Some("Couldn’t read compatibility settings. Local CLI checks are off. Review your settings in Providers.".into()),
+                    ..Settings::default()
+                }),
+        };
         let (mut verified, damaged) = match std::fs::symlink_metadata(&cache) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && settings.checkpoint.is_none() => {
                 (None, false)
@@ -443,16 +500,19 @@ impl Catalog {
         };
         let skipped = verified
             .as_mut()
-            .is_some_and(|v| v.payload.retain_applicable());
+            .map(|v| v.payload.separate_unsupported())
+            .unwrap_or_default();
         Ok(Self {
             directory,
             snapshot: Arc::new(RwLock::new(Snapshot {
+                local: Vec::new(),
                 skipped,
                 verified,
                 damaged,
                 settings,
             })),
             updating: Arc::new(Mutex::new(())),
+            checking: Arc::new(Mutex::new(())),
             #[cfg(test)]
             fixture: false,
         })
@@ -554,10 +614,12 @@ impl Catalog {
         .context("Could not save update settings. Check the space available on this Mac.")
     }
 
-    fn set_automatic(&self, enabled: bool) -> Result<()> {
+    fn set_preferences(&self, automatic: bool, local_checks: Option<bool>) -> Result<()> {
         let mut current = self.snapshot.write().map_err(|_| anyhow!(INVALID_CACHE))?;
         let settings = Settings {
-            automatic: enabled,
+            automatic,
+            local_checks_disabled: local_checks
+                .map_or(current.settings.local_checks_disabled, |enabled| !enabled),
             ..current.settings.clone()
         };
         self.persist_settings(&settings)?;
@@ -567,7 +629,7 @@ impl Catalog {
 
     fn install(&self, bytes: &[u8], keys: &str) -> Result<()> {
         let mut verified = verify(bytes, keys)?;
-        let skipped = verified.payload.retain_applicable();
+        let skipped = verified.payload.separate_unsupported();
         let mut current = self.snapshot.write().map_err(|_| anyhow!(INVALID_CACHE))?;
         current.check_next(&verified)?;
         if !current
@@ -648,7 +710,8 @@ impl Catalog {
         Self {
             directory: PathBuf::new(),
             snapshot: Arc::new(RwLock::new(Snapshot {
-                skipped: false,
+                local: Vec::new(),
+                skipped: Vec::new(),
                 verified: Some(Verified {
                     payload,
                     hash: String::new(),
@@ -657,8 +720,264 @@ impl Catalog {
                 settings: Settings::default(),
             })),
             updating: Arc::new(Mutex::new(())),
+            checking: Arc::new(Mutex::new(())),
             fixture: true,
         }
+    }
+}
+
+// The worker probe exercises both writer and reviewer policies. A failed
+// worker check must not suppress an independent writer or conversation check.
+fn check_codex_scopes(
+    candidates: &mut Vec<Entry>,
+    check: impl Fn(&str) -> Result<()>,
+) -> Option<anyhow::Error> {
+    let mut failed = None;
+    let manager = candidates.iter().any(|e| e.scope == "trip:manager");
+    let workers = candidates
+        .iter()
+        .any(|e| e.scope.starts_with("trip:") && e.scope != "trip:manager");
+    let mut trip = if manager {
+        Some(check("trip:manager"))
+    } else if workers {
+        Some(check("trip:explorer"))
+    } else {
+        None
+    };
+    // Only the Manager needs an interactive terminal. When that
+    // interface is missing, test the worker policies independently.
+    let missing_terminal =
+        matches!(&trip, Some(Err(e)) if e.is::<providers::codex::MissingManagerTerminal>());
+    if missing_terminal && workers {
+        trip = Some(check("trip:explorer"));
+    }
+    candidates.retain(|e| {
+        if e.scope.starts_with("trip:") {
+            return !(missing_terminal && e.scope == "trip:manager")
+                && trip.as_ref().is_some_and(Result::is_ok);
+        }
+        if e.scope == "writer" && trip.as_ref().is_some_and(Result::is_ok) {
+            return true;
+        }
+        if let Err(error) = check(&e.scope) {
+            failed = Some(error);
+            return false;
+        }
+        true
+    });
+    if let Some(Err(error)) = trip {
+        failed = Some(error);
+    }
+    failed
+}
+
+fn verify_publisher(cli: &ProviderInstallation) -> Result<()> {
+    let (team, identifier) = match cli.provider {
+        Provider::Codex => ("2DC432GLL2", "codex"),
+        Provider::Claude => ("Q6L2SF6YDW", "com.anthropic.claude-code"),
+        Provider::Agy => ("EQHXZ8M8AV", "cli"),
+    };
+    let verify = |path: &Path, name: &str| -> Result<()> {
+        let requirement = format!(
+            r#"-R=identifier "{name}" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "{team}""#
+        );
+        let (status, _) = providers::bounded_inspection(
+            Command::new("/usr/bin/codesign")
+                .env_clear()
+                .current_dir("/")
+                .args(["--verify", "--strict", &requirement])
+                .arg(path),
+            "Verify provider publisher",
+            std::time::Duration::from_secs(8),
+        )?;
+        ensure!(status.success(), "Couldn’t verify the publisher. Install the provider’s official Mac release and check again.");
+        Ok(())
+    };
+    let path = &cli.executable.canonical_path;
+    ensure!(
+        path.is_absolute()
+            && providers::provider_fingerprint(cli.provider, path)? == cli.executable,
+        providers::ProviderFilesChanged
+    );
+    verify(path, identifier)?;
+    if cli.provider == Provider::Codex {
+        for name in providers::codex::PACKAGE_HELPERS {
+            ensure!(
+                cli.executable.helper_sha256.contains_key(name),
+                "Install the complete Codex package, including both helpers."
+            );
+            verify(&path.with_file_name(name), name)?;
+        }
+    }
+    ensure!(
+        providers::provider_executable_version(cli.provider, path)? == cli.executable_version,
+        providers::ProviderFilesChanged
+    );
+    Ok(())
+}
+
+impl Catalog {
+    pub(crate) fn local_checks_enabled(&self) -> bool {
+        self.snapshot
+            .read()
+            .is_ok_and(|s| !s.settings.local_checks_disabled)
+    }
+
+    pub(crate) fn inspect_local(&self, cli: &ProviderInstallation) -> Result<()> {
+        self.inspect_scopes(cli, None)
+    }
+
+    // A new profile or separately launched bridge may have no prior desktop preview.
+    pub(crate) fn inspect_feature(&self, cli: &ProviderInstallation, scope: &str) -> Result<()> {
+        self.inspect_scopes(cli, Some(scope))
+    }
+
+    fn inspect_scopes(&self, cli: &ProviderInstallation, only: Option<&str>) -> Result<()> {
+        if !cfg!(target_os = "macos") {
+            return Ok(());
+        }
+        let _one_check = self.checking.lock().map_err(|_| anyhow!(INVALID_CACHE))?;
+        let provider = cli.provider;
+        let version = &cli.executable_version;
+        let scopes = if let Some(scope) = only {
+            vec![scope.to_owned()]
+        } else {
+            let mut scopes = vec!["diagnostics".to_owned(), "writer".to_owned()];
+            scopes.extend(TRIP_ROLES.map(|role| format!("trip:{role}")));
+            if provider == Provider::Codex {
+                scopes.push("conversation".to_owned());
+            }
+            scopes
+        };
+        let mut candidates = Vec::new();
+        for scope in scopes {
+            let profile = reusable_profile(provider, &scope)?;
+            if validate_profile(provider, version, profile, &scope).is_err() {
+                continue;
+            }
+            let entry = Entry {
+                provider,
+                version: version.clone(),
+                profile: profile.into(),
+                scope,
+                os: std::env::consts::OS.into(),
+                arch: std::env::consts::ARCH.into(),
+                sha256: cli
+                    .executable
+                    .sha256
+                    .clone()
+                    .context("Missing provider fingerprint")?,
+                helpers: cli.executable.helper_sha256.clone(),
+            };
+            let current = self.snapshot.read().map_err(|_| anyhow!(INVALID_CACHE))?;
+            if current.permits_local(&entry)
+                && !current.local.iter().any(|old| {
+                    old.provider == provider
+                        && old.version == *version
+                        && old.scope == entry.scope
+                        && old.sha256 == entry.sha256
+                        && old.helpers == entry.helpers
+                })
+            {
+                candidates.push(entry);
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        verify_publisher(cli)?;
+        let mut failed = None;
+        match provider {
+            Provider::Claude | Provider::Agy => {
+                // Account inspection and task execution use different commands.
+                // A change to one must not revoke the other.
+                for diagnostics in [true, false] {
+                    let matches = |e: &Entry| (e.scope == "diagnostics") == diagnostics;
+                    if candidates.iter().any(matches) {
+                        let result = if provider == Provider::Claude {
+                            providers::claude::check_local_compatibility(cli, diagnostics)
+                        } else {
+                            providers::agy::check_local_compatibility(cli, diagnostics)
+                        };
+                        if let Err(error) = result {
+                            candidates.retain(|e| !matches(e));
+                            failed = Some(error);
+                        }
+                    }
+                }
+            }
+            Provider::Codex => {
+                failed = check_codex_scopes(&mut candidates, |scope| {
+                    providers::codex::check_local_compatibility(cli, scope)
+                });
+            }
+        }
+        ensure!(
+            providers::provider_fingerprint(provider, &cli.executable.canonical_path)?
+                == cli.executable,
+            providers::ProviderFilesChanged
+        );
+        let mut current = self.snapshot.write().map_err(|_| anyhow!(INVALID_CACHE))?;
+        candidates.retain(|e| current.permits_local(e));
+        if !candidates.is_empty() {
+            for entry in candidates {
+                current.local.retain(|e| {
+                    e.provider != provider || e.version != *version || e.scope != entry.scope
+                });
+                current.local.push(entry);
+            }
+            if only.is_none() || only == Some("conversation") {
+                let hints = &mut current.settings.previously_checked;
+                hints.retain(|old| old.provider != provider || old.executable_version != *version);
+                hints.insert(0, cli.clone());
+                hints.truncate(12);
+                self.persist_settings(&current.settings)?;
+            }
+        }
+        if let Some(error) = failed {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn recheck_previous(&self, cancelled: impl Fn() -> bool) {
+        let Ok(current) = self.snapshot.read() else {
+            return;
+        };
+        if current.damaged || current.settings.local_checks_disabled {
+            return;
+        }
+        let hints = current.settings.previously_checked.clone();
+        drop(current);
+        for cli in hints {
+            if cancelled() {
+                break;
+            }
+            if !cli.executable.canonical_path.is_file() {
+                continue;
+            }
+            if self.inspect_local(&cli).is_err() {
+                tracing::info!(provider = %cli.provider, "Check the provider again before starting affected tasks");
+            }
+        }
+    }
+
+    pub(crate) fn local_scopes(&self, cli: &ProviderInstallation) -> Vec<String> {
+        let Ok(current) = self.snapshot.read() else {
+            return vec![];
+        };
+        current
+            .local
+            .iter()
+            .filter(|e| {
+                e.provider == cli.provider
+                    && e.version == cli.executable_version
+                    && cli.executable.sha256.as_ref() == Some(&e.sha256)
+                    && cli.executable.helper_sha256 == e.helpers
+                    && current.permits_local(e)
+            })
+            .map(|e| e.scope.clone())
+            .collect()
     }
 }
 
@@ -734,6 +1053,7 @@ pub(crate) fn request(
     #[serde(deny_unknown_fields)]
     struct Preferences {
         automatic: bool,
+        local_checks: Option<bool>,
     }
     let catalog = bundles
         .catalog()
@@ -746,11 +1066,11 @@ pub(crate) fn request(
                 .context("Choose a signed catalog.")?
                 .envelope,
         ))?,
-        "settings" => catalog.set_automatic(
-            serde_json::from_value::<Preferences>(body)
-                .context("Select an update preference.")?
-                .automatic,
-        )?,
+        "settings" => {
+            let preferences = serde_json::from_value::<Preferences>(body)
+                .context("Select an update preference.")?;
+            catalog.set_preferences(preferences.automatic, preferences.local_checks)?
+        }
         _ => bail!("Unknown compatibility request."),
     }
     let conversation_versions = bundles.conversation_versions();
@@ -764,10 +1084,11 @@ pub(crate) fn request(
         updated_at: state.settings.updated_at,
         last_checked_at: state.settings.last_checked_at,
         automatic: state.settings.automatic,
+        local_checks: !state.settings.local_checks_disabled,
         expired: current.is_some_and(|p| p.check_time(Utc::now()).is_err()),
         expires_at: current.map(|p| p.expires_at),
         problem: state.settings.problem.clone().or_else(|| {
-            state.skipped.then(|| {
+            (!state.skipped.is_empty()).then(|| {
                 "Some entries require a newer version of AgentPane. Check for an app update.".into()
             })
         }),
@@ -804,6 +1125,93 @@ mod tests {
         let bytes=serde_json::to_vec(&json!({"payloadType":TYPE,"payload":STANDARD.encode(body),
             "signatures":[{"keyid":hex::encode(Sha256::digest(public)),"sig":STANDARD.encode(signature.to_bytes())}]})).unwrap();
         (bytes, hex::encode(public))
+    }
+
+    #[test]
+    fn losing_the_manager_terminal_only_removes_that_role() -> Result<()> {
+        let mut candidates = Vec::new();
+        for scope in ["trip:manager", "trip:explorer", "writer", "conversation"] {
+            let mut entry: Entry = serde_json::from_value(example(1)["entries"][0].clone())?;
+            entry.provider = Provider::Codex;
+            entry.scope = scope.to_owned();
+            candidates.push(entry);
+        }
+        assert!(check_codex_scopes(&mut candidates, |scope| match scope {
+            "trip:manager" => bail!(providers::codex::MissingManagerTerminal),
+            "trip:explorer" | "conversation" => Ok(()),
+            _ => panic!("The worker check already covered writing"),
+        })
+        .is_none());
+        let scopes =
+            |entries: &[Entry]| entries.iter().map(|e| e.scope.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            scopes(&candidates),
+            ["trip:explorer", "writer", "conversation"]
+        );
+        assert!(check_codex_scopes(&mut candidates, |scope| match scope {
+            "writer" => Ok(()),
+            _ => bail!("unavailable"),
+        })
+        .is_some());
+        assert_eq!(scopes(&candidates), ["writer"]);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn local_checks_respect_settings_signed_builds_and_withdrawals() -> Result<()> {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(root.join("state"))?;
+        let mut data = example(1);
+        let entry: Entry = serde_json::from_value(data["entries"][0].clone())?;
+        let (_, key) = signed(&data);
+        let catalog = Catalog::load(&root, &key)?;
+        catalog.snapshot.write().unwrap().local.push(entry.clone());
+        let writer = |digest: &str| {
+            catalog.check_artifact(
+                Provider::Claude,
+                INSTALLED,
+                "writer",
+                digest,
+                &BTreeMap::new(),
+            )
+        };
+        assert_eq!(writer(&entry.sha256)?, PROFILE);
+        assert!(writer(&"a".repeat(64)).is_err());
+        assert!(catalog
+            .versions(Provider::Claude, "trip:manager")
+            .is_empty());
+        catalog.set_preferences(false, Some(false))?;
+        assert!(writer(&entry.sha256).is_err());
+        catalog.set_preferences(false, Some(true))?;
+        assert_eq!(writer(&entry.sha256)?, PROFILE);
+        // A future signed adapter pins its scope even though we cannot use it.
+        data["entries"][0]["profile"] = json!("future");
+        catalog.install(&signed(&data).0, &key)?;
+        assert!(writer(&entry.sha256).is_err());
+        data["sequence"] = json!(2);
+        data["entries"][0]["scope"] = json!("diagnostics");
+        data["entries"][0]["sha256"] = json!("d".repeat(64));
+        catalog.install(&signed(&data).0, &key)?;
+        assert!(writer(&entry.sha256).is_err());
+        data["sequence"] = json!(3);
+        data["entries"] = json!([]);
+        data["revoked_digests"] = json!([entry.sha256]);
+        catalog.install(&signed(&data).0, &key)?;
+        assert!(writer(&entry.sha256).is_err());
+        catalog.set_preferences(false, Some(false))?;
+        let settings = root.join("state").join(PREFERENCES);
+        let mut saved: Value = serde_json::from_slice(&std::fs::read(&settings)?)?;
+        saved["previously_checked"] = json!([{"stale": true}]);
+        std::fs::write(&settings, serde_json::to_vec(&saved)?)?;
+        std::fs::remove_file(root.join("state").join(CACHE))?;
+        let restored = Catalog::load(&root, &key)?;
+        assert!(!restored.local_checks_enabled());
+        assert!(restored.install(&signed(&example(1)).0, &key).is_err());
+        restored.install(&signed(&data).0, &key)?;
+        assert!(restored.versions(Provider::Claude, "writer").is_empty());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -983,7 +1391,7 @@ mod tests {
         catalog.install(&next, &key)?;
         assert!(catalog.versions(Provider::Claude, "writer").is_empty());
         assert!(status(&bundles)?.problem.is_some());
-        catalog.set_automatic(false)?;
+        catalog.set_preferences(false, None)?;
         let loaded = Catalog::load(&root, &key)?;
         loaded.install(&next, &key)?;
         assert!(loaded.install(&first, &key).is_err());

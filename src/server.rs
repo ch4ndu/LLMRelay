@@ -636,6 +636,22 @@ pub(crate) async fn serve_locked(
         });
     let coordinator_task = tokio::spawn(async move {
         let service_started_at = chrono::Utc::now();
+        if let Some(catalog) = coordinator_app
+            .store
+            .compatibility_bundles
+            .catalog()
+            .cloned()
+        {
+            let shutdown = reconcile_shutdown.clone();
+            let app = coordinator_app.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                catalog.recheck_previous(|| *shutdown.borrow() || app.is_draining())
+            })
+            .await
+            {
+                tracing::warn!(%error, "Unable to restore local provider checks");
+            }
+        }
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
         let mut intake_error_reported = false;
         // Unknown at startup: a deferral recorded before a restart is closed by

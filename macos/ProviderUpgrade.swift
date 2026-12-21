@@ -25,7 +25,7 @@ struct CompatibilityUpdates: View {
                 if !status.isNull {
                     Text(verbatim: summary).font(.callout).foregroundColor(.secondary)
                     if status["expired"].flag {
-                        Text("This information has expired. Check for updates or import a new file before using a new CLI version.")
+                        Text("This signed update has expired. Check for updates or import a new file to restore the versions it covered.")
                             .foregroundColor(.orange)
                     }
                     if !status["problem"].text.isEmpty {
@@ -39,9 +39,17 @@ struct CompatibilityUpdates: View {
                     Button("Import signed update…") { importing = true }
                 }
                 if !status.isNull {
-                    Toggle("Check automatically each day", isOn: Binding(get: { status["automatic"].flag }, set: { value in
+                    Toggle("Check GitHub for signed updates daily", isOn: Binding(get: { status["automatic"].flag }, set: { value in
                         run(DesktopRequest(path: "/api/compatibility/settings", body: ["automatic": .bool(value)]))
                     }))
+                }
+                if case .bool = status["local_checks"] {
+                    Toggle("Check new CLI versions on this Mac", isOn: Binding(get: { status["local_checks"].flag }, set: { value in
+                        run(DesktopRequest(path: "/api/compatibility/settings",
+                                           body: ["automatic": status["automatic"], "local_checks": .bool(value)]))
+                    }))
+                    Text("Free checks use temporary files. AgentPane asks before using credits for project checks.")
+                        .font(.callout).foregroundColor(.secondary)
                 }
                 if !error.isEmpty { Text(verbatim: error).foregroundColor(.orange) }
                 if !notice.isEmpty { Text(verbatim: notice).font(.callout) }
@@ -117,7 +125,7 @@ struct CompatibilityUpdates: View {
             // Opening Overview establishes a baseline. It must not cancel a local check.
             let firstRead = status.isNull
             let updated = firstRead ? (imported || online) :
-                ["sequence", "expired", "conversation_versions"].contains { next[$0] != status[$0] }
+                ["sequence", "expired", "conversation_versions", "local_checks"].contains { next[$0] != status[$0] }
             status = next
             if updated { changed() }
             if (imported || online) && next["problem"].isNull && !next["expired"].flag {
@@ -167,7 +175,7 @@ struct ProviderUpgrade: View {
                                  proposed: Binding(get: { proposals[provider] ?? "" }, set: { proposals[provider] = $0 }))
                         .id(provider)
                 } else {
-                    Text("Choose Check again for this provider to load reviewed versions. This is free.")
+                    Text("Choose Check again for this provider to see compatible versions. This is free.")
                 }
             }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
         }.onAppear {
@@ -264,8 +272,8 @@ enum UpgradePreview {
             return "Compatibility unknown. The service supplied no verified list of versions."
         }
         return list.contains(.string(version))
-            ? "Reviewed version. Project access is checked separately."
-            : "No reviewed support. Check for compatibility updates or use a listed version."
+            ? "Compatible version. Project access is checked separately."
+            : "Not checked yet. AgentPane can test the installed version on this Mac."
     }
 
     static func advice(_ version: String, installation: J, conversationVersions: [String]?) -> String {
@@ -274,7 +282,7 @@ enum UpgradePreview {
         let trip = installation["trip_supported_versions"].items
         let writer = installation["writer_supported_versions"].items
         guard !trip.isEmpty, !writer.isEmpty, (trip + writer).allSatisfy({ !$0.text.isEmpty }) else {
-            return "Support is uncertain. Check the service’s reviewed versions before updating."
+            return "Check this provider again to see which features work on this Mac."
         }
         let proposed = J.string(version)
         let current = J.string(installed)
@@ -282,14 +290,14 @@ enum UpgradePreview {
             (writer.contains(current) && !writer.contains(proposed)) ||
             (installation["provider"] == "codex" && conversationVersions?.contains(installed) == true
                 && conversationVersions?.contains(version) == false)
-        if losesMode { return "Keep your current version if you use a mode that would lose support." }
+        if losesMode { return "Some features need local checks after updating. Keep the current installation for active tasks." }
         if !trip.contains(proposed) && !writer.contains(proposed) {
-            return "Avoid this version for TRIP and Single agent. Neither mode has reviewed support."
+            return "This release needs local checks for both coding modes."
         }
         if trip.contains(proposed) != writer.contains(proposed) {
-            return "Only one coding mode is reviewed. Check your projects before updating."
+            return "One coding mode needs a local check after updating."
         }
-        return "Both coding modes are reviewed. Check affected projects before updating."
+        return "Both coding modes are compatible. Project checks are separate."
     }
 
     static func projects(_ state: J, provider: String) -> [Project] {

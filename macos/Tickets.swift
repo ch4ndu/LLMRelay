@@ -1146,7 +1146,7 @@ struct TicketsView: View {
         }
         editor = draft
         model.choosingTaskProject = false
-        model.ticketHasEdits = true
+        model.editingTicketID = draft.form.id
         if !previous["ledgerReference"].isNull {
             model.showError("The ledger reference was removed because it belongs to another project.")
         }
@@ -1176,7 +1176,7 @@ struct TicketsView: View {
         Binding(get: { editor ?? initial }, set: { updated in
             let status = model.formStatus(updated.form)
             guard editor?.form.id == updated.form.id, model.page == .tickets,
-                  !model.busy, model.confirmation == nil, !model.readOnly,
+                  model.canTypeInTicket, model.confirmation == nil, !model.readOnly,
                   updated.form.scope.projectID == model.projectID, updated.form.scope.taskID == model.taskID,
                   updated.form.scope.identity == model.identity, status != .stale, status != .uncertain else { return }
             editor = updated
@@ -1261,7 +1261,7 @@ struct TicketsView: View {
         model.saveForm(form, fields: draft.localFields)
         closeDrafts()
         editor = draft
-        model.ticketHasEdits = true
+        model.editingTicketID = draft.form.id
         if !promotion.isNull { model.clearPromotion() }
     }
 
@@ -1281,7 +1281,7 @@ struct TicketsView: View {
         }
         closeDrafts()
         editor = draft
-        model.ticketHasEdits = true
+        model.editingTicketID = draft.form.id
     }
 
     @ViewBuilder private func localDrafts(_ scope: TicketScope) -> some View {
@@ -1321,8 +1321,9 @@ struct TicketsView: View {
 
     private func finish(_ result: J?) {
         guard let original = editor else { return }
+        if model.preparation?.draftFormID == original.form.id { model.stopPreparation() }
         editor = nil
-        model.ticketHasEdits = false
+        model.editingTicketID = nil
         if original.edit == .create && model.page == .tickets {
             section = "Active"
             search = ""
@@ -1678,7 +1679,7 @@ private struct TicketEditor: View {
     private var stale: Bool {
         status == .stale || !draft.matchesProject(scope) || draft.task.id != scope.task.id
     }
-    private var locked: Bool { stale || status == .uncertain || model.preparation != nil }
+    private var locked: Bool { stale || status == .uncertain || model.preparation?.owns(draft.form) == true }
     private var saveIssue: String? {
         if model.pending != nil { return "Check the saved request before saving to the project." }
         if !model.formsAvailable || !model.storageAvailable { return "Check local storage and refresh before saving to the project." }
@@ -1741,7 +1742,7 @@ private struct TicketEditor: View {
                         .buttonStyle(.plain).keyboardShortcut(.cancelAction)
                         .help("Close and keep this draft on this Mac")
                         .accessibilityLabel("Close and keep this draft on this Mac")
-                        .disabled(model.preparation != nil)
+                        .disabled(model.busy)
                 }
             }
             if !draft.task.isNull { Text(verbatim: draft.task.ticketName).font(.headline).lineLimit(2) }
@@ -1754,7 +1755,7 @@ private struct TicketEditor: View {
                 .disabled(locked)
             }
             Divider()
-            footer.disabled(model.preparation != nil)
+            footer.disabled(model.busy)
         }
         .padding(creating ? 18 : 0)
         .frame(maxWidth: creating ? 630 : .infinity)
@@ -1821,10 +1822,15 @@ private struct TicketEditor: View {
         let issue = saveIssue
         let creating = draft.edit == .create
         let localOnly = creating && (draft.workflow.needsWriterPreparation || draft.workflow.workspaceIssue != nil)
-        let canQueue = compatibilityIssue == nil && inspectionKey == inspected && (!fullAccess || fullAccessIssue == nil)
+        let canQueue = model.preparation == nil && compatibilityIssue == nil && inspectionKey == inspected &&
+            (!fullAccess || fullAccessIssue == nil)
         let preparingEdit = draft.edit == .workflow && draft.workflow.needsWriterPreparation
         let blocked = locked || issue != nil || status == .failed || status == .unsaved || (preparingEdit && !canQueue)
         DesktopFormNotice(model: model, form: draft.form)
+        if !locked, model.preparation != nil, creating || preparingEdit {
+            Text("You can save this draft now. Finish or stop the other task’s checks before preparing this one.")
+                .font(.callout).fixedSize(horizontal: false, vertical: true)
+        }
         if let destination = model.ticketDestination, !locked {
             HStack {
                 Button("Save on this Mac and open \(destination.label)") {
@@ -2194,6 +2200,7 @@ private struct TicketEditor: View {
     private func save(queue: Bool) {
         let prepareWriter = (draft.edit == .workflow || queue) && draft.workflow.needsWriterPreparation
         guard scope.current, !locked, saveIssue == nil, !queue || draft.edit == .create,
+              model.preparation == nil || !(prepareWriter || queue),
               !queue || !fullAccess || fullAccessIssue == nil,
               !(prepareWriter || queue) || (inspected == inspectionKey && compatibilityIssue == nil),
               let saved = savedDraft(), model.resumeForm(saved) != nil else {
