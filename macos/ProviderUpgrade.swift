@@ -15,7 +15,7 @@ struct CompatibilityUpdates: View {
         GroupBox {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("Compatibility updates").font(.headline)
+                    Text("Signed updates").font(.headline)
                     DesktopHelp("Compatibility updates", "Online checks download signed information from GitHub. To update offline, import compatibility.signed.json from AgentPane’s compatibility releases. Offline copies can miss withdrawn support. Checks won’t install a CLI or grant project access.")
                     Spacer()
                     if running { ProgressView().controlSize(.small) }
@@ -48,7 +48,7 @@ struct CompatibilityUpdates: View {
                         run(DesktopRequest(path: "/api/compatibility/settings",
                                            body: ["automatic": status["automatic"], "local_checks": .bool(value)]))
                     }))
-                    Text("Free checks use temporary files. AgentPane asks before using credits for project checks.")
+                    Text("Free checks use temporary files and make no model requests.")
                         .font(.callout).foregroundColor(.secondary)
                 }
                 if !error.isEmpty { Text(verbatim: error).foregroundColor(.orange) }
@@ -164,7 +164,6 @@ struct ProviderUpgrade: View {
     var body: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Compare CLI versions").font(.headline).accessibilityAddTraits(.isHeader)
                 Picker("CLI", selection: $provider) {
                     ForEach(["codex", "claude", "agy"], id: \.self) { id in
                         Text(WorkspaceTicket.providerName(id)).tag(id)
@@ -202,7 +201,7 @@ private struct UpgradeCheck: View {
             Button("Compare") { submitted = proposed }
                 .disabled(proposed.isEmpty)
         }
-        Text("Free comparison only. Nothing is installed. Sign-in and project access are separate checks.")
+        Text("Compare without installing anything or using credits.")
             .font(.callout).foregroundColor(.secondary)
         if submitted == proposed {
             if let version = UpgradePreview.version(proposed, provider: provider) {
@@ -217,18 +216,16 @@ private struct UpgradeCheck: View {
                                                                                  versions: conversationVersions))
                 }
                 let projects = UpgradePreview.projects(state, provider: provider)
-                Text("Projects using this CLI (\(projects.count))").font(.headline)
-                if projects.isEmpty {
-                    Text("No project teams, saved agents or open tasks use this CLI.")
-                }
-                ForEach(projects) { project in
-                    let path = state["projects"].items.first { $0.id == project.id }?["repository_path"].text ?? ""
-                    Text(verbatim: "\(project.name) · \(project.roles.joined(separator: ", "))")
-                        .textSelection(.enabled)
-                    if !path.isEmpty { Text(verbatim: path).font(.caption).textSelection(.enabled) }
+                if !projects.isEmpty {
+                    DisclosureGroup("Projects using this CLI (\(projects.count))") {
+                        ForEach(projects) { project in
+                            Text(verbatim: "\(project.name) · \(project.roles.joined(separator: ", "))")
+                                .textSelection(.enabled)
+                        }
+                    }
                 }
                 if version != installed {
-                    Text("After updating, choose Check again for this provider. Open each affected task to review any new access checks.")
+                    Text("After updating, choose Check again for this provider. Review affected teams in Project setup.")
                         .font(.callout).foregroundColor(.secondary)
                 }
                 if provider == "codex" {
@@ -272,7 +269,7 @@ enum UpgradePreview {
             return "Compatibility unknown. The service supplied no verified list of versions."
         }
         return list.contains(.string(version))
-            ? "Compatible version. Project access is checked separately."
+            ? "Compatible version."
             : "Not checked yet. AgentPane can test the installed version on this Mac."
     }
 
@@ -297,7 +294,7 @@ enum UpgradePreview {
         if trip.contains(proposed) != writer.contains(proposed) {
             return "One coding mode needs a local check after updating."
         }
-        return "Both coding modes are compatible. Project checks are separate."
+        return "Both coding modes are compatible."
     }
 
     static func projects(_ state: J, provider: String) -> [Project] {

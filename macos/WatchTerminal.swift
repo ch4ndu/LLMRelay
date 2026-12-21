@@ -196,6 +196,7 @@ final class WatchTerminal: ObservableObject {
     private var sending = 0
     private let owner = UUID().uuidString
     var screen: TerminalScreen { output.screen }
+    var ownsKeyboard: Bool { model?.terminalOwner == owner }
     var canTake: Bool { run.interactive && (mode == .watching || mode == .occupied) && model?.terminalOwner == "" }
 
     init(_ run: WatchBinding, model: DesktopModel,

@@ -11,6 +11,15 @@ private extension J {
     var roleKey: String { self["role"].text }
     var stopped: Bool { self["status"] == "exited" && self["process_group_quiescent"].recordedTrue }
     var acceptsTerminalInput: Bool { self["terminal_input_supported"].flag }
+    var promptTitle: String? {
+        let prompt = self["native_prompt"]
+        guard promptMatchesCurrentRun, !prompt.isNull, !prompt["dismissed"].flag else { return nil }
+        switch prompt["kind"].text {
+        case "permission_prompt": return "Terminal permission"
+        case "elicitation_url_dialog": return "Review a link"
+        default: return "Terminal question"
+        }
+    }
     var cmuxConnectionIssue: String? {
         switch self["state"].text {
         case "failed" where self["surface"].isNull && self["retry_available"] == false:
@@ -63,6 +72,7 @@ private struct AgentSession: Identifiable {
     let task: J
     let setup: J
     let project: J
+    let currentSetup: Bool
     var id: String { session.id }
     var isSetup: Bool { !session["setup_operation_id"].isNull }
     var ownerTaskID: String {
@@ -83,7 +93,7 @@ private struct AgentSession: Identifiable {
         guard project.containsText("id", "repository_path") else { return false }
         if !isSetup { return currentTask }
         return setup.containsText("setup_operation_id", "validation_task_id")
-            && setup["setup_operation_id"] == project["trip"]["setup_operation_id"]
+            && currentSetup
             && setup["validation_task_id"] == session["task_id"]
             && setup["sessions"].items.contains {
                 $0.id == id && $0["attempt_id"] == session["attempt_id"] && $0["role"] == session["role"]
@@ -182,7 +192,8 @@ private struct SessionScope {
         } ?? .null
         let owner = setup.isNull ? task["project_id"] : setup["project_id"]
         let project = state["projects"].items.first { $0["id"] == owner } ?? .null
-        return AgentSession(session: session, task: task, setup: setup, project: project)
+        return AgentSession(session: session, task: task, setup: setup, project: project,
+                            currentSetup: state.matchesTripSetup(session["setup_operation_id"], for: project))
     }
 
     @discardableResult
@@ -263,8 +274,7 @@ struct SessionsView: View {
 @MainActor
 private struct SessionBrowser: View {
     let scope: SessionScope
-    @State private var inbox = false
-    @State private var showWatch: Bool?
+    private var inbox: Bool { scope.model.sessionTab == 2 }
     @State private var search = ""
     @State private var otherRun = ""
 
@@ -297,7 +307,7 @@ private struct SessionBrowser: View {
         let latest = scope.sessionID.isEmpty ? nil : answered.first?.id
         let visible = answered.filter { focused || $0.permissionDeliveryPending || $0.id == latest }
         ForEach(visible, id: \.id) { request in
-            PermissionCard(scope: scope, request: request, openedSession: inbox || focused || scope.sessionID.isEmpty ? { inbox = false } : nil)
+            PermissionCard(scope: scope, request: request, openedSession: inbox || focused || scope.sessionID.isEmpty ? { scope.model.sessionTab = 1 } : nil)
         }
     }
 
@@ -326,9 +336,36 @@ private struct SessionBrowser: View {
     private func sessionsTab(watching: Bool) -> Binding<Int> {
         Binding(get: { inbox ? 2 : watching ? 0 : 1 }) { index in
             guard scope.model.canDiscardEdits() else { return }
-            inbox = index == 2
-            showWatch = index == 0
+            scope.model.sessionTab = index
         }
+    }
+
+    private var terminalRequests: [AgentSession] {
+        let pending = requests.filter { $0["actionable"].flag || $0.permissionDeliveryPending }
+        return agents.filter { agent in
+            guard agent.live, agent.session.promptTitle != nil,
+                  scope.sessionID.isEmpty || agent.id == scope.sessionID else { return false }
+            return !pending.contains { $0.belongsTo(agent.session) }
+        }
+    }
+
+    private func openPrompt(_ agent: AgentSession) {
+        guard scope.current, terminalRequests.contains(where: { $0.id == agent.id }) else {
+            scope.model.showError(DesktopError.stale.localizedDescription)
+            return
+        }
+        scope.selectAgent(agent.id)
+        guard scope.model.sessionID == agent.id, scope.model.page == .sessions else { return }
+        scope.model.sessionTab = agent.session.acceptsTerminalInput ? 0 : 1
+    }
+
+    private func searchHistory(_ selected: AgentSession?) {
+        if let selected, !selected.project.isNull, !selected.task.isNull, !selected.isSetup {
+            guard scope.open(.history, project: selected.project.id, task: selected.task.id, session: selected.id) else { return }
+        } else {
+            scope.model.navigate(.history)
+        }
+        if scope.model.page == .history { scope.model.historySection = .search }
     }
 
     private func openRequestedWatch() {
@@ -340,59 +377,55 @@ private struct SessionBrowser: View {
             scope.model.showError("The session changed. Review its current status before opening the terminal.")
             return
         }
-        inbox = false
-        showWatch = true
+        scope.model.sessionTab = 0
     }
 
     var body: some View {
         let selected = agents.first { $0.id == scope.sessionID }
         let focused = scope.target["kind"] == "permission_request"
         let running = live
-        let watching = !inbox && !focused && !running.isEmpty && (showWatch ?? (scope.target.isNull && scope.sessionID.isEmpty))
+        let preferWatch = scope.model.sessionTab.map { $0 == 0 } ?? (scope.target.isNull && scope.sessionID.isEmpty)
+        let watching = !focused && !running.isEmpty && preferWatch
         let waiting = requests.filter {
             $0["actionable"].flag && ($0["deadline_at"].timestampDate ?? .distantPast) > Date()
         }.count + checks.filter {
             $0["authorization"]["action_state"] == "actionable" && $0["authorization"]["state"] == "pending"
-        }.count
+        }.count + terminalRequests.count
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 if focused {
                     Text("Permission request").font(.headline)
-                    Button("Approvals") {
+                    Button("Needs you") {
                         scope.model.navigate(.sessions)
-                        if scope.model.target.isNull { inbox = true }
+                        if scope.model.target.isNull { scope.model.sessionTab = 2 }
                     }.desktopAction(.navigation)
                 } else {
-                    Picker("Sessions and approvals", selection: sessionsTab(watching: watching)) {
+                    Picker("Sessions and requests", selection: sessionsTab(watching: watching)) {
                         if !running.isEmpty { Text("Watch").tag(0) }
                         Text("Sessions").tag(1)
-                        Text("Approvals (\(waiting))").tag(2)
+                        Text(waiting > 0 ? "Needs you (\(waiting))" : "Needs you").tag(2)
                     }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 370)
                         .disabled(!scope.model.terminalOwner.isEmpty)
+                        .help("Review terminal questions, permission requests and project tests.")
                 }
                 Spacer()
                 if !scope.projectID.isEmpty || !scope.taskID.isEmpty || !scope.sessionID.isEmpty {
                     Button("All sessions") {
-                        if scope.open(.sessions, project: ""), focused { inbox = true }
+                        if scope.open(.sessions, project: ""), focused { scope.model.sessionTab = 2 }
                     }.desktopAction(.navigation).disabled(!scope.model.terminalOwner.isEmpty)
                         .help("Show all projects, agents and approvals")
                 }
                 Button(scope.model.refreshing ? "Checking…" : "Check again") { scope.model.refresh() }
                     .desktopAction(.secondary).disabled(scope.model.refreshing)
                     .help("Refresh session and permission status without sending a response")
-                Button("Search history") {
-                    if let selected, !selected.project.isNull, !selected.task.isNull, !selected.isSetup {
-                        scope.open(.history, project: selected.project.id, task: selected.task.id, session: selected.id)
-                    } else {
-                        scope.model.navigate(.history)
-                    }
-                }.desktopAction(.navigation).disabled(!scope.model.terminalOwner.isEmpty)
+                Button("Search history") { searchHistory(selected) }
+                    .desktopAction(.navigation).disabled(!scope.model.terminalOwner.isEmpty)
             }
             if watching {
                 WatchDeck(scope: scope, agents: running) { id in
                     guard scope.model.terminalOwner.isEmpty else { return }
                     scope.selectAgent(id)
-                    showWatch = false
+                    scope.model.sessionTab = 1
                 }
             } else {
                 if !focused { selection(selected) }
@@ -404,7 +437,7 @@ private struct SessionBrowser: View {
         .onAppear(perform: openRequestedWatch)
         .onChange(of: scope.model.requestedWatch) { _ in openRequestedWatch() }
         .onChange(of: scope.target) { target in
-            if target["kind"] == "session" { inbox = false }
+            if target["kind"] == "session" { scope.model.sessionTab = 1 }
         }
         .onChange(of: scope.sessionID) { _ in otherRun = "" }
     }
@@ -419,15 +452,31 @@ private struct SessionBrowser: View {
                     Text(verbatim: item["title"].text).font(.headline).accessibilityAddTraits(.isHeader)
                     Text(verbatim: item["reason"].text).fixedSize(horizontal: false, vertical: true)
                 }
-                receipts(requests, focused: focused)
                 if focused || inbox {
-                    PermissionInbox(scope: scope, requests: requests, checks: checks, focused: focused) {
-                        inbox = false
+                    if !focused {
+                        ForEach(terminalRequests) { agent in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Label(agent.session.promptTitle ?? "Waiting for a reply", systemImage: "terminal").font(.headline)
+                                    Text(verbatim: agent.session.roleKey.roleTitle + " · " + agent.providerName)
+                                    Text(verbatim: agent.isSetup ? agent.project["display_name"].text : agent.task["title"].text)
+                                        .font(.callout).foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                Button(agent.session.acceptsTerminalInput ? "Open terminal" : "View request") {
+                                    openPrompt(agent)
+                                }.desktopAction(.primary)
+                            }.taskPanel()
+                        }
+                    }
+                    PermissionInbox(scope: scope, requests: requests, checks: checks, focused: focused,
+                                    hasTerminalRequests: !terminalRequests.isEmpty) {
+                        scope.model.sessionTab = 1
                     }
                 } else if let selected {
                     SessionDetail(scope: scope, agent: selected, requests: requests) {
                         guard scope.model.canDiscardEdits() else { return }
-                        showWatch = true
+                        scope.model.sessionTab = 0
                     }
                         .id([selected.id, selected.session.epoch, selected.session["role_generation_id"].text])
                 } else if !scope.sessionID.isEmpty {
@@ -440,6 +489,7 @@ private struct SessionBrowser: View {
                 } else {
                     sessionList
                 }
+                receipts(requests, focused: focused)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.bottom)
@@ -545,7 +595,7 @@ private final class WatchConnections: ObservableObject {
         }
         guard !scope.state["permission_requests"].items.contains(where: {
             $0.belongsTo(session) && ($0["actionable"].flag || $0.permissionDeliveryPending)
-        }) else { return "Review the pending request in Approvals first." }
+        }) else { return "Review the pending request in Needs you first." }
         if session["provider"] == "agy" {
             let path = "/api/providers/agy/sessions/\(desktopSegment(run.sessionID))/\(desktopSegment(run.epoch))/startup"
             guard let reply = try? await model.read(path), scope.current,
@@ -616,7 +666,9 @@ private struct WatchDeck: View {
                 }.foregroundColor(.secondary).lineLimit(1)
             }
             Spacer()
-            if tasks.count > 1 || (!tasks.isEmpty && task.isNull) {
+            if let terminal = connections.items.values.first(where: { $0.ownsKeyboard }) {
+                FinishTyping(terminal: terminal)
+            } else if tasks.count > 1 || (!tasks.isEmpty && task.isNull) {
                 Menu("Switch task") {
                     ForEach(tasks) { ticket in
                         Button { switchTask(to: ticket) } label: {
@@ -670,6 +722,18 @@ private struct WatchDeck: View {
     }
 }
 
+// Keep keyboard release outside the scrolling stack of agent terminals.
+@MainActor
+private struct FinishTyping: View {
+    @ObservedObject var terminal: WatchTerminal
+
+    var body: some View {
+        Button("Finish typing", action: terminal.handBack)
+            .desktopAction(.primary).disabled(terminal.mode != .typing)
+            .help("Give the keyboard back to AgentPane and keep watching.")
+    }
+}
+
 @MainActor
 private struct WatchPane: View {
     @ObservedObject var model: DesktopModel
@@ -682,6 +746,12 @@ private struct WatchPane: View {
 
     private var role: String { agent.session["role"].label.capitalized }
     private var owner: Bool { terminal.mode == .typing || terminal.mode == .returning || terminal.mode == .taking }
+    private var request: String? {
+        if model.state["permission_requests"].items.contains(where: {
+            $0["actionable"].flag && $0.belongsTo(agent.session)
+        }) { return "Permission" }
+        return agent.session.promptTitle
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -691,8 +761,12 @@ private struct WatchPane: View {
                     .background(RunRole.color(agent.session.roleKey).opacity(0.16), in: RoundedRectangle(cornerRadius: 6))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: role).fontWeight(.semibold)
-                    Text(verbatim: agent.providerName + (terminal.run.interactive ? " · Terminal" : " · Activity"))
-                        .font(.caption).foregroundColor(.secondary)
+                    if let request {
+                        Text("Needs you · \(request)").font(.caption).foregroundColor(.orange)
+                    } else {
+                        Text(verbatim: agent.providerName + (terminal.run.interactive ? " · Terminal" : " · Activity"))
+                            .font(.caption).foregroundColor(.secondary)
+                    }
                 }.lineLimit(1)
                 Spacer(minLength: 0)
                 keyboardButton
@@ -732,7 +806,7 @@ private struct WatchPane: View {
                 }
                 if agent.session["provider"] == "agy", let folder = agent.terminalFolder(model.identity) {
                     DesktopHelp("Antigravity folder trust",
-                                "Check the folder before trusting it. This session starts in \(folder). If tools are missing, type /mcp, wait for the role tools, press Escape, then choose Return control.")
+                                "Check the folder before trusting it. This session starts in \(folder). If tools are missing, type /mcp, wait for the role tools, press Escape, then choose Finish typing.")
                 }
                 Spacer(minLength: 0)
                 Button("Details", action: details).buttonStyle(.link).disabled(!model.terminalOwner.isEmpty)
@@ -748,13 +822,10 @@ private struct WatchPane: View {
         case .opening: ProgressView().controlSize(.small)
         case .taking: Text("Connecting…")
         case .returning: Text("Returning…")
-        case .typing:
-            Button("Return control", action: terminal.handBack)
-                .buttonStyle(.borderedProminent).controlSize(.small)
-                .help("Give the keyboard back to AgentPane and keep watching.")
+        case .typing: Label("Typing", systemImage: "keyboard").foregroundColor(.green)
         case .watching, .occupied:
             if terminal.run.interactive {
-                Button("Take keyboard", action: terminal.take).controlSize(.small)
+                Button("Take keyboard", action: terminal.take).controlSize(.regular)
                     .disabled(!terminal.canTake || model.readOnly || model.busy)
             }
         case .failed: Button("Reconnect", action: terminal.start).controlSize(.small)
@@ -766,12 +837,12 @@ private struct WatchPane: View {
         if owner && terminal.run.manager && agent.session["launch"]["argv"].items.first == "internal-codex-trip" {
             return "Return sends text · Use AgentPane to stop or approve"
         }
-        if owner { return "You have the keyboard · Return control before leaving" }
+        if owner { return "Typing to \(role) · Choose Finish typing before leaving" }
         if !terminal.run.interactive { return "Live activity · View only" }
         if !agent.session["input_control"].isNull { return "Watching · Keyboard in use" }
         if agent.session["provider"] == "agy" { return "For folder trust or /mcp, take the keyboard." }
         if agent.session["provider"] == "claude", agent.session["readiness"] == "unknown" {
-            return "For folder trust, choose Take keyboard. After answering, choose Return control."
+            return "For folder trust, choose Take keyboard. After answering, choose Finish typing."
         }
         return terminal.run.manager ? "Click the terminal to type" : "Watching · Terminal"
     }
@@ -1236,7 +1307,7 @@ private struct SessionAccess: View {
                     Text("In the terminal where you ran attach, hold Control and press ] (right bracket). When your shell prompt returns, check the session again.")
                 }
             } else {
-                Text("Open the terminal in Watch and choose Take keyboard. Choose Return control when you finish.")
+                Text("Open the terminal in Watch and choose Take keyboard. Choose Finish typing to release it.")
                 if agy && (stage == .tools || stage == .reconnect) {
                     Text("If the folder matches, review any trust prompt. Type /mcp and press Return. Wait for the role tools and press Escape before returning control.")
                 }
@@ -1341,7 +1412,7 @@ private struct TerminalAccess: View {
         GroupBox {
             VStack(alignment: .leading, spacing: 8) {
                 if !session.acceptsTerminalInput {
-                    Text("This session is view only. Open Approvals to answer permission requests.")
+                    Text("This session is view only. Open Needs you to answer permission requests.")
                 }
                 if (session.acceptsTerminalInput || status != .viewing)
                     && !(status == .absent && !session["input_control"].isNull) {
@@ -2043,7 +2114,8 @@ private struct SessionContinuation: View {
                 }.disabled(held || message.utf8.count > 16384)
             } else if resume.containsText("reason") {
                 Text(verbatim: resume["reason"].text)
-                Text("If the CLI changed, review the writer and configuration in Providers. Replacing the proof requires a new task. This run keeps its recorded work.")
+                Text("If the tool changed, check this agent again in Project setup. A new task can use the updated settings. This run keeps its earlier work.")
+                Button("Project setup") { scope.model.openProjectSetup() }.desktopAction(.navigation)
             }
         }
     }
@@ -2143,7 +2215,7 @@ private func sessionDiagnostic(_ text: String) -> String {
     sensitivePermissionText(text) ? "Details hidden because they may contain credentials." : text
 }
 
-private let ruleRevocation = "To stop future matches, open Sessions → Approvals → Saved rules → Revoke rule. Earlier actions and provider permissions stay unchanged."
+private let ruleRevocation = "To stop future matches, open Sessions → Needs you → Saved rules → Revoke rule. Earlier actions and provider permissions stay unchanged."
 
 @MainActor
 private struct PermissionInbox: View {
@@ -2151,6 +2223,7 @@ private struct PermissionInbox: View {
     let requests: [J]
     let checks: [J]
     let focused: Bool
+    let hasTerminalRequests: Bool
     let openedSession: () -> Void
 
     var body: some View {
@@ -2162,9 +2235,9 @@ private struct PermissionInbox: View {
                 || !$0["authorization"]["matching_rule"].isNull
         }
         if requests.isEmpty && focused {
-            Text("This request changed. Choose Check again, then open Approvals.")
-        } else if waiting.isEmpty && !focused && !service.contains(where: { $0["authorization"]["action_state"] == "actionable" }) {
-            Text("No pending approvals. Open Sessions to check for questions in the agent’s terminal.")
+            Text("This request changed. Choose Check again, then open Needs you.")
+        } else if waiting.isEmpty && !focused && !hasTerminalRequests && !service.contains(where: { $0["authorization"]["action_state"] == "actionable" }) {
+            Text("No pending requests reported here. You can still check the agent’s terminal in Sessions.")
         }
         ForEach(waiting, id: \.id) { request in
             PermissionCard(scope: scope, request: request, openedSession: openedSession)
@@ -2602,7 +2675,7 @@ private struct PermissionCard: View {
                   result["detail"]["human_only"].flag,
                   (decision == "always_approve") == result["detail"].containsText("matching_rule_id") else { return nil }
             let saved = decision == "always_approve" ? " " + ruleRevocation : ""
-            return "Decision recorded. Check delivery in Approvals. Execution is unconfirmed." + saved
+            return "Decision recorded. Check delivery in Needs you. Execution is unconfirmed." + saved
         }
     }
 }
@@ -2682,7 +2755,7 @@ private struct ServiceCheckPermission: View {
     private var project: J { scope.state["projects"].items.first { $0["id"] == task["project_id"] } ?? .null }
     private var sensitive: Bool { sensitivePermissionText(permissionFields(check["command"])) }
     private var revocation: String {
-        "In Sessions, clear any filters with All sessions. Open Approvals → Service checks. Choose Revoke service-check rule on a matching check."
+        "In Sessions, clear any filters with All sessions. Open Needs you → Service checks. Choose Revoke service-check rule on a matching check."
     }
     private var reusable: Bool {
         !authorization["family"].flag && preview["source"] == "service_check" && preview["project_id"] == task["project_id"]

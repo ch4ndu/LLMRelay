@@ -131,7 +131,7 @@ extension J {
 @MainActor
 struct DiagnosticsView: View {
     @ObservedObject var model: DesktopModel
-    private enum Section: String, CaseIterable {
+    enum Section: String, CaseIterable {
         case service = "Service", agents = "Agent checks", recovery = "Recovery"
         case restart = "Restart", legacy = "Import"
     }
@@ -147,7 +147,7 @@ struct DiagnosticsView: View {
         let restart = fromSession && model.state.openRestarts(for: model.task, sessionID: model.sessionID).count == 1
         _restartLink = State(initialValue: restart ? model.sessionID : "")
         let recovery = fromSession || (model.target.isNull && model.workspaceIndex.restoreHeld)
-        _section = State(initialValue: restart ? .restart : recovery ? .recovery : .service)
+        _section = State(initialValue: model.diagnosticSection ?? (restart ? .restart : recovery ? .recovery : .service))
     }
 
     var body: some View {
@@ -223,6 +223,7 @@ struct DiagnosticsView: View {
         }
         .onChange(of: model.taskID) { _ in restartLink = "" }
         .reviewTicketFolder(model, project: model.project)
+        .onChange(of: section) { model.diagnosticSection = $0 }
         .onChange(of: model.target) { target in
             if target["kind"] == "diagnostics" { section = .service }
         }
@@ -320,7 +321,7 @@ private struct ServiceDiagnostics: View {
                     DiagnosticDetails(item["details"].text)
                     switch target["kind"].text {
                     case "project_setup":
-                        Button("Project settings") { model.openAttention(target, id: item.id) }
+                        Button("Project setup") { model.openAttention(target, id: item.id) }
                     case "session":
                         HStack {
                             Button("Open session") { model.openAttention(target, id: item.id) }
@@ -620,7 +621,7 @@ private struct AgentDiagnostics: View {
         let previous = capabilities.filter { item in !current.contains { !$0.isNull && $0.id == item.id } }
         Text("Agent checks").font(.title2.bold())
             .task(id: stamp) { await readBindings(stamp) }
-        Text("These results are for saved project settings. AgentPane checks each task’s agent choices before it starts.")
+        Text("Project setup saves these checks. AgentPane confirms access again before work starts.")
         if !model.project.isNull {
             let access = model.teamAccess(model.project, ticket: model.task)
             if access.folderChanged || (model.task["lifecycle"] == "backlog" && access.applies(to: model.task, project: model.project)) {
@@ -639,8 +640,14 @@ private struct AgentDiagnostics: View {
         ForEach(setups.indices, id: \.self) { index in
             setupFailures(setups[index])
         }
-        providerChecks
-        if rows.isEmpty { Text("No team checks saved yet. Choose your agents on a task.") }
+        UnresolvedChecks(model: model)
+        if !model.projectID.isEmpty {
+            Button("Open project check history") {
+                model.openProjectSetup()
+                if model.page == .projects { model.projectSetupPanel = "History" }
+            }.desktopAction(.navigation)
+        }
+        if rows.isEmpty { Text("No team checks yet. Choose your team in Project setup.") }
         ForEach(rows.indices, id: \.self) { index in
             let row = rows[index]
             let verified = current[index]
@@ -668,23 +675,6 @@ private struct AgentDiagnostics: View {
                                       item["gaps"].items.map(\.words).joined(separator: "\n"))
                     Divider()
                 }.frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-    }
-
-    @ViewBuilder private var providerChecks: some View {
-        let checks = model.state["provider_validation"]["batches"].items.flatMap { $0["checks"].items }
-        let failures = checks.filter { $0["state"] == "failed" || $0["state"] == "delivery_unknown" }
-        if !failures.isEmpty {
-            DisclosureGroup("Failed or unconfirmed provider checks (\(failures.count))") {
-                ForEach(failures, id: \.id) { check in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(verbatim: "\(check["provider"].text) · \(check["model"].text) · \(check["effort"].text) · \(check["state"].words)")
-                        Text(verbatim: check["updated_at"].localTime).foregroundColor(.secondary)
-                        DiagnosticDetails(check["reason"].text, check.id)
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                }
-                Button("Review checks in Providers") { model.openProviders(.verification) }.desktopAction(.navigation)
             }
         }
     }
@@ -999,14 +989,15 @@ private struct RestartPanel: View {
         let settings = model.state["instance_settings"]
         if case .bool(let enabled) = settings["auto_resume_eligible"],
            let version = settings["version"].number, version >= 0, version < Int64.max {
-            let title = enabled ? "Turn off automatic resume" : "Turn on automatic resume"
+            let title = enabled ? "Require manual resume" : "Resume interrupted sessions automatically"
             let effect = enabled
-                ? "Turn off automatic resume for all projects. Queued requests and running agents can still finish."
+                ? "Wait for you to resume interrupted sessions across all projects. Queued requests and running agents can still finish."
                 : "The service may resume eligible sessions now and after future restarts without asking again. This can use provider quota across all projects, regardless of your selection or filter."
             HStack {
                 Text(enabled
-                    ? "Automatic resume is on for all projects. Eligible sessions may use provider quota even if nothing is selected here."
-                    : "Automatic resume is off for all projects.")
+                    ? "Interrupted sessions can resume automatically in all projects. This can use credits even when nothing is selected here."
+                    : "Interrupted sessions wait for you to resume them in all projects.")
+                .fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 Button(title + "…") {
                     guard model.state["instance_settings"] == settings else { return model.changedSelection() }
@@ -1023,12 +1014,12 @@ private struct RestartPanel: View {
                         return result["entity_kind"] == "instance_settings" && result["entity_id"] == "local"
                             && result["state"] == expected && result["version"].number == version + 1
                     }, onSuccess: { _ in
-                        model.showError(enabled ? "Automatic resume is now off." : "Automatic resume is now on.")
+                        model.showError(enabled ? "Interrupted sessions now wait for you." : "Interrupted sessions can now resume automatically.")
                     })
                 }.desktopAction(.secondary).disabled(model.pending != nil)
             }
         } else {
-            Text("Automatic resume settings are unavailable. Refresh diagnostics.")
+            Text("Cannot check how interrupted sessions resume. Refresh diagnostics.")
         }
     }
 
@@ -1241,7 +1232,7 @@ private struct RestartPanel: View {
                     } else if outcome["reason_code"] == "restart.provider_failure_hold" {
                         Text("Open Recovery to review the provider hold.")
                     } else if outcome["reason_code"] == "restart.trip_not_ready" {
-                        Text("Review this project in Project settings.")
+                        Text("Review this project in Project setup.")
                     } else if receipt["omitted_ids"].items.contains(outcome["session_id"]) {
                         Text("Preview restart and review the current conditions before trying again.")
                     }
@@ -1300,6 +1291,7 @@ private struct LegacyImport: View {
     @State private var sequence = 0
     @State private var importedID = ""
     private var project: J { model.project }
+    private var tripReady: Bool { model.state.workflowForProject(project.id).tripReady }
     private var version: J { project["version"] }
     private var pathProblem: String? {
         if path.isEmpty { return "Choose a file or enter its full path." }
@@ -1341,14 +1333,23 @@ private struct LegacyImport: View {
             }
             Divider()
             HStack {
+                if !project.isNull && !tripReady {
+                    Text("Legacy tasks use TRIP. Check the team for this project before importing.")
+                        .foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
                 Spacer()
                 if let preview, matches(preview) {
                     Button("Preview again") { requestPreview() }.desktopAction(.secondary)
-                    Button("Import task…") { submit(preview) }
-                        .desktopAction(.primary).disabled(model.pending != nil)
+                    if tripReady {
+                        Button("Import task…") { submit(preview) }
+                            .desktopAction(.primary).disabled(model.pending != nil)
+                    }
                 } else {
                     Button("Preview import") { requestPreview() }
-                        .desktopAction(.primary).disabled(pathProblem != nil || project.isNull || reading)
+                        .desktopAction(tripReady ? .primary : .secondary).disabled(pathProblem != nil || project.isNull || reading)
+                }
+                if !project.isNull && !tripReady {
+                    Button("Finish setup") { model.openProjectSetup() }.desktopAction(.primary)
                 }
             }
         }
@@ -1480,6 +1481,10 @@ private struct LegacyImport: View {
         let result = item.result, destination = item.destination
         let fields = result["frontmatter"]
         guard matches(item), preview?.result == result else { return model.changedSelection() }
+        guard model.state.workflowForProject(destination.id).tripReady else {
+            model.showError("Finish TRIP setup for this project before importing a task.")
+            return
+        }
         let body: J = ["kind": "legacy_import", "operation_id": .string(UUID().uuidString),
                        "project_id": destination["id"], "expected_project_version": destination["version"],
                        "source": result["source"], "expected_source_hash": result["source_hash"]]
@@ -1924,7 +1929,7 @@ private struct ProviderFailures: View {
         let affected = model.state["active_sessions"].items.filter { session in
             let selected = !model.task.isNull && session["task_id"].text == model.taskID
             let setup = !model.project.isNull && session["setup_operation_id"].recorded
-                && session["setup_operation_id"] == model.project["trip"]["setup_operation_id"]
+                && model.state.matchesTripSetup(session["setup_operation_id"], for: model.project)
             return (selected || setup) && (!session["provider_failure_holds"].items.isEmpty
                 || !session["failed_session_stop"].isNull || !session["failure_stop_pause"].isNull
                 || (session["status"] == "running" && !session["native_turn"]["failure"].isNull))
@@ -1941,7 +1946,7 @@ private struct ProviderFailures: View {
                     DiagnosticDetails("Session \(session.id)", "Run \(session["attempt_id"].text)")
                     if session["setup_operation_id"].recorded {
                         Text("Agent checks · \(model.project["display_name"].text)")
-                        Button("Project settings") { model.navigate(.projects) }.desktopAction(.navigation)
+                        Button("Project setup") { model.navigate(.projects) }.desktopAction(.navigation)
                     } else {
                         Button("Open session") {
                             guard sessions.contains(session) else { return model.changedSelection() }
@@ -2057,7 +2062,7 @@ private struct ProviderFailures: View {
               hold.agrees(with: session, on: "task_id", "attempt_id", "role_generation_id", "transcript_epoch"),
               session["provider_failure_holds"].items.contains(hold) else { return false }
         if session["setup_operation_id"].recorded {
-            return session["setup_operation_id"] == model.project["trip"]["setup_operation_id"]
+            return model.state.matchesTripSetup(session["setup_operation_id"], for: model.project)
         }
         let attempt = model.task["active_attempt"]
         return hold["task_id"] == model.task["id"] && hold["task_version"] == model.task["version"]

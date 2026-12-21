@@ -21,6 +21,7 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 mod history_reads;
+pub(crate) mod project_setup;
 pub(crate) mod task_access;
 
 pub(crate) use history_reads::{
@@ -2629,6 +2630,7 @@ pub fn execute_with_runtime(
             if *ready {
                 crate::trip::require_project_ready(&transaction, project_id)?;
             }
+            project_setup::require_trip_roles(&transaction, project_id, role_overrides)?;
             let lifecycle = if *ready { "ready" } else { "backlog" };
             let defaults: serde_json::Value = serde_json::from_str(&project_settings)?;
             let id = insert_task_rows(
@@ -5253,10 +5255,62 @@ pub fn role_preparations(
     role_socket: &std::path::Path,
     executable: &std::path::Path,
 ) -> Result<Vec<serde_json::Value>> {
+    role_preparations_for(
+        store,
+        RoleSubject::Task(task_id),
+        hooks,
+        role_socket,
+        executable,
+    )
+}
+
+pub fn project_role_preparations(
+    store: &Store,
+    project_id: &str,
+    hooks: &crate::providers::HookAssets,
+    role_socket: &std::path::Path,
+    executable: &std::path::Path,
+) -> Result<Vec<serde_json::Value>> {
+    role_preparations_for(
+        store,
+        RoleSubject::Project(project_id),
+        hooks,
+        role_socket,
+        executable,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum RoleSubject<'a> {
+    Task(&'a str),
+    Project(&'a str),
+}
+
+fn role_preparations_for(
+    store: &Store,
+    subject: RoleSubject<'_>,
+    hooks: &crate::providers::HookAssets,
+    role_socket: &std::path::Path,
+    executable: &std::path::Path,
+) -> Result<Vec<serde_json::Value>> {
+    let (task_id, project_id) = match subject {
+        RoleSubject::Task(id) => (Some(id), None),
+        RoleSubject::Project(id) => (None, Some(id)),
+    };
     let requested = {
         let connection = store.lock()?;
-        let mut statement = connection.prepare(
-            "SELECT rs.role,rs.revision,rs.config_json,
+        let (sql, id) = match subject {
+            RoleSubject::Project(project_id) => {
+                crate::trip::require_project_ready(&connection, project_id)?;
+                (
+                    "SELECT r.key, NULL, r.value, p.repository_path
+                  FROM projects p, json_each(p.settings_json,'$.roles') r
+                  WHERE p.id=?1 AND p.internal_purpose IS NULL ORDER BY r.key",
+                    project_id,
+                )
+            }
+            RoleSubject::Task(id) => (
+                "SELECT rs.role,rs.revision,rs.config_json,
                     COALESCE((SELECT w.path FROM attempts a JOIN workspaces w ON w.attempt_id=a.id
                       WHERE a.task_id=t.id AND w.state='ready' ORDER BY a.created_at DESC LIMIT 1),
                       p.repository_path)
@@ -5265,12 +5319,15 @@ pub fn role_preparations(
              WHERE t.id=?1 AND rs.revision=(SELECT MAX(current.revision)
                FROM role_settings current WHERE current.task_id=rs.task_id AND current.role=rs.role)
              ORDER BY rs.role",
-        )?;
+                id,
+            ),
+        };
+        let mut statement = connection.prepare(sql)?;
         let rows = statement
-            .query_map(params![task_id], |row| {
+            .query_map(params![id], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<i64>>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                 ))
@@ -5279,6 +5336,9 @@ pub fn role_preparations(
         rows
     };
     if requested.is_empty() {
+        let Some(task_id) = task_id else {
+            bail!("No team found. Choose a team in Project setup.")
+        };
         let connection = store.lock()?;
         let exists: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1)",
@@ -5341,32 +5401,46 @@ pub fn role_preparations(
                 };
                 let authority = {
                     let connection = store.lock()?;
-                    crate::trip::task_profile_preparation_authority_with_bundles(
-                        &connection,
-                        task_id,
-                        role,
-                        revision,
-                        &prepared.config,
-                        &store.compatibility_bundles,
-                    )
+                    match (subject, revision) {
+                        (RoleSubject::Task(task), Some(revision)) => crate::trip::task_profile_preparation_authority_with_bundles(
+                            &connection, task, role, revision, &prepared.config, &store.compatibility_bundles,
+                        ),
+                        (RoleSubject::Project(project), None) => crate::trip::project_role_preparation(
+                            &connection, project, &prepared.config, &store.compatibility_bundles,
+                        ),
+                        _ => bail!("Unexpected role settings revision"),
+                    }
                 };
                 let runtime_admission = {
                     let connection = store.lock()?;
                     let source = authority
                         .as_ref()
                         .ok()
-                        .map(|value| value.descriptor.source.as_str())
-                        .unwrap_or("task_override");
+                        .map(|value| value.source.as_str())
+                        .unwrap_or(if project_id.is_some() { "project_default" } else { "task_override" });
+                    // A saved preview only applies to one team and settings
+                    // revision. An older live session still needs recovery.
                     connection.query_row(
-                        "SELECT json_object('id',a.id,'scope_hash',a.scope_hash,'state',a.state,'fresh_call_count',a.fresh_call_count,'failure_reason',a.failure_reason,'failure_category',(SELECT json_extract(rr.metadata_json,'$.validation_observation.failure_category') FROM role_results rr WHERE rr.session_id=p.session_id AND rr.outcome='capability_observed' ORDER BY rr.created_at DESC LIMIT 1),'probe_state',p.state,'session_id',p.session_id,'session_status',s.status,'readiness',s.readiness_state,'hook_trust',s.hook_trust_state,'has_native_session',s.native_session_id IS NOT NULL),p.capability_identity_json
+                        "SELECT json_object('id',a.id,'scope_hash',a.scope_hash,'state',a.state,'fresh_call_count',a.fresh_call_count,'failure_reason',a.failure_reason,'failure_category',(SELECT json_extract(rr.metadata_json,'$.validation_observation.failure_category') FROM role_results rr WHERE rr.session_id=p.session_id AND rr.outcome='capability_observed' ORDER BY rr.created_at DESC LIMIT 1),'probe_state',p.state,'session_id',p.session_id,'session_status',s.status,'readiness',s.readiness_state,'hook_trust',s.hook_trust_state,'has_native_session',s.native_session_id IS NOT NULL),p.capability_identity_json,
+                            (p.settings_revision IS CASE WHEN ?4='task_override' THEN ?6 ELSE NULL END
+                             AND EXISTS(SELECT 1 FROM trip_project_state ps
+                               JOIN trip_config_revisions cfg ON cfg.id=ps.active_config_revision_id AND cfg.project_id=ps.project_id
+                               WHERE ps.project_id=a.project_id AND cfg.state='activated'
+                                 AND cfg.id=p.project_config_revision_id
+                                 AND cfg.configuration_hash=p.project_configuration_hash)) AS current_scope
                          FROM trip_runtime_probes p JOIN trip_runtime_admissions a ON a.id=p.admission_id
                          LEFT JOIN sessions s ON s.id=p.session_id
-                         WHERE a.project_id=(SELECT project_id FROM tasks WHERE id=?1)
+                         WHERE a.project_id=COALESCE(?5,(SELECT project_id FROM tasks WHERE id=?1))
                            AND ((?4='task_override' AND a.task_id=?1) OR (?4='project_default' AND a.task_id IS NULL))
-                           AND p.role=?2 AND p.capability_key=?3 ORDER BY a.created_at DESC LIMIT 1",
-                        params![task_id,role.to_string(),capability_key,source],
-                        |row|Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?)),
-                    ).optional()?.map(|(value, identity)| -> Result<_> {
+                           AND p.role=?2 AND p.capability_key=?3
+                           AND (current_scope OR s.status NOT IN ('exited','launch_failed'))
+                         ORDER BY current_scope,a.created_at DESC,a.rowid DESC LIMIT 1",
+                        params![task_id,role.to_string(),capability_key,source,project_id,revision],
+                        |row|Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?,row.get::<_,bool>(2)?)),
+                    ).optional()?.map(|(value, identity, current_scope)| -> Result<_> {
+                        if !current_scope {
+                            bail!("A previous check is still open. Finish or stop it in Project setup → History.")
+                        }
                         let mut admission: serde_json::Value = serde_json::from_str(&value)?;
                         let identity: serde_json::Value = serde_json::from_str(&identity)?;
                         if let Some(contract) = identity.pointer("/security_policy/qualification_contract") {
@@ -5402,8 +5476,8 @@ pub fn role_preparations(
                     "exact_runtime_reason":exact_reason,
                     "task_profile_activated":authority.as_ref().ok().is_some_and(|value|value.task_profile_activated),
                     "task_profile_reason":authority.as_ref().ok().and_then(|value|value.task_profile_reason.as_deref()),
-                    "task_profile_source":authority.as_ref().ok().map(|value|value.descriptor.source.as_str()),
-                    "adapter":authority.as_ref().ok().map(|value|value.descriptor.adapter_name.as_str()),
+                    "task_profile_source":authority.as_ref().ok().map(|value|value.source.as_str()),
+                    "adapter":authority.as_ref().ok().map(|value|value.adapter_name.as_str()),
                     "runtime_admission":runtime_admission,
                     "compatibility":prepared.config.compatibility.as_ref().map(|binding|
                         crate::provider_compatibility::matched_explanation(binding, generic_supported)),
@@ -5459,15 +5533,13 @@ fn missing_selection_observation(
         });
     match exact {
         None if receipts.iter().any(|receipt| same_role(&receipt)) => {
-            "The agent settings changed. Return to the task and choose Prepare and queue to check access again."
+            "The agent settings changed. Check the team again in Project setup."
         }
-        None => "This agent has not been verified yet. Open the task and choose Prepare and queue.",
+        None => "Check this agent in Project setup before starting.",
         Some(receipt) if json_text(receipt, "result") != Some("success") => {
-            "The last agent check did not succeed. Open the task and choose Prepare and queue to try again."
+            "The last agent check failed. Try again in Project setup."
         }
-        Some(_) => {
-            "A newer check replaced the saved result. Open the task and choose Prepare and queue."
-        }
+        Some(_) => "A newer check replaced this result. Review the team in Project setup.",
     }
 }
 
@@ -6073,7 +6145,7 @@ pub fn state(store: &Store) -> Result<AppStateDto> {
                         {
                             trip["readiness"] = "needs_upgrade_review".into();
                             trip["reason"] =
-                                "The workflow changed. Open the task and review the team.".into();
+                                "The workflow changed. Review the team in Project setup.".into();
                         }
                         trip
                     },
@@ -14275,9 +14347,7 @@ fn single_agent_probe_inputs(
             |row| row.get(0),
         )?;
         if !finished {
-            bail!(
-                "The probe task {task} of this admission is still open; finish or cancel it first"
-            )
+            bail!("The agent check is still open. Finish or cancel it in Project setup → History.")
         }
     }
     let profile = writer_profile_revision(connection, project_id, &profile_revision_id)?;
@@ -14294,7 +14364,7 @@ fn single_agent_probe_inputs(
         &config_hash,
     )?;
     if scope != stored_scope {
-        bail!("Project or agent settings changed. Return to the draft and choose Prepare and queue again.")
+        bail!("Project or agent settings changed. Check the connection again in Project setup.")
     }
     let binding = bundles
         .admission_policy(
@@ -14385,7 +14455,7 @@ fn start_single_agent_probe(
         "UPDATE profile_admissions SET probe_task_id=?1,state_reason=?2,updated_at=?3 WHERE id=?4 AND state='pending'",
         params![
             task_id,
-            "The agent check is queued. Return to the draft to follow its progress.",
+            "The agent check is queued. Follow it in Project setup.",
             now,
             admission_id
         ],
@@ -14584,7 +14654,7 @@ pub(crate) fn settle_single_agent_probe(store: &Store, attempt_id: &str) -> Resu
     transaction.execute(
         "UPDATE profile_admissions SET state_reason=?1,updated_at=?2 WHERE id=?3 AND state='pending'",
         params![
-            "The agent check finished. Return to the draft to continue preparation",
+            "The agent check finished. Continue in Project setup",
             now,
             admission_id
         ],
@@ -14883,6 +14953,12 @@ pub(crate) fn task_workflow_projection(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?)),
         )
         .optional()?;
+    let probe_admission_id = if family == "single_agent" || run_row.is_some() {
+        single_agent_probe_admission(connection, task_id)?
+    } else {
+        None
+    };
+    let agent_check = probe_admission_id.is_some();
     let run = match run_row {
         None => None,
         Some((
@@ -14939,11 +15015,10 @@ pub(crate) fn task_workflow_projection(
                 .optional()?
                 .flatten();
             let result_state = result.as_ref().map(|(dto, _)| dto.state.as_str());
-            let probe_admission_id = single_agent_probe_admission(connection, task_id)?;
             let (stage, stage_reason) = match (status.as_str(), phase.as_str(), result_state) {
                 ("done", _, _) if probe_admission_id.is_some() => (
                     SingleAgentStage::ProbeEvidenceRecorded,
-                    "The agent check finished. This was a test. Return to the draft to continue preparation.".to_owned(),
+                    "The test finished. Continue in Project setup.".to_owned(),
                 ),
                 ("done", _, _) => (SingleAgentStage::Accepted, "You accepted this result. Integration into the repository is recorded separately.".to_owned()),
                 (_, _, Some("changes_requested")) => (SingleAgentStage::ChangesRequested, "You requested changes; a linked new run continues the work.".to_owned()),
@@ -15148,6 +15223,7 @@ pub(crate) fn task_workflow_projection(
         }
     };
     Ok(Some(TaskWorkflowDto {
+        agent_check,
         completed_checkout_checks: Vec::new(),
         allow_parallel: task_allows_parallel(connection, task_id)?,
         preset: task_preset(connection, task_id)?,
@@ -15397,7 +15473,11 @@ fn workflow_execution_projection(
         let configurations = {
             let mut statement = connection.prepare(
                 "SELECT id,revision,content_hash,config_json,approved_at FROM execution_config_revisions
-                 WHERE project_id=?1 ORDER BY revision DESC LIMIT 10",
+                 WHERE project_id=?1 AND (id IN (SELECT id FROM execution_config_revisions
+                       WHERE project_id=?1 ORDER BY revision DESC LIMIT 10)
+                     OR id IN (SELECT execution_config_revision_id FROM profile_admissions
+                       WHERE project_id=?1 AND state='activated'))
+                 ORDER BY revision DESC",
             )?;
             let rows = statement
                 .query_map(params![project_id], |row| {
@@ -15496,8 +15576,10 @@ fn workflow_execution_projection(
             let mut statement = connection.prepare(
                 "SELECT id,profile_revision_id,execution_config_revision_id,state,state_reason,activated_at,updated_at,
                         probe_task_id
-                 FROM profile_admissions WHERE project_id=?1
-                 ORDER BY updated_at DESC,state='activated' DESC,rowid DESC LIMIT 50",
+                 FROM profile_admissions WHERE project_id=?1 AND (state='activated'
+                   OR id IN (SELECT id FROM profile_admissions WHERE project_id=?1
+                       ORDER BY updated_at DESC,state='activated' DESC,rowid DESC LIMIT 50))
+                 ORDER BY updated_at DESC,state='activated' DESC,rowid DESC",
             )?;
             let rows = statement
                 .query_map(params![project_id], |row| {
@@ -15528,17 +15610,17 @@ fn workflow_execution_projection(
                     let run = task_workflow_projection(connection, task_id)?
                         .and_then(|selection| selection.run);
                     admission.state_reason = Some(if lifecycle == "cancelled" {
-                        "The last check was cancelled. Choose Prepare and queue on the draft to review a new check."
+                        "The last check was cancelled. Start another in Project setup."
                     } else if run.as_ref().is_some_and(|run| run.stage == crate::domain::SingleAgentStage::ProbeEvidenceRecorded) {
-                        "The agent check finished. Return to the draft to continue preparation."
+                        "The agent check finished. Continue in Project setup."
                     } else if run.as_ref().is_some_and(|run| run.stage == crate::domain::SingleAgentStage::Blocked) {
-                        "Choose View agent check on the draft to review the problem. Choose Cancel task on the failed check before trying again."
+                        "Open Project setup → History and choose View agent check. Cancel the failed check before retrying."
                     } else if run.as_ref().is_some_and(|run| run.stage == crate::domain::SingleAgentStage::NeedsAction) {
-                        "The agent needs your input. Choose View agent check on the draft to respond."
+                        "The agent needs your input. Open Project setup → History and choose View agent check."
                     } else if lifecycle == "ready" {
                         "The agent check is queued. AgentPane needs the result before this agent can start."
                     } else {
-                        "The agent check is still open. Choose View agent check on the draft to review or cancel it."
+                        "The agent check is still open. Review or cancel it in Project setup → History."
                     }.into());
                 }
             }
@@ -15550,7 +15632,11 @@ fn workflow_execution_projection(
                 admission.probe_available = true;
             }
         }
+        let ready_writers = project_setup::ready_writers(connection, project_id)?;
         projects.push(ProjectExecutionDto {
+            trip_ready: crate::trip::project_team_ready(connection, project_id)?,
+            single_agent_ready: !ready_writers.is_empty(),
+            ready_writers,
             default_preset: preset.parse().map_err(|error: String| anyhow!(error))?,
             project_id: project_id.clone(),
             default_family: family.parse().map_err(|error: String| anyhow!(error))?,
@@ -16053,7 +16139,7 @@ pub fn execute_workflow_command(
                 &config_hash,
             )?;
             if scope != stored_scope {
-                bail!("Project or agent settings changed. Return to the draft and choose Prepare and queue again.")
+                bail!("Project or agent settings changed. Check the connection again in Project setup.")
             }
             // Only a settled probe of this admission counts. Its key covers
             // the profile, this prepared scope and the native identity the
@@ -16135,17 +16221,32 @@ pub fn execute_workflow_command(
             expected_version,
             selection,
             ..
-        } => set_task_workflow(&transaction, task_id, *expected_version, selection, &now).map(
-            |state| {
-                result(
-                    operation_id,
-                    "task",
-                    task_id.clone(),
-                    Some(expected_version + 1),
-                    state,
-                )
-            },
-        )?,
+        } => {
+            let (project, family): (String, String) = transaction.query_row(
+                "SELECT t.project_id,COALESCE(s.family,'trip') FROM tasks t
+                 LEFT JOIN task_workflow_selections s ON s.task_id=t.id WHERE t.id=?1",
+                [task_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if selection.family.as_str() != family {
+                project_setup::require_selection(&transaction, &project, Some(selection))?;
+                if selection.family == crate::domain::WorkflowFamily::Trip
+                    && selection.trip_team.is_none()
+                {
+                    let team = project_setup::active_team(&transaction, &project)?;
+                    apply_trip_team(&transaction, task_id, &team, &now)?;
+                }
+            }
+            let state =
+                set_task_workflow(&transaction, task_id, *expected_version, selection, &now)?;
+            result(
+                operation_id,
+                "task",
+                task_id.clone(),
+                Some(expected_version + 1),
+                state,
+            )
+        }
         WorkflowCommand::AcceptResult {
             task_id,
             attempt_id,
@@ -16271,12 +16372,14 @@ pub fn execute_workflow_command(
                     crate::store::freeze_conversation_source_in(&transaction, project_id, input)
                 })
                 .transpose()?;
+            project_setup::require_selection(&transaction, project_id, selection)?;
             // An explicit team owns every role. Install it with the workspace
             // selection below, without creating throwaway default revisions.
-            let role_defaults = selection
-                .and_then(|choice| choice.trip_team.as_ref())
-                .is_none()
-                .then_some(&defaults);
+            let role_defaults = (family == crate::domain::WorkflowFamily::Trip
+                && selection
+                    .and_then(|choice| choice.trip_team.as_ref())
+                    .is_none())
+            .then_some(&defaults);
             let id = insert_task_rows(
                 &transaction,
                 project_id,
@@ -16369,14 +16472,7 @@ fn apply_trip_team(
 ) -> Result<()> {
     let mut overrides = serde_json::to_value(&team.roles)?;
     if let Some(preset) = &team.preset {
-        if uuid::Uuid::parse_str(&preset.id).is_err()
-            || preset.name.trim().is_empty()
-            || preset.name.chars().count() > 100
-            || preset.name.chars().any(char::is_control)
-            || preset.revision == 0
-        {
-            bail!("Choose a saved team revision or customize the team for this task")
-        }
+        project_setup::validate_preset(preset)?;
         // Display provenance only. Role launch reads role_settings.
         overrides["_preset"] = serde_json::to_value(preset)?;
     }

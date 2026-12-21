@@ -1903,6 +1903,10 @@ struct ActivityQuery {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/project_setup.rs"]
+mod project_setup_fixture;
+
+#[cfg(test)]
 pub(crate) mod web_operation_tests {
     include!("server/operation_test_support.rs");
     use crate::config::InstancePaths;
@@ -3462,6 +3466,55 @@ updated: 2026-01-01T00:00:00Z
             .as_str()
             .unwrap()
             .contains("source changed after preview"));
+
+        let blocked = send(request.clone()).await;
+        assert_eq!(blocked.status(), StatusCode::CONFLICT);
+        let body = knowledge_response_json(blocked).await;
+        assert_eq!(body["operation_id"], "legacy-op");
+        assert_eq!(body["outcome_unknown"], false);
+        assert!(body["error"].as_str().unwrap().contains("Project setup"));
+
+        {
+            // Use the normal import route after checking this project. The
+            // rejected request must not have consumed the operation ID.
+            let db = state.app.store.lock().unwrap();
+            db.execute_batch(
+                "INSERT INTO projects(id,display_name,repository_path,repository_identity,base_revision,internal_purpose,created_at,updated_at)
+                   VALUES('fixture','Checks','/tmp/fixture','test-fixture','base','trip_setup_fixture','now','now');
+                 INSERT INTO trip_setup_operations(id,project_id,fixture_project_id,state,target_inventory_json,proposal_json,created_at,updated_at)
+                   VALUES('setup','project','fixture','activated','{}','{}','now','now');
+                 INSERT INTO trip_config_revisions(id,project_id,revision,state,config_json,adapters_json,preflight_json,verification_json,source_hash,overlay_hash,configuration_hash,created_at)
+                   VALUES('config','project',1,'activated','{}','{}','{}','{}','source','overlay','hash','now');",
+            ).unwrap();
+            db.execute(
+                "INSERT INTO trip_project_state(project_id,readiness,reason,detected_installation,setup_operation_id,
+                    active_config_revision_id,workflow_id,package_version,upstream_source_hash,overlay_hash,updated_at)
+                 VALUES('project','ready','tested','compatible','setup','config',?1,?2,?3,?4,'now')",
+                params![crate::trip::WORKFLOW_ID,crate::trip::PACKAGE_VERSION,crate::trip::source_hash(),crate::trip::overlay_hash()],
+            ).unwrap();
+            let roles = [
+                "manager",
+                "explorer",
+                "plan_reviewer",
+                "implementer",
+                "code_reviewer",
+                "final_verifier",
+            ]
+            .into_iter()
+            .map(|role| {
+                (
+                    role,
+                    json!({"provider":"codex","model":"test","effort":"high"}),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+            db.execute(
+                "UPDATE projects SET settings_json=?1 WHERE id='project'",
+                [json!({"roles":roles,"trip_config_revision_id":"config"}).to_string()],
+            )
+            .unwrap();
+            super::project_setup_fixture::seed_previous_project_checks(&db, "project");
+        }
 
         let response = send(request.clone()).await;
         assert_eq!(response.status(), StatusCode::OK);

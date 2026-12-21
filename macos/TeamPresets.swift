@@ -89,6 +89,7 @@ struct TeamPresetsView: View {
                 }
                 Text("Reuse a TRIP team across projects on this Mac. Each project keeps its own access checks and permissions.")
                     .foregroundColor(.secondary)
+                TripExplanation()
                 if let presets = library.presets {
                     if presets.isEmpty {
                         Text("Start with the recommended team or copy an existing project team.").font(.headline)
@@ -172,26 +173,12 @@ struct TeamPresetsView: View {
     }
 }
 
-struct TaskWorkflowPicker: View {
-    @Binding var single: Bool
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text("Workflow").font(.headline)
-            Picker("Workflow", selection: $single) {
-                Text("TRIP").tag(false)
-                Text("Single agent").tag(true)
-            }.labelsHidden().frame(maxWidth: .infinity)
-        }.frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
 struct TaskTeamPicker: View {
     @ObservedObject var model: DesktopModel
-    @Binding var single: Bool
     let defaults: [String: TicketRole]
     @Binding var roles: [String: TicketRole]
     @Binding var reference: J
+    var forSetup = false
     var library = PresetLibrary()
     @State private var editing: TeamEdit?
 
@@ -204,40 +191,44 @@ struct TaskTeamPicker: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 16) {
-                TaskWorkflowPicker(single: $single)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Team preset").font(.headline)
-                    Menu {
-                        if defaults.count == RunRole.tripOrder.count {
-                            Button("Current team") { select([:], .null) }
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Team preset").font(.headline)
+                Menu {
+                    if defaults.count == RunRole.tripOrder.count {
+                        Button("Current team") { select([:], .null) }
+                    }
+                    if forSetup { Button("Recommended · Codex") { select(TeamPreset.recommended, .null) } }
+                    if let presets = library.presets {
+                        ForEach(presets.filter { forSetup || $0.roles == defaults }) { preset in
+                            Button(preset.name + " · v" + String(preset.revision)) { select(preset.roles, preset.reference) }
                         }
-                        Button("Recommended · Codex") { select(TeamPreset.recommended, .null) }
-                        if let presets = library.presets {
-                            ForEach(presets) { preset in
-                                Button(preset.name + " · v" + String(preset.revision)) { select(preset.roles, preset.reference) }
-                            }
+                        if forSetup {
                             Divider()
                             Button("New preset…") { editing = TeamEdit(roles: resolved.isEmpty ? TeamPreset.recommended : resolved, name: "New team") }
                         }
-                    } label: { Text(verbatim: label).lineLimit(1) }
-                    .frame(maxWidth: .infinity)
-                    .accessibilityLabel("Team preset")
-                }.frame(maxWidth: .infinity, alignment: .leading)
-            }
-            if library.presets == nil { Text("Saved presets unavailable. Your choices still work for this task.").foregroundColor(.orange) }
+                    }
+                } label: { Text(verbatim: label).lineLimit(1) }
+                .frame(maxWidth: .infinity)
+                .accessibilityLabel("Team preset")
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            if library.presets == nil { Text("Saved presets unavailable. Review the selected roles.").foregroundColor(.orange) }
             HStack {
                 Text(verbatim: Set(resolved.values.map { providerName($0.provider) }).sorted().joined(separator: " · "))
                     .font(.caption).foregroundColor(.secondary).lineLimit(1)
                 Spacer()
-                Button("Customize for this task…") { editing = TeamEdit(roles: resolved.isEmpty ? TeamPreset.recommended : resolved) }
-                    .buttonStyle(.link)
+                if forSetup {
+                    Button("Customize team…") { editing = TeamEdit(roles: resolved.isEmpty ? TeamPreset.recommended : resolved) }
+                }
             }
-            if let notice = resolved["manager"]?.managerWatchNotice {
+            if forSetup, let notice = resolved["manager"]?.managerWatchNotice {
                 Text(verbatim: notice)
                     .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             DisclosureGroup("Review roles") { PresetRows(roles: resolved) }
+            if !forSetup && resolved != defaults {
+                Text("This team no longer matches Project setup. Choose Current team or recheck the preset in Project setup.")
+                    .foregroundColor(.red).fixedSize(horizontal: false, vertical: true)
+            }
         }
         .sheet(item: $editing) { edit in
             TeamEditor(model: model, edit: edit, forTask: true) { choices, preset in
@@ -253,6 +244,37 @@ struct TaskTeamPicker: View {
     }
 }
 
+extension RunRole {
+    static func purpose(_ key: String) -> String {
+        switch key {
+        case "manager": return "Plans the work and asks you for decisions."
+        case "explorer": return "Finds the relevant files and explains how they work."
+        case "plan_reviewer": return "Checks the plan before anyone edits files."
+        case "implementer": return "Makes the changes and reports the results."
+        case "code_reviewer": return "Looks for mistakes or missing tests."
+        case "final_verifier": return "Independently checks the result in a fresh session."
+        default: return ""
+        }
+    }
+}
+
+struct TripExplanation: View {
+    var body: some View {
+        DisclosureGroup("How does TRIP work?") {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("The team plans, edits and reviews a change. Follow the work in Watch. You decide whether to accept the result.")
+                ForEach(RunRole.tripOrder, id: \.self) { role in
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: RunRole.symbol(role)).frame(width: 18).foregroundColor(RunRole.color(role))
+                        Text(role.roleTitle).fontWeight(.medium).frame(width: 118, alignment: .leading)
+                        Text(RunRole.purpose(role)).foregroundColor(.secondary)
+                    }
+                }
+            }.fixedSize(horizontal: false, vertical: true).padding(.vertical, 10)
+        }
+    }
+}
+
 private struct PresetRows: View {
     let roles: [String: TicketRole]
     var edit: ((String) -> Void)?
@@ -261,7 +283,7 @@ private struct PresetRows: View {
         ForEach(RunRole.tripOrder, id: \.self) { role in
             HStack {
                 Image(systemName: RunRole.symbol(role)).foregroundColor(RunRole.color(role)).frame(width: 17)
-                Text(desktopWords(role).capitalized).frame(minWidth: 112, alignment: .leading)
+                Text(role.roleTitle).frame(minWidth: 112, alignment: .leading).help(RunRole.purpose(role))
                 Text(verbatim: roles[role]?.summary ?? "Choose a model").foregroundColor(.secondary).lineLimit(2)
                 Spacer()
                 if let edit {
@@ -295,7 +317,12 @@ private struct TeamEditor: View {
             Text(forTask ? "Choose a team" : edit.replacing == nil ? "New team preset" : "Edit team preset")
                 .font(.title2.bold())
             if naming { TextField("Team name", text: $name).textFieldStyle(.roundedBorder) }
-            PresetRows(roles: roles) { key in role = EditingRole(id: key, value: roles[key] ?? TicketRole(.null)) }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 7) {
+                    PresetRows(roles: roles) { key in role = EditingRole(id: key, value: roles[key] ?? TicketRole(.null)) }
+                    TripExplanation()
+                }
+            }.frame(height: 290)
             Text("Only the Implementer can edit files. Access is checked separately in each project.")
                 .foregroundColor(.secondary)
             if !problem.isEmpty { Text(verbatim: problem).foregroundColor(.orange) }
@@ -305,7 +332,7 @@ private struct TeamEditor: View {
                 Spacer()
                 if forTask && !naming {
                     Button("Save as preset…") { naming = true }.disabled(library.presets == nil)
-                    Button("Use once") { apply(roles, .null) }.desktopAction(.primary)
+                    Button("Use for setup") { apply(roles, .null) }.desktopAction(.primary)
                         .disabled(roles.values.contains { !$0.complete } || roles.count != RunRole.tripOrder.count)
                 } else {
                     if forTask { Button("Back") { naming = false } }
@@ -343,6 +370,7 @@ private struct RoleDialog: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Edit " + desktopWords(key).capitalized).font(.title2.bold())
+            Text(RunRole.purpose(key)).foregroundColor(.secondary)
             TicketRoleFields(model: model, role: key, value: $value)
             if !value.complete { Text("Choose a provider, model and effort.").foregroundColor(.orange) }
             HStack {

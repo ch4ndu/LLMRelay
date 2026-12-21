@@ -139,8 +139,16 @@ struct DecisionContext {
     }
 
     var reviewProject: some View {
-        Button("Project settings") {
+        if teamAccess.folderChanged {
+            return projectPanel("Repository", title: "Review project folder")
+        }
+        return projectPanel("Setup", title: "Project setup")
+    }
+
+    func projectPanel(_ panel: String, title: String) -> some View {
+        Button(title) {
             model.openOverview(.projects, revision: state["revision"].text, project: project.id, task: task.id)
+            if model.page == .projects && model.projectID == project.id { model.projectSetupPanel = panel }
         }.desktopAction(.navigation)
     }
 
@@ -231,7 +239,7 @@ struct DecisionContext {
     var waitingSessions: [J] {
         sessions.filter { session in
             session["setup_operation_id"].isNull && session["status"] == "running" &&
-                !session["native_prompt"].isNull && !session["native_prompt"]["dismissed"].flag &&
+                session.promptMatchesCurrentRun && !session["native_prompt"].isNull && !session["native_prompt"]["dismissed"].flag &&
                 !sessionRequests.contains { $0["target"]["session_id"] == session["id"] }
         }
     }
@@ -340,7 +348,7 @@ struct DecisionContext {
         runningManager && manager["terminal_input_supported"] == true && !managerKeyboardOnly
     }
     @ViewBuilder var managerKeyboardHelp: some View {
-        Text("In Watch, choose Take keyboard on the Manager’s terminal to type directly. Choose Return control when you finish.")
+        Text("In Watch, choose Take keyboard on the Manager’s terminal. Choose Finish typing to release it.")
         if page != .sessions {
             Button("Open Watch") {
                 guard current, targetMatches else { model.showError(DesktopError.stale.localizedDescription); return }
@@ -847,7 +855,7 @@ private struct TaskDecisions: View {
             } else if context.queuedWriterTest {
                 Text(verbatim: writerTestStatus(task, project: context.project, decisions: context.decisions))
             } else if context.run["probe_admission_id"].filled && context.run["stage"] == "waiting_to_start" {
-                Text("Return to your draft to continue preparing this agent.")
+                Text("Continue this agent check in Project setup.")
             } else if !checksFirst && !decisionFirst && progress["waiting_reason"].filled {
                 prose(progress["waiting_reason"].text)
             }
@@ -1144,7 +1152,9 @@ private struct TaskControls: View {
 
     @ViewBuilder private var ordinary: some View {
         if task["lifecycle"] == "backlog" {
-            if context.teamAccess.folderChanged { context.reviewProject }
+            if context.teamAccess.folderChanged || context.needsTeamSetup && !context.state.workflowForProject(context.project.id).tripReady {
+                context.reviewProject
+            }
             else { context.openTask }
         } else {
             let pending = verification
@@ -1419,9 +1429,9 @@ struct InboxReviewBar: View {
             } else {
                 HStack {
                     if context.single && context.run["probe_admission_id"].filled {
-                        Text("This check is part of preparing an agent. Return to your draft to continue.")
+                        Text("This check is part of setting up an agent.")
                         Spacer()
-                        Button("Back to board") { context.model.navigate(.board) }
+                        context.reviewProject
                     } else if context.terminal {
                         Text("This task is read-only.")
                         Spacer()
@@ -1429,16 +1439,18 @@ struct InboxReviewBar: View {
                     } else if context.needsTeamSetup {
                         Text(verbatim: context.setupHint)
                         Spacer()
-                        if context.teamAccess.folderChanged { context.reviewProject }
+                        if context.teamAccess.folderChanged || !context.state.workflowForProject(context.project.id).tripReady {
+                            context.reviewProject
+                        }
                         else { Button("Task settings") { context.model.navigate(.tickets) } }
                     } else if context.queuedWriterTest {
-                        Text(context.project["queue_paused"].flag ? "Test queued. Automatic start is off." : "Test queued.")
+                        Text("Agent check queued. Continue in Project setup.")
                         Spacer()
-                        Button("Open test in Decisions") { context.model.navigate(.decisions) }.desktopAction(.navigation)
+                        context.reviewProject
                     } else if context.attempt.id.isEmpty {
                         if context.task["lifecycle"] == "ready" {
                             Text(context.project["queue_paused"].flag && context.task["task_access"]["state"] != "active"
-                                 ? "Queued. Automatic start is off for this project."
+                                 ? "Queued. This project uses manual starts."
                                  : "Queued. Eligible tasks can start automatically.")
                         } else {
                             Text("Review the draft and check what’s needed to queue it.")
@@ -1613,10 +1625,10 @@ private struct ResultActions: View {
     let context: DecisionContext
     @ObservedObject private var model: DesktopModel
     @StateObject private var comparison: SavedComparison
-    @State private var composing = false
     @State private var carry = false
     @State private var showNotes = false
     @State private var acceptanceID: UUID?
+    @State private var discarding: String?
 
     init(context: DecisionContext, target: ChangeTarget) {
         self.context = context
@@ -1628,29 +1640,22 @@ private struct ResultActions: View {
     private var byteCount: Int { draft.utf8.count }
     private var canSend: Bool { context.changesBlock == nil && !draft.isEmpty && byteCount <= ReviewNote.limit }
     private var canAccept: Bool {
-        context.acceptanceBlock == nil && comparison.target.isCurrent(model) && comparison.verified
+        draft.isEmpty && context.acceptanceBlock == nil && comparison.target.isCurrent(model) && comparison.verified
     }
     private var acceptanceEffect: String {
         let effect = context.main ? "Changes stay in your original folder. Nothing is committed." :
             "Your original folder stays unchanged. Export or apply these changes separately."
         let queue = ProjectQueue(model.workspaceIndex.byProject[context.project.id] ?? [])
         guard context.main, let next = queue.waiting.first(where: { $0.originalFolder }) else { return effect }
-        if context.project["queue_paused"].flag { return effect + " Automatic start is off." }
+        if context.project["queue_paused"].flag { return effect + " This project uses manual starts." }
         let first = queue.earlierTask(for: next, decisions: context.state["decisions"].items) ?? next
         return effect + " Next in this folder after checks · " + first.task["title"].text
-    }
-    private var draftWarning: String {
-        let count = context.lineNotes.count
-        if count == 0 { return "Accepting discards your unsent feedback." }
-        let comments = count == 1 ? "1 unsent comment" : "\(count) unsent comments"
-        return comparison.feedback.trimmed.isEmpty ? "Accepting discards \(comments)." :
-            "Accepting discards \(comments) and your unsent feedback."
     }
     private var acceptanceSummary: String {
         let checks = context.single ? context.run["selected_check_ids"].items.count :
             context.matching("trip_task_verification").count
         let status = checks == 0 ? "No checks selected." : (checks == 1 ? "1 check selected." : "\(checks) checks selected.")
-        return [acceptanceEffect, comparison.summary, comparison.previewSummary, status, draft.isEmpty ? "" : draftWarning]
+        return [acceptanceEffect, comparison.summary, comparison.previewSummary, status]
             .filter { !$0.isEmpty }.joined(separator: "\n")
     }
 
@@ -1668,8 +1673,8 @@ private struct ResultActions: View {
                     }
                 }.font(.callout).foregroundColor(.secondary)
                 Spacer(minLength: 0)
-                if !context.lineNotes.isEmpty {
-                    Button("Drafts (\(context.lineNotes.count))") { showNotes.toggle() }
+                if !draft.isEmpty {
+                    Button(comparison.feedbackTitle(context.lineNotes)) { showNotes.toggle() }
                         .popover(isPresented: $showNotes) {
                             ReviewNotes(model: model, comparison: comparison).padding().frame(width: 420)
                         }
@@ -1680,21 +1685,22 @@ private struct ResultActions: View {
                 Text("Verifying files before acceptance…").foregroundColor(.secondary)
             } else if !comparison.error.isEmpty || !comparison.unverified.isEmpty {
                 HStack {
-                    Text("Acceptance is blocked until the saved files can be verified.").foregroundColor(.orange)
-                    Button("Retry") { comparison.load(model, retry: true) }
+                    Text("Verify the saved files before accepting. Check that the original project is in place.").foregroundColor(.red)
+                    Button("Check again") { comparison.load(model, retry: true) }
+                }
+                DisclosureGroup("Expected project folder") {
+                    Text(verbatim: context.project["repository_path"].text).textSelection(.enabled)
+                    context.projectPanel("Repository", title: "Review project folder")
                 }
             }
-            if composing {
+            if comparison.editingFeedback {
                 editor
             } else {
                 if let reason = context.acceptanceBlock { Text(verbatim: reason).foregroundColor(.orange) }
                 if let reason = context.changesBlock, reason != context.acceptanceBlock {
                     Text(verbatim: reason).foregroundColor(.secondary)
                     if context.inactiveWriter {
-                        HStack {
-                            Button("New task") { model.newTicket() }.desktopAction(.navigation)
-                            DesktopHelp("Inactive agent", "You can still accept the saved work. Copy any feedback you want to keep before starting a new task.")
-                        }
+                        Button("Review project setup") { model.openProjectSetup() }.desktopAction(.navigation)
                     }
                 }
                 if context.single && !context.run["guidance_changes"].items.isEmpty {
@@ -1702,23 +1708,40 @@ private struct ResultActions: View {
                 }
                 Text(verbatim: acceptanceEffect)
                 if !draft.isEmpty {
-                    Text(verbatim: draftWarning).foregroundColor(.orange)
+                    Text("Send or discard the unsent feedback before accepting.").foregroundColor(.orange)
                 }
                 HStack {
-                    if !draft.isEmpty && context.changesBlock != nil {
-                        CopyReviewText(title: "Copy feedback", text: draft)
+                    if !draft.isEmpty {
+                        Button("Discard feedback…", role: .destructive) { discarding = draft }
+                            .disabled(model.pending != nil || model.busy || model.readOnly || model.confirmation != nil)
                     }
                     Spacer()
-                    Button("Request changes…") { composing = true }
+                    Button(draft.isEmpty ? "Request changes…" : "Edit and send…") { comparison.editingFeedback = true }
                         .desktopAction(.secondary).disabled(context.changesBlock != nil)
-                    Button("Mark done…") { submit(rework: false) }
+                    Button("Accept result…") { submit(rework: false) }
                         .desktopAction(.primary).disabled(!canAccept)
                 }
             }
         }
         .font(.callout)
         .onAppear { comparison.load(model) }
-        .onDisappear { comparison.feedback = "" }
+        .onDisappear {
+            comparison.feedback = ""
+            comparison.editingFeedback = false
+        }
+        .alert("Discard unsent feedback?", isPresented: Binding(get: { discarding != nil }, set: {
+            if !$0 { discarding = nil }
+        }), presenting: discarding) { snapshot in
+            Button("Keep feedback", role: .cancel) {}
+            Button("Discard feedback", role: .destructive) {
+                guard draft == snapshot, comparison.target.isCurrent(model), model.pending == nil, !model.busy,
+                      model.confirmation == nil else { model.showError(DesktopError.stale.localizedDescription); return }
+                comparison.feedback = ""
+                model.reviewNotes[comparison.target.key] = nil
+            }
+        } message: { _ in
+            Text("This removes your message and line comments for this result. You can’t undo it.")
+        }
         .onChange(of: comparison.verified) { verified in
             // The separate window can discover a verification failure while the sheet is open.
             guard !verified, let acceptanceID, model.confirmation?.id == acceptanceID else { return }
@@ -1742,7 +1765,7 @@ private struct ResultActions: View {
             if !draft.isEmpty { CopyReviewText(title: "Copy feedback", text: draft) }
             DesktopHelp("Send feedback", "Sending starts another run and can use provider credits. Your feedback and line comments, including file names and line numbers, use \(byteCount) of \(ReviewNote.limit) bytes.")
             Spacer()
-            Button("Hide feedback") { composing = false }.keyboardShortcut(.cancelAction)
+            Button("Hide feedback") { comparison.editingFeedback = false }.keyboardShortcut(.cancelAction)
                 .help("Keep editing later on this screen.")
             Button("Send feedback…") { submit(rework: true) }.desktopAction(.primary).disabled(!canSend)
         }
@@ -1754,7 +1777,7 @@ private struct ResultActions: View {
             model.showError(DesktopError.stale.localizedDescription)
             return
         }
-        let title = rework ? "Send feedback" : "Mark done"
+        let title = rework ? "Send feedback" : "Accept result"
         let result = context.run["result"]
         let attempt = context.attempt
         let notes = context.lineNotes
@@ -1786,7 +1809,7 @@ private struct ResultActions: View {
         }
         context.submit(title, request, effect, route: context.single ? .workflow : .command) {
             comparison.feedback = ""
-            composing = false
+            comparison.editingFeedback = false
             model.reviewNotes[comparison.target.key]?.removeAll { notes.contains($0) }
         }
         if !rework { acceptanceID = model.confirmation?.id }
@@ -1858,8 +1881,9 @@ private struct PlanConsent: View {
                         $0["project_id"] == context.project["id"] &&
                             $0["config_revision_id"] == attempt["config_revision_id"] && $0["enabled"].yes
                     }) {
-                        Text("No checks are available for this run. Finish or cancel the run before adding a command in Project settings → Checks.").foregroundColor(.orange)
-                        context.reviewProject
+                        Text("This run has no available tests. Finish or cancel it before adding a test in project settings.")
+                            .foregroundColor(.orange)
+                        context.projectPanel("Tests", title: "Review project tests")
                     } else if !hasChecks {
                         Text("This plan has no checks. Ask the Manager to include a project check.").foregroundColor(.orange)
                     } else if !ready {
@@ -2251,8 +2275,8 @@ private struct SingleRun: View {
                     }
                 }
                 if run["probe_admission_id"].filled {
-                    Text("This is an agent check. Return to your draft to continue.")
-                    Button("Back to board") { context.model.navigate(.board) }
+                    Text("This task checks an agent’s access.")
+                    context.reviewProject
                 }
                 if result.isNull { Text("The agent has not submitted a result yet.") }
                 else { resultEvidence }

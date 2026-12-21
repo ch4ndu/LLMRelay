@@ -17,67 +17,47 @@ Choose an existing Git repository with **Choose folder…** or paste its
 absolute path. The folder picker supplies the project name if it is blank.
 Review the name, path, branch and commit. Choose **Review project…** and
 confirm **Add project**.
-Automatic start is off. Separate copies begin at the registered commit.
-Local edits stay in the original folder. If the branch moves to a new
-commit during confirmation, review the folder again.
+Adding a folder is free. The board starts in **Manual** mode.
+Separate copies begin at the registered commit. Local edits stay in the
+original folder. If the branch moves during confirmation, review it again.
+
+Choose **Finish setup** on the project board. Sign in through the provider’s
+usual CLI. Set up [one workflow](#choose-your-setup-path) to unlock **New task**
+for this project. You can leave the other workflow for later. No sample task
+is needed. **Providers** shows what the installed tools support on this Mac.
+**Project settings → History** shows what you’ve verified for this project.
+
+After setup, choose **Open board**, then **New task** (⌘N). Only ready workflows
+appear. If both are ready, use **Workflow** on each task. To change the
+starting choice for future tasks, use **Project settings → Repository →
+Default workflow for new tasks**. See [creating a task and starting the queue](WORKFLOWS.md#create-and-run-tasks)
+and [choosing a workspace](#choose-a-task-checkout).
+
+Keep the app open during checks. You can browse while they run. To continue,
+choose **Return to setup** or **Return to task** in the banner.
+
+- **Review permission** opens the exact request. If it changed, check
+  **More → Sessions → Needs you**.
+- For a provider prompt, choose **Open terminal → Take keyboard**. Review
+  the folder and any hooks, then choose **Finish typing** after answering.
+  **Watch activity** shows read-only output. **Open session** shows details.
+- **Stop setup** or **Stop preparing** prevents the next step. Sessions already
+  running can continue. Review the [remaining checks](#interruptions-during-preparation)
+  before resuming. Each approved start or follow-up may use credits.
+
+**Before stepping away with Claude**, open Claude Code in the project
+folder and review any trust request. Team checks can use a different test
+repository. Only trust folders you recognize. A new workspace can require
+its own decision, even with [full access for one task](SECURITY.md#full-access-for-this-task).
 
 The service checks the physical repository identity and current revision.
 Relinking requires the same physical repository and no active attempt.
 Revalidate the current path after committing changes to use that commit for
 new tasks.
 
-Select a project in the sidebar. Choose **New task** (⌘N) or **+** in
-**To do**. Describe the change and how to tell it worked. Choose the
-[workflow](#choose-your-setup-path) and [workspace](#choose-a-task-checkout)
-for this task. A project can use both workflows. Save a team in **Team
-presets** to reuse the six provider, model and effort choices. Use the
-board’s **…** menu to open **Project settings**.
-Under **Repository & defaults**, **Default workflow for new tasks** changes
-only the initial choice for future tasks.
-
-Sign in through each provider’s CLI. Use [Providers](#providers-local-inspection)
-to check compatibility. **Add to To do** starts preparation for a new task.
-For an existing project draft, open **Task settings → Prepare and queue**.
-AgentPane reuses matching results and asks before paid checks. One start or
-follow-up can make several paid requests. Keep the app open. Approved checks
-for a saved task can continue while you browse or write another draft.
-Finish or stop the current checks before preparing another task. When
-preparing a Single agent profile from an open editor, keep that draft open.
-
-To let one task run unattended, choose **Separate workspace**, then turn on
-**Full access for this task** and choose **Save and review access…**. On a
-saved draft, choose **Review full access…**. AgentPane checks the installed
-tools before offering paid setup. A CLI can support ordinary tasks while
-still needing prompts. In that case, leave full access off or change agents.
-
-**Before stepping away with Claude**, open Claude Code in the project
-folder and review any trust request. Team checks can use a different test
-repository. Trusting that folder may still leave the project waiting.
-Only trust folders you recognize. A new workspace can require its own
-decision.
-
-- Choose **Review permission** for a pending Single agent test request. If
-  it has changed, find the current request in **More → Sessions → Approvals**.
-- In the preparation banner, choose **Open terminal** to answer a provider
-  prompt. Choose **Take keyboard**, then **Return control** when finished.
-  **Watch activity** shows read-only output. **Open session** shows session
-  details. Choose **Return to task** to review remaining choices.
-- Confirm queueing once the checks pass. A numbered position on the board
-  means the task is queued. Turn on **Automatic start** when eligible tasks
-  may run and use quota. See [running one task](WORKFLOWS.md#create-and-run-tasks)
-  to keep automatic start off.
-- With full access, review the folder, agents and commands before choosing
-  **Authorize and queue**. This one task can start with automatic start off.
-  See [what this allows](SECURITY.md#full-access-for-this-task).
-
 If a folder moved or its commit changed, choose **Review folder**. Confirm
 the checkout and commit before relinking. If the commit moves again, review
 it again. Check the saved instructions and role access after relinking.
-
-**Stop preparing** stops the next step. Sessions already running continue.
-After a restart, open the task, check the last request and review the remaining
-access and cost. The app checks saved results again and asks for fresh consent
-before starting more paid checks. See [recovery](OPERATIONS.md#start-here-when-something-needs-attention).
 
 Choose a repository without Git submodules. The snapshot system cannot
 represent a submodule’s revision and uncommitted contents together. Adding
@@ -85,40 +65,62 @@ a submodule during work also prevents snapshot verification and acceptance.
 
 ## Choose your setup path
 
-- [Single agent](#single-agent-setup) uses one writer and your review.
-- [TRIP](#trip-setup) uses a team for planning, implementation and review.
+- Choose [Single agent](#single-agent-setup) for one agent and your review.
+- Choose [TRIP team](#trip-setup) for planning, implementation and independent
+  reviews. Open **How does TRIP work?** to learn what each role does.
 
-A profile records an agent’s provider, model and settings. A check tests
-whether the installed CLI can use that profile with the required access.
+Choose **Continue**. To add the other workflow later, open **Project settings →
+Setup** and choose **Set up Single agent** or **Set up TRIP**. Selecting
+a provider or saving a team preset cannot grant project access. A profile
+records an agent’s provider, model and settings. A check tests whether the
+installed CLI can use that profile with the required access.
 
 The service uses the Mac account’s installed CLIs and a fixed PATH.
 It does not load your terminal’s shell startup files. Folder and hook trust
 still belong to the provider. Check the folder shown before agreeing.
 
+### Choose project tests
+
+A test tells you whether the change still works. At **What should pass
+before review?**, check each suggestion’s source and command. AgentPane
+looks at the registered commit. For example, a Swift package can suggest
+`swift test`, and a Rust project can suggest `cargo test`. TRIP may also
+show suggestions from the Manager.
+
+Choose **Add test** or enter one command per line. Commands run from the
+top of the task workspace. If no tests appear, check the project’s README
+or ask a teammate. Omit passwords and tokens. Review the text, select
+**Use these exact commands** and choose **Save and continue**. TRIP requires
+at least one test. For Single agent, you can **Continue without a test**.
+
+Saving a command does not run it. Running a test can execute project code
+on your Mac, including changes made by the agent. Check each command before
+approving a run or including it in **Full access for this task**.
+
 ## TRIP setup
 
-Choose a team on the task. AgentPane uses its built-in TRIP workflow and
-leaves project-local skills, Git settings and CLI preferences alone.
+AgentPane uses its built-in TRIP workflow. Project-local skills, Git
+settings and CLI preferences stay unchanged.
 
-1. Review the six agents, CLI versions, folder and cost in **Check this team**.
-   This permits up to six starts and five follow-ups for this team.
-   The Manager can read selected files. The Implementer can edit a separate
-   test folder. AgentPane starts and follows up with the agents automatically
-   within that approval. The Final Verifier always starts fresh.
-2. Review the Manager’s suggested commands. Enter at least one test command
-   for the project, one per line. Remove anything you do not trust and omit
-   secrets. Choose **Use these checks**. The Manager chooses applicable checks
-   for each plan. Approve those commands individually or include them in
-   this task’s full access confirmation.
-3. Confirm the proposed project defaults and commands. When saving a team
-   for a **Separate workspace** task, you may see **Also check task access
-   automatically**. Leave it off to review that request separately. Turning
-   it on allows one additional batch of up to six tests and five follow-ups
-   for this task and the displayed team and versions. These can use credits.
-4. AgentPane runs the approved missing checks and saves matching results.
-   Changes to the team, CLI, folder or task can require another review.
-   You still confirm queueing and any full access request. Trust prompts
-   and access to the original folder require separate decisions.
+1. Choose a **Team preset** or **Customize team…**. Open **Review roles**
+   to inspect the six choices. Choose **Check team…**.
+2. Review **Check this team**. The Manager can read selected project files.
+   Only the Implementer can edit the separate test folder. Approving allows
+   up to six starts and five follow-ups, each of which can use credits.
+   The Final Verifier starts fresh.
+3. [Choose the project tests](#choose-project-tests) when prompted.
+   AgentPane checks the remaining roles and shows which results it reused.
+   If a role says **Needs you**, return to the banner to answer the request.
+4. Review **Save this team for the project**, then the separate **Check
+   work access** request. This second check can use credits. It verifies
+   the permissions for tasks in a **Separate workspace**. **Original folder**
+   access requires its own review on the task.
+
+New tasks offer the current team and presets that match it. To switch to
+a different team, choose **Project settings → Setup → Manage TRIP** and
+check that team first. The current team stays available while you review a
+replacement. Once you save the replacement, finish its access checks before
+creating new TRIP tasks. The Manager selects applicable tests for each plan.
 
 ### Choose an exact model
 
@@ -140,10 +142,11 @@ Full interactive qualification for those two providers is still pending.
 
 ### Interruptions during preparation
 
-Open the original draft and choose **Prepare and queue**. Review the
-remaining work before approving another paid check. If AgentPane reports an
-interruption, open **Project settings → Repository & defaults**. Only actions
-that apply to the recorded check appear.
+Return to **Project settings → Setup**. For a task-specific check, reopen
+the draft and choose **Prepare and queue…**. After a restart, review the
+last request before trying again. AgentPane rechecks saved results and
+asks before further paid work. Only actions that apply to the recorded
+check appear.
 
 - **Cancel unused preparation** is available before an agent claims it.
 - **Open sessions** shows a running check. **Stop check** requests a stop.
@@ -154,15 +157,15 @@ that apply to the recorded check appear.
   stopped. **Verify and cancel** ends that check and keeps the task.
   Neither action overrides a process that is still running or unaccounted for.
 
-To add test commands to an existing team, open **Project settings → Checks**.
-Review the additions, then check access and use the proposed checks when
+To add test commands to an existing team, open **Project settings → Tests**.
+Choose **Review additions…**, then check access and use the proposed checks when
 offered. Existing commands and team permissions stay intact. If access
 changed, prepare the task again. Saving commands does not run them.
 
 Keep the app and its data folder outside the project and its Git directory.
 TRIP uses a separate test folder for project checks. Trust applies only to
 the displayed folder and hooks. Answer trust prompts in the managed session,
-then choose **Return control** in Watch. A new worktree, changed hooks or a
+then choose **Finish typing** in Watch. A new worktree, changed hooks or a
 resumed CLI may prompt again.
 
 ### Standalone skills and earlier team configurations
@@ -208,12 +211,12 @@ explicit recovery. The migration action retains the original reviewed-plan and
 configuration binding; recovery does not restore old plan approval or start an
 agent automatically.
 
-**Providers → Verification history** shows recorded project and task checks.
+**Project settings → History** shows recorded project and task checks.
 A saved result can be stale even when the currently installed CLI is supported.
 
 ### Permissions during work
 
-In **More → Sessions → Approvals**, review the exact command and folder
+In **More → Sessions → Needs you**, review the exact command and folder
 for each request a supported Implementer sends. Choose **Allow once** or
 **Deny**. If **Allow future commands…** appears, review the scope and
 duration before saving a rule.
@@ -228,9 +231,11 @@ A reviewed configuration correction can add verification checks while the projec
 
 ## Providers: local inspection
 
-Open **Providers → Overview** and choose **Check all locally** or **Check
-again** beside one provider. Review the installed version and sign-in
-separately. **Compare CLI versions** checks a proposed version against
+Open **Providers → Overview**. Choose **Check all locally** or **Check
+locally** beside one provider. Use **Check again** to refresh its dated
+result. Review sign-in and supported features separately. Expand **Details**
+for the installed version. See **Usage** for account usage and capacity.
+Open **Compatibility updates** for update controls. **Compare CLI versions** checks a proposed version against
 the service’s current support list for TRIP and Single agent. Select the
 CLI, enter a version and choose **Compare**. Neither inspection uses model
 credits, installs a CLI or grants project access.
@@ -253,12 +258,12 @@ changed configuration in the project before starting a new session. If it
 is still unavailable, use a listed CLI build or wait for a reviewed update.
 You can keep using other providers. No update starts a paid check.
 
-For a paid check, return to the task. The service evaluates the exact agent,
-folder and permissions requested there.
+For a paid project check, return to **Project settings → Setup**. The service
+also checks task-specific permissions before work starts.
 
 Local inspection shows TRIP, Single agent writing and Codex Conversations
 separately. In **Conversations**, choose **Check Codex locally**. When the
-version is compatible, use **Profile setup** to prepare, test and activate
+version is compatible, use **Chat setup** to prepare, test and activate
 a read-only profile. A writer check cannot activate conversations.
 
 A supported TRIP version still needs project verification for each selected
@@ -280,7 +285,7 @@ decide which checks are available.
 
 For AGY 1.5.25, 1.5.30, 1.5.31, 1.5.32 and 1.6.0, choose an isolated
 worktree and `gemini-4-neon-high` at high effort. Main checkout is unavailable.
-For Single agent, approve the test and activation on the task. For TRIP,
+For Single agent, approve the test and activation in Project setup. For TRIP,
 AgentPane checks the chosen roles and records the matching results. All six
 roles have earlier qualification records for those versions. Check the
 current version and role before relying on them. Repeat verification if
@@ -319,7 +324,7 @@ For an interactive role, use the managed terminal when AgentPane reports that it
    `? for shortcuts`, you are at the command prompt.
 2. Type `/mcp` and press Enter. Wait until the role server is connected
    and lists the role's tools.
-3. Press Escape to close the panel. Choose **Return control** in Watch.
+3. Press Escape to close the panel. Choose **Finish typing** in Watch.
    In an external terminal attachment, use Control–] to detach.
 
 A resumed session may need these steps again. Closing the window leaves the
@@ -344,7 +349,7 @@ again and return the keyboard after it lists the tools.
 An `exited_before_task_release` session has ended before the host recorded
 releasing its first task. Start a fresh qualification run if this occurs.
 
-**Providers → Verification history** also shows unresolved earlier checks.
+**Project settings → History** also shows unresolved earlier checks.
 Refresh an uncertain check before deciding whether to cancel remaining work.
 Refreshing never repeats a model call.
 
@@ -380,18 +385,21 @@ does not commit or merge changes.
 
 ## Single agent setup
 
-Choose **Single agent** on the task and select a writer. AgentPane checks
-the installed CLI and the saved settings. If needed, approve saving the
-settings, then review **Run one agent test?** The test can start on a
-separate copy even when automatic start is off. Other tasks stay queued.
-After a matching result, **Activate this agent?** makes that writer available
-for the project. Single agent preparation requires **Separate workspace**.
+1. In **Project settings → Setup**, choose **Single agent** or **Manage
+   Single agent**. Select an existing agent or choose a provider, model
+   and effort for a new one. Choose **Check connection**.
+2. Review any saved tests. If none are saved, [choose tests](#choose-project-tests)
+   or continue without one. Confirm any new agent settings.
+3. Review **Run one agent test?**. The agent can read and edit a separate
+   copy. This can use credits and start immediately, even in Manual mode.
+   No other queued task gains permission to run.
+4. Review the result and choose **Enable Single agent**. This makes the
+   verified agent available to tasks in this project. Activation starts
+   no work.
 
-If the check pauses, choose **View agent check** from the original draft.
-Review any requests. For a failed check, use **Cancel task** on the check
-itself and wait for it to stop. Return to the original draft and choose
-**Prepare and queue** to review a replacement. A new paid check needs fresh
-approval. Cancelling the check keeps the original task.
+If a test pauses, use **Return to setup** to review the request. Check
+**Project settings → History** for earlier results. A replacement test
+needs fresh approval.
 
 A saved agent and its project settings have separate revisions. Checks
 apply to that exact pair, provider and project. Existing configurations
@@ -502,7 +510,12 @@ contract and appear as legacy diagnostics or mixed/unknown history.
 The service runs the checks below during preparation. You do not need to
 start the six agents or submit their reports yourself.
 
-Ready admission requires current ordinary proof for all six effective roles. If evidence is missing or stale, creating or updating a Ready task preserves the requested work as a pending backlog task. Legacy diagnostic reports include structured observations for every prescribed command. Functional-v2 uses typed challenge and continuity reports with command evidence correlated by the service. Publication validates the evidence for the frozen contract and rechecks the approved scope against current settings and configuration. A stale report remains historical evidence and cannot grant current authority.
+Creating a TRIP task requires a verified project team and at least one saved
+test. The service checks all six effective roles again before admitting
+work to the queue. A task that still needs task-specific checks can stay
+in the backlog until they pass.
+
+Legacy diagnostic reports include structured observations for every prescribed command. Functional-v2 uses typed challenge and continuity reports with command evidence correlated by the service. Publication validates the evidence for the frozen contract and rechecks the approved scope against current settings and configuration. A stale report remains historical evidence and cannot grant current authority.
 
 Ordinary task context exposes the activated project policy, exact configured check catalog and IDs, current check selection, and the accepted input shapes for the role's workflow commands. These descriptions do not authorize checks or supply agent results. Guidance identifies whether the current native invocation has actually received a correlated submission and may acknowledge it; queued or merely written guidance cannot be acknowledged. Project guidance paths are listed, but their file contents are not embedded; agents must report unavailable guidance rather than invent its contents. Setup-only reads are advertised only during setup discovery.
 
@@ -545,7 +558,8 @@ Retained runtime probes resume with a service-generated recall instruction that 
 The first retained invocation must finish its exact probes without reporting. An observed premature report makes that check fail instead of offering a recall. Probe commands cannot add shell wrappers, status echoes, or other tokens. Report acceptance and publication compare the prescribed attempts with the scoped hook records, including command counts, recognized shell tools, and the exact service executable for role commands. A fresh final invocation must have exactly one report attempt. A permanent mismatch prevents publication and preserves the report history for diagnosis. Hook payloads remain untrusted: matching them is a consistency requirement, not independent proof of execution or sandbox behavior, and it does not replace the other capability or human-approval gates.
 
 After a failed check, review the session and correct the problem. Return
-to the task for any further verification. A fresh check needs its own
+to **Project settings → Setup** for project checks or to the task for
+task-specific access. A fresh check needs its own
 challenge and cost approval. Earlier failures and spent calls remain recorded.
 
 The initial runtime context may expose `provider_model_observation` from one
@@ -570,8 +584,8 @@ passing evidence or retried automatically.
 
 Imported preflight files are installation evidence, not proof that a current local profile is Supported. Actual local evidence must cover the required role authority and native session semantics. Ordinary roles retain their own conversation; a final verifier always starts fresh for its frozen candidate. An interrupted final review remains incomplete instead of being resumed and relabelled fresh.
 
-The `capability` CLI remains a diagnostic surface. Use task preparation
-to start or resume runtime checks. Generic dispatch and diagnostic resume
+The `capability` CLI remains a diagnostic surface. Use project setup or
+task preparation to start or resume runtime checks. Generic dispatch and diagnostic resume
 cannot replace that process. Historical receipts remain tied to the original
 workflow and instance.
 
@@ -587,7 +601,7 @@ AgentPane retains local failure details for diagnosis. The sanitized export reta
 ## Interrupted setup and workspace recovery
 
 If an earlier file installation was interrupted, open **Project settings →
-Repository & defaults**. Review the files before choosing **Resume previously
+Repository**. Review the files before choosing **Resume previously
 approved file changes**. The service checks the original authorization and
 each file before continuing. Unexpected changes block recovery.
 
@@ -615,7 +629,7 @@ also have workflow files to check. A change in the working folder can conflict
 with the copy in Git. AgentPane checks before queueing, when a task is
 created as Ready, and again when it is picked up. It names the affected files
 and leaves them alone. Review and commit or restore the intended changes,
-then choose **Validate and relink** under **Project settings → Repository & defaults**. The same check reports
+then choose **Validate and relink** under **Project settings → Repository**. The same check reports
 a project folder that has moved past the registered commit.
 
 A reservation that already failed this way is kept as recorded history. When
@@ -640,8 +654,8 @@ Final Verifier always needs a new invocation.
 1. In **Providers → Overview**, choose **Check again** beside the provider
    and verify CLI sign-in. If a feature stays unavailable, check for signed
    updates and inspect the provider again, or use a listed version.
-2. Review the affected task’s agent or team. Choose **Prepare and queue**
-   on the draft and review the cost of any missing checks. A previous
+2. In **Project settings → Setup**, recheck the affected agent or team.
+   On a draft, choose **Prepare and queue…** to review any remaining costs. A previous
    project result cannot grant new task-specific or original-folder access.
 3. For Single agent, preparing a replacement uses no credits. Approve a
    new test separately. Only the latest matching result can activate the

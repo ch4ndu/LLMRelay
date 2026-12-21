@@ -1,4 +1,4 @@
-# Project ledger and accepted changes
+# Project memory and accepted changes
 
 Open a card from the board. **Overview** shows the request and decisions,
 **Changes** lists saved files, **Context** shows the project
@@ -7,7 +7,7 @@ to follow live sessions.
 
 ## Shared project history
 
-Choose a project and open **Project ledger**. Search by file name, task,
+Choose a project and open **Project memory → History**. Search by file name, task,
 agent or text. Use the calendar to limit results to one local day. **Older
 entries** continues a bounded search even when the current group has no hits.
 Open a task’s **Context** tab to see its instructions and Manager message
@@ -76,7 +76,7 @@ delivery. Earlier receipts may lack a match reason. Open the source to
 check the file and supporting check. A completed task’s **Overview** also
 links to lessons from that task.
 
-In **Project ledger → Lessons**, search observations, file paths or source
+In **Project memory → Lessons**, search observations, file paths or source
 task IDs. Use **Next page** to continue. Choose a receiving task and
 **Explain** to see the recorded selection or delivery. A missing record
 cannot tell you why an agent missed something. If evidence is pending,
@@ -100,7 +100,7 @@ available for a note or comparison.
   remain in human history. Future agent searches and old citations withhold
   matching assessments.
 
-Under **Projects → Repository & defaults → Project memory**, turn off
+Under **Project settings → Repository → Project memory**, turn off
 **Automatic memory** to stop capture and recall. You can still manage
 saved lessons. Reports made while off remain ordinary history. Re-enabling
 allows new attempts to select hints again. **Clear learned lessons**
@@ -153,5 +153,5 @@ Reopen the same task and choose **Resume Apply** or **Resume Undo**. AgentPane
 checks the complete backup, staged files and every destination before moving
 another file. If changes conflict, compare the project and backup. **Keep current
 files and stop delivery** explicitly releases the reservation while preserving
-the files exactly as they are. Pause automatic start first if you still need
-to reconcile a partial result. Request retries use the saved operation ID.
+the files exactly as they are. Choose **Manual** under **Start queued tasks** first
+if you still need to reconcile a partial result. Request retries use the saved operation ID.

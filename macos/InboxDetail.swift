@@ -76,10 +76,12 @@ private struct TaskPage: View {
                         .padding(inset).frame(maxWidth: .infinity, alignment: .leading)
                     }.id(tab)
                 }
-                Divider()
-                InboxReviewBar(context: context)
-                    .padding(.horizontal, inset).padding(.vertical, 13)
-                    .background(Color.secondary.opacity(0.04))
+                if tab != .overview || !context.beforeStart || context.terminal || context.queuedWriterTest {
+                    Divider()
+                    InboxReviewBar(context: context)
+                        .padding(.horizontal, inset).padding(.vertical, 13)
+                        .background(Color.secondary.opacity(0.04))
+                }
             }
         }
         .background(Color(nsColor: .textBackgroundColor))
@@ -110,9 +112,6 @@ private struct TaskPage: View {
                     Label(ticket.teamLabel, systemImage: context.single ? "terminal" : "person.2")
                     Label(ticket.location, systemImage: ticket.originalFolder ? "folder" : "arrow.triangle.branch")
                         .help(context.workspace)
-                    if !attempt["plan_hash"].text.isEmpty {
-                        Text("Plan · \(String(attempt["plan_hash"].text.prefix(8)))").help(attempt["plan_hash"].text)
-                    }
                 }.lineLimit(1).font(.callout).foregroundColor(.secondary)
             }
             Label { Text(verbatim: ticket.status) } icon: { Image(systemName: ticket.statusSymbol) }
@@ -144,16 +143,20 @@ private struct TaskPage: View {
                     }.buttonStyle(.plain).accessibilityAddTraits(item == tab ? .isSelected : [])
                 }
                 Spacer()
-                Button("Decisions") { open(.decisions) }.controlSize(.small)
-                Button("Task settings") { open(.tickets) }.controlSize(.small)
-                    .help("Review details, change the workflow or queue this task.")
+                Button("Decisions") { open(.decisions) }.desktopAction(.secondary)
+                Button { open(.tickets) } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .frame(width: 32, height: 32).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .desktopIcon("Task settings", help: "Review details, change the workflow or queue this task.")
             }
             Divider()
         }
     }
 
     @ViewBuilder private func overview(wide: Bool) -> some View {
-        if wide {
+        if wide && !context.beforeStart {
             HStack(alignment: .top, spacing: 17) {
                 mainColumn
                 sideColumn.frame(minWidth: 270, idealWidth: 320, maxWidth: 380)
@@ -194,9 +197,12 @@ private struct TaskPage: View {
                     Text("Latest Manager report").font(.headline)
                     Text(verbatim: manager["summary"].text).textSelection(.enabled)
                     context.recordLinks(manager)
-                } else {
+                } else if !context.beforeStart || context.terminal {
                     Text(context.terminal ? "Outcome" : "What’s happening").font(.headline)
-                    Text(verbatim: ticket.status)
+                    if context.sessionRequests.isEmpty && context.waitingSessions.isEmpty && attention.isEmpty &&
+                        task["progress"]["waiting_reason"].text.isEmpty {
+                        Text(verbatim: ticket.status)
+                    }
                 }
                 taskAccess
                 if context.beforeStart && !context.terminal {
@@ -210,11 +216,6 @@ private struct TaskPage: View {
                 if task["lifecycle"] == "done" {
                     Button("View lessons from this task") {
                         model.openLessons(projectID: ticket.project.id, taskID: ticket.id)
-                    }.desktopAction(.navigation)
-                }
-                if ticket.liveCount > 0 {
-                    Button(ticket.liveCount == 1 ? "Watch live session" : "Watch \(ticket.liveCount) live sessions") {
-                        open(.sessions)
                     }.desktopAction(.navigation)
                 }
             }.taskPanel()
@@ -294,12 +295,19 @@ private struct TaskPage: View {
                         }.buttonStyle(.plain).foregroundColor(.accentColor).help("Read or save as HTML")
                         if report.id != reportLinks.last?.id { Divider() }
                     }
-                    if !reportLinks.contains(where: { $0.kind == "final" }) {
-                        Text("Final verification is unavailable for this revision.").font(.caption).foregroundColor(.secondary)
+                    if !reportLinks.contains(where: { $0.kind == "final" }) && !context.terminal {
+                        if context.phase == "final_review" {
+                            Text("Waiting for the final review.").font(.callout).foregroundColor(.secondary)
+                        } else if context.reviewingResult || context.phase == "manager_handoff" {
+                            Text("No final review report for this result. Check Decisions before accepting.")
+                                .font(.callout).foregroundColor(.orange)
+                        } else {
+                            Text("Final review follows the project tests.").font(.callout).foregroundColor(.secondary)
+                        }
                     }
                 }.taskPanel()
             }
-            verification.taskPanel()
+            if !context.beforeStart { verification.taskPanel() }
             if !readError.isEmpty { reportError }
         }
     }
@@ -317,8 +325,6 @@ private struct TaskPage: View {
             Spacer()
             Button("Full task history") { open(.history) }.desktopAction(.navigation)
         }
-        Text(verbatim: task["description"].text.isEmpty ? task["title"].text : task["description"].text)
-            .textSelection(.enabled).taskPanel()
         if !readError.isEmpty { reportError }
         if reports["truncated"].flag {
             Text("Showing recent reports. Open Full task history for earlier work.").foregroundColor(.secondary)
@@ -368,16 +374,7 @@ private struct TaskPage: View {
 
     @ViewBuilder private var nextActions: some View {
         WaitingRequests(context: context)
-        if context.needsTeamSetup {
-            Text("Your draft is saved. Choose Task settings to edit it or change the workflow.")
-            if !task["progress"]["waiting_reason"].text.isEmpty {
-                DisclosureGroup("Agent check details") {
-                    Text(verbatim: task["progress"]["waiting_reason"].text).textSelection(.enabled)
-                }
-            }
-        } else if context.queuedWriterTest {
-            Text(verbatim: writerTestStatus(task, project: context.project, decisions: context.decisions))
-        } else if attention.isEmpty && context.sessionRequests.isEmpty && context.waitingSessions.isEmpty {
+        if !context.beforeStart && attention.isEmpty && context.sessionRequests.isEmpty && context.waitingSessions.isEmpty {
             if !context.terminal && task.automaticTaskStep == nil && !task["progress"]["waiting_reason"].text.isEmpty {
                 if context.reviewingResult || ["checks", "awaiting_checks"].contains(context.phase) {
                     DisclosureGroup("Review details") {
@@ -534,7 +531,10 @@ private struct TaskPage: View {
             for kind in ["code", "final"] {
                 let review = context.currentReview(kind)
                 let verdict = review?["delivery_state"] == "finished" ? (review?["verdict"].text ?? "") : ""
-                let outcome = review == nil ? "Unconfirmed" : (verdict.isEmpty ? "Pending" : desktopWords(verdict).capitalized)
+                let pending = kind == "final" && !context.terminal && !context.reviewingResult &&
+                    context.phase != "manager_handoff" && context.phase != "final_review"
+                let outcome = review == nil ? (pending ? "After tests" : "Unconfirmed")
+                    : (verdict.isEmpty ? "Pending" : desktopWords(verdict).capitalized)
                 rows.append(Verification(name: kind == "code" ? "Code review" : "Final verification",
                                          outcome: outcome,
                                          passed: verdict == "approved"))

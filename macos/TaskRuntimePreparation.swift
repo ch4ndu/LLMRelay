@@ -5,10 +5,11 @@ import Foundation
 @MainActor
 func nextRuntimePreparation(_ scope: PreparationScope, model: DesktopModel) async throws -> PreparationStep {
     if let batch = scope.runtimeBatch, let step = batch.next(scope) { return step }
-    let rows = try await model.read("/api/tasks/" + desktopSegment(scope.task.id) + "/role-preparations")
+    let owner = scope.projectSetup ? "projects/" + desktopSegment(scope.project.id) : "tasks/" + desktopSegment(scope.task.id)
+    let rows = try await model.read("/api/" + owner + "/role-preparations")
     try Task.checkCancellation()
     if let batch = scope.runtimeBatch, !batch.matchesCurrent(rows.items) {
-        return .blocked("The checked installation or team changed. Review Providers and prepare the task again before starting it.")
+        return .blocked("The checked installation or team changed. Review Providers and check the team again.")
     }
     let step = try taskRuntimeStep(scope, rows: rows.items)
     guard case .send(let command) = step, !command.body["admission_id"].isNull else { return step }
@@ -59,6 +60,10 @@ struct RuntimeCheckBatch {
               let id = roles.first?.link.id, !id.isEmpty else { return stop }
         let group = setup.row("runtime_admissions", id)
         let probes = group["probes"].items
+        if let failed = probes.first(where: { $0["state"].oneOf("failed", "stale") }),
+           settledRuntimeChecks(probes, setup: setup) {
+            return .blocked("\(failed["role"].text.roleTitle) couldn’t finish. Dismiss this message and check again. Completed results are kept.")
+        }
         guard group["authorized_at"].present, group["state"].oneOf("authorized", "running", "awaiting_publication", "ready"),
               !setup["recoveries"].items.contains(where: { $0["runtime_admission_id"] == group["id"] }),
               Set(probes.map { $0["role"].text }).count == probes.count,
@@ -95,10 +100,7 @@ struct RuntimeCheckBatch {
 }
 
 private func activatedSetup(_ scope: PreparationScope) -> J {
-    scope.state["trip_setups"].items.first {
-        $0["project_id"] == scope.project["id"] && $0["state"] == "activated" &&
-            $0["setup_operation_id"] == scope.project["trip"]["setup_operation_id"]
-    } ?? .null
+    scope.state.activeTripSetup(for: scope.project)
 }
 
 private struct TaskRuntimeRole {
@@ -169,7 +171,7 @@ private struct TaskRuntimeRole {
             body["settings_revision"] = row["requested_revision"]
         }
         let key = allDefaults ? "team" : role
-        return .send(PreparationCommand("runtime:prepare:" + key, "Checking task access", body, validate: { reply in
+        return .send(PreparationCommand("runtime:prepare:" + key, "Checking work access", body, validate: { reply in
             let profiles = reply["result"]["detail"]["profiles"].items
             let expected = allDefaults ? RunRole.tripOrder : [role]
             return profiles.count == expected.count && Set(profiles.map { $0["role"].text }) == Set(expected) &&
@@ -206,32 +208,39 @@ private func runtimeGrant(_ scope: PreparationScope, team: [TaskRuntimeRole]) th
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
     let key = desktopDigest(String(decoding: try encoder.encode(binding), as: UTF8.self))
-    var lines = [scope.project["display_name"].text + " · " + scope.task["title"].text]
+    var lines = [scope.projectSetup ? "Check access for future tasks in a separate workspace." :
+        scope.project["display_name"].text + " · " + scope.task["title"].text]
     if !checks.isEmpty {
         let followUps = checks.filter { $0.role != "final_verifier" }.count
         let starts = checks.count == 1 ? "one test" : "\(checks.count) tests"
         let reports = followUps == 0 ? "" : followUps == 1 ? " and one follow-up" : " and \(followUps) follow-ups"
-        lines.append("Run up to \(starts)\(reports). These checks can use quota and make paid requests. Save successful checks for reuse.")
+        lines.append("Run up to \(starts)\(reports). Each check can make several paid requests. Save successful checks for reuse.")
         lines.append(checks.contains { $0.role == "implementer" }
                      ? "Only the Implementer can edit the separate test folder." : "All tests use a separate folder with read-only access.")
         if scope.fullAccess { lines.append(taskAccessNotice(usesClaude: scope.usesClaude)) }
     }
     if !activations.isEmpty { lines.append("Apply these custom choices to this task only after verification.") }
     let listed = Set((checks + activations).map(\.role))
-    for role in team where listed.contains(role.role) {
-        lines.append("\(role.name) · \(TicketRole(role.row["config"]).summary) · \(role.version.text)" + (role.custom ? " · Task only" : ""))
+    let members = team.filter { listed.contains($0.role) }
+    if members.count == setupRoles.count, let first = members.first,
+       members.allSatisfy({ !$0.custom && $0.row["config"] == first.row["config"] && $0.version == first.version }) {
+        lines.append("\nAll six roles · \(TicketRole(first.row["config"]).summary) · \(first.version.text)")
+    } else {
+        for role in members {
+            lines.append("\(role.name) · \(TicketRole(role.row["config"]).summary) · \(role.version.text)" + (role.custom ? " · Task only" : ""))
+        }
     }
-    let automatic = !scope.main && !checks.isEmpty && activations.isEmpty && !team.contains(where: \.custom)
-    return PreparationGrant("runtime:" + key, checks.isEmpty ? "Apply task choices" : "Check task access",
-                            lines.joined(separator: "\n"), runtimeVersions: automatic ? team.map { $0.version.text } : nil)
+    return PreparationGrant("runtime:" + key, checks.isEmpty ? "Apply task choices" : "Check work access",
+                            lines.joined(separator: "\n"))
 }
 
 func taskRuntimeStep(_ scope: PreparationScope, rows: [J]) throws -> PreparationStep {
     let task = scope.task, project = scope.project, trip = project["trip"]
     let setup = activatedSetup(scope), configuration = trip["configuration"]
-    guard !task.id.isEmpty, !project.id.isEmpty, task["project_id"] == project["id"],
-          task["lifecycle"] == "backlog", !task["archived"].flag, task["active_attempt"].isNull,
-          task["workflow"]["family"] == "trip" || (task["workflow"].isNull && !scope.main),
+    let validTask = !task.id.isEmpty && task["project_id"] == project["id"] && task["lifecycle"] == "backlog" &&
+        !task["archived"].flag && task["active_attempt"].isNull &&
+        (task["workflow"]["family"] == "trip" || (task["workflow"].isNull && !scope.main))
+    guard !project.id.isEmpty, scope.projectSetup ? task.isNull && !scope.main : validTask,
           trip["readiness"] == "ready", !setup.isNull,
           !configuration.id.isEmpty, configuration["id"] == trip["active_config_revision_id"],
           configuration["id"] == project["settings"]["trip_config_revision_id"],
@@ -240,10 +249,16 @@ func taskRuntimeStep(_ scope: PreparationScope, rows: [J]) throws -> Preparation
     var team: [TaskRuntimeRole] = []
     for key in RunRole.tripOrder {
         let setting = task.setting(key)
-        guard !setting.isNull, let row = rows.first(where: { $0["role"].text == key }),
-              let chosen = scope.roles[key], chosen.complete, row["task_id"] == task["id"],
-              row["requested_revision"].number != nil, row["requested_revision"] == setting["revision"],
-              TicketRole(setting["config"]) == chosen, TicketRole(row["config"]) == chosen else { throw DesktopError.stale }
+        guard let row = rows.first(where: { $0["role"].text == key }),
+              let chosen = scope.roles[key], chosen.complete, TicketRole(row["config"]) == chosen else { throw DesktopError.stale }
+        if scope.projectSetup {
+            guard row.fields["task_id"] == J.null, row.fields["requested_revision"] == J.null,
+                  TicketRole(project["settings"]["roles"][key]) == chosen else { throw DesktopError.stale }
+        } else {
+            guard !setting.isNull, row["task_id"] == task["id"], row["requested_revision"].number != nil,
+                  row["requested_revision"] == setting["revision"], TicketRole(setting["config"]) == chosen
+            else { throw DesktopError.stale }
+        }
         let role = TaskRuntimeRole(row: row)
         if key == "manager", role.version.present,
            let issue = managerTerminalIssue(provider: row["config"]["provider"], supported: row["manager_terminal_supported"]) {
@@ -251,7 +266,7 @@ func taskRuntimeStep(_ scope: PreparationScope, rows: [J]) throws -> Preparation
         }
         guard row["qualification_contract"] == "functional-v2", row["compatibility"]["status"] == "matched",
               !role.version.text.isEmpty, !row["capability_key"].text.isEmpty, !row["adapter"].text.isEmpty,
-              role.custom || row["task_profile_source"] == "project_default" else {
+              (!scope.projectSetup && role.custom) || row["task_profile_source"] == "project_default" else {
             return .blocked("\(role.name) isn’t available. Check sign-in and compatibility in Providers or choose another model.")
         }
         guard role.custom == (chosen != TicketRole(project["settings"]["roles"][key])),
@@ -278,16 +293,16 @@ func taskRuntimeStep(_ scope: PreparationScope, rows: [J]) throws -> Preparation
               Set(probes.map { $0["role"].text }).count == probes.count,
               group["fresh_call_count"].number == Int64(probes.filter { $0["state"] != "current" }.count) else { throw DesktopError.stale }
         if setup["recoveries"].items.contains(where: { $0["runtime_admission_id"] == group["id"] }) {
-            return .blocked("An interrupted team check needs attention. Review it in Project settings before trying again.")
+            return .blocked("An interrupted team check needs attention. Review it in Project setup before trying again.")
         }
         // A failed member can leave the rest of a batch authorized but unstarted.
         // Replace only outstanding previews, never pay against that old batch.
         if let failed = probes.first(where: { $0["state"].oneOf("failed", "stale") }) {
-            guard settledRuntimeChecks(probes, setup: setup, state: scope.state) else {
+            guard settledRuntimeChecks(probes, setup: setup) else {
                 return .blocked("Review the team’s sessions. AgentPane can’t confirm that the previous checks stopped.")
             }
             guard role.canRefreshPreview(scope.replies) else {
-                return .blocked("\(failed["role"].text.roleTitle) couldn’t finish. Review the session, then dismiss this message and choose Prepare and queue to try again.")
+                return .blocked("\(failed["role"].text.roleTitle) couldn’t finish. Review the session, then dismiss this message and retry the check.")
             }
             if missing == nil { missing = role }
             continue
@@ -315,7 +330,9 @@ func taskRuntimeStep(_ scope: PreparationScope, rows: [J]) throws -> Preparation
     return role.activate(scope, grant: grant)
 }
 
-private func settledRuntimeChecks(_ probes: [J], setup: J, state: J) -> Bool {
+private func settledRuntimeChecks(_ probes: [J], setup: J) -> Bool {
+    // The setup owns the full history of these attempts. Older exited
+    // sessions can have aged out of the workspace's recent session list.
     let sessions = setup["sessions"].items
     return probes.allSatisfy { probe in
         guard ["current", "published", "pending_approval", "authorized", "failed", "stale"].contains(probe["state"].text) else {
@@ -324,10 +341,7 @@ private func settledRuntimeChecks(_ probes: [J], setup: J, state: J) -> Bool {
         let matching = sessions.filter { !probe["attempt_id"].isNull && $0["attempt_id"] == probe["attempt_id"] }
         guard matching.allSatisfy({ session in
             if session["status"] == "launch_failed" { return true }
-            let live = state.row("active_sessions", session.id)
-            return session["status"] == "exited" && live["status"] == "exited" &&
-                live["attempt_id"] == probe["attempt_id"] && live["setup_operation_id"] == setup["setup_operation_id"] &&
-                (live["process_group_quiescent"] == true || live["process_group_quiescent"] == 1)
+            return session["status"] == "exited" && session["process_group_quiescent"] == true
         }) else { return false }
         if probe["session_id"].isNull { return probe["session_status"].isNull }
         return matching.contains { $0["id"] == probe["session_id"] && $0["role"] == probe["role"] && $0["status"] == probe["session_status"] }
@@ -337,13 +351,13 @@ private func settledRuntimeChecks(_ probes: [J], setup: J, state: J) -> Bool {
 private func runtimeAction(_ role: TaskRuntimeRole, setup: J, scope: PreparationScope, grant: PreparationGrant) -> PreparationStep {
     let group = setup.row("runtime_admissions", role.link.id)
     guard let probe = group["probes"].items.first(where: { $0["role"] == role.row["role"] }) else {
-        return .blocked("Refresh the task to check the selected team.")
+        return .blocked("Refresh to check the selected team.")
     }
     let status = probe["state"].text, groupState = group["state"].text
     if status == "pending_approval" && groupState == "pending_approval" {
         let body: J = ["kind": "trip", "action": "authorize_runtime_admission",
                        "admission_id": group["id"], "scope_hash": group["scope_hash"]]
-        return .send(PreparationCommand("runtime:authorize:" + group.id, "Preparing task checks", body, grant: grant, validate: {
+        return .send(PreparationCommand("runtime:authorize:" + group.id, "Preparing access checks", body, grant: grant, validate: {
             $0["result"]["entity_id"] == group["id"] && $0["result"]["detail"]["scope_hash"] == group["scope_hash"] &&
                 $0["result"]["state"] == "authorized"
         }))

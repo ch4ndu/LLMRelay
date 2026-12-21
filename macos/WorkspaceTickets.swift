@@ -212,7 +212,7 @@ struct WorkspaceTicket: Identifiable {
         }
         if lifecycle == "ready" {
             if task["task_access"]["state"] == "active" { return (.queued, "Queued · Full access") }
-            return (.queued, project["queue_paused"].flag ? "Queued · Automatic start off" : "Queued")
+            return (.queued, project["queue_paused"].flag ? "Queued · Manual starts" : "Queued")
         }
         switch stage.isEmpty ? phase : stage {
         case "awaiting_plan_approval": return (.attention, "Approve plan")

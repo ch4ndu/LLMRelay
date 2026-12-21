@@ -30,13 +30,17 @@ pub(super) enum Request {
         base_revision: String,
         path: Option<String>,
     },
+    TestSuggestions {
+        project_id: String,
+        base_revision: String,
+    },
 }
 
 pub(super) fn read(store: &Store, request: Request) -> Result<Value> {
     let mut result = serde_json::to_value(&request)?;
-    match request {
+    match &request {
         Request::Folder { path } | Request::Head { path } => {
-            let path = Path::new(&path);
+            let path = Path::new(path);
             ensure!(path.is_absolute(), "Choose a project folder");
             // Selected ticket checks need identity and commit only. Avoid traversing
             // the working tree or reading uncommitted files on navigation.
@@ -73,36 +77,129 @@ pub(super) fn read(store: &Store, request: Request) -> Result<Value> {
             base_revision,
             path,
         } => {
-            crate::knowledge::check_note_file(store, &project_id, &base_revision, &path)?;
+            crate::knowledge::check_note_file(store, project_id, base_revision, path)?;
             result["available"] = json!(true);
         }
         Request::Guides {
             project_id,
             base_revision,
-            path,
+            ..
+        }
+        | Request::TestSuggestions {
+            project_id,
+            base_revision,
         } => {
-            ensure!(object_id(&base_revision), "Invalid revision");
+            ensure!(object_id(base_revision), "Invalid revision");
             let registered = || -> Result<(String, String)> {
                 Ok(store.lock()?.query_row(
                     "SELECT repository_path,repository_identity FROM projects
                      WHERE id=?1 AND base_revision=?2 AND internal_purpose IS NULL",
-                    [&project_id, &base_revision],
+                    [project_id, base_revision],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?)
             };
             let binding = registered()?;
             let project = workspace::inspect_for_registration(Path::new(&binding.0))?;
             ensure!(project.identity == binding.1, "Project moved");
-            guides(
-                &project.common_directory,
-                &base_revision,
-                path.as_deref(),
-                &mut result,
-            )?;
+            if let Request::Guides { path, .. } = &request {
+                guides(
+                    &project.common_directory,
+                    base_revision,
+                    path.as_deref(),
+                    &mut result,
+                )?;
+            } else {
+                result["suggestions"] = test_suggestions(&project.common_directory, base_revision)?;
+            }
             ensure!(registered()? == binding, "Project changed");
         }
     }
     Ok(result)
+}
+
+// Inspect only named, committed regular files. Never evaluate a manifest, shell
+// fragment or build script to discover a test command.
+fn test_suggestions(common: &Path, base: &str) -> Result<Value> {
+    let output = workspace::read_only_git_command(common)?
+        .env("GIT_DIR", common)
+        .args([
+            "ls-tree",
+            "-z",
+            "--full-tree",
+            base,
+            "--",
+            "Package.swift",
+            "Cargo.toml",
+            "package.json",
+            "package-lock.json",
+            "gradlew",
+            "build.gradle",
+            "build.gradle.kts",
+            "README.md",
+            "go.mod",
+        ])
+        .output()?;
+    ensure!(output.status.success(), "Could not read the saved project");
+    let files: BTreeSet<_> = std::str::from_utf8(&output.stdout)?
+        .split_terminator('\0')
+        .filter_map(|row| row.split_once('\t'))
+        .filter(|(mode, _)| mode.starts_with("100644 blob ") || mode.starts_with("100755 blob "))
+        .map(|(_, name)| name)
+        .collect();
+    let mut suggestions = Vec::new();
+    let mut add = |source: &str, command: &str, purpose: &str| {
+        suggestions.push(json!({"source": source, "command": command, "purpose": purpose}));
+    };
+    if files.contains("Package.swift") {
+        add("Package.swift", "swift test", "Run Swift package tests");
+    }
+    if files.contains("Cargo.toml") {
+        add("Cargo.toml", "cargo test", "Run Rust tests");
+    }
+    if files.contains("go.mod") {
+        add("go.mod", "go test ./...", "Test all Go packages");
+    }
+    let read_text = |name| {
+        let data =
+            workspace::committed_guides(common, base, &[name], workflow::MAX_GUIDANCE_FILE_BYTES)
+                .ok()?
+                .pop()?;
+        String::from_utf8(data).ok()
+    };
+    if files.contains("package.json") && files.contains("package-lock.json") {
+        if let Some(package) =
+            read_text("package.json").and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        {
+            if package["scripts"]["test"].as_str().is_some_and(|script| {
+                !script.trim().is_empty()
+                    && script.len() <= 256
+                    && !script.contains(char::is_control)
+                    && !sensitive(script)
+                    && !script.contains("no test specified")
+            }) {
+                add(
+                    "package.json",
+                    "npm test",
+                    "Run npm tests. Review the test script in package.json first.",
+                );
+            }
+        }
+    }
+    if files.contains("gradlew")
+        && files.contains("README.md")
+        && (files.contains("build.gradle") || files.contains("build.gradle.kts"))
+        && read_text("README.md").is_some_and(|text| {
+            text.lines()
+                .any(|line| line.trim().trim_matches('`') == "./gradlew test")
+        })
+    {
+        add(
+            "README.md",
+            "./gradlew test",
+            "Run the documented Gradle tests",
+        );
+    }
+    Ok(Value::Array(suggestions))
 }
 
 fn folder(path: &Path) -> Result<workspace::RepositoryInfo> {

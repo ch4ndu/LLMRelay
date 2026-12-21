@@ -265,6 +265,7 @@ struct DesktopRequest: Codable, Equatable {
                 "/api/history/search", "/api/history/source", "/api/history/usage", "/api/history/comparisons",
                 "/api/history/comparisons/evidence"].contains(route) { return true }
             let parts = route.split(separator: "/")
+            if parts.count == 4 && route.hasPrefix("/api/projects/") { return parts[3] == "role-preparations" }
             if parts.count == 4 && route.hasPrefix("/api/tasks/") {
                 return ["role-preparations", "content", "guidance-reauthorization", "activity"].contains(String(parts[3]))
             }
@@ -538,6 +539,7 @@ struct NativeClient: Sendable {
             }
             if request.isRead {
                 if status == 404 || !body["protocol_error"].isNull { throw DesktopError.unsupported }
+                if [408, 429, 502, 503, 504].contains(status) { throw DesktopError.unavailable }
                 if request.path == "/api/ledger/lessons", status == 409 { throw DesktopError.stale }
                 throw DesktopError.refused(terminal: false)
             }
@@ -639,6 +641,11 @@ private extension DesktopRequest {
 
     func readMatches(_ value: J, identity: DesktopIdentity) -> Bool {
         let route = String(path.prefix { $0 != "?" })
+        if route.hasPrefix("/api/projects/") {
+            let parts = route.split(separator: "/")
+            return parts.count == 4 && parts[3] == "role-preparations" && value.isArray
+                && value.items.allSatisfy { $0.fields["task_id"] == .null && $0.fields["requested_revision"] == .null }
+        }
         if route.hasPrefix("/api/tasks/") {
             let parts = route.split(separator: "/")
             guard parts.count == 4, let task = String(parts[2]).removingPercentEncoding else { return false }
@@ -697,7 +704,12 @@ private extension DesktopRequest {
         case "/api/accepted-patch": return matchesAcceptedPatch(value)
         case "/api/accepted-files": return matchesAcceptedFiles(value)
         case "/api/project-inspection":
-            guard let body, value.matches(body, "kind", "path") else { return false }
+            guard let body, value.matches(body, "kind") else { return false }
+            if body["kind"] == "test_suggestions" {
+                return value.matches(body, "project_id", "base_revision") && value["suggestions"].isArray
+                    && value["suggestions"].items.allSatisfy { $0.has("command", "source", "purpose") }
+            }
+            guard value.matches(body, "path") else { return false }
             if body["kind"] == "folder" || body["kind"] == "head" {
                 if !value["problem"].isNull { return value["problem"].oneOf("no_commit", "unreadable", "submodules") }
                 return value.has("identity", "commit") && value.nullableStrings("branch")
@@ -1401,6 +1413,12 @@ private extension J {
 }
 
 extension J {
+    func matchesTripSetup(_ id: J, for project: J) -> Bool {
+        guard id.boundedIdentifier else { return false }
+        return id.matchesIdentifier(project["trip"]["setup_operation_id"]) ||
+            id.matchesIdentifier(activeTripSetup(for: project)["setup_operation_id"])
+    }
+
     func resolves(_ target: J) -> Bool {
         let kind = target["kind"].text
         if kind == "diagnostics" { return true }
@@ -1757,7 +1775,7 @@ struct SavedMutation: Codable, Equatable {
             return "The original task settings could not be verified. Check the task before making a new request."
         }
         guard request.ticketReview(in: snapshot, projectID: projectID, taskID: taskID) == ticketReview else {
-            return "Task, project or automatic start settings changed. Check the task before making a new request."
+            return "Task, project or queue settings changed. Check the task before making a new request."
         }
         return nil
     }
@@ -1985,7 +2003,7 @@ fileprivate struct TicketCreation: Equatable {
         case .created, .backlog:
             return "Task saved in Drafts. Don’t create it again."
         case .ready:
-            return "Task created and queued. If automatic start is on, work may already be using provider quota. Don’t create it again."
+            return "Task created and queued. With automatic starts, work may already be using credits. Don’t create it again."
         case .profilePending:
             if let missingRole {
                 return "Draft saved in the project. Check \(desktopWords(missingRole).capitalized) access, then return to the task to queue it."
@@ -2417,6 +2435,18 @@ struct DesktopConfirmation: Identifiable {
     fileprivate var binding: DesktopBinding
     fileprivate let action: Action
 
+    var isDestructive: Bool {
+        switch action {
+        case .discardDraft, .remove: return true
+        case .send(let request, _, _, _, _):
+            return request.ticketCommand?["kind"] == "delete_draft_task"
+                || ["cmux_discard_unknown", "force_stop_exact_process"].contains(request.kind)
+                || (request.path == "/api/ledger/memory" && request.body?["change"]["action"] == "clear")
+                || (request.kind == "checkout_delivery" && request.body?["action"] == "undo")
+        case .recover, .conversation: return false
+        }
+    }
+
     var authorizesTaskAccess: Bool {
         guard case .send(let request, _, _, _, _) = action else { return false }
         return request.kind == "authorize_task_access"
@@ -2434,11 +2464,11 @@ struct DesktopConfirmation: Identifiable {
 enum DesktopProviderTab: String, CaseIterable {
     case overview = "Overview"
     case usage = "Usage"
-    case verification = "Verification history"
 }
 
 struct TicketFilters {
     var taskTab = TaskTab.overview
+    var settingsTab: String?
     var boardSearch = ""
     var globalSearch = ""
     var workflow = ""
@@ -2467,6 +2497,11 @@ private struct DesktopReturn {
     let workspaceProject, repository: String
     let attentionID: String?
     let session: J
+    let providerTab: DesktopProviderTab
+    let history: HistorySelection
+    let diagnostics: DiagnosticsView.Section?
+    let sessionTab: Int?
+    let projectPanel: String
 }
 
 @MainActor
@@ -2484,10 +2519,7 @@ final class DesktopModel: ObservableObject {
     @Published private(set) var workspaceProjectID = ""
     @Published var ticketFilters = TicketFilters()
     var managedDataDirectory: String?
-    @Published var ticketDestination: DesktopPage? {
-        didSet { if ticketDestination == nil { clearTicketWarning() } }
-    }
-    private let keyboardWarning = "Return control in Watch before leaving this session."
+    private let keyboardWarning = "Choose Finish typing in Watch before leaving this session."
     @Published var terminalOwner = "" {
         didSet {
             if terminalOwner.isEmpty && message == keyboardWarning { message = "" }
@@ -2498,7 +2530,17 @@ final class DesktopModel: ObservableObject {
     private var latestLessonControls: J = .null
     @Published private(set) var lessonDestination: LessonDestination?
     @Published private(set) var lessonDraft: LessonDraftRequest?
-    @Published var pendingTaskSeed: NewTaskSeed?
+    @Published var projectSetupPanel: String?
+    var currentProjectPanel = "Setup"
+    var recipeSetupReturn: [String: RecipeSetupReturn] = [:]
+    @Published var sessionTab: Int?
+    @Published var history = HistorySelection()
+    var historySection: HistorySection? {
+        get { history.section }
+        set { history.section = newValue }
+    }
+    @Published var diagnosticSection: DiagnosticsView.Section?
+    let providerInspections = ProviderInspections()
     var requestedDraftList: String?
     var taskSettingsDestination: (id: String, version: J, destination: TaskSettingsDestination)?
     @Published var creatingTicket = false
@@ -2550,13 +2592,22 @@ final class DesktopModel: ObservableObject {
             if oldValue != page {
                 clearLessonNavigation()
                 clearReceipt()
-                if oldValue == .sessions { requestedWatch = nil }
+                if oldValue == .sessions {
+                    requestedWatch = nil
+                    sessionTab = nil
+                }
+                if oldValue == .projects {
+                    projectSetupPanel = nil
+                    currentProjectPanel = "Setup"
+                }
+                if oldValue == .history { history = HistorySelection() }
+                if oldValue == .diagnostics { diagnosticSection = nil }
                 if oldValue == .tickets {
+                    ticketFilters.settingsTab = nil
                     choosingTaskProject = false
                     requestedDraftList = nil
                     ledgerCitation = nil
                     editingTicketID = nil
-                    ticketDestination = nil
                 }
             }
         }
@@ -2598,12 +2649,15 @@ final class DesktopModel: ObservableObject {
     @Published private(set) var checkedRequest: UUID?
     @Published private(set) var checkedRevision = ""
     @Published var editingTicketID: UUID? {
-        didSet { if editingTicketID == nil { ticketDestination = nil } }
+        didSet {
+            if let oldValue, editingTicketID != oldValue {
+                localForms.removeAll { $0.id == oldValue && $0.fields.isNull && $0.intent == nil }
+            }
+        }
     }
     var ticketHasEdits: Bool { editingTicketID != nil }
     var canTypeInTicket: Bool {
-        !busy || (page == .tickets && ticketHasEdits && preparation?.requestID != nil &&
-                  preparation?.draftFormID == nil)
+        !busy || (page == .tickets && ticketHasEdits && preparation?.requestID != nil)
     }
     @Published private var editedForms: [UUID: String] = [:]
     var editedForm: (id: UUID, name: String)? {
@@ -2612,6 +2666,7 @@ final class DesktopModel: ObservableObject {
     @Published var projectID = "" {
         didSet {
             guard projectID != oldValue else { return }
+            if page == .history { history = HistorySelection() }
             clearLessonNavigation()
             ledgerCitation = nil
             if pending?.request?.scopedProject != nil { checkedRequest = nil }
@@ -2633,6 +2688,8 @@ final class DesktopModel: ObservableObject {
     @Published var taskID = "" {
         didSet {
             guard taskID != oldValue else { return }
+            if page == .history { history.selectTask(taskID) }
+            if page == .tickets { ticketFilters.settingsTab = nil }
             clearLessonNavigation()
             clearReceipt()
             clearTarget()
@@ -2652,6 +2709,10 @@ final class DesktopModel: ObservableObject {
     var hasOpenWork: Bool { hasDraft || hasComments }
     var identity: DesktopIdentity? { client?.identity ?? draftIdentity }
     var readOnly: Bool { draftIdentity != nil || (problem != nil && !state.isNull) }
+    var reconnecting: Bool {
+        guard case .unavailable? = problem else { return false }
+        return client != nil && !state.isNull && !draftDetached
+    }
     private var draftIdentity: DesktopIdentity?
     private(set) var draftDetached = false
     var canRecover: Bool {
@@ -2697,6 +2758,7 @@ final class DesktopModel: ObservableObject {
     private var refreshTask: Task<Void, Never>?
     private var mutationTask: Task<Void, Never>?
     private var refreshQueued = false
+    private var awaitingServicePoll = false
     private var activation: DesktopActivation?
     private var targetAttentionID: String?
     private var binding: DesktopBinding {
@@ -2729,9 +2791,19 @@ final class DesktopModel: ObservableObject {
             guard let data = try? JSONEncoder().encode(pins) else { return nil }
             revision = desktopDigest(String(decoding: data, as: UTF8.self))
         }
+        if kind == .ticket {
+            // Queue policy advances the project version. A private task draft
+            // depends on the project's settings, check suites and team instead.
+            let suites = state["check_suites"].items.filter { $0["project_id"].text == projectID }
+            let pins = [project["settings"], trip["active_config_revision_id"], trip["setup_operation_id"], J.array(suites)]
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            guard let data = try? encoder.encode(pins) else { return nil }
+            revision = desktopDigest(String(decoding: data, as: UTF8.self))
+        }
         return DesktopForm.Scope(identity: identity, kind: kind, projectID: projectID,
                                  repository: project["repository_identity"].text, path: project["repository_path"].text,
-                                 baseRevision: project["base_revision"].text, projectVersion: version,
+                                 baseRevision: project["base_revision"].text, projectVersion: kind == .ticket ? 0 : version,
                                  taskID: taskID, taskVersion: ticket["version"].number,
                                  setupID: setupID, setupRevision: revision)
     }
@@ -2753,6 +2825,10 @@ final class DesktopModel: ObservableObject {
     }
 
     func makeForm(_ kind: DesktopFormKind, taskID: String = "") -> DesktopForm? {
+        if kind == .ticket, taskID.isEmpty, !state.workflowForProject(projectID).canCreateTasks {
+            showError("Finish project setup before adding a task.")
+            return nil
+        }
         guard !busy, confirmation == nil, let scope = formScope(kind, taskID: taskID) else {
             showError(DesktopError.stale.localizedDescription)
             return nil
@@ -2781,8 +2857,7 @@ final class DesktopModel: ObservableObject {
 
     func verifyTaskTextCopy(_ form: DesktopForm) -> Bool {
         guard !readOnly, !busy, confirmation == nil, pending == nil, formsAvailable,
-              promotion.isNull, ledgerCitation == nil, pendingTaskSeed == nil,
-              flushForms(), canCopyTaskText(form) else { return false }
+              promotion.isNull, ledgerCitation == nil, flushForms(), canCopyTaskText(form) else { return false }
         do {
             try journal.verifyForm(form)
             return true
@@ -2809,7 +2884,8 @@ final class DesktopModel: ObservableObject {
     func moveTaskDraft(_ saved: DesktopForm, to id: String, fields: (DesktopForm) -> J) -> DesktopForm? {
         guard page == .tickets, taskID.isEmpty, target.isNull, !busy, !readOnly, confirmation == nil,
               pending == nil, identity == saved.scope.identity, flushForms(), let index = localForms.firstIndex(of: saved),
-              originals[saved.id] == saved, !state.row("projects", id).isNull else { return nil }
+              originals[saved.id] == saved, !state.row("projects", id).isNull,
+              state.workflowForProject(id).canCreateTasks else { return nil }
         let original = projectID
         projectID = id
         do {
@@ -2986,6 +3062,7 @@ final class DesktopModel: ObservableObject {
             disconnect()
         }
         self.client = client
+        awaitingServicePoll = false
         if force || problem != nil || state.isNull || state["revision"].text != revision { refresh() }
     }
 
@@ -3022,6 +3099,7 @@ final class DesktopModel: ObservableObject {
         mutationTask = nil
         client = nil
         refreshQueued = false
+        awaitingServicePoll = false
         refreshing = false
         busy = false
         activation = nil
@@ -3035,31 +3113,47 @@ final class DesktopModel: ObservableObject {
         message = ""
     }
 
+    // The background status/attention/workspace read timed out. A completion
+    // from a concurrent request must not make the old service writable again.
+    func pollInterrupted() {
+        guard client != nil, !state.isNull else { return }
+        awaitingServicePoll = true
+        readFailed()
+    }
+
     func readFailed(_ error: DesktopError = .unavailable) {
         checkedRequest = nil
         if case .changed = error {
             suspend(changed: true)
             problem = error
-        } else if hasOpenWork {
-            freshness = UUID()
-            refreshTask?.cancel()
-            activation = nil
-            confirmation = nil
-            problem = draftDetached ? .changed : error
-        } else {
-            clearState(error)
+            return
         }
+        if !hasOpenWork {
+            guard case .unavailable = error, client != nil, !state.isNull else {
+                clearState(error)
+                return
+            }
+        }
+        // Keep a submitted check bound to its exact receipt. Its journal entry
+        // already prevents a second delivery. Invalidate every unsent review.
+        if !busy || pending == nil || preparation?.requestID == nil { freshness = UUID() }
+        refreshTask?.cancel()
+        activation = nil
+        if let confirmation, preparation?.requestID == confirmation.id { preparation?.requestID = nil }
+        confirmation = nil
+        problem = draftDetached ? .changed : error
+        preparation?.pauseForRefresh()
+        for run in queuedFolderChecks.values { run.pauseForRefresh() }
     }
 
     private func clearState(_ error: DesktopError?) {
+        recipeSetupReturn = [:]
         folderReview = nil
         pendingTeamRole = nil
         ledgerCitation = nil
-        pendingTaskSeed = nil
         requestedDraftList = nil
         taskSettingsDestination = nil
         reviewNotes.removeAll()
-        ticketDestination = nil
         draftIdentity = nil
         draftDetached = false
         confirmedForm = nil
@@ -3072,6 +3166,7 @@ final class DesktopModel: ObservableObject {
         ticketFilters = TicketFilters()
         addProjectRequest = nil
         providerTab = .overview
+        providerInspections.reset()
         if dirtyForms.isEmpty {
             localForms.removeAll()
             originals.removeAll()
@@ -3154,7 +3249,7 @@ final class DesktopModel: ObservableObject {
     }
 
     func refresh() {
-        guard let client else { return }
+        guard let client, !awaitingServicePoll else { return }
         guard !busy, !refreshing else { refreshQueued = true; return }
         refreshQueued = false
         refreshing = true
@@ -3228,6 +3323,7 @@ final class DesktopModel: ObservableObject {
             review.binding.revision = snapshot["revision"].text
             retainedReview = review
         }
+        if reconnecting { freshness = UUID() }
         draftIdentity = nil
         problem = nil
         state = snapshot
@@ -3245,7 +3341,14 @@ final class DesktopModel: ObservableObject {
             workspaceProjectID = ""
         }
         if !projectID.isEmpty && project.isNull { projectID = "" }
-        if !taskID.isEmpty && task.isNull && (target.isNull || staleTarget) { taskID = "" }
+        if !taskID.isEmpty && task.isNull && (target.isNull || staleTarget) {
+            taskID = ""
+            if !hasDraft && terminalOwner.isEmpty && (page == .tickets || page == .inbox) {
+                page = .board
+                workspaceProjectID = projectID
+            }
+        }
+        if changed { returnRoutes.removeAll { !isCurrentRoute($0) } }
         if !session.isNull {
             let current = state.row("active_sessions", sessionID)
             if current.isNull || !current.matches(session, "role_generation_id", "transcript_epoch") { sessionID = "" }
@@ -3459,7 +3562,7 @@ final class DesktopModel: ObservableObject {
     }
 
     func navigate(_ page: DesktopPage) {
-        guard canLeave(page, offerToSave: true) else { return }
+        guard canLeave(page) else { return }
         if page != self.page || !target.isNull {
             guard canDiscardEdits() else { return }
         }
@@ -3483,21 +3586,26 @@ final class DesktopModel: ObservableObject {
         self.page = page
     }
 
-    private func rememberReturn(to destination: DesktopPage) {
-        guard destination != page else { return }
-        if returnRoutes.count == 8 { returnRoutes.removeFirst() }
+    private func rememberReturn(to destination: DesktopPage, changingTask: Bool = false) {
+        guard destination != page || changingTask else { return }
+        defer {
+            addProjectRequest = nil
+            creatingTicket = false
+        }
+        // A private draft is restored through Local drafts. No route can safely
+        // recreate its editor from just a project ID and a missing task.
+        guard page != .tickets || !taskID.isEmpty, page != .projects || addProjectRequest == nil else { return }
+        if returnRoutes.count >= 64 { returnRoutes.removeFirst() }
         let route = DesktopReturn(filters: ticketFilters, identity: identity, binding: binding, workspaceProject: workspaceProjectID,
                                   repository: project["repository_identity"].text, attentionID: targetAttentionID,
-                                  session: state.row("active_sessions", sessionID))
+                                  session: state.row("active_sessions", sessionID), providerTab: providerTab,
+                                  history: history, diagnostics: diagnosticSection, sessionTab: sessionTab,
+                                  projectPanel: currentProjectPanel)
         returnRoutes.append(route)
-        addProjectRequest = nil
-        creatingTicket = false
     }
 
-    func goBack() {
-        guard let route = returnRoutes.last else { return }
+    private func isCurrentRoute(_ route: DesktopReturn) -> Bool {
         let prior = route.binding
-        guard canLeave(prior.page) else { return }
         let oldProject = state.row("projects", prior.project)
         let oldTask = state.row("tasks", prior.task)
         let session = state.row("active_sessions", prior.session)
@@ -3508,24 +3616,44 @@ final class DesktopModel: ObservableObject {
                 || (!prior.target.isNull && state.resolves(prior.target)),
               prior.session.isEmpty || (!session.isNull && session.matches(route.session, "role_generation_id", "transcript_epoch"))
                 || (route.session.isNull && prior.revision == binding.revision),
-              prior.target.isNull || (state.offers(prior.target, attentionID: route.attentionID) && state.resolves(prior.target)),
-              !ticketHasEdits || prior.page != page || (prior.page == .tickets && prior.project == projectID && prior.task == taskID) else {
-            showError("The previous selection changed. Choose the item again.")
+              prior.target.isNull || (state.offers(prior.target, attentionID: route.attentionID) && state.resolves(prior.target))
+        else { return false }
+        return true
+    }
+
+    func goBack() {
+        guard let route = returnRoutes.last(where: { isCurrentRoute($0) }) else {
+            if page != .board, canLeave(.board), canDiscardEdits() {
+                returnRoutes.removeAll()
+                workspaceProjectID = projectID
+                taskID = ""
+                sessionID = ""
+                clearTarget()
+                page = .board
+            }
             return
         }
-        guard canDiscardEdits() else { return }
+        let prior = route.binding
+        guard canLeave(prior.page), canDiscardEdits() else { return }
+        returnRoutes.removeAll { !isCurrentRoute($0) }
+        guard returnRoutes.last?.binding == prior else { return }
         returnRoutes.removeLast()
         addProjectRequest = nil
         creatingTicket = false
         clearTicketWarning()
         workspaceProjectID = route.workspaceProject
-        ticketFilters = route.filters
         projectID = prior.project
         taskID = prior.task
         sessionID = prior.session
         target = prior.target
         targetAttentionID = route.attentionID
         page = prior.page
+        ticketFilters = route.filters
+        providerTab = route.providerTab
+        history = route.history
+        diagnosticSection = route.diagnostics
+        sessionTab = route.sessionTab
+        if page == .projects { projectSetupPanel = route.projectPanel }
     }
 
     func openProviders(_ tab: DesktopProviderTab) {
@@ -3539,7 +3667,7 @@ final class DesktopModel: ObservableObject {
     }
 
     func addProject() {
-        guard !state.isNull, addProjectRequest == nil, canLeave(.projects), !ticketHasEdits else { return }
+        guard !state.isNull, addProjectRequest == nil, canLeave(.projects) else { return }
         returnAfterAdding = page != .projects
         if page == .projects {
             guard canDiscardEdits() else { return }
@@ -3582,17 +3710,45 @@ final class DesktopModel: ObservableObject {
         if state.isNull || readOnly { return "Connect to the service first." }
         if state["projects"].items.isEmpty { return "Add a project first." }
         if !formsAvailable { return "Check local draft storage and refresh." }
-        if ticketHasEdits || !promotion.isNull || composingTask { return "Finish the open task first." }
+        if ticketHasEdits || composingTask { return "Finish the open task first." }
         if pending?.formID != nil { return "Check the saved request first." }
         if busy || confirmation != nil { return "Finish the current action first." }
+        if promotion.isNull && !canCreateHere { return "Finish project setup first." }
         return nil
     }
 
+    private var canCreateHere: Bool {
+        if visibleProjectID.isEmpty {
+            return state["projects"].items.contains { state.workflowForProject($0.id).canCreateTasks }
+        }
+        return state.workflowForProject(visibleProjectID).canCreateTasks
+    }
+
     func newTicket() {
-        if let reason = newTicketBlock { showError(reason); return }
-        guard canLeave(.tickets) else { return }
-        let project = visibleProjectID
-        if select(.tickets, project: project, task: "", session: "") { creatingTicket = true }
+        if let reason = newTicketBlock {
+            if !canCreateHere && !state.isNull && !readOnly && !ticketHasEdits && !composingTask {
+                if !visibleProjectID.isEmpty {
+                    openProjectSetup()
+                    return
+                }
+                if state["projects"].items.count == 1, let project = state["projects"].items.first {
+                    openOverview(.projects, revision: state["revision"].text, project: project.id)
+                    if page == .projects && projectID == project.id { projectSetupPanel = "Setup" }
+                    return
+                }
+            }
+            showError(reason)
+            return
+        }
+        if !promotion.isNull {
+            let source = promotion["project_id"].text
+            if !state.row("projects", source).isNull {
+                select(.tickets, project: source, task: "", session: "")
+                return
+            }
+            clearPromotion()
+        }
+        if select(.tickets, project: visibleProjectID, task: "", session: "") { creatingTicket = true }
     }
 
     func navigate(_ page: DesktopPage, target: J) {
@@ -3641,8 +3797,8 @@ final class DesktopModel: ObservableObject {
     func openOverview(_ page: DesktopPage, revision: String, project: String, task: String = "", session: String = "") {
         let active = state.row("active_sessions", session)
         let matchesTask = !task.isEmpty && active["task_id"].text == task
-        let setup = state.row("projects", project)["trip"]["setup_operation_id"]
-        let matchesSetup = task.isEmpty && (project.isEmpty || active["setup_operation_id"].matchesIdentifier(setup))
+        let matchesSetup = task.isEmpty && (project.isEmpty ||
+            state.matchesTripSetup(active["setup_operation_id"], for: state.row("projects", project)))
         let matchesSession = active.isNull || (active["status"] == "running" && (matchesTask || matchesSetup))
         guard !state.isNull, state["revision"].text == revision,
               project.isEmpty || !state.row("projects", project).isNull,
@@ -3673,26 +3829,37 @@ final class DesktopModel: ObservableObject {
         if message == ticketWarning { message = "" }
     }
 
-    private func canLeave(_ destination: DesktopPage, offerToSave: Bool = false) -> Bool {
+    // Leaving requires a durable copy, even if a project change has made
+    // the saved draft ineligible for submission.
+    func canCloseTicket(_ form: DesktopForm) -> Bool {
+        guard form.id == editingTicketID, form.scope.kind == .ticket,
+              form.scope.identity == identity, localForms.contains(form) else {
+            showError("This draft changed. Copy your edits before leaving.")
+            return false
+        }
+        if form.fields.isNull && form.intent == nil { return true }
+        do {
+            try journal.verifyForm(form)
+            return true
+        } catch {
+            showError("Couldn’t verify the saved draft. Copy your edits before leaving.")
+            return false
+        }
+    }
+
+    private func canLeave(_ destination: DesktopPage) -> Bool {
         guard terminalOwner.isEmpty else {
             showError(keyboardWarning)
             return false
         }
         guard !busy, !readOnly, confirmation == nil, destination == .overview || destination == .diagnostics || !state.isNull,
               flushForms() else { return false }
-        if ticketHasEdits && destination != page {
-            if page == .tickets {
-                // A running check can need attention while another task is being
-                // drafted. Only leave after verifying that exact local copy.
-                if let run = preparation, run.draftFormID == nil,
-                   let saved = forms(.ticket).first(where: { $0.id == editingTicketID }) {
-                    return resumeForm(saved) != nil
-                }
-                ticketDestination = offerToSave ? destination : nil
-                if ticketDestination != nil { return false }
+        if let editingTicketID, page == .tickets, destination != page {
+            guard let form = localForms.first(where: { $0.id == editingTicketID }) else {
+                showError("This draft is unavailable. Copy your changes before leaving.")
+                return false
             }
-            showError(ticketWarning)
-            return false
+            return canCloseTicket(form)
         }
         return true
     }
@@ -3708,7 +3875,8 @@ final class DesktopModel: ObservableObject {
         if page != self.page || projectID != project || self.target != target || taskID != task || sessionID != session {
             guard canDiscardEdits() else { return false }
         }
-        rememberReturn(to: page)
+        let changingTask = (page == .inbox || page == .history) && self.page == page && taskID != task
+        rememberReturn(to: page, changingTask: changingTask)
         if page == .providers { providerTab = .overview }
         projectID = project
         taskID = task
@@ -3726,6 +3894,10 @@ final class DesktopModel: ObservableObject {
         }
         guard draft.validPromotion, draft["project_id"].text == projectID, !project.isNull else {
             showError("The selected messages do not match this project or conversation. Review the selection again.")
+            return
+        }
+        guard state.workflowForProject(projectID).canCreateTasks else {
+            showError("Finish project setup before creating a task from a conversation.")
             return
         }
         if select(.tickets, project: projectID, task: "", session: "") { promotion = draft }
@@ -4166,10 +4338,21 @@ final class DesktopModel: ObservableObject {
                         current = try await client.read("/api/state")
                     } catch {
                         guard self.generation == review.binding.generation, !Task.isCancelled else { return }
+                        if case DesktopError.unavailable = error, let run = self.preparation, run.requestID == review.id {
+                            // Only the preflight read was attempted. A new review
+                            // must be derived from the next verified snapshot.
+                            run.requestID = nil
+                            self.pollInterrupted()
+                            return
+                        }
                         if self.hasDraft {
                             self.readFailed(error as? DesktopError ?? .unavailable)
                         }
                         throw error
+                    }
+                    if self.reconnecting, let run = self.preparation, run.requestID == review.id {
+                        run.requestID = nil
+                        return
                     }
                     let sameRevision = current["revision"].text == saved.revision && self.binding.revision == saved.revision
                     guard self.binding == review.binding, sameRevision || self.canRefreshAccessReview(review, in: current),
@@ -4210,6 +4393,10 @@ final class DesktopModel: ObservableObject {
                     }
                     guard self.binding == review.binding else {
                         try await self.release(saved, resolution: .refused)
+                        if self.reconnecting, let run = self.preparation, run.requestID == review.id {
+                            run.requestID = nil
+                            return
+                        }
                         throw DesktopError.stale
                     }
                     try await self.deliver(request, saved: saved, client: client, review: review,

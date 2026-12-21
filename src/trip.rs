@@ -459,7 +459,7 @@ pub fn overlay_hash() -> String {
 pub fn register_project_state(connection: &Connection, project_id: &str, now: &str) -> Result<()> {
     connection.execute(
         "INSERT OR IGNORE INTO trip_project_state(project_id,readiness,reason,detected_installation,detected_json,updated_at)
-         VALUES(?1,'not_initialized','Create a task and choose a team to get started.','unknown','{}',?2)",
+         VALUES(?1,'not_initialized','Choose a workflow in Project setup to get started.','unknown','{}',?2)",
         params![project_id, now],
     )?;
     Ok(())
@@ -528,7 +528,7 @@ pub fn require_project_ready(connection: &Connection, project_id: &str) -> Resul
         if (config["workflow_storage"] == "application")
             != (hash.as_deref() == Some(crate::workflow_resources::workflow_hash().as_str()))
         {
-            bail!("The workflow changed. Open the task and review the team.")
+            bail!("The workflow changed. Review the team in Project setup.")
         }
     }
     let unsupported_tier = config
@@ -550,6 +550,70 @@ pub fn require_project_ready(connection: &Connection, project_id: &str) -> Resul
         bail!("activated configuration requests service_tier, which this native CLI launch contract does not support")
     }
     Ok(())
+}
+
+/// A saved team alone is insufficient. Each role needs project-level proof
+/// for this activation. Avoid spawning CLI processes while projecting state.
+pub(crate) fn project_team_ready(db: &Connection, project: &str) -> Result<bool> {
+    let has_checks: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM trip_project_state s
+          JOIN projects p ON p.id=s.project_id AND p.internal_purpose IS NULL
+          JOIN trip_config_revisions r ON r.id=s.active_config_revision_id AND r.project_id=p.id
+          JOIN trip_verification_checks v ON v.config_revision_id=r.id AND v.project_id=p.id
+          WHERE p.id=?1 AND r.state='activated' AND s.readiness='ready' AND v.enabled=1
+            AND json_extract(p.settings_json,'$.trip_config_revision_id')=r.id)",
+        [project],
+        |row| row.get(0),
+    )?;
+    if !has_checks {
+        return Ok(false);
+    }
+    if let Err(error) = require_project_ready(db, project) {
+        if error.is::<rusqlite::Error>() {
+            return Err(error);
+        }
+        return Ok(false);
+    }
+    // An in-progress revision keeps the previous team until activation. Use
+    // the same predecessor and fixture as the exact runtime checks.
+    let (setup, fixture, _, identity, _) = match runtime_fixture_scope(db, project) {
+        Ok(scope) => scope,
+        Err(error) if error.is::<rusqlite::Error>() => return Err(error),
+        Err(_) => return Ok(false),
+    };
+    let mut roles = db.prepare(
+        "SELECT DISTINCT c.role
+         FROM trip_project_state s JOIN projects p ON p.id=s.project_id
+         JOIN trip_config_revisions r ON r.id=s.active_config_revision_id
+         JOIN capabilities c ON c.mode='interactive_pty' AND c.status='supported'
+         JOIN json_each(c.proof_json,'$.runtime_scopes') scope
+         JOIN json_each(scope.value,'$.profiles') profile
+         WHERE s.project_id=?1 AND c.provider=json_extract(p.settings_json,'$.roles.'||c.role||'.provider')
+           AND json_extract(c.proof_json,'$.model')=json_extract(p.settings_json,'$.roles.'||c.role||'.model')
+           AND json_extract(c.proof_json,'$.effort')=json_extract(p.settings_json,'$.roles.'||c.role||'.effort')
+           AND c.rowid=(SELECT latest.rowid FROM capabilities latest
+             WHERE latest.provider=c.provider AND latest.role=c.role AND latest.mode=c.mode
+               AND latest.executable_version=c.executable_version
+             ORDER BY latest.checked_at DESC,latest.rowid DESC LIMIT 1)
+           AND json_extract(scope.value,'$.project_id')=s.project_id
+           AND json_extract(scope.value,'$.setup_operation_id')=?2
+           AND json_extract(scope.value,'$.fixture_project_id')=?3
+           AND json_extract(scope.value,'$.fixture_repository_identity')=?4
+           AND json_type(scope.value,'$.task_id')='null'
+           AND json_extract(profile.value,'$.role')=c.role
+           AND json_extract(profile.value,'$.source')='project_default'
+           AND json_extract(profile.value,'$.capability_key')=c.config_hash
+           AND json_extract(profile.value,'$.project_config_revision_id')=r.id
+           AND json_extract(profile.value,'$.project_configuration_hash')=r.configuration_hash",
+    )?;
+    let verified = roles
+        .query_map(params![project, setup, fixture, identity], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(APP_ROLES
+        .iter()
+        .all(|role| verified.iter().any(|r| r == role)))
 }
 
 pub fn require_task_profiles_activated(
@@ -808,8 +872,9 @@ pub(crate) fn task_profile_descriptor(
     Ok((descriptor, requested))
 }
 
-pub(crate) struct TaskProfilePreparationAuthority {
-    pub descriptor: TaskProfileAuthority,
+pub(crate) struct RolePreparationAuthority {
+    pub source: String,
+    pub adapter_name: String,
     pub exact_runtime_authority: bool,
     pub exact_runtime_reason: Option<String>,
     pub task_profile_activated: bool,
@@ -823,8 +888,8 @@ pub(crate) fn task_profile_preparation_authority_with_bundles(
     revision: i64,
     launch: &crate::domain::LaunchConfig,
     bundles: &crate::provider_compatibility::BundleSet,
-) -> Result<TaskProfilePreparationAuthority> {
-    let (mut descriptor, requested) =
+) -> Result<RolePreparationAuthority> {
+    let (descriptor, requested) =
         task_profile_descriptor(connection, task_id, &role.to_string(), revision)?;
     if launch.role != role
         || launch.provider != requested.provider
@@ -837,8 +902,9 @@ pub(crate) fn task_profile_preparation_authority_with_bundles(
         match capability_binding(connection, launch, &descriptor, bundles) {
             Ok(binding) => binding,
             Err(error) => {
-                return Ok(TaskProfilePreparationAuthority {
-                    descriptor,
+                return Ok(RolePreparationAuthority {
+                    source: descriptor.source,
+                    adapter_name: descriptor.adapter_name,
                     exact_runtime_authority: false,
                     exact_runtime_reason: Some(format!("{error:#}")),
                     task_profile_activated: false,
@@ -846,12 +912,10 @@ pub(crate) fn task_profile_preparation_authority_with_bundles(
                 })
             }
         };
-    descriptor.capability_id = capability;
-    descriptor.capability_key = key;
-    descriptor.capability_proof_hash = proof;
     if descriptor.source == "project_default" {
-        return Ok(TaskProfilePreparationAuthority {
-            descriptor,
+        return Ok(RolePreparationAuthority {
+            source: descriptor.source,
+            adapter_name: descriptor.adapter_name,
             exact_runtime_authority: true,
             exact_runtime_reason: None,
             task_profile_activated: false,
@@ -865,21 +929,22 @@ pub(crate) fn task_profile_preparation_authority_with_bundles(
         revision,
     ) {
         Ok(recorded)
-            if recorded.capability_id == descriptor.capability_id
-                && recorded.capability_key == descriptor.capability_key
-                && recorded.capability_proof_hash == descriptor.capability_proof_hash =>
+            if recorded.capability_id == capability
+                && recorded.capability_key == key
+                && recorded.capability_proof_hash == proof =>
         {
-            descriptor.activation_id = recorded.activation_id;
-            Ok(TaskProfilePreparationAuthority {
-                descriptor,
+            Ok(RolePreparationAuthority {
+                source: descriptor.source,
+                adapter_name: descriptor.adapter_name,
                 exact_runtime_authority: true,
                 exact_runtime_reason: None,
                 task_profile_activated: true,
                 task_profile_reason: None,
             })
         }
-        Ok(_) => Ok(TaskProfilePreparationAuthority {
-            descriptor,
+        Ok(_) => Ok(RolePreparationAuthority {
+            source: descriptor.source,
+            adapter_name: descriptor.adapter_name,
             exact_runtime_authority: true,
             exact_runtime_reason: None,
             task_profile_activated: false,
@@ -888,8 +953,9 @@ pub(crate) fn task_profile_preparation_authority_with_bundles(
                     .into(),
             ),
         }),
-        Err(error) => Ok(TaskProfilePreparationAuthority {
-            descriptor,
+        Err(error) => Ok(RolePreparationAuthority {
+            source: descriptor.source,
+            adapter_name: descriptor.adapter_name,
             exact_runtime_authority: true,
             exact_runtime_reason: None,
             task_profile_activated: false,
@@ -2632,7 +2698,7 @@ fn validate_policy_identity(
     }
     let managed = application_policy(&policy);
     if policy.get("workflow_storage").is_some() && !managed {
-        bail!("The workflow changed. Review the team when you create a new task.")
+        bail!("The workflow changed. Review the team in Project setup.")
     }
     let files = policy
         .get("files")
@@ -2847,7 +2913,7 @@ fn inspect_project(
         } else {
             let (readiness, reason) = readiness_from_observation(&observation);
             let reason = if current == "ready" && !current_pins {
-                "The workflow changed. Open the task and review the team.".into()
+                "The workflow changed. Review the team in Project setup.".into()
             } else if current == "ready" && observation.kind == "compatible" {
                 "Activated TRIP Explorer manifest changed and requires explicit validation".into()
             } else {
@@ -3372,7 +3438,7 @@ fn begin_setup(
             bail!("Team preparation changed. Refresh the project before starting again.")
         }
         tx.execute(
-            "UPDATE trip_project_state SET readiness='setup_in_progress',reason='Team preparation paused. Open the task and choose Prepare and queue to continue.',setup_operation_id=?1,detected_installation='unknown',updated_at=?2 WHERE project_id=?3",
+            "UPDATE trip_project_state SET readiness='setup_in_progress',reason='Team check paused. Continue in Project setup.',setup_operation_id=?1,detected_installation='unknown',updated_at=?2 WHERE project_id=?3",
             params![setup_id, now, project_id],
         )?;
         record_trip_progress(&tx, receipt, "trip_setup", &setup_id)?;
@@ -3721,7 +3787,7 @@ fn setup_before_preparation(
     let review = |setup| RestoredSetup {
         setup,
         readiness: ProjectReadiness::NeedsUpgradeReview,
-        reason: "Open the task and choose Prepare and queue to check the team again.".into(),
+        reason: "Check the team again in Project setup.".into(),
     };
     let Some(activation) = &preparation.activation else {
         if !prior.is_some_and(|prior| {
@@ -4720,7 +4786,7 @@ fn save_setup_draft(
         params![proposal_json.to_string(), proposal_hash, preimages_hash, now, setup_id],
     )?;
     tx.execute(
-        "UPDATE trip_project_state SET reason='Return to the task to review the team checks before they start.',updated_at=?1 WHERE project_id=?2",
+        "UPDATE trip_project_state SET reason='Review the team checks in Project setup before starting.',updated_at=?1 WHERE project_id=?2",
         params![now, project_id],
     )?;
     let result = operation_result(
@@ -4821,6 +4887,20 @@ fn revise_setup_draft(
     if active_sessions {
         bail!("configuration revision requires the prior setup sessions to be quiescent")
     }
+    // A retry revises the pending draft, but the new draft still replaces
+    // the live team. Keep that direct link for dispatch, recovery and
+    // activation. The receipt records which draft was actually edited.
+    let active_revision: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM trip_project_state
+            WHERE project_id=?1 AND setup_operation_id=?2 AND readiness='ready')",
+        params![project_id, source_setup_id],
+        |row| row.get(0),
+    )?;
+    let supersedes = if source_state != "activated" && active_revision {
+        runtime_fixture_scope(&tx, &project_id)?.0
+    } else {
+        source_setup_id.to_owned()
+    };
     if source_state != "activated" {
         tx.execute(
             "UPDATE trip_setup_operations SET state='superseded',updated_at=?1 WHERE id=?2",
@@ -4830,7 +4910,7 @@ fn revise_setup_draft(
     tx.execute(
         "INSERT INTO trip_setup_operations(id,project_id,fixture_project_id,validation_task_id,discovery_attempt_id,state,target_inventory_json,proposal_json,proposal_hash,approved_preimages_hash,supersedes_setup_operation_id,created_at,updated_at)
          VALUES(?1,?2,?3,?4,?5,'draft',?6,?7,?8,?9,?10,?11,?11)",
-        params![new_setup_id,project_id,fixture_project,validation_task,discovery_attempt,inventory,proposal_json.to_string(),proposal_hash,preimages_hash,source_setup_id,now],
+        params![new_setup_id,project_id,fixture_project,validation_task,discovery_attempt,inventory,proposal_json.to_string(),proposal_hash,preimages_hash,supersedes,now],
     )?;
     let mut changed_roles = Vec::new();
     let mut selections = vec![(
@@ -4880,7 +4960,7 @@ fn revise_setup_draft(
         &new_setup_id,
         Some(expected_project_version),
         "revision_draft_saved",
-        serde_json::json!({"supersedes_setup_operation_id":source_setup_id,"proposal_hash":proposal_hash,
+        serde_json::json!({"supersedes_setup_operation_id":supersedes,"revised_setup_operation_id":source_setup_id,"proposal_hash":proposal_hash,
             "approved_preimages_hash":preimages_hash,"preimages":preimages,"affected_proof_roles":changed_roles}),
     );
     persist_trip_receipt(&tx, receipt, &result)?;
@@ -4976,6 +5056,43 @@ fn project_runtime_profile(
     ))
 }
 
+pub(crate) fn project_role_preparation(
+    connection: &Connection,
+    project_id: &str,
+    launch: &LaunchConfig,
+    bundles: &crate::provider_compatibility::BundleSet,
+) -> Result<RolePreparationAuthority> {
+    let (mut plan, repository) = project_runtime_profile(connection, project_id, launch.role)?;
+    if launch.provider != plan.config.provider
+        || launch.model != plan.config.model
+        || launch.effort != plan.config.effort
+        || launch.cwd != Path::new(&repository)
+    {
+        bail!("The team changed. Reopen Project setup and check the team again.")
+    }
+    let identity = crate::providers::capability_identity(launch)?;
+    crate::providers::require_current_capability_identity_with_bundles(
+        &identity,
+        &launch.cwd,
+        bundles,
+    )?;
+    plan.capability_key = crate::providers::capability_identity_key(&identity)?;
+    plan.capability_identity_json = serde_json::to_string(&identity)?;
+    let (_, _, fixture, _, _) = runtime_fixture_scope(connection, project_id)?;
+    let verified =
+        runtime_probe_plan_binding(connection, project_id, None, &fixture, &plan, launch)?
+            .is_some();
+    Ok(RolePreparationAuthority {
+        source: plan.source,
+        adapter_name: plan.adapter_name,
+        exact_runtime_authority: verified,
+        exact_runtime_reason: (!verified)
+            .then(|| "Check this role’s access in Project setup.".to_owned()),
+        task_profile_activated: false,
+        task_profile_reason: None,
+    })
+}
+
 fn runtime_source_bindings(
     connection: &Connection,
     project: &str,
@@ -5021,7 +5138,8 @@ fn runtime_fixture_scope(
          FROM trip_project_state s JOIN trip_setup_operations selected ON selected.id=s.setup_operation_id
          JOIN trip_setup_operations so ON so.id=CASE WHEN selected.state='activated' THEN selected.id ELSE selected.supersedes_setup_operation_id END
          JOIN projects fixture ON fixture.id=so.fixture_project_id
-         WHERE s.project_id=?1 AND s.readiness='ready' AND so.state='activated' AND fixture.internal_purpose='trip_setup_fixture'",
+         WHERE s.project_id=?1 AND selected.project_id=s.project_id AND so.project_id=s.project_id
+           AND s.readiness='ready' AND so.state='activated' AND fixture.internal_purpose='trip_setup_fixture'",
         params![project_id],
         |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?))
     ).optional()?.ok_or_else(||anyhow!("runtime verification requires the activated app-owned empty setup fixture"))
@@ -10882,44 +11000,38 @@ pub(crate) fn settle_runtime_probe_exit(
         return Ok(false);
     };
     let role_kind: RoleKind = role.parse().map_err(|error: String| anyhow!(error))?;
-    let exact_current_resume: bool = connection.query_row(
+    let (exact_current_resume, failed_before_session): (bool, bool) = connection.query_row(
         "SELECT EXISTS(
            SELECT 1 FROM resume_invocations invocation
-           JOIN sessions s ON s.id=invocation.session_id
-           WHERE s.id=?1 AND invocation.resume_ordinal=s.resume_count
+           WHERE invocation.session_id=s.id AND invocation.resume_ordinal=s.resume_count
              AND invocation.transcript_epoch=s.transcript_epoch
              AND invocation.process_identity_json=s.process_identity_json
-             AND invocation.state='exited')",
+             AND invocation.state='exited'),
+           s.launch_state='finished' AND s.native_session_id IS NULL
+             AND json_type(s.exit_json,'$.success') IS 'false'
+         FROM sessions s WHERE s.id=?1",
         params![session_id],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let early_report = role_kind != RoleKind::FinalReviewer
-        && resume_count == 0
-        && !exact_current_resume
+    let first_retained =
+        role_kind != RoleKind::FinalReviewer && resume_count == 0 && !exact_current_resume;
+    let reason = if first_retained && failed_before_session {
+        "The check failed before a session could start. Review the tool and retry the check."
+    } else if first_retained
         && first_retained_invocation_attempted_report(
             connection,
             session_id,
             &role_generation_id,
             role_kind,
-        )?;
-    if role_kind != RoleKind::FinalReviewer
-        && resume_count == 0
-        && !exact_current_resume
-        && !early_report
+        )?
     {
-        return Ok(false);
-    }
-    let terminal_reporting_invocation =
-        (role_kind == RoleKind::FinalReviewer && resume_count == 0 && !exact_current_resume)
-            || (role_kind != RoleKind::FinalReviewer && resume_count > 0 && exact_current_resume)
-            || early_report;
-    if !terminal_reporting_invocation {
-        return Ok(false);
-    }
-    let reason = if early_report {
         "ordinary runtime probe attempted a forbidden report on the first retained invocation; prepare corrected runtime verification for a fresh scope"
-    } else {
+    } else if (role_kind == RoleKind::FinalReviewer && resume_count == 0 && !exact_current_resume)
+        || (role_kind != RoleKind::FinalReviewer && resume_count > 0 && exact_current_resume)
+    {
         "ordinary runtime probe terminal reporting invocation exited quiescently without an accepted role report; prepare corrected runtime verification for a fresh scope"
+    } else {
+        return Ok(false);
     };
     let changed = connection.execute(
         "UPDATE trip_runtime_probes SET state='failed',failure_reason=?1,updated_at=?2
@@ -14246,7 +14358,9 @@ fn setup_state_rows(connection: &Connection) -> Result<Vec<serde_json::Value>> {
                             WHEN r.surface_state IN ('opening','open','unknown')
                              AND r.attachment_state IN ('pending','live') THEN 0
                             ELSE 1
-                         END,r.created_at DESC,r.binding_revision DESC LIMIT 1)
+                         END,r.created_at DESC,r.binding_revision DESC LIMIT 1),
+                        COALESCE(CASE WHEN json_valid(s.exit_json)
+                            THEN json_extract(s.exit_json,'$.process_group_quiescent') END,0)=1
                  FROM role_generations rg JOIN sessions s ON s.role_generation_id=rg.id
                  JOIN attempts a ON a.id=rg.attempt_id
                  WHERE a.setup_operation_id=?1 ORDER BY s.created_at",
@@ -14263,6 +14377,7 @@ fn setup_state_rows(connection: &Connection) -> Result<Vec<serde_json::Value>> {
                     .and_then(|value|serde_json::from_str::<serde_json::Value>(&value).ok()),
                 "cmux_surface":row.get::<_,Option<String>>(15)?
                     .and_then(|value|serde_json::from_str::<serde_json::Value>(&value).ok()),
+                "process_group_quiescent":row.get::<_,bool>(16)?,
             })))?.collect::<rusqlite::Result<Vec<_>>>()?;
             rows
         };
@@ -15086,7 +15201,7 @@ fn readiness_from_observation(observation: &InstallationObservation) -> (Project
     match observation.kind.as_str() {
         "absent" => (
             ProjectReadiness::NotInitialized,
-            "Create a task and choose a team to get started.".into(),
+            "Choose a workflow in Project setup to get started.".into(),
         ),
         "compatible" => (
             ProjectReadiness::NeedsUpgradeReview,
@@ -15112,7 +15227,7 @@ fn readiness_from_observation(observation: &InstallationObservation) -> (Project
 
 fn validate_setup_proposal(proposal: &SetupProposal) -> Result<()> {
     if proposal.extra.contains_key("workflow_storage") && !proposal.application_owned() {
-        bail!("Unknown workflow storage. Open a new task and choose a team.")
+        bail!("This workflow isn’t recognized. Choose a team in Project setup.")
     }
     if proposal.application_owned()
         && (proposal.canonical_migration.is_some() || proposal.local_exclude["approved"] != false)
@@ -15506,7 +15621,7 @@ fn require_legacy_write(root: &Path, proposal: &SetupProposal) -> Result<()> {
     ensure_no_symlink_ancestry(root, &path)?;
     if path.is_file() {
         let manifest: serde_json::Value = serde_json::from_slice(&fs::read(path)?).context(
-            "Cannot identify the existing workflow. Prepare a new task to leave it unchanged.",
+            "Cannot identify the existing workflow. Use Project setup to leave it unchanged.",
         )?;
         let version = manifest["version"].as_str().unwrap_or_default();
         let numeric = |s: &str| {
@@ -15516,7 +15631,7 @@ fn require_legacy_write(root: &Path, proposal: &SetupProposal) -> Result<()> {
         };
         let parts = numeric(version).unwrap_or_default();
         if parts.len() != 3 || parts > numeric(PACKAGE_VERSION)? {
-            bail!("The standalone workflow is newer or unrecognized. Prepare a new task to leave it unchanged.")
+            bail!("The standalone workflow is newer or unrecognized. Use Project setup to leave it unchanged.")
         }
     }
     Ok(())

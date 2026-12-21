@@ -71,6 +71,7 @@ struct ChangeTarget {
 final class SavedComparison: ObservableObject {
     let target: ChangeTarget
     @Published var feedback = ""
+    @Published var editingFeedback = false
     @Published fileprivate var selectedFile: Int64?
     @Published private(set) var listing: J = .null
     @Published private(set) var error = ""
@@ -119,6 +120,11 @@ final class SavedComparison: ObservableObject {
         return unknown == 0 ? counts : counts + " · \(unknown) unknown"
     }
 
+    func feedbackTitle(_ notes: [ReviewNote]) -> String {
+        let count = notes.count + (feedback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0 : 1)
+        return "Review feedback (\(count))"
+    }
+
     func load(_ model: DesktopModel, retry: Bool = false) {
         guard !loading, target.isCurrent(model), retry || (listing.isNull && error.isEmpty) else { return }
         loading = true
@@ -156,7 +162,7 @@ final class SavedComparison: ObservableObject {
     static func message(_ failure: Error) -> String {
         switch failure as? DesktopError {
         case .unsupported: return "Update the service to compare saved files, then reopen the task."
-        case .refused, .invalid: return "The saved files could not be verified. Refresh the task and retry."
+        case .refused, .invalid: return "Couldn’t match this result to the saved files. Check that the correct project folder is open, then try again."
         default: return "Couldn’t verify the comparison. Check the service and retry."
         }
     }
@@ -259,7 +265,9 @@ struct TaskChanges: View {
             }
             if !comparison.error.isEmpty {
                 Text(verbatim: comparison.error).foregroundColor(.orange)
-                Button("Retry") { comparison.load(context.model, retry: true) }.disabled(comparison.loading)
+                if !context.showsResultDecision {
+                    Button("Check again") { comparison.load(context.model, retry: true) }.disabled(comparison.loading)
+                }
             } else if !files.isEmpty {
                 let added = files.filter { $0["status"] == "added" }.count
                 let deleted = files.filter { $0["status"] == "deleted" }.count
@@ -330,7 +338,7 @@ private struct AcceptedReceipt: View {
     var body: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Task complete · Accepted changes").font(.headline)
+                Text(context.main ? "Accepted · Original folder" : "Accepted · Separate workspace").font(.headline)
                 Text(context.main ? "Work was done in your original folder. Acceptance didn’t publish it." :
                      "AgentPane saved a separate copy. Accepting didn’t change your original folder.")
                 Text(verbatim: comparison.summary).font(.callout).foregroundColor(.secondary)
@@ -618,7 +626,7 @@ private struct ChangesView: View {
         }
         let run = task["workflow"]["run"]
         if run["rework_unavailable_reason"] == "admission_inactive" {
-            return "This writer is no longer active. Verify a writer in Providers for a follow-up task."
+            return "This agent is no longer active. Check the agent in Project setup before starting a follow-up task."
         }
         let offered = target.single ? run["probe_admission_id"].isNull && run["available_actions"].items.contains("request_rework")
             : task["active_attempt"]["phase"] == "awaiting_human_review" && task["lifecycle"] == "awaiting_review"
@@ -637,9 +645,9 @@ private struct ChangesView: View {
                         .popover(isPresented: $showDetails) { comparisonDetails.desktopDialog() }
                     Spacer()
                     UnsentReviewDrafts(model: model, excluding: target.key)
-                    if !notes.isEmpty {
-                        Button("Draft comments (\(notes.count))") { showNotes.toggle() }.popover(isPresented: $showNotes) {
-                            ReviewNotes(model: model, comparison: comparison)
+                    if !notes.isEmpty || !comparison.feedback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button(comparison.feedbackTitle(notes)) { showNotes.toggle() }.popover(isPresented: $showNotes) {
+                            ReviewNotes(model: model, comparison: comparison, returnToTask: reviewFeedback)
                                 .padding(16).frame(width: 420)
                         }
                     }
@@ -777,6 +785,24 @@ private struct ChangesView: View {
             }.frame(maxHeight: 240)
             Button("Close") { showSkipped = false }.keyboardShortcut(.cancelAction)
         }.padding().frame(width: 360)
+    }
+
+    private func reviewFeedback() {
+        guard target.isCurrent(model), model.confirmation == nil, model.pending == nil, !model.busy else { return }
+        showNotes = false
+        let task = target.request["task_id"].text
+        if model.taskID != task || ![.inbox, .decisions].contains(model.page) {
+            model.openOverview(.inbox, revision: model.state["revision"].text, project: target.key[2], task: task)
+        }
+        if let workspace = NSApp.windows.first(where: { $0.identifier?.rawValue == "AgentPaneWorkspace" }) {
+            if workspace.isMiniaturized { workspace.deminiaturize(nil) }
+            workspace.makeKeyAndOrderFront(nil)
+        }
+        guard model.taskID == task, [.inbox, .decisions].contains(model.page) else { return }
+        let context = DecisionContext(model, page: model.page)
+        if context.showsResultDecision, context.targetMatches, commentBlock == nil, ChangeTarget(context)?.key == target.key {
+            comparison.editingFeedback = true
+        }
     }
 
     @ViewBuilder private var detail: some View {
@@ -1044,6 +1070,7 @@ struct UnsentReviewDrafts: View {
 struct ReviewNotes: View {
     @ObservedObject var model: DesktopModel
     @ObservedObject var comparison: SavedComparison
+    var returnToTask: (() -> Void)? = nil
     @State private var removing: ReviewNote?
     @State private var editing: ReviewNote?
     @State private var edit = ""
@@ -1053,15 +1080,27 @@ struct ReviewNotes: View {
 
     var body: some View {
         let notes = model.reviewNotes[key] ?? []
+        let text = ReviewNote.payload(comparison.feedback, notes: notes)
         VStack(alignment: .leading, spacing: 6) {
-            Text("Draft line comments").font(.headline)
-            Text("Send feedback to share these comments with the agent. Accepting the result discards them.")
+            Text("Unsent feedback").font(.headline)
+            Text("Review and send feedback on the task. Sending starts another run and can use credits.")
                 .font(.callout).foregroundColor(.secondary)
             if let editing {
                 editor(editing, notes: notes)
-            } else if !notes.isEmpty {
-                CopyReviewText(title: "Copy all", text: ReviewNote.payload("", notes: notes))
+            } else if !text.isEmpty {
+                HStack {
+                    CopyReviewText(title: "Copy all", text: text)
+                    if let returnToTask {
+                        Spacer()
+                        Button("Open task feedback", action: returnToTask).desktopAction(.primary).disabled(locked)
+                    }
+                }
                 ScrollView {
+                    if !comparison.feedback.isEmpty {
+                        Text(verbatim: comparison.feedback).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Divider()
+                    }
                     ForEach(notes) { note in
                         HStack(alignment: .top) {
                             Text(verbatim: note.formatted).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
@@ -1074,7 +1113,7 @@ struct ReviewNotes: View {
                     }
                 }.frame(maxHeight: 180)
                 if locked { Text("Finish the current request or reconnect before editing drafts.").font(.caption) }
-            } else { Text("No draft comments remain.").foregroundColor(.secondary) }
+            } else { Text("No unsent feedback remains.").foregroundColor(.secondary) }
         }
         .desktopDialog()
         .alert(item: $removing) { note in
@@ -1151,6 +1190,8 @@ private struct CheckoutDelivery: View {
                         .foregroundColor(.orange)
                 } else if undo {
                     Label("Applied to your project", systemImage: "checkmark.circle")
+                } else {
+                    Label("Accepted · Not applied to your project", systemImage: "tray.and.arrow.down")
                 }
                 HStack {
                     Button(label + "…") { submit() }

@@ -23,7 +23,7 @@ enum BoardColumn: String, CaseIterable {
 
     var placeholder: String {
         switch self {
-        case .todo: return "Add a task using + above."
+        case .todo: return "Choose New task to get started."
         case .progress: return "No tasks are running."
         case .review: return "Finished work will appear here for your review."
         case .done: return "Completed tasks will appear here."
@@ -63,6 +63,11 @@ struct ProjectQueue {
         occupying = underway.first { $0.originalFolder && !$0.task["active_attempt"].id.isEmpty }
     }
 
+    var summary: String {
+        let review = underway.filter { $0.column == .review }.count
+        return "\(waiting.count) queued · \(underway.count - review) in progress · \(review) for review"
+    }
+
     func position(_ id: String) -> Int? {
         waiting.firstIndex { $0.id == id }.map { $0 + 1 }
     }
@@ -84,6 +89,7 @@ struct ProjectBoard: View {
     @ObservedObject var model: DesktopModel
     @FocusState private var searching: Bool
     private var project: J { model.state.row("projects", model.workspaceProjectID) }
+    private var workflow: J { model.state.workflowForProject(project.id) }
     private var revision: String { model.state["revision"].text }
     private var filtered: Bool {
         let filter = model.ticketFilters
@@ -106,6 +112,9 @@ struct ProjectBoard: View {
         let notices = model.workspaceIndex.notices.filter { $0["target"]["project_id"].text == project.id }
         VStack(alignment: .leading, spacing: 16) {
             header(queue)
+            if !workflow.canCreateTasks && !all.isEmpty {
+                ProjectSetupPrompt(model: model, compact: true)
+            }
             if !notices.isEmpty {
                 ScrollView {
                     ForEach(notices, id: \.id) { item in
@@ -122,29 +131,16 @@ struct ProjectBoard: View {
             } else if let occupant = queue.occupying {
                 queueBanner(queue, occupant: occupant)
             }
-            if filtered {
-                HStack {
-                    Text(tickets.isEmpty ? "No matching tasks." : "Showing \(tickets.count) of \(all.count) tasks.")
-                    Button("Clear filters") { model.ticketFilters = TicketFilters() }.desktopAction(.navigation)
-                }.foregroundColor(.secondary)
-            }
-            GeometryReader { proxy in
-                let width = max(165, (proxy.size.width - 36) / 4)
-                ScrollViewReader { reader in
-                    ScrollView(.horizontal) {
-                        HStack(alignment: .top, spacing: 12) {
-                            ForEach(BoardColumn.allCases, id: \.self) { lane in
-                                column(lane, tickets: tickets.filter { $0.column == lane }, queue: queue, revision: revision)
-                                    .frame(width: width, height: proxy.size.height).id(lane)
-                            }
-                        }
+            if all.isEmpty && !workflow.canCreateTasks {
+                VStack(spacing: 15) {
+                    ProjectSetupPrompt(model: model, compact: false)
+                    if model.preparation == nil {
+                        Label("Adding a folder doesn’t start any work.", systemImage: "checkmark.shield")
+                            .font(.callout).foregroundColor(.secondary)
                     }
-                    .onAppear {
-                        if let focus = tickets.first(where: { $0.id == model.taskID }) {
-                            reader.scrollTo(focus.column)
-                        }
-                    }
-                }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                taskColumns(queue: queue, all: all, tickets: tickets)
             }
         }
         .padding(20)
@@ -152,56 +148,106 @@ struct ProjectBoard: View {
         .reviewTicketFolder(model, project: project)
     }
 
+    @ViewBuilder private func taskColumns(queue: ProjectQueue, all: [WorkspaceTicket], tickets: [WorkspaceTicket]) -> some View {
+        if filtered {
+            HStack {
+                Text(tickets.isEmpty ? "No matching tasks." : "Showing \(tickets.count) of \(all.count) tasks.")
+                Button("Clear filters") { model.ticketFilters = TicketFilters() }.desktopAction(.navigation)
+            }.foregroundColor(.secondary)
+        }
+        GeometryReader { proxy in
+            let width = max(165, (proxy.size.width - 36) / 4)
+            ScrollViewReader { reader in
+                ScrollView(.horizontal) {
+                    HStack(alignment: .top, spacing: 12) {
+                        ForEach(BoardColumn.allCases, id: \.self) { lane in
+                            column(lane, tickets: tickets.filter { $0.column == lane }, queue: queue, revision: revision)
+                                .frame(width: width, height: proxy.size.height).id(lane)
+                        }
+                    }
+                }
+                .onAppear {
+                    if let focus = tickets.first(where: { $0.id == model.taskID }) {
+                        reader.scrollTo(focus.column)
+                    }
+                }
+            }
+        }
+    }
+
     private func header(_ queue: ProjectQueue) -> some View {
         let project = project
         let revision = revision
         let drafts = model.ticketDraftCounts[project.id] ?? 0
-        return HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(verbatim: project["display_name"].text).font(.title.bold())
-                    .lineLimit(1).truncationMode(.middle).accessibilityAddTraits(.isHeader)
-                HStack(spacing: 6) {
-                    if let review = model.folderReview, review.key == TicketFolderReview.binding(project, model.identity),
-                       review.inspection.identity == project["repository_identity"].text {
-                        Label(review.inspection.branch ?? String(review.inspection.commit.prefix(10)),
-                              systemImage: "arrow.triangle.branch").lineLimit(1).truncationMode(.middle)
-                    }
-                    Text("\(queue.waiting.count) queued · \(queue.underway.count) active").fixedSize()
-                    if drafts > 0 {
-                        Button("Local drafts (\(drafts))") {
-                            model.openOverview(.tickets, revision: revision, project: project.id)
-                            if model.page == .tickets && model.projectID == project.id {
-                                model.requestedDraftList = project.id
-                            }
-                        }.buttonStyle(.link).fixedSize()
-                    }
-                }.font(.callout).foregroundColor(.secondary)
-            }
-            Spacer(minLength: 4)
-            search
-            Toggle("Automatic start", isOn: Binding(
-                get: { !project["queue_paused"].flag },
-                set: { _ in model.toggleAutomaticStart(project: project, revision: revision) }
-            )).toggleStyle(.switch).fixedSize().disabled(project.id != model.projectID || model.pending != nil)
-                .help("Eligible tasks may start and use provider quota. Tasks with full access can start even when this is off.")
-            Menu {
-                Button(drafts > 0 ? "Local drafts (\(drafts)) and archive" : "Drafts and archive") {
-                    model.openOverview(.tickets, revision: revision, project: project.id)
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: project["display_name"].text).font(.title.bold())
+                        .lineLimit(1).truncationMode(.middle).accessibilityAddTraits(.isHeader)
+                    Text(queue.waiting.isEmpty && queue.underway.isEmpty ? workflow.enabledWorkflows : queue.summary)
+                        .foregroundColor(.secondary)
                 }
-                Button("Project settings") { model.openOverview(.projects, revision: revision, project: project.id) }
-                Button("Sessions") { model.openOverview(.sessions, revision: revision, project: project.id) }
-                Divider()
-                Picker("Workflow", selection: $model.ticketFilters.workflow) {
-                    Text("All workflows").tag("")
-                    Text("TRIP").tag("trip")
-                    Text("Single agent").tag("single_agent")
-                }.pickerStyle(.inline)
-                Toggle("High priority only", isOn: $model.ticketFilters.highPriority)
-            } label: {
-                Image(systemName: filtered ? "line.3.horizontal.decrease.circle.fill" : "ellipsis.circle")
-                    .font(.title2).foregroundColor(filtered ? .accentColor : .secondary)
-            }.menuStyle(.borderlessButton).fixedSize().desktopIcon("Project actions and filters")
+                Spacer(minLength: 4)
+                if drafts > 0 {
+                    Button("On this Mac (\(drafts))") {
+                        model.openOverview(.tickets, revision: revision, project: project.id)
+                        if model.page == .tickets && model.projectID == project.id {
+                            model.requestedDraftList = project.id
+                        }
+                    }.buttonStyle(.link).help("Open local drafts")
+                }
+                if !model.workspaceTickets.isEmpty { search }
+                actions
+            }
+            if workflow.canCreateTasks || !model.workspaceTickets.isEmpty {
+                HStack(spacing: 16) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Start queued tasks").fontWeight(.semibold)
+                        Text(project["queue_paused"].flag
+                             ? "You choose when to start. Separate approvals still apply."
+                             : "Ready tasks can start as space opens and use credits.")
+                            .font(.callout).foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Picker("Start queued tasks", selection: Binding(
+                        get: { !project["queue_paused"].flag },
+                        set: { automatic in
+                            if automatic == project["queue_paused"].flag {
+                                model.toggleAutomaticStart(project: project, revision: revision)
+                            }
+                        })) {
+                            Text("Manual").tag(false)
+                            Text("Automatic").tag(true)
+                        }.labelsHidden().pickerStyle(.segmented).frame(width: 194)
+                        .disabled(project.id != model.projectID || model.pending != nil || model.busy)
+                    DesktopHelp("Start queued tasks", "This setting applies to this project’s current and future queue. Drafts stay drafts. Switching to Manual doesn’t stop running work, individual starts, checks you’ve approved or tasks with Full access.")
+                }
+                .padding(12).background(Color.secondary.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))
+            }
         }
+    }
+
+    private var actions: some View {
+        let drafts = model.ticketDraftCounts[project.id] ?? 0
+        let revision = revision
+        let project = project
+        return Menu {
+            Button(drafts > 0 ? "Local drafts (\(drafts)) and archive" : "Drafts and archive") {
+                model.openOverview(.tickets, revision: revision, project: project.id)
+            }
+            Button("Project settings") { model.openOverview(.projects, revision: revision, project: project.id) }
+            Button("Sessions") { model.openOverview(.sessions, revision: revision, project: project.id) }
+            Divider()
+            Picker("Workflow", selection: $model.ticketFilters.workflow) {
+                Text("All workflows").tag("")
+                Text("TRIP").tag("trip")
+                Text("Single agent").tag("single_agent")
+            }.pickerStyle(.inline)
+            Toggle("High priority only", isOn: $model.ticketFilters.highPriority)
+        } label: {
+            Image(systemName: filtered ? "line.3.horizontal.decrease.circle.fill" : "ellipsis.circle")
+                .font(.title2).foregroundColor(filtered ? .accentColor : .secondary)
+        }.menuStyle(.borderlessButton).fixedSize().desktopIcon("Project actions and filters")
     }
 
     private var search: some View {
@@ -229,7 +275,7 @@ struct ProjectBoard: View {
                 Text(verbatim: occupant.task["title"].text + " · Original folder").fontWeight(.semibold).lineLimit(1)
                 if let next = queue.waiting.first(where: { $0.originalFolder }) {
                     let first = queue.earlierTask(for: next, decisions: model.state["decisions"].items) ?? next
-                    Text(verbatim: project["queue_paused"].flag ? "Automatic start is off. Original folder tasks will wait." :
+                    Text(verbatim: project["queue_paused"].flag ? "Manual starts · The next task waits for this folder." :
                          "Waiting for this folder · " + first.task["title"].text)
                         .lineLimit(2).foregroundColor(.secondary)
                 } else {
@@ -252,10 +298,6 @@ struct ProjectBoard: View {
                     .padding(.horizontal, 5).padding(.vertical, 2)
                     .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 5))
                 Spacer(minLength: 0)
-                if lane == .todo {
-                    Button { model.newTicket() } label: { Image(systemName: "plus") }
-                        .buttonStyle(.plain).desktopIcon("Add a task").disabled(model.newTicketBlock != nil)
-                }
             }.padding(13)
             ScrollViewReader { proxy in
                 ScrollView {
@@ -291,11 +333,11 @@ struct ProjectBoard: View {
     }
 
     private func progress(_ ticket: WorkspaceTicket) -> String {
-        guard ticket.lane == .queued || (ticket.lane == .draft && model.teamAccess(ticket.project).folderChanged) else {
+        guard ticket.task["lifecycle"] == "ready" || (ticket.lane == .draft && model.teamAccess(ticket.project).folderChanged) else {
             return ticket.status
         }
         return TicketQueueState(task: ticket.task, project: ticket.project, decisions: model.state["decisions"].items,
-                                access: model.teamAccess(ticket.project)).label
+                                access: model.teamAccess(ticket.project)).progress.message
     }
 }
 
@@ -317,9 +359,6 @@ private struct BoardCard: View {
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 6) {
-                Text(verbatim: String(ticket.id.prefix(8))).font(.caption.monospaced())
-                    .foregroundColor(.secondary).lineLimit(1)
-                Spacer(minLength: 0)
                 Text(verbatim: label).font(.caption.weight(.semibold)).foregroundColor(tint)
                     .padding(.horizontal, 6).padding(.vertical, 4)
                     .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
@@ -339,7 +378,7 @@ private struct BoardCard: View {
                 Label("Review result", systemImage: "arrow.right").font(.body.weight(.semibold)).foregroundColor(.accentColor)
             } else if position != nil {
                 Divider()
-                Label(progress, systemImage: "clock").font(.caption).foregroundColor(.secondary)
+                Label(progress, systemImage: "clock").font(.callout).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
             } else if ticket.liveCount > 0 {
                 Divider()
                 HStack {

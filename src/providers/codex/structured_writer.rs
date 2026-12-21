@@ -465,7 +465,9 @@ pub(super) async fn probe(
         input: child.stdin.take().context("Codex stdin")?,
         output: BufReader::new(child.stdout.take().context("Codex stdout")?),
     };
-    let result = timeout(Duration::from_secs(4), async {
+    // This budget includes cold startup, sequential permission checks and
+    // shutdown. Keep each command bounded separately on a busy Mac.
+    let result = timeout(Duration::from_secs(6), async {
         server
             .initialize(release, &home, conversation.is_none())
             .await?;

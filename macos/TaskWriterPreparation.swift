@@ -11,8 +11,8 @@ func nextWriterPreparation(_ scope: PreparationScope, model: DesktopModel) async
     try await writerPreparation(scope) { try await inspectWriterProbe($0, model: model, fullAccess: scope.fullAccess) }
 }
 
-private let writerChanged = "The agent or project settings changed. Reopen the task and check your selection."
-private let testChanged = "The agent check changed. Refresh and open the task to review the latest result."
+private let writerChanged = "The agent or settings changed. Reopen Project setup to review your choices."
+private let testChanged = "The check changed. Review the latest result in Project setup → History."
 
 private extension TicketRole {
     var writerName: String { String(summary.unicodeScalars.prefix(120)) }
@@ -40,8 +40,6 @@ private extension PreparationScope {
     }
 }
 
-// The host needs both revision IDs to save a draft. Verification and activation
-// are only necessary once the user asks to queue that exact saved draft.
 @MainActor
 func writerPreparation(_ scope: PreparationScope,
                        inspect: @MainActor (J) async throws -> WriterInspection) async throws -> PreparationStep {
@@ -59,7 +57,7 @@ func writerPreparation(_ scope: PreparationScope,
     var profileID = savedProfile?["detail"]["profile_revision_id"].text ?? scope.profileID
     let config = settings.first { $0.id == configID } ?? .null
     // A suggested agent must never silently inherit custom instructions.
-    if scope.task.isNull, profileID.isEmpty, savedProfile == nil, let choice = scope.writer {
+    if scope.projectSetup, profileID.isEmpty, savedProfile == nil, let choice = scope.writer {
         let emptyInstructions = desktopDigest("")
         let matches = profiles.filter {
             let revision = $0["current_revision"]
@@ -78,7 +76,8 @@ func writerPreparation(_ scope: PreparationScope,
         return .blocked(writerChanged)
     }
     if let savedConfig {
-        guard config["revision"] == 1, config["content_hash"] == savedConfig["detail"]["content_hash"] else {
+        let prior = settings.first { $0.id == scope.configurationID }?["revision"] ?? 0
+        guard config["revision"].follows(prior), config["content_hash"] == savedConfig["detail"]["content_hash"] else {
             return .blocked(writerChanged)
         }
     }
@@ -86,22 +85,51 @@ func writerPreparation(_ scope: PreparationScope,
         guard !profile.id.isEmpty, profile["id"] == savedProfile["entity_id"],
               writer["instructions_hash"].text == desktopDigest("") else { return .blocked(writerChanged) }
     }
-    if scope.task.isNull {
-        if !configID.isEmpty && !profileID.isEmpty { return .writer(configuration: configID, profile: profileID) }
+    if scope.projectSetup {
+        guard scope.task.isNull, (settings.first?.id ?? "") == configID else { return .blocked(writerChanged) }
+        if scope.checks == nil, config["checks"].items.isEmpty {
+            let local = try await inspect(choice.config)
+            if let issue = local.issue { return .blocked(issue) }
+            return .chooseChecks([])
+        }
+    }
+    let commands = scope.checks ?? []
+    let addingTests = !commands.isEmpty && savedConfig == nil
+    if scope.projectSetup && (configID.isEmpty || profileID.isEmpty || addingTests) {
         var changes = [choice.summary, "Starting commit \(scope.project["base_revision"].text)"]
-        if configID.isEmpty || savedConfig != nil {
-            changes.append("Save moderate test coverage with no extra instructions or check commands. " + writerDefaultDocumentationPolicy)
+        if scope.configurationID.isEmpty {
+            changes.append("Use moderate coverage. " + writerDefaultDocumentationPolicy)
+        } else if !commands.isEmpty {
+            let previous = config["configuration"]
+            if !previous["guidance"].items.isEmpty && previous["base_revision"] != scope.project["base_revision"] {
+                return .blocked("The saved instructions refer to an older commit. Review those files before adding tests, or continue without a test.")
+            }
+            changes.append("Keep the current instructions and add tests in a new revision. You may need to recheck conversations or agents that use older settings.")
+        }
+        if !commands.isEmpty {
+            changes.append("Save these tests in the workspace root, with a 10 minute limit each. You’ll approve execution separately.\n" + commands.joined(separator: "\n"))
         }
         if profileID.isEmpty {
             changes.append("Save a new agent with no extra instructions. It can edit a separate workspace after you approve access.")
         }
         changes.append("Saving uses no credits and starts no work.")
         let grant = PreparationGrant("writer-settings-\(scope.project.id)", "Save agent settings?", changes.joined(separator: "\n\n"))
-        if configID.isEmpty {
-            let defaults: J = ["testing_coverage": "moderate", "documentation_policy": .string(writerDefaultDocumentationPolicy),
-                               "guidance_paths": [], "checks": []]
+        if configID.isEmpty || addingTests {
+            guard config["checks"].items.isEmpty, commands.count <= 32,
+                  commands.allSatisfy({ $0.utf8.count <= 4096 }) else { return .blocked(writerChanged) }
+            let checks = commands.enumerated().map { index, text -> J in
+                ["check_key": .string("test_\(index + 1)"), "command_kind": "exact_shell",
+                 "shell_command": .string(text), "original_text": .string(text), "timeout_seconds": 600, "cwd": "."]
+            }
+            let previous = config["configuration"]
+            let defaults: J = [
+                "testing_coverage": configID.isEmpty ? "moderate" : previous["testing_coverage"],
+                "documentation_policy": configID.isEmpty ? .string(writerDefaultDocumentationPolicy) : previous["documentation_policy"],
+                "guidance_paths": .array(previous["guidance"].items.map { $0["path"] }), "checks": .array(checks)
+            ]
             return scope.writerCommand("writer-settings", "Saving project settings",
-                ["kind": "save_execution_configuration", "expected_revision": 0, "configuration": defaults], grant: grant)
+                ["kind": "save_execution_configuration", "expected_revision": configID.isEmpty ? 0 : config["revision"],
+                 "configuration": defaults], grant: grant)
         }
         var input = choice.config
         input["display_name"] = .string(choice.writerName)
@@ -111,7 +139,7 @@ func writerPreparation(_ scope: PreparationScope,
     }
 
     guard !profileID.isEmpty, !configID.isEmpty,
-          scope.matchesWriterTask(profile: profileID, configuration: configID) else { return .blocked(writerChanged) }
+          scope.projectSetup || scope.matchesWriterTask(profile: profileID, configuration: configID) else { return .blocked(writerChanged) }
     let test = WriterTest(scope: scope, execution: execution, writer: writer, config: config)
     let action = test.nextAction()
     if case .stop(let reason) = action { return reason }
@@ -180,7 +208,7 @@ private struct WriterTest {
             if queue.eligibleForChecks || queue.decision["reason_code"] == "scheduler.repository_claim_active" {
                 return .stop(.wait("Waiting for the agent test to start…"))
             }
-            return .stop(.blocked("Agent check paused. " + queue.progress.message + ". Choose View agent check on the task."))
+            return .stop(.blocked("Agent check paused. " + queue.progress.message + "\nOpen Project setup → History and choose View agent check."))
         case "awaiting_review":
             guard run["stage"] == "result_submitted_waiting_for_stop" else { return .stop(.blocked(testChanged)) }
             return .stop(.wait("Checking the agent’s test result…"))
@@ -192,7 +220,7 @@ private struct WriterTest {
                 return control("continue", "Starting the agent test", task: task)
             }
             guard ["waiting_to_start", "writing", "result_submitted_waiting_for_stop"].contains(run["stage"].text) else {
-                return .stop(.blocked("Choose View agent check on the task. If the check failed, cancel it before starting another."))
+                return .stop(.blocked("Open Project setup → History and choose View agent check. If the check failed, choose Cancel task before trying again."))
             }
             return .stop(.wait("Testing the agent in a separate copy…"))
         case "done":
@@ -208,7 +236,7 @@ private struct WriterTest {
     private var retryAction: Action {
         let previous = ["writer-test", "writer-run_next-\(probe.id)", "writer-continue-\(probe.id)"]
         guard previous.allSatisfy({ scope.replies[$0] == nil }) else {
-            return .stop(.blocked("The check ended without usable results. Choose Dismiss, then Prepare and queue on this task to review a new check."))
+            return .stop(.blocked("The check ended without usable results. Dismiss this message, then check the agent again in Project setup."))
         }
         guard probe["lifecycle"].oneOf("done", "cancelled"), admission["probe_available"].flag,
               admission.fields["probe_unavailable_reason"] == J.null else {
@@ -233,7 +261,7 @@ private struct WriterTest {
         if let permission = requests.first(where: { $0["target"]["kind"] == "permission_request" }) {
             let target = permission["target"]
             guard !permission.id.isEmpty, target["attempt_id"] == attempt["id"], scope.state.resolves(target) else {
-                return .wait("Check the pending request in More → Sessions → Approvals.")
+                return .wait("Check the pending request in More → Sessions → Needs you.")
             }
             return .reviewPermission(permission)
         }
@@ -308,7 +336,7 @@ private struct WriterTest {
                     $0["state"] == "activated"
             }
             let warning = replaces ? " This replaces an earlier check. Older tasks may be unable to resume." : ""
-            let grant = PreparationGrant("activate-\(key)-\(probe.id)", "Activate this agent?",
+            let grant = PreparationGrant("activate-\(key)-\(probe.id)", "Enable Single agent",
                 "\(details)\n\nThe test passed. Allow this agent to work on tasks in this project.\(warning) Activation starts no work.")
             return scope.writerCommand("writer-activate", "Activating the verified agent",
                 ["kind": "activate_profile_admission", "admission_id": admission["id"]], grant: grant)
@@ -320,7 +348,7 @@ private struct WriterTest {
                 existing = ""
             }
             let grant = PreparationGrant("test-\(key)-\(existing)", "Run one agent test?",
-                "\(details)\n\nThe agent can read and edit a separate copy. This test replaces any earlier unapproved result. It can make multiple paid requests and start immediately, even with automatic start off. Your queue settings won’t change." + scope.checkNotice)
+                "\(details)\n\nThe agent can read and edit a separate copy. This test replaces any earlier unapproved result. It can make multiple paid requests and start immediately, even in Manual mode. Your queue settings won’t change." + scope.checkNotice)
             if case .control(let name, let title) = action {
                 return .send(PreparationCommand("writer-\(name)-\(probe.id)", title,
                     ["kind": "control", "task_id": probe["id"], "action": .string(name),

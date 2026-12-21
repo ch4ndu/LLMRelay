@@ -7,17 +7,21 @@ workspace and observed outcome for each case. These are checks to perform.
 The [build receipt](BUILDING.md#requirements-and-verification) and historical
 results below do not establish that the installed app passed them.
 
-- Start the service and choose **Add project**. Confirm the board opens,
-  automatic start stays off, and no agent starts. Save a draft, quit AgentPane,
-  confirm service shutdown and reopen. Check that the draft survives.
-- Choose **New task** in the same project. Try Single agent in a separate
-  workspace and TRIP with a saved team. Confirm **Add to To do** explains
-  required checks and waits for authorization before paid preparation.
-- With an eligible TRIP team, queue two **Original folder** tasks. Enable
-  automatic start. Hold the first in review and check that the second waits
-  for completion. Check that an unexpected project edit pauses the handoff.
+- Start the service and choose **Add project**. Confirm the board opens
+  without starting agents. Check that **Finish setup** replaces **New task**.
+  Set up Single agent. Verify that TRIP stays hidden until the team passes.
+- Open **New task**. Close it untouched, then check that no draft remains.
+  Enter a request, close it and recover it from **On this Mac**. Choose
+  **Save to project…** and confirm the draft appears in **To do**. Quit
+  AgentPane, confirm service shutdown and reopen. Check that the draft survives.
+- Set up TRIP with a saved team. Verify that **Add to queue…** explains
+  the next step and waits for authorization before paid checks.
+- With an eligible TRIP team, queue two **Original folder** tasks in
+  **Manual** mode. Choose **Automatic** under **Start queued tasks**.
+  Hold the first in review and check that the second waits for completion.
+  Check that an unexpected project edit pauses the handoff.
 - Open a running task and choose **Watch**. On a supported Manager, ask a
-  question, steer a turn and choose **Return control**. Confirm outstanding
+  question, steer a turn and choose **Finish typing**. Confirm outstanding
   permissions and plan approvals still require a decision. After a disconnect,
   inspect the session before retrying and check for duplicate input.
 - Review the task, changes and checks. For a separate workspace, confirm that

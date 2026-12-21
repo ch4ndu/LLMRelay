@@ -51,8 +51,10 @@ struct ServiceStatus: Decodable, Equatable {
     }
     var nextLoginOperation: LoginOperation { login_pending ?? (login_enabled ? .disable : .enable) }
     var loginActionTitle: String {
-        if let pending = login_pending { return "Finish \(pending.rawValue) start at login" }
-        return login_enabled ? "Disable start at login" : "Enable start at login"
+        if let pending = login_pending {
+            return pending == .enable ? "Finish enabling service at login" : "Finish disabling service at login"
+        }
+        return login_enabled ? "Stop starting the service at login" : "Start the service at login"
     }
     var label: String {
         switch observed {
@@ -434,7 +436,7 @@ struct WorkspaceRecovery: View {
                 if let failure = model.installFailure, failure.recoveryDiagnostic == nil { Text(verbatim: failure.detail) }
                 if let status = model.status {
                     if status.online {
-                        Text("Review active tasks and saved requests before stopping. Restarting can resume eligible work and use provider quota. Check the restart choices in Diagnostics.")
+                        Text("Before stopping, review active tasks and saved requests. A restart can resume work and use credits. Check Diagnostics → Restart.")
                     } else if !model.stopUnconfirmed && model.installFailure == nil {
                         Text(verbatim: status.recovery)
                     }
@@ -455,12 +457,15 @@ struct WorkspaceRecovery: View {
                 Group {
                     Divider()
                     Text("Switch workspace").font(.headline).accessibilityAddTraits(.isHeader)
-                    Text("The app and command line will use the selected folder by default. Projects, drafts and unconfirmed requests stay in their own folders. Switching won’t start a service or resend anything.")
+                    Text("Switching changes the default data folder for the app and CLI. Projects, drafts and pending requests stay in their original folder. No service starts or requests are sent.")
                     if desktop.pending != nil {
                         Text("To check this request later, return to this folder in Recovery steps. Don’t repeat the action in another workspace.")
                             .foregroundColor(.orange)
                     }
-                    if let reason = freshBlock { Text(verbatim: reason).foregroundColor(.secondary) }
+                    if let reason = freshBlock {
+                        Label(reason, systemImage: "info.circle").foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     Button("Start fresh…") { send(.startFresh) }.disabled(freshBlock != nil)
                     if !model.otherWorkspaces.isEmpty {
                         Text("Other workspaces").font(.headline)
@@ -476,6 +481,8 @@ struct WorkspaceRecovery: View {
                 }
             }
             .disabled(model.busy || model.settingUp || desktop.busy)
+            .lineLimit(nil)
+            .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: 620, alignment: .leading).padding(24)
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }

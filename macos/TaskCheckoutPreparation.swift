@@ -88,7 +88,7 @@ struct TaskCheckoutPreparation {
             guard attempt.isNull, controls.isEmpty else { return review }
             if workflow["queued_checkout_actor"] == "manager" {
                 return .wait(scope.project["queue_paused"].flag
-                    ? "Folder checks are queued. Turn on Automatic start to run them."
+                    ? "Folder checks are waiting. On the board, set Start queued tasks to Automatic to run them."
                     : "Folder checks will start when this task reaches the front of the queue.")
             }
             guard workflow["queued_checkout_actor"].isNull, scope.replies["checkout:manager"] == nil else { return review }
@@ -140,7 +140,7 @@ struct TaskCheckoutPreparation {
                           !($0["process_group_quiescent"].flag || $0["process_group_quiescent"] == 1))
                   }) else { return review }
             if scope.project["queue_paused"].flag {
-                return .wait("Automatic start is off. Turn it on to continue this task.")
+                return .wait("The queue is set to Manual. On the board, set Start queued tasks to Automatic to continue.")
             }
         }
         if controls.count == order.count {
@@ -193,7 +193,7 @@ struct TaskCheckoutPreparation {
             let count = turns == 1 ? "one paid access check here" : "\(remaining.count) paid access checks here, up to \(turns) turns"
             lines.append("Run \(count). AgentPane creates temporary files, saves passed checks and removes their test files.")
         }
-        lines.append("When it’s this task’s turn and Automatic start is on, resume the Manager once to begin work. This can use quota. Provider permissions still apply.")
+        lines.append("When the queue is set to Automatic and it’s this task’s turn, resume the Manager once to begin work. This can use credits. Provider permissions still apply.")
         for role in order where remaining.contains(role) || role == "manager" {
             lines.append("\(role.roleTitle) · \(scope.roles[role]?.summary ?? "") · \(versions[role]?.text ?? "")")
         }

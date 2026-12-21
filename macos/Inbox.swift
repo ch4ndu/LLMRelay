@@ -39,8 +39,8 @@ struct AllProjects: View {
                     searchResults(revision)
                 } else if projects.isEmpty {
                     HStack(alignment: .top, spacing: 14) {
-                        step("folder", "Open a project", "Use an existing folder.")
-                        step("pencil", "Describe a task", "Choose one agent or a team.")
+                        step("folder", "Open a project", "Add a Git folder and set up one agent or a team.")
+                        step("pencil", "Describe a task", "Choose when the work begins.")
                         step("checkmark.circle", "Review the result", "Check the changes and decide.")
                     }.padding(.top, 12)
                 } else {
@@ -61,6 +61,9 @@ struct AllProjects: View {
                         if let count = drafts[project.id], count > 0 {
                             Button {
                                 model.openOverview(.tickets, revision: revision, project: project.id)
+                                if model.page == .tickets && model.projectID == project.id {
+                                    model.requestedDraftList = project.id
+                                }
                             } label: {
                                 Label("\(project["display_name"].text) · On this Mac (\(count))", systemImage: "square.and.pencil")
                             }.desktopAction(.navigation)
@@ -81,8 +84,8 @@ struct AllProjects: View {
 
     private func projectCard(_ project: J) -> some View {
         let tickets = index.byProject[project.id] ?? []
-        let active = tickets.filter { $0.lane == .running || ($0.lane == .attention && !$0.task["active_attempt"].id.isEmpty) }.count
-        let queued = tickets.filter { $0.task["lifecycle"] == "ready" }.count
+        let queue = ProjectQueue(tickets)
+        let ready = model.state.workflowForProject(project.id).canCreateTasks
         let path = project["repository_path"].text
         return Button { model.filterWorkspace(project.id) } label: {
             VStack(alignment: .leading, spacing: 15) {
@@ -98,11 +101,10 @@ struct AllProjects: View {
                 }
                 Divider()
                 HStack(spacing: 6) {
-                    Circle().fill(active > 0 ? Color.accentColor : Color.secondary).frame(width: 7, height: 7)
-                    Text("\(active) active · \(queued) queued")
-                    if project["queue_paused"].flag && queued > 0 {
-                        Text("· Auto start off").foregroundColor(.secondary)
+                    if !ready {
+                        Label("Finish setup", systemImage: "slider.horizontal.3").foregroundColor(.orange)
                     }
+                    if ready || !tickets.isEmpty { Text(queue.summary) }
                 }.font(.callout)
             }.taskPanel().contentShape(Rectangle())
         }.buttonStyle(.plain).help("Open board for " + project["display_name"].text)
@@ -194,18 +196,26 @@ struct ProjectNotice: View {
         let target = item["target"]
         let setup = currentSetup
         let sessions = setupSessions(setup)
-        let run = model.preparation.flatMap { setup != nil && $0.projectID == target["project_id"].text ? $0 : nil }
-        let preparing = setup?["state"] == "discovery" && sessions.isEmpty
-        let action = target["kind"] == "project_setup" ? "Project settings" : item["action"]["label"].text
+        let projectSetup = target["kind"] == "project_setup"
+        let run = model.preparation.flatMap {
+            projectSetup && $0.projectID == target["project_id"].text &&
+                ($0.projectSetup || (setup != nil && !$0.taskID.isEmpty)) ? $0 : nil
+        }
+        let action = projectSetup ? "Project setup" : item["action"]["label"].text
         VStack(alignment: .leading, spacing: 6) {
             if let run {
                 Text(verbatim: run.title).font(.headline)
-                Text("Preparing this task’s team")
-            } else if preparing || target["kind"] == "project_setup" {
+                Text(verbatim: run.status)
+            } else if projectSetup {
                 let project = model.state["projects"].items.first { $0["id"] == target["project_id"] }
                 Text(verbatim: project?["display_name"].text ?? "").font(.headline)
-                Text(preparing ? "Agent checks are paused. Open the task to continue, or cancel the checks in Project settings."
-                               : "Check the agent sessions or return to the task for the next step.")
+                if !sessions.isEmpty {
+                    Text("Agent checks are running. Review progress in Project setup.")
+                } else if setup != nil {
+                    Text("Team checks need attention. Continue or cancel them in Project setup.")
+                } else {
+                    Text("Check the TRIP team in Project setup to use it here.")
+                }
             } else {
                 Text(verbatim: item["title"].text).font(.headline)
                 Text(verbatim: item["reason"].text).font(.callout).textSelection(.enabled)
@@ -219,7 +229,13 @@ struct ProjectNotice: View {
                     }.desktopAction(.navigation)
                 }
             }
-            if let run {
+            if let run, run.projectSetup {
+                Button("Return to setup") {
+                    guard model.preparation === run else { model.showError(DesktopError.stale.localizedDescription); return }
+                    model.openOverview(.projects, revision: revision, project: run.projectID)
+                    if run.selected(model) { run.advance(model) }
+                }.desktopAction(.navigation)
+            } else if let run, !run.taskID.isEmpty {
                 Button("Open task") {
                     model.openOverview(.inbox, revision: revision, project: run.projectID, task: run.taskID)
                 }.desktopAction(.navigation)
@@ -238,9 +254,9 @@ struct ProjectNotice: View {
                     model.openOverview(.inbox, revision: revision, project: target["project_id"].text, task: held.heldTaskID)
                 }
             }
-            if !item["details"].text.isEmpty || (target["kind"] == "project_setup" && !item["reason"].text.isEmpty) {
+            if !item["details"].text.isEmpty || (projectSetup && setup != nil && !item["reason"].text.isEmpty) {
                 DisclosureGroup("Details") {
-                    if target["kind"] == "project_setup" { Text(verbatim: item["reason"].text).textSelection(.enabled) }
+                    if projectSetup && setup != nil { Text(verbatim: item["reason"].text).textSelection(.enabled) }
                     Text(verbatim: item["details"].text).font(.caption.monospaced()).textSelection(.enabled)
                 }
             }

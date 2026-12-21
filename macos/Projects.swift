@@ -28,6 +28,21 @@ private extension J {
 }
 
 extension J {
+    // Match the host’s runtime_fixture_scope. The selected setup may be a
+    // draft that supersedes the team still serving tasks in this project.
+    func activeTripSetup(for project: J) -> J {
+        let trip = project["trip"]
+        guard !project.id.isEmpty, trip["readiness"] == "ready", trip["setup_operation_id"].present else { return .null }
+        let rows = self["trip_setups"].items.filter { $0["project_id"] == project["id"] }
+        let selected = rows.filter { $0["setup_operation_id"] == trip["setup_operation_id"] }
+        guard selected.count == 1, let current = selected.first else { return .null }
+        if current["state"] == "activated" { return current }
+        let previous = current["supersedes_setup_operation_id"]
+        guard previous.present else { return .null }
+        let active = rows.filter { $0["state"] == "activated" && $0["setup_operation_id"] == previous }
+        return active.count == 1 ? active[0] : .null
+    }
+
     var inspectedForTeam: Bool {
         let kind = self["detected"]["kind"].text
         let current = kind.isEmpty ? self["detected_installation"].text : kind
@@ -85,10 +100,7 @@ struct TeamAccess {
 
     init(state: J, project: J) {
         let trip = project["trip"]
-        let setup = state["trip_setups"].items.first {
-            $0["project_id"].text == project.id && $0["setup_operation_id"] == trip["setup_operation_id"] &&
-                $0["state"] == "activated"
-        } ?? .null
+        let setup = state.activeTripSetup(for: project)
         saved = trip["readiness"] == "ready" && !setup.isNull
         guard saved else { missing = []; return }
         let probes = setup["runtime_admissions"].items.filter {
@@ -118,8 +130,8 @@ struct TeamAccess {
 
     var hint: String {
         if let folderIssue { return folderIssue }
-        if blocked { return "Open the task and choose Prepare and queue to check the team." }
-        return "AgentPane checks access again before queueing."
+        if blocked { return "Review team access in Project setup." }
+        return "Access is checked before queueing."
     }
 
     func forTicket(_ task: J, project: J) -> Self {
@@ -139,7 +151,7 @@ struct TeamAccess {
         folderChanged || (task["workflow"]["family"] != "single_agent" && forTicket(task, project: project).blocked)
     }
 
-    fileprivate static func matches(_ probe: J, project: J, setup active: J) -> Bool {
+    static func matches(_ probe: J, project: J, setup active: J) -> Bool {
         let configuration = project["trip"]["configuration"], defaults = project["settings"]["roles"]
         let key = probe["role"].text, profile = probe["profile"]
         let selected = active.selection(key)
@@ -366,7 +378,7 @@ struct ProjectsView: View {
             } else if context.project.isNull {
                 ScrollView { projectList(context) }
             } else {
-                ProjectDetails(context: context)
+                ProjectDetails(model: model, context: context)
                     .id([model.state["incarnation"].text, context.project.id, model.target["kind"].text, model.taskID])
             }
         }
@@ -440,11 +452,8 @@ struct ProjectsView: View {
     }
 
     private func openProject(_ id: String, request: UUID) {
-        let seed = model.pendingTaskSeed
-        let resume = seed?.request == request && seed?.identity == model.identity
-        if !resume { model.pendingTaskSeed = nil }
         model.finishAddingProject(request, created: true)
-        model.openOverview(resume ? .tickets : .board, revision: model.state["revision"].text, project: id)
+        model.openOverview(.board, revision: model.state["revision"].text, project: id)
     }
 
     private func registration(_ context: ProjectContext, request: UUID) -> some View {
@@ -515,7 +524,7 @@ struct ProjectsView: View {
                     Text("Separate copies start from committed files. Local edits stay in this folder.")
                 }
                 TextField("Project name", text: $name)
-                Text("Automatic start stays off. Adding a project won’t start an agent or edit files.")
+                Text("You’ll decide when queued tasks start. Adding a project won’t start an agent or edit files.")
                 if checked?.path != nil && name.trimmed.isEmpty { Text("Enter a project name.") }
             }
             if let issue = context.mutationIssue { Text(issue).foregroundColor(.secondary) }
@@ -556,7 +565,7 @@ struct ProjectsView: View {
         let label = name.trimmed
         context.send(["kind": "register_project", "display_name": .string(label), "path": .string(canonical),
                       "expected_commit": .string(inspection.commit), "expected_identity": .string(inspection.identity)],
-                     "Add project", "\(label)\n\(canonical)\n\(inspection.summary)\n\nRegister this commit. Separate copies start from committed files. Local edits stay in this folder. Automatic start stays off. No agent starts or project files change.",
+                     "Add project", "\(label)\n\(canonical)\n\(inspection.summary)\n\nRegister this commit. Separate copies start from committed files. Local edits stay in this folder. You’ll decide when queued tasks start. No agent starts or project files change.",
                      validate: { reply in
             let result = reply["result"]
             return result["entity_kind"] == "project" && result["state"] == "created" && result["version"] == 1 &&
@@ -586,7 +595,7 @@ struct ProjectsView: View {
                     VStack(alignment: .leading) {
                         Text(verbatim: row["display_name"].text).font(.headline)
                         Text(verbatim: row["repository_path"].text)
-                        Text(row["queue_paused"].flag ? "Automatic start off" : "Automatic start on")
+                        Text(row["queue_paused"].flag ? "Manual starts" : "Automatic starts")
                             .foregroundColor(.secondary)
                     }
                 }.buttonStyle(.plain)
@@ -598,60 +607,71 @@ struct ProjectsView: View {
 
 @MainActor
 private struct ProjectDetails: View {
+    @ObservedObject var model: DesktopModel
     let context: ProjectContext
-    @State private var panel = "Repository & defaults"
+    @State private var panel = "Setup"
     private var project: J { context.project }
 
-    private var ticket: J {
-        let task = context.model.task
-        return task["project_id"] == project["id"] ? task : .null
+    private var activeSetup: TaskPreparation? {
+        guard let run = model.preparation, run.projectSetup, run.projectID == project.id else { return nil }
+        return run
+    }
+
+    private func requestedPanel() {
+        guard let target = model.projectSetupPanel else { return }
+        model.projectSetupPanel = nil
+        if activeSetup == nil && target != panel && model.canDiscardEdits() { panel = target }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text(verbatim: project["display_name"].text).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+            HStack(spacing: 12) {
+                Text(verbatim: project["display_name"].text).font(.title2.bold()).lineLimit(1)
                 Spacer()
-                Text(project["queue_paused"].flag ? "Automatic start off" : "Automatic start on")
-                    .foregroundColor(.secondary)
-                Button("New task") { context.model.newTicket() }
-                    .desktopAction(.primary)
-                    .disabled(context.model.newTicketBlock != nil)
-                    .help(context.model.newTicketBlock ?? "Choose how to work on this task.")
-            }
-            Text(verbatim: project["repository_path"].text).textSelection(.enabled)
-            if !ticket.isNull {
-                HStack {
+                Button("Refresh") { model.refresh() }.disabled(model.refreshing)
+                if model.task["project_id"] == project["id"] {
                     Button("Return to task") {
-                        context.model.openOverview(.inbox, revision: context.state["revision"].text, project: project.id, task: ticket.id)
+                        model.openOverview(.inbox, revision: context.state["revision"].text, project: project.id, task: model.taskID)
                     }.desktopAction(.navigation)
-                    Text(verbatim: ticket["title"].text).lineLimit(1)
                 }
             }
-            HStack {
-                Picker("Project section", selection: context.model.guardedSelection($panel)) {
-                    ForEach(["Repository & defaults", "Checks", "Workspaces"], id: \.self) { label in
+            if activeSetup == nil {
+                Picker("Project section", selection: model.guardedSelection($panel)) {
+                    ForEach(["Setup", "Repository", "Tests", "Workspaces", "History"], id: \.self) { label in
                         Text(label).tag(label)
                     }
-                }.labelsHidden().pickerStyle(.segmented).fixedSize()
-                Spacer()
-                Button("Refresh") { context.model.refresh() }
-                Button("Diagnostics") { context.model.navigate(.diagnostics) }
+                }.labelsHidden().pickerStyle(.segmented)
             }
-            if let issue = context.mutationIssue { Text(issue).foregroundColor(.secondary) }
-            Divider()
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    switch panel {
-                    case "Checks": ProjectChecks(context: context)
-                    case "Workspaces": ProjectWorktrees(context: context)
-                    default:
-                        PreparationRecovery(context: context)
-                        RepositorySettings(context: context)
+                VStack(alignment: .leading, spacing: 16) {
+                    if let run = activeSetup {
+                        ProjectSetupProgress(model: model, run: run, setup: context.setup)
+                    } else {
+                        if context.ambiguous {
+                            Text("This project has conflicting setup information. Refresh or check Diagnostics.").foregroundColor(.red)
+                        } else if let issue = context.mutationIssue { Text(issue).foregroundColor(.secondary) }
+                        switch panel {
+                        case "Tests":
+                            ProjectChecks(context: context)
+                            SingleAgentProjectTests(execution: context.execution)
+                        case "Workspaces": ProjectWorktrees(context: context)
+                        case "History": ProjectVerificationHistory(model: model)
+                        case "Repository":
+                            RepositorySettings(context: context)
+                            Button("Diagnostics") { model.navigate(.diagnostics) }
+                        default:
+                            PreparationRecovery(context: context)
+                            ProjectSetupWizard(model: model, setup: context.setup, blocked: context.ambiguous || context.mutationIssue != nil)
+                        }
                     }
-                }.frame(maxWidth: .infinity, alignment: .leading)
-            }
+                }.frame(maxWidth: 780, alignment: .leading).padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .center)
+            }.id(activeSetup == nil ? panel : "Checking")
         }
+        .onAppear { requestedPanel(); model.currentProjectPanel = panel }
+        .onChange(of: panel) { model.currentProjectPanel = $0 }
+        .onChange(of: model.projectSetupPanel) { _ in requestedPanel() }
+        .onChange(of: activeSetup != nil) { if $0 { panel = "Setup" } }
     }
 }
 
@@ -775,18 +795,16 @@ private struct RepositorySettings: View {
             }
             reviewFolder(changed: changed, active: active)
             Divider()
-            if !context.execution.isNull {
+            if context.execution.singleAgentReady && context.execution.tripReady {
                 WorkflowDefault(context: context, execution: context.execution)
-            } else {
-                Text("The default workflow is unavailable. Refresh project settings.")
             }
             Toggle("Remind agents to submit reports", isOn: $reminders)
-            Text("Each agent can receive up to two reminders. These can use quota. The Final Verifier receives none.")
+            Text("Each agent can receive up to two reminders. These can use credits. The Final Verifier receives none.")
             Button("Save report reminders") {
                 var settings = project["settings"]
                 settings["role_report_reminders"] = .bool(reminders)
                 context.configure(["kind": "update_project_settings", "settings": settings], "Save report reminders",
-                                  reminders ? "Allow up to two reminders per agent. Each can use quota." : "Stop future report reminders.") { _ in
+                                  reminders ? "Allow up to two reminders per agent. Each can use credits." : "Stop future report reminders.") { _ in
                     original["settings"]["role_report_reminders"] = .bool(reminders)
                 }
             }.disabled(changed || !validSettings || reminders == project["settings"]["role_report_reminders"].flag || context.mutationIssue != nil)
@@ -883,10 +901,10 @@ private struct ProjectMemorySettings: View {
         .disabled(model.busy || model.confirmation != nil)
         Text("Clearing withdraws lessons and blocks identical repeats on the same path. It keeps history and approved notes. Automatic memory stays \(enabled ? "on" : "off").")
             .font(.callout).foregroundColor(.secondary)
-        Button("Clear learned lessons…", role: .destructive) {
+        Button("Withdraw all lessons…", role: .destructive) {
             guard generation == model.lessonGeneration, context.ready() else { return }
             model.submitMemory(projectID: projectID, revision: revision, change: ["action": "clear"],
-                               confirm: "Clear learned lessons", detail: """
+                               confirm: "Withdraw all lessons", detail: """
                 Withdraw all lessons in this project, including pending and archived items. Agents lose access to linked reports through search and citations. Identical repeats on the same path stay blocked. Automatic memory stays \(enabled ? "on" : "off"). New lessons can qualify when it is on.
 
                 Approved notes remain saved. Linked sources become unavailable. Review linked notes again before use. Queued tasks and rework may pause. Affected schedules need new authorization. Independent notes and frozen attempts stay unchanged.
@@ -897,7 +915,7 @@ private struct ProjectMemorySettings: View {
             }
         }
         .desktopAction(.destructive)
-        .accessibilityLabel(Text("Clear learned lessons for \(name)"))
+        .accessibilityLabel(Text("Withdraw all lessons for \(name)"))
         .accessibilityHint("Review what will be withdrawn before confirming.")
         .disabled(context.mutationIssue != nil)
         if clearedRevision == revision {
@@ -1055,7 +1073,8 @@ private struct ProjectChecks: View {
             Text("TRIP checks").font(.headline)
             Text("The Manager selects checks for each task. Saving a command won’t run it.")
             if current.isEmpty {
-                Text(setup["state"] == "activated" ? "No checks saved." : "No checks saved. Enter a command when preparing a TRIP task.")
+                Text("No tests saved yet. Choose a test in Project setup before using TRIP.")
+                Button("Open setup") { context.model.openProjectSetup() }
             }
             ForEach(current, id: \.id) { check in
                 Text(verbatim: check["original_text"].text)
@@ -1073,7 +1092,8 @@ private struct ProjectChecks: View {
                 } else if let pending = pendingAdditions {
                     checkUpdate(pending)
                 } else {
-                    Text("Finish preparing the pending team from the task before changing these commands.")
+                    Text("Finish checking the team in Project setup before changing these commands.")
+                    Button("Continue setup") { context.model.openProjectSetup() }
                 }
             }
         }.protectEdits(context.model, name: "project checks", when: !additions.isEmpty)
@@ -1086,6 +1106,7 @@ private struct ProjectChecks: View {
         return VStack(alignment: .leading, spacing: 8) {
             Divider()
             Text("Add test commands").font(.headline)
+            ProjectTestSuggestions(model: context.model, managerCommands: [], text: $additions)
             Text("Enter one trusted command per line. Leave out passwords and tokens.")
             TextEditor(text: $additions).font(.body.monospaced()).frame(height: 74)
                 .border(Color.secondary.opacity(0.4)).accessibilityLabel("New test commands")
@@ -1097,12 +1118,13 @@ private struct ProjectChecks: View {
                 context.setupAction(["action": "revise_setup_draft", "setup_operation_id": context.setupID,
                                      "expected_project_version": project["version"], "proposal": proposal],
                                     "Add project checks",
-                                    "Keep existing checks and add the commands below. Review access before using them. No agents or tests will start.\n\n" +
+                                    "Keep existing checks and add the commands below. The current team stays available until you activate the changes. No agents or tests will start.\n\n" +
                                     commands.joined(separator: "\n"), validate: { response in
-                    let result = response["result"]
+                    let result = response["result"], detail = result["detail"]
+                    let source = detail["revised_setup_operation_id"].isNull
+                        ? detail["supersedes_setup_operation_id"] : detail["revised_setup_operation_id"]
                     return result["version"] == project["version"] && result["entity_id"].present &&
-                        result["entity_id"] != context.setupID &&
-                        result["detail"]["supersedes_setup_operation_id"] == context.setupID &&
+                        result["entity_id"] != context.setupID && source == context.setupID &&
                         result["detail"]["proposal_hash"].isDigest
                 }, success: { _ in additions = "" })
             }.disabled(commands.isEmpty || issue != nil || context.mutationIssue != nil)
@@ -1148,7 +1170,7 @@ private struct ProjectChecks: View {
                 context.setupAction(["action": "adopt_installation", "project_id": project["id"],
                                      "expected_project_version": project["version"], "configuration": setup["proposal"]],
                                     "Use these checks",
-                                    "Add these commands to this project. The team stays the same. No command will run.\n\n" + commands,
+                                    "Add these commands to this project. New TRIP tasks will wait until work access is verified again. No command will run.\n\n" + commands,
                                     validate: { response in
                     let result = response["result"]
                     return result["entity_id"] == project["id"] && result["version"].follows(project["version"]) &&
@@ -1156,7 +1178,8 @@ private struct ProjectChecks: View {
                 })
             }.disabled(context.mutationIssue != nil)
         } else {
-            Text("Saved access has changed. Prepare a TRIP task to review the remaining checks.")
+            Text("Access has changed. Review the remaining checks in Project setup.")
+            Button("Continue setup") { context.model.openProjectSetup() }
         }
     }
 }
@@ -1177,7 +1200,7 @@ private struct PreparationRecovery: View {
 
     @ViewBuilder var body: some View {
         if context.ambiguous {
-            Text("The project changed. Refresh and reopen the task before continuing.").foregroundColor(.orange)
+            Text("The project changed. Refresh and reopen Project setup before continuing.").foregroundColor(.orange)
         } else if !setup.isNull {
             ForEach(setup["recoveries"].items.indices, id: \.self) { index in
                 let record = setup["recoveries"].items[index]
@@ -1187,7 +1210,7 @@ private struct PreparationRecovery: View {
                 if setup["state"].oneOf("applying", "recovery_required") {
                     InterruptedFileUpdate(context: context)
                 } else if discovery && canCancel {
-                    Text("A task reserved a test folder but hasn’t started an agent. Continue from that task or cancel the unused preparation.")
+                    Text("The test folder is ready. Continue setup or cancel the unused folder.")
                     Button("Cancel unused preparation…", role: .destructive, action: cancel)
                         .disabled(context.mutationIssue != nil)
                 } else if discovery && action.oneOf("stop", "retry_stop") {
@@ -1197,14 +1220,14 @@ private struct PreparationRecovery: View {
                         Button(action == "stop" ? "Stop check…" : "Retry stop…", role: .destructive) {
                             context.setupAction(["action": "stop_setup_manager", "setup_operation_id": context.setupID,
                                                  "expected_project_version": context.project["version"]],
-                                                "Stop the project check", "Stop the current check and keep the task. Review the task before starting again.")
+                                                "Stop the project check", "Stop this check. Review the team before starting again.")
                         }.disabled(context.mutationIssue != nil)
                     }
                 } else if discovery && action == "waiting" {
                     Text("Waiting for the project check to stop. Refresh before continuing.")
                 } else if setup["state"] == "workspace_recovery_required" ||
                             !setup["error"].text.isEmpty || !manager["hold"].isNull {
-                    Text("Preparation paused. Return to the task and choose Prepare and queue to review the next step.")
+                    Text("Setup paused. Check the project folder and continue setup.")
                     if !setup["error"].text.isEmpty {
                         DisclosureGroup("Technical details") { Text(verbatim: setup["error"].text).textSelection(.enabled) }
                     }
@@ -1219,7 +1242,7 @@ private struct PreparationRecovery: View {
                              "expected_project_version": context.project["version"], "setup_operation_id": context.setupID,
                              "discovery_attempt_id": setup["discovery_attempt_id"]],
                             "Cancel unused preparation",
-                            "Keep all tasks and project files. You can prepare a task again later. No agent will start.")
+                            "Keep all tasks and project files. You can restart setup later. No agent will start.")
     }
 }
 
@@ -1436,7 +1459,7 @@ func teamCheckIssue(_ commands: [String]) -> String? {
     return nil
 }
 
-// The task supplies the exact roles and reviewed commands. Never import local
+// Project setup supplies the exact roles and reviewed commands. Never import local
 // adapters, project scripts or another task's draft as defaults.
 func taskTeamProposal(project: J, setup: J, roles: [String: TicketRole], checks: [String]) -> J? {
     let name = project["display_name"].text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1454,7 +1477,7 @@ func taskTeamProposal(project: J, setup: J, roles: [String: TicketRole], checks:
         "verification_contracts": [:]
     ]
     // A later Manager check can return different suggestions. Keep the grouping
-    // of commands that have already been reviewed and saved for this task.
+    // of commands that have already been reviewed and saved for this project.
     let saved = setup["proposal"]["verification"]
     let suggested = saved.isNull ? setup.receipt("manager")["evidence"]["setup_proposal_summary"]["verification"] : saved
     let groups = Dictionary(grouping: checks) { command in

@@ -5,7 +5,7 @@
    output only. Use **Details** to inspect the session.
 3. Click inside the terminal or choose **Take keyboard**. Type a question
    or correction and press Return. A follow-up can use provider quota.
-4. Choose **Return control** in the same pane before switching agents or
+4. Choose **Finish typing** in the same pane before switching agents or
    going back to the task. The Manager can continue working.
 
 If the connection drops, check the latest output before sending a message
@@ -17,9 +17,9 @@ has the keyboard, release it there first.
 | What you see | What to do |
 | --- | --- |
 | A question or folder trust prompt inside a terminal | Read the prompt in that pane. Verify the displayed path before trusting it. A separate workspace has its own path. |
-| Antigravity cannot see the task tools | In the AGY terminal, enter `/mcp`, wait for the tools to appear, press Escape to close the panel, then choose **Return control**. |
-| A AgentPane permission request | Choose **Review permission** on the task or in the preparation banner. You can also find requests under **More → Sessions → Approvals**. Opening a request leaves the decision to you. |
-| A plan or result is ready | Return control and open the task to review the exact plan or saved changes. |
+| Antigravity cannot see the task tools | In the AGY terminal, enter `/mcp`, wait for the tools to appear, press Escape to close the panel, then choose **Finish typing**. |
+| An AgentPane permission request | Choose **Review permission** on the task or in the preparation banner. You can also find requests under **More → Sessions → Needs you**. Opening a request leaves the decision to you. |
+| A plan or result is ready | Choose **Finish typing** and open the task to review the exact plan or saved changes. |
 
 ## Which Managers accept input?
 
@@ -44,8 +44,8 @@ See the [separate interactive Manager checks for Claude and AGY](NEXT_MILESTONE_
 The interactive Codex path is for the Manager working on a TRIP task.
 Discovery, access checks, other structured Codex roles and the Single agent
 writer keep their own input rules. When the Manager asks you a question,
-reply in Watch. The terminal stays open for your answer. Choose **Return
-control** when you're done so the next automatic step can start.
+reply in Watch. The terminal stays open for your answer. Choose **Finish
+typing** when you’re done so the next automatic step can start.
 The terminal closes on a completed report or handoff.
 A later authorized Manager invocation has its own connection. Review pending
 tool requests in AgentPane. Typing in the terminal cannot grant permission,
@@ -56,7 +56,7 @@ approve a plan, authorize edits or accept the result.
 Watch starts read-only. The service checks the instance, session, role
 generation, recording epoch and process identity before granting exclusive,
 renewable keyboard control. Only the focused pane receives input. Use
-**Return control** before leaving. Hiding the window can leave the keyboard
+**Finish typing** before leaving. Hiding the window can leave the keyboard
 claimed. A disconnect releases the lease without confirming handback.
 
 The [Codex bridge](../src/providers/codex/structured_writer.rs) remains the

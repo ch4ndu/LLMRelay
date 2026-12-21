@@ -9,11 +9,13 @@ to a changed executable.
 
 ## Check an installed CLI
 
-Sign in through the provider’s own CLI. Choose **Providers → Overview →
-Check again** beside the installed provider or preview your selection in
-**New task**. Check sign-in, Single agent writing, TRIP and Codex Conversations
-separately. You still review any paid checks for the project.
+Sign in through the provider’s own CLI. In **Providers → Overview**,
+choose **Check locally** or **Check again**. Expand **Details** to see
+the version. Check sign-in, Single agent writing, TRIP and Codex
+Conversations separately. **Project settings → History** shows past project
+checks. Use **Setup** there to review new checks and their cost.
 
+Expand **Compatibility updates** in Providers to change these options.
 **Check new CLI versions on this Mac** is on by default. For an eligible
 newer release, the service checks the publisher’s Mac signature and tests
 whether it can reuse a profile shipped with AgentPane. This uses no model

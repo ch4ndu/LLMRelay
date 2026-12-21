@@ -27,11 +27,11 @@ and keep feedback editable when the writer is unavailable.
   Verify service shutdown and recovery from a current backup. The
   [initial beta database](MILESTONES.md#initial-beta-database) uses schema 1.
   Older upgrade plans below are historical.
-- Import a repository and save a team preset. With a TRIP team qualified
-  for **Original folder**, queue two tasks and pause automatic start. Start
-  again, review the first, and check that the next waits until completion.
-  Exercise an unexpected edit before the handoff. With an incompatible team
-  or Single agent, confirm that **Use separate workspace** keeps the draft.
+- Import a repository and check a team preset under **Finish setup**.
+  With a TRIP team qualified for **Original folder**, queue two tasks
+  in **Manual** mode. Switch to **Automatic**, review the first and
+  check that the next waits until completion. Exercise an unexpected
+  edit before the handoff. Confirm Single agent uses a separate workspace.
 - Verify a separate workspace can run alongside the original. Test
   [Apply, Undo and interrupted delivery](TASKDECK_LEDGER_DELIVERY.md).
 - Exercise the [Manager transport](TASKDECK_MANAGER.md) with each qualified
@@ -48,14 +48,13 @@ and keep feedback editable when the writer is unavailable.
 
 ## Native usability verification
 
-Keep these checks in the release walkthrough for the December 17 audit.
-
 - Import a disposable project with standalone TRIP files. Confirm the board
-  opens directly. Choose a team preset on a task and stop preparation.
-  Check interrupted preparation in **Project settings → Repository & defaults**.
-- Create a Single agent draft in the same project. Visit **Providers** and
-  return. Confirm only explicit preparation can start a paid test. Exercise
-  **View agent check**, cancellation and a separately authorized retry.
+  opens directly. Choose **Finish setup → TRIP team**. Verify the step count,
+  reused results, test suggestions, explicit approval and cost summary.
+  Interrupt a check and return through **Project settings → Setup**.
+- Set up Single agent in the same project. Visit **Providers** and return.
+  Confirm only explicit approval can start a paid test. Exercise **Return
+  to setup**, cancellation and a separately authorized retry.
   Use **Review permission** for a matching request and **Open session** for
   a terminal prompt. Change the request or replace the session before
   opening it and confirm AgentPane refuses the stale selection.

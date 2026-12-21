@@ -41,6 +41,13 @@ fn project_inspection_uses_the_registered_commit_and_never_runs_a_filter() -> Re
     fs::write(repo.join("notes.md"), b"API_KEY = unrelated")?;
     fs::write(repo.join("binary.md"), b"one\0two")?;
     fs::write(repo.join("main.rs"), b"fn main() {}")?;
+    fs::write(repo.join("Cargo.toml"), b"[workspace]")?;
+    fs::write(repo.join("package-lock.json"), b"{}")?;
+    fs::write(
+        repo.join("package.json"),
+        br#"{"scripts":{"test":"touch test-script-ran"}}"#,
+    )?;
+    symlink("Cargo.toml", repo.join("Package.swift"))?;
     fs::File::create(repo.join("large.txt"))?
         .set_len(workflow::MAX_GUIDANCE_FILE_BYTES as u64 + 1)?;
     symlink("AGENTS.md", repo.join("link.md"))?;
@@ -74,6 +81,7 @@ fn project_inspection_uses_the_registered_commit_and_never_runs_a_filter() -> Re
         rusqlite::params![repo.to_str(), project.identity, project.head],
     )?;
     fs::write(repo.join("AGENTS.md"), b"newer commit")?;
+    fs::write(repo.join("package.json"), b"{}")?;
     // An invalid replacement must not hide the registered UTF-8 source.
     fs::write(repo.join("main.rs"), [0xff])?;
     git(&repo, &["commit", "-qam", "Advance after registration"])?;
@@ -120,6 +128,23 @@ fn project_inspection_uses_the_registered_commit_and_never_runs_a_filter() -> Re
         })
     };
     let preview = |path| read(&app.store, serde_json::from_value(request(path))?);
+    let suggestions = |base: &str| {
+        read(
+            &app.store,
+            Request::TestSuggestions {
+                project_id: "project".into(),
+                base_revision: base.into(),
+            },
+        )
+    };
+    let suggested = suggestions(&project.head)?;
+    let rows = suggested["suggestions"].as_array().context("Commands")?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["command"], "cargo test");
+    assert_eq!(rows[1]["command"], "npm test");
+    assert_eq!(rows[1]["source"], "package.json");
+    assert!(!repo.join("test-script-ran").exists());
+    assert!(suggestions(&workspace::head(&repo)?).is_err());
     let note = |path: &str, commit: &str| {
         read(
             &app.store,

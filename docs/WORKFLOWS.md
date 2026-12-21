@@ -4,10 +4,11 @@
 
 ## Choose a workflow
 
-[Add a Git project](PROJECT_SETUP.md) or select one in the sidebar. Choose
-**New task** (⌘N) and describe what should change. Each task can use a
-different workflow and workspace. A saved team supplies the six TRIP roles.
-Editing a preset leaves existing tasks and active sessions alone.
+[Add a Git project](PROJECT_SETUP.md) or select one in the sidebar.
+Choose **Finish setup** if the project has no verified workflow yet.
+Set up one agent or a TRIP team. You can add the other later under
+**Project settings → Setup**. When both are ready, choose the workflow
+for each task. Editing a preset leaves existing tasks and sessions alone.
 
 | Workflow | What you do | What the app adds |
 | --- | --- | --- |
@@ -36,7 +37,7 @@ See [permissions and limits](SECURITY.md#full-access-for-this-task).
 
 | Column | What to look for |
 | --- | --- |
-| **To do** | Drafts and queued tasks. A number such as **#2 in queue** means the task is queued. Check **Automatic start** and any waits on the task. |
+| **To do** | Drafts and queued tasks. A number such as **#2 in queue** means the task is queued. Check **Start queued tasks** and any waits on the task. |
 | **In progress** | Work underway, including tasks waiting on a plan, permission or answer. Open the card for the next action. |
 | **Review** | A result is ready for your decision. Review the changes and checks, then accept or request changes. |
 | **Done** | Accepted and cancelled tasks. Check the outcome. Acceptance does not commit, merge or release changes. |
@@ -76,7 +77,7 @@ and its [security boundary](SECURITY.md#functional-qualification-and-local-autho
 Open **All projects → Needs you** for tasks and service issues that need
 a decision. Select a task to see why it is waiting. Open **Review plan**,
 **Review file access**, **Review checks** or **Review result** when offered.
-Check **More → Sessions → Approvals** for individual permission requests.
+Check **More → Sessions → Needs you** for individual permission requests.
 Opening a panel grants no permission and resumes no work.
 
 The service groups entries that lead to the same action. Separate requests
@@ -103,30 +104,38 @@ A project-local installation is informational. Team setup reads approved
 project guidance and leaves standalone files alone. Older file-based
 activations and attempt history keep their original identities.
 
-Registering a Git repository creates a project record. AgentPane prepares the selected workflow when you add a task to To do. Explorer runs only when the workflow's recorded conditions require it. Existing `final_reviewer` identifiers remain a storage compatibility detail.
+Registering a Git repository creates a project record. Project setup verifies
+the selected workflow before task creation. Explorer runs only when the
+workflow’s recorded conditions require it. Existing `final_reviewer`
+identifiers remain a storage compatibility detail.
 
 ## Create and run tasks
 
-1. Choose **New task**, pick a project and describe the change and the result
-   you expect. Choose **Single agent** or a **TRIP** team for this task.
-2. Choose **Separate workspace** for a copy of the registered commit. A TRIP
-   team can use **Original folder** for direct edits if every agent supports it.
-   Review the saved folder if the commit changed.
-3. **Save draft** keeps your edits for later. **Add to To do** starts
-   [preparation](PROJECT_SETUP.md#choose-your-setup-path). Keep the app running
-   and the task selected. AgentPane checks the chosen settings, asks before
-   using quota and runs the approved checks without separate role launches.
-4. Review access and confirm queueing. New projects have **Automatic start**
-   off. Turn it on for the project when eligible tasks may use quota.
-   To leave it off, open an eligible queued task in a separate workspace.
-   Choose **Task settings → Run just this task → Prepare this task only**,
-   then **Decisions → Continue** to run it.
+1. Choose **New task** (⌘N). Check the project and describe the change.
+   Use **Task details** to edit the suggested title and priority. Add one
+   expected result per line. Single agent needs at least one before queueing.
+   TRIP accepts additional criteria under **Task details**.
+2. Choose **Change** beside the workflow to review the agent or team,
+   workspace and parallel work. Single agent uses a **Separate workspace**.
+   A compatible TRIP team can use **Original folder** for direct edits.
+   To change the verified team, return to **Project settings → Setup**.
+3. Choose **Save to project…** for a draft in **To do**, or **Add to queue…**
+   to review access and confirm queueing. A draft never starts by itself.
+   Open a draft’s **Task settings → Prepare and queue…** when ready.
+4. Check **Start queued tasks** on the board. **Manual** is the default.
+   For one eligible queued task in a separate workspace, choose **Task
+   settings → Prepare this task only…**, then **Decisions → Continue**.
+   The rest of the queue stays in Manual.
 
-For TRIP in the original folder, review the additional role checks and
-Manager handoff. After a restart, open the same task and review the remaining
-checks before continuing. For a Single agent draft set to the original folder,
-choose **Change workspace → Separate workspace** before queueing. This keeps the description
-and agent. Older direct-access runs still require
+**Automatic** lets eligible tasks in the project start and use credits.
+Review the queued count and the number ready for final checks. The choice
+includes future queued tasks. Switching back to Manual leaves running
+work, approved checks, individual starts and [full access](#choose-when-to-give-permission)
+in place.
+
+Original folder tasks need automatic starts. Review the additional role
+checks and Manager handoff. After a restart, open the same task to review
+the remaining checks. Older direct-access runs may require
 [manual review of native evidence](OPERATIONS.md#main-checkout-verification-recovery).
 
 The service checks the repository and approved guidance at queue time and
@@ -134,13 +143,14 @@ pickup. A folder or commit change can stop both. Review the registered folder
 in **Project settings** before trying again. Separate workspaces exclude
 uncommitted changes. Original-folder edits are already on disk.
 
-A failed save preserves your edits on this Mac. If the original project
-is unavailable, select it again before continuing. A saved draft can wait
-for a missing agent or access check. Open **Task settings** and choose
-**Prepare and queue** when ready.
+**Saved on this Mac** means private recovery is available. Closing an
+untouched editor leaves no draft. To resume local edits, choose **On this
+Mac** on the board. If the app cannot verify the local copy, copy your
+text before leaving. If a save timed out, check the request status before
+trying again.
 
 Tasks using the original folder wait in queue order, even while the first
-task is awaiting your decision. With **Automatic start** on, the next
+task is awaiting your decision. In **Automatic** mode, the next
 eligible task can start when the folder is free. Choose **Open earlier task**
 to see what is holding the queue. Concurrent work requires separate
 workspaces and available capacity. Select **Allow this task to run alongside
@@ -155,7 +165,7 @@ Same-provider concurrency is limited to two occupied invocations, and no more th
 A typical TRIP task follows this sequence.
 
 ```text
-Draft → Agent checks → To do → Planning / conditional Explorer
+Draft → Task access review → Queue → Planning / conditional Explorer
 → Plan review → Your plan approval and implementation authorization
 → Implementation → Integration → Code review → TRIP verification → Fresh final review
 → Manager handoff → Your acceptance or rework → Done
@@ -179,16 +189,13 @@ The exact approved structured plan determines ownership mode. A default single w
 
 ## Single agent workflow
 
-In **Single agent**, one writer handles the whole task. Choose the agent
-and **Separate workspace** in **New task**. You can change the workflow of a draft or
-a queued task that has never started. A change returns the task to Drafts.
-Choose **Prepare and queue** to check it again. Once work starts, create a new
-task to switch workflows. Recipes and schedules keep their own revisions.
-
-AgentPane checks the writer against the selected project configuration
-and asks before testing or activating a new combination. Optional checks
-come from that configuration. If a check pauses, choose **View agent check**
-from the draft. See [Single agent setup](PROJECT_SETUP.md#single-agent-setup).
+One verified writer handles the whole task in a **Separate workspace**.
+Choose **Change** on a new task to review the writer and any optional tests.
+Use [Single agent setup](PROJECT_SETUP.md#single-agent-setup) to check a new
+writer or settings. A draft or queued task can change workflows until its
+first start. After a change, choose **Prepare and queue…** on the draft to
+check it again. Once work starts, create a new task to switch workflows.
+Recipes and schedules keep their own revisions.
 
 The run moves through **Agent work**, **Result** (the agent submitted a
 structured result and AgentPane waits for its processes to stop before capturing
@@ -197,7 +204,7 @@ Each selected check is required. Review the exact command before choosing
 **Allow one check** or **Allow for this run**. **Deny** blocks that check.
 A failed check requires a new authorization to run again.
 The result panel shows the agent's summary and per-criterion evidence, labelled
-as the agent's own report. **Mark done** completes the task only when the
+as the agent's own report. **Accept result** completes the task only when the
 service offers it for that exact result and captured candidate; if the result
 changes approved instruction files, accepting also accepts those changes. An
 agent exit, its report text or passing checks never complete the task.
@@ -295,14 +302,14 @@ shows the request and its current status.
 - **Reports** groups the workflow’s reports and [documents submitted by agents](#task-reports-and-documents).
 - **Activity** shows recent sessions and reports. Use **More → History**
   for older records.
-- **Context** shows task instructions and the [project ledger](#project-ledger).
+- **Context** shows task instructions and [project memory](#project-memory).
 - **Decisions** opens approvals, controls and recovery. **Task settings**
   contains the workflow, dependencies and sources.
 
 **Watch** appears when the task has live sessions. Select the Manager pane
 for questions or steering. A supported **Terminal** lets you **Take keyboard**.
-Choose **Return control** before switching tasks or leaving. **Back to task**
-returns to the task page. **Activity** is read-only. Use plan or result
+Choose **Finish typing** before switching tasks or leaving. Select the task
+title to return to the task page. **Back** (⌘[) returns to the previous view. **Activity** is read-only. Use plan or result
 feedback if the Manager cannot take input.
 
 A rechecked structured Codex Manager on CLI 0.178.0 accepts text in its native
@@ -312,7 +319,7 @@ authorize a tool request or accept changes.
 
 ### Session control and delivery records
 
-The existing attachment connection holds a short, renewed input lease for you only after its exact revision-bound acquire succeeds, and serializes bytes through the exact session and process generation. Another viewer or automatic guidance delivery cannot write through the same lease concurrently. A blocked acquire, ownership loss, or stale acknowledgement remains view-only and never silently reacquires or takes over control. Choose **Return control** after answering a prompt so automatic guidance can proceed.
+The existing attachment connection holds a short, renewed input lease for you only after its exact revision-bound acquire succeeds, and serializes bytes through the exact session and process generation. Another viewer or automatic guidance delivery cannot write through the same lease concurrently. A blocked acquire, ownership loss, or stale acknowledgement remains view-only and never silently reacquires or takes over control. Choose **Finish typing** after answering a prompt so automatic guidance can proceed.
 
 A current manager code-review transition proposal suppresses further frozen-candidate reminders while its native turn finishes. This checks the exact manager generation, source phase, task version, plan, and candidate; it does not authorize transition before verified idle or process quiescence. Stale proposals do not suppress the reminder.
 
@@ -472,7 +479,7 @@ Requesting rework records feedback in a linked attempt. Approval can carry
 over only when task scope and the complete team configuration are unchanged.
 
 If an earlier plan reached Checks with an approved code review and no
-required check, add a command under **Project settings → Checks** if
+required check, add a command under **Project settings → Tests** if
 needed. Explain the missing check and choose **Request a new plan…** in
 Decisions. The linked attempt starts from the reviewed files and requires
 a new plan, check selection, reviews and your approval.
@@ -528,7 +535,7 @@ attachments together must fit in 512 KiB. Provider message limits also apply.
 
 TRIP preparation asks you to review at least one project check before
 saving a new team. If an existing project has no commands, add one under
-**Project settings → Checks** before queueing the task. The reviewed plan
+**Project settings → Tests** before queueing the task. The reviewed plan
 selects the relevant checks, acceptance criteria, inputs, working directories,
 timeouts and invalidation rules. If the plan omits an applicable check,
 ask the Manager to revise it before approving.
@@ -605,18 +612,20 @@ Choose **More → Automation → Recipes → New recipe**. Enter the task text,
 acceptance criteria and priority. A recipe saves literal text, with no
 executable substitutions.
 
-- For **TRIP**, a recipe needs a team and checks saved for this project.
-  If setup is incomplete, copy your edits before leaving. Open a TRIP
-  draft and choose **Prepare and queue…**. Review the team and checks,
-  then choose **Save this team for the project**. Team checks can use
-  quota. You can stop before queueing or running the task.
-  Return to Recipes and choose the current project team, a saved preset or a team
-  already saved for recipes. If needed, confirm saving a copy in this
-  project. Saving starts no agents. You can optionally require specific
-  checks in the Manager’s plan.
-- For **Single agent**, choose a checked agent, the matching project
-  settings and any required checks. If a pairing is missing, first prepare
-  a Single agent task with those choices in a separate workspace.
+If the workflow is missing, choose **Project setup** and
+[verify an agent or team](PROJECT_SETUP.md#choose-your-setup-path).
+Return to Recipes in the same project. You do not need to create a task
+first.
+
+- For **TRIP**, choose the current project team, a preset or a team saved
+  for recipes. If needed, confirm saving a copy in this project. Saving
+  starts no agents. Select any tests the Manager must include in the plan.
+- For **Single agent**, choose a verified agent, matching project settings
+  and any required tests.
+
+Review **Required checks** when editing. If a previous test is unavailable,
+choose replacements before using **Remove unavailable checks**. Renaming a
+recipe keeps its test selection.
 
 **Create draft** opens an ordinary draft for review. It retains the exact
 recipe, team or agent settings and checks. Later edits leave that draft and
@@ -709,27 +718,28 @@ If the project has no settings, choose **Save project settings…** here.
 Review the defaults shared with future Single agent tasks. Saving is free
 and starts no task.
 
-If there is no active profile, open **Profile setup**. Review the project
-settings and instructions, then choose **Save conversation profile…**,
-**Prepare this profile…** and **Review and test profile…**. The test
-starts Codex and can use quota. Inspect its evidence before choosing
-**Activate reviewed evidence…**.
+If there is no active profile, open **Chat setup**. Review the project
+settings and instructions. Choose **Save conversation profile…**, then
+**Check connection for free…**. Choose **Run test with credits…** to ask
+Codex about the project. Review the reply before choosing **Enable chat…**.
 See [conversation permissions](SECURITY.md#experimental-structured-conversations).
 
 Send a first message, follow up while idle, steer the active turn, or use **Interrupt turn**. **Disconnect idle session** releases capacity only after confirmed process exit; **Resume conversation** requires a valid binding and admission. Recovery items under **All projects → Needs you** open the affected conversation. Denied native requests remain history, without an Allow action. Textual questions can be answered in a follow-up. History is a bounded recorded projection, not a full native transcript.
 
-Under **Create task from conversation**, choose up to 16 recorded messages
-and 24 KiB of text. An empty selection saves the conversation link without
-excerpts. Choose **Review in Tasks…**, review the task and choose its
-workflow. Promoted TRIP tasks use project role defaults. The saved draft
-still needs preparation and queueing. Disconnecting an idle conversation
-can free capacity for eligible queued tasks.
+Under **Create task from conversation**, choose **Link this conversation
+without excerpts** to leave the task text blank. Alternatively, choose up to
+16 messages and 24 KiB of text. To copy your own words into the task, select
+**Use my first selected message as the task request** and review the preview.
+Choose **Review task draft…** and check the request and workflow. This project
+needs a verified task workflow even if chat already works. Saving a draft
+leaves queueing for later. Disconnecting an idle conversation can free
+capacity for queued work.
 
 The task’s Conversation source section shows the frozen excerpts, coverage and attribution, and links to the source conversation. The server validates selection identities and hashes and stores the bundle atomically with the task. Both workflows treat excerpts as untrusted reference material. The fresh Final Verifier excludes them. Editing task text does not alter its evidence. Unknown create outcomes retain the original request for exact reconciliation.
 
-## Project ledger
+## Project memory
 
-Select a project and open **Project ledger**, or choose **Context** on a
+Select a project and open **Project memory → History**, or choose **Context** on a
 task. Search earlier reports, checks, decisions and approved notes. Choose
 **Open task** to inspect the source, **Add correction** to preserve an
 amendment or **Use in new task** to cite an entry. Confirm older findings
@@ -744,7 +754,7 @@ in the task or approved plan. AgentPane does not import private CLI histories
 into this ledger. See [shared project history](TASKDECK_LEDGER_DELIVERY.md#shared-project-history).
 
 In **Context → Lesson delivery history**, check which role received a hint
-and why it matched. Use **Project ledger → Lessons** to verify evidence,
+and why it matched. Use **Project memory → Lessons** to verify evidence,
 compare results or withdraw a finding. See [Manage project memory](TASKDECK_LEDGER_DELIVERY.md#manage-project-memory).
 
 ## Project knowledge with explicit provenance
@@ -763,7 +773,7 @@ A preexisting note in the guide category without a linked lesson remains
 an ordinary note. Removing all lesson links or changing the category
 removes a new version from guide search once approved.
 
-Open **More → Automation → Project knowledge** to create a project note.
+Use **Project memory → Notes you attach** to open Automation. Choose **Project knowledge** to create a project note.
 In a conversation, **Save as knowledge** can draft a note from a confirmed
 message. Save a draft and choose **Approve this version** to make it
 available for selection. A direct note records your assertion. A source

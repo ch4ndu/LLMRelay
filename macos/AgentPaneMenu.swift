@@ -232,6 +232,7 @@ private final class CommandRunner: Sendable {
             if desktop {
                 if detail.contains("instance changed") || detail.contains("service changed")
                     || detail.contains("different instance") { throw DesktopError.changed }
+                if detail.contains("Protocol negotiation timed out") { throw DesktopError.unavailable }
                 if detail.contains("negotiation") || detail.contains("native_desktop_v1")
                     || detail.contains("protocol descriptor") { throw DesktopError.unsupported }
                 throw DesktopError.unavailable
@@ -285,6 +286,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     private var shuttingDown: Bool { workspace.shutdown != nil }
     private var timer: Timer?
     private var failures = 0
+    private var attentionCount = 0
     private var attentionLabel = "Attention unavailable"
     private var notice = "" { didSet { if oldValue != notice { workspace.notice = notice } } }
     private var ledger = Ledger()
@@ -297,7 +299,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.title = "AgentPane"
+        updateMenuIcon()
         center.delegate = self
         installMainMenu()
         do {
@@ -371,6 +373,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             let root = DesktopShell(model: desktop, workspace: workspace) { [weak self] in self?.send($0) }
             let window = NSWindow(contentViewController: NSHostingController(rootView: root))
             window.title = "AgentPane"
+            window.identifier = NSUserInterfaceItemIdentifier("AgentPaneWorkspace")
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
             window.contentMinSize = NSSize(width: 968, height: 540)
             window.setContentSize(NSSize(width: 1330, height: 808))
@@ -415,7 +418,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         guard sender === window else { return true }
         guard desktop.terminalOwner.isEmpty else {
-            desktop.showError("Return control in Watch before closing.")
+            desktop.showError("Finish typing in Watch before closing.")
             return false
         }
         guard !desktop.busy, !shuttingDown else {
@@ -565,6 +568,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             self.ledgerReconciled = false
             self.deliveryInFlight = false
             self.nextStep = nil
+            self.attentionCount = 0
             self.attentionLabel = "Attention unavailable"
             self.busy = false
             self.resolveInstance(afterSwitch: confirmed ? preview.destination : "")
@@ -618,6 +622,10 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     private func requestID(_ episode: String) -> String { "agentpane.\(digest((identity?.instance_key ?? "") + ":" + episode))" }
 
     private func handleReadFailure(_ problem: WorkspaceProblem) {
+        if case .failed = problem, !desktop.state.isNull {
+            desktop.pollInterrupted()
+            return
+        }
         if desktop.hasOpenWork {
             switch problem {
             case .failed: desktop.readFailed(); return
@@ -750,6 +758,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private func resetAttention() {
+        attentionCount = 0
         attentionLabel = "Attention unavailable"
         guard !ledger.needsBaseline else { return }
         ledger.needsBaseline = true
@@ -777,7 +786,11 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                 return
             }
             let recovered = self.workspace.problem != nil
-            if !self.desktop.draftDetached, !status.online || status.incarnation != self.desktop.identity?.incarnation {
+            if !status.online && status.desired_running && status.startup_state == .starting {
+                // The launch job is still active, but the host hasn't answered.
+                // Keep the previous selection read-only until its boot ID matches.
+                self.desktop.pollInterrupted()
+            } else if !self.desktop.draftDetached, !status.online || status.incarnation != self.desktop.identity?.incarnation {
                 self.desktop.suspend(changed: status.online && status.incarnation?.isEmpty == false)
             }
             if !status.online {
@@ -834,6 +847,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             if let incarnation = self.status?.incarnation, incarnation != snapshot.incarnation {
                 throw WorkspaceProblem.changed
             }
+            self.attentionCount = snapshot.state == "unavailable" ? 0 : snapshot.count
             self.attentionLabel = snapshot.state == "unavailable" ? "Attention unavailable"
                 : "\(snapshot.count) need attention" + (snapshot.state == "complete" ? "" : " (truncated)")
             self.consume(snapshot)
@@ -882,7 +896,9 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                     if problem.invalidatesStatus { self.handleReadFailure(problem) }
                     switch problem {
                     case .changed, .protocolRefused: self.resetAttention()
-                    case .failed, .invalid: self.attentionLabel = "Attention unavailable"
+                    case .failed, .invalid:
+                        self.attentionCount = 0
+                        self.attentionLabel = "Attention unavailable"
                     default: break
                     }
                     if current {
@@ -943,7 +959,17 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         row("Refresh status", #selector(refresh), enabled: runner != nil)
         row("Quit AgentPane and stop service", #selector(quit))
         item.menu = menu
-        item.button?.title = status?.observed == .draining || workspace.shutdown == .stopping ? "AgentPane · stopping" : "AgentPane"
+        updateMenuIcon()
+    }
+
+    private func updateMenuIcon() {
+        let stopping = status?.observed == .draining || workspace.shutdown == .stopping
+        let running = status?.observed == .running && !stopping
+        let label = "AgentPane · " + (stopping ? "Stopping" : running ? attentionLabel : workspace.serviceLabel)
+        let needsAttention = running && attentionCount > 0
+        item.button?.image = AppIcon.menuSymbol(stopping: stopping, needsAttention: needsAttention)
+        item.button?.toolTip = label
+        item.button?.setAccessibilityLabel(label)
     }
 
     private var canChangeLogin: Bool {

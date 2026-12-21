@@ -14,19 +14,21 @@ fn missing_profile_observation_names_the_stale_fact_instead_of_an_unknown_versio
         json!({"role":"explorer","provider":"claude","profile_hash":hash,"result":result,
                    "created_at":"2026-01-01T00:00:00Z"})
     };
-    assert!(missing_selection_observation(&selection, &[]).contains("not been verified yet"));
-    assert!(
-        missing_selection_observation(&selection, &[receipt("older", "success")]).contains(
-            "The agent settings changed. Return to the task and choose Prepare and queue"
-        )
+    assert_eq!(
+        missing_selection_observation(&selection, &[]),
+        "Check this agent in Project setup before starting."
     );
-    assert!(
-        missing_selection_observation(&selection, &[receipt("current", "failure")])
-            .contains("did not succeed")
+    assert_eq!(
+        missing_selection_observation(&selection, &[receipt("older", "success")]),
+        "The agent settings changed. Check the team again in Project setup."
     );
-    assert!(
-        missing_selection_observation(&selection, &[receipt("current", "success")])
-            .contains("A newer check replaced the saved result")
+    assert_eq!(
+        missing_selection_observation(&selection, &[receipt("current", "failure")]),
+        "The last agent check failed. Try again in Project setup."
+    );
+    assert_eq!(
+        missing_selection_observation(&selection, &[receipt("current", "success")]),
+        "A newer check replaced this result. Review the team in Project setup."
     );
     for message in [
         missing_selection_observation(&selection, &[]),

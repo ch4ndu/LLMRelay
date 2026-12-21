@@ -123,10 +123,10 @@ and safeguards when applying results stay in place.
 ## Task preparation from the board
 
 The [first-task flow](PROJECT_SETUP.md#choose-your-setup-path) starts from
-**New task**. Each task selects its workflow, agent or saved team and working
-folder. AgentPane coordinates the approved checks from that task. Recover
-an interrupted check in **Project settings → Repository & defaults**.
-**Providers** shows local status, usage and verification history.
+**Finish setup** on the project board. One verified workflow unlocks
+**New task**. Each task can use any ready workflow. **Providers** shows
+local support and usage. In **Project settings**, use **Setup** to resume
+a check and **History** to review project verification.
 
 The [Manager terminal](TASKDECK_MANAGER.md) release checks include a
 rechecked team using the Codex 0.178.0 profile. On 0.179.0, install the

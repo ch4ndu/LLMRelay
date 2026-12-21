@@ -127,10 +127,10 @@ pub enum StartupState {
     Unavailable,
 }
 
-// The lifecycle inode lives outside the removable installation. It is never
-// unlinked, so concurrent commands cannot acquire locks on different inodes.
-struct LifecycleLock(File);
-impl Drop for LifecycleLock {
+// Explicitly release the advisory lock even if a concurrent process launch
+// briefly inherited another descriptor for the same open file.
+struct AdvisoryLock(File);
+impl Drop for AdvisoryLock {
     fn drop(&mut self) {
         let _ = FileExt::unlock(&self.0);
     }
@@ -218,11 +218,13 @@ impl Layout {
         }
     }
 
-    fn lock(&self) -> Result<LifecycleLock> {
+    // The lifecycle inode lives outside the removable installation. It is never
+    // unlinked, so concurrent commands cannot acquire locks on different inodes.
+    fn lock(&self) -> Result<AdvisoryLock> {
         self.lock_mode(false)
     }
 
-    fn lock_mode(&self, wait: bool) -> Result<LifecycleLock> {
+    fn lock_mode(&self, wait: bool) -> Result<AdvisoryLock> {
         create_owned_directories(
             &self.home,
             self.lifecycle
@@ -244,7 +246,7 @@ impl Layout {
                 "Another service command is in progress; inspect status before retrying",
             )?;
         }
-        Ok(LifecycleLock(file))
+        Ok(AdvisoryLock(file))
     }
 
     fn generation_dir(&self, generation: &str) -> PathBuf {
@@ -790,9 +792,9 @@ pub(crate) fn switch_workspace(
 }
 
 struct StoppedWorkspace {
-    _lifecycle: LifecycleLock,
+    _lifecycle: AdvisoryLock,
     _instance: Option<InstanceLock>,
-    _journal: File,
+    _journal: AdvisoryLock,
     fingerprint: String,
     pending: bool,
 }
@@ -855,6 +857,7 @@ fn stopped_workspace(home: &Path, paths: &InstancePaths, create: bool) -> Result
     }
     lock.try_lock_exclusive()
         .context("Another window is saving a request.")?;
+    let lock = AdvisoryLock(lock);
     let fingerprint = |name: &str| -> Result<Option<String>> {
         let path = journal.join(name);
         let Some(data) = read_optional(&path, 2 * 1024 * 1024)? else {
@@ -1776,7 +1779,11 @@ mod tests {
         drop(concurrent);
         let journal_lock = File::open(old.join("requests.lock"))?;
         journal_lock.try_lock_exclusive()?;
-        assert!(choose(Some(token)).is_err());
+        let journal_lock = AdvisoryLock(journal_lock);
+        let conflict = choose(Some(token)).unwrap_err();
+        assert!(conflict
+            .to_string()
+            .contains("Another window is saving a request"));
         drop(journal_lock);
         assert_eq!(crate::config::default_root(&home)?, original);
         let committed = choose(Some(token))?;

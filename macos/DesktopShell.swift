@@ -83,10 +83,10 @@ extension View {
 
     @ViewBuilder func desktopAction(_ style: DesktopActionStyle) -> some View {
         switch style {
-        case .primary: buttonStyle(.borderedProminent)
+        case .primary: buttonStyle(.borderedProminent).controlSize(.large)
         case .secondary: buttonStyle(.bordered)
         case .navigation: buttonStyle(.link)
-        case .destructive: buttonStyle(.bordered).foregroundColor(.red)
+        case .destructive: buttonStyle(.bordered).controlSize(.large).foregroundColor(.red)
         }
     }
 
@@ -97,24 +97,27 @@ extension View {
 
 struct DesktopHelp: View {
     private let title, explanation: String
+    private let explainTrip: Bool
     @State private var showing = false
 
-    init(_ title: String, _ explanation: String) {
+    init(_ title: String, _ explanation: String, explainTrip: Bool = false) {
         self.title = title
         self.explanation = explanation
+        self.explainTrip = explainTrip
     }
 
     var body: some View {
         Button { showing.toggle() } label: {
-            Image(systemName: "questionmark.circle").frame(width: 18, height: 18)
+            Image(systemName: "questionmark.circle").frame(width: 28, height: 28).contentShape(Rectangle())
         }
         .buttonStyle(.borderless).desktopIcon("Help with " + title, help: explanation)
         .popover(isPresented: $showing) {
             VStack(alignment: .leading, spacing: 10) {
                 Text(verbatim: title).font(.headline).accessibilityAddTraits(.isHeader)
                 Text(verbatim: explanation).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                if explainTrip { TripExplanation() }
                 Button("Close") { showing = false }.keyboardShortcut(.cancelAction)
-            }.padding().frame(width: 320).desktopDialog()
+            }.padding().frame(width: explainTrip ? 480 : 320).desktopDialog()
         }
     }
 }
@@ -129,7 +132,7 @@ struct DesktopFormNotice: View {
             switch model.formStatus(form) {
             case .unsaved: Text("Not saved yet")
             case .saving: Text("Saving locally…")
-            case .saved: Label("Saved locally", systemImage: "checkmark.circle")
+            case .saved: Label("Saved on this Mac", systemImage: "checkmark.circle")
             case .failed:
                 Text("Couldn’t save locally. Check storage or copy your edits before leaving.")
                 Button("Retry") { model.flushForms() }
@@ -201,7 +204,7 @@ extension DesktopPage {
     var label: String {
         switch self {
         case .inbox: return "task"
-        case .ledger: return "Project ledger"
+        case .ledger: return "Project memory"
         case .presets: return "Team presets"
         case .projects: return "Project settings"
         case .tickets: return "Task settings"
@@ -239,9 +242,9 @@ struct DesktopShell: View {
             VStack(spacing: 0) {
                 if visiblePage == .overview || offline {
                     HStack {
-                        if !offline, let previous = model.returnPage {
+                        if !offline, model.returnPage != nil {
                             Button { model.goBack() } label: {
-                                Label("Back to " + previous.label, systemImage: "chevron.left")
+                                Label("Back", systemImage: "chevron.left").frame(minHeight: 30).contentShape(Rectangle())
                             }.desktopAction(.navigation).keyboardShortcut("[").padding(.leading, 16)
                         }
                         WorkspaceHeader(model: workspace, send: send)
@@ -272,7 +275,9 @@ struct DesktopShell: View {
                     }.padding(10)
                     Divider()
                 }
-                if let error = model.problem {
+                if model.reconnecting {
+                    notice("Reconnecting to the service. This view is read-only until AgentPane checks for changes.")
+                } else if let error = model.problem {
                     notice(error.localizedDescription)
                 }
                 if !model.message.isEmpty {
@@ -281,7 +286,7 @@ struct DesktopShell: View {
                 if let pending = model.pending, !model.busy {
                     recovery(pending)
                 }
-                if let run = model.preparation {
+                if let run = model.preparation, !(run.projectSetup && model.page == .projects && model.projectID == run.projectID) {
                     TaskPreparationBanner(model: model, run: run)
                     Divider()
                 }
@@ -305,7 +310,8 @@ struct DesktopShell: View {
     }
 
     private var pageContent: some View {
-        let overlay = offline && (offlinePage != nil || !model.hasOpenWork)
+        let keepPage = model.hasOpenWork || model.reconnecting
+        let overlay = offline && (offlinePage != nil || !keepPage)
         return ZStack {
             VStack(spacing: 0) {
                 if model.page != .overview && !model.state.isNull {
@@ -319,7 +325,7 @@ struct DesktopShell: View {
                         Button("Recovery steps") { model.navigate(.diagnostics) }
                     }.padding(10)
                 }
-                if !overlay || model.hasOpenWork { content.frame(maxWidth: .infinity, maxHeight: .infinity) }
+                if !overlay || keepPage { content.frame(maxWidth: .infinity, maxHeight: .infinity) }
             }
             .disabled(!model.canTypeInTicket || offline).opacity(overlay ? 0 : 1).accessibilityHidden(overlay)
             .allowsHitTesting(!overlay)
@@ -346,11 +352,10 @@ struct DesktopShell: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 if let image = appIcon.image {
-                    Image(nsImage: image).resizable().frame(width: 28, height: 28).accessibilityHidden(true)
+                    Image(nsImage: image).resizable().frame(width: 34, height: 34).accessibilityLabel("AgentPane").help("AgentPane")
                 }
-                Text("AgentPane").font(.title3.bold())
                 Spacer()
-                DesktopHelp("Workspace", "Press ⌘N for a new task, ⌘F to search the board and ⌘R to refresh. ⌘W closes this window. ⌘1 reopens it. Quitting stops the local service and can interrupt active work.")
+                DesktopHelp("Workspace", "Press ⌘N for a new task, ⌘F to search the board and ⌘R to refresh. ⌘W closes the window and keeps work running. ⌘1 reopens it. Quit stops the app and service.", explainTrip: true)
             }.padding(.horizontal, 16).frame(height: 52)
             Divider()
             ScrollView {
@@ -362,19 +367,22 @@ struct DesktopShell: View {
                     }
                     Button { model.addProject() } label: {
                         Label("Add project", systemImage: "plus")
-                            .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 10).frame(height: 32)
+                            .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 10).frame(height: 35)
                     }.buttonStyle(.plain).disabled(offline || model.addProjectRequest != nil)
                 }.padding(11)
             }
             Divider()
             VStack(alignment: .leading, spacing: 2) {
-                if !model.visibleProjectID.isEmpty { destination(.ledger) }
+                if !model.visibleProjectID.isEmpty {
+                    destination(.projects)
+                    destination(.ledger)
+                }
                 destination(.presets)
                 destination(.providers)
                 browseMenu
                 Button { settings.toggle() } label: {
                     Label("Settings", systemImage: "slider.horizontal.3")
-                        .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 10).frame(height: 32)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 10).frame(height: 35)
                 }.buttonStyle(.plain)
                     .popover(isPresented: $settings, arrowEdge: .trailing) { preferences.desktopDialog() }
                 HStack(spacing: 8) {
@@ -495,7 +503,7 @@ struct DesktopShell: View {
         .menuStyle(.borderlessButton)
         .accessibilityLabel("More workspace tools")
         .accessibilityValue(Text(pages.contains(visiblePage) ? visiblePage.label : ""))
-        .padding(.horizontal, 10).frame(height: 34)
+        .padding(.horizontal, 10).frame(height: 35)
     }
 
     private func canOpen(_ page: DesktopPage) -> Bool {
@@ -508,6 +516,7 @@ struct DesktopShell: View {
             offlinePage = page
         } else if page != visiblePage {
             if page == .sessions && !model.ticketHasEdits { showSessions() }
+            else if page == .projects { model.openProjectSetup() }
             else if page == .ledger {
                 model.openOverview(.ledger, revision: model.state["revision"].text, project: model.visibleProjectID)
             } else { model.navigate(page) }
@@ -519,11 +528,11 @@ struct DesktopShell: View {
         return Button { openDestination(page) } label: {
             HStack(spacing: 9) {
                 Image(systemName: page.symbol).frame(width: 18)
-                Text(page.label)
+                Text(page == .projects ? "Project setup" : page.label)
                 Spacer(minLength: 0)
             }
             .foregroundColor(.primary).font(selected ? .body.weight(.semibold) : .body)
-            .padding(.horizontal, 10).frame(height: 34)
+            .padding(.horizontal, 10).frame(height: 35)
             .background(selected ? Color.accentColor.opacity(0.15) : .clear, in: RoundedRectangle(cornerRadius: 8))
             .contentShape(Rectangle())
         }
@@ -578,7 +587,7 @@ struct DesktopShell: View {
     private var selection: some View {
         let project = model.state.row("projects", model.visibleProjectID)
         let inTask = model.page == .inbox || model.watchingTask
-        let chooseProject = ![.ledger, .presets, .board].contains(model.page) &&
+        let chooseProject = ![.ledger, .presets, .board, .providers, .projects].contains(model.page) &&
             !inTask && !model.composingTask && model.addProjectRequest == nil
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
@@ -590,26 +599,42 @@ struct DesktopShell: View {
                         Text(verbatim: project["display_name"].text).fontWeight(.semibold)
                     }
                 } else {
-                    if let previous = model.returnPage {
+                    if model.returnPage != nil {
                         Button { model.goBack() } label: {
-                            Label("Back to " + previous.label, systemImage: "chevron.left")
+                            Label("Back", systemImage: "chevron.left").frame(minHeight: 30).contentShape(Rectangle())
                         }.desktopAction(.navigation).keyboardShortcut("[")
                     }
-                    if inTask || model.page == .ledger {
+                    if (inTask || model.page == .ledger) && !project.isNull {
                         Button {
                             model.openOverview(.board, revision: model.state["revision"].text, project: project.id)
                         } label: {
                             Text(verbatim: project["display_name"].text)
                         }.desktopAction(.navigation).help("Open project board")
+                        Image(systemName: "chevron.right").font(.caption).foregroundColor(.secondary)
+                        if model.watchingTask {
+                            Button { model.openOverview(.inbox, revision: model.state["revision"].text,
+                                                        project: project.id, task: model.taskID) } label: {
+                                Text(verbatim: model.task["title"].text)
+                            }.desktopAction(.navigation)
+                            Image(systemName: "chevron.right").font(.caption).foregroundColor(.secondary)
+                        }
                     }
                     Text(verbatim: pageTitle).fontWeight(.semibold).accessibilityAddTraits(.isHeader)
+                    if inTask && !model.taskID.isEmpty {
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(model.taskID, forType: .string)
+                        } label: {
+                            Image(systemName: "doc.on.doc").frame(width: 28, height: 28).contentShape(Rectangle())
+                        }.buttonStyle(.plain).desktopIcon("Copy task ID", help: "Copy " + model.taskID)
+                    }
                 }
                 Spacer(minLength: 4)
                 if model.page == .diagnostics {
                     Button("Workspace recovery…") { recoverySheet = true }
                         .sheet(isPresented: $recoverySheet) {
                             WorkspaceRecovery(model: workspace, desktop: model, send: send)
-                                .frame(width: 570, height: 430).desktopDialog()
+                                .frame(minWidth: 500, idealWidth: 620, maxWidth: 900, minHeight: 320, idealHeight: 450, maxHeight: 850).desktopDialog()
                             Button("Close") { recoverySheet = false }.keyboardShortcut(.cancelAction).padding()
                         }
                 }
@@ -617,10 +642,12 @@ struct DesktopShell: View {
                     Button {
                         model.openOverview(.projects, revision: model.state["revision"].text, project: project.id)
                     } label: {
-                        Image(systemName: "slider.horizontal.3").frame(width: 24, height: 24)
+                        Image(systemName: "slider.horizontal.3").frame(width: 32, height: 32).contentShape(Rectangle())
                     }.buttonStyle(.plain).desktopIcon("Project settings")
                 }
-                if !model.composingTask {
+                if !model.composingTask && model.addProjectRequest == nil && ![.projects, .providers].contains(model.page) &&
+                    (project.isNull ? model.state["workflow_execution"].items.contains(where: { $0.canCreateTasks })
+                                    : model.state.workflowForProject(project.id).canCreateTasks) {
                     Button { model.newTicket() } label: { Label("New task", systemImage: "plus") }
                         .keyboardShortcut("n").desktopAction(.primary)
                         .disabled(offline || model.newTicketBlock != nil)
@@ -636,7 +663,7 @@ struct DesktopShell: View {
     private var pageTitle: String {
         if model.composingTask { return "New task" }
         if model.page == .projects && model.addProjectRequest != nil { return "Add project" }
-        if model.page == .inbox { return model.taskID }
+        if model.page == .inbox { return model.task["title"].text.isEmpty ? "Task" : model.task["title"].text }
         if model.watchingTask { return "Watch" }
         return model.page.label
     }
@@ -696,7 +723,7 @@ struct DesktopShell: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Pending conversation import").font(.headline)
-                        Text(verbatim: model.promotion["original_request"].text)
+                        if !model.promotion["link_only"].flag { Text(verbatim: model.promotion["original_request"].text) }
                         ForEach(model.promotion["previews"].items, id: \.id) { preview in
                             Text(verbatim: preview["text"].text)
                         }
@@ -812,10 +839,7 @@ struct DesktopShell: View {
                             .font(.caption).foregroundColor(.secondary).textSelection(.enabled)
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
-            }.frame(maxHeight: review.authorizesTaskAccess ? 460 : 330)
-            if let run = model.preparation, run.requestID == review.id, run.offersAccessChecks {
-                TaskAccessCheckOption(run: run)
-            }
+            }.frame(maxHeight: review.authorizesTaskAccess ? 420 : 320)
             HStack {
                 Spacer()
                 Button("Cancel") { model.cancelConfirmation() }.keyboardShortcut(.cancelAction)
@@ -824,21 +848,9 @@ struct DesktopShell: View {
                     let discarding = model.readOnly && model.hasOpenWork
                     model.confirm()
                     if discarding && !model.hasOpenWork { send(.refresh) }
-                }.desktopAction(.primary)
+                }.desktopAction(review.isDestructive ? .destructive : .primary)
             }
         }
-        .padding(22).frame(width: review.authorizesTaskAccess ? 640 : 520)
-    }
-}
-
-private struct TaskAccessCheckOption: View {
-    @ObservedObject var run: TaskPreparation
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Toggle("Also check task access automatically", isOn: $run.automaticallyCheckAccess)
-            Text(verbatim: "For “\(run.title)” only. Up to six extra tests and five follow-ups with these versions can use quota. Only the Implementer can edit the test copy. You’ll still decide whether to queue the task or grant full access.")
-                .font(.callout).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
-        }
+        .padding(22).frame(width: review.authorizesTaskAccess ? 640 : 570)
     }
 }

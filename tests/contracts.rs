@@ -110,6 +110,8 @@ fn internal_launch_preserves_exit_anchor_when_provider_receives_group_sigint() -
 
 #[path = "support/empty_store.rs"]
 mod empty_store;
+#[path = "support/project_setup.rs"]
+mod project_setup;
 #[path = "support/provider_cli.rs"]
 mod provider_cli;
 
@@ -2303,6 +2305,18 @@ fn conversation_promotion_is_atomic_replayable_and_frozen() {
         .to_string()
         .contains("changed"));
     assert_eq!(fixture.scalar::<i64>("SELECT COUNT(*) FROM tasks"), before);
+    assert!(workflow_command(&fixture, request.clone())
+        .unwrap_err()
+        .to_string()
+        .contains("Project setup"));
+    agentpane::trip::register_project_state(&connection, "cp", "now").unwrap();
+    seed_synthetic_installed_project(
+        &fixture,
+        "cp",
+        &fixture.repository("promotion"),
+        Provider::Codex,
+    );
+    seed_previous_project_checks(&fixture, "cp");
     let created = workflow_command(&fixture, request.clone()).unwrap();
     let read = || {
         serde_json::to_value(
@@ -3168,6 +3182,19 @@ fn seed_synthetic_installed_project(
     ).unwrap();
 }
 
+fn seed_project_test(fixture: &Fixture, project: &str) {
+    project_setup::seed_project_test(&fixture.connection(), project);
+}
+
+fn seed_previous_project_checks(fixture: &Fixture, project: &str) {
+    project_setup::seed_previous_project_checks(&fixture.connection(), project);
+}
+
+fn seed_project_checks(fixture: &Fixture, project: &str) {
+    seed_project_test(fixture, project);
+    seed_supported_capabilities(fixture);
+}
+
 fn add_project(fixture: &Fixture, path: PathBuf, name: &str) -> String {
     add_project_with_provider(fixture, path, name, Provider::Codex)
 }
@@ -3224,6 +3251,7 @@ fn create_task_with_roles(
     priority: i64,
     role_overrides: serde_json::Value,
 ) -> String {
+    seed_project_test(fixture, project);
     let mut seeded = std::collections::BTreeSet::new();
     for value in role_overrides
         .as_object()
@@ -3253,6 +3281,20 @@ fn create_task_with_roles(
     )
     .unwrap()
     .entity_id
+}
+
+/// Existing drafts can have custom roles from before project setup became
+/// mandatory. Their revision-one overrides still need separate launch proof.
+fn seed_existing_task_roles(fixture: &Fixture, task: &str, overrides: &serde_json::Value) {
+    fixture.execute(
+        "UPDATE role_settings SET config_json=o.value FROM json_each(?1) o
+         WHERE role_settings.task_id=?2 AND role_settings.role=o.key AND revision=1",
+        params![overrides.to_string(), task],
+    );
+    fixture.execute(
+        "UPDATE tasks SET role_overrides_json=?1,lifecycle='backlog',ready_at=NULL WHERE id=?2",
+        params![overrides.to_string(), task],
+    );
 }
 
 fn seed_supported_capabilities(fixture: &Fixture) {
@@ -4891,7 +4933,7 @@ fn synthetic_functional_runtime_report(
 
 #[test]
 fn trip_runtime_functional_all_roles_publish_without_artificial_permission_requests() {
-    let (fixture, paths, _, admission) = authorized_runtime_fixture("functional-all-roles");
+    let (fixture, paths, project, admission) = authorized_runtime_fixture("functional-all-roles");
     for role in [
         RoleKind::Manager,
         RoleKind::Explorer,
@@ -4954,7 +4996,12 @@ fn trip_runtime_functional_all_roles_publish_without_artificial_permission_reque
         ),
         "ready"
     );
+    seed_project_test(&fixture, &project);
     let state = workflow::state(&fixture.store).unwrap();
+    assert!(state
+        .workflow_execution
+        .iter()
+        .any(|row| row.project_id == project && row.trip_ready));
     let projected = state
         .trip_setups
         .iter()
@@ -8624,7 +8671,7 @@ fn trip_uninitialized_admission_rejects_scheduler_and_direct_store_launch() {
     .unwrap_err()
     .to_string();
     assert!(ready_error.contains("readiness is not_initialized"));
-    let task = workflow::execute(
+    let rejected = workflow::execute(
         &fixture.store,
         &HumanCommand::CreateTask {
             operation_id: "create-held-draft".into(),
@@ -8637,8 +8684,22 @@ fn trip_uninitialized_admission_rejects_scheduler_and_direct_store_launch() {
             role_overrides: roles(),
         },
     )
-    .unwrap()
-    .entity_id;
+    .unwrap_err();
+    assert!(rejected.to_string().contains("Project setup"));
+    fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM tasks", 0);
+    // A task can predate a loss of project access. Ready and launch must still refuse it.
+    let task = "held-before-provider".to_owned();
+    fixture.execute(
+        "INSERT INTO tasks(id,project_id,title,description,acceptance_criteria_json,priority,manual_order,
+         lifecycle,attention,version,created_at,updated_at,role_overrides_json)
+         VALUES(?1,?2,?1,'causal fixture','[]',1,0,'backlog','none',1,'now','now','{}')",
+        params![task,project],
+    );
+    fixture.execute(
+        "INSERT INTO role_settings(id,task_id,role,revision,config_json,created_at)
+         SELECT key,?1,key,1,value,'now' FROM json_each(?2)",
+        params![task, roles().to_string()],
+    );
     let make_ready_error = workflow::execute(
         &fixture.store,
         &HumanCommand::MakeReady {
@@ -11000,6 +11061,7 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
     task_stale_override.model = "task-stale-model".into();
     let mut task_stale_roles = roles();
     task_stale_roles["explorer"] = serde_json::to_value(task_stale_override).unwrap();
+    seed_previous_project_checks(&fixture, &project);
     let drift_task = workflow::execute(
         &fixture.store,
         &HumanCommand::CreateTask {
@@ -11010,11 +11072,12 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
             acceptance_criteria: vec!["stale proof cannot publish".into()],
             priority: 1,
             ready: false,
-            role_overrides: task_stale_roles,
+            role_overrides: serde_json::Value::Null,
         },
     )
     .unwrap()
     .entity_id;
+    seed_existing_task_roles(&fixture, &drift_task, &task_stale_roles);
     let task_stale = prepare_runtime_admission(
         &fixture,
         &paths,
@@ -11173,6 +11236,10 @@ fn trip_setup_separates_probe_install_and_preimage_authority() {
     fixture.assert_scalar::<i64>(
         &format!("SELECT version FROM tasks WHERE id='{pending_task}'"),
         1,
+    );
+    fixture.execute(
+        "DELETE FROM capabilities WHERE executable_version='previous-cli'",
+        [],
     );
     publish_authorized_runtime_roles(&fixture, &paths, &current, "publish-current-runtime-role");
     fixture.assert_scalar::<i64>(
@@ -13408,6 +13475,59 @@ fn trip_runtime_first_retained_exit_distinguishes_no_report_from_early_report() 
 }
 
 #[test]
+fn trip_runtime_failed_launch_without_native_session_needs_fresh_approval() {
+    let (fixture, paths, project, admission) =
+        authorized_runtime_fixture("trip-runtime-no-native-session");
+    let role = RoleKind::Implementer;
+    let (context, _, _, _, _) = start_synthetic_runtime_probe(&fixture, &admission, role, false);
+    // Reconcile an exit recorded by an earlier service before it could settle the check.
+    fixture.execute(
+        r#"UPDATE sessions SET status='exited',launch_state='finished',native_session_id=NULL,
+            exit_json='{"success":false,"code":1,"process_group_quiescent":false}' WHERE id=?1"#,
+        params![context.session_id],
+    );
+    let setup_session_quiescent = || {
+        let state = workflow::state(&fixture.store).unwrap();
+        let session = state
+            .trip_setups
+            .iter()
+            .flat_map(|setup| setup["sessions"].as_array().unwrap())
+            .find(|session| session["id"] == context.session_id)
+            .unwrap();
+        session["process_group_quiescent"].as_bool().unwrap()
+    };
+    assert_eq!(fixture.store.reconcile_exited_runtime_probes().unwrap(), 0);
+    assert!(!setup_session_quiescent());
+    fixture.execute(
+        "UPDATE sessions SET exit_json=json_set(exit_json,'$.process_group_quiescent',json('true')) WHERE id=?1",
+        params![context.session_id],
+    );
+    assert_eq!(fixture.store.reconcile_exited_runtime_probes().unwrap(), 1);
+    assert_eq!(fixture.store.reconcile_exited_runtime_probes().unwrap(), 0);
+    assert!(setup_session_quiescent());
+    let failed = runtime_probe_snapshot(&fixture, &admission, role);
+    assert_eq!(failed.0, "failed");
+    assert!(failed.1.unwrap().contains("before a session could start"));
+    assert_eq!(failed.2, "consumed");
+    let replacement = execute_trip(
+        &fixture,
+        &paths,
+        "retry-failed-runtime-check",
+        &TripHumanAction::PrepareRuntimeAdmission {
+            project_id: project,
+            task_id: None,
+            role: Some(role),
+            settings_revision: None,
+            cmux_socket_path: None,
+            expected_version: 2,
+        },
+    )
+    .unwrap();
+    assert_ne!(replacement.entity_id, admission);
+    assert_eq!(replacement.state, "pending_approval");
+}
+
+#[test]
 fn trip_runtime_terminal_exit_fences_stale_live_and_reconciles_prior_exit() {
     let (fixture, _paths, _project, admission) =
         authorized_legacy_runtime_fixture("trip-runtime-exit-fences");
@@ -14504,6 +14624,67 @@ fn trip_runtime_recorded_command_mismatch_cannot_publish_or_replace_history() {
 }
 
 #[test]
+fn trip_intake_keeps_the_active_team_only_until_its_replacement_activates() {
+    let (fixture, paths, pending, _) = ready_revision_setup_probe_fixture("trip-active-team");
+    let project: String = fixture.scalar("SELECT id FROM projects WHERE internal_purpose IS NULL");
+    let active: String =
+        fixture.scalar("SELECT id FROM trip_setup_operations WHERE state='activated'");
+    seed_project_checks(&fixture, &project);
+    let ready = || {
+        workflow::state(&fixture.store)
+            .unwrap()
+            .workflow_execution
+            .into_iter()
+            .find(|row| row.project_id == project)
+            .unwrap()
+            .trip_ready
+    };
+    let draft = |operation: &str| {
+        workflow_command(
+            &fixture,
+            serde_json::json!({
+                "kind":"create_task","operation_id":operation,"project_id":project,"title":"Draft",
+                "description":"Keep the active team","acceptance_criteria":["Checked"],"priority":0,
+                "selection":{"family":"trip"}
+            }),
+        )
+    };
+    assert!(ready());
+    let created = draft("during-revision").unwrap();
+    let retry = execute_trip(
+        &fixture,
+        &paths,
+        "retry-draft",
+        &TripHumanAction::ReviseSetupDraft {
+            setup_operation_id: pending.clone(),
+            expected_project_version: 2,
+            proposal: setup_proposal(&role_override(Provider::Codex)),
+        },
+    )
+    .unwrap();
+    assert_eq!(retry.detail["revised_setup_operation_id"], pending);
+    assert_eq!(retry.detail["supersedes_setup_operation_id"], active);
+    assert!(ready());
+    draft("during-retry").unwrap();
+    fixture.execute(
+        "UPDATE trip_setup_operations SET state='activated' WHERE id=?1",
+        [&retry.entity_id],
+    );
+    assert!(!ready());
+    assert!(draft("after-activation")
+        .unwrap_err()
+        .to_string()
+        .contains("Project setup"));
+    assert_eq!(
+        draft("during-revision").unwrap().entity_id,
+        created.entity_id
+    );
+    seed_supported_capabilities(&fixture);
+    assert!(ready());
+    draft("after-checks").unwrap();
+}
+
+#[test]
 fn trip_runtime_scope_exactly_fences_project_and_task_authority() {
     let fixture = Fixture::new("trip-runtime-exact-scope");
     let repository = fixture.repository("repo");
@@ -14529,6 +14710,35 @@ fn trip_runtime_scope_exactly_fences_project_and_task_authority() {
     );
     seed_supported_capabilities(&fixture);
 
+    let trip_ready = || {
+        workflow::state(&fixture.store)
+            .unwrap()
+            .workflow_execution
+            .into_iter()
+            .find(|row| row.project_id == project)
+            .unwrap()
+            .trip_ready
+    };
+    assert!(
+        !trip_ready(),
+        "A team still needs an approved project check"
+    );
+    seed_project_test(&fixture, &project);
+    assert!(trip_ready());
+    let project_preparations = workflow::project_role_preparations(
+        &fixture.store,
+        &project,
+        &test_hooks(&fixture),
+        &fixture.root.join("role.sock"),
+        &std::env::current_exe().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(project_preparations.len(), 6);
+    for row in &project_preparations {
+        assert!(row["task_id"].is_null() && row["requested_revision"].is_null());
+        assert_eq!(row["task_profile_source"], "project_default", "{row}");
+        assert_eq!(row["exact_runtime_authority"], true, "{row}");
+    }
     let ready_task = workflow::execute_with_runtime(
         &fixture.store,
         &HumanCommand::CreateTask {
@@ -14551,6 +14761,7 @@ fn trip_runtime_scope_exactly_fences_project_and_task_authority() {
          WHERE provider='codex' AND role='explorer' AND status='supported'",
         [],
     );
+    assert!(!trip_ready(), "A role with a foreign scope is not ready");
     let preparations = workflow::role_preparations(
         &fixture.store,
         &task,
@@ -14646,6 +14857,19 @@ fn trip_runtime_scope_exactly_fences_project_and_task_authority() {
     );
     assert_eq!(corrected_explorer["exact_runtime_authority"], true);
     assert_eq!(corrected_explorer["status"], "supported");
+    fixture.execute("UPDATE trip_runtime_probes SET project_configuration_hash='old-team' WHERE role='explorer'",[]);
+    let rows = workflow::project_role_preparations(
+        &fixture.store,
+        &project,
+        &test_hooks(&fixture),
+        &fixture.root.join("role.sock"),
+        &std::env::current_exe().unwrap(),
+    )
+    .unwrap();
+    assert!(
+        rows.iter().find(|row| row["role"] == "explorer").unwrap()["runtime_admission"].is_null()
+    );
+    fixture.execute("UPDATE trip_runtime_probes SET project_configuration_hash=(SELECT configuration_hash FROM trip_config_revisions WHERE id=project_config_revision_id) WHERE role='explorer'",[]);
     let attempts_before: i64 = fixture.scalar(&format!(
         "SELECT COUNT(*) FROM attempts WHERE task_id='{task}'"
     ));
@@ -14725,7 +14949,7 @@ fn trip_runtime_scope_exactly_fences_project_and_task_authority() {
         effort: "high".into(),
     };
     let create_override_task = |operation: &str| {
-        workflow::execute_with_runtime(
+        let task = workflow::execute_with_runtime(
             &fixture.store,
             &HumanCommand::CreateTask {
                 operation_id: operation.into(),
@@ -14735,12 +14959,18 @@ fn trip_runtime_scope_exactly_fences_project_and_task_authority() {
                 acceptance_criteria: vec!["proof remains task local".into()],
                 priority: 3,
                 ready: false,
-                role_overrides: serde_json::json!({"explorer": scoped_override.clone()}),
+                role_overrides: serde_json::Value::Null,
             },
             Some(&capability_runtime(&fixture)),
         )
         .unwrap()
-        .entity_id
+        .entity_id;
+        seed_existing_task_roles(
+            &fixture,
+            &task,
+            &serde_json::json!({"explorer": scoped_override.clone()}),
+        );
+        task
     };
     let task_a = create_override_task("task-scope-a");
     let task_b = create_override_task("task-scope-b");
@@ -21897,6 +22127,16 @@ Created.
     )
     .unwrap_err();
     assert!(stale.to_string().contains("project version is stale"));
+    let blocked = apply(
+        "before-setup",
+        &import_project,
+        2,
+        &source,
+        &preview.source_hash,
+    )
+    .unwrap_err();
+    assert!(blocked.to_string().contains("Project setup"));
+    seed_previous_project_checks(&import_fixture, &import_project);
     let start = Barrier::new(2);
     let import = || {
         start.wait();
@@ -22077,6 +22317,7 @@ Created.
 fn draft_deletion_preserves_references_and_audit_and_replays_exactly() {
     let fixture = Fixture::new("draft-deletion");
     let project = add_project(&fixture, fixture.repository("repo"), "draft-project");
+    seed_project_checks(&fixture, &project);
     let draft = workflow::execute(
         &fixture.store,
         &HumanCommand::CreateTask {
@@ -22345,6 +22586,7 @@ fn queued_task_edits_reject_started_archived_and_historical_drafts() {
 fn archived_backlog_draft_restores_without_becoming_ready() {
     let fixture = Fixture::new("m9-archive-draft");
     let project = add_project(&fixture, fixture.repository("repo"), "archive-project");
+    seed_project_checks(&fixture, &project);
     let draft = workflow::execute(
         &fixture.store,
         &HumanCommand::CreateTask {
@@ -22409,6 +22651,7 @@ fn archived_backlog_draft_restores_without_becoming_ready() {
 fn recipe_draft_uses_exact_pins_and_never_enters_ready() {
     let fixture = Fixture::new("m9-manual-recipe");
     let project = add_project(&fixture, fixture.repository("repo"), "recipe-project");
+    seed_previous_project_checks(&fixture, &project);
     let profile = workflow::execute(
         &fixture.store,
         &HumanCommand::UpsertProfileSet {
@@ -22447,6 +22690,15 @@ fn recipe_draft_uses_exact_pins_and_never_enters_ready() {
         recipe_revision_id: revision.clone(),
         expected_recipe_version: 1,
     };
+    fixture.execute("UPDATE project_profile_set_revisions SET roles_json=json_set(roles_json,'$.manager.model','other-model') WHERE id=?1", [profile_revision]);
+    assert!(workflow::execute(&fixture.store, &command)
+        .unwrap_err()
+        .to_string()
+        .contains("checked team"));
+    fixture.execute(
+        "UPDATE project_profile_set_revisions SET roles_json=?1 WHERE id=?2",
+        params![roles().to_string(), profile_revision],
+    );
     let first = workflow::execute(&fixture.store, &command).unwrap();
     assert!(workflow::execute(
         &fixture.store,
@@ -22559,6 +22811,7 @@ fn scheduled_intake_bounds_missed_fires_and_deduplicates() {
     let app_paths = m4a_paths("m9-schedule-app");
     let app = setup_resume_application(&fixture, app_paths.clone());
     let project = add_project(&fixture, fixture.repository("repo"), "scheduled-project");
+    seed_previous_project_checks(&fixture, &project);
     let profile = workflow::execute(
         &fixture.store,
         &HumanCommand::UpsertProfileSet {
@@ -22924,6 +23177,7 @@ fn scheduled_intake_bounds_missed_fires_and_deduplicates() {
 fn stale_recipe_draft_can_be_retired_without_rebinding_its_pins() {
     let fixture = Fixture::new("m9-stale-remedy");
     let project = add_project(&fixture, fixture.repository("repo"), "remedy-project");
+    seed_previous_project_checks(&fixture, &project);
     let profile = workflow::execute(
         &fixture.store,
         &HumanCommand::UpsertProfileSet {
@@ -23045,20 +23299,20 @@ fn stale_recipe_draft_can_be_retired_without_rebinding_its_pins() {
         },
     )
     .unwrap();
-    let replacement = workflow::execute(
-        &fixture.store,
-        &HumanCommand::CreateDraftFromRecipe {
-            operation_id: "remedy-draft-2".into(),
-            project_id: project,
-            recipe_id: recipe.entity_id,
-            recipe_revision_id: revised_recipe.detail["revision_id"]
-                .as_str()
-                .unwrap()
-                .into(),
-            expected_recipe_version: 2,
-        },
-    )
-    .unwrap();
+    let replacement = HumanCommand::CreateDraftFromRecipe {
+        operation_id: "remedy-draft-2".into(),
+        project_id: project.clone(),
+        recipe_id: recipe.entity_id,
+        recipe_revision_id: revised_recipe.detail["revision_id"]
+            .as_str()
+            .unwrap()
+            .into(),
+        expected_recipe_version: 2,
+    };
+    let blocked = workflow::execute(&fixture.store, &replacement).unwrap_err();
+    assert!(blocked.to_string().contains("Project setup"));
+    seed_supported_capabilities(&fixture);
+    let replacement = workflow::execute(&fixture.store, &replacement).unwrap();
     let state = workflow::state(&fixture.store).unwrap();
     let old = state
         .tasks
@@ -23086,6 +23340,7 @@ fn stale_recipe_draft_can_be_retired_without_rebinding_its_pins() {
 fn internal_projects_cannot_save_or_fire_visible_recipes() {
     let fixture = Fixture::new("m9-internal-project");
     let project = add_project(&fixture, fixture.repository("repo"), "internal-project");
+    seed_project_checks(&fixture, &project);
     let profile = workflow::execute(
         &fixture.store,
         &HumanCommand::UpsertProfileSet {
@@ -23187,6 +23442,7 @@ fn internal_projects_cannot_save_or_fire_visible_recipes() {
 fn archive_refuses_ready_cancelled_and_attempted_backlog_tasks() {
     let fixture = Fixture::new("m9-archive-refusal");
     let project = add_project(&fixture, fixture.repository("repo"), "archive-refusal");
+    seed_project_checks(&fixture, &project);
     for (index, lifecycle, ready_at, attempted) in [
         (0, "ready", None, false),
         (1, "in_progress", None, false),
@@ -23349,6 +23605,7 @@ fn profile_save_is_structural_and_recipe_checks_must_be_current() {
 fn stale_scheduled_fire_records_skip_without_a_draft() {
     let fixture = Fixture::new("m9-schedule-stale");
     let project = add_project(&fixture, fixture.repository("repo"), "stale-schedule");
+    seed_previous_project_checks(&fixture, &project);
     let profile = workflow::execute(
         &fixture.store,
         &HumanCommand::UpsertProfileSet {
@@ -23464,6 +23721,22 @@ fn stale_scheduled_fire_records_skip_without_a_draft() {
         "SELECT next_fire_utc FROM recipe_schedules",
         "2026-09-26T09:00:00Z".into(),
     );
+    // Dropping project access is a recorded skip, not a failed insertion.
+    fixture.execute(
+        "UPDATE capabilities SET status='unverified' WHERE role='manager'",
+        [],
+    );
+    assert_eq!(
+        agentpane::recipes::scheduled_intake_tick(
+            &fixture.store,
+            time("2026-09-26T09:00:00Z"),
+            time("2026-09-26T08:00:00Z")
+        )
+        .unwrap(),
+        1
+    );
+    fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM recipe_schedule_fires WHERE outcome='skipped_ineligible' AND reason='project_setup_required'", 1);
+    fixture.assert_scalar::<i64>("SELECT COUNT(*) FROM tasks", 0);
 }
 
 #[test]
@@ -23497,10 +23770,13 @@ fn t04_physical_aliases_share_one_slot_unrelated_repo_claims_concurrently() {
             params![claude_adapter.to_string(), project],
         );
     }
-    let first = create_task_with_roles(&fixture, &project_a, "a-high", 20, first_roles.clone());
-    let next = create_task_with_roles(&fixture, &project_a, "a-next", 10, first_roles);
+    let first = create_task(&fixture, &project_a, "a-high", 20);
+    let next = create_task(&fixture, &project_a, "a-next", 10);
     let queued = create_task(&fixture, &project_b, "b", 5);
-    let other = create_task_with_roles(&fixture, &project_c, "c", 1, second_roles);
+    let other = create_task(&fixture, &project_c, "c", 1);
+    seed_existing_task_roles(&fixture, &first, &first_roles);
+    seed_existing_task_roles(&fixture, &next, &first_roles);
+    seed_existing_task_roles(&fixture, &other, &second_roles);
     let scheduler = scheduler(&fixture, fixture.root.join("artifacts"));
     fixture.execute(
         "UPDATE capabilities SET status='unverified',proof_json='{}'",
@@ -32320,6 +32596,12 @@ fn ordinary_role_context_exposes_exact_bounded_contract_without_new_authority() 
             |row| row.get(0),
         )
         .unwrap();
+    // Replace the general setup fixture with the one check this role should see.
+    fixture.execute(
+        "UPDATE trip_verification_checks SET enabled=0
+         WHERE project_id=?1 AND config_revision_id=?2 AND check_key='setup-test'",
+        params![manager.project_id, config_revision],
+    );
     fixture.execute(
         "INSERT INTO trip_verification_checks(id,project_id,config_revision_id,check_key,category,
            command_kind,executable,arguments_json,cwd,timeout_seconds,acceptance_rows_json,
@@ -36804,6 +37086,8 @@ fn audit_relink_allows_completed_rework_but_rejects_live_successor() {
     )
     .unwrap()
     .entity_id;
+    seed_synthetic_installed_project(&fixture, &project, &repo, Provider::Codex);
+    seed_project_checks(&fixture, &project);
     let task = workflow::execute(
         &fixture.store,
         &HumanCommand::CreateTask {
@@ -41281,32 +41565,18 @@ fn admit_writer(
 }
 
 fn single_agent_task(fixture: &Fixture, setup: &SingleAgentSetup) -> (String, i64) {
-    let task_id = workflow::execute(
-        &fixture.store,
-        &HumanCommand::CreateTask {
-            operation_id: uuid::Uuid::new_v4().to_string(),
-            project_id: setup.project_id.clone(),
-            title: "Say done".into(),
-            description: "Write DONE into the fixture".into(),
-            acceptance_criteria: vec!["The fixture says done".into()],
-            priority: 0,
-            ready: false,
-            role_overrides: serde_json::Value::Null,
-        },
-    )
-    .unwrap()
-    .entity_id;
-    let selected = workflow_command(
+    let created = workflow_command(
         fixture,
         serde_json::json!({
-            "kind":"set_task_workflow","operation_id":format!("select-{task_id}"),"task_id":task_id,
-            "expected_version":1,
+            "kind":"create_task","operation_id":uuid::Uuid::new_v4().to_string(),
+            "project_id":setup.project_id,"title":"Say done","description":"Write DONE into the fixture",
+            "acceptance_criteria":["The fixture says done"],"priority":0,
             "selection":{"family":"single_agent","execution_config_revision_id":setup.config_id,
                 "profile_revision_id":setup.profile_revision_id,"check_ids":[]}
         }),
     )
     .unwrap();
-    (task_id, selected.version.unwrap())
+    (created.entity_id, created.version.unwrap())
 }
 
 fn make_ready(fixture: &Fixture, task_id: &str, version: i64) -> anyhow::Result<i64> {
@@ -41649,10 +41919,69 @@ fn prove_single_agent_admission(fixture: &Fixture, project_id: &str, admission_i
 fn trip_team_and_parallel_workspaces_pin_role_choices_without_granting_access() {
     let (fixture, repository) = single_agent_fixture("task-team-selection");
     let setup = admitted_single_agent_project(&fixture, &repository);
+    seed_synthetic_installed_project(&fixture, &setup.project_id, &repository, Provider::Codex);
+    seed_project_checks(&fixture, &setup.project_id);
     let mut team = serde_json::json!({
         "roles":roles(),
         "preset":{"id":"d618230b-d934-4000-a0ad-b7a8f15b9b95","name":"Review team","revision":2}
     });
+    let (single, version) = single_agent_task(&fixture, &setup);
+    fixture.assert_scalar(
+        &format!("SELECT count(*) FROM role_settings WHERE task_id='{single}'"),
+        0_i64,
+    );
+    workflow_command(
+        &fixture,
+        serde_json::json!({
+            "kind":"set_task_workflow","operation_id":"switch-to-verified-team","task_id":single,
+            "expected_version":version,"selection":{"family":"trip"}
+        }),
+    )
+    .unwrap();
+    fixture.assert_scalar(
+        &format!("SELECT count(*) FROM role_settings WHERE task_id='{single}'"),
+        6_i64,
+    );
+    let mut other = team.clone();
+    other["roles"]["manager"]["model"] = "other-model".into();
+    let refusal = workflow_command(
+        &fixture,
+        serde_json::json!({
+            "kind":"create_task","operation_id":"unverified-team","project_id":setup.project_id,
+            "title":"Use another team","description":"","acceptance_criteria":["Done"],"priority":0,
+            "selection":{"family":"trip","trip_team":other}
+        }),
+    )
+    .unwrap_err();
+    assert!(refusal.to_string().contains("checked team"));
+    let preset_draft = |overrides| {
+        workflow::execute(
+            &fixture.store,
+            &HumanCommand::CreateTask {
+                operation_id: "checked-preset".into(),
+                project_id: setup.project_id.clone(),
+                title: "Keep preset".into(),
+                description: String::new(),
+                acceptance_criteria: vec!["Matches".into()],
+                priority: 0,
+                ready: false,
+                role_overrides: overrides,
+            },
+        )
+    };
+    let mut overrides = team["roles"].clone();
+    overrides["_preset"] = team["preset"].clone();
+    let mut malformed = overrides.clone();
+    malformed["_preset"]["revision"] = 0.into();
+    assert!(preset_draft(malformed).is_err());
+    let mut changed = overrides.clone();
+    changed["manager"]["model"] = "another-model".into();
+    assert!(preset_draft(changed)
+        .unwrap_err()
+        .to_string()
+        .contains("checked team"));
+    let saved = preset_draft(overrides).unwrap();
+    fixture.assert_scalar(&format!("SELECT json_extract(role_overrides_json,'$._preset.revision') FROM tasks WHERE id='{}'",saved.entity_id), 2_i64);
     let create = workflow_command(
         &fixture,
         serde_json::json!({
@@ -41700,6 +42029,8 @@ fn trip_team_and_parallel_workspaces_pin_role_choices_without_granting_access() 
 fn trusted_checkout_choice_binds_selection_identity_for_single_agent_and_trip() {
     let (fixture, repository) = single_agent_fixture("trusted-checkout-choice");
     let setup = admitted_single_agent_project(&fixture, &repository);
+    seed_synthetic_installed_project(&fixture, &setup.project_id, &repository, Provider::Codex);
+    seed_project_checks(&fixture, &setup.project_id);
     let (single, version) = single_agent_task(&fixture, &setup);
     let trip = workflow_command(
         &fixture,
@@ -44649,7 +44980,13 @@ fn main_checkout_proof_publication_resumes_completed_stops_and_keeps_ordinary_in
                 provider,
             );
             if mixed_manager {
-                create_task_with_manager_provider(&fixture, &project, "main-trip-task", 1)
+                let task = create_task(&fixture, &project, "main-trip-task", 1);
+                seed_existing_task_roles(
+                    &fixture,
+                    &task,
+                    &serde_json::json!({"manager":role_override(Provider::Claude)}),
+                );
+                task
             } else {
                 create_task_with_roles(&fixture, &project, "main-trip-task", 1, roles_for(provider))
             }
@@ -46618,6 +46955,27 @@ fn single_agent_writer_reverification_preserves_activation_until_replaced() {
 fn single_agent_selection_admission_and_profiles_are_exact() {
     let (fixture, repository) = single_agent_fixture("single-agent-admission");
     let setup = admitted_single_agent_project(&fixture, &repository);
+    let execution = || {
+        workflow::state(&fixture.store)
+            .unwrap()
+            .workflow_execution
+            .into_iter()
+            .find(|row| row.project_id == setup.project_id)
+            .unwrap()
+    };
+    assert!(execution().single_agent_ready);
+    assert!(!execution().trip_ready);
+    let (task_id, version) = single_agent_task(&fixture, &setup);
+    let switch = workflow_command(
+        &fixture,
+        serde_json::json!({
+            "kind":"set_task_workflow","operation_id":"unprepared-trip","task_id":task_id,
+            "expected_version":version,"selection":{"family":"trip"}
+        }),
+    )
+    .unwrap_err();
+    assert!(switch.to_string().contains("Project setup"));
+    let existing_draft = single_agent_task(&fixture, &setup);
     // Renaming keeps the revision; a semantic change makes a new one that is
     // not admitted and cannot make a selection Ready.
     let profile_id: String = fixture.scalar("SELECT id FROM agent_profiles");
@@ -46647,7 +47005,7 @@ fn single_agent_selection_admission_and_profiles_are_exact() {
         .to_owned();
     assert_ne!(new_revision, setup.profile_revision_id);
 
-    let (task_id, version) = single_agent_task(&fixture, &setup);
+    assert!(!execution().single_agent_ready);
     let reselected = workflow_command(&fixture, serde_json::json!({
         "kind":"set_task_workflow","operation_id":"reselect","task_id":task_id,"expected_version":version,
         "selection":{"family":"single_agent","execution_config_revision_id":setup.config_id,
@@ -46684,8 +47042,14 @@ fn single_agent_selection_admission_and_profiles_are_exact() {
         "admission_id":pending.entity_id
     })).unwrap();
     let probe_task = queued.detail["probe_task_id"].as_str().unwrap();
-    let before = workflow::state(&fixture.store)
-        .unwrap()
+    let state = workflow::state(&fixture.store).unwrap();
+    assert!(state
+        .tasks
+        .iter()
+        .find(|task| task.id == probe_task)
+        .and_then(|task| task.workflow.as_ref())
+        .is_some_and(|workflow| workflow.agent_check));
+    let before = state
         .workflow_execution
         .into_iter()
         .flat_map(|project| project.admissions)
@@ -46761,7 +47125,7 @@ fn single_agent_selection_admission_and_profiles_are_exact() {
     );
 
     // A changed guidance file at the registered commit blocks the claim.
-    let (task_id, version) = single_agent_task(&fixture, &setup);
+    let (task_id, version) = existing_draft;
     make_ready(&fixture, &task_id, version).unwrap();
     std::fs::write(repository.join("fixture.txt"), "changed\n").unwrap();
     for args in [
@@ -46910,6 +47274,10 @@ fn single_agent_presets_recipe_definitions_and_draft_schedule_are_idempotent() {
     let state = workflow::state(&fixture.store).unwrap();
     assert_eq!(state.recipe_schedules.len(), 1);
     let schedule = &state.recipe_schedules[0];
+    assert_eq!(
+        schedule["recipe_profile_revision_id"],
+        setup.profile_revision_id
+    );
     assert_eq!(schedule["mode"], "create_draft");
     assert_eq!(schedule["execution_authorization_supported"], false);
     assert_eq!(schedule["execution_qualification_state"], "unsupported");
@@ -50374,6 +50742,10 @@ fn single_agent_new_task_resolves_the_default_only_at_creation() {
         }
         workflow_command(&fixture, command)
     };
+    let blocked = create("create-trip-default", serde_json::Value::Null).unwrap_err();
+    assert!(blocked.to_string().contains("Project setup"));
+    seed_synthetic_installed_project(&fixture, &setup.project_id, &repository, Provider::Codex);
+    seed_project_checks(&fixture, &setup.project_id);
     let trip = create("create-trip-default", serde_json::Value::Null).unwrap();
     assert_eq!(trip.detail["family"], "trip");
     fixture.assert_scalar(
@@ -54823,6 +55195,7 @@ fn successive_uncommitted_setup_changes_are_detected_before_ready_and_start() {
     std::fs::write(repository.join("AGENTS.md"), "# Committed guidance\n").unwrap();
     commit_all(&repository, "guidance");
     let project = add_project(&fixture, repository.clone(), "baseline");
+    seed_project_checks(&fixture, &project);
     let problem = |check_head: bool| {
         agentpane::trip::start_baseline_problem(&fixture.connection(), &project, check_head)
             .unwrap()
@@ -54994,6 +55367,7 @@ fn unreadable_project_baselines_hold_ready_and_start() {
     let fixture = Fixture::new("start-baseline-unreadable");
     let repository = fixture.repository("start-baseline-unreadable");
     let project = add_project(&fixture, repository.clone(), "unreadable");
+    seed_project_checks(&fixture, &project);
     commit_all(&repository, "installed setup");
     let project_version = fixture.scalar::<i64>(&format!(
         "SELECT version FROM projects WHERE id='{project}'"
@@ -69573,6 +69947,7 @@ fn status_summary_bounds_historical_sessions_without_losing_counts() {
 fn copying_project_defaults_restores_empty_draft_roles_without_admitting_work() {
     let fixture = Fixture::new("restore-draft-defaults");
     let project = add_project(&fixture, fixture.repository("repo"), "defaults-project");
+    seed_previous_project_checks(&fixture, &project);
     let draft = workflow::execute(
         &fixture.store,
         &HumanCommand::CreateTask {
@@ -69640,6 +70015,7 @@ fn copying_project_defaults_restores_empty_draft_roles_without_admitting_work() 
 fn draft_deletion_removes_profile_and_recipe_bindings_but_keeps_shared_evidence() {
     let fixture = Fixture::new("draft-bound-deletion");
     let project = add_project(&fixture, fixture.repository("repo"), "bound-project");
+    seed_project_checks(&fixture, &project);
     let profile = workflow::execute(
         &fixture.store,
         &HumanCommand::UpsertProfileSet {
@@ -72541,6 +72917,7 @@ fn task_access_trip_requires_review_and_rechecks_before_edits() -> anyhow::Resul
             );
         }
         let app = single_agent_application(&fixture);
+        seed_project_test(&fixture, &project);
         let task = app
             .execute_human_command(&HumanCommand::CreateTask {
                 operation_id: "create-trip".into(),
@@ -72695,6 +73072,7 @@ fn task_access_restart_honors_preferences_scope_and_revocation() -> anyhow::Resu
         &capability_runtime_for_paths(&fixture, &instance_paths(&fixture)),
     );
     let app = single_agent_application(&fixture);
+    seed_project_test(&fixture, &project);
     let task = app
         .execute_human_command(&HumanCommand::CreateTask {
             operation_id: "create".into(),

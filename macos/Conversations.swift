@@ -164,6 +164,7 @@ private struct ConversationProject: View {
     @State private var admissionID = ""
     @State private var drafts: [String: String] = [:]
     @State private var instructions = defaultConversationInstructions
+    @State private var showInstructions = false
     @State private var configID = ""
     @State private var saved: SavedMutation?
     @State private var receipt: J = .null
@@ -204,10 +205,10 @@ private struct ConversationProject: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Button("New conversation") { open(.start) }
-                Button("Profile setup") { open(.setup) }
+                Button("Chat setup") { open(.setup) }
                 Button("Refresh history") { reload += 1; model.refresh() }
                 Spacer()
-                Button("Project settings") { model.navigate(.projects) }
+                Button("Project setup") { model.openProjectSetup() }
                 Button("Providers") { model.openProviders(.overview) }.desktopAction(.navigation)
             }
             if !failure.isEmpty { Text(verbatim: failure).foregroundColor(.red) }
@@ -280,8 +281,8 @@ private struct ConversationProject: View {
                     } else if !current && failure.isEmpty {
                         Text("Checking saved conversations and profiles…").foregroundColor(.secondary)
                     }
-                    if !currentAdmissions.isEmpty {
-                        Picker("Activated profile", selection: $admissionID) {
+                    if currentAdmissions.count > 1 || (!currentAdmissions.isEmpty && admissionID.isEmpty) {
+                        Picker("Chat profile", selection: $admissionID) {
                             Text("Choose a profile").tag("")
                             ForEach(currentAdmissions, id: \.id) { item in
                                 let profile = item["profile_revision_id"].text
@@ -431,6 +432,7 @@ private struct ConversationProject: View {
             if action["action"] == "start", admissionID.isEmpty { admissionID = action["admission_id"].text }
         } else if action["action"] == "create_profile", instructions == defaultConversationInstructions, configID.isEmpty {
             instructions = action["input"]["instructions"].text
+            showInstructions = instructions != defaultConversationInstructions
             configID = action["input"]["execution_config_revision_id"].text
         }
         saved = request
@@ -597,8 +599,8 @@ private struct ConversationProject: View {
     @ViewBuilder private var starter: some View {
         let saved = catalog.profiles.contains { $0.qualified && $0["execution_config_revision_id"].text == configurations.first?.id }
         if saved {
-            Text("Review the saved read-only profile and its test before activating it.")
-            Button("Review profile") { open(.setup) }.desktopAction(.primary)
+            Text("Review your saved settings and test result to enable chat.")
+            Button("Continue chat setup") { open(.setup) }.desktopAction(.primary)
         } else if codexSupport == .unchecked {
             Text("Checking whether this Codex installation can prepare a read-only profile…")
         } else if codexSupport == .unavailable {
@@ -609,15 +611,17 @@ private struct ConversationProject: View {
         } else if catalog.more.contains("profiles") || catalog.more.contains("admissions") {
             Text("No active profile in these results. Load the remaining records below before creating another profile.")
         } else {
-            Text("Save a read-only profile, test it, then activate it. The test uses credits.")
-            Button("Set up a profile") { open(.setup) }.desktopAction(.primary)
+            Text("Check your connection for free. Before enabling chat, you’ll run one test that can use credits.")
+            Button("Set up chat") { open(.setup) }.desktopAction(.primary)
         }
     }
 
     @ViewBuilder private var initialSettings: some View {
         if let execution = WriterScope.validatedExecution(model.state, projectID: project),
            execution["configurations"].items.isEmpty {
-            Text("Save project settings to create a read-only profile. This is free and starts no task.")
+            Text("First, save settings for this project. Chat can read your files without changing them.")
+            Text("This also sets defaults for future Single agent tasks. You’ll still need to verify task access in Project setup.")
+                .font(.callout).foregroundColor(.secondary)
             Button("Save project settings…") {
                 let configuration: J = ["testing_coverage": "moderate", "documentation_policy": .string(writerDefaultDocumentationPolicy),
                                         "guidance_paths": [], "checks": []]
@@ -641,83 +645,116 @@ private struct ConversationProject: View {
 
     private var setup: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Conversation profiles").font(.title2.bold())
-            Text("Read-only Codex · \(conversationModel) · \(conversationEffort) effort. Sign in through the Codex CLI. Writer access is separate.")
-            Text("Saving and preparing are free. Review the paid test result before activation.").font(.callout)
-            DesktopHelp("Conversation access", "This profile only asks about your project. Save the settings, prepare the profile, run a paid test and review its result before activation. AgentPane checks your project, Codex version and access again before starting.")
+            HStack {
+                Text("Set up chat").font(.title2.bold())
+                DesktopHelp("Read-only chat", "Sign in through the Codex CLI. The profile uses \(conversationModel) at \(conversationEffort) effort. It grants no permission to edit files. AgentPane checks access again before starting each conversation.")
+            }
+            Text("Save settings and check your connection for free. Then run a test with credits, review the reply and enable chat.")
+                .foregroundColor(.secondary)
             if codexSupport == .unavailable {
                 Text("Check Providers before preparing a new profile. A previously prepared profile uses its original Codex installation.").foregroundColor(.orange)
             }
-            if configurations.isEmpty {
-                initialSettings
-                if instructions != defaultConversationInstructions { Text(verbatim: instructions).textSelection(.enabled) }
+            let profiles = catalog.profiles.filter { $0.qualified && $0["execution_config_revision_id"].text == configurations.first?.id }
+            if profiles.isEmpty {
+                profileEditor
             } else {
-                Picker("Project settings", selection: $configID) {
-                    Text("Choose saved settings").tag("")
-                    ForEach(configurations, id: \.id) { item in
-                        Text(verbatim: "Revision \(item["revision"].number ?? 0) · \(item["approved_at"].localTime)").tag(item.id)
-                    }
-                }.onAppear {
-                    if configID.isEmpty, model.pending == nil { configID = configurations.first?.id ?? "" }
+                ForEach(profiles, id: \.id) { profile in
+                    chatSetup(profile)
+                    Divider()
                 }
-                if let config = configurations.first(where: { $0.id == configID }) {
-                    let settings = config["configuration"]
-                    DisclosureGroup("Review saved settings") {
-                        VStack(alignment: .leading) {
-                            Text(verbatim: "Base commit · " + settings["base_revision"].text)
-                            Text(verbatim: "Testing · " + settings["testing_coverage"].text)
-                            Text(verbatim: "Documentation · " + settings["documentation_policy"].text)
-                            ForEach(settings["guidance"].items, id: \.guidancePath) { file in
-                                Text(verbatim: file["path"].text + " · " + file["sha256"].text)
-                            }
-                            Text(verbatim: "Configuration hash · " + config["content_hash"].text)
-                        }.font(.callout).textSelection(.enabled)
-                    }
-                    Text("Profile instructions · \(instructions.utf8.count) / 12288 bytes")
-                    TextEditor(text: $instructions).frame(height: 90).accessibilityLabel("Profile instructions")
-                    if config.id != configurations.first?.id {
-                        Text("You can save this profile. Choose the latest configuration to prepare it for new conversations.")
-                    } else if !validText(instructions) {
-                        Text("Enter instructions of up to 12,288 bytes. Keep credentials out of this field.").font(.callout)
-                    }
-                    Button("Save conversation profile…") {
-                        let input: J = ["operation_id": .string(UUID().uuidString), "project_id": .string(project),
-                                        "execution_config_revision_id": .string(configID), "model": .string(conversationModel),
-                                        "effort": .string(conversationEffort), "instructions": .string(instructions)]
-                        let warning = config.id == configurations.first?.id ? "" :
-                            "This older configuration can’t be prepared for new conversations.\n"
-                        submit(["action": "create_profile", "input": input], "Save conversation profile",
-                               warning + "Save \(conversationModel) at \(conversationEffort) effort for configuration \(configID).\n\n" + instructions)
-                    }.desktopAction(.primary)
-                        .disabled(!current || model.conversationHeld || !validText(instructions) ||
-                                  !config["id"].isIdentifier)
-                } else if !configID.isEmpty {
-                    Text("This configuration is unavailable. Review your instructions before selecting another revision.")
-                    Text(verbatim: instructions).textSelection(.enabled)
-                }
+                DisclosureGroup("Save another chat profile") { profileEditor }
             }
-            Divider()
-            Text("Saved profiles").font(.headline)
-            if current && catalog.profiles.isEmpty { Text("No profiles saved for this project.") }
-            ForEach(catalog.profiles, id: \.id) { profile in
-                profileInfo(profile)
-                if profile["execution_config_revision_id"].text != configurations.first?.id {
-                    Text("This profile needs the latest configuration. Save a new profile to continue.")
-                } else if profile.qualified {
-                    Button("Prepare this profile…") {
-                        submit(["action": "prepare", "operation_id": .string(UUID().uuidString), "profile_revision_id": profile["id"]],
-                               "Prepare profile", "Check these settings locally. This uses no model quota and grants no permission to start.\n\nProfile \(profile.id)\n" + profile["instructions"].text)
-                    }.disabled(!current || model.conversationHeld || codexSupport == .unchecked)
-                } else {
-                    Text("This historical profile uses a different model or effort. Save a supported profile to continue.")
+            if profiles.count < catalog.profiles.count {
+                DisclosureGroup("Previous settings and tests") {
+                    ForEach(catalog.profiles.filter { !profiles.contains($0) }, id: \.id) { profile in
+                        profileInfo(profile)
+                        ForEach(admissions(for: profile), id: \.id) { item in
+                            admissionInfo(item, profile: profile)
+                        }
+                    }
                 }
-                ForEach(catalog.admissions.filter { $0["profile_revision_id"].text == profile.id }, id: \.id) { item in
-                    admissionInfo(item, profile: profile)
-                }
-                Divider()
             }
             profilePaging
         }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private var profileEditor: some View {
+        if configurations.isEmpty {
+            initialSettings
+            if instructions != defaultConversationInstructions { Text(verbatim: instructions).textSelection(.enabled) }
+        } else {
+            Picker("Project settings", selection: $configID) {
+                Text("Choose saved settings").tag("")
+                ForEach(configurations, id: \.id) { item in
+                    Text(verbatim: "Revision \(item["revision"].number ?? 0) · \(item["approved_at"].localTime)").tag(item.id)
+                }
+            }.onAppear {
+                if configID.isEmpty, model.pending == nil { configID = configurations.first?.id ?? "" }
+            }
+            if let config = configurations.first(where: { $0.id == configID }) {
+                let settings = config["configuration"]
+                DisclosureGroup("Review saved settings") {
+                    VStack(alignment: .leading) {
+                        Text(verbatim: "Base commit · " + settings["base_revision"].text)
+                        Text(verbatim: "Testing · " + settings["testing_coverage"].text)
+                        Text(verbatim: "Documentation · " + settings["documentation_policy"].text)
+                        ForEach(settings["guidance"].items, id: \.guidancePath) { file in
+                            Text(verbatim: file["path"].text + " · " + file["sha256"].text)
+                        }
+                        Text(verbatim: "Configuration hash · " + config["content_hash"].text)
+                    }.font(.callout).textSelection(.enabled)
+                }
+                DisclosureGroup("Instructions for Codex", isExpanded: $showInstructions) {
+                    TextEditor(text: $instructions).frame(height: 90).accessibilityLabel("Profile instructions")
+                    Text("\(instructions.utf8.count) / 12288 bytes").font(.caption).foregroundColor(.secondary)
+                }
+                if config.id != configurations.first?.id {
+                    Text("You can save this profile. Choose the latest configuration to prepare it for new conversations.")
+                } else if !validText(instructions) {
+                    Text("Enter instructions of up to 12,288 bytes. Keep credentials out of this field.").font(.callout)
+                }
+                Button("Save conversation profile…") {
+                    let input: J = ["operation_id": .string(UUID().uuidString), "project_id": .string(project),
+                                    "execution_config_revision_id": .string(configID), "model": .string(conversationModel),
+                                    "effort": .string(conversationEffort), "instructions": .string(instructions)]
+                    let warning = config.id == configurations.first?.id ? "" :
+                        "This older configuration can’t be prepared for new conversations.\n"
+                    submit(["action": "create_profile", "input": input], "Save conversation profile",
+                           warning + "Save \(conversationModel) at \(conversationEffort) effort for configuration \(configID).\n\n" + instructions)
+                }.desktopAction(.primary)
+                    .disabled(!current || model.conversationHeld || !validText(instructions) ||
+                              !config["id"].isIdentifier)
+            } else if !configID.isEmpty {
+                Text("This configuration is unavailable. Review your instructions before selecting another revision.")
+                Text(verbatim: instructions).textSelection(.enabled)
+            }
+        }
+    }
+
+    private func admissions(for profile: J) -> [J] {
+        catalog.admissions.filter { $0["profile_revision_id"].text == profile.id }
+    }
+
+    @ViewBuilder private func chatSetup(_ profile: J) -> some View {
+        let checks = admissions(for: profile)
+        profileInfo(profile)
+        ForEach(checks, id: \.id) { item in
+            admissionInfo(item, profile: profile)
+        }
+        if codexSupport == .unavailable {
+            Button("Check provider support") { model.openProviders(.overview) }.desktopAction(.navigation)
+        } else if checks.contains(where: { $0["recorded_state"].oneOf("prepared", "proven", "probing", "active") }) {
+            DisclosureGroup("Check a different Codex installation") { checkConnection(profile) }
+        } else {
+            checkConnection(profile)
+        }
+    }
+
+    private func checkConnection(_ profile: J) -> some View {
+        Button("Check connection for free…") {
+            submit(["action": "prepare", "operation_id": .string(UUID().uuidString), "profile_revision_id": profile["id"]],
+                   "Check connection", "Check these settings locally. This uses no credits and grants no permission to start.\n\nProfile \(profile.id)\n" + profile["instructions"].text)
+        }.desktopAction(.primary).disabled(!current || model.conversationHeld || codexSupport == .unchecked)
     }
 
     private func profileInfo(_ profile: J) -> some View {
@@ -736,7 +773,22 @@ private struct ConversationProject: View {
         let evidence = item["evidence_hash"]
         let latest = profile["execution_config_revision_id"].text == configurations.first?.id
         return VStack(alignment: .leading, spacing: 5) {
-            Text(verbatim: "Recorded verification · \(item["recorded_state"].readable)")
+            switch item["recorded_state"].text {
+            case "prepared": Label("Connection checked", systemImage: "checkmark.circle")
+            case "probing": Text("Test in progress. Review the reply before enabling chat.")
+            case "proven": Label("Test passed", systemImage: "checkmark.circle")
+            case "active":
+                if latest && profile.qualified {
+                    Button("Start a conversation") {
+                        admissionID = item.id
+                        open(.start)
+                    }.desktopAction(.primary).disabled(!current)
+                } else {
+                    Text("Enabled for an earlier configuration.")
+                }
+            case "invalidated": Text("The test needs to be repeated. Check your connection first.").foregroundColor(.orange)
+            default: Text(verbatim: "Chat access · \(item["recorded_state"].readable)")
+            }
             DisclosureGroup("Verification details") {
                 Text(verbatim: "Admission \(item.id)").textSelection(.enabled)
                 if evidence.isDigest {
@@ -750,18 +802,18 @@ private struct ConversationProject: View {
             }
             if latest && profile.qualified && item["recorded_state"] == "prepared" {
                 Text(verbatim: conversationAccess("probe")).fixedSize(horizontal: false, vertical: true)
-                Button("Review and test profile…") {
+                Button("Run test with credits…") {
                     submit(["action": "probe", "operation_id": .string(UUID().uuidString), "admission_id": item["id"]],
                            "Test conversation profile", "Ask Codex to describe this repository.\n\(profile["model"].text) · \(profile["effort"].text) effort\nProfile \(profile.id)\nAdmission \(item.id)")
-                }.disabled(!current || model.conversationHeld)
+                }.desktopAction(.primary).disabled(!current || model.conversationHeld)
             }
             if latest && profile.qualified && item["recorded_state"] == "proven" && evidence.isDigest && probe.isIdentifier {
-                Text("Activation uses the saved test. It starts no new session.").font(.callout)
-                Button("Activate reviewed evidence…") {
+                Text("Review the saved test reply before enabling chat. This step uses no credits.").font(.callout)
+                Button("Enable chat…") {
                     submit(["action": "activate", "operation_id": .string(UUID().uuidString),
                             "admission_id": item["id"], "evidence_hash": evidence],
-                           "Activate reviewed evidence", "Enable this profile for new conversations after reviewing the probe.\nProfile \(profile.id)\nAdmission \(item.id)\nProbe \(probe.text)\nEvidence \(evidence.text)")
-                }.disabled(!current || model.conversationHeld)
+                           "Enable chat", "Use this read-only profile for new conversations after reviewing the test reply.\nProfile \(profile.id)\nAdmission \(item.id)\nTest \(probe.text)\nEvidence \(evidence.text)")
+                }.desktopAction(.primary).disabled(!current || model.conversationHeld)
             }
         }.padding(.leading, 14)
     }
@@ -889,6 +941,9 @@ private struct ConversationThread: View {
     @State private var search = ""
     @State private var selected: [String: String] = [:]
     @State private var linkOnly = false
+    @State private var useFirstSelectedMessage = false
+
+    private var canCreateTasks: Bool { model.state.workflowForProject(project).canCreateTasks }
 
     private var conversation: J { history.conversation }
     private var ready: Bool {
@@ -966,13 +1021,13 @@ private struct ConversationThread: View {
     private var controls: some View {
         VStack(alignment: .leading, spacing: 5) {
             if conversation["is_probe"].flag && history.detail["admission"]["recorded_state"] == "proven" {
-                Text("Test passed. Review the reply below, then open Profile setup and choose Activate reviewed evidence.")
+                Text("Test passed. Review the reply below, then open Chat setup and choose Enable chat.")
             } else if !conversation["binding_valid"].flag || conversation["state"] == "history_only" {
                 Text("History only. Start a new conversation with a verified profile.")
             } else if history.detail["unresolved_operation"].flag || conversation["state"] == "recovery_required" {
                 Text("Check the saved request and refresh history. Reconciliation checks process exit and preserves any unknown delivery.")
             } else if history.detail["admission"]["recorded_state"] != "active" && !conversation["is_probe"].flag {
-                Text("This profile is no longer active. Review Profile setup.")
+                Text("This profile is no longer active. Review Chat setup.")
             }
             if idle && conversation["reservation_state"] == "released" {
                 Text(verbatim: conversationAccess("resume")).fixedSize(horizontal: false, vertical: true)
@@ -983,7 +1038,7 @@ private struct ConversationThread: View {
                 }
                 if idle && live {
                     Button("Disconnect idle session…") {
-                        control("disconnect_idle", "Disconnect idle session", "Stop the idle agent. After verified exit, queued work may start if Automatic start is on.")
+                        control("disconnect_idle", "Disconnect idle session", "Stop the idle agent. Ready tasks may start when the slot opens if this project starts queued tasks automatically.")
                     }
                 }
                 if idle && conversation["reservation_state"] == "released" {
@@ -1068,7 +1123,14 @@ private struct ConversationThread: View {
                     }
                     Divider().id("latest")
                     if !conversation["is_probe"].flag {
-                        promotion.id("sources")
+                        if canCreateTasks {
+                            promotion.id("sources")
+                        } else {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("Finish project setup to create tasks from this conversation.")
+                                Button("Finish setup") { model.openProjectSetup() }
+                            }.id("sources")
+                        }
                         ConversationComposer(model: model, project: project, binding: conversation,
                                              action: conversation["state"] == "running" ? "steer" : "submit",
                                              input: $input, ready: running || (idle && live), send: send)
@@ -1120,10 +1182,11 @@ private struct ConversationThread: View {
                 Text("Incomplete or unconfirmed. Unavailable as a source.").font(.caption)
             } else if message["selectable"].flag {
                 HStack {
-                    if !conversation["is_probe"].flag {
+                    if !conversation["is_probe"].flag && canCreateTasks {
                         Toggle("Task source", isOn: Binding(get: { selected[message.id] == message["content_hash"].text }, set: { value in
                             selected[message.id] = value ? message["content_hash"].text : nil
                             linkOnly = false
+                            useFirstSelectedMessage = false
                         })).accessibilityLabel("Include message \(entry.id) from \(entry.heading) as a task source")
                     }
                     Button("Save as knowledge") { writingNote = message }
@@ -1147,13 +1210,15 @@ private struct ConversationThread: View {
         let bytes = sources.reduce(0) { $0 + $1["text"].text.utf8.count }
         let changed = sources.count != selected.count
         let exceeds = sources.count > 16 || bytes > 24576
+        let firstUserMessage = sources.first { $0["source"]["kind"] == "user" }
         return VStack(alignment: .leading, spacing: 6) {
             Text("Create task from conversation").font(.headline)
-            Text("The task keeps the conversation link. Selected excerpts are frozen as untrusted references when you save the draft.")
+            Text("The task keeps the conversation link. Selected messages are references unless you choose to copy your request.")
             if changed {
                 Text("A selected message changed or is unavailable. Clear the selection and review current messages.").foregroundColor(.red)
             } else if sources.isEmpty {
                 Toggle("Link this conversation without excerpts", isOn: $linkOnly)
+                if linkOnly { Text("The task starts blank. No message text is copied.").foregroundColor(.secondary) }
             } else {
                 Text("\(sources.count) / 16 messages · \(bytes) / 24576 bytes")
                 if exceeds { Text("Remove messages to stay within both limits.").foregroundColor(.red) }
@@ -1166,21 +1231,25 @@ private struct ConversationThread: View {
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
+                if let firstUserMessage {
+                    Toggle("Use my first selected message as the task request", isOn: $useFirstSelectedMessage)
+                    if useFirstSelectedMessage {
+                        Text(verbatim: firstUserMessage["text"].text).textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
             HStack {
-                Button("Review in Tasks…") {
-                    guard ready, !changed, !exceeds, !sources.isEmpty || linkOnly else { return }
-                    let first = history.messages.first { $0["source"]["kind"] == "user" && $0["selectable"].flag }
+                Button("Review task draft…") {
+                    guard canCreateTasks, ready, !changed, !exceeds, !sources.isEmpty || linkOnly else { return }
+                    let request: J = useFirstSelectedMessage ? firstUserMessage?["text"] ?? "" : ""
                     var draft: J = ["project_id": .string(project),
                                     "source": ["conversation_id": .string(link.id), "messages": .array(sources.map(\.sourcePair))],
-                                    "previews": .array(sources), "original_request": first?["text"] ?? ""]
+                                    "previews": .array(sources), "original_request": request]
                     if sources.isEmpty { draft["link_only"] = true }
                     model.promote(draft)
-                    if sources.isEmpty && model.promotion.isNull && !model.ticketHasEdits {
-                        model.showError("Tasks could not import a conversation link alone. Select a recorded message to include with the link.")
-                    }
                 }.disabled(!ready || changed || exceeds || (sources.isEmpty && !linkOnly))
-                Button("Clear selection") { selected.removeAll(); linkOnly = false }
+                Button("Clear selection") { selected.removeAll(); linkOnly = false; useFirstSelectedMessage = false }
             }
         }
     }

@@ -1153,6 +1153,9 @@ pub struct TaskSelectedProfileRevisionDto {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TaskWorkflowDto {
     pub family: WorkflowFamily,
+    /// A writer check remains a check even when a retry replaces its admission link.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_check: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_parallel: bool,
     #[serde(default)]
@@ -1238,11 +1241,19 @@ pub struct ProfileAdmissionDto {
     pub probe_unavailable_reason: Option<String>,
 }
 
-/// Project-level Single agent setup. It is independent of TRIP installation
-/// and six-role readiness.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReadyWriter {
+    pub profile_revision_id: String,
+    pub execution_config_revision_id: String,
+}
+
+/// The two workflows can be set up independently.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProjectExecutionDto {
     pub project_id: String,
+    pub trip_ready: bool,
+    pub single_agent_ready: bool,
+    pub ready_writers: Vec<ReadyWriter>,
     pub default_preset: SingleAgentPreset,
     pub default_family: WorkflowFamily,
     pub default_version: i64,

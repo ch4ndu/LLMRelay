@@ -39,7 +39,12 @@ private struct AutomationScope {
     }
 
     var tripConfig: J { project["trip"]["active_config_revision_id"] }
-    var ready: Bool { project["trip"]["readiness"] == "ready" && !tripConfig.text.isEmpty }
+    var checkedTeam: [String: TicketRole]? {
+        let settings = project["settings"]
+        guard execution.tripReady, tripConfig.identifier, settings["trip_config_revision_id"] == tripConfig else { return nil }
+        return TeamPreset.choices(settings["roles"])
+    }
+    var ready: Bool { checkedTeam != nil }
 
     func rows(_ key: String) -> [J] {
         state[key].items.filter { $0["project_id"] == project["id"] }
@@ -111,6 +116,15 @@ private struct AutomationWorkspace: View {
             }
             if section != "Project knowledge", note?.dirty == true {
                 Text("Your unsaved note is open in Project knowledge.").font(.callout)
+            }
+            if editing == nil, let draft = scope.model.recipeSetupReturn[scope.project.id] {
+                HStack {
+                    Text("Your recipe is still here until you quit AgentPane.")
+                    Button("Resume recipe") {
+                        section = "Recipes"
+                        editing = draft.base
+                    }.desktopAction(.primary)
+                }
             }
             switch section {
             case "Project knowledge": ProjectNotes(scope: scope, draft: $note)
@@ -483,7 +497,7 @@ private struct ProjectNotes: View {
                                mode: .manage(open: open, edit: { draft = ProjectNoteEdit($0) }))
                 } else {
                     Button("New note") { draft = ProjectNoteEdit(["project": scope.project]) }.desktopAction(.primary)
-                    Text("To draft a guide, open Project ledger → Lessons and compare lessons from two or more tasks.")
+                    Text("To draft a guide, open Project memory → Lessons and compare lessons from two or more tasks.")
                         .font(.callout).foregroundColor(.secondary)
                     NoteSearch(scope: scope, approvedOnly: false) { open($0, $1) }
                 }
@@ -1765,6 +1779,16 @@ private extension J {
 
     var revisionID: String { self["revision_id"].text }
     var revisionLabel: String { "\(self["name"].text) · revision \(self["revision"].digits)" }
+    var scheduleReason: String {
+        switch self["reason"].text {
+        case "project_team_changed": return "The saved team didn’t match the checked project team."
+        case "project_setup_required": return "The project needed setup before it could create drafts."
+        case "single_agent_recipe_pins_unavailable": return "The saved agent or its settings were no longer available."
+        case "required_check_unavailable": return "A required project test was unavailable."
+        case "configuration_or_workflow_stale": return "This recipe used earlier project or workflow settings."
+        default: return self["reason"].text
+        }
+    }
     var revisionValid: Bool {
         versioned && self["revision_id"].identifier && (self["revision"].number ?? 0) > 0
             && self["revision"].number != Int64.max && !self["configuration_hash"].text.isEmpty
@@ -1818,12 +1842,18 @@ private extension AutomationScope {
     }
 
     var profiles: [J] {
-        rows("profile_sets").filter {
-            $0.revisionValid && $0["archived"] == false && $0["config_revision_id"] == tripConfig && tripConfig.identifier
+        guard let checkedTeam else { return [] }
+        let all = rows("profile_sets")
+        let revisions = Dictionary(grouping: all, by: \.revisionID)
+        let identities = Dictionary(grouping: all, by: \.id)
+        return all.filter {
+            $0.revisionValid && $0["archived"] == false && $0["config_revision_id"] == tripConfig &&
+                revisions[$0.revisionID]?.count == 1 && identities[$0.id]?.count == 1 &&
+                $0["roles"].fields.count == checkedTeam.count && TeamPreset.choices($0["roles"]) == checkedTeam
         }
     }
 
-    var execution: J { rows("workflow_execution").first ?? .null }
+    var execution: J { state.workflowForProject(project.id) }
     var tripChecks: [J] {
         rows("trip_checks").filter {
             $0["config_revision_id"] == tripConfig && $0["id"].identifier && ($0["enabled"] == true || $0["enabled"] == 1)
@@ -1835,6 +1865,8 @@ private extension AutomationScope {
               recipe["acceptance_criteria"].list, recipe["priority"].number != nil, recipe["title"].stringValue,
               recipe["description"].stringValue, recipe["workflow_hash"].identifier, recipe["workflow_version"].identifier
         else { return false }
+        let matches = rows("task_recipes").filter { $0.id == recipe.id || $0.revisionID == recipe.revisionID }
+        guard matches.count == 1, matches.first == recipe else { return false }
         switch recipe["family"].text {
         case "trip": return recipe["profile_revision_id"].identifier && recipe["config_revision_id"].identifier
         case "single_agent":
@@ -1845,7 +1877,33 @@ private extension AutomationScope {
     }
 
     func canCreate(_ recipe: J) -> Bool {
-        supports(recipe) && (recipe["family"] == "single_agent" || (ready && recipe["config_revision_id"] == tripConfig))
+        guard supports(recipe) else { return false }
+        if recipe["family"] == "single_agent" {
+            return execution.singleAgentReady && execution.readyWriters.contains {
+                $0["profile_revision_id"] == recipe["primary_profile_revision_id"] &&
+                    $0["execution_config_revision_id"] == recipe["execution_config_revision_id"]
+            }
+        }
+        return recipe["config_revision_id"] == tripConfig && profiles.contains {
+            $0["revision_id"] == recipe["profile_revision_id"] && $0["configuration_hash"] == recipe["configuration_hash"]
+        }
+    }
+
+    func checkName(_ id: String) -> String {
+        let all = rows("trip_checks") + execution["configurations"].items.flatMap { $0["checks"].items }
+        return all.first { $0.id == id }?.checkLabel ?? id
+    }
+}
+
+private struct RecipeSetupLink: View {
+    let scope: AutomationScope
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Finish project setup to choose who can work on these tasks.", systemImage: "exclamationmark.triangle.fill")
+                .foregroundColor(.red).fixedSize(horizontal: false, vertical: true)
+            Button("Finish setup") { scope.model.openProjectSetup() }.desktopAction(.primary)
+        }
     }
 }
 
@@ -1859,8 +1917,8 @@ private struct Recipes: View {
 
     var body: some View {
         Text("Task recipes").font(.title2.bold())
-        Text("Create a draft task from one recipe version. Review and queue it separately in Tasks.")
-        if scope.project["queue_paused"].flag { Text("Automatic start is off. You can still create drafts.") }
+        Text("Save a request to use again. Each recipe creates a draft that you review before queueing.")
+            .foregroundColor(.secondary)
         if let base = editing {
             RecipeEditor(scope: scope, base: base, discard: discard) { editing = nil }
         } else { list }
@@ -1868,7 +1926,11 @@ private struct Recipes: View {
 
     private var list: some View {
         AutomationScroll {
-            Button("New recipe") { editing = .null }.desktopAction(.primary)
+            if scope.execution.canCreateTasks {
+                Button("New recipe") { editing = .null }.desktopAction(.primary)
+            } else {
+                RecipeSetupLink(scope: scope)
+            }
             if scope.rows("task_recipes").isEmpty { Text("No saved recipes for this project.") }
             ForEach(scope.rows("task_recipes"), id: \.id) { item in
                 GroupBox {
@@ -1884,8 +1946,12 @@ private struct Recipes: View {
                         }
                         if !item.supportedPreset {
                             Text("This preset is retired. Create a new supported recipe.")
-                        } else if item["family"] == "trip" && item["config_revision_id"] != scope.tripConfig {
-                            Text("Choose a current team and review the checks before saving this recipe again.")
+                        } else if !item["archived"].flag && scope.execution.canCreateTasks && !scope.canCreate(item) {
+                            Text(item["family"] == "trip"
+                                 ? "This recipe doesn’t match the checked team. Edit the recipe to use the current team, or check a different team in Project setup."
+                                 : "Edit the recipe to choose a checked agent, or review Project setup.")
+                                .foregroundColor(.red)
+                            Button("Project setup") { scope.model.openProjectSetup() }.desktopAction(.navigation)
                         }
                         controls(item)
                     }
@@ -1913,7 +1979,8 @@ private struct Recipes: View {
 
     private func recipeText(_ recipe: J) -> String {
         let criteria = recipe["acceptance_criteria"].items.map(\.text).joined(separator: "\n")
-        return "\(recipe["title"].text) · priority \(recipe["priority"].digits)\n\(recipe["description"].text)\n\(criteria)\nChecks · \(recipe["required_check_ids"].stringList)"
+        let tests = recipe["required_check_ids"].items.map { scope.checkName($0.text) }
+        return "\(recipe["title"].text) · priority \(recipe["priority"].digits)\n\(recipe["description"].text)\n\(criteria)\nRequired tests · \(tests.isEmpty ? "None" : tests.joined(separator: "\n"))"
     }
 
     private func create(_ item: J) {
@@ -1950,6 +2017,15 @@ private struct Recipes: View {
     }
 }
 
+// A setup detour keeps the original revision for concurrency checks.
+struct RecipeSetupReturn: Equatable {
+    let base: J
+    let name, title, description, criteria, priority: String
+    let single: Bool
+    let configuration, profile: String
+    let selected: [String]
+}
+
 @MainActor
 private struct RecipeEditor: View {
     let scope: AutomationScope
@@ -1966,37 +2042,97 @@ private struct RecipeEditor: View {
     @State private var configuration: String
     @State private var profile: String
     @State private var selected: [String]
+    @State private var editID = UUID()
+    @State private var initial: RecipeSetupReturn?
 
     init(scope: AutomationScope, base: J, discard: @escaping () -> Void, close: @escaping () -> Void) {
         self.scope = scope
         self.base = base
         self.discard = discard
         self.close = close
-        let single = base["family"] == "single_agent"
+        let single = base.isNull ? !scope.ready : base["family"] == "single_agent"
+        let defaultWriter = scope.execution.readyWriters.first
         _name = State(initialValue: base["name"].text)
         _title = State(initialValue: base["title"].text)
         _description = State(initialValue: base["description"].text)
         _criteria = State(initialValue: base["acceptance_criteria"].items.map(\.text).joined(separator: "\n"))
         _priority = State(initialValue: base.isNull ? "0" : base["priority"].digits)
         _single = State(initialValue: single)
-        _configuration = State(initialValue: single ? base["execution_config_revision_id"].text : scope.tripConfig.text)
-        _profile = State(initialValue: base[single ? "primary_profile_revision_id" : "profile_revision_id"].text)
-        _selected = State(initialValue: single ? base["required_check_ids"].items.map(\.text) : [])
+        let writer = base.isNull ? defaultWriter : base
+        _configuration = State(initialValue: single ? writer?["execution_config_revision_id"].text ?? "" : scope.tripConfig.text)
+        let savedProfile = base[single ? "primary_profile_revision_id" : "profile_revision_id"].text
+        _profile = State(initialValue: base.isNull && single ? defaultWriter?["profile_revision_id"].text ?? "" : savedProfile)
+        _selected = State(initialValue: base["required_check_ids"].items.map(\.text))
     }
 
-    private var configurations: [J] { scope.execution["configurations"].items.filter { $0["id"].identifier } }
+    private var draft: RecipeSetupReturn {
+        RecipeSetupReturn(base: base, name: name, title: title, description: description, criteria: criteria,
+                          priority: priority, single: single, configuration: configuration, profile: profile,
+                          selected: selected)
+    }
+
+    private var dirty: Bool { initial != nil && initial != draft }
+
+    private func restore() {
+        if initial == nil {
+            initial = draft
+            if let saved = scope.model.recipeSetupReturn[scope.project.id], saved.base == base {
+                scope.model.recipeSetupReturn[scope.project.id] = nil
+                name = saved.name
+                title = saved.title
+                description = saved.description
+                criteria = saved.criteria
+                priority = saved.priority
+                single = saved.single
+                configuration = saved.single ? saved.configuration : scope.tripConfig.text
+                profile = saved.profile
+                selected = saved.selected
+            }
+        }
+        scope.model.trackEdits(editID, name: "recipe", dirty: dirty)
+    }
+
+    private func openSetup() {
+        guard scope.current else { scope.model.showError(DesktopError.stale.localizedDescription); return }
+        guard scope.model.recipeSetupReturn[scope.project.id] == nil else {
+            scope.model.showError("Finish the other recipe first. You can resume it in Automation.")
+            return
+        }
+        let saved = draft
+        scope.model.trackEdits(editID, name: "recipe", dirty: false)
+        scope.model.openProjectSetup()
+        if scope.model.page == .projects && scope.model.projectID == scope.project.id {
+            scope.model.recipeSetupReturn[scope.project.id] = saved
+        } else {
+            scope.model.trackEdits(editID, name: "recipe", dirty: dirty)
+        }
+    }
+
+    private var workflowReady: Bool { single ? scope.execution.singleAgentReady : scope.ready }
+    private var workflow: Binding<Bool> {
+        Binding(get: { single }, set: { newSingle in
+            guard newSingle != single else { return }
+            single = newSingle
+            let writer = scope.execution.readyWriters.first
+            profile = newSingle ? writer?["profile_revision_id"].text ?? "" : ""
+            configuration = newSingle ? writer?["execution_config_revision_id"].text ?? "" : scope.tripConfig.text
+        })
+    }
+
+    private var configurations: [J] {
+        let ready = Set(scope.execution.readyWriters.map { $0["execution_config_revision_id"].text })
+        return scope.execution["configurations"].items.filter { ready.contains($0.id) && $0["id"].identifier }
+    }
     private var writers: [J] {
         scope.execution["profiles"].items.filter {
             let writer = $0["current_revision"]
-            return writer["id"].identifier && writer["purpose"] == "workspace_writer"
+            return writer["id"].identifier && writer["purpose"] == "workspace_writer" &&
+                scope.execution.readyWriters.contains {
+                    $0["execution_config_revision_id"].text == configuration && $0["profile_revision_id"] == writer["id"]
+                }
         }
     }
-    private var agentReady: Bool {
-        scope.execution["admissions"].items.contains {
-            $0["profile_revision_id"].text == profile && $0["execution_config_revision_id"].text == configuration &&
-                $0["state"] == "activated"
-        }
-    }
+    private var agentReady: Bool { writers.contains { $0["current_revision"].id == profile } }
     private var team: J { scope.profiles.first { $0.revisionID == profile } ?? .null }
     private var config: J { configurations.first { $0.id == configuration } ?? .null }
     private var checks: [J] {
@@ -2010,20 +2146,13 @@ private struct RecipeEditor: View {
         criteria.components(separatedBy: .newlines).map(\.trimmed).filter { !$0.isEmpty }
     }
     private var setupIssue: String? {
-        guard scope.editable(base, .recipe), single || configuration == scope.tripConfig.text else {
+        guard scope.editable(base, .recipe) else {
             return "This recipe or its settings changed. Copy your edits and reopen the recipe."
         }
-        guard !single && !scope.ready else { return nil }
-        switch scope.project["trip"]["readiness"].text {
-        case "setup_in_progress":
-            return "Finish saving the project team and checks. Reopen your TRIP draft and choose Prepare and queue."
-        case "recovery_required":
-            return "TRIP setup needs attention. Open Project settings and review Repository & defaults."
-        case "ready":
-            return "The saved team settings are missing. Refresh the project and reopen this recipe."
-        default:
-            return "This recipe needs a team and checks saved for this project. Set them up in a TRIP draft before saving."
-        }
+        if single && !scope.execution.singleAgentReady { return "Finish Single agent setup for this project before saving." }
+        if !single && !scope.ready { return "Finish TRIP setup for this project before saving." }
+        if !single && configuration != scope.tripConfig.text { return "The project tests changed. Review the new list before saving." }
+        return nil
     }
 
     private var fieldIssue: String? {
@@ -2038,9 +2167,6 @@ private struct RecipeEditor: View {
         if single {
             if rows.isEmpty { return "Enter at least one acceptance criterion." }
             if config.isNull { return "Choose project settings." }
-            if profile.isEmpty || !writers.contains(where: { $0["current_revision"].id == profile }) {
-                return "Choose an available agent."
-            }
             if !agentReady { return "Choose an agent checked for these project settings." }
         } else if profile.isEmpty || team.isNull {
             return "Choose a team for this recipe."
@@ -2060,36 +2186,34 @@ private struct RecipeEditor: View {
             Button("Discard edits…", action: discard)
                 .desktopAction(.secondary).keyboardShortcut(.cancelAction)
             Spacer()
+            if setupIssue == nil, let issue = fieldIssue {
+                Text(verbatim: issue).font(.callout).foregroundColor(.red).fixedSize(horizontal: false, vertical: true)
+            }
             Button("Save recipe…", action: save).desktopAction(.primary).disabled(!canSave || scope.model.pending != nil)
         }
-        .protectEdits(scope.model, name: "recipe", value: [
-            J.string(name), .string(title), .string(description), .string(criteria), .string(priority),
-            .bool(single), .string(configuration), .string(profile), .array(selected.map(J.string))
-        ])
+        .onAppear(perform: restore)
+        .onChange(of: dirty) { scope.model.trackEdits(editID, name: "recipe", dirty: $0) }
+        .onDisappear { scope.model.trackEdits(editID, name: "recipe", dirty: false) }
     }
 
     @ViewBuilder private var fields: some View {
         Text(base.isNull ? "New recipe" : "Editing \(base.revisionLabel)").font(.headline)
-        Picker("Workflow", selection: $single) {
-            Text("TRIP").tag(false)
-            Text("Single agent").tag(true)
-        }.pickerStyle(.segmented).onChange(of: single) { value in
-            profile = ""
-            configuration = value ? "" : scope.tripConfig.text
-            selected = []
+        if scope.ready && scope.execution.singleAgentReady {
+            Picker("Workflow", selection: workflow) {
+                Text("TRIP").tag(false)
+                Text("Single agent").tag(true)
+            }.pickerStyle(.segmented)
+        } else if scope.execution.canCreateTasks && !workflowReady {
+            Button(single ? "Use TRIP instead" : "Use Single agent instead") { workflow.wrappedValue = !single }
+        } else if scope.execution.canCreateTasks {
+            Text(single ? "Single agent" : "TRIP team").foregroundColor(.secondary)
         }
         if let issue = setupIssue {
-            HStack(alignment: .top) {
-                Label(issue, systemImage: "exclamationmark.triangle.fill")
-                    .foregroundColor(.red).fixedSize(horizontal: false, vertical: true)
-                if !single, scope.editable(base, .recipe), configuration == scope.tripConfig.text,
-                   scope.project["trip"]["readiness"].oneOf("not_initialized", "setup_in_progress", "needs_upgrade_review", "invalid") {
-                    DesktopHelp("Set up a TRIP recipe", """
-                    Copy your edits before leaving. Open a TRIP draft and choose Prepare and queue, or choose New task → TRIP → Add to To do.
-
-                    Review the team and checks, then choose Save this team for the project. Team checks can use quota. You can stop before queueing the task.
-                    """)
-                }
+            Label(issue, systemImage: "exclamationmark.triangle.fill")
+                .foregroundColor(.red).fixedSize(horizontal: false, vertical: true)
+            if !workflowReady { Button("Project setup", action: openSetup).desktopAction(.navigation) }
+            else if !single && scope.editable(base, .recipe) && configuration != scope.tripConfig.text {
+                Button("Review current tests") { configuration = scope.tripConfig.text }
             }
         }
         VStack(alignment: .leading) {
@@ -2105,9 +2229,6 @@ private struct RecipeEditor: View {
         if setupIssue == nil {
             if single { writerFields } else { tripFields }
             checkFields
-            if let issue = fieldIssue {
-                Text(verbatim: issue).font(.callout).foregroundColor(.red)
-            }
         }
     }
 
@@ -2119,7 +2240,7 @@ private struct RecipeEditor: View {
             ForEach(configurations, id: \.id) { item in
                 Text("Revision \(item["revision"].digits) · approved \(item["approved_at"].localTime)").tag(item.id)
             }
-        }.onChange(of: configuration) { _ in selected = [] }
+        }
         Picker("Agent", selection: $profile) {
             Text("Choose an agent").tag("")
             if !profile.isEmpty && !writers.contains(where: { $0["current_revision"].id == profile }) {
@@ -2133,52 +2254,65 @@ private struct RecipeEditor: View {
         if agentReady {
             Text("This agent has been checked for these settings.")
         } else if writers.isEmpty || configurations.isEmpty || (!profile.isEmpty && !configuration.isEmpty) {
-            Text("Prepare a Single agent task with these settings first. AgentPane asks before starting paid checks.")
+            Text("Choose a checked agent or update Single agent in Project setup.")
+            Button("Project setup", action: openSetup).desktopAction(.navigation)
         }
     }
 
     @ViewBuilder private var tripFields: some View {
-        if scope.ready {
-            let settings = scope.project["settings"]
-            let current = settings["trip_config_revision_id"] == scope.tripConfig ? TeamPreset.choices(settings["roles"]) : nil
+        if let current = scope.checkedTeam {
             let presets = library.presets
-            let noChoices = current == nil && presets?.isEmpty != false && scope.profiles.isEmpty
+            let matching = presets?.filter { $0.roles == current } ?? []
+            let saved = scope.profiles
             Menu {
-                if let current {
-                    Button("Current project team") { chooseTeam("Project team", current) }
-                }
-                if let presets, !presets.isEmpty {
+                Button("Current project team") { chooseTeam("Project team", current) }
+                if !matching.isEmpty {
                     Section("Team presets") {
-                        ForEach(presets) { preset in
+                        ForEach(matching) { preset in
                             let label = "\(preset.name) · v\(preset.revision)"
-                            Button { chooseTeam(label, preset.roles) } label: { Text(verbatim: label) }
+                            Button {
+                                guard library.presets?.contains(preset) == true else {
+                                    scope.model.showError("This preset changed. Choose the current version.")
+                                    return
+                                }
+                                chooseTeam(label, preset.roles)
+                            } label: { Text(verbatim: label) }
                         }
                     }
                 }
-                if !scope.profiles.isEmpty {
+                if !saved.isEmpty {
                     Section("Saved for recipes") {
-                        ForEach(scope.profiles, id: \.id) { item in
-                            Button { profile = item.revisionID } label: { Text(verbatim: item.revisionLabel) }
+                        ForEach(saved, id: \.id) { item in
+                            Button {
+                                guard scope.current, scope.profiles.contains(item) else {
+                                    scope.model.showError(DesktopError.stale.localizedDescription)
+                                    return
+                                }
+                                profile = item.revisionID
+                            } label: { Text(verbatim: item.revisionLabel) }
                         }
                     }
                 }
             } label: {
                 Text(verbatim: team.isNull ? "Choose a team" : team.revisionLabel)
             }
-            .disabled(noChoices || scope.model.pending != nil || configuration != scope.tripConfig.text)
+            .disabled(scope.model.pending != nil || configuration != scope.tripConfig.text)
             if presets == nil {
                 Text("Couldn’t read your saved team presets.").foregroundColor(.orange)
-            } else if noChoices {
-                Text("Save a team in Team presets before creating a TRIP recipe.")
             }
-            if !profile.isEmpty && team.isNull { Text("The previous team is unavailable. Choose a current team.") }
+            if !profile.isEmpty && team.isNull {
+                Text("The saved team no longer matches this project. Choose Current project team or recheck your team in Project setup.")
+                    .foregroundColor(.red)
+            } else {
+                Text("Only teams that match this project’s checked roles are available.")
+            }
+            Button("Project setup", action: openSetup).desktopAction(.navigation)
             if let roles = TeamPreset.choices(team["roles"]) {
                 DisclosureGroup("Team details") { noteText(teamSummary(roles)) }
             }
             Text("Recipes keep a copy of the team you choose. Editing a preset later won’t change this recipe.")
         }
         if !checks.isEmpty { Text("Choose any checks the Manager must include. You can leave them all off.") }
-        if !base.isNull { noteText("Previously required · \(base["required_check_ids"].stringList)").font(.caption) }
     }
 
     private func teamSummary(_ roles: [String: TicketRole]) -> String {
@@ -2186,7 +2320,7 @@ private struct RecipeEditor: View {
     }
 
     private func chooseTeam(_ label: String, _ roles: [String: TicketRole]) {
-        guard !single, scope.current, scope.ready, configuration == scope.tripConfig.text, scope.model.pending == nil
+        guard !single, scope.current, scope.checkedTeam == roles, configuration == scope.tripConfig.text, scope.model.pending == nil
         else { scope.model.showError(DesktopError.stale.localizedDescription); return }
         let fields = J.object(roles.mapValues(\.config))
         if let existing = scope.profiles.first(where: { $0["roles"] == fields }) {
@@ -2213,16 +2347,17 @@ private struct RecipeEditor: View {
         Text("Required checks").font(.headline)
         if checks.isEmpty { Text("No current checks available.") }
         if !missing.isEmpty {
-            noteText("Unavailable checks · \(missing.joined(separator: ", "))")
+            Text("These tests are unavailable with the new settings. Review them before removing them.")
+                .foregroundColor(.red)
+            ForEach(missing, id: \.self) { id in noteText(scope.checkName(id)) }
             Button("Remove unavailable checks") { selected = selected.filter { checks.map(\.id).contains($0) } }
         }
         ForEach(checks, id: \.id) { check in
-            let label = check["original_text"].text.trimmed.isEmpty ? check["check_key"].text : check["original_text"].text
             Toggle(isOn: Binding(get: { selected.contains(check.id) }, set: { enabled in
                 selected.removeAll { $0 == check.id }
                 if enabled { selected.append(check.id) }
             })) {
-                Text(verbatim: label + (single ? "" : " · \(check["category"].text)"))
+                Text(verbatim: check.checkLabel + (single ? "" : " · \(check["category"].text)"))
             }
         }
     }
@@ -2245,7 +2380,10 @@ private struct RecipeEditor: View {
             fields = recipe
         }
         let family = single ? "Single agent · separate workspace" : "TRIP"
-        let detail = "\(name) · \(family)\nConfiguration \(configuration)\nProfile \(profile)\nChecks · \(checkIDs.stringList)\n"
+        let tests = selected.map { scope.checkName($0) }
+        let removed = base["required_check_ids"].items.filter { !selected.contains($0.text) }.map { scope.checkName($0.text) }
+        let detail = "\(name) · \(family)\nConfiguration \(configuration)\nProfile \(profile)\nRequired tests · \(tests.isEmpty ? "None" : tests.joined(separator: "\n"))\n"
+            + (removed.isEmpty ? "" : "Removed tests · \(removed.joined(separator: "\n"))\n")
             + "\(title) · priority \(priority)\n\(description)\n\(rows.joined(separator: "\n"))\nExisting tasks and schedules keep their versions."
         scope.change(.recipe, base: base, fields: fields, outcome: "saved", title: "Save recipe", detail: detail, saved: { _ in close() })
     }
@@ -2478,8 +2616,8 @@ private struct DraftSchedules: View {
 
     var body: some View {
         Text("Draft schedules").font(.title2.bold())
-        Text("Schedules create draft tasks only. Queue each task yourself. Keep the service running. It skips missed times.")
-        if scope.project["queue_paused"].flag { Text("Automatic start is off. Enabled schedules can still create drafts.") }
+        Text("Schedules create drafts only. You decide when to queue them. The service skips missed times while it’s off.")
+            .foregroundColor(.secondary)
         if let base = editing {
             ScheduleEditor(scope: scope, base: base, selectedRecipe: selection, discard: discard) { editing = nil }
         } else { list }
@@ -2489,7 +2627,9 @@ private struct DraftSchedules: View {
         AutomationScroll {
             let recipes = scope.rows("task_recipes")
             let available = recipes.filter { scope.canCreate($0) }
-            if available.isEmpty {
+            if !scope.execution.canCreateTasks {
+                RecipeSetupLink(scope: scope)
+            } else if available.isEmpty {
                 let create = recipes.isEmpty
                 Text(create ? "A schedule needs a recipe to make draft tasks." :
                      "No recipe has current settings. Update a recipe or create one.")
@@ -2536,7 +2676,7 @@ private struct DraftSchedules: View {
 
     @ViewBuilder private func lastFire(_ fire: J) -> some View {
         noteText("Last occurrence · \(fire["outcome"].words) · \(scheduleTime(fire["scheduled_for_utc"]))")
-        if !fire["reason"].isNull { noteText(fire["reason"].text) }
+        if !fire["reason"].isNull { noteText(fire.scheduleReason) }
         if (fire["missed_count"].number ?? 0) > 0 {
             noteText("\(fire["missed_count"].digits) missed · \(fire["missed_first_utc"].localTime) to \(fire["missed_last_utc"].localTime)")
         }
@@ -2545,13 +2685,25 @@ private struct DraftSchedules: View {
     private func eligible(_ item: J) -> Bool {
         guard item.draftSchedule, item["recipe_archived"] == false, item["recipe_config_revision_id"].identifier,
               item.savedTimes != nil else { return false }
-        if item["recipe_family"] == "single_agent" { return item["recipe_preset"] == "single_agent" }
-        return item["recipe_family"] == "trip" && scope.ready && item["recipe_config_revision_id"] == scope.tripConfig
+        if item["recipe_family"] == "single_agent" {
+            return item["recipe_preset"] == "single_agent" && scope.execution.singleAgentReady && scope.execution.readyWriters.contains {
+                $0["execution_config_revision_id"] == item["recipe_config_revision_id"] &&
+                    $0["profile_revision_id"] == item["recipe_profile_revision_id"]
+            }
+        }
+        return item["recipe_family"] == "trip" && item["recipe_config_revision_id"] == scope.tripConfig &&
+            scope.profiles.contains { $0["revision_id"] == item["recipe_profile_revision_id"] }
     }
 
     @ViewBuilder private func controls(_ item: J) -> some View {
         if item.draftSchedule && !eligible(item) && item.savedTimes != nil {
-            Text("The recipe is archived, retired or missing a current configuration. Edit this schedule to choose a supported revision.")
+            if item["recipe_family"] == "trip" && item["recipe_archived"] == false {
+                Text("The scheduled recipe needs the project’s checked team. Update the recipe and choose its new version in this schedule.")
+                    .foregroundColor(.red)
+                Button("Project setup") { scope.model.openProjectSetup() }.desktopAction(.navigation)
+            } else {
+                Text("The recipe is archived, retired or missing current settings. Edit this schedule to choose a supported version.")
+            }
         }
         if item["paused"] == false && item["archived"] == false {
             Text(item.draftSchedule ? "Pausing keeps existing drafts. Current work continues." : "Pausing stops future starts. The current run will continue.")
@@ -2765,7 +2917,7 @@ private struct Occurrence: View {
             if !fire["runtime_deadline_utc"].isNull {
                 noteText("Run time limit · \(scheduleTime(fire["runtime_deadline_utc"]))")
             }
-            if !fire["reason"].isNull { noteText(fire["reason"].text) }
+            if !fire["reason"].isNull { noteText(fire.scheduleReason) }
             if !fire["attempt_id"].isNull { noteText("Recorded attempt \(fire["attempt_id"].text)") }
             if fire["task_id"].identifier {
                 if task.isNull {

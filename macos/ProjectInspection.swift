@@ -82,12 +82,13 @@ struct GuideChooser: View {
     let project: J
     @Binding var paths: String
     @ObservedObject var model: DesktopModel
+    var previewOnly = false
     @State private var showing = false
 
     var body: some View {
-        Button("Browse committed guides…") { showing = true }
+        Button(previewOnly ? "Look for tests in project guides…" : "Browse committed guides…") { showing = true }
             .sheet(isPresented: $showing) {
-                GuideBrowser(project: project, paths: $paths, model: model)
+                GuideBrowser(project: project, paths: $paths, model: model, previewOnly: previewOnly)
                     .id([project.id, project["base_revision"].text]).desktopDialog()
             }
     }
@@ -98,6 +99,7 @@ private struct GuideBrowser: View {
     let project: J
     @Binding var paths: String
     @ObservedObject var model: DesktopModel
+    let previewOnly: Bool
     @Environment(\.dismiss) private var dismiss
     @State private var files: [String] = []
     @State private var truncated = false
@@ -157,8 +159,8 @@ private struct GuideBrowser: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Choose project instructions").font(.title2.bold())
-            Text("Preview files from commit \(project["base_revision"].text.prefix(10)). Selected guides can be shared with agents. Leave out secrets.")
+            Text(previewOnly ? "Project guides" : "Choose project instructions").font(.title2.bold())
+            Text(previewOnly ? "Read project guides to find the recommended tests. No files or settings will change." : "Preview files from commit \(project["base_revision"].text.prefix(10)). Selected guides can be shared with agents. Leave out secrets.")
                 .fixedSize(horizontal: false, vertical: true)
             if !current {
                 Text("This project changed. Close this window and check the project before adding guides.")
@@ -172,7 +174,7 @@ private struct GuideBrowser: View {
             }
             Divider()
             HStack {
-                Text("\(included.count) of 32 selected")
+                if !previewOnly { Text("\(included.count) of 32 selected") }
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
@@ -189,7 +191,7 @@ private struct GuideBrowser: View {
                     .onChange(of: search) { _ in selection = nil }
                 let matches = files.filter { search.isEmpty || $0.localizedCaseInsensitiveContains(search) }
                 if matches.isEmpty {
-                    Text("No guides found. You can enter a path manually.").foregroundColor(.secondary)
+                    Text(previewOnly ? "No guides found." : "No guides found. You can enter a path manually.").foregroundColor(.secondary)
                 }
                 List(matches, id: \.self, selection: $selection) { path in
                     VStack(alignment: .leading, spacing: 2) {
@@ -201,7 +203,7 @@ private struct GuideBrowser: View {
                             .font(.caption).foregroundColor(.secondary)
                     }.tag(path)
                 }
-                if truncated { Text("Showing a limited list. Enter other paths manually.").font(.caption) }
+                if truncated { Text(previewOnly ? "Showing a limited list." : "Showing a limited list. Enter other paths manually.").font(.caption) }
             }.frame(width: 270)
             Divider()
             VStack(alignment: .leading, spacing: 8) {
@@ -213,11 +215,11 @@ private struct GuideBrowser: View {
                                 .font(.system(.callout, design: .monospaced)).textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }.id(path)
-                        if included.contains(path) {
+                        if !previewOnly && included.contains(path) {
                             Button("Remove from instructions") {
                                 paths = included.filter { $0 != path }.joined(separator: "\n")
                             }
-                        } else {
+                        } else if !previewOnly {
                             Button("Add to instructions") {
                                 guard current, selection == path, included.count < 32 else { return }
                                 paths = (included + [path]).joined(separator: "\n")

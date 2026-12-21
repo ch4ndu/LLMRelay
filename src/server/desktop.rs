@@ -152,6 +152,23 @@ fn read(app: &Application, features: &[String], path: &str) -> Result<Response, 
             workflow::task_content(store, &segment(id)?),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
+        ["projects", id, "role-preparations"] => {
+            let project_id = segment(id)?;
+            read_result(
+                std::env::current_exe()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|executable| {
+                        workflow::project_role_preparations(
+                            store,
+                            &project_id,
+                            &app.hooks,
+                            &app.paths.role_socket,
+                            &executable,
+                        )
+                    }),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            )
+        }
         ["tasks", id, "role-preparations"] => read_result(
             read_role_preparations(app, &segment(id)?),
             StatusCode::UNPROCESSABLE_ENTITY,

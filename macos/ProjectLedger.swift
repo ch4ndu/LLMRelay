@@ -39,7 +39,7 @@ struct ProjectLedgerView: View {
 
     var body: some View {
         if model.projectID.isEmpty || model.project.isNull {
-            Text("Choose a project to see its ledger.").foregroundColor(.secondary)
+            Text("Choose a project to see its lessons and notes.").foregroundColor(.secondary)
         } else if let taskID {
             LedgerContents(model: model, taskID: taskID).id([model.projectID, taskID])
         } else {
@@ -102,17 +102,22 @@ private struct LedgerContents: View {
         VStack(alignment: .leading, spacing: 14) {
             if taskID == nil {
                 HStack {
-                    Text("Project ledger").font(.largeTitle.bold())
+                    Text("Project memory").font(.title2.bold())
                     Spacer()
+                    Button("Notes you attach") { open(.automation) }
+                        .help("Create notes and choose which versions to share with an agent.")
                     Button("Open board") { open(.board) }
                 }
-                Text("Shared findings in \(model.project["display_name"].text). Recheck earlier findings before using them. Only approved instructions direct new work.")
+                Text("Agents can share lessons across tasks in \(model.project["display_name"].text). You decide which notes to attach.")
                     .foregroundColor(.secondary)
-                Picker("Ledger view", selection: $lessons) {
+                Picker("Project memory", selection: $lessons) {
                     Text("History").tag(false)
                     Text("Lessons").tag(true)
                 }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 300)
                     .disabled(!correcting.isNull)
+                Text(lessons ? "Inspect what agents learned. Choose a task to check whether it received a lesson." :
+                    "These are earlier findings. Recheck them before use. Only approved instructions direct new work.")
+                    .font(.callout).foregroundColor(.secondary)
             } else { taskContext }
             if !correcting.isNull { correctionEditor }
             if lessons {
@@ -344,8 +349,10 @@ private struct LedgerContents: View {
                         if !item["archived"].flag {
                             Button("Add correction") { correcting = item }.disabled(!correcting.isNull)
                         }
-                        Button("Use in new task") { cite(item) }
-                            .disabled(model.newTicketBlock != nil || item["citation_unavailable"].flag)
+                        if model.state.workflowForProject(project).canCreateTasks {
+                            Button("Use in new task") { cite(item) }
+                                .disabled(model.newTicketBlock != nil || item["citation_unavailable"].flag)
+                        }
                     }
                 }
                 DisclosureGroup("Source details") {
@@ -575,12 +582,17 @@ private struct LessonBrowser: View {
         } else {
             Button("Back to lessons") { browse(.list) }
         }
-        Picker("Receiving task for Explain", selection: $receiver) {
+        Picker("Was this shared with a task?", selection: Binding(get: { receiver }, set: { task in
+            receiver = task
+            if case .explain(let identity, _) = scope {
+                browse(task.isEmpty ? .source(identity, nil) : .explain(identity, task))
+            }
+        })) {
             Text("Choose a task").tag("")
             ForEach(tickets) { ticket in
-                Text(verbatim: ticket.task["title"].text + " · " + ticket.id).tag(ticket.id)
+                Text(verbatim: ticket.task["title"].text + " · " + String(ticket.id.prefix(8))).tag(ticket.id)
             }
-        }
+        }.lineLimit(1)
     }
 
     @ViewBuilder private var results: some View {
@@ -616,9 +628,9 @@ private struct LessonBrowser: View {
                 Text(verbatim: "Receipt revision · " + revision).font(.caption).textSelection(.enabled)
             }
             if case .explain(_, let task) = scope {
-                Text("Receiving task · \(taskName(task))").font(.headline)
+                Text("Shared with \(taskName(task))?").font(.headline)
                 explanation
-                Button("Open receiving Context") {
+                Button("View task context") {
                     model.openLessonTask(projectID: project, taskID: task, tab: .context)
                 }
             }
@@ -635,10 +647,10 @@ private struct LessonBrowser: View {
 
     @ViewBuilder private var explanation: some View {
         switch page["match"].text {
-        case "served": Text("A local response included this exact source.")
-        case "selected_unconfirmed": Text("Selected for this task. No confirmed response was found.")
+        case "served": Text("A reply to the agent included this lesson. We can’t tell whether the agent followed the advice.")
+        case "selected_unconfirmed": Text("The lesson was selected. We can’t confirm that the agent received it.")
         case "no_selection":
-            Text("No selection recorded for this lesson on the receiving task.")
+            Text("There’s no record that this lesson was selected for the task.")
             let facts = page["match_facts"]
             if facts["latest_attempt_id"].present {
                 VStack(alignment: .leading, spacing: 4) {
@@ -748,9 +760,9 @@ private struct LessonBrowser: View {
                     }
                     browse(.list)
                 }
-                Button("Explain") { browse(.explain(item.lessonIdentity, receiver)) }
+                Button("Check sharing") { browse(.explain(item.lessonIdentity, receiver)) }
                     .disabled(!tickets.contains { $0.id == receiver })
-                    .help("Choose a receiving task above to check its records.")
+                    .help("Choose a task above to see if a reply included this lesson.")
             }
         }.taskPanel()
     }

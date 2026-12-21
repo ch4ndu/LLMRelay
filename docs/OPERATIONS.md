@@ -13,10 +13,11 @@ changed since submission. Choose a file, switch between unified and split
 views, search, or adjust the display settings.
 
 For a result eligible for rework, select line numbers to draft comments.
-Review them under **Comments** and submit them with the rework request in
-the main window. Drafts stay in memory. Opening the window or adding a
-comment does not send feedback or change the files.
+Choose **Review feedback → Open task feedback** to review comments and
+the request together. Choose **Send feedback** to request changes. Comments
+stay in memory until you send or discard them. Quitting loses unsent comments.
 
+Choose **Accept result** when the work meets your request.
 Acceptance records your decision. An **Original folder** task already changed
 the checkout. For a **Separate workspace** task, review **Accepted changes**
 before choosing **Apply to project**. See [delivery and recovery](TASKDECK_LEDGER_DELIVERY.md#applying-a-result)
@@ -33,15 +34,16 @@ versions**, select Codex, Claude Code or AGY, enter the proposed version
 and click **Compare**. The preview lists affected projects. It never
 installs a CLI or requests a model turn.
 
-After updating, choose **Check again** beside that provider. AgentPane
+After updating, choose **Check locally** or **Check again** beside that provider. AgentPane
 checks eligible new versions on this Mac by default. If the feature you
-need is unavailable, choose **Check for compatibility updates** and check
+need is unavailable, expand **Compatibility updates**, choose **Check for compatibility updates** and check
 the provider again. AGY reports sign-in and Gemini quota separately when
 supported. For Codex Conversations, choose **Check Codex locally** and
-review **Profile setup**. Writing and conversations use different permissions.
+review **Chat setup**. Writing and conversations use different permissions.
 
-Open the affected draft in **Task settings** and choose **Prepare and queue**
-to review missing checks. A new interactive Codex Manager needs the
+Open **Project settings → History** to see earlier checks. Use **Setup** to
+recheck the affected agent or team. On an existing draft, choose **Task
+settings → Prepare and queue…** to review remaining access. A new interactive Codex Manager needs the
 0.178.0 profile and a [rechecked team](TASKDECK_MANAGER.md).
 
 Repeating login or folder trust cannot add support for a new CLI version.
@@ -55,30 +57,32 @@ See [local inspection](PROJECT_SETUP.md#providers-local-inspection) for coverage
 | What you see | What to do first |
 | --- | --- |
 | AgentPane cannot reach the service | Check the selected data folder, start the matching AgentPane service and refresh. |
-| A task in To do has not started | Open its card. Check whether it is still a draft, automatic start is off, an earlier task holds the folder or a required check is missing. |
-| An agent requests permission for an action | Choose **Review permission** when offered or open **More → Sessions → Approvals**. Check the project, task, session and command before deciding. |
-| An agent asks for folder trust or terminal input | Open its session in **Watch**, choose **Take keyboard** and review the request. Choose **Return control** when finished. |
+| The board has no New task button | Choose **Finish setup**. Verify one workflow for this project. |
+| A task in To do has not started | Open its card. Check whether it is a draft, starts are Manual, an earlier task holds the folder or a check is missing. |
+| An agent requests permission for an action | Choose **Review permission** when offered or open **More → Sessions → Needs you**. Check the project, task, session and command before deciding. |
+| An agent asks for folder trust or terminal input | Open its session in **Watch**, choose **Take keyboard** and review the request. Choose **Finish typing** when finished. |
 | A task needs a decision | Open **All projects → Needs you** and follow the action for that task. |
 | A request timed out or its result is unknown | Refresh and inspect the current result before submitting it again. |
 | Work is waiting after restart | Open the task and use **Resume after restart** or the recovery action offered. |
 | An agent appears finished but the task is still active | Read the task's reason. Terminal text alone does not confirm completion. Use an explicit stop or recovery control only when appropriate to the displayed state. |
 
-Keep AgentPane open. Approved checks for a saved task can continue while
+Keep AgentPane open. Approved project and task checks can continue while
 you use other screens. For a provider prompt, choose **Open terminal** in
 the preparation banner. **Watch activity** opens read-only output. If the
 banner offers **Open session**, check the matching project, role and folder
 there. You can also find the session under **More → Sessions**.
 Choose **Take keyboard** only for the matching live session. If AGY
 needs its role tools, enter `/mcp`, wait for them to appear and press Escape
-to close the panel. Choose **Return control** to release the keyboard. Use
+to close the panel. Choose **Finish typing** to release the keyboard. Use
 **Check AGY session status** if the session still looks stuck.
 
-Choose **Return to task** in the preparation banner for decisions. No cmux
-pairing is needed. **Stop preparing** prevents the next step and leaves the
-draft and any current session in place.
+Choose **Return to setup** or **Return to task** in the banner for decisions.
+No cmux pairing is needed. **Stop setup** or **Stop preparing** prevents
+the next step. Current sessions can continue.
 
-After restarting the app, reopen the saved task. Check any unresolved request
-before asking to continue. AgentPane rechecks eligibility and the saved results.
+After restarting the app, open **Project settings → Setup** or the saved
+task. Check any unresolved request before asking to continue. AgentPane
+rechecks eligibility and the saved results.
 The previous preparation’s consent does not carry over. Review any remaining
 paid checks and access requests. A changed folder, agent or CLI, conflicting
 results or missing evidence can require [a recovery step](PROJECT_SETUP.md#interruptions-during-preparation).
@@ -103,9 +107,9 @@ instance, launch the app executable with `--data-dir /absolute/path`. Verify
 the path before installing or starting the service.
 
 Choose **All projects** for a summary of work across projects. Select a
-project to see its board and queue. **New task** uses the selected
-project or asks you to choose one. Choose the workflow, team and work location
-for this task.
+project to see its board and queue. Choose **Finish setup** to verify
+a workflow before adding tasks. Use **Back** (⌘[) to return to the previous
+view. On a task page, choose the project name to go directly to its board.
 
 In the sidebar, open **Settings** to change the appearance. Under **App icon**,
 choose a color to update the Dock and sidebar immediately. The app remembers
@@ -113,16 +117,16 @@ your choice on this Mac. Choose **Flare** to return to the default. Finder
 and the Dock when the app is closed use Flare.
 
 Open any card for the full task, including its request, decisions, evidence,
-changes and activity. Choose **Watch** to see the task’s agents. **Return control**
+changes and activity. Choose **Watch** to see the task’s agents. **Finish typing**
 releases a terminal keyboard without sending keystrokes to the provider.
 Choose **Open task** in session details to return. See [Manager and Watch](TASKDECK_MANAGER.md)
-and [Project ledger and delivery](TASKDECK_LEDGER_DELIVERY.md).
+and [Project memory and delivery](TASKDECK_LEDGER_DELIVERY.md).
 
 Select an agent on the timeline to open its session. Elapsed times cover the latest
 observed run from start to the last update or current snapshot. They can
 include idle time. The service keeps a bounded list of sessions. Use **History**
 under **More** for earlier activity. In **More → Sessions**, choose **All sessions** to clear the
-project, task and agent filters before checking **Approvals**.
+project, task and agent filters before checking **Needs you**.
 Choose **Read recorded output** to inspect the transcript. To type in
 a live interactive terminal, choose **Open terminal in Watch**. On supported
 sessions, **Queue guidance** delivers instructions at a safe pause.
@@ -309,7 +313,7 @@ their files or reservations can remain even when final publication fails. Follow
 the recovery action offered for that state. An unknown result is not permission
 to repeat a provider launch or discard a reservation.
 
-The Approvals view keeps the original request for an unresolved action, including
+The **Needs you** tab in Sessions keeps the original request for an unresolved action, including
 across closing and reopening the view. A refused retry retains that request until
 its original outcome is resolved. If saving or reading AgentPane’s approval
 record fails, the view sends no new action. If the service confirms success but
@@ -329,7 +333,7 @@ for the corresponding project controls.
 The app uses the matching bundled CLI and private local sockets. It never opens a browser. A different service incarnation invalidates the previous connection. Refresh and reconcile any uncertain operation before retrying it.
 
 Open a card on the board to review its task, attempt and recovery options.
-Choose **More → Sessions → Approvals** for permission requests. When the
+Choose **More → Sessions → Needs you** for permission requests. When the
 destination changes or disappears, AgentPane explains the failure and
 refreshes once. Opening an item never executes its action. A
 selected recovery record that resolves stays non-actionable instead of silently
@@ -383,7 +387,7 @@ AgentPane stores human control authority separately from role credentials. Role 
 
 ## Attach from a terminal
 
-In **Watch**, choose **Return control** to release the keyboard. The
+In **Watch**, choose **Finish typing** to release the keyboard. The
 **Ctrl-]** shortcut below applies to a manual `agentpane attach` session.
 
 For optional cmux presentation, AgentPane owns one cmux workspace per task in the current service boot and one active, mode-neutral terminal for each exact live role-session binding. **Open in cmux** creates a view-only terminal. **Show in cmux** focuses an existing one. It does not acquire, release, renew, resize, or take over a keyboard lease. **Take keyboard control** requests a revision-bound acquire on the same authenticated attachment connection; **Release keyboard control** or **Ctrl-]** returns that connection to view-only without stopping the provider. Keep the terminal hosting `serve` open: cmux presentation is separate from the service and does not install a background service.
@@ -475,7 +479,7 @@ intact. Uncertain delivery is never relabeled as proven nondelivery.
 
 ## Optional legacy task import
 
-The optional legacy task import reads supported task Markdown records. It does not register a Git repository or initialize TRIP. Preview the source first, then authorize importing its unchanged content into the selected project. Original fields and historical run/bug records are preserved.
+The optional legacy import reads supported task Markdown records. Add the repository and [verify TRIP](PROJECT_SETUP.md#trip-setup) before importing a new task. Preview the source, then authorize importing its unchanged content into that project. Original fields and historical run/bug records are preserved.
 
 The command-line equivalent binds import to the preview hash and current project version:
 
@@ -931,8 +935,7 @@ have AgentPane’s [application ID and schema](SECURITY.md#database-restore-conf
 Its schema must match the version in the manifest.
 
 Restoring a backup also restores its memory settings, lessons and
-withdrawals. Later changes are absent. Check **Projects → Repository &
-defaults** and **Project ledger → Lessons** before authorizing more work.
+withdrawals. Later changes are absent. Check **Project settings → Repository** and **Project memory → Lessons** before authorizing more work.
 Revalidate knowledge sources before attaching restored notes to new tasks.
 
 ```sh
@@ -1069,8 +1072,8 @@ inventory query cannot use the unreadable-data fallback.
 ## Provider compatibility explanations
 
 **Providers → Overview** shows the service’s current support for each
-installed version. **Verification history** shows results tied to projects
-and tasks. A supported version still needs current evidence for the exact
+installed version. **Project settings → History** shows checks for that
+project and its tasks. A supported version still needs current evidence for the exact
 agent and access requested. Existing sessions retain their recorded binding.
 
 With **Check new CLI versions on this Mac** enabled, the service repeats
@@ -1149,7 +1152,7 @@ another request. No old grant can authorize a new launch or signal after restore
 **Waiting for startup** means the service has not confirmed readiness.
 Open the session in **Watch** to check for a native prompt. If the session
 accepts input, choose **Take keyboard**, inspect the folder and hooks, then
-choose **Return control** after answering. A process can be running without
+choose **Finish typing** after answering. A process can be running without
 having started the task. The notice clears on confirmed readiness or exit.
 Use **Technical details** for process, launch and capture diagnostics.
 
@@ -1174,7 +1177,7 @@ available, while process-dependent actions wait. A drain cannot report verified
 quiescence or finish shutdown solely because its lists are empty when the process
 inventory is unknown.
 
-**All projects → Needs you** lists current waits. On the task, **Review permission** opens the exact request in Approvals. **Open waiting session** takes you to the agent that needs input. An independent task hold remains visible alongside an approval. A failed or uncertain approval response requests fresh state and is never automatically resent.
+**All projects → Needs you** lists current waits. On the task, **Review permission** opens the exact request in **Sessions → Needs you**. **Open waiting session** takes you to the agent that needs input. An independent task hold remains visible alongside an approval. A failed or uncertain approval response requests fresh state and is never automatically resent.
 
 For a generic native prompt, **Dismiss notice…** in the session hides the
 currently displayed notice throughout AgentPane. This acknowledgement is shared
@@ -1406,7 +1409,7 @@ promotes readiness or releases a provider hold.
 ## Claude report permissions and policy migration
 
 Managed Claude read-only roles use the supported `default` permission mode. If a
-direct `role report` command reaches **Approvals**, inspect the exact command
+direct `role report` command reaches **Needs you**, inspect the exact command
 and choose **Allow once** or **Deny**. Always approve is unavailable. The same
 one-time fallback applies to direct ordinary `role context --index` and
 `role context --page <cursor>` commands; bare context, shell filters and wrappers
@@ -1459,7 +1462,8 @@ outside-protected-root write confinement; see [Security](SECURITY.md#claude-term
 Open the task to review the **Original folder** path and permissions. For
 TRIP, **Check team access…** can continue an interrupted sequence. Review the
 roles, installed versions, remaining paid turns, temporary files and Manager
-handoff. With automatic start off, a queued check waits for you to turn it on.
+handoff. In Manual mode, a queued original folder check waits until you select
+**Automatic** under **Start queued tasks** for the project.
 The app continues only from a matching sequence of completed checks. If an
 earlier request has an unknown outcome, check its status first.
 

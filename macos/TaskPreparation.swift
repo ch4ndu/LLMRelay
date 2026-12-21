@@ -32,6 +32,7 @@ struct PreparationScope {
     var fullAccess = false
     var grants: [String: PreparationGrant] = [:]
     var runtimeBatch: RuntimeCheckBatch?
+    var projectSetup = false
     var execution: J { state["workflow_execution"].items.first { $0["project_id"].text == project.id } ?? .null }
     var usesClaude: Bool { writer.map { $0.provider == "claude" } ?? roles.values.contains { $0.provider == "claude" } }
     var checkNotice: String { fullAccess ? "\n\n" + taskAccessNotice(usesClaude: usesClaude) : "" }
@@ -41,14 +42,12 @@ struct PreparationGrant: Equatable {
     let key: String
     let title: String
     let detail: String
-    let runtimeVersions: [String]?
     var setupVersions: [String: String] = [:]
     var setupPreview: String?
-    init(_ key: String, _ title: String, _ detail: String, runtimeVersions: [String]? = nil) {
+    init(_ key: String, _ title: String, _ detail: String) {
         self.key = key
         self.title = title
         self.detail = detail
-        self.runtimeVersions = runtimeVersions
     }
 
     var reviewDetail: String {
@@ -118,7 +117,7 @@ extension PreparationScope {
         let criteria = task.additionalTaskCriteria.map { "• " + $0.text }.joined(separator: "\n")
         let details = [
             "Full access for this task · " + task["title"].text,
-            "Starts when eligible, even if automatic start is off. Work, checks, resumes and reviewer-requested repairs can use quota without asking again.",
+            "Starts when eligible, even in Manual mode. Work, checks, resumes and reviewer-requested repairs can use credits without asking again.",
             "Separate workspace · " + access["folder"].text,
             usesClaude ? "Before stepping away, check folder trust in Claude Code. The team’s test folder can be different from this project.\nProject · " + project["repository_path"].text : "",
             authority + " Agents can run commands within their existing restrictions. The Mac and provider still control network access.",
@@ -141,8 +140,8 @@ extension PreparationScope {
         guard queue.canQueue else { return .blocked(queue.progress.message) }
         var command = task.taskCommand("make_ready")
         var effects = project["queue_paused"].flag
-            ? "Automatic start is off. The task will wait in To do."
-            : "Automatic start is on. Work can start immediately and use provider quota."
+            ? "Manual starts. The task will wait for you in To do."
+            : "Automatic starts. Work can start immediately and use credits."
         if main {
             let checkout = task["workflow"]["checkout_scope"]
             guard checkout["task_id"] == task["id"], checkout["project_id"] == project["id"],
@@ -159,8 +158,8 @@ extension PreparationScope {
             effects += "\n\nWork starts in a separate copy of the saved commit. Local edits stay in the original folder."
         }
         if let notice = roles["manager"]?.managerWatchNotice { effects += "\n\n" + notice }
-        let grant = PreparationGrant("queue", "Add to To do", task["title"].text + "\n\n" + effects)
-        return .send(PreparationCommand("queue", "Adding to To do", command, grant: grant) { response in
+        let grant = PreparationGrant("queue", "Add to queue", task["title"].text + "\n\n" + effects)
+        return .send(PreparationCommand("queue", "Adding to queue", command, grant: grant) { response in
             let result = response["result"]
             return result["entity_id"] == task["id"] && result["state"] == "ready" &&
                 result["detail"]["checkout_authorization"]["scope_hash"] == command["checkout_authorization"]["scope_hash"]
@@ -170,18 +169,14 @@ extension PreparationScope {
 
 @MainActor
 final class TaskPreparation: ObservableObject {
-    struct WriterDraft {
-        let form: DesktopForm
-        let complete: (String, String) -> Void
-    }
-
     let projectID: String
     let taskID: String
     let title: String
+    let projectSetup: Bool
+    var singleAgent: Bool { writer != nil }
+    var projectRoles: [String: TicketRole] { roles }
     private let identity: DesktopIdentity
     private let folder: [String]
-    private let draft: WriterDraft?
-    var draftFormID: UUID? { draft?.form.id }
     private let roles: [String: TicketRole]
     private let writer: TicketRole?
     private let configurationID: String
@@ -194,9 +189,6 @@ final class TaskPreparation: ObservableObject {
     private var replies: [String: J] = [:]
     private var grants: [String: PreparationGrant] = [:]
     private var runtimeBatch: RuntimeCheckBatch?
-    private var approvedRuntimeVersions: [String]?
-    var offersAccessChecks = false
-    @Published var automaticallyCheckAccess = false
     private var planning: Task<Void, Never>?
     private var reviewedFolder = false
     private var inspectedTeam = false
@@ -209,47 +201,62 @@ final class TaskPreparation: ObservableObject {
     @Published private(set) var blocked = false
     @Published var checkText = ""
     @Published private(set) var choosingChecks = false
+    @Published private(set) var suggestedChecks: [String] = []
+    @Published private(set) var checkingAccess = false
     private var checks: [String]?
+    var selectedChecks: Bool { checks != nil }
+
+    var reusedRoles: Set<String> {
+        guard !checkingAccess,
+              let receipt = replies.first(where: { $0.key.hasPrefix("team-authorize-") }) else { return [] }
+        let detail = receipt.value["result"]["detail"]
+        let retained = Set(setupRoles).subtracting(detail["affected_proof_roles"].items.map(\.text))
+        return detail["reused_exact_proofs"].number == Int64(retained.count) ? retained : []
+    }
 
     var commands: [String] {
         checkText.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
     }
 
     func useChecks(_ model: DesktopModel) {
-        guard choosingChecks, teamCheckIssue(commands) == nil, selected(model), current(model) else { return }
+        guard choosingChecks, selected(model), current(model),
+              (singleAgent && commands.isEmpty) || teamCheckIssue(commands) == nil else { return }
         checks = commands
         choosingChecks = false
+        status = "Checking your selection…"
         advance(model)
     }
 
-    init(identity: DesktopIdentity, project: J, task: J, draft: WriterDraft? = nil,
-         writer: TicketRole?, configuration: String, profile: String, main: Bool, fullAccess: Bool = false) {
+    init(identity: DesktopIdentity, project: J, task: J,
+         writer: TicketRole?, configuration: String, profile: String, main: Bool, fullAccess: Bool = false,
+         setupRoles: [String: TicketRole]? = nil) {
         self.identity = identity
+        self.projectSetup = setupRoles != nil
         self.folder = TicketFolderReview.binding(project, identity)
         self.projectID = project.id
-        self.taskID = draft?.form.scope.taskID ?? task.id
+        self.taskID = task.id
         self.version = task["version"]
-        self.draft = draft
         self.writer = writer
         self.configurationID = configuration
         self.profileID = profile
         self.main = main
         self.fullAccess = fullAccess
-        self.roles = writer == nil ? PreparationScope.team(task, in: project) : [:]
-        if draft == nil && writer == nil && main && task["lifecycle"].oneOf("ready", "in_progress") {
+        self.roles = setupRoles ?? (writer == nil ? PreparationScope.team(task, in: project) : [:])
+        if writer == nil && main && task["lifecycle"].oneOf("ready", "in_progress") {
             self.checkout = task["workflow"]["checkout_scope"]
         }
-        self.title = draft == nil ? task["title"].text : "Single agent"
+        self.title = setupRoles != nil ? "Project setup · " + project["display_name"].text :
+            task["title"].text
+        if projectSetup { status = "Checking your project and installed tools…" }
     }
 
     func owns(_ form: DesktopForm) -> Bool {
-        if let draft { return draft.form.id == form.id }
         return !taskID.isEmpty && form.scope.taskID == taskID && form.scope.projectID == projectID
     }
 
     func selected(_ model: DesktopModel) -> Bool {
+        if projectSetup { return model.projectID == projectID && model.page == .projects && model.addProjectRequest == nil }
         guard model.projectID == projectID, model.taskID == taskID else { return false }
-        if let draft { return model.page == .tickets && model.editingTicketID == draft.form.id }
         return !model.ticketHasEdits && (model.page == .inbox || model.page == .tickets)
     }
 
@@ -258,12 +265,7 @@ final class TaskPreparation: ObservableObject {
         guard model.identity == identity, !model.readOnly, project.id == projectID, !project["archived"].flag,
               model.state["incarnation"].text == identity.incarnation,
               TicketFolderReview.binding(project, model.identity) == folder else { return false }
-        // The form completion writes back to a specific open editor. Saved tasks,
-        // in contrast, are bound to service rows and can outlive the selection.
-        if let draft {
-            return selected(model) && model.task["version"] == version && !model.draftDetached &&
-                model.formStatus(draft.form) == .saved && model.forms(.ticket).contains(draft.form)
-        }
+        if projectSetup { return taskID.isEmpty && !main && !fullAccess }
         let task = model.state.row("tasks", taskID)
         guard !taskID.isEmpty, task.id == taskID, task["project_id"].text == projectID, !task["archived"].flag else {
             return false
@@ -332,17 +334,19 @@ final class TaskPreparation: ObservableObject {
                                                                "authorize_setup_probes", "adopt_installation",
                                                                "authorize_runtime_admission", "publish_runtime_proof")
         case "prepare_profile_admission": return writer != nil
-        case "save_execution_configuration", "save_agent_profile", "probe_profile_admission", "activate_profile_admission":
+        case "save_execution_configuration", "save_agent_profile":
+            return projectSetup && writer != nil && step.grant != nil
+        case "probe_profile_admission", "activate_profile_admission":
             return writer != nil && step.grant != nil
         case "trip_setup_dispatch", "runtime_probe_launch", "runtime_probe_resume", "role_resume":
             return writer == nil && step.grant != nil
         case "authorize_task_access":
-            return fullAccess && !main && draft == nil && step.id == "queue" &&
+            return !projectSetup && fullAccess && !main && step.id == "queue" &&
                 step.grant?.key == "task-access" && grants["task-access"] == nil &&
                 command["task_id"].text == taskID && command["expected_version"] == version && command["scope_hash"].present
         case "activate_task_profile", "make_ready":
             if fullAccess && command["kind"] == "make_ready" { return false }
-            return draft == nil && step.grant != nil && command["task_id"].text == taskID && command["expected_version"] == version
+            return !projectSetup && step.grant != nil && command["task_id"].text == taskID && command["expected_version"] == version
         case "control":
             return writer != nil && step.grant != nil && command["action"].oneOf("run_next", "continue") &&
                 command["task_id"].present && command["task_id"].text != taskID
@@ -355,12 +359,6 @@ final class TaskPreparation: ObservableObject {
         if let grant = step.grant { grants[grant.key] = grant }
         if let batch = step.runtimeBatch { runtimeBatch = batch }
         replies[step.id] = response
-        if step.body["action"] == "adopt_installation", offersAccessChecks && automaticallyCheckAccess {
-            approvedRuntimeVersions = step.grant?.runtimeVersions
-            inspectedTeam = false
-        }
-        offersAccessChecks = false
-        automaticallyCheckAccess = false
         if step.id == "queue", main, writer == nil {
             checkout = response["result"]["detail"]["checkout_authorization"]
             guard checkout.has("scope_hash"), checkout["scope_hash"] == step.body["checkout_authorization"]["scope_hash"] else {
@@ -393,18 +391,15 @@ final class TaskPreparation: ObservableObject {
         planning = nil
     }
 
-    // A team-save opt-in can cover a single matching batch. Each actual
-    // launch still needs that batch's exact admission and scope hash.
-    private func prepareConsent(_ command: PreparationCommand) {
-        automaticallyCheckAccess = false
-        guard let grant = command.grant, !main, writer == nil, draft == nil else { return }
-        offersAccessChecks = command.body["action"] == "adopt_installation" && grant.runtimeVersions != nil
-        guard let versions = approvedRuntimeVersions else { return }
-        approvedRuntimeVersions = nil
-        guard command.body["kind"] == "trip", command.body["action"] == "authorize_runtime_admission",
-              grant.runtimeVersions == versions, versions.count == RunRole.tripOrder.count,
-              grant.key.hasPrefix("runtime:"), grants[grant.key] == nil else { return }
-        grants[grant.key] = grant
+    // Preserve accepted steps and their receipts. Rebuild transient choices
+    // against a verified snapshot, even when its revision hasn't advanced.
+    func pauseForRefresh() {
+        planning?.cancel()
+        permission = nil
+        waitingSession = nil
+        waitingRevision = .null
+        reviewedFolder = false
+        inspectedTeam = false
     }
 
     func advance(_ model: DesktopModel) {
@@ -429,15 +424,18 @@ final class TaskPreparation: ObservableObject {
         let revision = model.state["revision"]
         guard revision != waitingRevision || (needsReview && selected(model)) else { return }
         let scope = PreparationScope(state: model.state, project: model.state.row("projects", projectID),
-                                     task: draft == nil ? model.state.row("tasks", taskID) : .null,
+                                     task: !projectSetup ? model.state.row("tasks", taskID) : .null,
                                      roles: roles, writer: writer, configurationID: configurationID,
                                      profileID: profileID, main: main, replies: replies, checks: checks, fullAccess: fullAccess,
-                                     grants: grants, runtimeBatch: runtimeBatch)
+                                     grants: grants, runtimeBatch: runtimeBatch, projectSetup: projectSetup)
         planning = Task { [weak self, weak model] in
             guard let self, let model else { return }
+            var readCancelled = false
             defer {
                 self.planning = nil
-                if !Task.isCancelled && model.state["revision"] != revision { self.advance(model) }
+                if readCancelled || Task.isCancelled || model.state["revision"] != revision {
+                    self.advance(model)
+                }
             }
             do {
                 let step = try await self.next(scope, model: model)
@@ -449,21 +447,20 @@ final class TaskPreparation: ObservableObject {
                 self.needsReview = false
                 switch step {
                 case .ready:
-                    if self.checkingFolder { model.preparation = nil }
+                    if self.projectSetup {
+                        let key = ProjectSetupDraft.key(project: scope.project, identity: self.identity)
+                        UserDefaults.standard.removeObject(forKey: key)
+                        model.preparation = nil
+                    } else if self.checkingFolder { model.preparation = nil }
                     else { self.block("Couldn’t verify this task. Check the agent settings.") }
-                case .writer(let configuration, let profile):
-                    guard let draft = self.draft, !configuration.isEmpty, !profile.isEmpty else {
-                        self.block("Check the selected agent before continuing.")
-                        return
-                    }
-                    model.preparation = nil
-                    draft.complete(configuration, profile)
+                case .writer: self.block("Refresh the project and check your agent selection.")
                 case .send(let command):
                     self.status = command.title
-                    self.prepareConsent(command)
-                    if !self.selected(model), let grant = command.grant, !self.approved(grant) {
-                        self.status = command.id == "queue"
-                            ? "Checks passed. Return to the task to review it before adding it to To do."
+                    let requiresApproval = command.grant.map { !self.approved($0) } ?? false
+                    let differentProject = self.projectSetup && (self.projectID != model.projectID || model.addProjectRequest != nil)
+                    if !self.selected(model), requiresApproval || differentProject {
+                        self.status = self.projectSetup ? "Return to setup to review the next step." : command.id == "queue"
+                            ? "Checks passed. Return to the task before adding it to the queue."
                             : "Return to the task to review the next step."
                         self.needsReview = true
                         self.waitingRevision = revision
@@ -471,8 +468,10 @@ final class TaskPreparation: ObservableObject {
                     }
                     model.submitPreparation(command, for: self)
                 case .chooseChecks(let suggestions):
-                    self.checkText = suggestions.joined(separator: "\n")
-                    self.status = "How should AgentPane check this project?"
+                    self.waitingRevision = .null
+                    self.suggestedChecks = suggestions
+                    self.checkText = ""
+                    self.status = "Return to setup to choose project tests."
                     self.choosingChecks = true
                 case .reviewPermission(let item):
                     self.permission = item
@@ -493,12 +492,16 @@ final class TaskPreparation: ObservableObject {
                 case .blocked(let text): self.block(text)
                 }
             } catch is CancellationError {
-                // A navigation change cancels selection-bound reads. The next
-                // refresh can plan again. Submitted requests never retry here.
-                return
+                // Navigation can invalidate a read without cancelling this task
+                // or changing the service revision. Replan after releasing the
+                // in-flight read. advance still guards every pending request.
+                readCancelled = true
             } catch {
                 if !Task.isCancelled && model.preparation === self && model.state["revision"] == revision {
-                    self.block(error.localizedDescription)
+                    // Planning only reads. A failed delivery is handled by
+                    // the request journal and never retried from this path.
+                    if case DesktopError.unavailable = error { model.pollInterrupted() }
+                    else { self.block(error.localizedDescription) }
                 }
             }
         }
@@ -508,13 +511,6 @@ final class TaskPreparation: ObservableObject {
         let profiles = RunRole.tripOrder.compactMap { roles[$0]?.config }
         let preview = try await RuntimeInspection.inspect(profiles, model: model)
         let local = RuntimeInspection(preview: preview, fullAccess: fullAccess)
-        if approvedRuntimeVersions != nil {
-            let setupID = model.state.row("projects", projectID)["trip"]["setup_operation_id"].text
-            if !preview["preview_hash"].present ||
-                grants["team-checks-" + setupID]?.setupPreview != preview["preview_hash"].text {
-                approvedRuntimeVersions = nil
-            }
-        }
         for (role, profile) in zip(RunRole.tripOrder, profiles) {
             let installation = local.installation(profile)
             if let issue = local.issue(profile) {
@@ -539,7 +535,7 @@ final class TaskPreparation: ObservableObject {
         let firstInspection = !reviewedFolder
         if writer == nil && !checkingFolder {
             guard roles.count == RunRole.tripOrder.count, roles.values.allSatisfy(\.complete) else {
-                return .blocked("Choose a complete team preset for this task.")
+                return .blocked("Choose a complete TRIP team in Project setup.")
             }
             if fullAccess && firstInspection, let issue = try await teamAccessIssue(model) { return .blocked(issue) }
         }
@@ -552,24 +548,33 @@ final class TaskPreparation: ObservableObject {
         }
         if checkingFolder { return try await nextCheckoutPreparation(scope, model: model) }
         if writer != nil {
+            if projectSetup && (scope.checks != nil || !(scope.execution["configurations"].items.first?["checks"].items ?? []).isEmpty) {
+                checkingAccess = true
+            }
             let step = try await nextWriterPreparation(scope, model: model)
-            guard case .writer(let config, let profile) = step, draft == nil else { return step }
+            guard case .writer(let config, let profile) = step else { return step }
+            if projectSetup {
+                guard scope.execution.readyWriters.contains(where: {
+                    $0["execution_config_revision_id"].text == config && $0["profile_revision_id"].text == profile
+                }) else { return .blocked("The project hasn’t confirmed this agent yet. Refresh and check the agent again.") }
+                return .ready
+            }
             guard config == configurationID, profile == profileID else {
                 return .blocked("Your agent selection changed. Choose the agent again.")
             }
         } else {
             let team = try await nextTeamPreparation(scope, model: model)
             guard case .ready = team else { return team }
+            if projectSetup { checkingAccess = true }
             // An already active team can skip setup entirely. Inspect local CLI
             // eligibility once before asking for task-specific runtime evidence.
             if !inspectedTeam, let issue = try await teamAccessIssue(model) { return .blocked(issue) }
             let runtime = try await nextRuntimePreparation(scope, model: model)
-            // Preparing the admission can span refreshes. Compare the selected
-            // files again before using the team's one-time paid consent.
-            if approvedRuntimeVersions != nil, case .send(let command) = runtime,
-               command.body["action"] == "authorize_runtime_admission",
-               let issue = try await teamAccessIssue(model) { return .blocked(issue) }
             guard case .ready = runtime else { return runtime }
+            if projectSetup {
+                guard scope.execution.tripReady else { return .blocked("Access changed. Refresh and recheck this team.") }
+                return .ready
+            }
             // Recheck after paid setup if this took more than one turn.
             if fullAccess && !firstInspection, let issue = try await teamAccessIssue(model) { return .blocked(issue) }
         }
@@ -601,16 +606,16 @@ extension DesktopModel {
             storageAvailable && !projectID.isEmpty && project.id == projectID && !project["archived"].flag
     }
 
-    func prepareWriter(form: DesktopForm, writer: TicketRole, configurationID: String, profileID: String,
-                       main: Bool, completion: @escaping (String, String) -> Void) {
-        guard canStartPreparation, page == .tickets, editingTicketID == form.id, let identity, writer.complete,
-              form.scope.kind == .ticket, form.scope.taskID == taskID, resumeForm(form) != nil else {
-            showError("Check the saved draft and agent before continuing.")
+    func beginProjectSetup(roles: [String: TicketRole], writer: TicketRole?, profile: String = "") {
+        guard canStartPreparation, let identity, page == .projects,
+              writer?.complete ?? setupRoles.allSatisfy({ roles[$0]?.complete == true }) else {
+            showError("Finish any pending request and review the agent choices before continuing.")
             return
         }
-        preparation = TaskPreparation(identity: identity, project: project, task: task,
-                                      draft: .init(form: form, complete: completion), writer: writer,
-                                      configuration: configurationID, profile: profileID, main: main)
+        let execution = state.workflowForProject(projectID)
+        let configuration = writer == nil ? "" : execution["configurations"].items.first?.id ?? ""
+        preparation = TaskPreparation(identity: identity, project: project, task: .null, writer: writer,
+                                      configuration: configuration, profile: profile, main: false, setupRoles: roles)
         preparation?.advance(self)
     }
 
@@ -718,27 +723,20 @@ struct TaskPreparationBanner: View {
             }
             VStack(alignment: .leading, spacing: 4) {
                 Text(verbatim: run.title).font(.headline).lineLimit(1)
-                Text(verbatim: run.status).fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: run.status).foregroundColor(run.blocked ? .red : .primary)
+                    .fixedSize(horizontal: false, vertical: true)
                 if let prompt {
                     Text(verbatim: prompt).foregroundColor(.orange).font(.callout)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if run.choosingChecks && run.selected(model) {
-                    Text(run.fullAccess
-                         ? "Enter one trusted command per line. You’ll review them together before authorizing this task."
-                         : "Enter one test command per line. Keep only commands you trust. You’ll approve each check before it runs.")
-                        .font(.callout).foregroundColor(.secondary)
-                    TextEditor(text: $run.checkText).font(.body.monospaced()).frame(height: 64)
-                        .accessibilityLabel("Project test commands")
-                    if let issue = teamCheckIssue(run.commands) {
-                        Text(verbatim: issue).foregroundColor(.orange)
-                    }
-                    Button("Use these checks") { run.useChecks(model) }
-                        .disabled(teamCheckIssue(run.commands) != nil || !run.current(model) || model.busy)
-                }
             }
             Spacer()
-            if !run.selected(model), !run.taskID.isEmpty {
+            if !run.selected(model), run.projectSetup {
+                Button("Return to setup") {
+                    model.openOverview(.projects, revision: model.state["revision"].text, project: run.projectID)
+                    if run.selected(model) { run.advance(model) }
+                }
+            } else if !run.selected(model), !run.taskID.isEmpty {
                 Button("Return to task") {
                     model.openOverview(.inbox, revision: model.state["revision"].text,
                                        project: run.projectID, task: run.taskID)
@@ -759,9 +757,9 @@ struct TaskPreparationBanner: View {
                     open(active, revision: revision, watch: watch)
                 }
             }
-            Button(run.blocked ? "Dismiss" : "Stop preparing") { model.stopPreparation() }
-                .help("Keep the draft and stop the next check. Sessions already running will continue.")
-        }.padding(12).disabled(model.busy || model.confirmation != nil)
+            Button(run.blocked ? "Dismiss" : run.projectSetup ? "Stop setup" : "Stop preparing") { model.stopPreparation() }
+                .help("Stop the next check. Sessions already running will continue.")
+        }.padding(12).disabled(model.busy || model.confirmation != nil || model.readOnly)
     }
 }
 

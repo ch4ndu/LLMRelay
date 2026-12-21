@@ -1304,6 +1304,7 @@ fn materialize(
     let roles_value: Value = serde_json::from_str(&roles)?;
     validate_roles(&roles_value)?;
     let criteria: Vec<String> = serde_json::from_str(&criteria)?;
+    crate::workflow::project_setup::require_trip_roles(tx, project_id, &roles_value)?;
     let task_id = crate::workflow::insert_task_rows(
         tx,
         project_id,
@@ -1366,6 +1367,16 @@ fn single_agent_selection(
     Ok(selection)
 }
 
+fn single_agent_draft_selection(
+    connection: &Connection,
+    project_id: &str,
+    revision_id: &str,
+) -> Result<crate::domain::TaskWorkflowSelectionInput> {
+    let selection = single_agent_selection(connection, project_id, revision_id)?;
+    crate::workflow::project_setup::require_selection(connection, project_id, Some(&selection))?;
+    Ok(selection)
+}
+
 fn materialize_single_agent(
     tx: &Transaction<'_>,
     project_id: &str,
@@ -1374,7 +1385,7 @@ fn materialize_single_agent(
     now: &str,
 ) -> Result<String> {
     visible_project(tx, project_id)?;
-    let selection = single_agent_selection(tx, project_id, revision_id)?;
+    let selection = single_agent_draft_selection(tx, project_id, revision_id)?;
     let (title, description, criteria, priority): (String,String,String,i64) = tx.query_row("SELECT title,description,acceptance_criteria_json,priority FROM task_recipe_revisions WHERE id=?1",[revision_id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
     let task = crate::workflow::insert_task_rows(
         tx,
@@ -1477,7 +1488,7 @@ fn fire_ineligible(
         return expected_ineligibility(error, "project_unavailable");
     }
     if recipe_family(connection, revision_id)? == "single_agent" {
-        return match single_agent_selection(connection, project_id, revision_id) {
+        return match single_agent_draft_selection(connection, project_id, revision_id) {
             Ok(_) => Ok(None),
             Err(error) => expected_ineligibility(error, "single_agent_recipe_pins_unavailable"),
         };
@@ -1522,6 +1533,12 @@ fn fire_ineligible(
     let roles: Value = serde_json::from_str(&roles)?;
     if validate_roles(&roles).is_err() {
         return Ok(Some("profile_invalid"));
+    }
+    if !crate::trip::project_team_ready(connection, project_id)? {
+        return Ok(Some("project_setup_required"));
+    }
+    if !crate::workflow::project_setup::matches_team(connection, project_id, &roles)? {
+        return Ok(Some("project_team_changed"));
     }
     Ok(None)
 }
@@ -1764,6 +1781,7 @@ pub(crate) fn projection(connection: &Connection) -> Result<(Vec<Value>, Vec<Val
             'runtime_deadline_utc',f.runtime_deadline_utc)) FROM
             (SELECT * FROM recipe_schedule_fires WHERE schedule_id=s.id ORDER BY scheduled_for_utc DESC LIMIT 100) f)),
           'recipe_config_revision_id',COALESCE(rr.execution_config_revision_id,rr.config_revision_id),
+          'recipe_profile_revision_id',COALESCE(rr.primary_profile_revision_id,rr.profile_revision_id),
           'recipe_family',rr.family,'recipe_preset',rr.preset,
           'recipe_archived',json(CASE WHEN r.archived_at IS NULL THEN 'false' ELSE 'true' END),
           'cadence',s.cadence,
