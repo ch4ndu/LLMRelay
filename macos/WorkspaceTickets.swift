@@ -184,18 +184,18 @@ struct WorkspaceTicket: Identifiable {
             }
         }
         if lifecycle == "cancelled" { return (.done, "Cancelled") }
-        if lifecycle == "done" { return (.done, stage == "probe_evidence_recorded" ? "Probe finished" : "Done") }
+        if lifecycle == "done" { return (.done, stage == "probe_evidence_recorded" ? "Agent test complete" : "Done") }
         if task["permission_waiting"].flag { return (.attention, "Review request") }
         if active.contains(where: { !$0["native_turn"]["failure"].isNull }) { return (.attention, "Agent turn stopped") }
         if active.contains(where: { !$0["native_prompt"].isNull && !$0["native_prompt"]["dismissed"].flag }) {
-            return (.attention, "Check agent terminal")
+            return (.attention, "Check the agent’s terminal")
         }
         if task["task_access"]["state"] == "blocked" { return (.attention, "Full access blocked") }
         if let step = task.automaticTaskStep { return (.running, step) }
         switch attention {
         case "paused": return (.attention, "Paused")
         case "pause_requested": return (.running, "Pausing")
-        case "queued_capacity": return (.queued, "Waiting for capacity")
+        case "queued_capacity": return (.queued, "Waiting for a free slot")
         case "run_next_requested": return (.queued, "Preparing")
         case "needs_input": return (.attention, "Needs your input")
         case "needs_human_review": return (.attention, "Your review")
@@ -212,21 +212,21 @@ struct WorkspaceTicket: Identifiable {
         }
         if lifecycle == "ready" {
             if task["task_access"]["state"] == "active" { return (.queued, "Queued · Full access") }
-            return (.queued, project["queue_paused"].flag ? "Queued · Manual starts" : "Queued")
+            return (.queued, project["queue_paused"].flag ? "Queued · Manual mode" : "Queued")
         }
         if task["progress"]["reason_code"] == "workflow.checks_held" { return (.running, "Checks on hold") }
         switch stage.isEmpty ? phase : stage {
         case "awaiting_plan_approval": return (.attention, "Approve plan")
         case "awaiting_implementation_authorization": return (.attention, "Allow file changes")
-        case "awaiting_human" where !run["probe_admission_id"].isNull: return (.running, "Recording probe")
+        case "awaiting_human" where !run["probe_admission_id"].isNull: return (.running, "Saving test result")
         case "awaiting_human", "awaiting_human_review": return (.attention, "Your review")
         case "needs_action", "review_blocked", "blocked": return (.attention, desktopWords(stage.isEmpty ? phase : stage).capitalized)
         case "awaiting_review": return (.running, "Waiting for independent review")
         case "implementation":
-            if active.contains(where: { $0["role"] == "implementer" }) { return (.running, "Implementing") }
-            return (.running, task["active_attempt"]["candidate_hash"].isNull ? "Between steps" : "Waiting for code review")
+            if active.contains(where: { $0["role"] == "implementer" }) { return (.running, "Making changes") }
+            return (.running, task["active_attempt"]["candidate_hash"].isNull ? "Preparing the next step" : "Waiting for code review")
         case "checks": return (.running, "Running checks")
-        case "final_review": return (.running, "Final verification")
+        case "final_review": return (.running, "Checking the result")
         case "manager_handoff": return (.running, "Preparing result")
         default:
             let code = [stage, phase, lifecycle].first { !$0.isEmpty } ?? "unknown"
@@ -239,7 +239,7 @@ extension J {
     var automaticTaskStep: String? {
         guard self["task_access"]["state"] == "active" else { return nil }
         switch self["progress"]["reason_code"].text {
-        case "workflow.task_plan_approval": return "Approving reviewed plan"
+        case "workflow.task_plan_approval": return "Automatically approving the reviewed plan"
         case "workflow.task_implementation_authorization": return "Authorizing file changes"
         default: return nil
         }
@@ -248,14 +248,14 @@ extension J {
 
 struct ProjectBadge: View {
     let project: J
-    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.studio) private var studio
 
     var body: some View {
-        let colors: [Color] = [.blue, .purple, .teal, .indigo, .pink, .orange]
+        let colors = [studio.colors.accent, studio.colors.good, studio.colors.warning]
         let index = project.id.utf8.reduce(0) { ($0 + Int($1)) % colors.count }
         return Image(systemName: "folder.fill")
-            .font(.system(size: 11, weight: .semibold)).foregroundColor(contrast == .increased ? .primary : colors[index])
-            .frame(width: 18, height: 18).background(colors[index].opacity(0.12), in: Circle())
+            .font(.system(size: 11, weight: .semibold)).foregroundColor(studio.increased ? studio.colors.text : colors[index])
+            .frame(width: 18, height: 18).background(colors[index].opacity(0.12), in: RoundedRectangle(cornerRadius: 5))
             .accessibilityHidden(true)
     }
 }

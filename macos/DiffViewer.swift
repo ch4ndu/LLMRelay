@@ -156,6 +156,7 @@ private struct DiffAnchor: Identifiable {
 }
 
 private struct DiffNote: View {
+    @Environment(\.studio) private var studio
     let path: String
     let anchor: DiffAnchor
     let usedBytes: Int
@@ -174,8 +175,8 @@ private struct DiffNote: View {
         let body = note.trimmingCharacters(in: .whitespacesAndNewlines)
         let draft = ReviewNote(path: path, side: anchor.side, start: first, end: last, text: body)
         let total = usedBytes + (usedBytes > 0 ? 2 : 0) + draft.formatted.utf8.count
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Draft line comment").font(.headline)
+        VStack(alignment: .leading, spacing: studio.gap) {
+            Label("Comment on selected lines", systemImage: "text.bubble").font(.title2.bold())
             ScrollView {
                 Text(verbatim: path).font(.callout.monospaced()).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
@@ -186,25 +187,26 @@ private struct DiffNote: View {
                 Text("through")
                 TextField(String(first), text: $through).frame(width: 70).accessibilityLabel("Last line")
             }
-            if !valid { Text("Choose lines in order from 1 to \(anchor.count).").foregroundColor(.orange) }
+            if !valid { Text("Choose lines in order from 1 to \(anchor.count).").foregroundColor(studio.colors.warning) }
             TextEditor(text: $note).frame(height: 90).accessibilityLabel("Draft line comment")
-            Text("This goes to the agent only when you send feedback.").font(.callout).foregroundColor(.secondary)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(studio.border).allowsHitTesting(false))
+            Text("The agent sees this comment only when you send feedback.").font(.callout).foregroundColor(studio.muted)
             ReviewBudget(bytes: total)
             if unavailable {
                 Text("Couldn’t add this comment. Copy your text and check that the file is still open for review.")
-                    .foregroundColor(.orange)
+                    .foregroundColor(studio.colors.warning)
             }
             HStack {
                 Spacer()
                 Button("Cancel") {
                     if note.isEmpty { dismiss() } else { confirmDiscard = true }
-                }.keyboardShortcut(.cancelAction)
-                Button("Add draft comment") {
+                }.desktopAction(.secondary).keyboardShortcut(.cancelAction)
+                Button("Save draft comment") {
                     if submit(draft) { dismiss() }
                     else { unavailable = true }
                 }.desktopAction(.primary).disabled(!valid || body.isEmpty || total > ReviewNote.limit)
             }
-        }.padding(20).frame(width: 420)
+        }.padding(studio.inset).frame(width: 420)
             .interactiveDismissDisabled(!note.isEmpty)
             .alert("Discard this comment?", isPresented: $confirmDiscard) {
                 Button("Keep editing", role: .cancel) {}
@@ -214,6 +216,7 @@ private struct DiffNote: View {
 }
 
 struct DiffViewer: View {
+    @Environment(\.studio) private var studio
     let path: String
     let before: String
     let after: String
@@ -237,8 +240,8 @@ struct DiffViewer: View {
     @State private var tooLarge = false
     @State private var selection: DiffSelection?
 
-    private var removal: Color { accessibleColors ? .orange : .red }
-    private var addition: Color { accessibleColors ? .blue : .green }
+    private var removal: Color { accessibleColors ? studio.colors.warning : studio.colors.bad }
+    private var addition: Color { accessibleColors ? .blue : studio.colors.good }
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -246,8 +249,8 @@ struct DiffViewer: View {
                 controls(proxy)
                 Divider()
                 if tooLarge {
-                    Text("Preview and line comments are unavailable. Each version can contain up to 20,000 lines and 16 KiB per line.")
-                        .foregroundColor(.secondary).padding()
+                    Text("This file is too large for previews or line comments. Each version can have up to 20,000 lines and 16 KiB per line.")
+                        .foregroundColor(studio.muted).padding()
                 } else if let file, let selection, file.split == split, file.ignoreWhitespace == ignoreWhitespace {
                     results(file, selection)
                 } else {
@@ -293,35 +296,36 @@ struct DiffViewer: View {
             selected = target
             proxy.scrollTo("line-\(target)", anchor: .center)
         }
-        return HStack(spacing: 8) {
+        return HStack(spacing: 6) {
             Picker("Layout", selection: $split) {
-                Text("Unified").tag(false)
+                Text("Inline").tag(false)
                 Text("Split").tag(true)
-            }.pickerStyle(.segmented).labelsHidden().frame(width: 140)
+            }.pickerStyle(.segmented).labelsHidden().frame(width: 124)
             Button { searching = true } label: { Image(systemName: "magnifyingglass") }
                 .buttonStyle(.plain).desktopIcon("Find in file", help: "Find in file (⌘F)")
             TextField("Find in file", text: $search).desktopFind($searching, priority: 2)
                 .onSubmit { move(NSEvent.modifierFlags.contains(.shift) ? -1 : 1) }
             if !search.isEmpty {
                 Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
-                    .buttonStyle(.plain).desktopIcon("Clear search in file")
+                    .buttonStyle(.plain).desktopIcon("Clear search")
             }
             if tooLarge || selection == nil {
-                Text(tooLarge ? "Unavailable" : "Comparing…").font(.caption).foregroundColor(.secondary)
+                Text(tooLarge ? "Unavailable" : "Comparing…").font(.caption).foregroundColor(studio.muted)
             } else {
                 Text("\(position.map { String($0 + 1) + " / " } ?? "")\(targets.count) \(unit)")
-                    .foregroundColor(.secondary).font(.caption.monospacedDigit()).fixedSize()
+                    .foregroundColor(studio.muted).font(.caption.monospacedDigit()).fixedSize()
             }
             Group {
-                Button { move(-1) } label: { Image(systemName: "chevron.up") }
+                Button("Previous") { move(-1) }.desktopAction(.navigation)
                     .keyboardShortcut("g", modifiers: [.shift, .command])
                     .desktopIcon(search.isEmpty ? "Previous change" : "Previous match", help: "Previous (⇧⌘G)")
-                Button { move(1) } label: { Image(systemName: "chevron.down") }
+                Button("Next") { move(1) }.desktopAction(.navigation)
                     .keyboardShortcut("g")
                     .desktopIcon(search.isEmpty ? "Next change" : "Next match", help: "Next (⌘G)")
             }.disabled(targets.isEmpty)
             options
-        }.padding(.horizontal, 10).padding(.vertical, 8)
+        }.padding(.horizontal, 10).padding(.vertical, studio.compact ? 1 : 3)
+            .background(studio.colors.canvas)
     }
 
     private var options: some View {
@@ -330,7 +334,7 @@ struct DiffViewer: View {
             Toggle("Ignore whitespace", isOn: $ignoreWhitespace)
             Toggle("Colorblind-friendly colors", isOn: $accessibleColors)
             Toggle("Syntax highlighting", isOn: $syntax)
-            Picker("Context", selection: $context) {
+            Picker("Lines around each change", selection: $context) {
                 ForEach([0, 3, 5, 10, 20], id: \.self) { Text("\($0) lines").tag($0) }
                 Text("Entire file").tag(-1)
             }
@@ -346,10 +350,10 @@ struct DiffViewer: View {
         HStack(spacing: 10) {
             Text("+\(diff.additions)").foregroundColor(addition)
             Text("−\(diff.deletions)").foregroundColor(removal)
-            if ignoreWhitespace { Text("Ignoring whitespace").foregroundColor(.orange) }
+            if ignoreWhitespace { Text("Whitespace changes hidden").foregroundColor(studio.colors.warning) }
             Spacer()
             if canComment {
-                Text("Choose a line number or").foregroundColor(.secondary)
+                Text("Click a line number or").foregroundColor(studio.muted)
                 Button("Add comment") {
                     let index = selected ?? filter.changes.first ?? 0
                     guard diff.rows.indices.contains(index) else { return }
@@ -359,24 +363,25 @@ struct DiffViewer: View {
                     } else if let line = row.before {
                         anchor = DiffAnchor(side: "before", line: line + 1, count: diff.before.count)
                     }
-                }.controlSize(.small)
+                }.desktopAction(.navigation)
             }
-        }.font(.caption.monospacedDigit()).padding(.horizontal, 12).padding(.vertical, 6)
+        }.font(.callout.monospacedDigit()).frame(minHeight: studio.row).padding(.horizontal, 12)
         if diff.grouped {
             Text("Large edits are shown as whole replacements. Counts include all lines in those sections.")
-                .font(.callout).foregroundColor(.orange).padding(.bottom, 6)
+                .font(.callout).foregroundColor(studio.colors.warning).padding(.horizontal, 12).padding(.bottom, 6)
         }
         if filter.changes.isEmpty {
             Text(diff.before.isEmpty && diff.after.isEmpty ? "No text in either version." :
                 (ignoreWhitespace ? "No line changes with whitespace ignored." : "No text changes."))
-                .foregroundColor(.secondary).padding(10)
+                .foregroundColor(studio.muted).padding(10)
         }
         Divider()
         if split {
             HStack(spacing: 0) {
                 Text("Before").frame(maxWidth: .infinity, alignment: .leading)
                 Text("After").frame(maxWidth: .infinity, alignment: .leading)
-            }.font(.callout.weight(.medium)).padding(.horizontal, 12).padding(.vertical, 6)
+            }.font(.callout.weight(.semibold)).padding(.horizontal, 12).padding(.vertical, 6)
+                .background(studio.colors.canvas)
             Divider()
         }
         ScrollView(.vertical) {
@@ -391,16 +396,17 @@ struct DiffViewer: View {
                     folded(diff.rows.count - last - 1)
                 }
             }
-        }.background(Color(nsColor: .textBackgroundColor))
+        }.background(studio.colors.paper)
     }
 
     private func folded(_ count: Int) -> some View {
         Button { context = -1 } label: {
-            Label("\(count) hidden · Show entire file", systemImage: "arrow.up.and.down")
-                .padding(.vertical, 5).padding(.leading, 14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.secondary.opacity(0.07))
-        }.buttonStyle(.plain).foregroundColor(.secondary).font(.caption)
+            Label(count == 1 ? "1 line hidden · Show entire file" : "\(count) lines hidden · Show entire file",
+                  systemImage: "arrow.up.and.down")
+                .padding(.leading, 14)
+                .frame(maxWidth: .infinity, minHeight: studio.row, alignment: .leading)
+                .background(studio.colors.soft)
+        }.buttonStyle(.plain).foregroundColor(studio.colors.accent).font(.callout)
     }
 
     private func row(_ diff: FileDiff, _ index: Int) -> some View {
@@ -428,7 +434,7 @@ struct DiffViewer: View {
             if let line {
                 Text(changed ? (new == nil ? "−" : "+") : " ").bold().foregroundColor(color)
                     .padding(.horizontal, 7)
-                let code = (highlight(line.text) + Text(verbatim: line.ending).foregroundColor(.secondary))
+                let code = (highlight(line.text) + Text(verbatim: line.ending).foregroundColor(studio.muted))
                     .textSelection(.enabled).fixedSize(horizontal: !wrap, vertical: true)
                 if wrap {
                     code
@@ -438,7 +444,7 @@ struct DiffViewer: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(.trailing, 5).padding(.vertical, 3)
+        .padding(.trailing, 5).padding(.vertical, studio.compact ? 2 : 4)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(color.opacity(changed && line != nil ? 0.12 : 0))
     }
@@ -451,7 +457,7 @@ struct DiffViewer: View {
             Text(verbatim: index.map { String($0 + 1) } ?? " ")
                 .frame(width: CGFloat(fontSize) * 3.4, alignment: .trailing)
                 .contentShape(Rectangle())
-        }.buttonStyle(.plain).foregroundColor(.secondary)
+        }.buttonStyle(.plain).foregroundColor(studio.muted)
             .disabled(!canComment || index == nil).accessibilityHidden(index == nil)
             .accessibilityLabel(label).help(label)
     }
@@ -464,8 +470,8 @@ struct DiffViewer: View {
         var result = AttributedString(line)
         for token in tokens.matches(in: line, range: NSRange(line.startIndex..., in: line)) {
             guard let range = Range(token.range, in: result) else { continue }
-            result[range].foregroundColor = token.range(at: 1).location != NSNotFound ? .secondary :
-                (token.range(at: 2).location != NSNotFound ? Color(nsColor: .systemTeal) : .purple)
+            result[range].foregroundColor = token.range(at: 1).location != NSNotFound ? studio.muted :
+                (token.range(at: 2).location != NSNotFound ? studio.colors.good : studio.colors.accent)
         }
         return Text(result)
     }

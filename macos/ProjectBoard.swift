@@ -23,7 +23,7 @@ enum BoardColumn: String, CaseIterable {
 
     var placeholder: String {
         switch self {
-        case .todo: return "Choose New task to get started."
+        case .todo: return "No drafts or queued tasks."
         case .progress: return "No tasks are running."
         case .review: return "Finished work will appear here for your review."
         case .done: return "Completed tasks will appear here."
@@ -32,6 +32,11 @@ enum BoardColumn: String, CaseIterable {
 }
 
 extension WorkspaceTicket {
+    fileprivate var boardWorkflow: String {
+        let family = task["workflow"]["family"].text
+        return family.isEmpty ? "trip" : family
+    }
+
     var column: BoardColumn {
         switch task["lifecycle"].text {
         case "backlog", "ready": return .todo
@@ -86,10 +91,11 @@ struct ProjectQueue {
 
 @MainActor
 struct ProjectBoard: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     @FocusState private var searching: Bool
     private var project: J { model.state.row("projects", model.workspaceProjectID) }
-    private var workflow: J { model.state.workflowForProject(project.id) }
+    private var activeProject: Bool { !project.isNull && !project["archived"].flag }
     private var revision: String { model.state["revision"].text }
     private var filtered: Bool {
         let filter = model.ticketFilters
@@ -99,20 +105,21 @@ struct ProjectBoard: View {
     private func matches(_ ticket: WorkspaceTicket, query: String) -> Bool {
         let filter = model.ticketFilters
         if filter.highPriority && ticket.task["priority"].number != 1 { return false }
-        let family = ticket.task["workflow"]["family"].text
-        if !filter.workflow.isEmpty && filter.workflow != (family.isEmpty ? "trip" : family) { return false }
+        if !filter.workflow.isEmpty && filter.workflow != ticket.boardWorkflow { return false }
         return ticket.matches(query)
     }
 
     var body: some View {
         let all = model.workspaceTickets
+        let canAddTask = model.state.canAddTask(to: project.id)
         let queue = ProjectQueue(all)
         let query = model.ticketFilters.boardSearch.trimmingCharacters(in: .whitespacesAndNewlines)
         let tickets = all.filter { matches($0, query: query) }
         let notices = model.workspaceIndex.notices.filter { $0["target"]["project_id"].text == project.id }
-        VStack(alignment: .leading, spacing: 16) {
-            header(queue)
-            if !workflow.canCreateTasks && !all.isEmpty {
+        let reviews = tickets.filter { $0.column == .review }
+        VStack(alignment: .leading, spacing: studio.gap) {
+            header(queue, canAddTask: canAddTask)
+            if activeProject && !canAddTask && !all.isEmpty {
                 ProjectSetupPrompt(model: model, compact: true)
             }
             if !notices.isEmpty {
@@ -124,14 +131,26 @@ struct ProjectBoard: View {
             } else if let review = model.folderReview, review.key == TicketFolderReview.binding(project, model.identity),
                       let issue = review.change(in: project) {
                 HStack {
-                    Label(issue, systemImage: "exclamationmark.triangle").foregroundColor(.orange)
+                    Label(issue, systemImage: "exclamationmark.triangle").foregroundColor(studio.colors.warning)
                     Spacer()
-                    Button("Review folder") { model.openOverview(.projects, revision: revision, project: project.id) }
+                    Button("Review project folder") { model.openOverview(.projects, revision: revision, project: project.id) }
+                        .desktopAction(.secondary)
                 }
+            } else if let review = reviews.first {
+                reviewBanner(review, count: reviews.count)
             } else if let occupant = queue.occupying {
                 queueBanner(queue, occupant: occupant)
             }
-            if all.isEmpty && !workflow.canCreateTasks {
+            if all.isEmpty && !activeProject {
+                VStack(alignment: .leading, spacing: studio.gap) {
+                    Label(project.isNull ? "Project unavailable" : "Archived project", systemImage: "archivebox")
+                        .font(.title2.bold())
+                    Text(project.isNull ? "Refresh the board or choose another project." :
+                         "You can review past work in History. To create tasks, choose an active project.")
+                        .foregroundColor(studio.muted)
+                }.studioCard()
+                Spacer()
+            } else if all.isEmpty && !canAddTask {
                 VStack(spacing: 15) {
                     ProjectSetupPrompt(model: model, compact: false)
                     if model.preparation == nil {
@@ -139,13 +158,36 @@ struct ProjectBoard: View {
                             .font(.callout).foregroundColor(.secondary)
                     }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if all.isEmpty && canAddTask {
+                VStack(alignment: .leading, spacing: studio.gap) {
+                    Label("Create your first task", systemImage: "square.and.pencil").font(.title2.bold())
+                    Text("Choose New task to describe the change. You can save a draft before you queue it.")
+                        .foregroundColor(studio.muted)
+                }.studioCard()
+                Spacer()
             } else {
                 taskColumns(queue: queue, all: all, tickets: tickets)
             }
         }
-        .padding(20)
-        .background(Color(nsColor: .textBackgroundColor))
+        .padding(studio.inset)
+        .background(studio.colors.canvas)
         .reviewTicketFolder(model, project: project)
+    }
+
+    private func reviewBanner(_ ticket: WorkspaceTicket, count: Int) -> some View {
+        let revision = revision
+        return HStack(spacing: studio.gap) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Needs you · \(count) ready for review")
+                    .font(.callout.bold()).foregroundColor(studio.colors.accent)
+                Text(verbatim: ticket.task["title"].text).font(.title3.bold()).lineLimit(2)
+                Text(verbatim: ticket.teamLabel + " · " + ticket.location).foregroundColor(studio.muted)
+            }
+            Spacer()
+            Button { model.openBoardTicket(ticket, revision: revision) } label: {
+                Label("Review result", systemImage: "arrow.right")
+            }.desktopAction(.primary)
+        }.padding(studio.gap).background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 14))
     }
 
     @ViewBuilder private func taskColumns(queue: ProjectQueue, all: [WorkspaceTicket], tickets: [WorkspaceTicket]) -> some View {
@@ -156,10 +198,10 @@ struct ProjectBoard: View {
             }.foregroundColor(.secondary)
         }
         GeometryReader { proxy in
-            let width = max(165, (proxy.size.width - 36) / 4)
+            let width = max(180, (proxy.size.width - 3 * studio.gap) / 4)
             ScrollViewReader { reader in
                 ScrollView(.horizontal) {
-                    HStack(alignment: .top, spacing: 12) {
+                    HStack(alignment: .top, spacing: studio.gap) {
                         ForEach(BoardColumn.allCases, id: \.self) { lane in
                             column(lane, tickets: tickets.filter { $0.column == lane }, queue: queue, revision: revision)
                                 .frame(width: width, height: proxy.size.height).id(lane)
@@ -175,41 +217,45 @@ struct ProjectBoard: View {
         }
     }
 
-    private func header(_ queue: ProjectQueue) -> some View {
+    private func header(_ queue: ProjectQueue, canAddTask: Bool) -> some View {
         let project = project
         let revision = revision
         let drafts = model.ticketDraftCounts[project.id] ?? 0
+        let idle = queue.waiting.isEmpty && queue.underway.isEmpty
+        let summary = idle && activeProject ? model.state.workflowForProject(project.id).enabledWorkflows : queue.summary
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(verbatim: project["display_name"].text).font(.title.bold())
+                    Text("PROJECT BOARD").font(.caption.bold()).tracking(1.3).foregroundColor(studio.colors.accent)
+                    Text(verbatim: project["display_name"].text).font(studio.title)
                         .lineLimit(1).truncationMode(.middle).accessibilityAddTraits(.isHeader)
-                    Text(queue.waiting.isEmpty && queue.underway.isEmpty ? workflow.enabledWorkflows : queue.summary)
-                        .foregroundColor(.secondary)
+                    Text(project["archived"].flag ? "Archived · No new tasks" : summary)
+                        .foregroundColor(studio.muted)
                 }
                 Spacer(minLength: 4)
                 if drafts > 0 {
-                    Button("On this Mac (\(drafts))") {
+                    Button("Drafts on this Mac (\(drafts))") {
                         model.openOverview(.tickets, revision: revision, project: project.id)
                         if model.page == .tickets && model.projectID == project.id {
                             model.requestedDraftList = project.id
                         }
-                    }.buttonStyle(.link).help("Open local drafts")
+                    }.desktopAction(.navigation).help("Open drafts on this Mac")
                 }
                 if !model.workspaceTickets.isEmpty { search }
                 actions
             }
-            if workflow.canCreateTasks || !model.workspaceTickets.isEmpty || project["run_controls"]["enabled"].flag ||
+            if canAddTask || !model.workspaceTickets.isEmpty || project["run_controls"]["enabled"].flag ||
                 model.state["tasks"].items.contains(where: {
                     $0["project_id"].text == project.id && $0["lifecycle"] == "ready" && !$0["archived"].flag
                 }) {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Start queued tasks").fontWeight(.semibold)
+                        Text(project["queue_paused"].flag ? "You choose when tasks start" : "Ready tasks start automatically")
+                            .fontWeight(.semibold)
                         Text(project["run_controls"]["enabled"].flag
                              ? QueueLimits.status(project["run_controls"])
-                             : project["queue_paused"].flag ? "You choose when to start." : "Starts can use credits.")
-                            .font(.callout).foregroundColor(.secondary)
+                             : "Tasks in the original folder run one at a time.")
+                            .font(.callout).foregroundColor(studio.muted)
                     }
                     Spacer()
                     WhileAwayButton(model: model)
@@ -226,9 +272,9 @@ struct ProjectBoard: View {
                             Text("Automatic").tag(true)
                         }.labelsHidden().pickerStyle(.segmented).frame(width: 194)
                         .disabled(project.id != model.projectID || model.pending != nil || model.busy || model.readOnly)
-                    DesktopHelp("Start queued tasks", "This setting applies to this project’s current and future queue. Drafts stay drafts. Switching to Manual doesn’t stop running work, individual starts, checks you’ve approved or tasks with Full access.")
+                    DesktopHelp("Start queued tasks", "Automatic starts can use credits. This setting applies to current and future tasks in this project. Drafts stay drafts. Manual mode doesn’t stop running work, individual starts, approved checks or tasks with Full access.")
                 }
-                .padding(12).background(Color.secondary.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))
+                .studioCard()
             }
         }
     }
@@ -244,10 +290,14 @@ struct ProjectBoard: View {
             Button("Project settings") { model.openOverview(.projects, revision: revision, project: project.id) }
             Button("Sessions") { model.openOverview(.sessions, revision: revision, project: project.id) }
             Divider()
-            Picker("Workflow", selection: $model.ticketFilters.workflow) {
+            Picker("Filter tasks by workflow", selection: $model.ticketFilters.workflow) {
                 Text("All workflows").tag("")
-                Text("TRIP").tag("trip")
-                Text("Single agent").tag("single_agent")
+                if model.workspaceTickets.contains(where: { $0.boardWorkflow == "trip" }) {
+                    Text("TRIP team").tag("trip")
+                }
+                if model.workspaceTickets.contains(where: { $0.boardWorkflow == "single_agent" }) {
+                    Text("Single agent").tag("single_agent")
+                }
             }.pickerStyle(.inline)
             Toggle("High priority only", isOn: $model.ticketFilters.highPriority)
         } label: {
@@ -268,9 +318,9 @@ struct ProjectBoard: View {
                     Image(systemName: "xmark.circle.fill")
                 }.buttonStyle(.plain).desktopIcon("Clear search")
             }
-        }.padding(.horizontal, 9).frame(minWidth: 145, maxWidth: 205, minHeight: 29)
-            .background(RoundedRectangle(cornerRadius: 7).fill(Color(nsColor: .controlBackgroundColor)))
-            .overlay(RoundedRectangle(cornerRadius: 7).stroke(searching ? Color.accentColor : Color.secondary.opacity(0.22)))
+        }.padding(.horizontal, 9).frame(minWidth: 145, maxWidth: 205, minHeight: studio.row)
+            .background(studio.colors.paper, in: RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(searching ? studio.colors.accent : studio.border))
     }
 
     private func queueBanner(_ queue: ProjectQueue, occupant: WorkspaceTicket) -> some View {
@@ -291,23 +341,24 @@ struct ProjectBoard: View {
             }
             Spacer()
             Button("Open task") { model.openBoardTicket(occupant, revision: revision) }
-        }.padding(13).background(Color.accentColor.opacity(0.09), in: RoundedRectangle(cornerRadius: 11))
+                .desktopAction(.secondary)
+        }.padding(studio.gap).background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 11))
     }
 
     private func column(_ lane: BoardColumn, tickets: [WorkspaceTicket], queue: ProjectQueue, revision: String) -> some View {
         let selected = tickets.first { $0.id == model.taskID }?.id
         return VStack(spacing: 0) {
             HStack(spacing: 7) {
-                Image(systemName: lane.symbol).foregroundColor(lane.color)
-                Text(lane.rawValue).fontWeight(.semibold)
-                Text("\(tickets.count)").font(.caption.bold())
-                    .padding(.horizontal, 5).padding(.vertical, 2)
-                    .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 5))
+                Image(systemName: lane.symbol).foregroundColor(lane == .done ? studio.colors.good : studio.colors.accent)
+                Text(lane.rawValue).font(.headline)
+                Text("\(tickets.count)").font(.callout.bold()).monospacedDigit()
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(studio.colors.paper, in: Capsule())
                 Spacer(minLength: 0)
             }.padding(13)
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(spacing: 12) {
+                    LazyVStack(spacing: studio.gap) {
                         if tickets.isEmpty {
                             Text(filtered ? "No matches" : lane.placeholder)
                                 .font(.callout).foregroundColor(.secondary).multilineTextAlignment(.center)
@@ -334,8 +385,8 @@ struct ProjectBoard: View {
                 .onChange(of: selected) { id in if let id { proxy.scrollTo(id) } }
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .background(Color.secondary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.secondary.opacity(0.17)))
+            .background(studio.colors.text.opacity(0.035), in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).stroke(studio.border))
     }
 
     private func progress(_ ticket: WorkspaceTicket) -> String {
@@ -348,6 +399,7 @@ struct ProjectBoard: View {
 }
 
 private struct BoardCard: View {
+    @Environment(\.studio) private var studio
     let ticket: WorkspaceTicket
     let selected: Bool
     let position: Int?
@@ -361,24 +413,21 @@ private struct BoardCard: View {
     }
 
     var body: some View {
-        let tint: Color = ticket.column == .review ? .orange : ticket.statusColor
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
-        VStack(alignment: .leading, spacing: 11) {
-            HStack(spacing: 6) {
-                Text(verbatim: label).font(.caption.weight(.semibold)).foregroundColor(tint)
-                    .padding(.horizontal, 6).padding(.vertical, 4)
-                    .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
-            }
+        let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
+        VStack(alignment: .leading, spacing: studio.gap) {
+            StudioBadge(label, ticket.lane == .attention || ticket.column == .review ? .pending :
+                        ticket.task["lifecycle"] == "done" ? .success : .neutral)
+                .fixedSize(horizontal: false, vertical: true)
             Text(verbatim: ticket.task["title"].text)
                 .font(.system(size: 15, weight: .semibold)).lineLimit(3).fixedSize(horizontal: false, vertical: true)
             VStack(alignment: .leading, spacing: 6) {
-                Label(ticket.teamLabel, systemImage: ticket.workflow == "TRIP" ? "person.2" : "terminal")
+                Label(ticket.teamLabel, systemImage: ticket.boardWorkflow == "trip" ? "person.2" : "terminal")
                 Label(ticket.location, systemImage: ticket.originalFolder ? "folder" : "arrow.triangle.branch")
                 if ticket.task["task_access"]["state"] == "active" {
-                    Label("Full access · Manage →", systemImage: "lock.open")
+                    Label("Full access on", systemImage: "lock.open")
                         .foregroundColor(.accentColor)
                 }
-            }.font(.callout).foregroundColor(.secondary)
+            }.font(.callout).foregroundColor(studio.muted)
             if ticket.column == .review {
                 Divider()
                 Label("Review result", systemImage: "arrow.right").font(.body.weight(.semibold)).foregroundColor(.accentColor)
@@ -387,17 +436,13 @@ private struct BoardCard: View {
                 Label(progress, systemImage: "clock").font(.callout).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
             } else if ticket.liveCount > 0 {
                 Divider()
-                HStack {
-                    Circle().fill(Color.accentColor).frame(width: 6, height: 6)
-                    Text("\(ticket.liveCount) live")
-                    Spacer()
-                    Text("Open →").fontWeight(.medium)
-                }.font(.callout)
+                Label(ticket.liveCount == 1 ? "1 live session" : "\(ticket.liveCount) live sessions", systemImage: "play.circle")
+                    .font(.callout).foregroundColor(studio.colors.accent)
             }
         }
-        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-        .background(shape.fill(Color(nsColor: .controlBackgroundColor)))
-        .overlay(shape.stroke(selected || hovered ? Color.accentColor : Color.secondary.opacity(0.22),
+        .padding(studio.compact ? 10 : 14).frame(maxWidth: .infinity, alignment: .leading)
+        .background(shape.fill(studio.colors.paper))
+        .overlay(shape.stroke(selected || hovered ? studio.colors.accent : studio.border,
                               lineWidth: selected ? 2 : 1))
         .contentShape(shape)
         .onHover { hovered = $0 }

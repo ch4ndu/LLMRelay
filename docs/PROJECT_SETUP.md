@@ -12,7 +12,7 @@ If you used a development build, start with an empty workspace. Choose
 paths, then choose **Create empty workspace**. The old data stays in its
 folder. Add your projects again in the new workspace.
 
-Choose **Add project** in the sidebar.
+In the sidebar, expand **Projects** and choose **Add project**.
 Choose an existing Git repository with **Choose folder…** or paste its
 absolute path. The folder picker supplies the project name if it is blank.
 Review the name, path, branch and commit. Choose **Review project…** and
@@ -24,7 +24,7 @@ original folder. If the branch moves during confirmation, review it again.
 Choose **Finish setup** on the project board. Sign in through the provider’s
 usual CLI. Set up [one workflow](#choose-your-setup-path) to unlock **New task**
 for this project. You can leave the other workflow for later. No sample task
-is needed. **Providers** shows what the installed tools support on this Mac.
+is needed. **AI tools** shows what the installed tools support on this Mac.
 **Project settings → History** shows what you’ve verified for this project.
 
 After setup, choose **Open board**, then **New task** (⌘N). Only ready workflows
@@ -45,7 +45,7 @@ choose **Return to setup** or **Return to task** in the banner.
   **Watch activity** opens read-only output.
 - **Stop setup** or **Stop preparing** prevents the next step. Sessions already
   running can continue. Review the [remaining checks](#interruptions-during-preparation)
-  before resuming. Each approved start or follow-up may use credits.
+  before resuming. Agents can use credits while they work.
 
 **Before stepping away with Claude**, open Claude Code in the project
 folder and review any trust request. Team checks can use a different test
@@ -69,13 +69,23 @@ a submodule during work also prevents snapshot verification and acceptance.
 
 - Choose [Single agent](#single-agent-setup) for one agent and your review.
 - Choose [TRIP team](#trip-setup) for planning, implementation and independent
-  reviews. Open **How does TRIP work?** to learn what each role does.
+  reviews. Open **How TRIP works** to learn what each role does.
 
-Choose **Continue**. To add the other workflow later, open **Project settings →
-Setup** and choose **Set up Single agent** or **Set up TRIP**. Selecting
-a provider or saving a team preset cannot grant project access. A profile
-records an agent’s provider, model and settings. A check tests whether the
-installed CLI can use that profile with the required access.
+Choose **Continue** to open **Tools**. AgentPane checks the installed
+versions and available sign-in information on this Mac. This sends no
+model requests. Use **Check again** after installing a tool or signing
+in from its command line. Skip tools you won’t use. Going back to Tools
+keeps the current results. Reopening setup checks again.
+
+Continue with **Choose an agent** or **Choose a team**. Local availability
+alone does not confirm that your account can use the selected model or
+give it access to this project. AgentPane asks before a check uses your
+AI accounts’ allowance. Review the project tests and enable the workflow
+before using it for tasks.
+
+To add a workflow later, open **Project settings → Setup** and choose
+**Set up Single agent** or **Set up TRIP**. Saving a team preset leaves
+the project’s permissions unchanged.
 
 The service uses the Mac account’s installed CLIs and a fixed PATH.
 It does not load your terminal’s shell startup files. Folder and hook trust
@@ -104,19 +114,19 @@ approving a run or including it in **Full access for this task**.
 AgentPane uses its built-in TRIP workflow. Project-local skills, Git
 settings and CLI preferences stay unchanged.
 
-1. Choose a **Team preset** or **Customize team…**. Open **Review roles**
-   to inspect the six choices. Choose **Check team…**.
-2. Review **Check this team**. The Manager can read selected project files.
-   Only the Implementer can edit the separate test folder. Approving allows
-   up to six starts and five follow-ups, each of which can use credits.
-   The Final Verifier starts fresh.
+1. Choose a **Team preset** or **Customize team…**. Review the six
+   assignments. Choose **Edit** on a role to change it. Then choose **Review team check**.
+2. At **Can your team work on this project?**, open **How TRIP works**
+   for an example. The Manager can read selected files. Only the
+   Implementer may edit the separate copy. Choose **Check team** to
+   ask each role to respond. Matching role results can be reused.
 3. [Choose the project tests](#choose-project-tests) when prompted.
-   AgentPane checks the remaining roles and shows which results it reused.
-   If a role says **Needs you**, return to the banner to answer the request.
-4. Review **Save this team for the project**, then the separate **Check
-   work access** request. This second check can use credits. It verifies
-   the permissions for tasks in a **Separate workspace**. **Original folder**
-   access requires its own review on the task.
+   These commands check the work itself. Reusing a role result leaves
+   your project tests in place. If a role needs you, answer the request
+   on the setup page or open its terminal from the banner.
+4. Review **Save this TRIP team?** and choose **Save team**. The separate
+   **Check work access** request covers tasks in a **Separate workspace**.
+   **Original folder** access requires its own review on the task.
 
 New tasks offer the current team and presets that match it. To switch to
 a different team, choose **Project settings → Setup → Manage TRIP** and
@@ -126,7 +136,7 @@ creating new TRIP tasks. The Manager selects applicable tests for each plan.
 
 ### Choose an exact model
 
-In **Team presets**, create or edit a team. Choose a provider, **Exact model**
+In **Saved teams**, create or edit a team. Choose a provider, **Exact model**
 and effort. Use **Load local models** for Codex or Claude, or **Load AGY
 models** for Antigravity. AGY may contact Google to list models. A suggestion
 does not confirm account access or project permissions. Changing the saved
@@ -135,7 +145,7 @@ preset leaves earlier tasks alone.
 For an interactive Codex Manager, choose **Separate workspace** and
 recheck the team. AgentPane includes the 0.178.0 Manager profile.
 For 0.179.0, update the app and service, then choose **Check again** in
-**Providers** to check your exact build and role.
+**AI tools** to check your exact build and role.
 Earlier structured Managers show activity only.
 Selecting a provider or seeing a model in the list does not qualify it for
 that role. See [typing in Watch](TASKDECK_MANAGER.md) and the
@@ -218,7 +228,7 @@ A saved result can be stale even when the currently installed CLI is supported.
 
 ### Permissions during work
 
-In **More → Sessions → Needs you**, review the exact command and folder
+In **Watch → Needs you**, review the exact command and folder
 for each request a supported Implementer sends. Choose **Allow once** or
 **Deny**. If **Allow future commands…** appears, review the scope and
 duration before saving a rule.
@@ -233,7 +243,7 @@ A reviewed configuration correction can add verification checks while the projec
 
 ## Providers: local inspection
 
-Open **Providers → Overview**. Choose **Check all locally** or **Check
+Open **AI tools → Overview**. Choose **Check all tools** or **Check
 locally** beside one provider. Use **Check again** to refresh its dated
 result. Review sign-in and supported features separately. Expand **Details**
 for the installed version. See **Usage** for account usage and capacity.
@@ -242,17 +252,17 @@ the service’s current support list for TRIP and Single agent. Select the
 CLI, enter a version and choose **Compare**. Neither inspection uses model
 credits, installs a CLI or grants project access.
 
-**Check new CLI versions on this Mac** is on by default. When AgentPane
-inspects the installed CLI in Providers or previews a task’s agents, it can
+**Test new tool versions on this Mac** is on by default. When AgentPane
+inspects the installed CLI in AI tools or previews a task’s agents, it can
 test a newer version against the behavior the app already supports. This
 uses no model credits. The service repeats free checks for recent installations
 after a restart. Turn the option off to use only bundled and signed support.
 
-If a feature is still unavailable, choose **Check for compatibility updates**.
+If a feature is still unavailable, choose **Check for updates**.
 This separate free check reads a signed file from GitHub. To work offline,
 download [compatibility.signed.json](https://github.com/ch4ndu/LLMRelay-Compatibility/releases/latest/download/compatibility.signed.json)
-and choose **Import signed update…**. Each service keeps its own copy.
-Offline copies can miss withdrawals. **Check GitHub for signed updates daily**
+and choose **Import signed file…**. Each service keeps its own copy.
+Offline copies can miss withdrawals. **Check GitHub daily**
 is optional and independent of the local checks.
 
 Check the installed version again. If your feature is available, verify the
@@ -263,9 +273,9 @@ You can keep using other providers. No update starts a paid check.
 For a paid project check, return to **Project settings → Setup**. The service
 also checks task-specific permissions before work starts.
 
-Local inspection shows TRIP, Single agent writing and Codex Conversations
-separately. In **Conversations**, choose **Check Codex locally**. When the
-version is compatible, use **Chat setup** to prepare, test and activate
+Local inspection shows TRIP, Single agent writing and Codex chat
+separately. In **Chat**, choose **Check Codex locally**. When the
+version is compatible, use **Set up chat** to prepare, test and activate
 a read-only profile. A writer check cannot activate conversations.
 
 A supported TRIP version still needs project verification for each selected
@@ -300,15 +310,15 @@ worktree is separate. Review trust in the attached terminal. AGY can ask
 again on resume because the managed process cannot save global trust
 settings. If the session has exited, use AgentPane's recovery controls.
 Resuming AGY directly cannot reconnect an expired role credential.
-The sign-in check in Providers runs from an empty folder.
+The sign-in check in AI tools runs from an empty folder.
 
-In **More → Sessions**, **Check AGY session status** inspects the displayed
+In **Watch → Sessions**, **Check AGY session status** inspects the displayed
 invocation. It shows when the tool list is waiting, when the keyboard can
 be returned, and when the native hook received the task release. If AGY
 reports that a turn ended with an error while the session is still open,
 open **Watch** to read the CLI’s message. Automatic guidance waits
 after a turn error. Check the actual effects before resuming. On 1.5.30, 1.5.31, 1.5.32 and 1.6.0,
-**Check again** in Providers also requests `agy usage --json` after
+**Check again** in AI tools also requests `agy usage --json` after
 successful sign-in and shows available Gemini quota windows and local reset
 times. Quota is a snapshot. If the usage check fails, retry or check usage in
 AGY. Only an explicit zero means a window is exhausted.
@@ -401,10 +411,10 @@ does not commit or merge changes.
 
 1. In **Project settings → Setup**, choose **Single agent** or **Manage
    Single agent**. Select an existing agent or choose a provider, model
-   and effort for a new one. Choose **Check connection**.
+   and effort for a new one. Choose **Review agent check**.
 2. Review any saved tests. If none are saved, [choose tests](#choose-project-tests)
    or continue without one. Confirm any new agent settings.
-3. Review **Run one agent test?**. The agent can read and edit a separate
+3. Review **Can this agent work on this project?**. The agent can read and edit a separate
    copy. This can use credits and start immediately, even in Manual mode.
    No other queued task gains permission to run.
 4. Review the result and choose **Enable Single agent**. This makes the
@@ -413,7 +423,7 @@ does not commit or merge changes.
 
 If a test needs your input, use **Return to setup** to review the request.
 If you closed setup with a test still queued, select the same saved agent
-and project tests, then choose **Check connection**. **Resume agent test?**
+and project tests, then choose **Review agent check**. **Resume this agent test?**
 continues the existing check. Check **Project settings → History** for
 earlier results. A replacement test needs fresh approval.
 
@@ -432,7 +442,7 @@ defaults before saving them.
 ### Version-specific writer checks
 
 The following records describe tested profiles. Check the installed version
-in **Providers** for current support, including local checks and signed updates.
+in **AI tools** for current support, including local checks and signed updates.
 
 The Single agent writer contracts are qualified for Codex CLI 0.162.1 and
 Claude Code 2.1.289. Claude Code [2.1.325](provider-qualification-20261011.md#claude-21325-single-agent-writer)
@@ -442,7 +452,7 @@ worktree. Neither version supports Main checkout or six-role TRIP.
 Before asking you to confirm a paid writer probe, the native app checks the
 installed CLI version and the selected model and effort with the local service.
 This check uses no model calls. If the profile is incompatible, edit it and
-check **Providers → Overview** again. If the service cannot report profile compatibility,
+check **AI tools → Overview** again. If the service cannot report profile compatibility,
 update the service first. Sign-in is reported separately.
 The Mac app checks AGY sign-in again before a paid AGY probe. It also
 checks version compatibility before requesting Main checkout verification.
@@ -456,7 +466,7 @@ The update grants no access to the original folder.
 For Claude Code 2.1.347 or 2.1.351 on macOS, select `claude-opus-5-5` at
 `high` effort in a separate workspace. AgentPane checks the selected model
 and CLI sign-in before requesting paid verification. If sign-in expires,
-sign in with Claude Code, confirm the check in **Providers → Overview**
+sign in with Claude Code, confirm the check in **AI tools → Overview**
 and check **Sessions** for a provider hold. Release the hold only after
 the failed process exits.
 
@@ -467,7 +477,7 @@ verify and activate the writer profile separately. Claude may ask you to
 trust the entire repository. Check both folder names before you agree.
 
 For structured Codex, sign in through the normal CLI. Use **gpt-6.3-astra**
-at **high** effort in a separate workspace on macOS. Check **Providers →
+at **high** effort in a separate workspace on macOS. Check **AI tools →
 Overview** first. AgentPane includes [0.177.4](provider-qualification-20261011.md#codex-01774-supervised-trip)
 and [0.178.0](provider-qualification-20261011.md#codex-01780-supervised-trip).
 For 0.179.0, [local checks or a signed update](PROVIDER_COMPATIBILITY.md)
@@ -673,7 +683,7 @@ Final Verifier always needs a new invocation.
 
 ### After a provider CLI upgrade on macOS
 
-1. In **Providers → Overview**, choose **Check again** beside the provider
+1. In **AI tools → Overview**, choose **Check again** beside the provider
    and verify CLI sign-in. If a feature stays unavailable, check for signed
    updates and inspect the provider again, or use a listed version.
 2. In **Project settings → Setup**, recheck the affected agent or team.
@@ -687,7 +697,7 @@ Keep the previous installation and its helpers in place for active work.
 When a task or conversation records an exact installation, AgentPane can
 reuse it on resume even if the default CLI now points elsewhere. Missing,
 changed or withdrawn files can prevent an exact resume. AgentPane never
-downloads or copies an older CLI. Review **More → Sessions**
+downloads or copies an older CLI. Review **Watch → Sessions**
 or open a task’s **Decisions** for an exact resume, a fresh session or an eligible replacement
 at a safe boundary. The service can reject a changed identity. A failed
 runtime probe needs a new verification. Finish existing Single agent runs

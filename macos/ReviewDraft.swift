@@ -63,7 +63,7 @@ struct ReviewDraft {
     var text: String { ReviewNote.payload(feedback, notes: notes) }
     var title: String {
         let count = notes.count + (feedback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0 : 1)
-        return "Review feedback (\(count))"
+        return "Draft feedback (\(count))"
     }
     var fields: J {
         ["feedback": .string(feedback), "notes": .array(notes.map { note in
@@ -121,8 +121,8 @@ extension DesktopModel {
         guard let form = reviewForm(target) else { return nil }
         switch formStatus(form) {
         case .uncertain:
-            return "This feedback may have been sent. Check the request and task history before starting another run."
-        case .stale: return "This result changed. Copy the earlier comments from Decisions."
+            return "Your feedback may have been sent. Check request status and task history before starting another run."
+        case .stale: return "This result changed. Open Decisions to copy your earlier comments."
         default: return nil
         }
     }
@@ -130,6 +130,7 @@ extension DesktopModel {
 
 @MainActor
 struct ReviewSaveStatus: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     let target: ChangeTarget
 
@@ -138,11 +139,12 @@ struct ReviewSaveStatus: View {
             switch model.formStatus(form) {
             case .failed:
                 HStack {
-                    Text("Couldn’t save your feedback. Copy it or check local storage.").foregroundColor(.red)
-                    Button("Retry") { model.flushForms() }
+                    Label("Couldn’t save feedback on this Mac. Copy it before leaving.", systemImage: "exclamationmark.triangle")
+                        .foregroundColor(studio.colors.bad)
+                    Button("Retry") { model.flushForms() }.desktopAction(.secondary)
                 }
-            case .saving: Text("Saving feedback…").foregroundColor(.secondary)
-            case .saved: Text("Feedback saved on this Mac.").foregroundColor(.secondary)
+            case .saving: ProgressView("Saving feedback…").controlSize(.small)
+            case .saved: Label("Feedback saved on this Mac", systemImage: "checkmark.circle").foregroundColor(studio.colors.good)
             default: EmptyView()
             }
         }

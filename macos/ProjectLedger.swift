@@ -34,19 +34,21 @@ private enum LedgerFilter: String, CaseIterable {
 
 @MainActor
 struct ProjectLedgerView: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     var taskID: String? = nil
 
     var body: some View {
         if model.projectID.isEmpty || model.project.isNull {
-            Text("Choose a project to see its lessons and notes.").foregroundColor(.secondary)
+            Label("Choose a project to see its memory.", systemImage: "folder")
+                .font(.headline).studioCard().padding(studio.inset)
         } else if let taskID {
             LedgerContents(model: model, taskID: taskID).id([model.projectID, taskID])
         } else {
             ScrollView {
                 LedgerContents(model: model, taskID: nil)
                     .id(model.projectID)
-                    .padding(28).frame(maxWidth: 1080)
+                    .padding(studio.inset).frame(maxWidth: 1080)
             }
         }
     }
@@ -54,6 +56,7 @@ struct ProjectLedgerView: View {
 
 @MainActor
 private struct LedgerContents: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     let taskID: String?
     @State private var query = ""
@@ -99,27 +102,28 @@ private struct LedgerContents: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             if taskID == nil {
                 HStack {
-                    Text("Project memory").font(.title2.bold())
+                    Text("Project memory").font(studio.title)
                     Spacer()
-                    Button("Notes you attach") { open(.automation) }
+                    Button("Manage project notes") { open(.automation) }
+                        .desktopAction(.primary)
                         .help("Create notes and choose which versions to share with an agent.")
-                    Button("Open board") { open(.board) }
+                    Button("Open board") { open(.board) }.desktopAction(.secondary)
                 }
-                Text("Agents can share lessons across tasks in \(model.project["display_name"].text). You decide which notes to attach.")
-                    .foregroundColor(.secondary)
+                Text("Agents can reuse verified lessons across tasks in \(model.project["display_name"].text). You decide which notes to attach.")
+                    .foregroundColor(studio.muted)
                 Picker("Project memory", selection: $lessons) {
                     Text("History").tag(false)
                     Text("Lessons").tag(true)
                 }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 300)
                     .disabled(!correcting.isNull)
-                Text(lessons ? "Inspect what agents learned. Choose a task to check whether it received a lesson." :
+                Text(lessons ? "Choose a task, then use Check sharing on a lesson to see whether it was sent." :
                     "These are earlier findings. Recheck them before use. Only approved instructions direct new work.")
-                    .font(.callout).foregroundColor(.secondary)
+                    .font(.callout).foregroundColor(studio.muted)
             } else { taskContext }
-            if !correcting.isNull { correctionEditor }
+            if !correcting.isNull { correctionEditor.studioCard() }
             if lessons {
                 LessonBrowser(model: model, destination: destination) { source, correct in
                     older.removeAll()
@@ -131,7 +135,7 @@ private struct LedgerContents: View {
             } else { history }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .protectEdits(model, name: "ledger correction", when: !note.isEmpty)
+        .protectEdits(model, name: "finding correction", when: !note.isEmpty)
         .onChange(of: selection) { _ in older.removeAll(); entries = []; page = .null }
         .onChange(of: model.lessonGeneration) { _ in
             destination = nil
@@ -156,18 +160,29 @@ private struct LedgerContents: View {
     }
 
     @ViewBuilder private var history: some View {
-        filters
+        VStack(alignment: .leading, spacing: studio.gap) {
+            filters
+        }.studioCard()
         if let failure {
             HStack {
-                Text(failure).foregroundColor(.orange)
-                Button("Try again") { reload += 1 }
+                Label(failure, systemImage: "exclamationmark.triangle").foregroundColor(studio.colors.bad)
+                Button("Try again") { reload += 1 }.desktopAction(.secondary)
             }
         } else if historyGeneration != model.lessonGeneration || entries.isEmpty {
             if loading { ProgressView().controlSize(.small) }
             else if !page.isNull {
-                Text(page["next"].isNull ? "No matching entries. Clear the filters or check again after a task runs."
-                    : "No matches in this group. Try older entries.")
-                    .foregroundColor(.secondary)
+                VStack(alignment: .leading, spacing: studio.gap) {
+                    if focusedID != nil {
+                        Label("Entry unavailable. Go back to results to choose another entry.", systemImage: "doc")
+                    } else if !page["next"].isNull {
+                        Label("No matches on this page. Try Older entries.", systemImage: "magnifyingglass")
+                    } else if filtering {
+                        Label("No entries match these filters.", systemImage: "magnifyingglass")
+                    } else {
+                        Label("No history yet", systemImage: "clock").font(.headline)
+                        Text("Findings, decisions and checks appear here as tasks run.").foregroundColor(studio.muted)
+                    }
+                }.studioCard()
             }
         } else {
             LazyVStack(alignment: .leading, spacing: 12) {
@@ -177,7 +192,7 @@ private struct LedgerContents: View {
         HStack {
             if !older.isEmpty { Button("Newer entries") { older.removeLast() } }
             if let next = page["next"].number { Button("Older entries") { older.append(next) } }
-        }.disabled(loading)
+        }.desktopAction(.secondary).disabled(loading)
     }
 
     private func open(_ destination: DesktopPage, task: String = "") {
@@ -193,7 +208,7 @@ private struct LedgerContents: View {
         defer { if requested == readKey { loading = false } }
         do {
             guard request["query"].text.utf8.count <= 256 else {
-                failure = "Use a shorter search."
+                failure = "Shorten your search to 256 bytes or less."
                 return
             }
             if !request["query"].text.isEmpty { try await Task.sleep(nanoseconds: 180_000_000) }
@@ -214,7 +229,7 @@ private struct LedgerContents: View {
         } catch is CancellationError {
         } catch {
             guard !Task.isCancelled, requested == readKey else { return }
-            failure = "Couldn’t load the ledger. Check that the service is running."
+            failure = "Couldn’t load project history. Check that the service is running."
         }
     }
 
@@ -224,7 +239,7 @@ private struct LedgerContents: View {
             Text("Task instructions").font(.headline)
             Spacer()
             if context.canGuideManager {
-                Button("Clarify with Manager") { open(.decisions, task: model.taskID) }
+                Button("Clarify task with Manager") { open(.decisions, task: model.taskID) }.desktopAction(.secondary)
             }
         }
         if !model.task["description"].text.isEmpty {
@@ -234,29 +249,26 @@ private struct LedgerContents: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text("Manager · Revision \(item["revision"].number ?? 1)").bold()
-                    Text(desktopWords(item["state"].text)).foregroundColor(.secondary)
+                    Text(desktopWords(item["state"].text)).foregroundColor(studio.muted)
                     Spacer()
-                    Text(item["created_at"].localTime).font(.caption).foregroundColor(.secondary)
+                    Text(item["created_at"].localTime).font(.caption).foregroundColor(studio.muted)
                 }
                 Text(verbatim: item["body"].isNull ? "Text withheld" : item["body"].text).textSelection(.enabled)
                 if !item["acknowledged_at"].isNull {
                     Label("Acknowledged by Manager · \(item["acknowledged_at"].localTime)", systemImage: "checkmark.circle")
-                        .font(.caption).foregroundColor(.secondary)
+                        .font(.caption).foregroundColor(studio.muted)
                 }
             }
         }
         if page["older_deliveries"].flag { Text("Only the latest 20 messages are shown.").font(.caption) }
         if let taskID {
-            DisclosureGroup("Lesson delivery history", isExpanded: $showReceipts) {
-                if showReceipts {
-                    LessonBrowser(model: model, receivingTask: taskID)
-                        .id(model.lessonGeneration)
-                }
+            StudioDisclosure("Lesson delivery for this task", isExpanded: $showReceipts) {
+                LessonBrowser(model: model, receivingTask: taskID).id(model.lessonGeneration)
             }
         }
         Divider()
         HStack {
-            Text("Shared findings").font(.headline)
+            Text("Findings").font(.headline)
             Spacer()
             Picker("Scope", selection: $allTasks) {
                 Text("This task").tag(false)
@@ -265,18 +277,32 @@ private struct LedgerContents: View {
         }
     }
 
+    private var filtering: Bool {
+        !query.isEmpty || filter != .all || filterDate
+    }
+
     @ViewBuilder private var filters: some View {
         if focusedID != nil {
-            Button("Back to results") { focusedID = nil; requestedCorrection = nil }
+            Button("Back to results") { focusedID = nil; requestedCorrection = nil }.desktopAction(.navigation)
         } else {
+            Label("Search history", systemImage: "magnifyingglass").font(.headline)
+            TextField("Task, agent, file or decision", text: $query).textFieldStyle(.roundedBorder)
             HStack {
-                TextField("Find a task, agent, file or decision", text: $query)
-                    .textFieldStyle(.roundedBorder)
                 Picker("Entry type", selection: $filter) {
                     ForEach(LedgerFilter.allCases, id: \.self) { scope in Text(scope.label).tag(scope) }
-                }.labelsHidden().frame(width: 156)
-                Button { filterDate.toggle() } label: { Image(systemName: "calendar") }.help("Filter by date")
-                Button { reload += 1 } label: { Image(systemName: "arrow.clockwise") }.help("Refresh ledger")
+                }.frame(maxWidth: 220)
+                Button { filterDate.toggle() } label: { Label("Date", systemImage: "calendar") }
+                    .desktopAction(.secondary).help("Filter by date")
+                if filtering {
+                    Button("Clear filters") {
+                        query = ""
+                        filter = .all
+                        filterDate = false
+                    }.desktopAction(.navigation)
+                }
+                Spacer()
+                Button { reload += 1 } label: { Image(systemName: "arrow.clockwise") }
+                    .desktopAction(.secondary).desktopIcon("Refresh history")
             }
             if filterDate {
                 HStack {
@@ -301,7 +327,7 @@ private struct LedgerContents: View {
         var parts = [String]()
         let revision = item["base_revision"].text
         if !revision.isEmpty {
-            if page["head"].isNull { parts.append("Checkout unavailable") }
+            if page["head"].isNull { parts.append("Project version unavailable") }
             else if page["head"].text != revision { parts.append("Earlier revision") }
             parts.append(String(revision.prefix(8)))
         }
@@ -315,26 +341,25 @@ private struct LedgerContents: View {
     private func card(_ item: J) -> some View {
         VStack(alignment: .leading, spacing: 11) {
             HStack {
-                Text(item["kind"].text.capitalized).font(.caption.bold()).foregroundColor(.blue)
-                    .padding(.horizontal, 8).padding(.vertical, 4).background(Color.blue.opacity(0.12)).cornerRadius(5)
+                StudioBadge(item["kind"] == "knowledge" ? "Approved note" : item["kind"].text.capitalized)
                 if !item["withheld"].flag { Text(author(item)).bold() }
-                Text("#\(item["sequence"].number ?? 0)").font(.caption).foregroundColor(.secondary)
+                Text("#\(item["sequence"].number ?? 0)").font(.caption).foregroundColor(studio.muted)
                 Spacer()
-                Text(item["created_at"].localTime).font(.caption).foregroundColor(.secondary)
+                Text(item["created_at"].localTime).font(.caption).foregroundColor(studio.muted)
             }
             if item["withheld"].flag {
-                Text("Source unavailable or withheld for privacy.").foregroundColor(.secondary)
+                Text("Source unavailable or withheld for privacy.").foregroundColor(studio.muted)
             } else {
                 Text(verbatim: item["kind"] == "decision" ? desktopWords(item["text"].text).capitalized : item["text"].text)
                     .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 if !evidence(item).isEmpty {
                     Label(evidence(item), systemImage: "point.3.connected.trianglepath.dotted")
-                        .font(.callout).foregroundColor(.secondary).textSelection(.enabled)
+                        .font(.callout).foregroundColor(studio.muted).textSelection(.enabled)
                 }
                 if item["citation_unavailable"].flag {
                     let status = item["superseded_by"].present ? "Corrected" : "Withdrawn"
-                    Text("\(status) · Unavailable for citation. Identical lessons on this path stay out of future hints and citations.")
-                        .font(.caption).foregroundColor(.secondary)
+                    Text("\(status) · You can’t reference this entry. Future hints and references exclude identical lessons for this file.")
+                        .font(.caption).foregroundColor(studio.muted)
                 }
                 HStack {
                     if !item["task_id"].isNull && item["task_id"].text != taskID {
@@ -349,24 +374,24 @@ private struct LedgerContents: View {
                         if !item["archived"].flag {
                             Button("Add correction") { correcting = item }.disabled(!correcting.isNull)
                         }
-                        if model.state.workflowForProject(project).canCreateTasks {
-                            Button("Use in new task") { cite(item) }
+                        if model.state.canAddTask(to: project) {
+                            Button("Reference in new task") { cite(item) }
                                 .disabled(model.newTicketBlock != nil || item["citation_unavailable"].flag)
+                                .help(model.newTicketBlock ?? "Include a historical reference in the draft. Recheck it before use.")
                         }
                     }
                 }
-                DisclosureGroup("Source details") {
+                .desktopAction(.navigation)
+                StudioDisclosure("Source details") {
                     VStack(alignment: .leading) {
                         Text("Ledger entry \(item.id)")
                         if !item["attempt_id"].isNull { Text("Attempt \(item["attempt_id"].text)") }
                         if !item["candidate_hash"].isNull { Text("Candidate \(item["candidate_hash"].text)") }
                         if !item["status"].isNull { Text(desktopWords(item["status"].text)) }
                     }.textSelection(.enabled)
-                }.font(.caption).foregroundColor(.secondary)
+                }.font(.caption).foregroundColor(studio.muted)
             }
-        }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.20)))
+        }.studioCard()
     }
 
     private func cite(_ item: J) {
@@ -378,13 +403,14 @@ private struct LedgerContents: View {
     private var correctionEditor: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Correct entry #\(correcting["sequence"].number ?? 0)").font(.headline)
-            Text(verbatim: correcting["text"].text).lineLimit(3).foregroundColor(.secondary)
-            TextEditor(text: $note).frame(height: 68).border(Color.secondary.opacity(0.3))
+            Text(verbatim: correcting["text"].text).foregroundColor(studio.muted).textSelection(.enabled)
+            Text("Correction").fontWeight(.semibold)
+            TextEditor(text: $note).frame(height: 88).border(studio.border)
                 .accessibilityLabel("Correction")
             Text("Shared with this project’s agents. Leave out passwords and tokens. \(note.utf8.count)/1,024 bytes.")
-                .font(.caption).foregroundColor(.secondary)
+                .font(.caption).foregroundColor(studio.muted)
             HStack {
-                Button("Cancel") { note = ""; correcting = .null }
+                Button("Cancel") { note = ""; correcting = .null }.desktopAction(.secondary)
                 Button("Save correction…") {
                     let body: J = ["kind":"ledger_correction", "operation_id":.string(UUID().uuidString),
                                    "project_id":.string(project),"entry_id":correcting["id"],"text":.string(note)]
@@ -401,14 +427,14 @@ private struct LedgerContents: View {
                         older.removeAll()
                         reload += 1
                     }
-                }.disabled(note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || note.utf8.count > 1024 || model.busy)
+                }.desktopAction(.primary).disabled(note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || note.utf8.count > 1024 || model.busy)
             }
         }
     }
 }
 
 private let withdrawalEffects = """
-Identical observations on the same path stay out of future hints and citations. History and independently written notes remain. Linked knowledge may need a new preview, queued work may pause and schedules may need approval again. This cannot recall an in-flight or previous response.
+Identical observations on the same path stay out of future hints and citations. History and independently written notes remain. Linked notes may need a new preview, queued work may pause and schedules may need approval again. This cannot recall responses sent or already on their way.
 """
 
 private enum LessonScope: Equatable {
@@ -419,6 +445,7 @@ private enum LessonScope: Equatable {
 
 @MainActor
 private struct LessonBrowser: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     let receivingTask: String?
     let history: ((J, Bool) -> Void)?
@@ -483,14 +510,18 @@ private struct LessonBrowser: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if receivingTask == nil { controls }
+            if receivingTask == nil {
+                VStack(alignment: .leading, spacing: studio.gap) {
+                    controls
+                }.studioCard()
+            }
             if request["query"].text.utf8.count > 256 {
-                Text("Shorten the search to 256 bytes.").foregroundColor(.orange)
+                Text("Shorten the search to 256 bytes.").foregroundColor(studio.colors.warning)
             } else if loadedKey != readKey {
                 ProgressView("Loading lessons…").controlSize(.small)
             } else if let failure {
-                Text(failure).foregroundColor(.orange)
-                Button("Retry from the start") { restart() }
+                Text(failure).foregroundColor(studio.colors.warning)
+                Button("Reload first page") { restart() }.desktopAction(.secondary)
             } else {
                 results
                 HStack {
@@ -498,7 +529,7 @@ private struct LessonBrowser: View {
                     if !page["next"].isNull { Button("Next page") { cursors.append(page["next"]) } }
                     Spacer()
                     Button("Refresh lessons") { restart() }
-                }
+                }.desktopAction(.secondary)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -552,7 +583,7 @@ private struct LessonBrowser: View {
                 query = ""
                 browse(.list)
             }
-            Button("Recurring") {
+            Button("Repeated lessons") {
                 sourceTask = nil
                 browse(.recurring)
             }
@@ -564,7 +595,9 @@ private struct LessonBrowser: View {
                 }
             }
         }
+        .desktopAction(.secondary)
         if scope == .list || scope == .recurring {
+            Label("Search lessons", systemImage: "magnifyingglass").font(.headline)
             TextField("Search observations, file paths or source task IDs", text: $query)
                 .textFieldStyle(.roundedBorder)
                 .onChange(of: query) { _ in cursors.removeAll() }
@@ -574,15 +607,15 @@ private struct LessonBrowser: View {
                 Text("Same file only · choose All lessons to search other files.").font(.callout)
             }
             if scope == .recurring {
-                Text("Recent lessons only · older lessons may be omitted. We check up to 20 recent candidates and group identical observations on the same path across tasks. Lessons awaiting delivery or file proof do not count. For different wording, choose Compare same file.")
-                    .font(.caption).foregroundColor(.secondary)
+                Text("We group identical lessons for the same file across tasks from up to 20 recent entries. Lessons awaiting delivery or file verification don’t count. Choose Compare same file to check different wording.")
+                    .font(.caption).foregroundColor(studio.muted)
             }
-            Text("Select up to 16 verified sources across files and pages. Compare to review or withdraw them together.")
-                .font(.caption).foregroundColor(.secondary)
+            Text("Select up to 16 verified sources across files and pages. Choose Compare to review them or stop using them together.")
+                .font(.caption).foregroundColor(studio.muted)
         } else {
-            Button("Back to lessons") { browse(.list) }
+            Button("Back to lessons") { browse(.list) }.desktopAction(.navigation)
         }
-        Picker("Was this shared with a task?", selection: Binding(get: { receiver }, set: { task in
+        Picker("Check sharing with", selection: Binding(get: { receiver }, set: { task in
             receiver = task
             if case .explain(let identity, _) = scope {
                 browse(task.isEmpty ? .source(identity, nil) : .explain(identity, task))
@@ -593,17 +626,20 @@ private struct LessonBrowser: View {
                 Text(verbatim: ticket.task["title"].text + " · " + String(ticket.id.prefix(8))).tag(ticket.id)
             }
         }.lineLimit(1)
+        if tickets.isEmpty {
+            Text("There are no tasks to check yet. Choose Open board to get started.").foregroundColor(studio.muted)
+        }
     }
 
     @ViewBuilder private var results: some View {
         if !page["controls"]["enabled"].flag {
             Label("Automatic memory is off. Saved history remains available.", systemImage: "pause.circle")
-                .font(.callout).foregroundColor(.secondary)
+                .font(.callout).foregroundColor(studio.muted)
         }
         if page["unavailable"].flag {
-            Text("This lesson is unavailable.").foregroundColor(.secondary)
+            Label("This lesson is unavailable. Refresh lessons to check again.", systemImage: "exclamationmark.triangle").foregroundColor(studio.colors.warning)
         } else if rows.isEmpty {
-            Text(emptyMessage).foregroundColor(.secondary)
+            Label(emptyMessage, systemImage: "book.closed").studioCard()
         } else if receivingTask != nil {
             ForEach(rows, id: \.id) { receipt in receiptCard(receipt) }
         } else if scope == .recurring {
@@ -616,14 +652,16 @@ private struct LessonBrowser: View {
                             Text(verbatim: first["observation"].text).font(.headline)
                             Text(verbatim: first["path"].text)
                         }
-                        Text("\(group["tasks"].number ?? 0) tasks · \(group["support"].number ?? 0) without recorded or uncertain exposure")
-                            .font(.caption).foregroundColor(.secondary)
+                        Text("\(group["tasks"].number ?? 0) tasks · \(group["support"].number ?? 0) with no known or possible prior sharing on record")
+                            .font(.caption).foregroundColor(studio.muted)
                     }
                 }
                 Divider()
             }
         } else {
-            if scope == .compare { batchActions }
+            if scope == .compare {
+                VStack(alignment: .leading, spacing: studio.gap) { batchActions }.studioCard()
+            }
             if case .source(_, let revision?) = scope {
                 Text(verbatim: "Receipt revision · " + revision).font(.caption).textSelection(.enabled)
             }
@@ -642,14 +680,20 @@ private struct LessonBrowser: View {
         if !page["next"].isNull { return "No matches on this page. Try the next page." }
         if receivingTask != nil { return "No lesson responses recorded for this task." }
         if scope == .recurring { return "No repeated lessons in this window. Try All lessons for older sources." }
-        return "No visible lessons match. Choose All lessons to clear filters."
+        if !query.isEmpty || path != nil || sourceTask != nil { return "No lessons match. Choose All lessons to clear filters." }
+        return "No lessons here yet. Review History for findings from earlier work."
     }
 
     @ViewBuilder private var explanation: some View {
         switch page["match"].text {
-        case "served": Text("A reply to the agent included this lesson. We can’t tell whether the agent followed the advice.")
-        case "selected_unconfirmed": Text("The lesson was selected. We can’t confirm that the agent received it.")
+        case "served":
+            StudioBadge("Sent", .success)
+            Text("A reply to the agent included this lesson. We can’t tell whether the agent followed the advice.")
+        case "selected_unconfirmed":
+            StudioBadge("Selected, delivery unknown", .pending)
+            Text("The lesson was selected. We can’t confirm that the agent received it.")
         case "no_selection":
+            StudioBadge("No selection recorded")
             Text("There’s no record that this lesson was selected for the task.")
             let facts = page["match_facts"]
             if facts["latest_attempt_id"].present {
@@ -664,9 +708,11 @@ private struct LessonBrowser: View {
                     }
                 }.font(.callout)
             }
-            Text("Each attempt can select up to three hints. The source below shows current availability. The records do not explain why this lesson was absent.")
-                .font(.caption).foregroundColor(.secondary)
-        default: Text("The available records cannot establish whether this lesson was selected.")
+            Text("Each run can use up to three hints. We don’t know why this lesson was left out.")
+                .font(.caption).foregroundColor(studio.muted)
+        default:
+            StudioBadge("Unknown", .pending)
+            Text("The available records cannot establish whether this lesson was selected.")
         }
     }
 
@@ -680,19 +726,19 @@ private struct LessonBrowser: View {
             Text("\(desktopWords(receipt["role"].text).capitalized) · \(WorkspaceTicket.providerName(receipt["provider"].text))").font(.headline)
             Text(verbatim: "Attempt " + receipt["attempt_id"].text).font(.caption).textSelection(.enabled)
             if receipt["served_at"].isNull {
-                Text("Delivery unknown · reserved \(receipt["reserved_at"].localTime)").foregroundColor(.orange)
+                Text("Delivery unknown · reserved \(receipt["reserved_at"].localTime)").foregroundColor(studio.colors.warning)
             } else {
-                Text("Local response sent · \(receipt["served_at"].localTime)").foregroundColor(.secondary)
+                Text("Lesson response sent · \(receipt["served_at"].localTime)").foregroundColor(studio.muted)
             }
             ForEach(Array(receipt["items"].items.enumerated()), id: \.offset) { _, item in
                 Divider()
                 if item["availability"] == "unavailable" {
-                    Text("Lesson unavailable").foregroundColor(.secondary)
+                    Text("Lesson unavailable").foregroundColor(studio.muted)
                 } else {
                     sourceDetails(item)
                     Text(matchReason(item)).font(.callout)
                     Text(verbatim: "Receipt revision · " + item["revision"].text).font(.caption).textSelection(.enabled)
-                    Button("Open source and correction options") {
+                    Button("View source or correct it") {
                         model.openLessons(projectID: project, source: item, receiptRevision: item["revision"].text)
                     }
                 }
@@ -711,43 +757,44 @@ private struct LessonBrowser: View {
     @ViewBuilder private var batchActions: some View {
         let support = Set(rows.filter { $0["exposure"] == "none" }.map { $0["task_id"].text })
         Text("Compare selected sources").font(.headline)
-        Text("\(support.count) distinct tasks without recorded or uncertain exposure. A receipt cannot establish influence. Check that at least two qualifying tasks support the same procedure before drafting a guide.")
-            .font(.callout).foregroundColor(.secondary)
+        Text("\(support.count) tasks may count as independent evidence. Check that at least two support the same steps before drafting a guide.")
+            .font(.callout).foregroundColor(studio.muted)
         HStack {
             Button("Draft guide") { model.openLessonDraft(projectID: project, sources: rows, guide: true) }
-                .disabled(support.count < 2)
-            Button("Stop using selection…") { stop(rows) }.disabled(model.busy)
+                .desktopAction(.primary).disabled(support.count < 2)
+            Button("Stop using selected lessons…") { stop(rows) }.desktopAction(.destructive).disabled(model.busy)
         }
     }
 
     private func sourceCard(_ item: J) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             sourceDetails(item)
+            Divider()
             HStack {
-                Button("Open report") { history?(item, false) }
-                Button("Add correction") { history?(item, true) }
-                Button("Stop using…") { stop([item]) }.disabled(model.busy)
+                Button("View finding") { history?(item, false) }.desktopAction(.secondary)
+                Button("Add correction") { history?(item, true) }.desktopAction(.secondary)
+                Button("Stop using…") { stop([item]) }.desktopAction(.destructive).disabled(model.busy)
             }
             if item["availability"] == "awaiting_proof" {
-                Button("Verify evidence…") {
+                Button("Check source file…") {
                     model.submitMemory(projectID: project, revision: revision,
                         change: ["action": "verify", "target": item.lessonIdentity],
-                        confirm: "Verify evidence",
+                        confirm: "Check source file",
                         detail: "Check the accepted file and save proof if it matches.\n\n" + targetDescription(item))
-                }.disabled(model.busy)
+                }.desktopAction(.primary).disabled(model.busy)
             }
             if item["availability"] == "available" {
                 HStack {
                     let chosen = selected.contains(item.lessonIdentity)
-                    Button(chosen ? "Remove from selection" : "Select for Compare") {
+                    Button(chosen ? "Remove from selection" : "Select for comparison") {
                         if chosen {
                             selected.removeAll { $0 == item.lessonIdentity }
                             if selected.isEmpty && scope == .compare { browse(.list) }
                         } else { selected.append(item.lessonIdentity) }
-                    }.disabled(!chosen && selected.count >= 16)
+                    }.desktopAction(.secondary).disabled(!chosen && selected.count >= 16)
                     Button("Draft project note") {
                         model.openLessonDraft(projectID: project, sources: [item], guide: false)
-                    }
+                    }.desktopAction(.primary)
                 }
             }
             HStack {
@@ -763,7 +810,7 @@ private struct LessonBrowser: View {
                 Button("Check sharing") { browse(.explain(item.lessonIdentity, receiver)) }
                     .disabled(!tickets.contains { $0.id == receiver })
                     .help("Choose a task above to see if a reply included this lesson.")
-            }
+            }.desktopAction(.navigation)
         }.taskPanel()
     }
 
@@ -774,13 +821,16 @@ private struct LessonBrowser: View {
         Label { Text(verbatim: item["path"].text).textSelection(.enabled) } icon: { Image(systemName: "doc") }
         Text(verbatim: "Source task · " + taskName(task)).font(.callout).textSelection(.enabled)
         Text("\(desktopWords(item["role"].text).capitalized) · \(WorkspaceTicket.providerName(item["provider"].text)) · Accepted \(item["accepted_at"].localTime)")
-            .font(.caption).foregroundColor(.secondary)
+            .font(.caption).foregroundColor(studio.muted)
         Text(verbatim: "Check · " + (item["check_name"].present ? item["check_name"].text : item["check_id"].text))
-        Text(availability(item)).font(.callout).foregroundColor(.secondary)
+        if item["availability"] == "available" {
+            StudioBadge("Verified source", .success)
+        }
+        Text(availability(item)).font(.callout).foregroundColor(studio.muted)
         if item["exposure"].present {
             Text(exposure(item)).font(.callout).bold()
         }
-        DisclosureGroup("Evidence details") {
+        StudioDisclosure("Evidence details") {
             VStack(alignment: .leading) {
                 Text("Ledger entry \(item.lessonEntry)")
                 Text("Source attempt \(item["attempt_id"].text)")
@@ -790,22 +840,23 @@ private struct LessonBrowser: View {
             }.font(.caption).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
         }
         Button("Open source task") { model.openLessonTask(projectID: project, taskID: task) }
-            .accessibilityLabel("Open source task \(taskName(task))")
+            .desktopAction(.navigation).accessibilityLabel("Open source task \(taskName(task))")
     }
 
     private func availability(_ item: J) -> String {
         switch item["availability"].text {
-        case "available": return "Verified source · matching still depends on the receiving checkout and memory settings."
+        case "available": return "Reuse depends on the task’s files and memory settings."
         case "awaiting_delivery": return "Accepted · waiting for Apply or delivery confirmation."
-        default: return "Unverified file · a fresh match can still check it. Verify evidence before comparing or drafting."
+        case "awaiting_proof": return "File not verified. Choose Check source file before comparing or drafting."
+        default: return "Verification unavailable. Refresh lessons to check again."
         }
     }
 
     private func exposure(_ item: J) -> String {
         switch item["exposure"].text {
-        case "none": return "No matching exposure recorded"
-        case "confirmed": return "Possible echo · matching response confirmed. Excluded from support."
-        default: return "Possible echo · exposure uncertain. Excluded from support."
+        case "none": return "No record of a matching hint"
+        case "confirmed": return "A matching hint was sent to this task. This finding doesn’t count as independent evidence."
+        default: return "A matching hint may have been sent. This finding doesn’t count as independent evidence."
         }
     }
 

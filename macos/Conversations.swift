@@ -12,14 +12,14 @@ enum ConversationSupport {
 
     static func status(provider: String, version: String, versions: [String]?, reason: String = "",
                        locallyChecked: Bool = false) -> String {
-        guard provider == "codex" else { return "Unavailable · Read-only conversations require Codex." }
+        guard provider == "codex" else { return "Chat currently works with Codex only." }
         guard !version.isEmpty else { return "Version unknown. Check the Codex installation and try again." }
         if !reason.isEmpty { return "Unavailable · " + reason }
         guard let versions else {
-            return "Conversation support unknown. Reload compatibility status in Providers or update AgentPane."
+            return "Chat support is unknown. Refresh compatibility in AI tools or update AgentPane."
         }
         guard versions.contains(version) else {
-            return "This version isn’t listed for conversations. Check the installed version in Providers."
+            return "This Codex version isn’t listed for Chat. Check compatibility in AI tools."
         }
         let source = locallyChecked ? "Checked on this Mac" : "Supported version"
         return "\(source) · \(conversationModel) at \(conversationEffort) effort · Read-only profile required"
@@ -51,7 +51,7 @@ private func conversationAccess(_ action: String) -> String {
     case "submit", "steer": effect = "Send this input to the current Codex session."
     default: return ""
     }
-    return effect + " Codex can read project files for this session. Multiple paid requests can use your account quota. This grants no permission to edit files."
+    return effect + " Codex can read project files but can’t edit them. This may use credits for several requests."
 }
 
 private func validText(_ text: String, limit: Int = 12 * 1024) -> Bool {
@@ -118,6 +118,7 @@ private extension DesktopModel {
 
 @MainActor
 struct ConversationsView: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
 
     var body: some View {
@@ -125,13 +126,16 @@ struct ConversationsView: View {
             ConversationProject(model: model, project: model.projectID)
                 .id([identity.instanceKey, identity.incarnation, model.projectID])
         } else {
-            VStack(spacing: 12) {
-                Text("Choose a project to read saved conversations or start a new one.")
-                Button("Open Projects") { model.navigate(.projects) }
-            }
+            VStack(alignment: .leading, spacing: studio.gap) {
+                Label("Ask about your project", systemImage: "bubble.left.and.bubble.right").font(studio.title)
+                Text("Choose a project to see its chats or start a new one.").foregroundColor(studio.muted)
+                Button("Open Projects") { model.navigate(.projects) }.desktopAction(.primary)
+            }.studioCard().padding(studio.inset)
         }
     }
 }
+
+private let noteEditorHeight: CGFloat = 302
 
 private struct ConversationCatalog {
     var rows: [String: [J]] = [:]
@@ -152,6 +156,7 @@ private struct ConversationCatalog {
 
 @MainActor
 private struct ConversationProject: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     let project: String
     @State private var page = ConversationPage.start
@@ -164,7 +169,7 @@ private struct ConversationProject: View {
     @State private var admissionID = ""
     @State private var drafts: [String: String] = [:]
     @State private var instructions = defaultConversationInstructions
-    @State private var showInstructions = false
+    @State private var showInstructions = true
     @State private var configID = ""
     @State private var saved: SavedMutation?
     @State private var receipt: J = .null
@@ -172,6 +177,7 @@ private struct ConversationProject: View {
     @State private var writingNote: J = .null
     @State private var checkingVersion = false
     @State private var sideQuestion = false
+    @State private var noticeHeight: CGFloat = 0
 
     private var key: J { ["context": model.conversationKey, "reload": .int(Int64(reload))] }
     private var current: Bool { catalog.key == key && !model.busy }
@@ -202,35 +208,61 @@ private struct ConversationProject: View {
         }.sorted { $0["updated_at"].text > $1["updated_at"].text }
     }
 
-    var body: some View {
+    private var notices: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Button("New conversation") { open(.start) }
-                Button("Chat setup") { open(.setup) }
-                Button("Refresh history") { reload += 1; model.refresh() }
-                Spacer()
-                Button("Project setup") { model.openProjectSetup() }
-                Button("Providers") { model.openProviders(.overview) }.desktopAction(.navigation)
-            }
-            if !failure.isEmpty { Text(verbatim: failure).foregroundColor(.red) }
+            if !failure.isEmpty { Text(verbatim: failure).foregroundColor(studio.colors.bad) }
             if checkingVersion { ProgressView("Checking Codex compatibility…").controlSize(.small) }
             if destination == .setup || (destination == .start && currentAdmissions.isEmpty) {
                 ConversationInspection(model: model, support: $codexSupport)
             }
             if !model.target.isNull {
                 HStack {
-                    Text("Opened from Needs attention. Controls require the same recovery item.")
-                    Button("Leave attention") { open(.start) }
+                    Text("You opened this request from Needs you. These actions apply only to this request.")
+                    Button("Leave request") { open(.start) }
                 }
             }
             recovery
             Divider()
-            HSplitView {
-                sidebar.frame(minWidth: 182, idealWidth: 220, maxWidth: 300).padding(.trailing, 8)
-                content.frame(maxWidth: .infinity, maxHeight: .infinity).padding(.leading, 10)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .background {
+            GeometryReader { bounds in
+                Color.clear
+                    .onAppear { noticeHeight = bounds.size.height }
+                    .onChange(of: bounds.size.height) { noticeHeight = $0 }
             }
         }
-        .padding(12)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: studio.gap) {
+            HStack(spacing: studio.gap) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Ask about your project").font(studio.title)
+                    Text("Chat uses Codex. It can read project files but can’t edit them.")
+                        .foregroundColor(studio.muted)
+                }
+                Spacer()
+                Button("Set up chat") { open(.setup) }.desktopAction(.secondary)
+                Button("Project setup") { model.openProjectSetup() }.desktopAction(.navigation)
+                Button("AI tools") { model.openProviders(.overview) }.desktopAction(.navigation)
+            }
+            GeometryReader { bounds in
+                let minimumPaneHeight: CGFloat = 340 + (writingNote.isNull ? 0 : noteEditorHeight)
+                let remainingHeight = bounds.size.height - noticeHeight - studio.gap
+                ScrollView {
+                    VStack(alignment: .leading, spacing: studio.gap) {
+                        notices
+                        HSplitView {
+                            sidebar.studioCard().frame(minWidth: 204, idealWidth: 244, maxWidth: 320).padding(.trailing, studio.gap)
+                            content.frame(maxWidth: .infinity, maxHeight: .infinity).padding(.leading, studio.gap)
+                        }
+                        .frame(height: max(minimumPaneHeight, remainingHeight))
+                    }
+                }
+            }
+        }
+        .padding(studio.inset)
         .disabled(checkingVersion)
         .protectEdits(model, name: "conversation", when: instructions != defaultConversationInstructions || !drafts.isEmpty)
         .task(id: key) { await load(key) }
@@ -251,18 +283,24 @@ private struct ConversationProject: View {
     }
 
     private func label(_ item: J) -> String {
-        let name = item["is_probe"].flag ? "Profile test" : "Conversation"
+        let name = item["is_probe"].flag ? "Chat test" : "Conversation"
         return "\(name) · \(item["state"].readable)\n\(item["created_at"].localTime) · \(item.id.prefix(8))"
     }
 
     private var sidebar: some View {
         VStack(alignment: .leading) {
-            Text("Saved conversations").font(.headline)
-            TextField("Filter by date, state or ID", text: $filter).desktopFind()
+            Text("Conversations").font(.title3.bold())
+            Button { open(.start) } label: {
+                Label("New conversation", systemImage: "plus").frame(maxWidth: .infinity)
+            }.desktopAction(.primary)
+            Button { reload += 1; model.refresh() } label: {
+                Label("Refresh history", systemImage: "arrow.clockwise")
+            }.desktopAction(.navigation)
+            TextField("Filter by date, status or ID", text: $filter).desktopFind()
             if !current && failure.isEmpty { ProgressView("Loading conversations…").controlSize(.small) }
             if current && conversations.isEmpty {
                 Text(filter.isEmpty ? "No saved conversations." : "No matches in loaded conversations.")
-                    .foregroundColor(.secondary)
+                    .foregroundColor(studio.muted)
             }
             List(selection: Binding<String?>(get: { selectedID.isEmpty ? nil : selectedID }, set: { id in
                 guard current, let item = conversations.first(where: { $0.id == id }) else { return }
@@ -270,12 +308,16 @@ private struct ConversationProject: View {
                                                admission: item["admission_id"].text, probe: item["is_probe"].flag)))
             })) {
                 ForEach(conversations, id: \.id) { item in
-                    Text(verbatim: label(item)).font(.callout).tag(item.id).help(item.id)
+                    Label {
+                        Text(verbatim: label(item)).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        Image(systemName: item["is_probe"].flag ? "checkmark.circle" : "bubble.left")
+                    }.frame(minHeight: studio.row).tag(item.id).help(item.id)
                 }
             }.accessibilityLabel("Saved conversations").disabled(!current)
             more("list", "Load more conversations")
             if current && !catalog.source.isEmpty {
-                Button("Open task source") { open(.history(ConversationLink(id: catalog.source, probe: false))) }
+                Button("Open linked chat") { open(.history(ConversationLink(id: catalog.source, probe: false))) }
                     .help("Read the conversation linked to the selected task.")
             }
         }
@@ -286,15 +328,19 @@ private struct ConversationProject: View {
         case .start:
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text(sideQuestion ? "Side question from Watch" : "New conversation").font(.title2.bold())
-                    if sideQuestion {
-                        Text("Review your question here. The running task receives no message. This conversation does not include the task’s terminal output or separate workspace.")
+                    HStack {
+                        Label("Codex", systemImage: "bubble.left").font(.title3.bold())
+                        Text(verbatim: model.project["display_name"].text).foregroundColor(studio.muted)
+                        Spacer()
+                        StudioBadge("Read only")
                     }
-                    Text("Ask Codex about your files without changing them. Sending a message can use credits.")
+                    if sideQuestion {
+                        Text("Question from Watch · Your task won’t receive this message. Chat can’t see its terminal output or separate workspace.")
+                    }
                     if current && currentAdmissions.isEmpty {
                         starter
                     } else if !current && failure.isEmpty {
-                        Text("Checking saved conversations and profiles…").foregroundColor(.secondary)
+                        Text("Checking saved conversations and profiles…").foregroundColor(studio.muted)
                     }
                     if currentAdmissions.count > 1 || (!currentAdmissions.isEmpty && admissionID.isEmpty) {
                         Picker("Chat profile", selection: $admissionID) {
@@ -313,15 +359,15 @@ private struct ConversationProject: View {
                             .id(admission.id)
                     } else if current {
                         if !currentAdmissions.isEmpty {
-                            Text("Choose an active profile to write your first message.")
+                            Text("Choose a chat profile to begin.")
                         }
                         if let draft = drafts[""] { Text(verbatim: draft).textSelection(.enabled) }
                     }
                     profilePaging
-                }.frame(maxWidth: .infinity, alignment: .leading).padding(.trailing, 8)
+                }.studioCard().padding(1)
             }
         case .setup:
-            ScrollView { setup.padding(.trailing, 8) }
+            ScrollView { setup.studioCard().padding(1) }
         case .history(let link):
             ConversationThread(model: model, project: project, link: link, key: key, receipt: receipt,
                                input: draft(link.id), writingNote: $writingNote, send: sendFromSelection)
@@ -457,13 +503,13 @@ private struct ConversationProject: View {
 
     @ViewBuilder private var recovery: some View {
         if let recorded, model.pending == nil {
-            Button("Open confirmed conversation") { open(.history(recorded)) }
+            Button("Open confirmed conversation") { open(.history(recorded)) }.desktopAction(.secondary)
         } else if let saved, model.pending?.id == saved.id {
             VStack(alignment: .leading, spacing: 4) {
                 if model.pending?.reconciliationID != nil {
                     Text("Check reconciliation status above. The original request remains saved.")
                 } else {
-                    Text("Keep the saved request. Use Check request status above before sending more input.")
+                    Text("Your original request is saved. Choose Check request status before sending another message.")
                 }
                 if receipt["found"].flag {
                     HStack {
@@ -477,7 +523,7 @@ private struct ConversationProject: View {
                         }
                     }
                     if receipt["retained_uncertainty_session_id"].isIdentifier && receipt["delivery_state"] == "unknown" {
-                        Text("Delivery remains unknown. Open the recorded conversation to review whether separate work is safe.")
+                        Text("We don’t know if the message arrived. Open the recorded conversation before sending anything again.")
                     }
                 } else if !receipt.isNull {
                     Text("No matching receipt was found. Delivery remains unknown.")
@@ -485,8 +531,10 @@ private struct ConversationProject: View {
                         Button(title + "…") { model.reviewConversationRepair(receipt: receipt) }
                     }
                 }
-                Button("Diagnostics") { model.navigate(.diagnostics) }
-            }.font(.callout)
+                Button("Diagnostics") { model.navigate(.diagnostics) }.desktopAction(.navigation)
+            }
+            .font(.callout).padding(studio.gap)
+            .background(studio.colors.warningFill, in: RoundedRectangle(cornerRadius: 10))
         }
     }
 
@@ -566,7 +614,7 @@ private struct ConversationProject: View {
                 review(operation, title, detail)
             } catch {
                 guard model.page == .conversations, model.projectID == project else { return }
-                model.showError("Couldn’t check Codex compatibility. Check Providers and try again. No model request was sent.")
+                model.showError("Couldn’t check Codex compatibility. Check AI tools and try again. No model request was sent.")
             }
         }
     }
@@ -584,7 +632,7 @@ private struct ConversationProject: View {
         do {
             let bounded = operation["action"] == "with_knowledge" ? body : operation
             guard try encoder.encode(bounded).count <= 16 * 1024 else {
-                model.showError("The encoded request exceeds 16 KiB. Shorten the input or select fewer notes.")
+                model.showError("The message and notes are too large to send together. Shorten the message or remove notes.")
                 return
             }
         } catch {
@@ -620,8 +668,8 @@ private struct ConversationProject: View {
         } else if codexSupport == .unchecked {
             Text("Checking whether this Codex installation can prepare a read-only profile…")
         } else if codexSupport == .unavailable {
-            Text("Check Codex support for conversations in Providers. Task access is separate.")
-            Button("Check provider support") { model.openProviders(.overview) }.desktopAction(.navigation)
+            Text("Check Codex support for conversations in AI tools. Task access is separate.")
+            Button("Open AI tools") { model.openProviders(.overview) }.desktopAction(.navigation)
         } else if configurations.isEmpty {
             initialSettings
         } else if catalog.more.contains("profiles") || catalog.more.contains("admissions") {
@@ -637,7 +685,7 @@ private struct ConversationProject: View {
            execution["configurations"].items.isEmpty {
             Text("First, save settings for this project. Chat can read your files without changing them.")
             Text("This also sets defaults for future Single agent tasks. You’ll still need to verify task access in Project setup.")
-                .font(.callout).foregroundColor(.secondary)
+                .font(.callout).foregroundColor(studio.muted)
             Button("Save project settings…") {
                 let configuration: J = ["testing_coverage": "moderate", "documentation_policy": .string(writerDefaultDocumentationPolicy),
                                         "guidance_paths": [], "checks": []]
@@ -655,20 +703,20 @@ private struct ConversationProject: View {
                 }
             }.desktopAction(.primary).disabled(!current || model.conversationHeld)
         } else {
-            Text("Couldn’t confirm the project settings. Refresh history before continuing.").foregroundColor(.red)
+            Text("Couldn’t confirm the project settings. Refresh history before continuing.").foregroundColor(studio.colors.bad)
         }
     }
 
     private var setup: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Set up chat").font(.title2.bold())
+                Label("Set up chat", systemImage: "lock.shield").font(.title2.bold())
                 DesktopHelp("Read-only chat", "Sign in through the Codex CLI. The profile uses \(conversationModel) at \(conversationEffort) effort. It grants no permission to edit files. AgentPane checks access again before starting each conversation.")
             }
-            Text("Save settings and check your connection for free. Then run a test with credits, review the reply and enable chat.")
-                .foregroundColor(.secondary)
+            Text("Save settings → Check connection → Send test → Review reply → Enable chat")
+                .foregroundColor(studio.muted)
             if codexSupport == .unavailable {
-                Text("Check Providers before preparing a new profile. A previously prepared profile uses its original Codex installation.").foregroundColor(.orange)
+                Text("Check AI tools before preparing a new profile. A previously prepared profile uses its original Codex installation.").foregroundColor(studio.colors.warning)
             }
             let profiles = catalog.profiles.filter { $0.qualified && $0["execution_config_revision_id"].text == configurations.first?.id }
             if profiles.isEmpty {
@@ -678,10 +726,10 @@ private struct ConversationProject: View {
                     chatSetup(profile)
                     Divider()
                 }
-                DisclosureGroup("Save another chat profile") { profileEditor }
+                StudioDisclosure("Save another chat profile") { profileEditor }
             }
             if profiles.count < catalog.profiles.count {
-                DisclosureGroup("Previous settings and tests") {
+                StudioDisclosure("Previous settings and tests") {
                     ForEach(catalog.profiles.filter { !profiles.contains($0) }, id: \.id) { profile in
                         profileInfo(profile)
                         ForEach(admissions(for: profile), id: \.id) { item in
@@ -709,7 +757,7 @@ private struct ConversationProject: View {
             }
             if let config = configurations.first(where: { $0.id == configID }) {
                 let settings = config["configuration"]
-                DisclosureGroup("Review saved settings") {
+                StudioDisclosure("Review saved settings") {
                     VStack(alignment: .leading) {
                         Text(verbatim: "Base commit · " + settings["base_revision"].text)
                         Text(verbatim: "Testing · " + settings["testing_coverage"].text)
@@ -720,12 +768,12 @@ private struct ConversationProject: View {
                         Text(verbatim: "Configuration hash · " + config["content_hash"].text)
                     }.font(.callout).textSelection(.enabled)
                 }
-                DisclosureGroup("Instructions for Codex", isExpanded: $showInstructions) {
+                StudioDisclosure("Instructions for Codex", isExpanded: $showInstructions) {
                     TextEditor(text: $instructions).frame(height: 90).accessibilityLabel("Profile instructions")
-                    Text("\(instructions.utf8.count) / 12288 bytes").font(.caption).foregroundColor(.secondary)
+                    Text("\(instructions.utf8.count) / 12288 bytes").font(.caption).foregroundColor(studio.muted)
                 }
                 if config.id != configurations.first?.id {
-                    Text("You can save this profile. Choose the latest configuration to prepare it for new conversations.")
+                    Text("Choose the latest settings for new chats. You can still save this profile with the older settings.")
                 } else if !validText(instructions) {
                     Text("Enter instructions of up to 12,288 bytes. Keep credentials out of this field.").font(.callout)
                 }
@@ -758,9 +806,9 @@ private struct ConversationProject: View {
             admissionInfo(item, profile: profile)
         }
         if codexSupport == .unavailable {
-            Button("Check provider support") { model.openProviders(.overview) }.desktopAction(.navigation)
+            Button("Open AI tools") { model.openProviders(.overview) }.desktopAction(.navigation)
         } else if checks.contains(where: { $0["recorded_state"].oneOf("prepared", "proven", "probing", "active") }) {
-            DisclosureGroup("Check a different Codex installation") { checkConnection(profile) }
+            StudioDisclosure("Check a different Codex installation") { checkConnection(profile) }
         } else {
             checkConnection(profile)
         }
@@ -774,7 +822,7 @@ private struct ConversationProject: View {
     }
 
     private func profileInfo(_ profile: J) -> some View {
-        DisclosureGroup(profile["model"].text + " · " + profile["effort"].text + " · Profile details") {
+        StudioDisclosure(profile["model"].text + " · " + profile["effort"].text + " · Profile details") {
             VStack(alignment: .leading, spacing: 6) {
                 Text(verbatim: "Profile · " + profile.id)
                 Text(verbatim: "Configuration · " + profile["execution_config_revision_id"].text)
@@ -790,9 +838,9 @@ private struct ConversationProject: View {
         let latest = profile["execution_config_revision_id"].text == configurations.first?.id
         return VStack(alignment: .leading, spacing: 5) {
             switch item["recorded_state"].text {
-            case "prepared": Label("Connection checked", systemImage: "checkmark.circle")
-            case "probing": Text("Test in progress. Review the reply before enabling chat.")
-            case "proven": Label("Test passed", systemImage: "checkmark.circle")
+            case "prepared": StudioBadge("Connection checked", .success)
+            case "probing": StudioBadge("Waiting for the test reply", .pending)
+            case "proven": StudioBadge("Test passed", .success)
             case "active":
                 if latest && profile.qualified {
                     Button("Start a conversation") {
@@ -802,23 +850,23 @@ private struct ConversationProject: View {
                 } else {
                     Text("Enabled for an earlier configuration.")
                 }
-            case "invalidated": Text("The test needs to be repeated. Check your connection first.").foregroundColor(.orange)
+            case "invalidated": Text("The test needs to be repeated. Check your connection first.").foregroundColor(studio.colors.warning)
             default: Text(verbatim: "Chat access · \(item["recorded_state"].readable)")
             }
-            DisclosureGroup("Verification details") {
+            StudioDisclosure("Verification details") {
                 Text(verbatim: "Admission \(item.id)").textSelection(.enabled)
                 if evidence.isDigest {
                     Text(verbatim: "Evidence hash · " + evidence.text).font(.caption).textSelection(.enabled)
                 }
             }
             if probe.isIdentifier {
-                Button("Review profile test") {
+                Button("Review test reply") {
                     open(.history(ConversationLink(id: probe.text, admission: item.id, probe: true)))
                 }.disabled(!current)
             }
             if latest && profile.qualified && item["recorded_state"] == "prepared" {
                 Text(verbatim: conversationAccess("probe")).fixedSize(horizontal: false, vertical: true)
-                Button("Run test with credits…") {
+                Button("Send test message…") {
                     submit(["action": "probe", "operation_id": .string(UUID().uuidString), "admission_id": item["id"]],
                            "Test conversation profile", "Ask Codex to describe this repository.\n\(profile["model"].text) · \(profile["effort"].text) effort\nProfile \(profile.id)\nAdmission \(item.id)")
                 }.desktopAction(.primary).disabled(!current || model.conversationHeld)
@@ -944,6 +992,7 @@ private struct ConversationHistory {
 
 @MainActor
 private struct ConversationThread: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     let project: String
     let link: ConversationLink
@@ -959,7 +1008,8 @@ private struct ConversationThread: View {
     @State private var linkOnly = false
     @State private var useFirstSelectedMessage = false
 
-    private var canCreateTasks: Bool { model.state.workflowForProject(project).canCreateTasks }
+    private var canCreateTasks: Bool { model.state.canAddTask(to: project) }
+    private var projectArchived: Bool { model.state.row("projects", project)["archived"].flag }
 
     private var conversation: J { history.conversation }
     private var ready: Bool {
@@ -985,18 +1035,20 @@ private struct ConversationThread: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if !writingNote.isNull {
-                ConversationNoteDraft(model: model, project: project, message: writingNote,
-                                      enabled: ready && history.messages.contains(writingNote)) { writingNote = .null }
+                ScrollView {
+                    ConversationNoteDraft(model: model, project: project, message: writingNote,
+                                          enabled: ready && history.messages.contains(writingNote)) { writingNote = .null }
+                }.frame(maxHeight: noteEditorHeight).layoutPriority(1)
             }
             if !failure.isEmpty {
-                Text(verbatim: failure).foregroundColor(.red)
+                Text(verbatim: failure).foregroundColor(studio.colors.bad)
                 Text("Refresh history or select a conversation again. No replacement was opened.")
             } else if conversation.isNull || !history.matches(model.target) {
                 ProgressView("Loading recorded messages…")
             } else {
                 HStack {
-                    Text(conversation["is_probe"].flag ? "Profile test" : "Conversation").font(.title2.bold())
-                    Text(verbatim: conversation["state"].readable)
+                    Text(conversation["is_probe"].flag ? "Chat test" : "Conversation").font(.title2.bold())
+                    StudioBadge(conversation["state"].readable)
                     Spacer()
                     if !ready { ProgressView().controlSize(.small) }
                 }
@@ -1037,24 +1089,26 @@ private struct ConversationThread: View {
     private var controls: some View {
         VStack(alignment: .leading, spacing: 5) {
             if conversation["is_probe"].flag && history.detail["admission"]["recorded_state"] == "proven" {
-                Text("Test passed. Review the reply below, then open Chat setup and choose Enable chat.")
+                Text("Test passed. Review the reply below, then open Set up chat and choose Enable chat.")
             } else if !conversation["binding_valid"].flag || conversation["state"] == "history_only" {
                 Text("History only. Start a new conversation with a verified profile.")
             } else if history.detail["unresolved_operation"].flag || conversation["state"] == "recovery_required" {
-                Text("Check the saved request and refresh history. Reconciliation checks process exit and preserves any unknown delivery.")
+                Text("Check request status, then refresh history. Checking whether Codex stopped won’t tell you if your message arrived.")
             } else if history.detail["admission"]["recorded_state"] != "active" && !conversation["is_probe"].flag {
-                Text("This profile is no longer active. Review Chat setup.")
+                Text("This profile is no longer active. Open Set up chat.")
             }
             if idle && conversation["reservation_state"] == "released" {
                 Text(verbatim: conversationAccess("resume")).fixedSize(horizontal: false, vertical: true)
             }
             HStack {
                 if running {
-                    Button("Interrupt turn…") { control("interrupt_turn", "Interrupt turn", "Stop this reply and keep the session reserved for follow-up.") }
+                    Button("Stop reply…") {
+                        control("interrupt_turn", "Stop reply", "Stop this reply and keep the session reserved for follow-up.")
+                    }.desktopAction(.secondary)
                 }
                 if idle && live {
-                    Button("Disconnect idle session…") {
-                        control("disconnect_idle", "Disconnect idle session", "Stop the idle agent. Ready tasks may start when the slot opens if this project starts queued tasks automatically.")
+                    Button("Disconnect Codex…") {
+                        control("disconnect_idle", "Disconnect Codex", "Stop the idle agent. Ready tasks may start when the slot opens if this project starts queued tasks automatically.")
                     }
                 }
                 if idle && conversation["reservation_state"] == "released" {
@@ -1063,8 +1117,8 @@ private struct ConversationThread: View {
                     }.desktopAction(.primary)
                 }
                 if canReconcile && model.pending == nil {
-                    Button("Reconcile process state…") {
-                        control("reconcile", "Reconcile process state", "Verify process exit before releasing capacity. This will not resend input.")
+                    Button("Check whether Codex stopped…") {
+                        control("reconcile", "Check whether Codex stopped", "Verify process exit before releasing capacity. This will not resend input.")
                     }
                 }
             }.disabled(model.conversationHeld)
@@ -1092,7 +1146,7 @@ private struct ConversationThread: View {
                     return target["kind"] == "recovery_record" && target["project_id"].text == project &&
                         target["recovery_id"].text == record.id && target["attempt_id"] == record["attempt_id"]
                 }) {
-                    Button("Review recovery in Decisions") { model.navigate(.decisions, target: item["target"]) }
+                    Button("Review recovery in Needs you") { model.navigate(.decisions, target: item["target"]) }
                         .disabled(!ready)
                 }
             }
@@ -1119,20 +1173,22 @@ private struct ConversationThread: View {
             search.isEmpty || $0.heading.localizedCaseInsensitiveContains(search) || $0.text.localizedCaseInsensitiveContains(search)
         }
         return ScrollViewReader { proxy in
-            TextField("Find a recorded message or tool summary", text: $search).desktopFind(priority: 1)
+            TextField("Search messages and tool summaries", text: $search).desktopFind(priority: 1)
             HStack {
                 Button("First") { proxy.scrollTo("first", anchor: .top) }
                 Button("Latest") { proxy.scrollTo("latest", anchor: .bottom) }
                 if !search.isEmpty { Text("\(entries.count) matches") }
                 Spacer()
                 if !conversation["is_probe"].flag {
-                    Button("Task sources (\(selected.count))") { proxy.scrollTo("sources", anchor: .top) }
+                    if !projectArchived {
+                        Button("Task sources (\(selected.count))") { proxy.scrollTo("sources", anchor: .top) }
+                    }
                     Button("Message") { proxy.scrollTo("compose", anchor: .bottom) }
                 }
             }.controlSize(.small)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
-                    sessionInfo.id("first")
+                    sessionInfo.studioCard().id("first")
                     if entries.isEmpty { Text(search.isEmpty ? "No recorded messages yet." : "No matches.") }
                     ForEach(entries) { entry in
                         row(entry)
@@ -1140,7 +1196,10 @@ private struct ConversationThread: View {
                     Divider().id("latest")
                     if !conversation["is_probe"].flag {
                         if canCreateTasks {
-                            promotion.id("sources")
+                            promotion.studioCard().id("sources")
+                        } else if projectArchived {
+                            Text("This project is archived. You can’t create tasks from this conversation.")
+                                .foregroundColor(studio.muted)
                         } else {
                             VStack(alignment: .leading, spacing: 8) {
                                 Text("Finish project setup to create tasks from this conversation.")
@@ -1150,7 +1209,7 @@ private struct ConversationThread: View {
                         ConversationComposer(model: model, project: project, binding: conversation,
                                              action: conversation["state"] == "running" ? "steer" : "submit",
                                              input: $input, ready: running || (idle && live), send: send)
-                            .id("compose")
+                            .studioCard().id("compose")
                     }
                 }.padding(.trailing, 8)
             }.accessibilityLabel("Recorded conversation history")
@@ -1162,8 +1221,8 @@ private struct ConversationThread: View {
         let requests = history.detail["requests"].items
         return VStack(alignment: .leading, spacing: 6) {
             Text(verbatim: "\(profile["model"].text) · \(profile["effort"].text) · \(conversation["created_at"].localTime)")
-            Text("Bounded history with tool summaries. Raw tool output is unavailable.").foregroundColor(.secondary)
-            DisclosureGroup("Retained session and profile") {
+            Text("History may be incomplete. It includes tool summaries only.").foregroundColor(studio.muted)
+            StudioDisclosure("Retained session and profile") {
                 VStack(alignment: .leading) {
                     Text(verbatim: "Conversation " + link.id)
                     Text(verbatim: "Generation " + conversation["generation"].text)
@@ -1177,7 +1236,7 @@ private struct ConversationThread: View {
                 }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
             }
             if !requests.isEmpty {
-                DisclosureGroup("Denied or unsupported requests (\(requests.count))") {
+                StudioDisclosure("Denied or unsupported requests (\(requests.count))") {
                     Text("Recorded requests grant no permission. Answer text questions with a follow-up.")
                     ForEach(requests.indices, id: \.self) { index in
                         let request = requests[index]
@@ -1190,12 +1249,13 @@ private struct ConversationThread: View {
 
     private func row(_ entry: ConversationEntry) -> some View {
         let message = entry.message
+        let mine = message["source"]["kind"] == "user"
         return VStack(alignment: .leading, spacing: 6) {
             Text(verbatim: entry.heading).font(.headline)
             Text(verbatim: entry.text).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             ReportLinks(model: model, source: nil, text: entry.text)
             if !message.isNull && !message["selectable"].flag {
-                Text("Incomplete or unconfirmed. Unavailable as a source.").font(.caption)
+                Text("This message is incomplete or unconfirmed. You can’t attach it to a task.").font(.caption)
             } else if message["selectable"].flag {
                 HStack {
                     if !conversation["is_probe"].flag && canCreateTasks {
@@ -1205,11 +1265,11 @@ private struct ConversationThread: View {
                             useFirstSelectedMessage = false
                         })).accessibilityLabel("Include message \(entry.id) from \(entry.heading) as a task source")
                     }
-                    Button("Save as knowledge") { writingNote = message }
+                    Button("Draft a note") { writingNote = message }.desktopAction(.navigation)
                         .disabled(!writingNote.isNull || model.conversationHeld)
-                        .accessibilityLabel("Save message \(entry.id) as knowledge")
+                        .accessibilityLabel("Draft a note from message \(entry.id)")
                 }.disabled(!ready)
-                DisclosureGroup("Source details") {
+                StudioDisclosure("Source details") {
                     Text(verbatim: "Message \(message.id)\nContent hash \(message["content_hash"].text)\n\(message["coverage"].readable)")
                         .font(.caption).textSelection(.enabled)
                 }
@@ -1217,8 +1277,11 @@ private struct ConversationThread: View {
             if !entry.manifestID.isEmpty {
                 ConversationManifest(model: model, project: project, message: message, id: entry.manifestID)
             }
-            Divider()
-        }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(studio.gap)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(mine ? studio.colors.soft : studio.colors.paper, in: RoundedRectangle(cornerRadius: 12))
+        .padding(mine ? .leading : .trailing, studio.inset)
     }
 
     private var promotion: some View {
@@ -1229,16 +1292,16 @@ private struct ConversationThread: View {
         let firstUserMessage = sources.first { $0["source"]["kind"] == "user" }
         return VStack(alignment: .leading, spacing: 6) {
             Text("Create task from conversation").font(.headline)
-            Text("The task keeps the conversation link. Selected messages are references unless you choose to copy your request.")
+            Text("The task links to this chat. Selected messages are references. You can copy the first message you wrote in the selection into the task request.")
             if changed {
-                Text("A selected message changed or is unavailable. Clear the selection and review current messages.").foregroundColor(.red)
+                Text("A selected message changed or is unavailable. Clear the selection and review current messages.").foregroundColor(studio.colors.bad)
             } else if sources.isEmpty {
                 Toggle("Link this conversation without excerpts", isOn: $linkOnly)
-                if linkOnly { Text("The task starts blank. No message text is copied.").foregroundColor(.secondary) }
+                if linkOnly { Text("The task starts blank. No message text is copied.").foregroundColor(studio.muted) }
             } else {
                 Text("\(sources.count) / 16 messages · \(bytes) / 24576 bytes")
-                if exceeds { Text("Remove messages to stay within both limits.").foregroundColor(.red) }
-                DisclosureGroup("Review selected excerpts") {
+                if exceeds { Text("Remove messages to stay within both limits.").foregroundColor(studio.colors.bad) }
+                StudioDisclosure("Review selected excerpts") {
                     ForEach(sources, id: \.id) { message in
                         VStack(alignment: .leading) {
                             Text(message["source"]["kind"] == "user" ? "You" : "Assistant").font(.headline)
@@ -1264,7 +1327,7 @@ private struct ConversationThread: View {
                                     "previews": .array(sources), "original_request": request]
                     if sources.isEmpty { draft["link_only"] = true }
                     model.promote(draft)
-                }.disabled(!ready || changed || exceeds || (sources.isEmpty && !linkOnly))
+                }.desktopAction(.secondary).disabled(!ready || changed || exceeds || (sources.isEmpty && !linkOnly))
                 Button("Clear selection") { selected.removeAll(); linkOnly = false; useFirstSelectedMessage = false }
             }
         }
@@ -1325,7 +1388,7 @@ private struct ConversationAttachment {
                       !entry["title"].text.isEmpty, !entry["statement"].text.isEmpty else { throw DesktopError.invalid }
                 lines.append("Included · \(entry["title"].text) · \(revision)\n" + entry["statement"].text)
                 index += 1
-            case "omitted_byte_limit": lines.append("Omitted in full at the size limit · " + revision)
+            case "omitted_byte_limit": lines.append("Not included because it didn’t fit · " + revision)
             default: throw DesktopError.invalid
             }
             if !item["warning"].text.isEmpty { lines.append(item["warning"].text) }
@@ -1339,6 +1402,7 @@ private struct ConversationAttachment {
 
 @MainActor
 private struct ConversationComposer: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     let project: String
     let binding: J
@@ -1359,7 +1423,7 @@ private struct ConversationComposer: View {
     private var title: String {
         switch action {
         case "start": return "Start conversation"
-        case "steer": return "Steer active turn"
+        case "steer": return "Guide current reply"
         default: return "Send follow-up"
         }
     }
@@ -1371,12 +1435,14 @@ private struct ConversationComposer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(action == "start" ? "First message" : "Follow-up or steering message").font(.headline)
+            Text(action == "start" ? "Your question" : action == "steer" ? "Guide this reply" : "Your message").font(.headline)
             TextEditor(text: Binding(get: { input }, set: { invalidate(); input = $0 }))
-                .frame(height: 100).accessibilityLabel("Conversation message")
+                .frame(height: 100).padding(6)
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(studio.border))
+                .accessibilityLabel("Conversation message")
                 .disabled(model.pending?.recovery == .conversation)
             Text("\(input.utf8.count) / 12288 bytes · Answer text questions with a follow-up.").font(.caption)
-            DisclosureGroup("Project notes (\(notes.count) / 16)") {
+            StudioDisclosure("Project notes (\(notes.count) / 16)") {
                 noteSearch
                 ForEach(notes) { note in selectedNote(note) }
             }.disabled(work != nil || model.conversationHeld || !ready)
@@ -1384,10 +1450,10 @@ private struct ConversationComposer: View {
                 Button("Preview notes for this message") { preview() }.disabled(!canSend)
                 if let attachment {
                     Text(verbatim: attachment.summary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                    Toggle("I confirm these exact revisions and omissions for this message.", isOn: $confirmed)
+                    Toggle("I reviewed which note versions will be sent and which will be left out.", isOn: $confirmed)
                 }
             }
-            if !failure.isEmpty { Text(verbatim: failure).foregroundColor(.red) }
+            if !failure.isEmpty { Text(verbatim: failure).foregroundColor(studio.colors.bad) }
             if work != nil { ProgressView("Checking notes…").controlSize(.small) }
             if ready {
                 Text(verbatim: conversationAccess(action)).font(.callout).fixedSize(horizontal: false, vertical: true)
@@ -1397,7 +1463,7 @@ private struct ConversationComposer: View {
                     .desktopAction(.primary)
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(!canSend || (!notes.isEmpty && (attachment == nil || !confirmed)))
-                if !ready && action != "start" { Text("Wait for a live turn or resume an eligible idle conversation.").font(.caption) }
+                if !ready && action != "start" { Text("Wait for the reply to start or resume this chat if available.").font(.caption) }
             }
         }
         .onChange(of: context) { _ in invalidate() }
@@ -1414,7 +1480,7 @@ private struct ConversationComposer: View {
 
     private var noteSearch: some View {
         VStack(alignment: .leading) {
-            Text("Choose approved reference material for this input. Notes grant no permissions.")
+            Text("Choose approved project notes for this message. They don’t grant access.")
             HStack {
                 TextField("Search approved notes", text: $query).desktopFind()
                     .onChange(of: query) { _ in hits = []; after = .null; searched = false }
@@ -1442,7 +1508,7 @@ private struct ConversationComposer: View {
             Text(verbatim: name).font(.headline)
             Text(verbatim: note.revision["statement"].text).textSelection(.enabled)
             Text(verbatim: "Revision \(note.revision.id) · \(fact["state"].readable) · \(fact["checked_at"].localTime)").font(.caption)
-            DisclosureGroup("Source identities") {
+            StudioDisclosure("Source identities") {
                 ForEach(note.revision["sources"].items.indices, id: \.self) { index in
                     let source = note.revision["sources"].items[index]
                     Text(verbatim: "\(source["selector"]["kind"].readable) · \(source["identity_hash"].text)\nContent \(source["content_hash"].text)")
@@ -1450,11 +1516,11 @@ private struct ConversationComposer: View {
                 }
             }
             if note.restored {
-                Text("Revalidate this restored revision in Automation before attaching it.")
+                Text("Check this restored note again in Memory before attaching it.")
             } else if note.warning {
                 Text(verbatim: fact["sources"].items.map { $0["reason"].text }.joined(separator: "\n"))
                 if let omitted = fact["sources_omitted"].number { Text("Details omitted for \(omitted) sources.") }
-                Toggle("I acknowledge this freshness warning.", isOn: Binding(get: { note.acknowledged }, set: { value in
+                Toggle("I understand this note may be out of date.", isOn: Binding(get: { note.acknowledged }, set: { value in
                     guard let index = notes.firstIndex(where: { $0.id == note.id }) else { return }
                     invalidate()
                     notes[index].acknowledged = value
@@ -1612,9 +1678,9 @@ private struct ConversationManifest: View {
     @State private var summary = ""
 
     var body: some View {
-        DisclosureGroup("Attached project notes", isExpanded: $expanded) {
+        StudioDisclosure("Attached project notes", isExpanded: $expanded) {
             VStack(alignment: .leading) {
-                Text(message["selectable"].flag ? "Delivery confirmed. Provider understanding is unverified." :
+                Text(message["selectable"].flag ? "These notes were delivered. We can’t tell whether Codex used them." :
                         "Reserved input. Check the original request to confirm delivery.")
                 if summary.isEmpty { ProgressView("Reading notes…") }
                 else { Text(verbatim: summary).textSelection(.enabled) }
@@ -1643,6 +1709,7 @@ private struct ConversationManifest: View {
 
 @MainActor
 private struct ConversationNoteDraft: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     let project: String
     let message: J
@@ -1662,17 +1729,17 @@ private struct ConversationNoteDraft: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Save this message as a knowledge source").font(.headline)
+            Label("Draft a project note from this message", systemImage: "note.text").font(.headline)
             if !enabled { Text("Wait for the exact source to refresh. Copy your edits if it is unavailable.") }
-            TextField("Note title", text: $title)
+            TextField("Note title", text: $title).accessibilityLabel("Note title")
             Text("Statement · \(statement.utf8.count) / 8192 bytes")
             TextEditor(text: $statement).frame(height: 80).accessibilityLabel("Knowledge statement")
-            TextField("Category", text: $category)
-            TextField("Tags separated by commas", text: $tags)
+            TextField("Category", text: $category).accessibilityLabel("Category")
+            TextField("Tags separated by commas", text: $tags).accessibilityLabel("Tags separated by commas")
             HStack {
                 Button("Cancel") {
                     if dirty { discarding = true } else { close() }
-                }.keyboardShortcut(.cancelAction)
+                }.desktopAction(.secondary).keyboardShortcut(.cancelAction)
                 Button("Save note draft…") { save() }
                     .desktopAction(.primary)
                     .disabled(!enabled || model.conversationHeld || !validText(title, limit: 256) ||
@@ -1680,6 +1747,9 @@ private struct ConversationNoteDraft: View {
                         labels.count > 16 || !labels.allSatisfy { validText($0, limit: 64) })
             }
         }
+        .textFieldStyle(.roundedBorder)
+        .padding(studio.gap)
+        .background(studio.colors.paper, in: RoundedRectangle(cornerRadius: 12))
         .protectEdits(model, name: "note", when: dirty)
         .alert("Discard this note?", isPresented: $discarding) {
             Button("Keep editing", role: .cancel) {}
@@ -1695,7 +1765,7 @@ private struct ConversationNoteDraft: View {
         let mutation: J = ["kind": "draft", "entry_id": .null, "expected_version": .null, "body": note]
         let request: J = ["operation_id": .string(UUID().uuidString), "project_id": .string(project), "mutation": mutation]
         model.submit("/api/knowledge/command", body: ["kind": "mutate", "request": request], confirm: "Save note draft",
-                     detail: "Save an unapproved draft in \(model.project["display_name"].text). Review it in Automation.\n\(title) · \(category)\n\(labels.joined(separator: ", "))\n\(statement)\n\nSource message \(message.id)\n\(message["text"].text)") { _ in
+                     detail: "Save an unapproved draft in \(model.project["display_name"].text). Review it in Memory before agents can use it.\n\(title) · \(category)\n\(labels.joined(separator: ", "))\n\(statement)\n\nSource message \(message.id)\n\(message["text"].text)") { _ in
             close()
         }
     }

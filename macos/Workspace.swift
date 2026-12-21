@@ -66,8 +66,8 @@ struct ServiceStatus: Decodable, Equatable {
             if needsUpdate { return "Service update needed" }
             if !desired_running { return "Service offline" }
             switch startup_state {
-            case .starting: return "Service not ready"
-            case .exited: return "Service exited"
+            case .starting: return "Waiting for the service"
+            case .exited: return "Service stopped unexpectedly"
             case .notLoaded: return "Service did not launch"
             case .unavailable, nil: return "Service unavailable"
             }
@@ -118,7 +118,7 @@ struct InstallationFailure: LocalizedError {
             title = "Recovery is blocking installation"
             detail = "An unfinished recovery record has no confirmed owner. Open Recovery steps to check this folder offline or start fresh in another folder."
         } else if incompatibleVersion != nil {
-            title = "This workspace is incompatible"
+            title = "This version can’t open your saved data"
             detail = "Open Recovery steps and choose Start fresh to use a new folder. Your existing data stays where it is."
         } else {
             title = "Couldn’t install the service"
@@ -139,11 +139,11 @@ enum WorkspaceProblem: LocalizedError {
 
     var title: String {
         switch self {
-        case .configuration: return "Couldn’t open this instance"
+        case .configuration: return "Couldn’t open this data folder"
         case .incompatible: return "Service update needed"
         case .protocolRefused: return "Incompatible service"
-        case .tooLarge: return "Workspace exceeds 8 MiB"
-        case .invalid: return "Invalid workspace response"
+        case .tooLarge: return "Too much data to display"
+        case .invalid: return "Couldn’t read the service response"
         case .changed: return "The service changed"
         case .failed: return "Couldn’t refresh the workspace"
         }
@@ -153,10 +153,10 @@ enum WorkspaceProblem: LocalizedError {
         switch self {
         case .configuration(let message): return message
         case .incompatible: return "This service does not support the native workspace. Update the service when work is idle."
-        case .protocolRefused: return "The service and this app use incompatible protocols. Use an app built for this service version."
-        case .tooLarge: return "This workspace exceeds the data limit. Open Diagnostics for help."
-        case .invalid: return "AgentPane couldn’t verify the data for this instance. Refresh or check the service in the menu bar."
-        case .changed: return "Check the selected path and refresh. Quit and relaunch the app to select a different instance."
+        case .protocolRefused: return "The app and service versions don’t work together. Open a compatible version of AgentPane."
+        case .tooLarge: return "This workspace exceeds the 8 MiB limit. Open Diagnostics for help."
+        case .invalid: return "AgentPane couldn’t verify this workspace. Refresh or check the service in the menu bar."
+        case .changed: return "Check the data folder and refresh. Open Recovery steps to switch folders."
         case .failed: return "Check the service status and refresh. AgentPane will also try again automatically."
         }
     }
@@ -413,7 +413,7 @@ struct WorkspaceRecovery: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                Text("Recovery steps").font(.title.bold()).accessibilityAddTraits(.isHeader)
+                Label("Recovery steps", systemImage: "stethoscope").font(.title.bold()).accessibilityAddTraits(.isHeader)
                 Text(verbatim: model.serviceLabel).font(.headline)
                 Text(verbatim: model.path).textSelection(.enabled)
                 if desktop.pending != nil {
@@ -455,7 +455,7 @@ struct WorkspaceRecovery: View {
                     .font(.callout).foregroundColor(.secondary)
                 Group {
                     Divider()
-                    Text("Switch workspace").font(.headline).accessibilityAddTraits(.isHeader)
+                    Label("Switch app data folder", systemImage: "folder").font(.headline).accessibilityAddTraits(.isHeader)
                     Text("Switching changes the default data folder for the app and CLI. Projects, drafts and pending requests stay in their original folder. No service starts or requests are sent.")
                     if desktop.pending != nil {
                         Text("To check this request later, return to this folder in Recovery steps. Don’t repeat the action in another workspace.")
@@ -482,7 +482,7 @@ struct WorkspaceRecovery: View {
             .disabled(model.busy || model.settingUp || desktop.busy)
             .lineLimit(nil)
             .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: 620, alignment: .leading).padding(24)
+            .studioCard().frame(maxWidth: 660, alignment: .leading).padding(24)
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
@@ -522,6 +522,7 @@ struct WorkspaceRecovery: View {
 
 @MainActor
 struct WorkspaceView: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: WorkspaceModel
     @ObservedObject var desktop: DesktopModel
     let send: (WorkspaceAction) -> Void
@@ -532,7 +533,9 @@ struct WorkspaceView: View {
             if let snapshot = model.snapshot, model.status?.observed == .running {
                 service(snapshot)
             } else {
-                connection
+                ScrollView {
+                    connection.studioCard().frame(maxWidth: 560).padding(28)
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -546,13 +549,17 @@ struct WorkspaceView: View {
             VStack(spacing: 16) {
                 placeholder("exclamationmark.triangle", problem.title, problem.localizedDescription)
                 startupDetails
-                Button("Check connection") { send(.refresh) }.disabled(model.busy)
-            }
+                Button("Check connection") { send(.refresh) }.desktopAction(.primary).disabled(model.busy)
+                Button("Recovery steps") {
+                    if let showRecovery { showRecovery() } else { desktop.navigate(.diagnostics) }
+                }.desktopAction(.navigation)
+            }.frame(maxWidth: .infinity)
         } else if let status = model.status, !status.online {
             VStack(spacing: 16) {
                 Image(systemName: model.installFailure == nil && !status.desired_running && model.startFailure == nil
                       ? "power" : "exclamationmark.triangle")
-                    .font(.largeTitle).foregroundColor(.secondary)
+                    .font(.largeTitle).foregroundColor(studio.colors.accent)
+                    .frame(width: 64, height: 64).background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 16))
                 let failedBeforeLaunch = model.startFailure != nil && !status.desired_running
                 Text(verbatim: model.installFailure?.title ?? (failedBeforeLaunch ? "Couldn’t start the service" :
                     (model.canSetUpAndStart ? "Set up AgentPane" : model.serviceLabel)))
@@ -577,10 +584,10 @@ struct WorkspaceView: View {
                 } else if model.canInstall && !model.installationHeld
                             && (status.pending_installation || status.needsUpdate || model.installFailure != nil) {
                     Button(status.installTitle) { send(.install) }
-                        .buttonStyle(.borderedProminent).disabled(model.busy)
+                        .desktopAction(.primary).disabled(model.busy)
                 } else if model.canStart {
                     Button("Start service") { send(.start) }
-                        .buttonStyle(.borderedProminent).disabled(model.busy)
+                        .desktopAction(.primary).disabled(model.busy)
                 }
                 if model.canStop {
                     Button(model.stopTitle) { send(.stop) }.disabled(model.busy)
@@ -594,13 +601,13 @@ struct WorkspaceView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            ProgressView("Loading workspace…").frame(maxWidth: .infinity, maxHeight: .infinity)
+            ProgressView("Opening your projects…").frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
     @ViewBuilder private var startupDetails: some View {
         if let failure = model.startFailure {
-            DisclosureGroup("Startup error") {
+            StudioDisclosure("Startup error") {
                 ScrollView {
                     Text(verbatim: failure.message).font(.callout).textSelection(.enabled)
                 }.frame(maxHeight: 112)
@@ -626,13 +633,12 @@ struct WorkspaceView: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 19) {
                 HStack {
-                    Text("Local service").font(.title.bold())
+                    Label("Local service", systemImage: "server.rack").font(studio.title)
                     Spacer()
                     Button("Check connection") { send(.refresh) }.disabled(model.busy)
                 }
                 VStack(alignment: .leading, spacing: 10) {
-                    Label("Service running", systemImage: "checkmark.circle").font(.headline)
-                        .foregroundColor(.green)
+                    StudioBadge("Service running", .success)
                     Text("Closing this window keeps the queue running. Quitting AgentPane stops the service.")
                     if !connected {
                         Text("The service is running, but AgentPane hasn’t loaded this workspace. Check the connection or open Recovery steps.")
@@ -645,14 +651,14 @@ struct WorkspaceView: View {
                     switch snapshot.stopImpact {
                     case .idle: Text("No work is running.")
                     case .active(let tasks):
-                        Text("Stopping can interrupt this work").fontWeight(.medium)
+                        Text("Stopping may interrupt these tasks").fontWeight(.medium)
                         Text(verbatim: tasks).textSelection(.enabled)
                     case .unknown:
                         Text("AgentPane couldn’t check all active work. Stopping may interrupt tasks.").foregroundColor(.orange)
                     }
                     HStack {
                         Button("All projects") { desktop.filterWorkspace("") }.disabled(!connected)
-                        Button("Sessions") {
+                        Button("Watch") {
                             desktop.openOverview(.sessions, revision: desktop.state["revision"].text, project: "")
                         }.disabled(!connected)
                     }

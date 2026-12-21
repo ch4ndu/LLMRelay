@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 @MainActor
 struct CompatibilityUpdates: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     @Binding var status: J
     let changed: () -> Void
@@ -11,53 +12,61 @@ struct CompatibilityUpdates: View {
     @State private var notice = ""
     @State private var error = ""
 
+    private var controlsDisabled: Bool {
+        running || model.readOnly || model.busy || model.pending != nil || model.confirmation != nil
+    }
+
     var body: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("Signed updates").font(.headline)
-                    DesktopHelp("Compatibility updates", "Online checks download signed information from GitHub. To update offline, import compatibility.signed.json from AgentPane’s compatibility releases. Offline copies can miss withdrawn support. Checks won’t install a CLI or grant project access.")
-                    Spacer()
-                    if running { ProgressView().controlSize(.small) }
-                    Button("Reload status") { run(Self.statusRequest) }
-                        .help("Read the current status from the local service.")
-                }
-                if !status.isNull {
-                    Text(verbatim: summary).font(.callout).foregroundColor(.secondary)
-                    if status["expired"].flag {
-                        Text("This signed update has expired. Check for updates or import a new file to restore the versions it covered.")
-                            .foregroundColor(.orange)
-                    }
-                    if !status["problem"].text.isEmpty {
-                        Text(verbatim: status["problem"].text).foregroundColor(.orange)
-                    }
-                }
-                HStack {
-                    Button("Check for compatibility updates") {
-                        run(DesktopRequest(path: "/api/compatibility/refresh", body: .object([:])))
-                    }.help("Free. Checks GitHub for supported CLI versions without contacting a model.")
-                    Button("Import signed update…") { importing = true }
-                }
-                if !status.isNull {
-                    Toggle("Check GitHub for signed updates daily", isOn: Binding(get: { status["automatic"].flag }, set: { value in
-                        run(DesktopRequest(path: "/api/compatibility/settings", body: ["automatic": .bool(value)]))
-                    }))
-                }
-                if case .bool = status["local_checks"] {
-                    Toggle("Check new CLI versions on this Mac", isOn: Binding(get: { status["local_checks"].flag }, set: { value in
-                        run(DesktopRequest(path: "/api/compatibility/settings",
-                                           body: ["automatic": status["automatic"], "local_checks": .bool(value)]))
-                    }))
-                    Text("Free checks use temporary files and make no model requests.")
-                        .font(.callout).foregroundColor(.secondary)
-                }
-                if !error.isEmpty { Text(verbatim: error).foregroundColor(.orange) }
-                if !notice.isEmpty { Text(verbatim: notice).font(.callout) }
+        VStack(alignment: .leading, spacing: studio.gap) {
+            HStack {
+                Label("Supported versions", systemImage: "checkmark.shield").font(.title3.bold())
+                DesktopHelp("Compatibility updates", "Online checks download signed information from GitHub. To update offline, import compatibility.signed.json from AgentPane’s compatibility releases. Offline copies can miss withdrawn support. Checks won’t install a CLI or grant project access.")
+                Spacer()
+                if running { ProgressView().controlSize(.small) }
+                Button("Reload saved status") { run(Self.statusRequest) }
+                    .desktopAction(.secondary).disabled(controlsDisabled)
+                    .help("Read the current status from the local service.")
             }
-            .fixedSize(horizontal: false, vertical: true)
-            .disabled(running || model.readOnly || model.busy || model.pending != nil || model.confirmation != nil)
-            .padding(6)
+            Text("AgentPane can download a signed list of supported versions from GitHub. It won’t install tools or grant project access.")
+            if !status.isNull {
+                Text(verbatim: summary).font(.callout).foregroundColor(studio.muted)
+                if status["expired"].flag {
+                    Label("This list expired. Check for updates or import a new signed file.", systemImage: "exclamationmark.triangle")
+                        .foregroundColor(studio.colors.warning)
+                }
+                if !status["problem"].text.isEmpty {
+                    StudioBadge("Update needs attention", .pending)
+                    Text("Reload saved status before trying another update.")
+                    StudioDisclosure("Technical details") {
+                        Text(verbatim: status["problem"].text).font(.callout.monospaced()).textSelection(.enabled)
+                    }
+                }
+            }
+            HStack {
+                Button("Check for updates") {
+                    run(DesktopRequest(path: "/api/compatibility/refresh", body: .object([:])))
+                }.desktopAction(.primary).help("Free. Checks GitHub for supported CLI versions without contacting a model.")
+                Button("Import signed file…") { importing = true }.desktopAction(.secondary)
+            }.disabled(controlsDisabled)
+            if !status.isNull {
+                Divider()
+                Toggle("Check GitHub daily", isOn: Binding(get: { status["automatic"].flag }, set: { value in
+                    run(DesktopRequest(path: "/api/compatibility/settings", body: ["automatic": .bool(value)]))
+                })).disabled(controlsDisabled)
+            }
+            if case .bool = status["local_checks"] {
+                Toggle("Test new tool versions on this Mac", isOn: Binding(get: { status["local_checks"].flag }, set: { value in
+                    run(DesktopRequest(path: "/api/compatibility/settings",
+                                       body: ["automatic": status["automatic"], "local_checks": .bool(value)]))
+                })).disabled(controlsDisabled)
+                Text("Free checks use temporary files and make no model requests.")
+                    .font(.callout).foregroundColor(studio.muted)
+            }
+            if !error.isEmpty { Label(error, systemImage: "exclamationmark.triangle").foregroundColor(studio.colors.bad) }
+            if !notice.isEmpty { Label(notice, systemImage: "checkmark.circle").foregroundColor(studio.colors.good) }
         }
+        .fixedSize(horizontal: false, vertical: true)
+        .studioCard()
         .task(id: model.readOnly) {
             guard !model.readOnly else { return }
             await perform(Self.statusRequest)
@@ -97,7 +106,7 @@ struct CompatibilityUpdates: View {
         let expires = status["expires_at"]
         let source = updated.isNull ? "Signed compatibility update" : "Signed update saved " + updated.localTime
         return [status["sequence"].isNull ? "Included with AgentPane" : source,
-                checked.isNull ? "No online check yet" : "Last online check " + checked.localTime,
+                checked.isNull ? "Never checked online" : "Last online check " + checked.localTime,
                 expires.isNull ? nil : (status["expired"].flag ? "Expired " : "Expires ") + expires.localTime]
             .compactMap { $0 }.joined(separator: " · ")
     }
@@ -131,9 +140,9 @@ struct CompatibilityUpdates: View {
             if (imported || online) && next["problem"].isNull && !next["expired"].flag {
                 let source = imported ? "Signed file imported." : "Checked GitHub for signed updates."
                 if firstRead {
-                    notice = source + " Check providers locally to see current support."
+                    notice = source + " Check installed tools again to see current support."
                 } else {
-                    notice = source + (updated ? " Support changed. Check providers locally to see the new results." : " Support is unchanged.")
+                    notice = source + (updated ? " Support changed. Check installed tools again." : " Support is unchanged.")
                 }
             }
         } catch {
@@ -146,7 +155,7 @@ struct CompatibilityUpdates: View {
             case DesktopError.refused where request.path == "/api/compatibility/refresh":
                 self.error = "Couldn’t download a verified update. Check your connection or import a signed file."
             default:
-                self.error = "Couldn’t confirm the compatibility status. Check the service and reload status before trying again."
+                self.error = "Couldn’t confirm the compatibility status. Check the service and choose Reload saved status before trying again."
             }
         }
     }
@@ -155,6 +164,7 @@ struct CompatibilityUpdates: View {
 // Compare release metadata only. Eligibility for an actual launch still comes
 // from the service after it inspects the installed binary and project profile.
 struct ProviderUpgrade: View {
+    @Environment(\.studio) private var studio
     let installations: [J]
     let state: J
     let conversationVersions: [String]?
@@ -162,22 +172,24 @@ struct ProviderUpgrade: View {
     @State private var proposals: [String: String] = [:]
 
     var body: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 10) {
-                Picker("CLI", selection: $provider) {
-                    ForEach(["codex", "claude", "agy"], id: \.self) { id in
-                        Text(WorkspaceTicket.providerName(id)).tag(id)
-                    }
-                }.pickerStyle(.segmented).labelsHidden()
-                if let installation = installations.first(where: { $0["provider"].text == provider }) {
-                    UpgradeCheck(installation: installation, state: state, conversationVersions: conversationVersions,
-                                 proposed: Binding(get: { proposals[provider] ?? "" }, set: { proposals[provider] = $0 }))
-                        .id(provider)
-                } else {
-                    Text("Choose Check again for this provider to see compatible versions. This is free.")
+        VStack(alignment: .leading, spacing: studio.gap) {
+            Label("Compare tool versions", systemImage: "cpu").font(.title3.bold())
+            Text("Compare without installing anything or contacting an agent.").foregroundColor(studio.muted)
+            Picker("AI tool", selection: $provider) {
+                ForEach(["codex", "claude", "agy"], id: \.self) { id in
+                    Text(WorkspaceTicket.providerName(id)).tag(id)
                 }
-            }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
-        }.onAppear {
+            }.pickerStyle(.segmented).labelsHidden()
+            if let installation = installations.first(where: { $0["provider"].text == provider }) {
+                UpgradeCheck(installation: installation, state: state, conversationVersions: conversationVersions,
+                             proposed: Binding(get: { proposals[provider] ?? "" }, set: { proposals[provider] = $0 }))
+                    .id(provider)
+            } else {
+                Text("Check this tool again to see compatible versions. This is free.")
+            }
+        }
+        .studioCard()
+        .onAppear {
             if !installations.contains(where: { $0["provider"].text == provider }),
                let first = installations.first { provider = first["provider"].text }
         }
@@ -185,6 +197,7 @@ struct ProviderUpgrade: View {
 }
 
 private struct UpgradeCheck: View {
+    @Environment(\.studio) private var studio
     let installation: J
     let state: J
     let conversationVersions: [String]?
@@ -194,17 +207,21 @@ private struct UpgradeCheck: View {
     var body: some View {
         let installed = installation["executable_version"].text
         let provider = installation["provider"].text
-        Text(verbatim: installed.isEmpty ? "Installed version unknown" : "Installed · \(installed)")
+        if installed.isEmpty {
+            StudioBadge("Installed version unknown", .pending)
+        } else {
+            Text(verbatim: "Installed · \(installed)").font(.body.monospaced()).textSelection(.enabled)
+        }
+        Text("Version to compare").font(.headline)
         HStack {
-            TextField("Proposed version", text: $proposed)
+            TextField("For example, 1.2.3", text: $proposed)
                 .onSubmit { submitted = proposed }
             Button("Compare") { submitted = proposed }
-                .disabled(proposed.isEmpty)
+                .desktopAction(.primary).disabled(proposed.isEmpty)
         }
-        Text("Compare without installing anything or using credits.")
-            .font(.callout).foregroundColor(.secondary)
         if submitted == proposed {
             if let version = UpgradePreview.version(proposed, provider: provider) {
+                Divider()
                 Text(verbatim: UpgradePreview.advice(version, installation: installation,
                                                      conversationVersions: conversationVersions))
                     .font(.headline).fixedSize(horizontal: false, vertical: true)
@@ -212,12 +229,12 @@ private struct UpgradeCheck: View {
                 Text("TRIP · \(UpgradePreview.status(version, versions: installation["trip_supported_versions"]))")
                 Text("Single agent · \(UpgradePreview.status(version, versions: installation["writer_supported_versions"]))")
                 if provider == "codex" {
-                    Text(verbatim: "Conversations · " + ConversationSupport.status(provider: provider, version: version,
-                                                                                 versions: conversationVersions))
+                    let chat = ConversationSupport.status(provider: provider, version: version, versions: conversationVersions)
+                    Text(verbatim: "Chat · " + chat)
                 }
                 let projects = UpgradePreview.projects(state, provider: provider)
                 if !projects.isEmpty {
-                    DisclosureGroup("Projects using this CLI (\(projects.count))") {
+                    StudioDisclosure("Projects using this tool (\(projects.count))") {
                         ForEach(projects) { project in
                             Text(verbatim: "\(project.name) · \(project.roles.joined(separator: ", "))")
                                 .textSelection(.enabled)
@@ -225,16 +242,16 @@ private struct UpgradeCheck: View {
                     }
                 }
                 if version != installed {
-                    Text("After updating, choose Check again for this provider. Review affected teams in Project setup.")
-                        .font(.callout).foregroundColor(.secondary)
+                    Text("After updating, check the tool again. Review affected teams in Project setup.")
+                        .font(.callout).foregroundColor(studio.muted)
                 }
                 if provider == "codex" {
-                    Text("Conversation profiles are separate. Review them in Conversations before changing versions. A saved session may no longer resume.")
-                        .font(.callout).foregroundColor(.secondary)
+                    Text("Chat profiles are separate. Review them in Chat before changing versions. A saved session may no longer resume.")
+                        .font(.callout).foregroundColor(studio.muted)
                 }
             } else {
-                Text("Enter a version such as 1.2.3 or paste the selected CLI’s version output.")
-                    .foregroundColor(.orange)
+                Text("Enter a version such as 1.2.3 or paste the selected tool’s version output.")
+                    .foregroundColor(studio.colors.warning)
             }
         }
     }
@@ -266,7 +283,7 @@ enum UpgradePreview {
     static func status(_ version: String, versions: J) -> String {
         let list = versions.items
         guard !list.isEmpty, list.allSatisfy({ !$0.text.isEmpty }) else {
-            return "Compatibility unknown. The service supplied no verified list of versions."
+            return "No verified version list available."
         }
         return list.contains(.string(version))
             ? "Compatible version."
@@ -279,7 +296,7 @@ enum UpgradePreview {
         let trip = installation["trip_supported_versions"].items
         let writer = installation["writer_supported_versions"].items
         guard !trip.isEmpty, !writer.isEmpty, (trip + writer).allSatisfy({ !$0.text.isEmpty }) else {
-            return "Check this provider again to see which features work on this Mac."
+            return "Check this tool again to see which features work on this Mac."
         }
         let proposed = J.string(version)
         let current = J.string(installed)
@@ -287,7 +304,7 @@ enum UpgradePreview {
             (writer.contains(current) && !writer.contains(proposed)) ||
             (installation["provider"] == "codex" && conversationVersions?.contains(installed) == true
                 && conversationVersions?.contains(version) == false)
-        if losesMode { return "Some features need local checks after updating. Keep the current installation for active tasks." }
+        if losesMode { return "Keep your current tool until active tasks finish. Some features need another check after updating." }
         if !trip.contains(proposed) && !writer.contains(proposed) {
             return "This release needs local checks for both coding modes."
         }

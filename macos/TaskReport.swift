@@ -157,12 +157,12 @@ enum ReportUnavailable: String, LocalizedError {
         switch self {
         case .missing: reason = "The file is missing."
         case .unsafe: reason = "AgentPane cannot safely open this path."
-        case .stale: reason = "This link belongs to an earlier revision."
+        case .stale: reason = "This link belongs to an older version."
         case .tooLarge: reason = "The file is too large to preview."
         case .invalid: reason = "AgentPane could not verify this document."
         case .unavailable: reason = "This document is unavailable."
         }
-        return reason + " Check Reports in the task or History for a saved copy."
+        return reason + " Look for a saved copy in Reports or History."
     }
 }
 
@@ -221,7 +221,7 @@ extension TaskReport {
 
     @MainActor private static func document(_ model: DesktopModel, _ source: ReportSource,
                                             _ entry: ReportEntry, _ text: String) -> Self {
-        let status = entry.saved ? (entry.superseded ? "Saved · Superseded" : "Saved") : "Current workspace file"
+        let status = entry.saved ? (entry.superseded ? "Saved · Older version" : "Saved") : "Current workspace file"
         let task = model.state.row("tasks", source.scope.taskID)
         return Self(sourceKey: source, entry: entry, kind: "document", title: entry.name,
                     taskTitle: task["title"].text, source: entry.id, revision: entry.revision,

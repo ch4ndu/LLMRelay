@@ -3,13 +3,14 @@ import SwiftUI
 
 @MainActor
 struct ProvidersView: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
 
     var body: some View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Picker("Providers", selection: Binding(get: { model.providerTab }, set: { model.openProviders($0) })) {
+                    Picker("AI tools", selection: Binding(get: { model.providerTab }, set: { model.openProviders($0) })) {
                         ForEach(DesktopProviderTab.allCases, id: \.self) { tab in
                             Text(tab.rawValue).tag(tab)
                         }
@@ -28,7 +29,7 @@ struct ProvidersView: View {
                 } else if !model.storageAvailable {
                     Text("Request storage is unavailable. Refresh before saving or starting work.")
                 }
-            }.padding(12)
+            }.padding(studio.gap).background(studio.colors.paper)
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
@@ -40,7 +41,7 @@ struct ProvidersView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(16)
+                .padding(studio.inset)
             }.id(model.providerTab)
         }
         .textFieldStyle(.roundedBorder)
@@ -317,6 +318,143 @@ private struct ProviderObservation {
 
 let providerIDs = ["codex", "claude", "agy"]
 
+fileprivate struct InspectionScope: Equatable {
+    let owner: ObjectIdentifier
+    let generation: UUID
+    let identity: DesktopIdentity?
+    let page: DesktopPage
+    let project: String
+    let visit: UUID?
+    let offline: Bool
+
+    @MainActor init(_ model: DesktopModel, visit: UUID?) {
+        owner = ObjectIdentifier(model)
+        generation = model.generation
+        identity = model.identity
+        page = model.page
+        project = model.visibleProjectID
+        self.visit = visit
+        offline = model.readOnly
+    }
+
+    @MainActor func matches(_ model: DesktopModel) -> Bool {
+        !model.readOnly && self == InspectionScope(model, visit: visit)
+    }
+}
+
+// Older SwiftUI versions can invoke the previous view's closure with the new value.
+private struct SetupToolsInput: Equatable {
+    let model: DesktopModel
+    let scope: InspectionScope
+    let active: Bool
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.scope == rhs.scope && lhs.active == rhs.active
+    }
+}
+
+// Mount around the wizard, outside its changing step. The tools step only starts a visit once.
+@MainActor
+struct SetupToolsVisit<Content: View>: View {
+    @ObservedObject var model: DesktopModel
+    let visit: UUID
+    let active: Bool
+    private let content: () -> Content
+    @StateObject private var inspections = ProviderInspections()
+
+    init(model: DesktopModel, visit: UUID, active: Bool, @ViewBuilder content: @escaping () -> Content) {
+        self.model = model
+        self.visit = visit
+        self.active = active
+        self.content = content
+    }
+
+    var body: some View {
+        let input = SetupToolsInput(model: model, scope: InspectionScope(model, visit: visit), active: active)
+        content().environmentObject(inspections)
+            .onAppear { update(input) }
+            .onChange(of: input) { update($0) }
+            .onDisappear {
+                inspections.reset()
+                inspections.visitScope = nil
+            }
+    }
+
+    private func update(_ input: SetupToolsInput) {
+        let scope = input.scope
+        let model = input.model
+        if let previous = inspections.visitScope, previous != scope {
+            inspections.reset()
+            inspections.visitScope = nil
+        }
+        guard input.active, scope.page == .projects, !scope.project.isEmpty, scope.identity != nil,
+              !model.project.isNull, scope.matches(model), inspections.visitScope == nil else { return }
+        inspections.visitScope = scope
+        inspections.checkLocalTools(model: model)
+    }
+}
+
+@MainActor
+struct InlineSetupTools: View {
+    @ObservedObject var model: DesktopModel
+    @EnvironmentObject private var inspections: ProviderInspections
+    @Environment(\.studio) private var studio
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: studio.gap) {
+            HStack {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Installed versions").font(.title3.bold())
+                    facts("Sign in through each tool’s CLI. You can skip tools you won’t use.")
+                }
+                Spacer()
+                Button { inspections.checkLocalTools(model: model) } label: {
+                    Label("Check again", systemImage: "arrow.clockwise")
+                }.desktopAction(.secondary).disabled(model.readOnly || inspections.visitScope == nil || !inspections.checking.isEmpty)
+            }
+            ForEach(providerIDs, id: \.self) { provider in
+                Divider()
+                tool(provider)
+            }
+            facts("These local checks send no AI requests. Model access and project permissions are checked separately.")
+        }.studioCard()
+    }
+
+    private func tool(_ provider: String) -> some View {
+        let item = inspections.results[provider]
+        let choice = ModelChoice(provider: provider)
+        let checking = inspections.checking.contains(provider)
+        let failure = inspections.failures[provider]
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 12) {
+                Image(systemName: "cpu").foregroundColor(studio.colors.accent)
+                    .frame(width: studio.row, height: studio.row)
+                    .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 10))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: providerName(provider)).font(.headline)
+                    if let failure { facts(failure) }
+                    else if let item {
+                        facts(item.version.isEmpty ? item.installationIssue : item.version + " · " + item.signIn)
+                    }
+                }
+                Spacer()
+                if checking { StudioBadge("Checking", .pending) }
+                else if failure != nil || item == nil { StudioBadge("Unknown", .pending) }
+                else if let item, item.version.isEmpty { StudioBadge("Unavailable", .error) }
+                else if let item, item.signedIn, item.installation["ready"].flag,
+                        item.modeIssue("writer", choice: choice) == nil || item.modeIssue("trip", choice: choice) == nil {
+                    StudioBadge("Ready locally", .success)
+                } else { StudioBadge("Review details", .pending) }
+            }
+            if let item, !item.version.isEmpty {
+                StudioDisclosure("Version and compatibility") {
+                    InstallationFacts(item: item, choice: choice)
+                }
+            }
+        }
+    }
+}
+
 // These observations survive tab and snapshot changes. Launches always inspect afresh.
 @MainActor
 final class ProviderInspections: ObservableObject {
@@ -328,7 +466,7 @@ final class ProviderInspections: ObservableObject {
 
     var lastGeminiQuota: [String] {
         guard let observed = results["agy"], failures["agy"] == nil else {
-            return ["AGY quota unknown. Check AGY in Providers → Overview."]
+            return ["AGY quota unknown. Check AGY in AI tools → Overview."]
         }
         let when = observed.agy["gemini_quota_checked_at"]
         let stamp = when.timestampDate == nil
@@ -342,11 +480,14 @@ final class ProviderInspections: ObservableObject {
         return compatibility["conversation_versions"].items.map(\.text)
     }
     private var request: Task<Void, Never>?
+    private var covered: [J] = []
+    private var queued: [ModelChoice] = []
+    private var runningScope: InspectionScope?
+    fileprivate var visitScope: InspectionScope?
 
     func cancel() {
         request?.cancel()
-        request = nil
-        checking = []
+        finish()
     }
 
     func invalidateChecks() {
@@ -374,42 +515,62 @@ final class ProviderInspections: ObservableObject {
         }
     }
 
+    func checkLocalTools(_ providers: [String] = providerIDs, model: DesktopModel) {
+        check(providers.filter { providerIDs.contains($0) }.map { ModelChoice(provider: $0) }, model: model)
+    }
+
     fileprivate func check(_ choices: [ModelChoice], model: DesktopModel) {
-        guard checking.isEmpty, !choices.isEmpty, choices.allSatisfy(\.valid) else { return }
-        checking = Set(choices.map(\.provider))
+        guard !model.readOnly, !choices.isEmpty, choices.allSatisfy(\.valid) else { return }
+        if let visitScope, !visitScope.matches(model) { return }
+        let scope = InspectionScope(model, visit: visitScope?.visit)
+        if let runningScope, runningScope != scope { reset() }
+        for choice in choices where !covered.contains(choice.payload) {
+            covered.append(choice.payload)
+            queued.append(choice)
+            checking.insert(choice.provider)
+        }
+        guard request == nil, !queued.isEmpty else { return }
+        runningScope = scope
         request = Task {
-            defer {
-                if !Task.isCancelled {
-                    checking = []
-                    request = nil
+            defer { if !Task.isCancelled { finish() } }
+            while !queued.isEmpty && !Task.isCancelled {
+                guard scope.matches(model) else { return }
+                let batch = Array(queued.prefix(8))
+                queued.removeFirst(batch.count)
+                let providers = Set(batch.map(\.provider))
+                var values = batch.map(\.payload)
+                for provider in providers.sorted() where values.count < 8 {
+                    let suggested = ModelChoice(provider: provider).payload
+                    if !covered.contains(suggested) {
+                        values.append(suggested)
+                        covered.append(suggested)
+                    }
+                }
+                do {
+                    try await refresh(values, model: model, scope: scope)
+                } catch {
+                    guard !Task.isCancelled, scope.matches(model) else { return }
+                    for provider in providers {
+                        if let last = results.removeValue(forKey: provider) { previous[provider] = last }
+                        failures[provider] = "Couldn’t check this tool. Try again. " +
+                            (error as? DesktopError ?? .stale).localizedDescription
+                    }
                 }
             }
-            do {
-                try await refresh(choices, model: model)
-            } catch {
-                guard !Task.isCancelled else { return }
-                recordFailedRefresh(error)
-            }
         }
     }
 
-    private func recordFailedRefresh(_ error: Error) {
-        for provider in checking {
-            if let last = results.removeValue(forKey: provider) { previous[provider] = last }
-            failures[provider] = "Couldn’t refresh the local check. Check again. " +
-                (error as? DesktopError ?? .stale).localizedDescription
-        }
+    private func finish() {
+        request = nil
+        runningScope = nil
+        covered = []
+        queued = []
+        checking = []
     }
 
-    private func refresh(_ choices: [ModelChoice], model: DesktopModel) async throws {
-        let identity = model.identity
-        let providers = Set(choices.map(\.provider))
-        var values = choices.map(\.payload)
-        for provider in providers.sorted() where values.count < 8 {
-            let suggested = ModelChoice(provider: provider).payload
-            if !values.contains(suggested) { values.append(suggested) }
-        }
+    private func refresh(_ values: [J], model: DesktopModel, scope: InspectionScope) async throws {
         let preview = try await inspectSelections(values, model: model)
+        guard scope.matches(model) else { throw DesktopError.stale }
         var fresh: [String: ProviderObservation] = [:]
         for installation in preview["installations"].items {
             let id = installation["provider"].text
@@ -432,10 +593,11 @@ final class ProviderInspections: ObservableObject {
                 agyFailure = "Couldn’t match AGY sign-in and quota to this installation. Check again."
             }
         }
+        guard scope.matches(model) else { throw DesktopError.stale }
         // A free preview can add the installed build to the conversation list.
         let status = try? await model.compatibility(CompatibilityUpdates.statusRequest)
         try Task.checkCancellation()
-        guard identity == model.identity, !model.readOnly else { throw DesktopError.stale }
+        guard scope.matches(model) else { throw DesktopError.stale }
         compatibility = status ?? .null
         for (id, observation) in fresh {
             results[id] = observation
@@ -454,13 +616,13 @@ private struct ProviderInspection: View {
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Tools on this Mac").font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                facts("Local checks are free. Sign in through each tool’s usual CLI.")
+                Text("AI tools on this Mac").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                facts("Sign in through each tool’s CLI. Local checks send no AI requests.")
             }
             Spacer()
-            Button(inspections.checking.isEmpty ? "Check all locally" : "Checking…") {
-                inspections.check(providerIDs.map { ModelChoice(provider: $0) }, model: model)
-            }.desktopAction(.primary).disabled(model.readOnly || !inspections.checking.isEmpty)
+            Button(inspections.checking.count == providerIDs.count ? "Checking…" : "Check all tools") {
+                inspections.checkLocalTools(model: model)
+            }.desktopAction(.primary).disabled(model.readOnly || inspections.checking.count == providerIDs.count)
         }
         ForEach(providerIDs, id: \.self) { provider in
             ProviderRow(model: model, provider: provider)
@@ -470,13 +632,13 @@ private struct ProviderInspection: View {
             Text("Compatibility information needs attention. Open Compatibility updates below.")
                 .foregroundColor(.orange)
         }
-        DisclosureGroup("Compatibility updates") {
+        StudioDisclosure("Compatibility updates") {
             CompatibilityUpdates(model: model, status: $inspections.compatibility) {
                 inspections.invalidateChecks()
                 model.refresh()
             }.id(model.identity?.incarnation)
         }
-        DisclosureGroup("Compare CLI versions") {
+        StudioDisclosure("Compare CLI versions") {
             let installations = providerIDs.compactMap { inspections.results[$0]?.installation }
             ProviderUpgrade(installations: installations, state: model.state,
                             conversationVersions: inspections.conversationVersions)
@@ -571,7 +733,7 @@ func preflightTripResume(_ profile: J, model: DesktopModel, expectedVersion: Str
         preflightTripProbe(profile, model: model) { submit("") }
         return
     }
-    submit("AgentPane checks the original \(expectedVersion) installation before resuming. If its files changed, review recovery options in Sessions.")
+    submit("AgentPane checks the original \(expectedVersion) installation before resuming. If its files changed, review recovery options in Watch.")
 }
 
 // The service resolves the installed build against the current Manager profile.
@@ -605,13 +767,13 @@ func mainCheckoutIssue(_ installation: J, check: J, single: Bool) throws -> Stri
 
 private func versionIssue(_ installation: J, mode: String) throws -> String? {
     let version = installation["executable_version"].text
-    if version.trimmed.isEmpty { return "Check the CLI installation in Providers, then try again." }
+    if version.trimmed.isEmpty { return "Check the CLI installation in AI tools, then try again." }
     guard let reason = installation.fields[mode + "_unavailable_reason"] else { throw DesktopError.invalid }
     if !reason.text.trimmed.isEmpty { return reason.text }
     let isolated = installation[mode + "_requires_worktree"]
     guard reason.isNull, isolated == true || isolated == false,
           installation[mode + "_supported_versions"].items.contains(.string(version)) else {
-        return "Check for compatibility updates in Providers, then choose Check again to confirm support for \(version)."
+        return "Check for compatibility updates in AI tools, then choose Check again to confirm support for \(version)."
     }
     return nil
 }
@@ -639,7 +801,7 @@ private func profileIssue(_ installation: J, check: J, mode: String) throws -> S
     if installation["provider"] == "agy" { return nil } // Separate CLI status check.
     if !installation["ready"].flag {
         let guidance = installation["guidance"].text.trimmed
-        return guidance.isEmpty ? "Check CLI sign-in, then choose Check again in Providers." : guidance
+        return guidance.isEmpty ? "Check CLI sign-in, then choose Check again in AI tools." : guidance
     }
     if installation["provider"] == "claude", installation["authentication"] != "cli_available" {
         guard installation["requires_cli_sign_in"] == false, installation["authentication"] == "not_inspected" else {
@@ -657,15 +819,15 @@ func writerProbeIssue(_ installation: J, check: J) throws -> String? {
 func agyProbeIssue(_ installation: J, status: J) -> String? {
     guard installation["provider"] == "agy", status["state"] == "installed",
           validAgyInspection(status), status["version"] == installation["executable_version"] else {
-        return "The service couldn’t match the installed AGY version to this profile. Inspect the installation in Providers."
+        return "The service couldn’t match the installed AGY version to this profile. Inspect the installation in AI tools."
     }
     guard status["runtime"] == "interactive_role_tools_observed" else {
-        return "AGY \(status["version"].text) is unavailable for this check. Review supported versions in Providers → Overview."
+        return "AGY \(status["version"].text) is unavailable for this check. Review supported versions in AI tools → Overview."
     }
     switch status["sign_in"].text {
     case "cli_available", "unchecked": return nil
     case "authentication_required": return "Open agy in Terminal as the user running AgentPane and sign in."
-    default: return "The service could not confirm AGY sign-in. Open agy in Terminal as the user running AgentPane to check the account."
+    default: return "Couldn’t confirm Antigravity sign-in. Open agy in Terminal with this Mac account."
     }
 }
 
@@ -777,7 +939,7 @@ private extension ProviderObservation {
             supported.append(managerTerminalIssue(installation) == nil ? "TRIP" : "TRIP workers only")
         }
         if provider == "codex", installation["conversation_unavailable_reason"].isNull,
-           conversations?.contains(version) == true { supported.append("Conversations") }
+           conversations?.contains(version) == true { supported.append("Chat") }
         if supported.isEmpty { return "No compatible features confirmed. See Details." }
         return supported.joined(separator: " · ")
     }
@@ -800,54 +962,47 @@ private struct ProviderRow: View {
         let name = providerName(provider)
         let item = inspections.results[provider]
         let current = inspections.checking.contains(provider)
-        GroupBox {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text(verbatim: name).font(.headline).accessibilityAddTraits(.isHeader)
-                            if let item, item.signedIn && !item.version.isEmpty {
-                                Label("Signed in", systemImage: "checkmark.circle.fill")
-                                    .font(.callout).foregroundColor(.green)
-                            }
-                        }
-                        if let item {
-                            if item.version.isEmpty {
-                                Text(verbatim: item.installationIssue).foregroundColor(.orange)
-                            } else {
-                                if !item.signedIn { Text(verbatim: item.signIn).foregroundColor(.orange) }
-                                Text(verbatim: item.features(choice, conversations: inspections.conversationVersions))
-                            }
-                        } else if let previous = inspections.previous[provider] {
-                            facts("Needs a new check. Last checked " + previous.checked.formatted(date: .abbreviated, time: .shortened))
-                        } else if !current && inspections.failures[provider] == nil {
-                            facts("Check installation, sign-in and supported features.")
-                        }
-                    }.fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    Button(current ? "Checking…" : item == nil && inspections.previous[provider] == nil ? "Check locally" : "Check again") {
-                        inspections.check([choice], model: model)
-                    }.desktopAction(.secondary)
-                        .disabled(model.readOnly || !inspections.checking.isEmpty)
-                        .accessibilityLabel("Check " + name + " locally")
-                        .help("Checks this Mac without starting a model session.")
-                }
-                if let error = inspections.failures[provider] {
-                    Text(verbatim: error).foregroundColor(.red).fixedSize(horizontal: false, vertical: true)
-                }
-                if let item {
-                    DisclosureGroup {
-                        InstallationFacts(item: item, choice: choice).padding(.top, 8)
-                    } label: {
-                        HStack {
-                            Text("Details")
-                            Spacer()
-                            facts("Checked " + item.checked.formatted(date: .abbreviated, time: .shortened))
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                Image(systemName: "cpu").font(.title2).foregroundColor(.accentColor)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(verbatim: name).font(.headline).accessibilityAddTraits(.isHeader)
+                        if let item, item.signedIn && !item.version.isEmpty {
+                            StudioBadge("Signed in", .success)
                         }
                     }
+                    if let item {
+                        if item.version.isEmpty {
+                            Text(verbatim: item.installationIssue).foregroundColor(.orange)
+                        } else {
+                            facts("Installed · " + item.version)
+                            if !item.signedIn { Text(verbatim: item.signIn).foregroundColor(.orange) }
+                            Text(verbatim: item.features(choice, conversations: inspections.conversationVersions))
+                        }
+                    } else if let previous = inspections.previous[provider] {
+                        facts("Needs a new check. Last checked " + previous.checked.formatted(date: .abbreviated, time: .shortened))
+                    } else if !current && inspections.failures[provider] == nil {
+                        facts("Check installation, sign-in and supported features.")
+                    }
+                }.fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Button(current ? "Checking…" : item == nil && inspections.previous[provider] == nil ? "Check locally" : "Check again") {
+                    inspections.check([choice], model: model)
+                }.desktopAction(.secondary)
+                    .disabled(model.readOnly || current)
+                    .accessibilityLabel("Check " + name + " locally")
+                    .help("Checks this Mac without starting a model session.")
+            }
+            if let error = inspections.failures[provider] {
+                Text(verbatim: error).foregroundColor(.red).fixedSize(horizontal: false, vertical: true)
+            }
+            if let item {
+                StudioDisclosure("Details · Checked " + item.checked.formatted(date: .abbreviated, time: .shortened)) {
+                    InstallationFacts(item: item, choice: choice)
                 }
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(9)
-        }
+            }
+        }.studioCard()
     }
 }
 
@@ -871,18 +1026,18 @@ private struct InstallationFacts: View {
                 if let issue = managerTerminalIssue(installation), installation["trip_unavailable_reason"].isNull {
                     Text(verbatim: issue).foregroundColor(.orange)
                 }
-                Text(verbatim: "Conversations · " + item.conversationStatus(inspections.conversationVersions))
+                Text(verbatim: "Chat · " + item.conversationStatus(inspections.conversationVersions))
             }
             if item.agy["runtime"] == "interactive_role_tools_observed" {
                 facts("If AGY needs its tools, open the session and enter /mcp. Close the panel when the tools appear, then choose Finish typing.")
             }
-            DisclosureGroup("Supported versions and details") {
+            StudioDisclosure("Supported versions by feature") {
                 VStack(alignment: .leading, spacing: 5) {
                     facts("Single agent · " + versions("writer"))
                     facts("TRIP · " + versions("trip"))
                     if item.provider == "codex" {
                         let versions = inspections.conversationVersions ?? []
-                        facts("Conversations · " + (versions.isEmpty ? "No supported versions reported." : versions.joined(separator: ", ")))
+                        facts("Chat · " + (versions.isEmpty ? "No supported versions reported." : versions.joined(separator: ", ")))
                     }
                     if item.provider != "agy" && !installation["guidance"].text.isEmpty { facts(installation["guidance"].text) }
                     let path = installation["executable_path"].text
@@ -950,7 +1105,7 @@ struct ConversationInspection: View {
                     guard !Task.isCancelled, inspections.results["codex"]?.checked == item.checked else { return }
                     support = result.support
                 }
-            DisclosureGroup("Codex details") {
+            StudioDisclosure("Codex details") {
                 let version = item.version.isEmpty ? "Version unknown" : item.version
                 let status = item.conversationStatus(inspections.conversationVersions)
                 facts(version + " · Checked " + item.checked.formatted(date: .abbreviated, time: .shortened))
@@ -975,7 +1130,7 @@ enum GeminiQuota {
         }
         guard item["sign_in"] == "cli_available" else { return [] }
         switch item["gemini_quota_status"].text {
-        case "failed": return ["Gemini quota check failed. Check usage in the AGY CLI or choose Check again in Providers."]
+        case "failed": return ["Gemini quota check failed. Check usage in the AGY CLI or choose Check again in AI tools."]
         case "available": break
         case "" where item.fields["gemini_quota_status"] == nil: break // Older service.
         default: return ["Gemini quota unknown. Check usage in the AGY CLI."]
@@ -1033,7 +1188,7 @@ private struct ProviderCapacity: View {
             HStack {
                 let resume = model.state["instance_settings"]["auto_resume_eligible"]
                 let setting = resume == true ? "On" : resume == false ? "Off" : "Unknown"
-                facts("Resume interrupted sessions · " + setting)
+                facts("Resume interrupted sessions automatically · " + setting)
                 Spacer()
                 Button("Review restart settings") {
                     model.navigate(.diagnostics)
@@ -1052,11 +1207,11 @@ private struct ProviderCapacity: View {
                     }
                     ForEach(item.quota, id: \.self) { line in facts(line) }
                 } else {
-                    facts(provider == "agy" ? "Quota unchecked. Check AGY in Overview." : "Quota unknown. Check usage in the provider CLI.")
+                    facts(provider == "agy" ? "Usage unchecked. Check Antigravity in Overview." : "Quota unknown. Check usage in the provider CLI.")
                 }
             }
             Divider()
-            Text("Service capacity · All projects").font(.headline)
+            Text("Active work across all projects").font(.headline)
             facts("These limits control simultaneous work. They do not limit spending.")
             if capacity.isNull {
                 Text("Capacity unavailable. Choose Refresh to check again.")
@@ -1065,7 +1220,7 @@ private struct ProviderCapacity: View {
                 ProviderCapacityRows(capacity: capacity)
                 facts("The service sets these limits. " + capacity["policy"].text)
             }
-        }
+        }.studioCard()
     }
 }
 
@@ -1151,7 +1306,7 @@ struct ProjectVerificationHistory: View {
                     facts("Return to Setup to check this agent.")
                 }
             }
-            DisclosureGroup("Details") {
+            StudioDisclosure("Details") {
                 facts("Agent \(revision)\nConfiguration \(admission["execution_config_revision_id"].text)\nVerification \(admission.id)")
             }
         }
@@ -1170,10 +1325,8 @@ struct ProjectVerificationHistory: View {
                 $0["project_id"].text == model.projectID && $0["id"] == check["task_id"]
             }
             let context = check["task_id"].isNull ? "Project team" : task?["title"].text ?? "Task team"
-            DisclosureGroup {
+            StudioDisclosure(context + " · " + check["updated_at"].localTime + " · " + check["state"].text.readable) {
                 teamDetails(check["probes"].items)
-            } label: {
-                Text(verbatim: context + " · " + check["updated_at"].localTime + " · " + check["state"].text.readable)
             }
         }
     }
@@ -1193,7 +1346,7 @@ struct ProjectVerificationHistory: View {
                 }
             }
             if !probe["failure_reason"].text.isEmpty {
-                DisclosureGroup("Check details") { facts(probe["failure_reason"].text) }
+                StudioDisclosure("Check details") { facts(probe["failure_reason"].text) }
             }
         }
     }
@@ -1210,7 +1363,7 @@ struct UnresolvedChecks: View {
             }
         }
         if !batches.isEmpty {
-            DisclosureGroup("Earlier checks that need attention") {
+            StudioDisclosure("Earlier checks that need attention") {
                 ForEach(batches, id: \.id) { batch in
                     ValidationBatch(model: model, snapshot: batch)
                 }
@@ -1236,36 +1389,34 @@ private struct ValidationBatch: View {
 
     var body: some View {
         let item = batch
-        GroupBox {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(verbatim: "\(item["state"].text.readable) · \(item["created_at"].localTime)").font(.headline)
-                facts(item["model_calls_authorized"].flag ?
-                    "Originally authorized · \(countText(item["max_model_calls"])) new sessions. Each could use multiple paid requests." : "No new sessions authorized")
-                ForEach(item["checks"].items, id: \.id) { check in
-                    checkRow(check)
-                }
-                if item["state"] == "cancel_requested" {
-                    facts("Stop requested. Running sessions remain uncertain until the service confirms exit.")
-                }
-                HStack {
-                    Button(lookup.loading ? "Checking…" : "Refresh this check") {
-                        let body: J = ["kind": "provider_validation_inspect", "batch_id": item["id"]]
-                        lookup.load(model, "/api/operation", body: body) { value in
-                            value.id == item.id && value["operation_id"] == item["operation_id"] &&
-                                value["updated_at"].text >= item["updated_at"].text
-                        }
-                    }.disabled(lookup.loading)
-                    if item["state"] == "running" {
-                        Button("Cancel remaining checks…") { cancel(item) }
-                            .disabled(lookup.loading || model.pending != nil)
+        VStack(alignment: .leading, spacing: 8) {
+            Text(verbatim: "\(item["state"].text.readable) · \(item["created_at"].localTime)").font(.headline)
+            facts(item["model_calls_authorized"].flag ?
+                "Originally authorized · \(countText(item["max_model_calls"])) new sessions. Each could use multiple paid requests." : "No new sessions authorized")
+            ForEach(item["checks"].items, id: \.id) { check in
+                checkRow(check)
+            }
+            if item["state"] == "cancel_requested" {
+                facts("Stop requested. Waiting for the service to confirm the agents have stopped.")
+            }
+            HStack {
+                Button(lookup.loading ? "Checking…" : "Refresh this check") {
+                    let body: J = ["kind": "provider_validation_inspect", "batch_id": item["id"]]
+                    lookup.load(model, "/api/operation", body: body) { value in
+                        value.id == item.id && value["operation_id"] == item["operation_id"] &&
+                            value["updated_at"].text >= item["updated_at"].text
                     }
+                }.disabled(lookup.loading)
+                if item["state"] == "running" {
+                    Button("Cancel remaining checks…") { cancel(item) }
+                        .disabled(lookup.loading || model.pending != nil)
                 }
-                if !lookup.failure.isEmpty { Text(verbatim: lookup.failure) }
-                DisclosureGroup("Batch details") {
-                    facts("Batch \(item.id)\nRequest \(item["operation_id"].text)\nUpdated \(item["updated_at"].localTime)")
-                }
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
-        }.onDisappear { lookup.reset() }
+            }
+            if !lookup.failure.isEmpty { Text(verbatim: lookup.failure) }
+            StudioDisclosure("Check group details") {
+                facts("Batch \(item.id)\nRequest \(item["operation_id"].text)\nUpdated \(item["updated_at"].localTime)")
+            }
+        }.studioCard().onDisappear { lookup.reset() }
     }
 
     @ViewBuilder private func checkRow(_ check: J) -> some View {
@@ -1285,7 +1436,7 @@ private struct ValidationBatch: View {
             facts("Observed \(check["proof_observed_at"].localTime) · recorded expiry \(check["proof_expires_at"].localTime)")
         }
         if !check["reason"].text.isEmpty {
-            DisclosureGroup("Check details") { facts(check["reason"].text) }
+            StudioDisclosure("Check details") { facts(check["reason"].text) }
         }
     }
 
@@ -1300,7 +1451,7 @@ private struct ValidationBatch: View {
         model.submit("/api/operation", body: body, confirm: "Cancel remaining checks", detail: detail) { response in
             let result = response["result"]
             guard result.id == item.id, result["operation_id"] == item["operation_id"] else {
-                model.showError("Cancellation could not be matched to this batch. Refresh this check before continuing.")
+                model.showError("Couldn’t confirm which checks stopped. Refresh this check before continuing.")
                 return
             }
             cancelled = result

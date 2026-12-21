@@ -7,10 +7,16 @@ AgentPane uses Codex, Claude Code and Google Antigravity (AGY) through their com
 ## Start AgentPane
 
 1. Extract the [ZIP](docs/BUILDING.md#package-contents) or open the disk image and drag **AgentPane.app** to **Applications**. Open the app, check the data folder and choose **Set up and start**.
-2. Choose **Add project** in the sidebar. Select an existing local Git repository or paste its full path. Use a repository without submodules. Keep AgentPane and its data folder outside the project.
+2. Open **Projects → Add project** or choose **Add project** on Home. Select an existing local Git repository or paste its full path. Use a repository without submodules. Keep AgentPane and its data folder outside the project.
 3. Choose **Review project…**. Check the name, folder, branch, starting commit and local changes. Confirm **Add project**. This opens the board without using credits.
-4. Choose **Finish setup**. Set up **Single agent** or **TRIP team** for this project. Local checks are free. AgentPane asks before testing agents with credits. See [Project setup](docs/PROJECT_SETUP.md#choose-your-setup-path) for the steps and how to resume.
+4. Choose **Finish setup**. Set up **Single agent** or **TRIP team** for this project. The Tools step checks local versions and sign-in without using model credits. You can skip tools you won’t use. AgentPane asks before sending a paid request. See [Project setup](docs/PROJECT_SETUP.md#choose-your-setup-path) for the steps and how to resume.
 5. When setup finishes, choose **Open board**, then **New task** (⌘N). To add the other workflow later, open **Project settings → Setup**.
+
+## Find your way around
+
+**Home** lists projects. **Needs you** collects items waiting for you. Open a project to see its **Board** and select a task to see its request, changes and reports. **Watch** shows live work. Use **Back** to return to the same task. If the sidebar is short, scroll it to reach **Saved teams**, **AI tools** and **Settings**.
+
+Under **Settings**, choose **Studio**, **Relay** or **Desk**. Choose **System**, **Light** or **Dark** for each palette. **Compact** fits more on screen, and **Comfortable** gives controls more room. The app icon is a separate choice.
 
 ## Choose how you want to work
 
@@ -21,9 +27,9 @@ Each task uses a workflow you’ve checked for this project. When both are ready
 | **Single agent** | One agent makes the change in a separate workspace. | The result and any checks you selected. |
 | **TRIP** | A Manager coordinates an Explorer, Plan Reviewer, Implementer, Code Reviewer and a fresh Final Verifier. | The plan, permission to change files, checks and final result. |
 
-New to TRIP? Open **How does TRIP work?** in setup or **Team presets**. A preset saves each role’s provider, model and effort. Choose a preset in setup to check it for this project. New tasks show presets that match the verified team. AgentPane includes its own TRIP workflow and leaves standalone skills and CLI preferences alone.
+New to TRIP? Open **How TRIP works** in setup or **Saved teams**. A preset saves each role’s provider, model and effort. Choose a preset in setup to check it for this project. New tasks show presets that match the verified team. AgentPane includes its own TRIP workflow and leaves standalone skills and CLI preferences alone.
 
-In **New task**, choose **Change** beside the workflow to review the agents and **Where to work**.
+In **New task**, find **Who will do it?** and open **Task settings** to review the agents and choose **Where to work**.
 
 - **Separate workspace** starts from the project’s registered commit. Uncommitted edits stay in your original folder. Use this for Single agent, for teams that require it, or when you want to review before applying changes.
 - **Original folder** lets compatible TRIP teams change the actual project, including files with local edits. Save a backup or commit work you want to keep. Cancelling a task leaves its edits on disk.
@@ -34,11 +40,11 @@ In **New task**, choose **Change** beside the workflow to review the agents and 
 >
 > When a search has no matches, show “No results found” and the search text. Confirm that matching results still appear normally.
 
-Describe the change in your own words. For Single agent, add at least one expected result before queueing. For TRIP, expected results are optional under **Task details**. You can edit the suggested title there too.
+Describe the change in your own words. For Single agent, add at least one expected result before queueing. For TRIP, expected results are optional. Open **Title and priority** to edit the suggested title.
 
-- **Saved on this Mac** means your edits are private to this Mac. Close the editor and return via **On this Mac** on the board. Closing an untouched editor leaves no draft.
-- **Save to project…** adds a draft to **To do**. It won’t run. Open the card and choose **Task settings → Prepare and queue…** when ready.
-- **Add to queue…** starts the review of this task’s settings and access. Confirm queueing after any required checks. The project’s **Start queued tasks** setting controls when ordinary work begins.
+- **Saved on this Mac** means your edits are private to this Mac. Close the editor and return via **Drafts on this Mac** on the board. Closing an untouched editor leaves no draft.
+- **Save project draft…** adds a draft to **To do**. It won’t run. Open the card and choose **Task settings → Prepare and queue…** when ready.
+- **Add to queue…** starts the review of this task’s settings and access. Confirm queueing after any required checks. The project’s **Manual** or **Automatic** setting controls when ordinary work begins.
 
 ### When AgentPane asks to check access
 
@@ -54,45 +60,45 @@ Check the folder, agents and exact commands, then choose **Authorize and queue**
 
 Open the card to **Pause** or **Revoke access**. For a failed check, open **Decisions**. A provider may ask about the test folder and task folder separately. Access ends at **Review**. You still decide whether to accept the result and apply the changes. See [what the grant covers](docs/SECURITY.md#full-access-for-this-task).
 
-To find an unfinished request, choose **On this Mac** on the project board. If a restart left the draft read-only, **Copy text to new draft** keeps the original and lets you review the agent and permissions again.
+To find an unfinished request, choose **Drafts on this Mac** on the project board. If a restart left the draft read-only, **Copy text to new draft** keeps the original and lets you review the agent and permissions again.
 
 ### Start the queue
 
-Look for a queue number on cards in **To do**. On the project board, **Start queued tasks** controls this project’s current and future queue.
+Look for a queue number on cards in **To do**. On the project board, choose **Manual** or **Automatic** for this project’s current and future queue.
 
 - **Manual** is the default. For one eligible task in a separate workspace, choose **Task settings → Prepare this task only…**, then **Decisions → Continue**. Other queued tasks keep waiting.
 - **Automatic** lets eligible tasks begin and use credits. Review the queue summary before switching. Original folder tasks need this setting. Drafts stay drafts.
 
 Two tasks using the original folder take turns. After you accept the first result, the next eligible task can start. To run another task alongside it, choose **Separate workspace** and enable **Allow this task to run alongside another task**. The service also checks available agent slots.
 
-Before stepping away, open **Queue preview**. Review what can start, what’s waiting and any known provider limits. **Run limits** lets you cap starts and consecutive failures, reduce parallel work or hold new builds and tests. **While away** summarizes changes when you return. [How the limits work](docs/WORKFLOWS.md#manage-unattended-work).
+Before stepping away, open **Queue**. Review what can start, what’s waiting and any known provider limits. **Run limits** lets you cap starts and consecutive failures, reduce parallel work or hold new builds and tests. **While away** summarizes changes when you return. [How the limits work](docs/WORKFLOWS.md#manage-unattended-work).
 
 ## Follow the work and review the result
 
 Open any board card, including a task in progress. **Overview** shows the request, reports and checks. **Activity** shows what happened. **Context** shows the information attached to the task.
 
 - **Watch** appears when sessions are live. In a supported [Manager terminal](docs/TASKDECK_MANAGER.md), choose **Take keyboard** to ask a question or redirect the current turn. Choose **Finish typing** so automatic steps can continue. Closing a pane leaves the agent running. If you disconnect, check the latest output before typing again.
-- **Decisions** shows what needs your input. With the usual prompts in TRIP, **Approve plan** confirms the scope and **Allow file changes** authorizes edits. Read the command and folder before choosing **Allow one check**. Typing in Watch cannot grant these approvals.
+- Open **Decisions** on a task to see what needs your input. With the usual prompts in TRIP, **Approve plan** confirms the scope and **Allow file changes** authorizes edits. Read the command and folder before choosing **Allow one check**. Typing in Watch cannot grant these approvals.
 - **Progress** in Watch opens saved notes and [options for continuing with another agent](docs/OPERATIONS.md#continue-with-another-agent). Use **Side question** for a separate read-only conversation.
 - **Overview → Evidence by requirement** shows which expectations have matching tests. Link a local screenshot or recording for reference, or draft a focused follow-up.
 - **Changes → View changes** opens a separate comparison window. Check all edits or compare with the last result you returned for changes. [Save comments](docs/OPERATIONS.md#review-a-saved-result), request revisions or accept the result.
-- **Reports** collects the workflow’s reports and the Markdown and HTML documents agents submit. Choose **Open in New Window** to read one beside the diff. Press **⌘F** to find text. **History → Reports** keeps [earlier copies](docs/WORKFLOWS.md#task-reports-and-documents) after the workspace is gone.
+- **Reports** collects the workflow’s reports and the Markdown and HTML documents agents submit. Choose **Open in new window** to read one beside the diff. Press **⌘F** to find text. **History → Reports** keeps [earlier copies](docs/WORKFLOWS.md#task-reports-and-documents) after the workspace is gone.
 
 **Accept result** records your decision. AgentPane never automatically commits, merges or pushes changes. Original-folder edits are already in the project. For a separate workspace, open the completed task’s **Accepted changes**. With the original project idle, clean and still at the starting commit, choose **Apply to project** and confirm the file list. You can also use **Save copy…** or, for supported text changes, **Save patch…**. See [Apply, Undo and recovery](docs/TASKDECK_LEDGER_DELIVERY.md#applying-a-result).
 
 ## Reuse what the team learned
 
-Search **Project memory → History** for a file, agent or earlier task. Open the source, **Add correction** or **Use in new task** within the same project. The ledger draws on reports, checks, decisions and approved notes. Private provider histories and terminal recordings stay out of it.
+Search **Memory → History** for a file, agent or earlier task. Open the source, **Add correction** or **Reference in new task** within the same project. The ledger draws on reports, checks, decisions and approved notes. Private provider histories and terminal recordings stay out of it.
 
 Agents receive cited findings and may get up to three observations from accepted work when a related task has matching files. The Final Verifier starts fresh, so include every requirement in the task or approved plan. Check that earlier findings still match today’s files. See [shared project history](docs/TASKDECK_LEDGER_DELIVERY.md#shared-project-history) and [Project notes](docs/WORKFLOWS.md#project-knowledge-with-explicit-provenance).
 
-Open a task’s **Context → Lesson delivery history** to see which hints AgentPane sent. In **Project memory → Lessons**, compare sources, correct a finding, stop using it or draft a guide from multiple tasks. Manage automatic memory in **Project settings → Repository**. [Learn how withdrawal and project guides work](docs/TASKDECK_LEDGER_DELIVERY.md#manage-project-memory).
+Open a task’s **Context → Lesson delivery history** to see which hints AgentPane sent. In **Memory → Lessons**, compare sources, correct a finding, stop using it or draft a guide from multiple tasks. Manage automatic memory in **Project settings → Repository**. [Learn how withdrawal and project guides work](docs/TASKDECK_LEDGER_DELIVERY.md#manage-project-memory).
 
 ## After updating a provider CLI
 
-In **Providers → Overview**, choose **Check locally** or **Check again** beside the tool. Open **Details** for the installed version. For project checks, open **Project settings → History**. AgentPane checks eligible newer versions on your Mac without using model credits. You can turn off **Check new CLI versions on this Mac** under **Compatibility updates**. Keep the previous installation intact while tasks still use it.
+In **AI tools → Overview**, choose **Check locally** or **Check again** beside the tool. Open **Details** for the installed version. For project checks, open **Project settings → History**. AgentPane checks eligible newer versions on your Mac without using model credits. You can turn off **Test new tool versions on this Mac** under **Compatibility updates**. Keep the previous installation intact while tasks still use it.
 
-Check each feature separately. A Codex version can work for writing while **Conversations** still needs its own read-only profile. If a feature stays unavailable, try **Check for compatibility updates** and check the provider again. See [local checks and signed updates](docs/PROVIDER_COMPATIBILITY.md#check-an-installed-cli).
+Check each feature separately. A Codex version can work for writing while **Chat** still needs its own read-only profile. If a feature stays unavailable, try **Check for updates** and check the provider again. See [local checks and signed updates](docs/PROVIDER_COMPATIBILITY.md#check-an-installed-cli).
 
 Sign-in, writing files and managing a team have separate checks. The table summarizes earlier **Separate workspace** checks on macOS. Each project still needs matching access checks.
 

@@ -112,8 +112,9 @@ func writerPreparation(_ scope: PreparationScope,
         if profileID.isEmpty {
             changes.append("Save a new agent with no extra instructions. It can edit a separate workspace after you approve access.")
         }
-        changes.append("Saving uses no credits and starts no work.")
-        let grant = PreparationGrant("writer-settings-\(scope.project.id)", "Save agent settings?", changes.joined(separator: "\n\n"))
+        changes.append("Saving won’t run an agent or execute tests.")
+        let grant = PreparationGrant("writer-settings-\(scope.project.id)", "Save agent settings?", changes.joined(separator: "\n\n"),
+                                     presentation: .init(heading: "Save agent settings?", button: "Save settings"))
         if configID.isEmpty || addingTests {
             guard config["checks"].items.isEmpty, commands.count <= 32,
                   commands.allSatisfy({ $0.utf8.count <= 4096 }) else { return .blocked(writerChanged) }
@@ -146,7 +147,7 @@ func writerPreparation(_ scope: PreparationScope,
     let inspection = try await inspect(writer)
     if let issue = inspection.issue { return .blocked(issue) }
     guard !inspection.version.isEmpty, !inspection.installationKey.isEmpty else {
-        return .blocked("AgentPane couldn’t identify this installation. Check it in Providers and try again.")
+        return .blocked("AgentPane couldn’t identify this installation. Check it in Tools and try again.")
     }
     return test.checked(action, inspection: inspection)
 }
@@ -258,7 +259,7 @@ private struct WriterTest {
         if admission["probe_task_id"].isNull {
             guard admission["probe_available"].flag, admission.fields["probe_unavailable_reason"] == J.null else {
                 let reason = admission["probe_unavailable_reason"].text
-                return .stop(.blocked(reason.isEmpty ? "Check this agent in Providers before trying again." : reason))
+                return .stop(.blocked(reason.isEmpty ? "Check this agent in Tools before trying again." : reason))
             }
             return .queue
         }
@@ -389,7 +390,8 @@ private struct WriterTest {
                 guard scope.replies["writer-refresh"] == nil, scope.replies["writer-test"] == nil,
                       scope.replies["writer-activate"] == nil else { return .blocked(testChanged) }
                 let grant = PreparationGrant("refresh-\(key)", "Prepare a new agent test?",
-                    "\(details)\n\nThere’s no matching check for this installation. Your current approval stays in place until you activate the new one. Preparing uses no credits.")
+                    "\(details)\n\nThere’s no matching check for this installation. Your current approval stays in place until you activate the new one. Preparing won’t run an agent.",
+                    presentation: .init(heading: "Prepare a new agent test?", button: "Prepare test"))
                 let current = admission["id"]
                 return scope.writerCommand("writer-refresh", "Preparing a new agent test",
                     ["kind": "prepare_profile_admission", "profile_revision_id": writer["id"],
@@ -408,7 +410,8 @@ private struct WriterTest {
             }
             let warning = replaces ? " This replaces an earlier check. Older tasks may be unable to resume." : ""
             let grant = PreparationGrant("activate-\(key)-\(probe.id)", "Enable Single agent",
-                "\(details)\n\nThe test passed. Allow this agent to work on tasks in this project.\(warning) Activation starts no work.")
+                "\(details)\n\nThe test passed. Allow this agent to work on tasks in this project.\(warning) Enabling this agent won’t run a task.",
+                presentation: .init(heading: "Use this agent for new tasks?", button: "Enable Single agent"))
             return scope.writerCommand("writer-activate", "Activating the verified agent",
                 ["kind": "activate_profile_admission", "admission_id": admission["id"]], grant: grant)
         case .queue, .control:
@@ -428,8 +431,16 @@ private struct WriterTest {
             let title = existing.isEmpty ? "Run one agent test?" : "Resume agent test?"
             let effect = existing.isEmpty ? "This test replaces any earlier unapproved result." :
                 "This continues the existing check. No new test will be queued."
+            let hint = PreparationPresentation(
+                heading: existing.isEmpty ? "Can this agent work on this project?" : "Resume this agent test?",
+                button: existing.isEmpty ? "Check agent" : "Resume test",
+                usage: "Uses your AI accounts’ allowance",
+                points: [.init(symbol: "folder", title: "Changes stay in the separate copy",
+                               detail: "Your original files and local edits stay unchanged.")]
+            )
             let grant = PreparationGrant("test-\(key)-\(existing)", title,
-                "\(details)\n\n\(effect) The agent can read and edit a separate copy. It can make multiple paid requests and start immediately, even in Manual mode. Your queue settings won’t change." + scope.checkNotice)
+                "\(details)\n\n\(effect) The agent can read and edit a separate copy. It can make multiple paid requests and start immediately, even in Manual mode. Your queue settings won’t change." + scope.checkNotice,
+                presentation: hint)
             if case .control(let name, let title) = action {
                 let binding = admission["probe_binding"]
                 guard binding.matches(expected, "prepared_scope_hash", "base_revision", "writer_installation_key"),

@@ -113,8 +113,8 @@ struct WhileAwayButton: View {
             marker = model.awayHistory.load(key)
             showing = true
         } label: {
-            Label(count == 0 ? "While away" : "While away (\(count))", systemImage: "clock.arrow.circlepath")
-        }
+            Label(count == 0 ? "While away" : "What changed (\(count))", systemImage: "clock.arrow.circlepath")
+        }.desktopAction(.navigation)
         .help("See what changed since you stepped away")
         .disabled(!available)
         .onAppear { marker = model.awayHistory.load(key) }
@@ -126,12 +126,13 @@ struct WhileAwayButton: View {
             marker = model.awayHistory.load(value)
         }
         .sheet(isPresented: $showing) {
-            AwaySummary(model: model, key: key, project: project, marker: $marker, showing: $showing)
+            AwaySummary(model: model, key: key, project: project, marker: $marker, showing: $showing).desktopDialog()
         }
     }
 }
 
 private struct AwaySummary: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     let key: String
     let project: J
@@ -150,24 +151,27 @@ private struct AwaySummary: View {
         let changes = marker?.changes(tickets) ?? []
         let removed = marker?.removed(tickets) ?? 0
         let revision = model.state["revision"].text
-        VStack(alignment: .leading, spacing: 14) {
-            Text("While you were away").font(.title2.bold())
-            Text(verbatim: project["display_name"].text).font(.headline)
+        VStack(alignment: .leading, spacing: studio.gap) {
+            Text("While you were away").font(studio.title)
+            Label(project["display_name"].text, systemImage: "folder").font(.headline).lineLimit(2)
             if !current {
-                Text("Reconnect and open this board again for current results.").foregroundColor(.orange)
+                Text("Reconnect, then reopen the board to see changes.").foregroundColor(studio.colors.warning)
             } else if let marker {
                 Text("Task changes since \(marker.date.formatted(date: .abbreviated, time: .shortened))")
                     .foregroundColor(.secondary)
                 if changes.isEmpty && removed == 0 {
-                    Label("No task changes yet.", systemImage: "checkmark.circle")
+                    StudioBadge("No task changes yet", .success)
                 } else {
-                    Text("\(changes.filter { $0.awayRank == 0 }.count) need attention · \(changes.filter { $0.column == .review }.count) ready for review · \(changes.filter { $0.task["lifecycle"] == "done" }.count) done")
-                        .font(.callout.bold())
+                    HStack {
+                        StudioBadge("Needs you · \(changes.filter { $0.awayRank == 0 }.count)", .pending)
+                        StudioBadge("Review · \(changes.filter { $0.column == .review }.count)")
+                        StudioBadge("Done · \(changes.filter { $0.task["lifecycle"] == "done" }.count)", .success)
+                    }
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 10) {
                             ForEach(changes) { ticket in
                                 row(ticket, added: marker.tasks[AwayMarker.key(ticket)] == nil, revision: revision)
-                                Divider()
+                                    .studioCard()
                             }
                             if removed > 0 {
                                 Text("\(removed) no longer on this board. They may have been archived or deleted.")
@@ -176,13 +180,13 @@ private struct AwaySummary: View {
                     }.frame(maxHeight: 330)
                 }
             } else {
-                Text("Start a summary before stepping away. AgentPane also takes a starting point when you switch apps or close the window.")
+                Text("Choose Track from now to compare later. Switching apps or closing the window also sets a starting point.")
             }
             Text("This compares task status on this Mac. It doesn’t start work, accept results or clear requests.")
                 .font(.callout).foregroundColor(.secondary)
-            if !error.isEmpty { Text(error).foregroundColor(.red) }
+            if !error.isEmpty { Text(error).foregroundColor(studio.colors.bad) }
             HStack {
-                Button("Close") { showing = false }.keyboardShortcut(.cancelAction)
+                Button("Close") { showing = false }.keyboardShortcut(.cancelAction).desktopAction(.secondary)
                 Spacer()
                 Button(marker == nil || changes.isEmpty && removed == 0 ? "Track from now" : "Mark as read") {
                     guard current, revision == model.state["revision"].text,
@@ -194,12 +198,14 @@ private struct AwaySummary: View {
                     showing = false
                 }.desktopAction(.primary).disabled(!current)
             }
-        }.padding(24).frame(width: 580, alignment: .leading)
+        }.padding(studio.inset).frame(width: 580, alignment: .leading)
     }
 
     private func row(_ ticket: WorkspaceTicket, added: Bool, revision: String) -> some View {
         HStack(alignment: .top, spacing: 12) {
-            Image(systemName: ticket.statusSymbol).foregroundColor(ticket.statusColor)
+            Image(systemName: ticket.statusSymbol).foregroundColor(studio.colors.accent)
+                .frame(width: studio.row, height: studio.row)
+                .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 9))
             VStack(alignment: .leading, spacing: 4) {
                 Text(verbatim: ticket.task["title"].text).font(.headline).lineLimit(2)
                 Text(verbatim: (added ? "New · " : "") + ticket.status)
@@ -218,7 +224,7 @@ private struct AwaySummary: View {
                     guard current else { return }
                     showing = false
                     model.openBoardTicket(ticket, revision: revision)
-                }.disabled(model.busy)
+                }.desktopAction(.navigation).disabled(model.busy)
             }
         }
     }

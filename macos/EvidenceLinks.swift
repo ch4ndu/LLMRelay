@@ -39,7 +39,7 @@ struct EvidenceMedia: Codable, Hashable, Sendable {
         var errorDescription: String? {
             switch self {
             case .unavailable:
-                return "Choose a local PNG, JPEG, HEIC, MOV or MP4 file up to 512 MB. Aliases and symbolic links are unavailable."
+                return "Choose the original file on this Mac, up to 512 MB. Use PNG, JPEG, HEIC, MOV or MP4. Aliases and symbolic links won’t work."
             case .changed:
                 return "This file changed since you linked it. Check the original file or remove the link."
             }

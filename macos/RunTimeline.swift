@@ -64,8 +64,8 @@ private struct SessionSpan: Identifiable {
     }
 
     var detail: String {
-        let from = start?.formatted(date: .abbreviated, time: .standard) ?? "Unknown start"
-        let to = end?.formatted(date: .abbreviated, time: .standard) ?? "Unknown end"
+        let from = start?.formatted(date: .abbreviated, time: .standard) ?? "Start time unavailable"
+        let to = end?.formatted(date: .abbreviated, time: .standard) ?? "End time unavailable"
         return "\(name) · \(status) · \(id)\n\(from) – \(to)"
     }
 
@@ -78,6 +78,7 @@ private struct SessionSpan: Identifiable {
 
 @MainActor
 struct RunTimeline: View {
+    @Environment(\.studio) private var studio
     let state: J
     let task: J
     let selectedSessionID: String
@@ -97,7 +98,7 @@ struct RunTimeline: View {
         let last = times.max()
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Run timeline").font(.headline)
+                Label("Session timeline", systemImage: "chart.bar.xaxis").font(.headline)
                 Spacer()
                 if !rows.isEmpty {
                     Text(rows.count == 1 ? "1 session" : "\(rows.count) sessions")
@@ -105,7 +106,7 @@ struct RunTimeline: View {
                 }
             }
             if rows.isEmpty {
-                Text("No sessions recorded for this run. Refresh after an agent starts.").foregroundColor(.secondary)
+                Text("No sessions recorded yet. Refresh after an agent starts.").foregroundColor(studio.muted)
             } else {
                 VStack(spacing: 0) {
                     HStack(spacing: 8) {
@@ -117,9 +118,9 @@ struct RunTimeline: View {
                         } else { Spacer() }
                         Text("Elapsed").frame(width: 60, alignment: .trailing)
                     }
-                    .font(.caption).foregroundColor(.secondary)
+                    .font(.caption.weight(.semibold)).foregroundColor(studio.muted)
                     .padding(.horizontal, 10).padding(.vertical, 8)
-                    .background(Color.secondary.opacity(0.06))
+                    .background(studio.colors.canvas)
                     Divider()
                     ForEach(rows) { row in
                         let repeated = (byRole[row.role]?.count ?? 0) > 1
@@ -130,7 +131,7 @@ struct RunTimeline: View {
                                         .frame(width: 16)
                                     VStack(alignment: .leading, spacing: 1) {
                                         Text(verbatim: row.name).fontWeight(.medium)
-                                        Text(verbatim: row.status).font(.caption2).foregroundColor(.secondary)
+                                        Text(verbatim: row.status).font(.caption2).foregroundColor(studio.muted)
                                         if repeated {
                                             Text(verbatim: String(row.id.suffix(8)))
                                                 .font(.caption2).foregroundColor(.secondary)
@@ -142,21 +143,25 @@ struct RunTimeline: View {
                                     .frame(width: 60, alignment: .trailing)
                             }
                             .font(.callout).padding(.horizontal, 10).padding(.vertical, 6)
-                            .background(row.id == selectedSessionID ? Color.accentColor.opacity(0.10) : .clear)
+                            .frame(minHeight: studio.row)
+                            .background(row.id == selectedSessionID ? studio.colors.soft : Color.clear)
+                            .overlay(alignment: .leading) {
+                                if row.id == selectedSessionID { Rectangle().fill(studio.colors.accent).frame(width: 3) }
+                            }
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain).desktopIcon(row.action(repeated: repeated), help: "Open session\n" + row.detail)
                         .accessibilityAddTraits(row.id == selectedSessionID ? .isSelected : [])
                     }
                 }
-                .background(Color(nsColor: .controlBackgroundColor))
+                .background(studio.colors.paper)
                 .clipShape(RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.2)))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(studio.border))
                 HStack {
                     Text("Local time · Choose a row to open a session.").font(.caption).foregroundColor(.secondary)
                     DesktopHelp("Elapsed time", "Measured from the observed start to the last update, or to the latest refresh while running. A dash means a time is missing.")
                 }
-                DisclosureGroup("Session details") {
+                StudioDisclosure("Session details") {
                     ForEach(rows) { row in
                         Text(verbatim: row.detail).font(.caption.monospaced()).textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -196,6 +201,7 @@ struct RunTimeline: View {
 
 @MainActor
 struct RecentSessionActivity: View {
+    @Environment(\.studio) private var studio
     let state: J
     let task: J
 
@@ -237,23 +243,25 @@ struct RecentSessionActivity: View {
 
     var body: some View {
         let recent = events.prefix(8)
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             HStack {
                 Text("Recent activity").font(.headline)
                 Spacer()
                 Text("Local time").font(.caption).foregroundColor(.secondary)
             }
-            if recent.isEmpty { Text("No recent activity for this run. Check History for earlier work.").foregroundColor(.secondary) }
+            if recent.isEmpty { Text("No recent activity. View earlier work in History.").foregroundColor(studio.muted) }
             ForEach(recent.indices, id: \.self) { index in
                 let item = recent[index]
-                HStack(alignment: .firstTextBaseline, spacing: 9) {
+                HStack(alignment: .center, spacing: studio.gap) {
                     Text(verbatim: item.time.formatted(
                         date: Calendar.current.isDateInToday(item.time) ? .omitted : .abbreviated, time: .shortened
                     )).font(.caption.monospacedDigit()).foregroundColor(.secondary)
                         .frame(minWidth: 64, alignment: .leading)
                         .help(item.time.formatted(date: .complete, time: .standard))
                     Image(systemName: item.role.isEmpty ? "clock" : RunRole.symbol(item.role))
-                        .foregroundColor(RunRole.color(item.role)).frame(width: 16)
+                        .foregroundColor(studio.colors.accent)
+                        .frame(width: studio.row, height: studio.row)
+                        .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 9))
                     Text(verbatim: item.title).font(.callout)
                 }
             }

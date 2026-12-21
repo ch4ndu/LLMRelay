@@ -15,9 +15,9 @@ private extension J {
         let prompt = self["native_prompt"]
         guard promptMatchesCurrentRun, !prompt.isNull, !prompt["dismissed"].flag else { return nil }
         switch prompt["kind"].text {
-        case "permission_prompt": return "Terminal permission"
+        case "permission_prompt": return "Review a terminal permission"
         case "elicitation_url_dialog": return "Review a link"
-        default: return "Terminal question"
+        default: return "Answer a terminal question"
         }
     }
     var cmuxConnectionIssue: String? {
@@ -143,7 +143,7 @@ struct AgentSession: Identifiable {
     }
 
     var name: String {
-        let owner = isSetup ? "Agent checks" : task["title"].text
+        let owner = isSetup ? "Project setup" : task["title"].text
         let agent = session["role"].label.capitalized + " · " + WorkspaceTicket.providerName(session["provider"].text) + " " + session["launch"]["model"].text
         return [owner, agent, session["status"].label, String(id.prefix(8))].filter { !$0.isEmpty }.joined(separator: " · ")
     }
@@ -264,6 +264,14 @@ struct SessionScope {
         (projectID.isEmpty || projectID == project) && (taskID.isEmpty || taskID == task)
     }
 
+    func includes(_ agent: AgentSession) -> Bool {
+        if target["kind"] == "session" && target["session_id"].text == agent.id {
+            return target.belongsTo(agent.session) && target["project_id"].text == agent.project.id
+                && includes(project: agent.project.id, task: agent.session["task_id"].text)
+        }
+        return includes(project: agent.project.id, task: agent.ownerTaskID)
+    }
+
     func selectAgent(_ id: String) {
         guard current, !model.busy, model.confirmation == nil else {
             model.showError(DesktopError.stale.localizedDescription)
@@ -381,6 +389,7 @@ struct SessionsView: View {
 
 @MainActor
 private struct SessionBrowser: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     let scope: SessionScope
     private var inbox: Bool { model.sessionTab == 2 }
@@ -388,14 +397,7 @@ private struct SessionBrowser: View {
     @State private var otherRun = ""
 
     private var agents: [AgentSession] {
-        scope.state["active_sessions"].items.map { scope.agent($0) }.filter { agent in
-            let target = scope.target
-            if target["kind"] == "session" && target["session_id"].text == agent.id {
-                return target.belongsTo(agent.session) && target["project_id"].text == agent.project.id
-                    && scope.includes(project: agent.project.id, task: agent.session["task_id"].text)
-            }
-            return scope.includes(project: agent.project.id, task: agent.ownerTaskID)
-        }
+        scope.state["active_sessions"].items.map { scope.agent($0) }.filter { scope.includes($0) }
     }
 
     private var requests: [J] {
@@ -447,14 +449,23 @@ private struct SessionBrowser: View {
         }
     }
 
-    private func sessionsTab(_ selected: Int) -> Binding<Int> {
-        Binding(get: { selected }) { index in
+    private func tabButton(_ title: String, _ index: Int, selected: Int) -> some View {
+        Button {
             guard scope.current, model.terminalOwner.isEmpty, model.canDiscardEdits() else { return }
             if index == 0, !scope.sessionID.isEmpty, model.requestedWatch == nil {
                 model.requestedWatch = live.first.flatMap { model.preparationWatch($0.session, projectID: $0.project.id) }
             }
             scope.model.sessionTab = index
+        } label: {
+            Text(verbatim: title).fontWeight(.semibold)
+                .foregroundColor(index == selected ? studio.colors.accent : studio.muted)
+                .padding(.horizontal, 9).frame(minHeight: studio.row)
+                .overlay(alignment: .bottom) {
+                    if index == selected { Rectangle().fill(studio.colors.accent).frame(height: 3) }
+                }.contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(index == selected ? .isSelected : [])
     }
 
     private var terminalRequests: [AgentSession] {
@@ -467,13 +478,19 @@ private struct SessionBrowser: View {
     }
 
     private func openPrompt(_ agent: AgentSession) {
-        guard scope.current, terminalRequests.contains(where: { $0.id == agent.id }) else {
+        guard scope.current, model.terminalOwner.isEmpty, !model.busy, model.canDiscardEdits(),
+              terminalRequests.contains(where: { $0.session == agent.session }) else {
             scope.model.showError(DesktopError.stale.localizedDescription)
             return
         }
         scope.selectAgent(agent.id)
         guard scope.model.sessionID == agent.id, scope.model.page == .sessions else { return }
-        scope.model.sessionTab = agent.session.acceptsTerminalInput ? 0 : 1
+        if agent.session.acceptsTerminalInput {
+            model.requestedWatch = model.preparationWatch(agent.session, projectID: agent.project.id)
+            model.sessionTab = 0
+        } else {
+            model.sessionTab = 1
+        }
     }
 
     private func searchHistory(_ selected: AgentSession?) {
@@ -486,7 +503,8 @@ private struct SessionBrowser: View {
     }
 
     private func openRequestedWatch() {
-        guard let requested = scope.model.requestedWatch, scope.current, scope.target.isNull,
+        guard model.sessionTab == nil || model.sessionTab == 0,
+              let requested = scope.model.requestedWatch, scope.current, scope.target.isNull,
               requested.sessionID == scope.sessionID else { return }
         let session = scope.state.row("active_sessions", requested.sessionID)
         guard scope.model.preparationWatch(session, projectID: scope.agent(session).project.id) == requested else {
@@ -512,22 +530,21 @@ private struct SessionBrowser: View {
         }.count + checks.filter {
             $0["authorization"]["action_state"] == "actionable" && $0["authorization"]["state"] == "pending"
         }.count + terminalRequests.count
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             HStack {
                 if focused {
-                    Text("Permission request").font(.headline)
+                    Label("Permission request", systemImage: "lock.shield").font(.headline)
                     Button("Needs you") {
                         scope.model.navigate(.sessions)
                         if scope.model.target.isNull { scope.model.sessionTab = 2 }
                     }.desktopAction(.navigation)
                 } else {
-                    Picker("Sessions and requests", selection: sessionsTab(tab)) {
-                        if !running.isEmpty || watching { Text("Watch").tag(0) }
-                        Text("Sessions").tag(1)
-                        Text(waiting > 0 ? "Needs you (\(waiting))" : "Needs you").tag(2)
-                    }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 370)
-                        .disabled(!scope.model.terminalOwner.isEmpty)
-                        .help("Review terminal questions, permission requests and project tests.")
+                    HStack(spacing: 4) {
+                        if !running.isEmpty || watching { tabButton("Watch", 0, selected: tab) }
+                        tabButton("Sessions", 1, selected: tab)
+                        tabButton(waiting > 0 ? "Needs you (\(waiting))" : "Needs you", 2, selected: tab)
+                    }
+                    .disabled(!model.terminalOwner.isEmpty)
                 }
                 Spacer()
                 if !scope.projectID.isEmpty || !scope.taskID.isEmpty || !scope.sessionID.isEmpty {
@@ -539,17 +556,19 @@ private struct SessionBrowser: View {
                 Button(scope.model.refreshing ? "Checking…" : "Check again") { scope.model.refresh() }
                     .desktopAction(.secondary).disabled(scope.model.refreshing)
                     .help("Refresh session and permission status without sending a response")
-                Button("Search history") { searchHistory(selected) }
+                Button { searchHistory(selected) } label: { Label("Search history", systemImage: "clock.arrow.circlepath") }
                     .desktopAction(.navigation).disabled(!scope.model.terminalOwner.isEmpty)
             }
+            Rectangle().fill(studio.border).frame(height: 1)
             if watching && (running.isEmpty || !scope.current || changedWatch || model.watchInvalidated) {
-                Text("This session changed or is unavailable. Choose Check again or return to setup to review the current run.")
+                StudioBadge("Watch unavailable", .pending)
+                Text("This session changed or ended. Choose Check again to see the latest status.")
                 Button("Choose a session") {
                     guard scope.current, model.terminalOwner.isEmpty, model.canDiscardEdits() else { return }
                     model.sessionTab = 1
                     model.sessionID = ""
                     model.requestedWatch = nil
-                }.disabled(!model.terminalOwner.isEmpty)
+                }.desktopAction(.secondary).disabled(!model.terminalOwner.isEmpty)
                 if let run = model.preparation, run.projectSetup {
                     Button("Return to setup") {
                         model.openOverview(.projects, revision: scope.state["revision"].text, project: run.projectID)
@@ -561,17 +580,23 @@ private struct SessionBrowser: View {
                         .id([agent.id, agent.session.epoch, agent.session["role_generation_id"].text])
                 }
                 WatchDeck(scope: scope, agents: running) { id in
-                    guard scope.model.terminalOwner.isEmpty else { return }
+                    guard scope.current, model.terminalOwner.isEmpty, !model.busy,
+                          model.confirmation == nil, model.canDiscardEdits() else { return }
                     scope.selectAgent(id)
-                    scope.model.sessionTab = 1
+                    if model.sessionID == id { model.sessionTab = 1 }
                 }
             } else {
-                if !focused { selection(selected) }
-                Divider()
+                if !focused {
+                    HStack(spacing: studio.gap) {
+                        Text(inbox ? "Needs you" : "Sessions").font(studio.title)
+                        Spacer()
+                        selection(selected)
+                    }
+                }
                 sessionContent(selected, focused: focused)
             }
         }
-        .padding(14)
+        .padding(studio.inset)
         .onAppear(perform: openRequestedWatch)
         .onChange(of: scope.model.requestedWatch) { _ in openRequestedWatch() }
         .onChange(of: scope.target) { target in
@@ -581,8 +606,9 @@ private struct SessionBrowser: View {
     }
 
     private func sessionContent(_ selected: AgentSession?, focused: Bool) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
+        let priorityReceipt = focused || (inbox && requests.contains(where: { $0.permissionDeliveryPending }))
+        return ScrollView {
+            VStack(alignment: .leading, spacing: studio.gap) {
                 if scope.model.readOnly || scope.state.isNull {
                     Label("Session status unavailable", systemImage: "exclamationmark.triangle").font(.headline)
                     Text("Reconnect the service and choose Check again. Keep any edits here until it reconnects.")
@@ -592,6 +618,8 @@ private struct SessionBrowser: View {
                 }
                 if focused || inbox {
                     if !focused {
+                        Text("Review permissions, answer terminal questions and check delivery.")
+                            .foregroundColor(studio.muted)
                         ForEach(terminalRequests) { agent in
                             HStack {
                                 VStack(alignment: .leading, spacing: 4) {
@@ -606,6 +634,9 @@ private struct SessionBrowser: View {
                                 }.desktopAction(.primary)
                             }.taskPanel()
                         }
+                    }
+                    if priorityReceipt {
+                        receipts(requests, focused: focused)
                     }
                     PermissionInbox(scope: scope, requests: requests, checks: checks, focused: focused,
                                     hasTerminalRequests: !terminalRequests.isEmpty) {
@@ -628,7 +659,9 @@ private struct SessionBrowser: View {
                 } else {
                     sessionList
                 }
-                receipts(requests, focused: focused)
+                if !priorityReceipt {
+                    receipts(requests, focused: false)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.bottom)
@@ -640,14 +673,14 @@ private struct SessionBrowser: View {
     @ViewBuilder private func selection(_ selected: AgentSession?) -> some View {
         HStack {
             Picker("Agent", selection: Binding(get: { scope.sessionID }, set: { scope.selectAgent($0) })) {
-                Text("All agents in scope").tag("")
+                Text("All agents").tag("")
                 if selected == nil && !scope.sessionID.isEmpty {
                     Text(verbatim: scope.sessionID).tag(scope.sessionID)
                 }
                 ForEach(agents) { item in Text(verbatim: item.name).tag(item.id) }
             }.lineLimit(1)
             if !scope.sessionID.isEmpty {
-                Button("All agents") { scope.selectAgent("") }
+                Button("All agents") { scope.selectAgent("") }.desktopAction(.navigation)
             }
         }
     }
@@ -655,7 +688,8 @@ private struct SessionBrowser: View {
     private var sessionList: some View {
         let filtered = agents.filter { search.isEmpty || ($0.name + " " + $0.id + " " + $0.project["display_name"].text)
             .localizedCaseInsensitiveContains(search) }
-        return VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: studio.gap) {
+            Text("Follow an agent, read saved output or respond to a request.").foregroundColor(studio.muted)
             TextField("Filter by agent, task, project or session", text: $search).desktopFind()
                 .textFieldStyle(.roundedBorder)
             if search.isEmpty, !scope.model.task["active_attempt"].id.isEmpty {
@@ -665,42 +699,48 @@ private struct SessionBrowser: View {
                 let rows = filtered.filter {
                     ["running", "launch_reserved", "interrupt_requested", "recovery_required"].contains($0.session["status"].text) == active
                 }
-                HStack {
-                    Text(active ? "Current sessions" : "Earlier sessions").font(.headline)
-                    Text("\(rows.count)").foregroundColor(.secondary)
-                }
-                if rows.isEmpty {
-                    Text(search.isEmpty
-                        ? (active ? "No sessions are active here. Open a task to review its next step." : "No earlier sessions in this selection.")
-                        : "No matches. Clear the filter or choose All sessions.").foregroundColor(.secondary)
-                }
-                ForEach(rows) { item in
-                    Button {
-                        scope.selectAgent(item.id)
-                    } label: {
-                        HStack(spacing: 12) {
-                            let role = item.session.roleKey
-                            Image(systemName: RunRole.symbol(role)).foregroundColor(RunRole.color(role))
-                                .frame(width: 34, height: 34)
-                                .background(RunRole.color(role).opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(verbatim: item.name).fontWeight(.medium)
-                                Text(verbatim: "\(item.project["display_name"].text) · \(item.session["updated_at"].localTime)")
-                                    .font(.caption).foregroundColor(.secondary)
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.right").foregroundColor(.secondary)
-                        }.padding(10).background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.18)))
-                        .contentShape(Rectangle())
+                VStack(alignment: .leading, spacing: studio.gap) {
+                    HStack {
+                        Text(active ? "Current sessions" : "Earlier sessions").font(.headline)
+                        Text("\(rows.count)").foregroundColor(.secondary)
                     }
-                    .buttonStyle(.plain)
-                }
+                    if rows.isEmpty {
+                        Text(search.isEmpty
+                            ? (active ? "No sessions are active here. Open a task to review its next step." : "No earlier sessions in this selection.")
+                            : "No matches. Clear the filter or choose All sessions.").foregroundColor(.secondary)
+                    }
+                    ForEach(rows) { item in
+                        Divider()
+                        Button {
+                            scope.selectAgent(item.id)
+                        } label: {
+                            HStack(spacing: 12) {
+                                let role = item.session.roleKey
+                                Image(systemName: RunRole.symbol(role)).foregroundColor(studio.colors.accent)
+                                    .frame(width: studio.row, height: studio.row)
+                                    .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 9))
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(verbatim: role.roleTitle + " · " + item.providerName).font(.headline)
+                                    Text(verbatim: item.project["display_name"].text + " · " +
+                                         (item.isSetup ? "Project setup" : item.task["title"].text))
+                                    Text(verbatim: "\(item.session["launch"]["model"].text) · \(item.session["updated_at"].localTime) · \(item.id.prefix(8))")
+                                        .font(.caption).foregroundColor(studio.muted)
+                                }
+                                Spacer()
+                                StudioBadge(item.live ? "Live" : item.session["status"].label.capitalized,
+                                            item.live ? .success : active ? .pending : .neutral)
+                                Image(systemName: "chevron.right").foregroundColor(studio.muted)
+                            }.frame(minHeight: studio.row)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }.studioCard()
             }
             HStack {
-                Button("Open Tasks") { scope.model.navigate(.tickets) }
-                Button("Project settings") { scope.model.navigate(.projects) }
-                Button("Open Conversations") { scope.model.navigate(.conversations) }
+                Button("Task settings") { scope.model.navigate(.tickets) }.desktopAction(.navigation)
+                Button("Project settings") { scope.model.navigate(.projects) }.desktopAction(.navigation)
+                Button("Open Chat") { scope.model.navigate(.conversations) }.desktopAction(.navigation)
             }
         }
     }
@@ -747,6 +787,7 @@ private final class WatchConnections: ObservableObject {
 
 @MainActor
 private struct WatchDeck: View {
+    @Environment(\.studio) private var studio
     let scope: SessionScope
     let agents: [AgentSession]
     let details: (String) -> Void
@@ -764,7 +805,7 @@ private struct WatchDeck: View {
         let workers = agents.filter { $0.id != manager?.id }
         let current = agents.first { $0.id == expanded }
         let runs = bindings
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             header
             if let current {
                 pane(current)
@@ -793,7 +834,10 @@ private struct WatchDeck: View {
         let task = scope.model.task
         return HStack {
             VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: task.isNull ? "Agent checks" : task["title"].text).font(.title2.bold()).lineLimit(2)
+                Text(task.isNull ? "Live setup" : "Live work").font(studio.title)
+                if !task.isNull {
+                    Text(verbatim: task["title"].text).font(.headline).lineLimit(2)
+                }
                 HStack(spacing: 8) {
                     Text(verbatim: scope.model.project["display_name"].text)
                     if let ticket = tasks.first(where: { $0.id == scope.taskID }) {
@@ -802,26 +846,26 @@ private struct WatchDeck: View {
                         Text("·")
                         Text(verbatim: ticket.status)
                     }
-                }.foregroundColor(.secondary).lineLimit(1)
+                }.foregroundColor(studio.muted).lineLimit(1)
             }
             Spacer()
             if !task.isNull, agents.contains(where: { $0.currentTask && !$0.isSetup && $0.task.id == task.id }) {
-                Button("Progress…") {
+                Button("Progress") {
                     if let current = agents.first(where: { $0.id == expanded })
                         ?? agents.first(where: { $0.session["role"] == "implementer" }) ?? agents.first {
                         details(current.id)
                     }
                 }
+                .desktopAction(.navigation)
                 .help("Review the automatic summary, save a note or open file checkpoint controls in Details.")
                 .disabled(!scope.current || scope.model.busy || !scope.model.terminalOwner.isEmpty)
                 WatchQuestions(scope: scope, task: task)
                     .id([task.id, task["active_attempt"].id])
                     .disabled(!scope.model.terminalOwner.isEmpty || !scope.current || scope.model.busy)
-                    .help(scope.model.terminalOwner.isEmpty ? "Ask separately in a read-only conversation."
-                          : "Choose Finish typing before asking a side question.")
+                    .help("Ask Codex separately in Chat.")
             }
             if let terminal = connections.items.values.first(where: { $0.ownsKeyboard }) {
-                FinishTyping(terminal: terminal)
+                FinishTyping(terminal: terminal).fixedSize().layoutPriority(1)
             } else if tasks.count > 1 || (!tasks.isEmpty && task.isNull) {
                 Menu("Switch task") {
                     ForEach(tasks) { ticket in
@@ -850,7 +894,7 @@ private struct WatchDeck: View {
 
     private func workerStack(_ rows: [AgentSession]) -> some View {
         GeometryReader { geometry in
-            let height = max(190, (geometry.size.height - CGFloat(max(0, rows.count - 1)) * 10) / CGFloat(max(1, rows.count)))
+            let height = max(studio.compact ? 218 : 246, (geometry.size.height - CGFloat(max(0, rows.count - 1)) * 10) / CGFloat(max(1, rows.count)))
             ScrollView {
                 VStack(spacing: 10) {
                     ForEach(rows) { agent in pane(agent).frame(height: height) }
@@ -860,7 +904,7 @@ private struct WatchDeck: View {
     }
 
     @ViewBuilder private func pane(_ agent: AgentSession) -> some View {
-        if let terminal = connections.items[agent.id], terminal.run.epoch == agent.session.epoch {
+        if let terminal = connections.items[agent.id], scope.model.preparationWatch(agent.session, projectID: agent.project.id) == terminal.run {
             WatchPane(model: scope.model, agent: agent, terminal: terminal,
                       expanded: expanded == agent.id, canExpand: agents.count > 1,
                       expand: { expanded = expanded == agent.id ? "" : agent.id },
@@ -869,9 +913,9 @@ private struct WatchDeck: View {
         } else {
             VStack(spacing: 8) {
                 Text(verbatim: agent.name).fontWeight(.medium)
-                Text("Can’t verify this session yet. Check again or open its saved output.")
-                Button("Session details") { details(agent.id) }
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                Text("Can’t verify this session. Choose Check again or open its saved output.")
+                Button("Session details") { details(agent.id) }.desktopAction(.secondary)
+            }.studioCard().frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 }
@@ -890,6 +934,7 @@ private struct FinishTyping: View {
 
 @MainActor
 private struct WatchPane: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     let agent: AgentSession
     @ObservedObject var terminal: WatchTerminal
@@ -900,44 +945,65 @@ private struct WatchPane: View {
 
     private var role: String { agent.session["role"].label.capitalized }
     private var owner: Bool { terminal.mode == .typing || terminal.mode == .returning || terminal.mode == .taking }
-    private var request: String? {
-        if model.state["permission_requests"].items.contains(where: {
-            $0["actionable"].flag && $0.belongsTo(agent.session)
-        }) { return "Permission" }
-        return agent.session.promptTitle
+    private var permission: J? {
+        if agent.isSetup { return model.state.setupRequest(for: agent.session) }
+        return model.state["permission_requests"].items.first {
+            ($0["actionable"].flag || $0.permissionDeliveryPending) && $0.belongsTo(agent.session)
+        }
+    }
+
+    private func review(_ request: J) {
+        let scope = SessionScope(model)
+        guard scope.current, model.terminalOwner.isEmpty, !model.busy, model.confirmation == nil,
+              permission == request, scope.includes(agent),
+              scope.state.row("active_sessions", agent.id) == agent.session,
+              model.preparationWatch(agent.session, projectID: agent.project.id) == terminal.run,
+              model.canDiscardEdits() else { return }
+        if let item = scope.state["attention"].items.first(where: {
+            let target = $0["target"]
+            return target["kind"] == "permission_request" && target["request_id"] == request["id"]
+                && target["request_revision"] == request["revision"] && scope.state.resolves(target)
+        }) {
+            model.openAttention(item["target"], id: item.id)
+            if model.page == .sessions, model.target == item["target"] { model.sessionTab = 2 }
+        } else if scope.open(.sessions, project: agent.project.id, task: agent.ownerTaskID, session: agent.id) {
+            model.sessionTab = 2
+        }
     }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Image(systemName: RunRole.symbol(agent.session.roleKey)).foregroundColor(RunRole.color(agent.session.roleKey))
-                    .frame(width: 26, height: 26)
-                    .background(RunRole.color(agent.session.roleKey).opacity(0.16), in: RoundedRectangle(cornerRadius: 6))
+                Image(systemName: RunRole.symbol(agent.session.roleKey)).foregroundColor(studio.colors.accent)
+                    .frame(width: 30, height: 30)
+                    .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 8))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: role).fontWeight(.semibold)
-                    if let request {
-                        Text("Needs you · \(request)").font(.caption).foregroundColor(.orange)
-                    } else {
-                        Text(verbatim: agent.providerName + (terminal.run.interactive ? " · Terminal" : " · Activity"))
-                            .font(.caption).foregroundColor(.secondary)
-                    }
-                }.lineLimit(1)
+                    Text(verbatim: agent.providerName).font(.caption).foregroundColor(studio.muted)
+                }.lineLimit(2)
                 Spacer(minLength: 0)
-                keyboardButton
+                if let permission, !owner, !agent.isSetup || canExpand {
+                    Button(permission["actionable"].flag ? "Review request" : "Check delivery") {
+                        review(permission)
+                    }.desktopAction(.primary).disabled(!model.terminalOwner.isEmpty || model.busy || model.readOnly)
+                } else if owner || permission == nil {
+                    keyboardButton
+                }
                 if canExpand {
                     Button(action: expand) {
                         Image(systemName: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                            .frame(width: studio.row, height: studio.row).contentShape(Rectangle())
                     }.buttonStyle(.plain).help(expanded ? "Show all agents" : "Expand this agent")
                         .disabled(!owner && !model.terminalOwner.isEmpty)
                 }
-            }.padding(10).background(Color.secondary.opacity(0.10))
+            }.padding(studio.compact ? 6 : 10).background(owner ? studio.colors.goodFill : studio.colors.paper)
             if !terminal.notice.isEmpty {
-                Text(verbatim: terminal.notice).foregroundColor(.orange)
+                Text(verbatim: terminal.notice).foregroundColor(studio.colors.warning)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(6)
             }
             if terminal.run.manager && !terminal.run.interactive && agent.currentTask && !agent.isSetup {
                 HStack {
-                    Text("This Manager shows activity only. Give feedback during review.")
+                    Text("View only. You can give the Manager feedback during review.")
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
                     Button("Task controls") {
@@ -952,23 +1018,23 @@ private struct WatchPane: View {
                 .accessibilityLabel(Text(verbatim: role + (terminal.run.interactive ? " terminal" : " activity")))
             HStack {
                 if terminal.screen.hasGap {
-                    Image(systemName: "exclamationmark.triangle").foregroundColor(.orange).help("Some output is missing.")
+                    Image(systemName: "exclamationmark.triangle").foregroundColor(studio.colors.warning).help("Some output is missing.")
                 }
-                Text(verbatim: footer).lineLimit(2).foregroundColor(owner ? .green : .secondary)
+                Text(verbatim: footer).lineLimit(2).foregroundColor(owner ? studio.colors.good : studio.muted)
                 if terminal.run.manager, terminal.run.interactive, agent.session["launch"]["argv"].items.first == "internal-codex-trip" {
-                    DesktopHelp("Talk to the Manager", "Return sends a correction or question directly to this Manager and can steer its work. A follow-up can use quota. Choose Side question to ask separately. Use AgentPane to stop work or approve a request.")
+                    DesktopHelp("Talk to the Manager", "Press Return to send the Manager a message. This can change the work and use credits. Choose Ask separately to open Chat. Use AgentPane to stop work or approve a request.")
                 }
                 if agent.session["provider"] == "agy", let folder = agent.terminalFolder(model.identity) {
                     DesktopHelp("Antigravity folder trust",
                                 "Check the folder before trusting it. This session starts in \(folder). If tools are missing, type /mcp, wait for the role tools, press Escape, then choose Finish typing.")
                 }
                 Spacer(minLength: 0)
-                Button("Details", action: details).buttonStyle(.link).disabled(!model.terminalOwner.isEmpty)
+                Button("Details", action: details).desktopAction(.navigation).disabled(!model.terminalOwner.isEmpty)
             }.font(.caption).padding(.horizontal, 10).padding(.vertical, 6)
         }
-        .background(Color.secondary.opacity(0.04))
+        .background(studio.colors.paper)
         .clipShape(RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(owner ? Color.green : Color.secondary.opacity(0.32)))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(owner ? studio.colors.good : studio.border))
     }
 
     @ViewBuilder private var keyboardButton: some View {
@@ -976,13 +1042,13 @@ private struct WatchPane: View {
         case .opening: ProgressView().controlSize(.small)
         case .taking: Text("Connecting…")
         case .returning: Text("Returning…")
-        case .typing: Label("Typing", systemImage: "keyboard").foregroundColor(.green)
+        case .typing: StudioBadge("Typing", .success)
         case .watching, .occupied:
             if terminal.run.interactive {
-                Button("Take keyboard", action: terminal.take).controlSize(.regular)
+                Button("Take keyboard", action: terminal.take).desktopAction(.primary)
                     .disabled(!terminal.canTake || model.readOnly || model.busy)
             }
-        case .failed: Button("Reconnect", action: terminal.start).controlSize(.small)
+        case .failed: Button("Reconnect", action: terminal.start).desktopAction(.secondary)
         }
     }
 
@@ -992,18 +1058,23 @@ private struct WatchPane: View {
             return "Return sends text · Use AgentPane to stop or approve"
         }
         if owner { return "Typing to \(role) · Choose Finish typing before leaving" }
+        if let permission {
+            return permission["actionable"].flag ? "Needs you · Review permission before typing" : "Delivery unconfirmed · Don’t answer again"
+        }
+        if let prompt = agent.session.promptTitle { return "Needs you · " + prompt }
         if !terminal.run.interactive { return "Live activity · View only" }
         if !agent.session["input_control"].isNull { return "Watching · Keyboard in use" }
-        if agent.session["provider"] == "agy" { return "Check AGY session status before typing." }
+        if agent.session["provider"] == "agy" { return "Check Antigravity status before typing." }
         if agent.session["provider"] == "claude", agent.session["readiness"] == "unknown" {
             return "For folder trust, choose Take keyboard. After answering, choose Finish typing."
         }
-        return terminal.run.manager ? "Click the terminal to type" : "Watching · Terminal"
+        return terminal.run.manager ? "Click the terminal or choose Take keyboard to type" : "Viewing only · Take keyboard to type"
     }
 }
 
 @MainActor
 private struct SessionDetail: View {
+    @Environment(\.studio) private var studio
     let scope: SessionScope
     let agent: AgentSession
     let requests: [J]
@@ -1026,7 +1097,7 @@ private struct SessionDetail: View {
         let earlier = !run.isEmpty && run != session.epoch
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text(verbatim: agent.isSetup ? "Agent checks" : (agent.task.isNull ? agent.name : agent.task["title"].text))
+                Text(verbatim: agent.isSetup ? "Project setup" : (agent.task.isNull ? agent.name : agent.task["title"].text))
                     .font(.title2.bold())
                 Spacer()
                 if !earlier && agent.live {
@@ -1037,14 +1108,14 @@ private struct SessionDetail: View {
                     Button("Open task") {
                         scope.model.openOverview(.inbox, revision: scope.state["revision"].text,
                                                  project: agent.project.id, task: agent.task.id)
-                    }
+                    }.desktopAction(.secondary)
                     Button(agent.currentTask ? "Review task controls" : "Review task") {
                         scope.open(.decisions, project: agent.project.id, task: agent.task.id, session: session.id)
-                    }.desktopAction(.navigation).help("Review pause, cancellation and recovery options in Decisions")
+                    }.desktopAction(.navigation).help("Review pause, cancellation and recovery options in Needs you")
                 }
             }
             if !earlier {
-                Text(verbatim: progressSummary).font(.callout).foregroundColor(.secondary)
+                Text(verbatim: progressSummary).font(.callout).foregroundColor(studio.muted)
                 ForEach(pending, id: \.id) { request in
                     PermissionCard(scope: scope, request: request, openedSession: nil)
                         .id([request.id, request["revision"].valueLabel])
@@ -1052,7 +1123,7 @@ private struct SessionDetail: View {
                 let prompt = session["native_prompt"]
                 if running && !prompt.isNull && (pending.isEmpty || prompt["kind"] != "permission_prompt") {
                     if awaitingDelivery {
-                        Text("A terminal question is also visible. An earlier answer is unconfirmed. Check saved output first and don’t repeat an earlier decision.")
+                        Text("Your earlier reply is unconfirmed. Check saved output before answering the terminal question. Don’t repeat your decision.")
                     } else {
                         promptNotice(prompt)
                     }
@@ -1073,28 +1144,31 @@ private struct SessionDetail: View {
                     RunTimeline(state: scope.state, task: agent.task, selectedSessionID: session.id, onSelect: scope.selectAgent)
                     RecentSessionActivity(state: scope.state, task: agent.task)
                 }
-                DisclosureGroup("Session details") {
+                StudioDisclosure("Session details") {
                     VStack(alignment: .leading, spacing: 8) {
                         inspector
                         status
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            GroupBox {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(earlier ? "Earlier start · Read only" : "Saved output").font(.headline)
-                    Text(earlier ? "Select Latest to return to the session controls."
-                         : "Recordings may contain private text. You can’t answer prompts here.").foregroundColor(.secondary)
-                    RecordedOutput(scope: scope, sessionID: session.id, latest: session.epoch, running: running,
-                                   selected: scope.model.guardedSelection($run))
-                }.frame(maxWidth: .infinity, alignment: .leading)
-            }
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label(earlier ? "Earlier run" : "Saved output", systemImage: "terminal").font(.headline)
+                    Spacer()
+                    StudioBadge("Read only")
+                }
+                Text(earlier ? "Choose Latest to return to the session controls."
+                     : "Saved output may contain private text. You can’t answer prompts here.").foregroundColor(.secondary)
+                RecordedOutput(scope: scope, sessionID: session.id, latest: session.epoch, running: running,
+                               selected: scope.model.guardedSelection($run))
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            .studioCard()
             if !earlier {
                 if latestAttempt && agent.currentTask && agent.task["workflow"]["family"] != "single_agent" {
                     if scope.taskID == agent.task.id && scope.projectID == agent.project.id {
                         SessionGuidance(model: scope.model)
                     } else {
-                        Button("Open task for manager guidance") {
+                        Button("Open task to guide the Manager") {
                             scope.open(.sessions, project: agent.project.id, task: agent.task.id, session: session.id)
                         }
                     }
@@ -1128,7 +1202,7 @@ private struct SessionDetail: View {
             Spacer()
             Text(verbatim: launch["effort"].valueLabel.capitalized).fontWeight(.medium)
         }
-        DisclosureGroup("Launch permissions") {
+        StudioDisclosure("Permissions at launch") {
             Text(verbatim: launch["permission_policy"].valueLabel).textSelection(.enabled)
                 .font(.callout).frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -1137,21 +1211,21 @@ private struct SessionDetail: View {
     @ViewBuilder private var status: some View {
         let turn = session["native_turn"]
         let report = session["latest_invocation_report"]
-        Text(verbatim: "Launch · \(session["launch_state"].label)     Readiness · \(session["readiness"].label)     Capture · \(session["capture_state"].label)")
+        Text(verbatim: "Startup · \(session["launch_state"].label)     Readiness · \(session["readiness"].label)     Recording · \(session["capture_state"].label)")
         if session["launch"].containsText("executable_version") {
             Text(verbatim: "CLI used for this session · " + session["launch"]["executable_version"].text)
         }
         if turn.containsText("accepted_hook_event_id", "accepted_at") {
-            Text(verbatim: "Latest confirmed turn accepted at \(turn["accepted_at"].localTime)")
+            Text(verbatim: "The agent last accepted a request at \(turn["accepted_at"].localTime)")
         } else if session["provider"] != "agy" {
-            Text("No turn acceptance is confirmed for this run. Output alone does not confirm delivery.")
+            Text("No confirmed delivery yet. Output alone doesn’t show that the agent received the request.")
         }
         if !report.isNull {
-            Text(verbatim: "Report · \(report["outcome"].label) · \(report["created_at"].localTime). Verification and acceptance are separate.")
+            Text(verbatim: "Report · \(report["outcome"].label) · \(report["created_at"].localTime). Check the result before accepting it.")
         } else if session["status"] == "exited" {
             Text("This run stopped without a recorded report. Inspect its output and the current recovery options.")
         }
-        DisclosureGroup("Identifiers and usage") {
+        StudioDisclosure("Usage and support details") {
             VStack(alignment: .leading, spacing: 6) {
                 Text(verbatim: agent.details)
                 Text(verbatim: "Generation \(session["generation"].valueLabel) · \(session["generation_status"].label)\nLane \(session["lane_id"].text) · \(session["workflow_version"].text)")
@@ -1180,7 +1254,7 @@ private struct SessionDetail: View {
         switch session["status"].text {
         case "launch_reserved": return "Preparing to start. Wait for the agent to connect."
         case "launch_failed":
-            return agent.isSetup ? "The agent couldn’t start. Review the task and its agent checks." : "The agent couldn’t start. Review the task before trying again."
+            return agent.isSetup ? "The agent couldn’t start. Review the checks in Project setup." : "The agent couldn’t start. Review the task before trying again."
         case "interrupt_requested": return "Stopping the agent. Wait for confirmation before continuing."
         default: break
         }
@@ -1213,7 +1287,7 @@ private struct SessionDetail: View {
         let binding = prompt["dismissal"]
         let dismissed = prompt["dismissed"].flag
         if !session.promptMatchesCurrentRun {
-            Text("This notice belongs to a different start of the session. Don’t answer it. Choose Check again.")
+            Text("This prompt belongs to an earlier run. Don’t answer it. Choose Check again.")
         } else if dismissed {
             Text("Notice dismissed. The provider may still be waiting for an answer.")
         } else {
@@ -1221,7 +1295,7 @@ private struct SessionDetail: View {
             Text("Answer this question in the agent’s terminal.")
             switch prompt["kind"].text {
             case "permission_prompt":
-                Text("Check the command, folder and duration there before deciding.")
+                Text("Check the command, folder and duration before deciding.")
             case "elicitation_url_dialog":
                 Text("A tool is asking you to visit a link. Verify the destination in the provider’s prompt.")
             case "elicitation_dialog":
@@ -1251,7 +1325,7 @@ private struct SessionDetail: View {
                 scope.open(.projects, project: project, session: session.id)
             }.disabled(project.isEmpty || agent.setup.isNull)
         } else if !agent.task.isNull {
-            Button("Open task") { scope.open(.inbox, project: project, task: agent.task.id) }
+            Button("Open task") { scope.open(.inbox, project: project, task: agent.task.id) }.desktopAction(.navigation)
         } else {
             Text("The task for this session is unavailable. Choose Check again or return to All sessions.")
         }
@@ -1319,7 +1393,7 @@ private enum AGYStartup: String {
         case .tools: return "Choose Take keyboard. Enter /mcp and wait for the role tools to appear. Press Escape, then choose Finish typing."
         case .reconnect: return "Open /mcp and reconnect the role tools in this session. Press Escape, then choose Finish typing."
         case .handBack: return "Role tools connected. Press Escape to close the menu, then choose Finish typing."
-        case .conversation: return "Waiting for Antigravity to confirm the conversation. Check AGY session status again shortly."
+        case .conversation: return "Waiting for Antigravity to confirm the conversation. Check Antigravity status again shortly."
         case .released: return "Antigravity received the task. It hasn’t confirmed a model request yet."
         case .accepted: return "Antigravity started a model request for this task."
         case .turnError: return "Antigravity reported an error. Review the saved output and any changes before continuing."
@@ -1329,14 +1403,15 @@ private enum AGYStartup: String {
         case .unattached: return "The service can’t confirm a live connection. Review saved output and check again."
         case .stopping: return "Antigravity is stopping. Wait for it to finish before reviewing recovery."
         case .recovery: return "This session needs recovery. Review Diagnostics before continuing."
-        case .failed: return "Antigravity couldn’t start. Check launch details and the installed version in Providers."
-        case .unavailable: return "Session status is unavailable. Choose Check again, then check AGY session status."
+        case .failed: return "Antigravity couldn’t start. Check launch details and the installed version in AI tools."
+        case .unavailable: return "Session status is unavailable. Choose Check again, then check Antigravity status."
         }
     }
 }
 
 @MainActor
 private struct SetupWatchGuide: View {
+    @Environment(\.studio) private var studio
     let scope: SessionScope
     let agent: AgentSession
     @State private var stage = AGYStartup.unavailable
@@ -1353,9 +1428,13 @@ private struct SetupWatchGuide: View {
                     Button(request["actionable"].flag ? "Review permission" : "Check delivery") {
                         guard scope.current, scope.model.terminalOwner.isEmpty,
                               scope.model.state.setupRequest(for: session) == request,
+                              !scope.model.busy, scope.model.confirmation == nil,
                               scope.model.canDiscardEdits() else { return }
-                        scope.model.sessionTab = 2
-                    }.disabled(!scope.model.terminalOwner.isEmpty)
+                        if scope.sessionID == agent.id || scope.open(.sessions, project: agent.project.id,
+                                                                   task: agent.ownerTaskID, session: agent.id) {
+                            scope.model.sessionTab = 2
+                        }
+                    }.desktopAction(.primary).disabled(!scope.model.terminalOwner.isEmpty || scope.model.busy)
                 }
                 // A task-initiated check keeps its return action in the preparation banner.
                 if scope.model.preparation?.liveSession(scope.model) != session || scope.model.preparation?.projectSetup == true {
@@ -1363,7 +1442,7 @@ private struct SetupWatchGuide: View {
                         guard scope.current, scope.model.terminalOwner.isEmpty else { return }
                         scope.model.openOverview(.projects, revision: scope.state["revision"].text, project: agent.project.id)
                         if scope.model.page == .projects { scope.model.projectSetupPanel = "Setup" }
-                    }.disabled(!scope.model.terminalOwner.isEmpty)
+                    }.desktopAction(.secondary).disabled(!scope.model.terminalOwner.isEmpty)
                 }
             }
             if let folder = agent.terminalFolder(scope.identity) {
@@ -1374,8 +1453,10 @@ private struct SetupWatchGuide: View {
             } else {
                 Text("Can’t verify the test folder. Choose Check again before typing.")
             }
-            if request != nil {
-                Text("Review the request in Needs you. Wait for delivery before taking the keyboard.")
+            if let request {
+                Text(request["actionable"].flag
+                     ? "Review the command before taking the keyboard."
+                     : "Delivery is unconfirmed. Check saved output and don’t answer again.")
             } else if !session.acceptsTerminalInput {
                 Text("View only. Open Sessions to check the available controls.")
             } else if scope.model.preparation?.liveSession(scope.model) == session,
@@ -1387,7 +1468,7 @@ private struct SetupWatchGuide: View {
                 }
                 HStack {
                     Text(verbatim: stage.guidance)
-                    Button("Check AGY session status") { check += 1 }
+                    Button("Check Antigravity status") { check += 1 }.desktopAction(.secondary)
                 }.task(id: check) {
                     let path = "/api/providers/agy/sessions/\(desktopSegment(agent.id))/\(desktopSegment(session.epoch))/startup"
                     let reply = try? await scope.model.read(path)
@@ -1400,6 +1481,8 @@ private struct SetupWatchGuide: View {
                 Text("Verify the folder before answering. Choose Take keyboard to type and Finish typing before leaving.")
             }
         }.fixedSize(horizontal: false, vertical: true)
+            .padding(studio.gap)
+            .background(request == nil ? studio.colors.soft : studio.colors.warningFill, in: RoundedRectangle(cornerRadius: 12))
     }
 }
 
@@ -1440,7 +1523,7 @@ private struct SessionAccess: View {
                                                       readyToReturn: agy && stage == .handBack && !reviewingPermission,
                                                       showCommands: $showCommands, connectionIssue: $connectionIssue)
                         if (terminal == .absent || terminal == .closed) && session["input_control"].isNull {
-                            DisclosureGroup("Connect with cmux or another terminal") { external }
+                            StudioDisclosure("Connect with cmux or another terminal") { external }
                         } else { external }
                     }
                 } else {
@@ -1449,15 +1532,15 @@ private struct SessionAccess: View {
                 }
             } else if agy {
                 startup
-                Text("Use AgentPane for recovery. Starting AGY yourself can’t reconnect this session. Resuming can use account quota.")
+                Text("Use AgentPane for recovery. Starting Antigravity separately won’t reconnect this session. Resuming may use credits.")
             }
             if (waiting || (agy && stage == .turnError)) && session["native_turn"]["failure"].isNull {
-                DisclosureGroup("Sign-in or usage limits") {
+                StudioDisclosure("Sign-in or usage limits") {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("If asked to sign in, use your provider’s usual CLI on this Mac. Keep credentials out of the agent session.")
-                        Button("Review sign-in in Providers") { scope.model.openProviders(.overview) }.desktopAction(.navigation)
+                        Button("Review sign-in in AI tools") { scope.model.openProviders(.overview) }.desktopAction(.navigation)
                         Text("If you reached a limit, check the provider’s reset time. A new request can use quota.")
-                        Button("Review usage in Providers") { scope.model.openProviders(.usage) }.desktopAction(.navigation)
+                        Button("Review usage in AI tools") { scope.model.openProviders(.usage) }.desktopAction(.navigation)
                         Text("Go back to Sessions and choose Check again.")
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -1467,16 +1550,16 @@ private struct SessionAccess: View {
 
     @ViewBuilder private var startup: some View {
         if session.epoch.isEmpty || scope.sessionID != agent.id || (running && !agent.live) {
-            Text("AGY session details are incomplete. Choose Check again before continuing.")
+            Text("Antigravity session details are incomplete. Choose Check again before continuing.")
         } else {
             let checking = checked != key
             if !checking { Text(verbatim: stage.guidance).font(.headline) }
             HStack {
-                Button(checking ? "Checking AGY…" : "Check AGY session status") { check += 1 }
+                Button(checking ? "Checking Antigravity…" : "Check Antigravity status") { check += 1 }
                     .desktopAction(.secondary).disabled(checking)
-                DesktopHelp("AGY session status", "This reads the local service’s report for this start of Antigravity. It sends no input and makes no model request.")
+                DesktopHelp("Antigravity status", "This reads the local service’s report for this start of Antigravity. It sends no input and makes no model request.")
                 if !checking && stage == .failed {
-                    Button("Open Providers") { scope.model.openProviders(.overview) }.desktopAction(.navigation)
+                    Button("Open AI tools") { scope.model.openProviders(.overview) }.desktopAction(.navigation)
                 }
             }
             .task(id: key) { await inspectStartup() }
@@ -1518,7 +1601,7 @@ private struct SessionAccess: View {
             Text("Check the folder and what the agent wants to do before answering. Stop if the folder differs. Continuing can use account quota.")
             if terminal == .controlling || !session["input_control"].isNull {
                 if agy && (stage == .tools || stage == .reconnect) {
-                    Text("In the attached AGY terminal, review any folder request. Dismiss the welcome card with Esc if shown. Type /mcp and press Return. Wait for the role tools, press Esc, then choose Check AGY session status.")
+                    Text("In the connected Antigravity terminal, review any folder request. Dismiss the welcome card with Esc if shown. Type /mcp and press Return. Wait for the role tools, press Esc, then choose Check Antigravity status.")
                 } else if agy && stage == .handBack {
                     Text("Close the /mcp panel with Esc if it’s still open.")
                 } else {
@@ -1526,7 +1609,7 @@ private struct SessionAccess: View {
                 }
                 if terminal == .controlling && (!agy || stage == .handBack) {
                     Text(agy
-                         ? "Keep cmux open. Choose Release keyboard control below, then Check AGY session status."
+                         ? "Keep cmux open. Choose Release keyboard control below, then Check Antigravity status."
                          : "When finished, choose Release keyboard control below, then Check again.")
                 } else if !agy || stage == .handBack {
                     Text("In the terminal where you ran attach, hold Control and press ] (right bracket). When your shell prompt returns, check the session again.")
@@ -1574,7 +1657,7 @@ private enum SurfaceStatus {
 
     var explanation: String {
         switch self {
-        case .absent: return "Opening the terminal starts in view-only mode."
+        case .absent: return "Opens in view-only mode."
         case .pending: return "The connection or keyboard change is pending. Wait and choose Check again before typing."
         case .unknown: return "The service can’t confirm that the terminal opened. Check cmux before discarding the reservation."
         case .held: return "The connection is live but its display is unconfirmed. Input is on hold. Wait for the connection to settle."
@@ -1616,6 +1699,7 @@ private struct TerminalCommands {
 
 @MainActor
 private struct TerminalAccess: View {
+    @Environment(\.studio) private var studio
     let scope: SessionScope
     let agent: AgentSession
     let folder: String
@@ -1634,59 +1718,59 @@ private struct TerminalAccess: View {
     }
 
     var body: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 8) {
-                if !session.acceptsTerminalInput {
-                    Text("This session is view only. Open Needs you to answer permission requests.")
-                }
-                if (session.acceptsTerminalInput || status != .viewing)
-                    && !(status == .absent && !session["input_control"].isNull) {
-                    Text(verbatim: status.explanation)
-                }
-                if !session["input_control"].isNull && status != .controlling && !readyToReturn {
-                    Text("Another terminal has keyboard control. Use that terminal to answer prompts.").bold()
-                }
-                if readyToReturn && needsInput && status != .controlling, let commands {
-                    Text("Shortcut didn’t work? Leave AGY open. Run this command in a second terminal to return control, then choose Check AGY session status. This can start a paid request.")
-                    CopyReviewText(title: "Copy return keyboard command", text: commands.handBack)
-                }
-                HStack {
-                    if status == .unknown {
-                        Button("Discard unknown reservation…") { request("cmux_discard_unknown", "Discard unknown reservation") }
-                            .desktopAction(.destructive)
-                    } else if status.live || status == .absent || status == .closed {
-                        Button(status.live ? "Show in cmux…" : "Open in cmux…") {
-                            request("cmux_view", "Show session in cmux")
-                        }.desktopAction(needsInput && !status.live ? .primary : .secondary)
-                        if session.acceptsTerminalInput && status == .viewing && session["input_control"].isNull {
-                            Button("Take keyboard control…") { request("cmux_set_keyboard_control", "Take keyboard control", "acquire") }
-                                .desktopAction(needsInput ? .primary : .secondary)
-                        }
-                        if status.live && (status == .controlling || surface["desired_input_state"] == "control") {
-                            Button("Release keyboard control…") { request("cmux_set_keyboard_control", "Release keyboard control", "release") }
-                                .desktopAction(.secondary)
-                        }
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Terminal access", systemImage: "terminal").font(.headline)
+            if !session.acceptsTerminalInput {
+                Text("This session is view only. Open Needs you to answer permission requests.")
+            }
+            if (session.acceptsTerminalInput || status != .viewing)
+                && !(status == .absent && !session["input_control"].isNull) {
+                Text(verbatim: status.explanation)
+            }
+            if !session["input_control"].isNull && status != .controlling && !readyToReturn {
+                Text("Another terminal has keyboard control. Use that terminal to answer prompts.").bold()
+            }
+            if readyToReturn && needsInput && status != .controlling, let commands {
+                Text("Shortcut didn’t work? Leave Antigravity open. Run this command in a second terminal to return control, then choose Check Antigravity status. This can start a paid request.")
+                CopyReviewText(title: "Copy return keyboard command", text: commands.handBack)
+            }
+            HStack {
+                if status == .unknown {
+                    Button("Clear unconfirmed connection record…") { request("cmux_discard_unknown", "Clear unconfirmed connection record") }
+                        .desktopAction(.destructive)
+                } else if status.live || status == .absent || status == .closed {
+                    Button(status.live ? "Show in cmux…" : "Open in cmux…") {
+                        request("cmux_view", "Show session in cmux")
+                    }.desktopAction(needsInput && !status.live ? .primary : .secondary)
+                    if session.acceptsTerminalInput && status == .viewing && session["input_control"].isNull {
+                        Button("Take keyboard control…") { request("cmux_set_keyboard_control", "Take keyboard control", "acquire") }
+                            .desktopAction(needsInput ? .primary : .secondary)
                     }
-                    DesktopHelp("Terminal access", "Opening cmux sends no keys. Only the controlling window can type. Review any trust request and startup hooks first. To return control, use Release keyboard control or press Ctrl-] in that window. A service or cmux restart may require pairing again.")
+                    if status.live && (status == .controlling || surface["desired_input_state"] == "control") {
+                        Button("Release keyboard control…") { request("cmux_set_keyboard_control", "Release keyboard control", "release") }
+                            .desktopAction(.secondary)
+                    }
                 }
-                if !connectionIssue.isEmpty {
-                    Label(connectionIssue, systemImage: "exclamationmark.circle").foregroundColor(.orange)
-                }
-                DisclosureGroup("Connect from a terminal", isExpanded: $showCommands) {
-                    terminalCommands
-                }
-                DisclosureGroup("Terminal details") {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(verbatim: agent.details)
-                        if !surface.isNull {
-                            Text(verbatim: "cmux workspace \(surface["workspace_id"].valueLabel) · surface \(surface["surface_id"].valueLabel)")
-                            Text(verbatim: "Connection \(surface["attachment_state"].label) · binding \(surface["binding_revision"].valueLabel)")
-                            Text(verbatim: "Requested \(surface["desired_input_state"].label) · reported \(surface["actual_input_state"].label) · applied \(surface["applied_revision"].valueLabel) of \(surface["control_revision"].valueLabel)")
-                        }
-                    }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
-                }.font(.callout)
-            }.frame(maxWidth: .infinity, alignment: .leading)
-        } label: { Label("Terminal access", systemImage: "terminal") }
+                DesktopHelp("Terminal access", "Opening cmux sends no keys. Only the controlling window can type. Review any trust request and startup hooks first. To return control, use Release keyboard control or press Ctrl-] in that window. A service or cmux restart may require pairing again.")
+            }
+            if !connectionIssue.isEmpty {
+                Label(connectionIssue, systemImage: "exclamationmark.circle").foregroundColor(studio.colors.warning)
+            }
+            StudioDisclosure("Connect from a terminal", isExpanded: $showCommands) {
+                terminalCommands
+            }
+            StudioDisclosure("Terminal details") {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: agent.details)
+                    if !surface.isNull {
+                        Text(verbatim: "cmux workspace \(surface["workspace_id"].valueLabel) · surface \(surface["surface_id"].valueLabel)")
+                        Text(verbatim: "Connection \(surface["attachment_state"].label) · binding \(surface["binding_revision"].valueLabel)")
+                        Text(verbatim: "Requested \(surface["desired_input_state"].label) · reported \(surface["actual_input_state"].label) · applied \(surface["applied_revision"].valueLabel) of \(surface["control_revision"].valueLabel)")
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+            }.font(.callout)
+        }.frame(maxWidth: .infinity, alignment: .leading)
+        .studioCard()
     }
 
     @ViewBuilder private var terminalCommands: some View {
@@ -1705,7 +1789,7 @@ private struct TerminalAccess: View {
                 if canAttach {
                     Text("Use the keyboard command to answer a prompt. Wait for control and verify the folder first.")
                     if session["provider"] == "agy" {
-                        Text("After trust, type /mcp and press Return. Once the role tools appear, press Esc and choose Check AGY session status for the next step.")
+                        Text("After trust, type /mcp and press Return. Once the role tools appear, press Esc and choose Check Antigravity status for the next step.")
                     } else {
                         Text("When finished, hold Control and press ] (right bracket) to return to the shell.")
                     }
@@ -1774,7 +1858,7 @@ private struct TerminalAccess: View {
                 return "Keyboard change requested. Check the refreshed terminal state before typing."
             }
             switch result["state"].text {
-            case "recorded_output": return "No live connection was confirmed. Choose Read recorded output under Saved output."
+            case "recorded_output": return "No live connection was confirmed. Choose Show saved output under Saved output."
             case "failed", "lost": return result.cmuxConnectionIssue
             case "unknown", "unknown_live": return "The terminal display is unconfirmed. Check the refreshed reservation before continuing."
             case "pending": return "The terminal connection is pending. Choose Check again to see its status."
@@ -1807,15 +1891,15 @@ private struct RecordedOutput: View {
                 showing.toggle()
                 if !showing { selected = "" }
             } label: {
-                Label(showing ? "Close recorded output" : "Read recorded output", systemImage: "terminal")
+                Label(showing ? "Hide saved output" : "Show saved output", systemImage: "terminal")
                     .frame(maxWidth: .infinity, alignment: .leading).padding(10)
                     .foregroundColor(.white)
                     .background(Color(white: 0.12), in: RoundedRectangle(cornerRadius: 8))
             }
             .buttonStyle(.plain).disabled(selected.isEmpty && latest.isEmpty)
-            Button(discovery ? "Looking for saved output…" : "Find earlier starts of this session") { discovery = true }
+            Button(discovery ? "Looking for saved output…" : "Find earlier runs of this session") { discovery = true }
                 .disabled(discovery).controlSize(.small)
-            if runs.isEmpty { Text("Choose a saved start before reading output.").font(.callout) }
+            if runs.isEmpty { Text("Find an earlier run, then choose it to read saved output.").font(.callout) }
             if !runs.isEmpty {
                 Picker("Session start", selection: Binding(get: { selected.isEmpty ? latest : selected }, set: { run in
                     selected = run
@@ -1981,6 +2065,7 @@ private struct OutputCursor {
 
 @MainActor
 private struct OutputReader: View {
+    @Environment(\.studio) private var studio
     let scope: SessionScope
     let sessionID: String
     let epoch: String
@@ -1997,7 +2082,7 @@ private struct OutputReader: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            DisclosureGroup("Output details") {
+            StudioDisclosure("Output details") {
                 Text(verbatim: "Session \(sessionID)\nStart \(epoch)").textSelection(.enabled)
             }.font(.callout)
             HStack {
@@ -2011,8 +2096,8 @@ private struct OutputReader: View {
                 Button("Reload page") { move(to: start) }
                 if !loaded && error.isEmpty { ProgressView().controlSize(.small) }
             }.controlSize(.small)
-            if live { Toggle("Follow new recordings", isOn: $following) }
-            if !error.isEmpty { Text(verbatim: error).foregroundColor(.orange) }
+            if live { Toggle("Follow new output", isOn: $following) }
+            if !error.isEmpty { Text(verbatim: error).foregroundColor(studio.colors.warning) }
             if loaded {
                 Text("Page \(prior.count + 1) · through frame \(next.sequence)").font(.caption)
                 ScrollViewReader { proxy in
@@ -2087,6 +2172,7 @@ private struct OutputReader: View {
 
 @MainActor
 private struct SessionFailures: View {
+    @Environment(\.studio) private var studio
     let scope: SessionScope
     let agent: AgentSession
     private var session: J { agent.session }
@@ -2098,21 +2184,21 @@ private struct SessionFailures: View {
         if !failure.isNull {
             remedy(failure["kind"])
             Text("Check the saved output and any changes before continuing. Nothing was retried here.")
-            DisclosureGroup("Provider details") {
+            StudioDisclosure("Provider details") {
                 Text(verbatim: sessionDiagnostic("\(failure["provider_error"].text)\n\(failure["details"].text)\n\(failure["observed_at"].localTime) · \(failure["hook_event_id"].text)"))
                     .textSelection(.enabled)
             }
         }
         if !session["exit_code"].isNull || session.containsText("exit_status") || session.containsText("launch_error") || session.containsText("exit_reason") {
-            DisclosureGroup("Launch and exit details") {
+            StudioDisclosure("Launch and exit details") {
                 Text(verbatim: sessionDiagnostic("Exit code \(session["exit_code"].valueLabel) · \(session["exit_status"].text)\n\(session["launch_error"].text)\n\(session["exit_reason"].text)"))
                     .textSelection(.enabled)
             }
         }
         if !pause.isNull {
             Text(pause["state"] == "finished"
-                 ? "The failed session stopped. Review Continue or Run next in Decisions. Provider holds still apply."
-                 : "Task advancement is paused while the service checks the stop. Use Decisions for recovery.")
+                 ? "The failed session stopped. Review Continue or Run next in Needs you. Provider holds still apply."
+                 : "Task advancement is paused while the service checks the stop. Open Needs you for recovery.")
         }
         if !agent.isSetup && agent.currentTask && session["status"] == "running" && stop.identifiesRun(session)
             && stop["expected_task_version"] == agent.task["version"] && !stop["process_identity"].isNull
@@ -2134,31 +2220,31 @@ private struct SessionFailures: View {
             }
         }
         ForEach(session["provider_failure_holds"].items, id: \.id) { hold in
-            GroupBox {
-                VStack(alignment: .leading, spacing: 6) {
-                    if !hold.identifiesRun(session) {
-                        Text("This hold doesn’t match the current session start. Choose Check again to review it.")
-                    } else if hold["kind"] != failure["kind"] {
-                        remedy(hold["kind"])
-                    }
-                    Text(verbatim: "Provider hold · \(hold["cause"].text)").bold()
-                    Text(verbatim: hold["remedy"].text)
-                    if hold.containsText("expires_at") {
-                        Text(verbatim: "AgentPane cooldown until \(hold["expires_at"].localTime). The provider may use a different reset time.")
-                    }
-                    Text("Check your provider’s limit first. Lifting this app hold won’t reset your quota. Approved work may continue and use credits.")
-                    if session.stopped && hold.identifiesRun(session) && hold.containsText("id")
-                        && hold["task_version"].revisionValid && (agent.task.isNull || hold["task_version"] == agent.task["version"]) {
-                        Button("Lift AgentPane hold…") { release(hold) }
-                    } else {
-                        Text("Wait for the session to stop and choose Check again. The hold must still match this task.")
-                    }
-                    DisclosureGroup("Hold details") {
-                        Text(verbatim: "\(hold.id) · \(hold["created_at"].localTime) · \(hold["attribution"].label)\n\(hold["source"].label) \(hold["failure_hook_event_id"].text)\(hold["history_observation_id"].text)")
-                            .textSelection(.enabled)
-                    }
-                }.frame(maxWidth: .infinity, alignment: .leading)
-            }
+            VStack(alignment: .leading, spacing: 6) {
+                if !hold.identifiesRun(session) {
+                    Text("This hold doesn’t match the current session start. Choose Check again to review it.")
+                } else if hold["kind"] != failure["kind"] {
+                    remedy(hold["kind"])
+                }
+                StudioBadge("Waiting for " + agent.providerName, .pending)
+                Text(verbatim: hold["cause"].text).bold()
+                Text(verbatim: hold["remedy"].text).foregroundColor(studio.muted)
+                if hold.containsText("expires_at") {
+                    Text(verbatim: "AgentPane will wait until \(hold["expires_at"].localTime). Your provider may reset earlier or later.")
+                }
+                Text("Check your provider’s limit first. Lifting this app hold won’t reset your quota. Approved work may continue and use credits.")
+                if session.stopped && hold.identifiesRun(session) && hold.containsText("id")
+                    && hold["task_version"].revisionValid && (agent.task.isNull || hold["task_version"] == agent.task["version"]) {
+                    Button("Lift AgentPane hold…") { release(hold) }.desktopAction(.secondary)
+                } else {
+                    Text("Wait for the session to stop and choose Check again. The hold must still match this task.")
+                }
+                StudioDisclosure("Hold details") {
+                    Text(verbatim: "\(hold.id) · \(hold["created_at"].localTime) · \(hold["attribution"].label)\n\(hold["source"].label) \(hold["failure_hook_event_id"].text)\(hold["history_observation_id"].text)")
+                        .textSelection(.enabled)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            .studioCard()
         }
     }
 
@@ -2166,16 +2252,16 @@ private struct SessionFailures: View {
         switch kind.text {
         case "authentication_failed", "cloud_credential_error", "verification_required":
             Text(verbatim: "\(agent.providerName) could not verify your account.").font(.headline)
-            Text("Check sign-in in the provider’s usual CLI on this Mac. Don’t enter credentials in the session. Verify the account in Providers, then go back and choose Check again.")
-            Button("Review sign-in in Providers") { scope.model.openProviders(.overview) }.desktopAction(.navigation)
+            Text("Sign in through the provider’s usual CLI on this Mac. Don’t enter credentials in the session. Verify the account in AI tools, then go back and choose Check again.")
+            Button("Review sign-in in AI tools") { scope.model.openProviders(.overview) }.desktopAction(.navigation)
         case "billing_error", "account_on_hold", "oauth_org_not_allowed":
             Text(verbatim: "\(agent.providerName) restricted this account · \(kind.label)").font(.headline)
             Text("Check billing or organization access with the provider. Signing in again may not remove the restriction.")
-            Button("Review account in Providers") { scope.model.openProviders(.overview) }.desktopAction(.navigation)
+            Button("Review account in AI tools") { scope.model.openProviders(.overview) }.desktopAction(.navigation)
         case "rate_limit", "usage_limit_exceeded":
             Text(verbatim: "\(agent.providerName) reported a usage limit.").font(.headline)
             Text("Check quota and reset times with the provider. Wait for capacity before resuming. A new request can use quota.")
-            Button("Review usage in Providers") { scope.model.openProviders(.usage) }.desktopAction(.navigation)
+            Button("Review usage in AI tools") { scope.model.openProviders(.usage) }.desktopAction(.navigation)
         case "overloaded", "server_error":
             Text(verbatim: "\(agent.providerName) is unavailable or busy. Wait and choose Check again before continuing.").font(.headline)
         default:
@@ -2193,7 +2279,7 @@ private struct SessionFailures: View {
             guard result["state"] == "released" ? version.isNext(after: hold["task_version"]) : version == hold["task_version"]
             else { return nil }
             switch result["state"].text {
-            case "released": return "Hold released. Review available continuation controls separately."
+            case "released": return "Hold removed. Review how to continue."
             case "already_released": return "The hold had already been released."
             case "expired": return "The cooldown had already expired."
             case "superseded": return "This hold no longer applies. Check the current session."
@@ -2287,12 +2373,12 @@ private struct SessionContinuation: View {
             if input["kind"] == "restart_resume" {
                 guard result["selected_ids"] == [session["id"]] else { return nil }
                 if result["queued_ids"] == [session["id"]] && result["outcomes"].items.isEmpty {
-                    return "The restart is queued. Check admission and readiness separately."
+                    return "Restart queued. Waiting for checks and an available slot."
                 }
                 guard let outcome = result["outcomes"].items.first(where: { $0["session_id"] == session["id"] })
                 else { return nil }
                 switch outcome["state"].text {
-                case "resumed": return "The session resumed. Check readiness and turn acceptance separately."
+                case "resumed": return "Session resumed. Check whether the agent is ready and received the request."
                 case "queued_capacity", "queued", "admitting": return "Waiting for admission or capacity. A running process is unconfirmed."
                 default: return "Restart outcome · " + outcome["state"].label + ". " + outcome["reason"].text
                 }
@@ -2314,7 +2400,7 @@ private struct SessionContinuation: View {
                 && session.containsText("native_session_id", "transcript_epoch") && resume["resume_count"] == session["resume_count"]
                 && resume.epoch == session.epoch && resume["available"].flag && run["available_actions"].items.contains("resume_run")
                 && ["", "single_agent"].contains(workflow["preset"].text) && ["", "single_agent"].contains(run["preset"].text) {
-                Text("Resuming this agent can use account quota. Add a message if needed.")
+                Text("Optional message for the agent · Resuming may use credits.")
                 TextEditor(text: $message).frame(height: 74).accessibilityLabel("Resume message")
                     .protectEdits(scope.model, name: "resume message", when: !message.isEmpty)
                 if message.utf8.count > 16384 { Text("Shorten the message to 16 KiB or less.") }
@@ -2334,9 +2420,9 @@ private struct SessionContinuation: View {
                               detail["prior_transcript_epoch"] == resume["transcript_epoch"], detail["automatic"] == false,
                               detail["native_session_id"] == session["native_session_id"], detail["resume_ordinal"].isNext(after: session["resume_count"]),
                               !detail.epoch.isEmpty, detail.epoch != session.epoch else { return nil }
-                        return "The resume was reserved. Check the new run for startup and turn acceptance."
+                        return "Resume requested. Check whether the new run started and received the message."
                     }
-                }.disabled(held || message.utf8.count > 16384)
+                }.desktopAction(.secondary).disabled(held || message.utf8.count > 16384)
             } else if resume.containsText("reason") {
                 Text(verbatim: resume["reason"].text)
                 Text("If the tool changed, check this agent again in Project setup. A new task can use the updated settings. This run keeps its earlier work.")
@@ -2461,9 +2547,15 @@ private struct PermissionInbox: View {
                 || !$0["authorization"]["matching_rule"].isNull
         }
         if requests.isEmpty && focused {
-            Text("This request changed. Choose Check again, then open Needs you.")
-        } else if waiting.isEmpty && !focused && !hasTerminalRequests && !service.contains(where: { $0["authorization"]["action_state"] == "actionable" }) {
-            Text("No pending requests reported here. You can still check the agent’s terminal in Sessions.")
+            StudioBadge("Request changed", .pending)
+            Text("Choose Check again, then open Needs you.")
+        } else if waiting.isEmpty && !focused && !hasTerminalRequests
+                    && !decisions.contains(where: { $0.permissionDeliveryPending })
+                    && !service.contains(where: { $0["authorization"]["action_state"] == "actionable" }) {
+            VStack(alignment: .leading, spacing: 8) {
+                StudioBadge("No pending requests")
+                Text("Check the agent’s terminal for provider prompts.")
+            }.studioCard()
         }
         ForEach(waiting, id: \.id) { request in
             PermissionCard(scope: scope, request: request, openedSession: openedSession)
@@ -2474,8 +2566,8 @@ private struct PermissionInbox: View {
                 Text("Rules include this session and project rules for its role and provider. Choose All agents to see task checks and other sessions.").font(.callout)
             }
             if !service.isEmpty {
-                Text("Service checks").font(.headline)
-                Text("AgentPane runs these checks. Agent permissions stay separate.")
+                Text("Checks run by AgentPane").font(.headline)
+                Text("Allowing a check gives the agent no additional access.")
                 ForEach(service.indices, id: \.self) { index in
                     let check = service[index]
                     if let task = scope.state["tasks"].items.first(where: { $0["active_attempt"]["id"] == check["attempt_id"] }) {
@@ -2491,7 +2583,7 @@ private struct PermissionInbox: View {
     }
 
     private func history(_ title: String, _ rows: [J]) -> some View {
-        DisclosureGroup("\(title) (\(rows.count))") {
+        StudioDisclosure("\(title) (\(rows.count))") {
             ForEach(rows, id: \.id) { request in PermissionCard(scope: scope, request: request, openedSession: openedSession) }
         }
     }
@@ -2527,7 +2619,7 @@ private struct SavedPermissionRules: View {
     }
 
     var body: some View {
-        DisclosureGroup("Saved rules (\(rules.count))") {
+        StudioDisclosure("Saved rules (\(rules.count))") {
             Text("Revoking a rule stops future matches. It can’t undo a command or change the provider’s own permissions.")
             if rules.isEmpty { Text("No rules shown for this selection. Choose All sessions to check other sessions and projects.") }
             ForEach(rules, id: \.id) { rule in ruleRow(rule) }
@@ -2544,7 +2636,7 @@ private struct SavedPermissionRules: View {
             Text(verbatim: description)
             Text(verbatim: boundary).textSelection(.enabled)
             Text(verbatim: "Used \(rule["use_count"].valueLabel) times · created \(rule["created_at"].localTime) · last used \(rule["last_used_at"].isNull ? "Never" : rule["last_used_at"].localTime)")
-            DisclosureGroup("Rule details") {
+            StudioDisclosure("Rule details") {
                 Text(verbatim: "Rule \(rule.id) · revision \(rule["revision"].valueLabel)").textSelection(.enabled)
             }.font(.caption)
             if rule["revoked_at"].isNull {
@@ -2568,6 +2660,7 @@ private struct SavedPermissionRules: View {
 
 @MainActor
 struct PermissionCard: View {
+    @Environment(\.studio) private var studio
     let scope: SessionScope
     let request: J
     let openedSession: (() -> Void)?
@@ -2586,7 +2679,7 @@ struct PermissionCard: View {
     private var folder: String { session["launch"]["cwd"].text }
     private var subject: String {
         let projectName = project.isNull ? "Project unavailable" : project["display_name"].text
-        let taskName = task.isNull ? (agent.isSetup ? "Agent checks" : "Task unavailable") : task["title"].text
+        let taskName = task.isNull ? (agent.isSetup ? "Project setup" : "Task unavailable") : task["title"].text
         let provider = WorkspaceTicket.providerName(request["provider"].text)
         return "\(projectName) · \(taskName) · \(provider) · \(request["actor"].label)"
     }
@@ -2601,7 +2694,9 @@ struct PermissionCard: View {
     }
     private var eligible: Bool {
         if agent.isSetup { return scope.setupDecision(request) }
-        return scope.current && request["actionable"].flag && request["state"] == "pending" && request["native_resolution"].isNull
+        return scope.current && scope.model.terminalOwner.isEmpty
+            && scope.model.state.row("permission_requests", request.id) == request
+            && request["actionable"].flag && request["state"] == "pending" && request["native_resolution"].isNull
             && request["delivery_state"] == "not_reserved" && request["revision"].revisionValid
             && request.containsText("id", "project_id", "session_id", "task_id", "attempt_id", "role_generation_id", "native_session_id", "actor", "provider", "tool_name")
             && agent.live && agent.project.id == project.id && request.belongsTo(session)
@@ -2652,33 +2747,32 @@ struct PermissionCard: View {
     }
 
     var body: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 9) {
-                Text(verbatim: subject).font(.headline).accessibilityAddTraits(.isHeader)
-                if request["actionable"].flag {
-                    Text("Permission requested").font(.title3.bold())
-                    if request["deadline_at"].timestampDate != nil {
-                        Text(verbatim: "Deadline · " + request["deadline_at"].localTime).font(.callout)
-                    }
-                    if eligible {
-                        Text(verbatim: "Folder · " + folder).textSelection(.enabled)
-                        if folder != project["repository_path"].text {
-                            Text(verbatim: "Project · " + project["repository_path"].text).textSelection(.enabled)
-                        }
-                    }
-                    commandPreview
-                    pendingDecision
-                } else {
-                    Text(verbatim: decisionLabel).font(.headline)
-                    DisclosureGroup("Review original request") { commandPreview }
+        VStack(alignment: .leading, spacing: 9) {
+            Text(verbatim: subject).font(.headline).accessibilityAddTraits(.isHeader)
+            if request["actionable"].flag {
+                StudioBadge("Command permission", .pending)
+                Text("Allow this command?").font(.title3.bold())
+                if request["deadline_at"].timestampDate != nil {
+                    Text(verbatim: "Answer by " + request["deadline_at"].localTime).font(.callout)
                 }
-                audit
-                if !request["actionable"].flag { receiptLinks }
+                if eligible {
+                    Text(verbatim: "Folder · " + folder).textSelection(.enabled)
+                    if folder != project["repository_path"].text {
+                        Text(verbatim: "Project · " + project["repository_path"].text).textSelection(.enabled)
+                    }
+                }
+                commandPreview
+                pendingDecision
+            } else {
+                StudioBadge(decisionLabel, request.permissionDeliveryPending ? .pending : .neutral)
+                StudioDisclosure("Review original request") { commandPreview }
             }
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(6)
+            audit
+            if !request["actionable"].flag { receiptLinks }
         }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .studioCard()
         .protectEdits(scope.model, name: "sample command", when: !sample.isEmpty)
     }
 
@@ -2692,13 +2786,13 @@ struct PermissionCard: View {
                 Text(verbatim: "Command from " + request["tool_name"].text).bold()
                 Text(verbatim: command).font(.body.monospaced()).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(8)
-                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                    .background(studio.colors.canvas, in: RoundedRectangle(cornerRadius: 8))
             } else {
                 Text("The full command couldn’t be verified. You can’t allow it here.")
             }
             Text(verbatim: "Requested access · " + permissionFields(request["requested_access"])).textSelection(.enabled)
             if request.containsText("reason") { Text(verbatim: "Provider reason · " + request["reason"].text) }
-            DisclosureGroup("Provider input") {
+            StudioDisclosure("Provider input") {
                 Text(verbatim: permissionFields(request["input"])).font(.body.monospaced()).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -2743,7 +2837,10 @@ struct PermissionCard: View {
         if let deadline = request["deadline_at"].timestampDate {
             TimelineView(.explicit([Date.distantPast, deadline])) { _ in
                 if Date() >= deadline {
-                    Text("This request expired. Choose Check again and look for a new request.")
+                    StudioBadge("Request expired", .pending)
+                    Text("Choose Check again to look for a new request.")
+                } else if scope.model.pending != nil {
+                    Text("Check request status before answering another request.")
                 } else if !eligible {
                     Text("The live session or request no longer matches. Choose Check again before deciding.")
                 } else {
@@ -2768,14 +2865,14 @@ struct PermissionCard: View {
         case "not_reserved":
             if request.permissionDeliveryPending { Text("Response pending. Choose Check again before taking any further action.") }
         case "reserved": Text("Delivery is unconfirmed. Don’t answer again. Check saved output.")
-        case "delivered": Text("The response reached the session connection. Check saved output to see what happened.")
+        case "delivered": Text("Your reply reached the session. Check saved output for the outcome.")
         case "unknown": Text("We couldn’t confirm delivery. Don’t answer again. Check saved output.")
-        case "expired": Text("The response expired.")
+        case "expired": Text("The reply expired.")
         case "deny_required": Text("The service must deny the request. Delivery is unconfirmed. Don’t answer again.")
         case "not_delivered": Text("The response was not delivered.")
         default: Text("Response status unavailable.")
         }
-        DisclosureGroup("Request and delivery details") {
+        StudioDisclosure("Request and delivery details") {
             VStack(alignment: .leading, spacing: 4) {
                 Text(verbatim: "\(context)\nRequested \(request["created_at"].localTime)")
                 if request.containsText("decision_kind") {
@@ -2792,7 +2889,7 @@ struct PermissionCard: View {
 
     @ViewBuilder private var decisions: some View {
         let reviewable = permissionCommand(request) != nil && !sensitive
-        Text("Allow once lets this command run one time. Deny refuses this request. Continuing can use account quota.")
+        Text("Allow once permits this command one time. Deny refuses it. Continuing may use credits.")
         if !request["native_correlation_available"].flag {
             Text("AgentPane can’t confirm an answer given in the terminal. If you already answered, check the result before deciding here.")
         }
@@ -2812,13 +2909,13 @@ struct PermissionCard: View {
         }
         if reviewable && !scopes.isEmpty {
             Divider()
-            DisclosureGroup("Allow future commands…", isExpanded: $showingRule) {
+            StudioDisclosure("Allow matching commands in future…", isExpanded: $showingRule) {
                 rulePreview
             }
         } else if reviewable && !agent.isSetup {
-            Text("No lasting permission is available for this command.").foregroundColor(.secondary)
+            Text("No lasting permission is available for this command.").foregroundColor(studio.muted)
             if request.containsText("family_unavailable_reason") {
-                DisclosureGroup("Why a rule is unavailable") {
+                StudioDisclosure("Why a rule is unavailable") {
                     Text(verbatim: sessionDiagnostic(request["family_unavailable_reason"].text)).textSelection(.enabled)
                 }
             }
@@ -2839,7 +2936,7 @@ struct PermissionCard: View {
                 Text(verbatim: ruleEffect).bold()
                 Text(verbatim: preview["command_family"].text).font(.body.monospaced()).textSelection(.enabled)
                 Text("Only the same provider, role and compatible settings qualify. This can use account quota.")
-                DisclosureGroup("Rule details") {
+                StudioDisclosure("Rule details") {
                     Text(verbatim: permissionBoundary(preview)).textSelection(.enabled)
                 }
                 Text(verbatim: ruleRevocation)
@@ -2853,7 +2950,7 @@ struct PermissionCard: View {
                         showingRule = false
                     }.desktopAction(.secondary)
                     Spacer()
-                    Button(lifetime == "project" ? "Allow and save project rule…" : "Allow and save session rule…") {
+                    Button(lifetime == "project" ? "Allow now and save project rule…" : "Allow now and save session rule…") {
                         decide("always_approve", lifetime == "project" ? "Allow and save project rule" : "Allow and save session rule")
                     }.desktopAction(.secondary)
                 }
@@ -3011,53 +3108,53 @@ private struct ServiceCheckPermission: View {
 
     var body: some View {
         let rule = authorization["matching_rule"]
-        GroupBox {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(verbatim: subject).font(.headline)
-                if sensitive {
-                    Text("This check may include a credential. Review it in Decisions before continuing.")
-                } else {
-                    if reusable { Text(verbatim: "Checkout · " + preview["worktree"].text).textSelection(.enabled) }
-                    Text(verbatim: permissionFields(check["command"])).font(.body.monospaced()).textSelection(.enabled)
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Project check", systemImage: "checklist").font(.headline)
+            Text(verbatim: subject).font(.headline)
+            if sensitive {
+                Text("This check may include a credential. Review it in Needs you before continuing.")
+            } else {
+                if reusable { Text(verbatim: "Checkout · " + preview["worktree"].text).textSelection(.enabled) }
+                Text(verbatim: permissionFields(check["command"])).font(.body.monospaced()).textSelection(.enabled)
+            }
+            StudioDisclosure("Check details") {
+                Text(verbatim: "Candidate \(check["candidate_hash"].text) · selection \(check["selected_revision"].valueLabel)")
+                    .font(.caption).textSelection(.enabled)
+                Text(verbatim: authorization["coverage_explanation"].text)
+                if authorization.containsText("family_unavailable_reason") {
+                    Text(verbatim: sessionDiagnostic(authorization["family_unavailable_reason"].text))
                 }
-                DisclosureGroup("Check details") {
-                    Text(verbatim: "Candidate \(check["candidate_hash"].text) · selection \(check["selected_revision"].valueLabel)")
-                        .font(.caption).textSelection(.enabled)
-                    Text(verbatim: authorization["coverage_explanation"].text)
-                    if authorization.containsText("family_unavailable_reason") {
-                        Text(verbatim: sessionDiagnostic(authorization["family_unavailable_reason"].text))
-                    }
+            }
+            if bound && authorization["action_state"] == "actionable" && authorization["state"] == "pending" {
+                Text("Allow one check lets AgentPane run this command once on this version. Deny blocks this check. Neither grants agent access.")
+                HStack {
+                    Button("Allow one check…") { decide("approved", "once", "Allow one check") }
+                        .desktopAction(.primary).disabled(authorization["authorized"].flag || sensitive)
+                    Button("Deny check…") { decide("denied", "once", "Deny check") }
+                        .desktopAction(.secondary)
                 }
-                if bound && authorization["action_state"] == "actionable" && authorization["state"] == "pending" {
-                    Text("Allow one check lets the service run this command once on this version. Deny blocks this check. Neither grants agent access.")
-                    HStack {
-                        Button("Allow one check…") { decide("approved", "once", "Allow one check") }
-                            .desktopAction(.primary).disabled(authorization["authorized"].flag || sensitive)
-                        Button("Deny check…") { decide("denied", "once", "Deny check") }
+                if reusable && !sensitive {
+                    StudioDisclosure("Allow future checks in this project…", isExpanded: $previewing) {
+                        Text("This covers future selected checks using this executable until revoked. Arguments and targets can change.")
+                        Text(verbatim: permissionBoundary(preview)).textSelection(.enabled)
+                        Text(verbatim: revocation)
+                        Button("Allow now and save project check rule…") { decide("approved", "family", "Allow and save project check rule") }
                             .desktopAction(.secondary)
                     }
-                    if reusable && !sensitive {
-                        DisclosureGroup("Allow future checks in this project…", isExpanded: $previewing) {
-                            Text("This covers future selected checks using this executable until revoked. Arguments and targets can change.")
-                            Text(verbatim: permissionBoundary(preview)).textSelection(.enabled)
-                            Text(verbatim: revocation)
-                            Button("Allow and save project check rule…") { decide("approved", "family", "Allow and save project check rule") }
-                                .desktopAction(.secondary)
-                        }
-                    }
-                } else if authorization["action_state"] == "actionable" && authorization["state"] == "pending" {
-                    Text("The check or task changed. Choose Check again before deciding.")
                 }
-                if rule["source"] == "service_check" && rule.containsText("display_family", "id") {
-                    Text(verbatim: "Saved service rule · \(rule["display_family"].text)")
-                    Button("Revoke service-check rule…") { revoke(rule) }.desktopAction(.destructive)
-                        .disabled(!rule["revision"].revisionValid)
-                }
-                Button("Open checks in Decisions") { scope.open(.decisions, project: task["project_id"].text, task: task.id) }
-                    .desktopAction(.navigation)
+            } else if authorization["action_state"] == "actionable" && authorization["state"] == "pending" {
+                Text("The check or task changed. Choose Check again before deciding.")
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            if rule["source"] == "service_check" && rule.containsText("display_family", "id") {
+                Text(verbatim: "Saved service rule · \(rule["display_family"].text)")
+                Button("Revoke service-check rule…") { revoke(rule) }.desktopAction(.destructive)
+                    .disabled(!rule["revision"].revisionValid)
+            }
+            Button("Open checks in Needs you") { scope.open(.decisions, project: task["project_id"].text, task: task.id) }
+                .desktopAction(.navigation)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .studioCard()
     }
 
     private func decide(_ decision: String, _ lifetime: String, _ title: String) {
@@ -3077,7 +3174,7 @@ private struct ServiceCheckPermission: View {
                   receipt["exact_command_hash"] == check["exact_command_hash"], receipt["lifetime"].text == lifetime,
                   receipt["source"] == "service_check", (lifetime == "family") == receipt.containsText("matching_rule_id")
             else { return nil }
-            return "Check decision recorded. Check execution and results separately in Decisions."
+            return "Decision saved. Open Needs you to see whether the check ran and what it found."
         }
     }
 

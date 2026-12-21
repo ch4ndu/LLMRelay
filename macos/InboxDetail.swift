@@ -12,7 +12,7 @@ struct InboxDetail: View {
                 .id(context.key)
                 .reviewTicketFolder(model, project: ticket.project)
         } else {
-            Text("This task changed. Refresh and choose it again.").foregroundColor(.secondary)
+            StudioBadge("This task changed. Refresh and choose it again.", .pending).studioCard()
         }
     }
 }
@@ -23,6 +23,7 @@ enum TaskTab: String, CaseIterable {
 
 @MainActor
 private struct TaskPage: View {
+    @Environment(\.studio) private var studio
     let context: DecisionContext
     let ticket: WorkspaceTicket
     let tab: TaskTab
@@ -52,15 +53,15 @@ private struct TaskPage: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let inset: CGFloat = geometry.size.width < 760 ? 16 : 26
+            let inset = geometry.size.width < 760 ? studio.gap : studio.inset
             VStack(spacing: 0) {
-                summary.padding(.horizontal, inset).padding(.top, 20)
-                tabs.padding(.horizontal, inset).padding(.top, 10)
+                summary.padding(.horizontal, inset).padding(.top, studio.inset)
+                tabs.padding(.horizontal, inset).padding(.top, studio.gap)
                 if tab == .context {
                     ScrollView { ProjectLedgerView(model: model, taskID: ticket.id).padding(inset) }
                 } else {
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 16) {
+                        VStack(alignment: .leading, spacing: studio.gap) {
                             switch tab {
                             case .overview:
                                 overview(wide: geometry.size.width >= 825)
@@ -80,12 +81,12 @@ private struct TaskPage: View {
                 if tab != .overview || !context.beforeStart || context.terminal || context.queuedWriterTest {
                     Divider()
                     InboxReviewBar(context: context)
-                        .padding(.horizontal, inset).padding(.vertical, 13)
-                        .background(Color.secondary.opacity(0.04))
+                        .padding(.horizontal, inset).padding(.vertical, studio.gap)
+                        .background(studio.colors.paper)
                 }
             }
         }
-        .background(Color(nsColor: .textBackgroundColor))
+        .background(studio.colors.canvas)
         .sheet(item: $openedReport) { report in
             ReportReader(model: model, report: report)
         }
@@ -108,7 +109,7 @@ private struct TaskPage: View {
     private var summary: some View {
         HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 10) {
-                Text(verbatim: task["title"].text).font(.title.bold()).textSelection(.enabled)
+                Text(verbatim: task["title"].text).font(studio.title).textSelection(.enabled)
                     .lineLimit(3).help(task["title"].text)
                     .frame(maxWidth: .infinity, alignment: .leading).accessibilityAddTraits(.isHeader)
                 HStack(spacing: 14) {
@@ -116,16 +117,15 @@ private struct TaskPage: View {
                     Label(ticket.teamLabel, systemImage: context.single ? "terminal" : "person.2")
                     Label(ticket.location, systemImage: ticket.originalFolder ? "folder" : "arrow.triangle.branch")
                         .help(context.workspace)
-                }.lineLimit(1).font(.callout).foregroundColor(.secondary)
+                }.lineLimit(2).font(.callout).foregroundColor(studio.muted)
             }
-            Label { Text(verbatim: ticket.status) } icon: { Image(systemName: ticket.statusSymbol) }
-                .font(.caption.bold()).foregroundColor(ticket.statusColor).lineLimit(2)
-                .padding(.horizontal, 9).padding(.vertical, 5)
-                .background(ticket.statusColor.opacity(0.10), in: Capsule())
+            StudioBadge(ticket.status, ticket.lane == .attention ? .pending :
+                        task["lifecycle"] == "done" ? .success : .neutral)
+                .frame(maxWidth: 210, alignment: .trailing)
             if ticket.liveCount > 0 {
                 Button { open(.sessions) } label: {
                     Label("Watch", systemImage: "rectangle.split.2x1")
-                }.desktopAction(.primary).fixedSize()
+                }.desktopAction(context.showsResultDecision ? .secondary : .primary).fixedSize()
                     .help("Watch the \(ticket.liveCount) live sessions on this task.")
             }
         }
@@ -139,10 +139,10 @@ private struct TaskPage: View {
                         guard tab != item, tab != .context || model.canDiscardEdits() else { return }
                         model.ticketFilters.taskTab = item
                     } label: {
-                        Text(item.rawValue).fontWeight(.semibold).padding(.vertical, 10)
-                            .foregroundColor(tab == item ? .accentColor : .secondary)
+                        Text(item.rawValue).fontWeight(.semibold).frame(minHeight: studio.row)
+                            .foregroundColor(tab == item ? studio.colors.accent : studio.muted)
                             .overlay(alignment: .bottom) {
-                                if tab == item { Rectangle().fill(Color.accentColor).frame(height: 2) }
+                                if tab == item { Rectangle().fill(studio.colors.accent).frame(height: 3) }
                             }
                     }.buttonStyle(.plain).accessibilityAddTraits(item == tab ? .isSelected : [])
                 }
@@ -150,7 +150,7 @@ private struct TaskPage: View {
                 Button("Decisions") { open(.decisions) }.desktopAction(.secondary)
                 Button { open(.tickets) } label: {
                     Image(systemName: "slider.horizontal.3")
-                        .frame(width: 32, height: 32).contentShape(Rectangle())
+                        .frame(width: studio.row, height: studio.row).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .desktopIcon("Task settings", help: "Review details, change the workflow or queue this task.")
@@ -161,7 +161,7 @@ private struct TaskPage: View {
 
     @ViewBuilder private func overview(wide: Bool) -> some View {
         if wide && !context.beforeStart {
-            HStack(alignment: .top, spacing: 17) {
+            HStack(alignment: .top, spacing: studio.gap) {
                 mainColumn
                 sideColumn.frame(minWidth: 270, idealWidth: 320, maxWidth: 380)
             }
@@ -173,24 +173,13 @@ private struct TaskPage: View {
     }
 
     private var mainColumn: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Your request").font(.headline)
-                Text(verbatim: task["description"].text.isEmpty ? task["title"].text : task["description"].text)
-                ForEach(Array(task.additionalTaskCriteria.enumerated()), id: \.offset) { _, item in
-                    Text(verbatim: "• " + item.text)
-                }
-                ForEach(reportRecords.filter { $0["kind"] == "rework_request" }, id: \.id) { request in
-                    Divider()
-                    Text(verbatim: "Requested changes · " + request["summary"].text)
-                }
-            }.textSelection(.enabled).taskPanel()
+        VStack(alignment: .leading, spacing: studio.gap) {
             VStack(alignment: .leading, spacing: 10) {
                 if context.boundResult {
-                    Text("Agent’s result").font(.headline)
+                    Label("Agent’s result", systemImage: "doc.text").font(.title3.bold())
                     Text(verbatim: context.run["result"]["summary"].text).textSelection(.enabled)
                     context.resultLinks
-                    DisclosureGroup("Full report and evidence") { AgentResultSummary(result: context.run["result"]) }
+                    StudioDisclosure("View report and checks") { AgentResultSummary(result: context.run["result"]) }
                 } else if let input = currentInput {
                     Text("Current request").font(.headline)
                     Text(verbatim: input["summary"].text).textSelection(.enabled)
@@ -202,7 +191,7 @@ private struct TaskPage: View {
                     Text(verbatim: manager["summary"].text).textSelection(.enabled)
                     context.recordLinks(manager)
                 } else if !context.beforeStart || context.terminal {
-                    Text(context.terminal ? "Outcome" : "What’s happening").font(.headline)
+                    Text(context.terminal ? "Outcome" : "What’s happening").font(.title3.bold())
                     if context.sessionRequests.isEmpty && context.waitingSessions.isEmpty && attention.isEmpty &&
                         task["progress"]["waiting_reason"].text.isEmpty {
                         Text(verbatim: ticket.status)
@@ -210,6 +199,7 @@ private struct TaskPage: View {
                 }
                 taskAccess
                 if context.beforeStart && !context.terminal {
+                    Label("Task queue", systemImage: "list.number").font(.headline)
                     queueState
                 } else if context.main && !context.single && context.phase == "planning" && !context.terminal &&
                     (task["workflow"]["completed_checkout_checks"].items.isEmpty == false ||
@@ -218,13 +208,35 @@ private struct TaskPage: View {
                 }
                 nextActions
                 if task["lifecycle"] == "done" {
-                    Button("View lessons from this task") {
+                    Button("What this task taught the team") {
                         model.openLessons(projectID: ticket.project.id, taskID: ticket.id)
                     }.desktopAction(.navigation)
                 }
-            }.taskPanel()
+            }
+            .padding(studio.inset).frame(maxWidth: .infinity, alignment: .leading)
+            .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 15))
+            request
             if !attempt.id.isEmpty { savedFiles(compact: true).taskPanel() }
         }
+    }
+
+    private var request: some View {
+        VStack(alignment: .leading, spacing: studio.gap) {
+            Label("Your request", systemImage: "text.alignleft").font(.headline)
+            Text(verbatim: task["description"].text.isEmpty ? task["title"].text : task["description"].text)
+            let criteria = task.additionalTaskCriteria
+            if !criteria.isEmpty {
+                Divider()
+                Text("What counts as done").font(.headline)
+                ForEach(Array(criteria.enumerated()), id: \.offset) { _, item in
+                    Label(item.text, systemImage: "circle")
+                }
+            }
+            ForEach(reportRecords.filter { $0["kind"] == "rework_request" }, id: \.id) { request in
+                Divider()
+                Text(verbatim: "Requested changes · " + request["summary"].text)
+            }
+        }.textSelection(.enabled).taskPanel()
     }
 
     @ViewBuilder private var taskAccess: some View {
@@ -233,12 +245,12 @@ private struct TaskPage: View {
         let paused = state == "active" && task["attention"] == "paused"
         if state.oneOf("active", "blocked", "revoked", "expired") {
             Divider()
-            Label("Full access · " + (paused ? "Paused" : desktopWords(state.text)), systemImage: "lock.shield")
+            Label("Full access for this task · " + (paused ? "Paused" : desktopWords(state.text)), systemImage: "lock.shield")
                 .font(.headline)
             if access["reason"].present {
                 Text(verbatim: access["reason"].text).fixedSize(horizontal: false, vertical: true)
             } else if paused {
-                Text("Access is saved for this task. Open Decisions to resume work.")
+                Text("This task is paused. Full access is still on. Resume in Decisions.")
                 Button("Open Decisions") { open(.decisions) }.desktopAction(.navigation)
             } else if state == "active" {
                 Text("AgentPane can approve work and checks for this task. You still review the result.")
@@ -252,10 +264,10 @@ private struct TaskPage: View {
                 HStack {
                     if !paused && context.live && context.allows("pause_now") {
                         Button("Pause…") {
-                            context.control("pause_now", "Pause now", "Ask all work on this task to stop. Check the recorded stops before resuming.")
+                            context.control("pause_now", "Pause now", "Ask all agents on this task to stop. Wait for confirmation before you resume.")
                         }
                     }
-                    Button("Revoke access…", role: .destructive) { context.revokeTaskAccess() }
+                    Button("Revoke full access…", role: .destructive) { context.revokeTaskAccess() }
                 }
                 .disabled(model.pending != nil || model.busy || model.readOnly)
             }
@@ -266,7 +278,7 @@ private struct TaskPage: View {
         let queue = ProjectQueue(model.workspaceIndex.byProject[ticket.project.id] ?? [])
         return VStack(alignment: .leading, spacing: 8) {
             if let place = queue.position(ticket.id) {
-                Text("Position \(place) of \(queue.waiting.count) in this queue")
+                Text("Queue position \(place) of \(queue.waiting.count)").fontWeight(.semibold)
                 if ticket.originalFolder, let occupant = queue.occupying {
                     Text(verbatim: "Using the original folder · " + occupant.task["title"].text)
                 }
@@ -282,12 +294,12 @@ private struct TaskPage: View {
     }
 
     private var sideColumn: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             if !context.single && !attempt.id.isEmpty {
                 let reportLinks = TaskReport.current(context)
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Reports").font(.headline)
-                    if reportLinks.isEmpty { Text("No verified reports for this revision yet.").foregroundColor(.secondary) }
+                    if reportLinks.isEmpty { Text("No verified reports for this version yet.").foregroundColor(studio.muted) }
                     ForEach(reportLinks) { report in
                         Button { openedReport = report } label: {
                             HStack {
@@ -295,8 +307,8 @@ private struct TaskPage: View {
                                 Text(verbatim: report.title).fontWeight(.medium)
                                 Spacer()
                                 Image(systemName: "chevron.right").font(.caption)
-                            }.contentShape(Rectangle())
-                        }.buttonStyle(.plain).foregroundColor(.accentColor).help("Read or save as HTML")
+                            }.frame(minHeight: studio.row).contentShape(Rectangle())
+                        }.buttonStyle(.plain).foregroundColor(studio.colors.accent).help("Read report or save as HTML")
                         if report.id != reportLinks.last?.id { Divider() }
                     }
                     if !reportLinks.contains(where: { $0.kind == "final" }) && !context.terminal {
@@ -304,7 +316,7 @@ private struct TaskPage: View {
                             Text("Waiting for the final review.").font(.callout).foregroundColor(.secondary)
                         } else if context.reviewingResult || context.phase == "manager_handoff" {
                             Text("No final review report for this result. Check Decisions before accepting.")
-                                .font(.callout).foregroundColor(.orange)
+                                .font(.callout).foregroundColor(studio.colors.warning)
                         } else {
                             Text("Final review follows the project tests.").font(.callout).foregroundColor(.secondary)
                         }
@@ -318,9 +330,10 @@ private struct TaskPage: View {
 
     private var reportError: some View {
         VStack(alignment: .leading, spacing: 7) {
-            Text(verbatim: readError).foregroundColor(.orange)
-            Button("Reload reports") { reload += 1 }
-        }
+            Label("Couldn’t load reports", systemImage: "exclamationmark.triangle").foregroundColor(studio.colors.warning)
+            Button("Reload reports") { reload += 1 }.desktopAction(.secondary)
+            StudioDisclosure("Technical details") { Text(verbatim: readError).textSelection(.enabled) }
+        }.studioCard()
     }
 
     @ViewBuilder private var activity: some View {
@@ -345,17 +358,22 @@ private struct TaskPage: View {
                     Spacer()
                     Text(verbatim: record["created_at"].localTime).font(.caption).foregroundColor(.secondary)
                 }
-                if !record["superseded_by_native_turn"].isNull { Text("Superseded").foregroundColor(.secondary) }
+                if !record["superseded_by_native_turn"].isNull { Text("Replaced by a newer version").foregroundColor(studio.muted) }
                 Text(verbatim: record["summary"].text)
                 context.recordLinks(record)
                 if !record["plan"].text.isEmpty && record["summary"] != record["plan"] {
-                    DisclosureGroup("Plan from this report") { Text(verbatim: record["plan"].text) }
+                    StudioDisclosure("Plan from this report") { Text(verbatim: record["plan"].text) }
                 }
             }.textSelection(.enabled).taskPanel()
         }
-        timeline
-        agents
-        RecentSessionActivity(state: context.state, task: task)
+        timeline.taskPanel()
+        if !ticket.sessions.isEmpty {
+            VStack(alignment: .leading, spacing: studio.gap) {
+                Text("Who worked on this task").font(.headline)
+                agents
+            }.taskPanel()
+        }
+        RecentSessionActivity(state: context.state, task: task).taskPanel()
     }
 
     @ViewBuilder private func savedFiles(compact: Bool) -> some View {
@@ -381,7 +399,7 @@ private struct TaskPage: View {
         if !context.beforeStart && attention.isEmpty && context.sessionRequests.isEmpty && context.waitingSessions.isEmpty {
             if !context.terminal && task.automaticTaskStep == nil && !task["progress"]["waiting_reason"].text.isEmpty {
                 if context.reviewingResult || ["checks", "awaiting_checks"].contains(context.phase) {
-                    DisclosureGroup("Review details") {
+                    StudioDisclosure("Review details") {
                         Text(verbatim: task["progress"]["waiting_reason"].text).textSelection(.enabled)
                     }
                 } else {
@@ -400,7 +418,7 @@ private struct TaskPage: View {
                         if review || checks {
                             if review && !context.showsResultDecision { Text("Accepting won’t merge changes.").foregroundColor(.secondary) }
                             if !item["reason"].text.isEmpty {
-                                DisclosureGroup("Details") { Text(verbatim: item["reason"].text) }
+                                StudioDisclosure("Details") { Text(verbatim: item["reason"].text) }
                             }
                         } else if !item["reason"].text.isEmpty {
                             Text(verbatim: item["reason"].text).foregroundColor(.secondary)
@@ -454,9 +472,9 @@ private struct TaskPage: View {
                 DesktopHelp("Verification", "Only checks and reviews linked to this result count. Open a row to inspect the evidence in Decisions.")
             }
             if let result = EvidenceResult.current(context) {
-                Button("Evidence by requirement…") { evidenceResult = result }.desktopAction(.navigation)
+                Button("Checks by requirement…") { evidenceResult = result }.desktopAction(.navigation)
             } else if !context.attempt["candidate_hash"].text.isEmpty {
-                Text("Requirement evidence is unavailable. Refresh to check the saved result.").foregroundColor(.orange)
+                Text("Requirement evidence is unavailable. Refresh to check the saved result.").foregroundColor(studio.colors.warning)
             }
             if rows.isEmpty {
                 if context.single, context.currentRun, case .array(let checks) = context.run["selected_check_ids"], checks.isEmpty {
@@ -471,15 +489,17 @@ private struct TaskPage: View {
                         Button { open(.decisions) } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: row.passed ? "checkmark.circle" : "circle")
-                                    .foregroundColor(row.passed ? .green : .secondary)
+                                    .foregroundColor(row.passed ? studio.colors.good : studio.muted)
                                 Text(verbatim: row.name).lineLimit(2).help(row.name)
                                 Spacer(minLength: 0)
-                                Text(verbatim: row.outcome).foregroundColor(row.passed ? .green : .secondary)
-                                Image(systemName: "chevron.right").font(.caption2).foregroundColor(.secondary)
-                            }.padding(10).contentShape(Rectangle())
+                                Text(verbatim: row.outcome).foregroundColor(row.passed ? studio.colors.good : studio.muted)
+                                Image(systemName: "chevron.right").font(.caption2).foregroundColor(studio.muted)
+                            }.padding(8).frame(minHeight: studio.row).contentShape(Rectangle())
                         }.buttonStyle(.plain).help("Review evidence in Decisions")
                     }
-                }.evidenceCard()
+                }.font(.callout)
+                    .background(studio.colors.canvas, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(studio.border))
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -503,7 +523,7 @@ private struct TaskPage: View {
                 switch check["latest_run_status"].text {
                 case _ where check.isNull: outcome = "Unavailable"
                 case _ where passed: outcome = "Passed"
-                case "finished": outcome = "No current pass"
+                case "finished": outcome = "No pass for this version"
                 case "": outcome = "Not run"
                 case let status: outcome = desktopWords(status).capitalized
                 }
@@ -532,7 +552,7 @@ private struct TaskPage: View {
             else if failed { outcome = "Failed" }
             else if run.isNull { outcome = "Not run" }
             else if current && run["candidate_hash"] == candidate && run["status"] == "running" { outcome = "Running" }
-            else { outcome = "No current pass" }
+            else { outcome = "No pass for this version" }
             return Verification(name: check["check_key"].text.isEmpty ? "Selected check" : check["check_key"].text,
                                 outcome: outcome, passed: passed)
         }
@@ -542,7 +562,7 @@ private struct TaskPage: View {
                 let verdict = review?["delivery_state"] == "finished" ? (review?["verdict"].text ?? "") : ""
                 let pending = kind == "final" && !context.terminal && !context.reviewingResult &&
                     context.phase != "manager_handoff" && context.phase != "final_review"
-                let outcome = review == nil ? (pending ? "After tests" : "Unconfirmed")
+                let outcome = review == nil ? (pending ? "Waiting for tests" : "Unconfirmed")
                     : (verdict.isEmpty ? "Pending" : desktopWords(verdict).capitalized)
                 rows.append(Verification(name: kind == "code" ? "Code review" : "Final verification",
                                          outcome: outcome,
@@ -550,14 +570,5 @@ private struct TaskPage: View {
             }
         }
         return rows
-    }
-}
-
-private extension View {
-    func evidenceCard() -> some View {
-        font(.callout)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.2)))
     }
 }

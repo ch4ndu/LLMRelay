@@ -53,7 +53,7 @@ private final class CommandRunner: Sendable {
         let url = BundledCLI.url
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
         guard values.isRegularFile == true, values.isSymbolicLink != true else {
-            throw MenuError.message("The bundled AgentPane service executable is missing or was replaced by a link. Reinstall the package.")
+            throw MenuError.message("AgentPane can’t safely open its bundled service. Reinstall the app.")
         }
         executable = url
         desktopQueue.maxConcurrentOperationCount = 3
@@ -129,7 +129,7 @@ private final class CommandRunner: Sendable {
               expectedInstanceKey != nil || arguments == ["resolve"], desktop == (input != nil),
               (input?.count ?? 0) <= 1024 * 1024 - 4096,
               serviceArguments.count <= 12, serviceArguments.allSatisfy({ $0.utf8.count <= 4096 }) else {
-            throw MenuError.message("The instance path or desktop request is invalid.")
+            throw MenuError.message("Check the selected data folder and try again.")
         }
         let process = Process()
         let output = Pipe(), errors = Pipe()
@@ -167,7 +167,7 @@ private final class CommandRunner: Sendable {
         for handle in handles {
             let flags = fcntl(handle.fileDescriptor, F_GETFL)
             guard flags >= 0, fcntl(handle.fileDescriptor, F_SETFL, flags | O_NONBLOCK) >= 0 else {
-                throw MenuError.message("Could not safely read the bundled command response.")
+                throw MenuError.message("Couldn’t read the service response safely. Refresh status before trying again.")
             }
         }
         let timeout: TimeInterval
@@ -190,7 +190,7 @@ private final class CommandRunner: Sendable {
                 if count < 0 {
                     if errno == EINTR { continue }
                     if errno == EAGAIN || errno == EWOULDBLOCK { return }
-                    throw MenuError.message("The command response could not be read.")
+                    throw MenuError.message("Couldn’t read the response. Refresh status before trying again.")
                 }
                 data.append(contentsOf: buffer.prefix(count))
                 if data.count > limit {
@@ -220,7 +220,7 @@ private final class CommandRunner: Sendable {
             if !process.isRunning { break }
             if ProcessInfo.processInfo.systemUptime >= deadline {
                 if desktop { throw DesktopError.unavailable }
-                throw MenuError.message("The service command timed out. Refresh status to check the outcome before retrying.")
+                throw MenuError.message("The service took too long. Refresh status and check whether the change went through before trying again.")
             }
             usleep(10_000)
         } while true
@@ -258,7 +258,7 @@ private final class CommandRunner: Sendable {
                 let failure = InstallationFailure(detail)
                 if arguments == ["install"] || failure.incompatibleVersion != nil { throw failure }
             }
-            throw MenuError.message("The service could not finish that request. Refresh and check the diagnostics folder.")
+            throw MenuError.message("The service couldn’t finish this request. Refresh status and check the diagnostics folder.")
         }
         guard written == (input?.count ?? 0) else { throw DesktopError.unavailable }
         return stdout
@@ -287,7 +287,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     private var timer: Timer?
     private var failures = 0
     private var attentionCount = 0
-    private var attentionLabel = "Attention unavailable"
+    private var attentionLabel = "Can’t check for alerts"
     private var notice = "" { didSet { if oldValue != notice { workspace.notice = notice } } }
     private var ledger = Ledger()
     private var ledgerReady = false
@@ -379,6 +379,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             window.title = "AgentPane"
             window.identifier = NSUserInterfaceItemIdentifier("AgentPaneWorkspace")
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+            window.titleVisibility = .hidden
             window.contentMinSize = NSSize(width: 968, height: 540)
             window.setContentSize(NSSize(width: 1330, height: 808))
             window.isReleasedWhenClosed = false
@@ -422,7 +423,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         guard sender === window else { return true }
         guard desktop.terminalOwner.isEmpty else {
-            desktop.showError("Finish typing in Watch before closing.")
+            desktop.showError("Choose Finish typing in Watch before closing.")
             return false
         }
         guard !desktop.busy, !shuttingDown else {
@@ -516,7 +517,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                 return
             }
             let alert = NSAlert()
-            alert.messageText = existing == nil ? "Switch to an empty workspace?" : "Return to this workspace?"
+            alert.messageText = existing == nil ? "Start with an empty workspace?" : "Return to this workspace?"
             var detail = "Keep projects and drafts here\n\(status.data_dir)\n\nUse this folder in the app and command line\n\(folder)"
             if let saved {
                 detail += "\n\n“\(saved.title)” is unconfirmed. Return to the first folder in Recovery steps to check it. Don’t repeat the action."
@@ -576,7 +577,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             self.deliveryInFlight = false
             self.nextStep = nil
             self.attentionCount = 0
-            self.attentionLabel = "Attention unavailable"
+            self.attentionLabel = "Can’t check for alerts"
             self.busy = false
             self.resolveInstance(afterSwitch: confirmed ? preview.destination : "")
         }
@@ -597,7 +598,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                 let identity = try result.get()
                 guard identity.data_dir.hasPrefix("/"), identity.instance_key == self.digest(identity.data_dir),
                       identity.diagnostics == URL(fileURLWithPath: identity.data_dir).appendingPathComponent("logs").path else {
-                    throw MenuError.message("The bundled command returned a different instance identity.")
+                    throw MenuError.message("The service reported a different workspace. Check the selected data folder.")
                 }
                 self.identity = identity
                 self.desktop.managedDataDirectory = identity.data_dir
@@ -766,7 +767,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
 
     private func resetAttention() {
         attentionCount = 0
-        attentionLabel = "Attention unavailable"
+        attentionLabel = "Can’t check for alerts"
         guard !ledger.needsBaseline else { return }
         ledger.needsBaseline = true
         persistLedger()
@@ -855,7 +856,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                 throw WorkspaceProblem.changed
             }
             self.attentionCount = snapshot.state == "unavailable" ? 0 : snapshot.count
-            self.attentionLabel = snapshot.state == "unavailable" ? "Attention unavailable"
+            self.attentionLabel = snapshot.state == "unavailable" ? "Can’t check for alerts"
                 : "\(snapshot.count) need attention" + (snapshot.state == "complete" ? "" : " (truncated)")
             self.consume(snapshot)
             guard self.workspaceVisible || self.desktop.preparation != nil || !self.desktop.queuedFolderChecks.isEmpty else { return }
@@ -905,7 +906,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
                     case .changed, .protocolRefused: self.resetAttention()
                     case .failed, .invalid:
                         self.attentionCount = 0
-                        self.attentionLabel = "Attention unavailable"
+                        self.attentionLabel = "Can’t check for alerts"
                     default: break
                     }
                     if current {
@@ -940,7 +941,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         }
         if status?.observed == .running { row(attentionLabel, nil, enabled: false) }
         if let failure = workspace.installFailure { row(failure.title, nil, enabled: false) }
-        if workspace.startFailure != nil { row("Open the workspace to review the startup error.", nil, enabled: false) }
+        if workspace.startFailure != nil { row("Open AgentPane to review the startup problem.", nil, enabled: false) }
         if !notice.isEmpty { row(notice, nil, enabled: false) }
         menu.addItem(.separator())
         if let warning = status?.startWarning, workspace.canStart || workspace.canSetUpAndStart {
@@ -998,7 +999,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
         if status.login_enabled {
             let alert = NSAlert()
             alert.messageText = "Replace the service and turn off start at login?"
-            alert.informativeText = "Your data will stay in this folder. To restore automatic startup, choose Enable start at login in the AgentPane menu after installation."
+            alert.informativeText = "Your data will stay in this folder. To restore automatic startup, choose Start the service at login in the AgentPane menu after installation."
             alert.addButton(withTitle: "Cancel")
             alert.addButton(withTitle: status.installTitle)
             timer?.invalidate()
@@ -1024,7 +1025,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     }
     @objc private func toggleLogin() {
         guard let status, canChangeLogin else { return }
-        perform(["login", status.nextLoginOperation.rawValue]) { [weak self] _ in self?.notice = "Login preference saved. This did not start or stop current work." }
+        perform(["login", status.nextLoginOperation.rawValue]) { [weak self] _ in self?.notice = "Login preference saved. Current work is unchanged." }
     }
     @objc private func refresh() {
         generation += 1
@@ -1224,7 +1225,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private func ledgerURL() throws -> URL {
-        guard let identity else { throw MenuError.message("No instance is selected.") }
+        guard let identity else { throw MenuError.message("Choose a workspace first.") }
         let home = FileManager.default.homeDirectoryForCurrentUser
         var directory = home
         for component in ["Library", "Application Support"] {
@@ -1273,7 +1274,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
             defer { Darwin.close(fd) }
             guard fsync(fd) == 0 else { throw MenuError.message("Notification history could not be saved durably.") }
             return true
-        } catch { ledgerReady = false; notice = "Notification history could not be saved. Delivery is disabled for this launch."; return false }
+        } catch { ledgerReady = false; notice = "Couldn’t save notification history. Alerts are off until you reopen AgentPane."; return false }
     }
 
     private func reconcileNotifications() {
@@ -1391,7 +1392,7 @@ private final class MenuController: NSObject, NSApplicationDelegate, NSWindowDel
               let record = ledger.entries[episode], record.attention == attention, record.episode == episode,
               record.requestID == activation["request"], record.requestID == requestID(episode),
               let boot = record.incarnation, !boot.isEmpty, let hash = record.targetHash else {
-            notice = "That notification belongs to another instance or unavailable attention history."
+            notice = "This alert belongs to another workspace or is no longer available."
             rebuildMenu()
             return
         }

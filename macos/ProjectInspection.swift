@@ -9,14 +9,14 @@ struct ProjectInspection {
     private let dirty: J
 
     var directSummary: String {
-        if dirty == true { return (branch ?? "Detached HEAD") + " · " + commit.prefix(10) + " · Includes local edits." }
+        if dirty == true { return (branch ?? "No branch selected") + " · " + commit.prefix(10) + " · Includes local edits." }
         return summary
     }
 
     var summary: String {
-        let revision = (branch ?? "Detached HEAD") + " · " + commit.prefix(10)
+        let revision = (branch ?? "No branch selected") + " · " + commit.prefix(10)
         switch dirty {
-        case .bool(true): return revision + " · Local edits won’t be included."
+        case .bool(true): return revision + " · Local edits stay out of the copy."
         case .bool(false): return revision + " · No local changes."
         default: return revision + " · Local edits weren’t checked."
         }
@@ -26,7 +26,7 @@ struct ProjectInspection {
         let reply = try await model.read("/api/project-inspection", body: ["kind": headOnly ? "head" : "folder", "path": .string(path)])
         let issue: String?
         switch reply["problem"].text {
-        case "no_commit": issue = "This project needs a first Git commit. Commit your files, then choose the folder again."
+        case "no_commit": issue = "Save your first Git commit, then choose the folder again."
         case "submodules": issue = "This project uses Git submodules. AgentPane can’t copy them safely yet. Choose a project without submodules."
         case "unreadable":
             issue = headOnly ? "The folder is missing or unavailable. Check its location and access."
@@ -86,7 +86,8 @@ struct GuideChooser: View {
     @State private var showing = false
 
     var body: some View {
-        Button(previewOnly ? "Look for tests in project guides…" : "Browse committed guides…") { showing = true }
+        Button(previewOnly ? "Find tests in project guides…" : "Browse saved guides…") { showing = true }
+            .desktopAction(.secondary)
             .sheet(isPresented: $showing) {
                 GuideBrowser(project: project, paths: $paths, model: model, previewOnly: previewOnly)
                     .id([project.id, project["base_revision"].text]).desktopDialog()
@@ -96,6 +97,7 @@ struct GuideChooser: View {
 
 @MainActor
 private struct GuideBrowser: View {
+    @Environment(\.studio) private var studio
     let project: J
     @Binding var paths: String
     @ObservedObject var model: DesktopModel
@@ -139,7 +141,7 @@ private struct GuideBrowser: View {
             loaded = true
         } catch {
             guard !Task.isCancelled else { return }
-            listIssue = "Couldn’t load guides. Check the project folder and service version, or enter the paths yourself."
+            listIssue = "Couldn’t load guides. Check folder access and the service version, then try again."
         }
     }
 
@@ -159,7 +161,7 @@ private struct GuideBrowser: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(previewOnly ? "Project guides" : "Choose project instructions").font(.title2.bold())
+            Label(previewOnly ? "Project guides" : "Choose project instructions", systemImage: "book").font(studio.title)
             Text(previewOnly ? "Read project guides to find the recommended tests. No files or settings will change." : "Preview files from commit \(project["base_revision"].text.prefix(10)). Selected guides can be shared with agents. Leave out secrets.")
                 .fixedSize(horizontal: false, vertical: true)
             if !current {
@@ -174,9 +176,9 @@ private struct GuideBrowser: View {
             }
             Divider()
             HStack {
-                if !previewOnly { Text("\(included.count) of 32 selected") }
+                if !previewOnly { StudioBadge("\(included.count) of 32 guides selected") }
                 Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Done") { dismiss() }.desktopAction(.primary).keyboardShortcut(.cancelAction)
             }
         }
         .padding(18).frame(width: 710, height: 430)
@@ -187,6 +189,7 @@ private struct GuideBrowser: View {
     private var browser: some View {
         HStack(alignment: .top, spacing: 14) {
             VStack(alignment: .leading) {
+                Text("Saved guides").font(.headline)
                 TextField("Find a guide", text: $search).desktopFind().textFieldStyle(.roundedBorder)
                     .onChange(of: search) { _ in selection = nil }
                 let matches = files.filter { search.isEmpty || $0.localizedCaseInsensitiveContains(search) }
@@ -201,7 +204,7 @@ private struct GuideBrowser: View {
                         let scope = path.contains("/") ? "Subfolder" : "Project root"
                         Text(scope + (included.contains(path) ? " · Added" : suggested ? " · Suggested" : ""))
                             .font(.caption).foregroundColor(.secondary)
-                    }.tag(path)
+                    }.frame(minHeight: studio.row).tag(path)
                 }
                 if truncated { Text(previewOnly ? "Showing a limited list." : "Showing a limited list. Enter other paths manually.").font(.caption) }
             }.frame(width: 270)
@@ -231,9 +234,10 @@ private struct GuideBrowser: View {
                         ProgressView("Loading preview…")
                     }
                 } else {
-                    Text("Select a file to preview it. Nothing is added automatically.")
+                    Label("Select a file to preview it. Nothing is added automatically.", systemImage: "doc.text.magnifyingglass")
+                        .foregroundColor(studio.muted)
                 }
-            }.frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).studioCard()
         }
     }
 }

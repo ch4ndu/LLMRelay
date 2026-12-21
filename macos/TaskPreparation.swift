@@ -39,13 +39,31 @@ struct PreparationScope {
     var checkNotice: String { fullAccess ? "\n\n" + taskAccessNotice(usesClaude: usesClaude) : "" }
 }
 
+struct PreparationPresentation: Equatable {
+    struct Point: Equatable {
+        let symbol: String
+        let title: String
+        let detail: String
+    }
+
+    let heading: String
+    let button: String
+    var usage: String? = nil
+    var points: [Point] = []
+    var roster: String? = nil
+    var explainTrip = false
+}
+
 struct PreparationGrant: Equatable {
     let key: String
     let title: String
     let detail: String
     var setupVersions: [String: String] = [:]
     var setupPreview: String?
-    init(_ key: String, _ title: String, _ detail: String) {
+    let presentation: PreparationPresentation?
+
+    init(_ key: String, _ title: String, _ detail: String, presentation: PreparationPresentation? = nil) {
+        self.presentation = presentation
         self.key = key
         self.title = title
         self.detail = detail
@@ -55,6 +73,20 @@ struct PreparationGrant: Equatable {
         guard !setupVersions.isEmpty else { return detail }
         let versions = setupVersions.map { WorkspaceTicket.providerName($0.key) + " · " + $0.value }
         return detail + "\n\n" + versions.sorted().joined(separator: "\n")
+    }
+
+    var recoveryDetail: String {
+        guard let presentation else { return reviewDetail }
+        var sections = [presentation.heading]
+        if let usage = presentation.usage { sections.append(usage) }
+        sections.append(reviewDetail)
+        for point in presentation.points {
+            sections.append(point.title + "\n" + point.detail)
+        }
+        if let roster = presentation.roster, !roster.isEmpty {
+            sections.append("Roles and assignments\n" + roster)
+        }
+        return sections.joined(separator: "\n\n")
     }
 }
 
@@ -124,14 +156,16 @@ extension PreparationScope {
             usesClaude ? "Before stepping away, check folder trust in Claude Code. The team’s test folder can be different from this project.\nProject · " + project["repository_path"].text : "",
             authority + " Agents can run commands within their existing restrictions. The Mac and provider still control network access.",
             "Pause or revoke access on the task. Access ends at review or cancellation. You decide whether to accept, apply or publish changes.",
-            "Open Decisions for failed checks or Watch for folder trust and hook prompts. Sign in through your usual CLI. Your Mac or organization may require approval when work starts.",
+            "Open Needs you for failed checks or Watch for folder trust and hook prompts. Sign in through your usual CLI. Your Mac or organization may require approval when work starts.",
             agents.map(\.text).joined(separator: "\n"),
             checks.isEmpty ? "No project checks selected." :
                 "These checks run on your Mac outside the agent’s sandbox. They can use the network and run scripts the agent changes. Only allow commands you trust.\n\n" +
                 checks.map(\.text).joined(separator: "\n\n"),
             task["description"].text, criteria
         ]
-        let grant = PreparationGrant("task-access", "Authorize and queue", details.filter { !$0.isEmpty }.joined(separator: "\n\n"))
+        let grant = PreparationGrant("task-access", "Authorize and queue",
+            details.filter { !$0.isEmpty }.joined(separator: "\n\n"),
+            presentation: PreparationPresentation(heading: "Allow full access for this task?", button: "Authorize and queue"))
         let command = task.taskCommand("authorize_task_access", ["scope_hash": access["scope_hash"]])
         return .send(PreparationCommand("queue", "Authorizing this task", command, grant: grant))
     }
@@ -142,8 +176,8 @@ extension PreparationScope {
         guard queue.canQueue else { return .blocked(queue.progress.message) }
         var command = task.taskCommand("make_ready")
         var effects = project["queue_paused"].flag
-            ? "Manual starts. The task will wait for you in To do."
-            : "Automatic starts. Work can start immediately and use credits."
+            ? "Manual mode. Start the task from To do."
+            : "Automatic mode. Work can start immediately and use credits."
         if main {
             let checkout = task["workflow"]["checkout_scope"]
             guard checkout["task_id"] == task["id"], checkout["project_id"] == project["id"],
@@ -160,8 +194,8 @@ extension PreparationScope {
             effects += "\n\nWork starts in a separate copy of the saved commit. Local edits stay in the original folder."
         }
         if let notice = roles["manager"]?.managerWatchNotice { effects += "\n\n" + notice }
-        let grant = PreparationGrant("queue", "Add to queue", task["title"].text + "\n\n" + effects)
-        return .send(PreparationCommand("queue", "Adding to queue", command, grant: grant) { response in
+        let grant = PreparationGrant("queue", "Queue task", task["title"].text + "\n\n" + effects)
+        return .send(PreparationCommand("queue", "Queuing task", command, grant: grant) { response in
             let result = response["result"]
             return result["entity_id"] == task["id"] && result["state"] == "ready" &&
                 result["detail"]["checkout_authorization"]["scope_hash"] == command["checkout_authorization"]["scope_hash"]
@@ -601,7 +635,7 @@ final class TaskPreparation: ObservableObject {
                 case .ready:
                     if self.replacement != nil {
                         model.preparation = nil
-                        model.showError("Implementer verification finished. Check replacement access in Sessions before choosing Change provider.")
+                        model.showError("Implementer verification finished. Check replacement access in Watch before choosing Change provider.")
                     } else if self.projectSetup {
                         let key = ProjectSetupDraft.key(project: scope.project, identity: self.identity)
                         UserDefaults.standard.removeObject(forKey: key)
@@ -859,6 +893,7 @@ extension DesktopModel {
 }
 
 struct TaskPreparationBanner: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     @ObservedObject var run: TaskPreparation
 
@@ -972,7 +1007,8 @@ struct TaskPreparationBanner: View {
                         .id([request.id, String(request["revision"].number ?? -1), active?["transcript_epoch"].text ?? ""])
                 }
             }
-        }.padding(12).disabled(model.busy || model.confirmation != nil || model.readOnly)
+        }.padding(studio.gap).background(studio.colors.soft)
+            .disabled(model.busy || model.confirmation != nil || model.readOnly)
     }
 
     @ViewBuilder private func returnAction(_ revision: J) -> some View {
@@ -982,7 +1018,7 @@ struct TaskPreparationBanner: View {
                 if run.selected(model) { run.advance(model) }
             }
         } else if let check = run.replacement, !run.selected(model) {
-            Button("Return to handoff") {
+            Button("Return to agent change") {
                 model.openOverview(.sessions, revision: revision.text, project: run.projectID, task: run.taskID)
                 if model.page == .sessions, model.projectID == run.projectID, model.taskID == run.taskID,
                    model.terminalOwner.isEmpty, run.current(model) {

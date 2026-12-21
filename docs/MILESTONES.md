@@ -1,5 +1,14 @@
 # AgentPane milestones
 
+## Studio workspace
+
+The native workspace uses one layout for project setup, the task board,
+Watch, review, Chat, Memory and Automation. [Setup](PROJECT_SETUP.md)
+checks local tools before agent selection. [New tasks](WORKFLOWS.md#create-and-run-tasks)
+offer only workflows enabled for that project. Settings includes Studio,
+Relay and Desk colors, appearance and spacing. An app update is required
+to see the new interface. The service and database are unchanged.
+
 ## Initial beta database
 
 Ship one fresh schema, version 1. Cover first launch, reopening current

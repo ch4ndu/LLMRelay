@@ -193,15 +193,15 @@ enum DesktopError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .changed: return "The selected service changed. Refresh and check the instance before continuing."
+        case .changed: return "The connected service changed. Refresh and check the selected workspace."
         case .stale: return "This item changed or is no longer available. Refresh and review the current item."
         case .unsupported: return "This service does not support the requested native action. Update the service when work is idle."
         case .invalid: return "The service returned an unexpected response. Refresh or check for a service update."
         case .unavailable: return "The service did not respond. Check its status and refresh."
-        case .tooLarge: return "The request or response exceeds the native size limit. Try a smaller selection."
-        case .storage: return "AgentPane could not verify private request storage. Keep the saved files and refresh before making changes."
+        case .tooLarge: return "Too much data to display. Choose fewer items."
+        case .storage: return "Can’t verify saved requests on this Mac. Keep the files and check storage before making changes."
         case .pending: return "Check the saved request before submitting another change."
-        case .uncertain: return "The outcome is uncertain. Refresh and check the saved request before trying again."
+        case .uncertain: return "We can’t confirm this action yet. Refresh and check the saved request before trying again."
         case .refused: return "The service refused this request. Refresh and review the current requirements before continuing."
         }
     }
@@ -1804,7 +1804,7 @@ struct SavedMutation: Codable, Equatable {
     fileprivate func ticketRetryBlock(in snapshot: J) -> String? {
         guard let request, request.ticketCommand != nil else { return nil }
         guard let ticketReview else {
-            return "The original task settings could not be verified. Check the task before making a new request."
+            return "We couldn’t verify the original task settings. Review the task before making a new request."
         }
         guard request.ticketReview(in: snapshot, projectID: projectID, taskID: taskID) == ticketReview else {
             return "Task, project or queue settings changed. Check the task before making a new request."
@@ -2518,6 +2518,7 @@ private struct SetupPermissionReview: Equatable {
 }
 
 struct DesktopConfirmation: Identifiable {
+    var presentation: PreparationPresentation? = nil
     let id = UUID()
     let title: String
     let detail: String
@@ -2570,6 +2571,7 @@ struct TicketFilters {
     var settingsTab: String?
     var boardSearch = ""
     var globalSearch = ""
+    var needsAttention = false
     var workflow = ""
     var highPriority = false
 }
@@ -2881,7 +2883,7 @@ final class DesktopModel: ObservableObject {
         if let id = pending.formID {
             guard formsAvailable, let form = originals[id], form.intent == pending.id,
                   form.scope.identity == pending.identity, form.matches(request) else {
-                return "The linked draft could not be verified. Inspect the workspace before removing the request."
+                return "We couldn’t verify the linked draft. Review it before removing the request."
             }
             let scope = form.scope
             guard scope.projectID == projectID else { return "Select the original project to review this request." }
@@ -2901,7 +2903,7 @@ final class DesktopModel: ObservableObject {
     }
     private var client: NativeClient?
     let journal: DesktopJournal
-    private var generation = UUID()
+    private(set) var generation = UUID()
     private var freshness = UUID()
     private var refreshTask: Task<Void, Never>?
     private var mutationTask: Task<Void, Never>?
@@ -3018,7 +3020,7 @@ final class DesktopModel: ObservableObject {
     }
 
     func makeForm(_ kind: DesktopFormKind, taskID: String = "") -> DesktopForm? {
-        if kind == .ticket, taskID.isEmpty, !state.workflowForProject(projectID).canCreateTasks {
+        if kind == .ticket, taskID.isEmpty, !state.canAddTask(to: projectID) {
             showError("Finish project setup before adding a task.")
             return nil
         }
@@ -3081,8 +3083,7 @@ final class DesktopModel: ObservableObject {
     func moveTaskDraft(_ saved: DesktopForm, to id: String, fields: (DesktopForm) -> J) -> DesktopForm? {
         guard page == .tickets, taskID.isEmpty, target.isNull, !busy, !readOnly, confirmation == nil,
               pending == nil, identity == saved.scope.identity, flushForms(), let index = localForms.firstIndex(of: saved),
-              originals[saved.id] == saved, !state.row("projects", id).isNull,
-              state.workflowForProject(id).canCreateTasks else { return nil }
+              originals[saved.id] == saved, state.canAddTask(to: id) else { return nil }
         let original = projectID
         projectID = id
         do {
@@ -3510,7 +3511,7 @@ final class DesktopModel: ObservableObject {
                     } catch {
                         guard self.generation == generation, !Task.isCancelled else { return }
                         if case DesktopError.changed = error { throw error }
-                        self.showError("This notification changed or could not be verified. No replacement was selected.")
+                        self.showError("This alert changed or couldn’t be verified. Open Needs you to review current items.")
                     }
                 }
             } catch {
@@ -3792,7 +3793,7 @@ final class DesktopModel: ObservableObject {
 
     func activate(_ activation: DesktopActivation) {
         guard activation.identity == client?.identity, !busy, confirmation == nil else {
-            showError("The notification could not be opened in this session. Review Needs attention.")
+            showError("Couldn’t open this alert. Choose Needs you to review current items.")
             return
         }
         self.activation = activation
@@ -3935,10 +3936,11 @@ final class DesktopModel: ObservableObject {
         }
     }
 
-    func filterWorkspace(_ project: String) {
+    func filterWorkspace(_ project: String, needsAttention: Bool = false) {
         guard project.isEmpty || !state.row("projects", project).isNull,
               select(.board, project: project, task: "", session: "") else { return }
         if workspaceProjectID != project { ticketFilters = TicketFilters() }
+        ticketFilters.needsAttention = project.isEmpty && needsAttention
         workspaceProjectID = project
         rememberProject(project)
     }
@@ -3949,17 +3951,28 @@ final class DesktopModel: ObservableObject {
         if state["projects"].items.isEmpty { return "Add a project first." }
         if !formsAvailable { return "Check local draft storage and refresh." }
         if ticketHasEdits || composingTask { return "Finish the open task first." }
+        if addProjectRequest != nil { return "Finish adding the project first." }
+        if !promotion.isNull && promotion["project_id"].text != visibleProjectID {
+            return "Return to the original project to finish or discard the chat import."
+        }
         if pending?.formID != nil { return "Check the saved request first." }
         if busy || confirmation != nil { return "Finish the current action first." }
-        if promotion.isNull && !canCreateHere { return "Finish project setup first." }
+        if !canCreateHere { return "Finish project setup first." }
         return nil
     }
 
-    private var canCreateHere: Bool {
-        if visibleProjectID.isEmpty {
-            return state["projects"].items.contains { state.workflowForProject($0.id).canCreateTasks }
+    var canCreateHere: Bool {
+        if visibleProjectID.isEmpty { return !state.taskProjects.isEmpty }
+        return state.canAddTask(to: visibleProjectID)
+    }
+
+    var backLabel: String {
+        guard let route = returnRoutes.last(where: { isCurrentRoute($0) }) else { return "Back to board" }
+        let prior = route.binding
+        if prior.page == .board && route.workspaceProject.isEmpty {
+            return route.filters.needsAttention ? "Back to Needs you" : "Back to All projects"
         }
-        return state.workflowForProject(visibleProjectID).canCreateTasks
+        return "Back to " + prior.page.label
     }
 
     // Carry only editable text into a new task. The editor resolves the
@@ -3969,7 +3982,7 @@ final class DesktopModel: ObservableObject {
                           regressionChecks: [String]? = nil) -> Bool {
         if let reason = newTicketBlock { showError(reason); return false }
         guard let identity, self.projectID == projectID, self.taskID == taskID, !taskID.isEmpty,
-              task["project_id"].text == projectID, state.workflowForProject(projectID).canCreateTasks,
+              task["project_id"].text == projectID, state.canAddTask(to: projectID),
               !request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             showError("Reopen the original task and check this project’s setup.")
             return false
@@ -3989,27 +4002,12 @@ final class DesktopModel: ObservableObject {
 
     func newTicket() {
         if let reason = newTicketBlock {
-            if !canCreateHere && !state.isNull && !readOnly && !ticketHasEdits && !composingTask {
-                if !visibleProjectID.isEmpty {
-                    openProjectSetup()
-                    return
-                }
-                if state["projects"].items.count == 1, let project = state["projects"].items.first {
-                    openOverview(.projects, revision: state["revision"].text, project: project.id)
-                    if page == .projects && projectID == project.id { projectSetupPanel = "Setup" }
-                    return
-                }
-            }
             showError(reason)
             return
         }
         if !promotion.isNull {
-            let source = promotion["project_id"].text
-            if !state.row("projects", source).isNull {
-                select(.tickets, project: source, task: "", session: "")
-                return
-            }
-            clearPromotion()
+            select(.tickets, project: visibleProjectID, task: "", session: "")
+            return
         }
         if select(.tickets, project: visibleProjectID, task: "", session: "") { creatingTicket = true }
     }
@@ -4073,7 +4071,7 @@ final class DesktopModel: ObservableObject {
               project.isEmpty || !state.row("projects", project).isNull,
               task.isEmpty || (!project.isEmpty && state.row("tasks", task)["project_id"].text == project),
               session.isEmpty || (page == .sessions && matchesSession) else {
-            showError("This selection is no longer available in the current snapshot. Refresh and choose it again.")
+            showError("This selection changed. Refresh and choose it again.")
             return
         }
         if page == .inbox, self.page == .inbox, self.taskID == task,
@@ -4086,7 +4084,7 @@ final class DesktopModel: ObservableObject {
         if page == .inbox { ticketFilters.taskTab = .overview }
         if [.board, .projects].contains(page) && !project.isEmpty { rememberProject(project) }
         if !session.isEmpty && active.isNull {
-            showError("This running session has no workflow controls in the current state. Only inspect its recorded output.")
+            showError("This session is read-only here. You can view its recorded output.")
         }
     }
 
@@ -4165,7 +4163,7 @@ final class DesktopModel: ObservableObject {
             showError("The selected messages do not match this project or conversation. Review the selection again.")
             return
         }
-        guard state.workflowForProject(projectID).canCreateTasks else {
+        guard state.canAddTask(to: projectID) else {
             showError("Finish project setup before creating a task from a conversation.")
             return
         }
@@ -4250,14 +4248,17 @@ final class DesktopModel: ObservableObject {
         }
         let review = step.grant.flatMap { run.approved($0) ? nil : $0 }
         let owner = state.row("projects", run.projectID)
-        let detail = [review?.reviewDetail ?? step.title, owner["display_name"].text, owner["repository_path"].text]
-            .joined(separator: "\n")
+        let project = owner["display_name"].text + "\n" + owner["repository_path"].text
+        let detail = (review?.reviewDetail ?? step.title) + "\n" + project
+        // A later step may reuse consent, but its saved request still needs the full review.
+        let recoveryDetail = step.grant.map { $0.recoveryDetail + "\n" + project }
         var body = step.body
         let id = J.string(UUID().uuidString)
         if body["kind"] == "workflow" { body["command"]["operation_id"] = id }
         else { body["operation_id"] = id }
-        stage(step.path, body: body, confirm: review?.title ?? step.title, detail: detail,
-              validate: step.validate, preparationRun: run, approvedStep: review == nil, writerControl: step.writerControl,
+        stage(step.path, body: body, confirm: review?.title ?? step.title, detail: detail, presentation: review?.presentation,
+              recoveryDetail: recoveryDetail, validate: step.validate, preparationRun: run,
+              approvedStep: review == nil, writerControl: step.writerControl,
               onSuccess: { [weak self, weak run] response in
                   guard let self, let run, self.preparation === run else { return }
                   run.record(step, response: response)
@@ -4266,6 +4267,7 @@ final class DesktopModel: ObservableObject {
     }
 
     private func stage(_ path: String, body: J, confirm: String, detail: String, technicalDetail: String = "",
+                       presentation: PreparationPresentation? = nil, recoveryDetail: String? = nil,
                        paneGeneration: String? = nil,
                        form: DesktopForm? = nil, validate: ((J) -> Bool)? = nil,
                        preparationRun: TaskPreparation? = nil, approvedStep: Bool = false, writerControl: WriterControl? = nil,
@@ -4278,10 +4280,11 @@ final class DesktopModel: ObservableObject {
             try validateSelection(request)
             var saved = try SavedMutation(identity: identity, revision: binding.revision,
                                           projectID: preparationRun?.projectID ?? projectID,
-                                          taskID: preparationRun?.taskID ?? taskID, request: request, title: confirm, detail: detail, snapshot: state,
+                                          taskID: preparationRun?.taskID ?? taskID, request: request, title: confirm,
+                                          detail: recoveryDetail ?? detail, snapshot: state,
                                           paneGeneration: paneGeneration)
             saved.formID = form?.id
-            var review = DesktopConfirmation(title: confirm, detail: detail, technicalDetail: technicalDetail, binding: binding,
+            var review = DesktopConfirmation(presentation: presentation, title: confirm, detail: detail, technicalDetail: technicalDetail, binding: binding,
                                              action: .send(request, saved, form, validate, onSuccess), writerControl: writerControl)
             review.setupPermission = setupPermissionReview(request, in: state)
             preparationRun?.requestID = review.id

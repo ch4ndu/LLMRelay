@@ -34,13 +34,13 @@ struct QueueLimits: Equatable {
     }
 
     static func status(_ value: J) -> String {
-        guard let limits = QueueLimits(value) else { return "Run limits unknown" }
+        guard let limits = QueueLimits(value) else { return "Run limits unavailable" }
         guard limits.enabled else { return "Run limits off" }
         var parts: [String] = []
         switch value["stop_reason"].text {
         case "paused": parts.append("Automatic starts paused")
-        case "start_limit": parts.append("Start limit reached")
-        case "failure_limit": parts.append("Failure limit reached")
+        case "start_limit": parts.append("Automatic start limit reached")
+        case "failure_limit": parts.append("Too many tasks failed in a row")
         default: parts.append("Run limits on")
         }
         if limits.holdChecks { parts.append("New checks on hold") }
@@ -52,7 +52,7 @@ struct QueueLimits: Equatable {
         let starts = value["starts"].number.map(String.init) ?? "?"
         let failures = value["consecutive_failures"].number.map(String.init) ?? "?"
         let active = value["active_tasks"].number.map(String.init) ?? "?"
-        return "\(starts)/\(limits.starts) starts · \(failures)/\(limits.failures) consecutive failures · \(active)/\(limits.concurrency) active tasks"
+        return "\(starts) of \(limits.starts) automatic starts · \(failures) of \(limits.failures) failures in a row · \(active) of \(limits.concurrency) running"
     }
 
     func effect(previous: J, reset: Bool) -> String {
@@ -78,6 +78,7 @@ struct QueueLimits: Equatable {
 
 @MainActor
 struct QueueLimitEditor: View {
+    @Environment(\.studio) private var studio
     let project: J
     let original: QueueLimits
     let canSave: Bool
@@ -98,26 +99,34 @@ struct QueueLimitEditor: View {
 
     var body: some View {
         let current = project["run_controls"]
-        VStack(alignment: .leading, spacing: 14) {
-            Toggle("Use run limits for this project", isOn: $draft.enabled).font(.headline)
+        VStack(alignment: .leading, spacing: studio.gap) {
+            Toggle("Use run limits for this project", isOn: $draft.enabled)
+                .toggleStyle(.switch).font(.headline).frame(minHeight: studio.row)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     if draft.enabled {
-                        Stepper("Automatic starts · \(draft.starts)", value: $draft.starts, in: 1...100)
-                        HStack {
-                            Stepper("Consecutive failures · \(draft.failures)", value: $draft.failures, in: 1...20)
-                            DesktopHelp("Consecutive failures", "Each automatic task counts once when an agent, workspace or check fails, or the task needs recovery. Reaching review without a failure breaks the streak. Once the limit stops starts, review the failures before resetting the counts or raising the limit.")
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label("When to pause", systemImage: "pause.circle").font(.headline)
+                            Stepper("Automatic starts · \(draft.starts)", value: $draft.starts, in: 1...100)
+                                .frame(minHeight: studio.row)
+                            HStack {
+                                Stepper("Failures in a row · \(draft.failures)", value: $draft.failures, in: 1...20)
+                                DesktopHelp("Consecutive failures", "Each automatic task counts once when an agent, workspace or check fails, or the task needs recovery. Reaching review without a failure breaks the streak. Review the failures before resetting the counts or raising the limit.")
+                            }
+                            Text("Either limit pauses new automatic work, including agent tests and tasks with Full access. You can still start tasks individually.")
+                                .foregroundColor(studio.muted)
                         }
-                        Text("Reaching either limit stops new automatic starts. This includes automatic agent checks and tasks with Full access. Individual starts are separate.")
-                        Picker("Active tasks at once", selection: $draft.concurrency) {
+                        Divider()
+                        Picker("Tasks allowed at once", selection: $draft.concurrency) {
                             Text("1").tag(Int64(1))
                             Text("2").tag(Int64(2))
                         }.pickerStyle(.segmented).frame(width: 280)
-                        Text("This limit also applies to individual starts. Folder and service limits still apply.")
+                        Text("This includes tasks you start yourself. Tasks in the original folder run one at a time. Service limits still apply.")
                         Divider()
                         Toggle("Pause automatic starts", isOn: $draft.paused)
-                        Toggle("Hold new AgentPane builds and tests", isOn: $draft.holdChecks)
-                        Text("This holds all new checks that AgentPane runs, even with approval. Agents can still run their own permitted commands. Running work continues.")
+                        Toggle("Pause new builds and tests run by AgentPane", isOn: $draft.holdChecks)
+                        Text("Running work continues. Approved checks wait while paused. Agents can still run commands you’ve allowed.")
+                            .foregroundColor(studio.muted)
                         if original.enabled {
                             Divider()
                             Toggle("Reset start and failure counts", isOn: $reset)
@@ -128,13 +137,13 @@ struct QueueLimitEditor: View {
                              ? "Turning limits off clears both counts and releases any holds set here."
                              : "Set a limit on automatic starts, stop after consecutive failures, reduce parallel work or hold new checks.")
                     }
-                    Text("Run limits do not change permissions, switch Manual to Automatic or cap spending.")
-                        .foregroundColor(.secondary)
-                }.frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+                    Label("Limits don’t cap spending or change permissions or queue settings.", systemImage: "info.circle")
+                        .foregroundColor(studio.muted)
+                }.fixedSize(horizontal: false, vertical: true).studioCard().padding(2)
             }
             Divider()
             HStack {
-                Button("Cancel") { cancel() }.keyboardShortcut(.cancelAction)
+                Button("Cancel") { cancel() }.keyboardShortcut(.cancelAction).desktopAction(.secondary)
                 Spacer()
                 Button("Review changes…") { review(draft, reset) }
                     .desktopAction(.primary)

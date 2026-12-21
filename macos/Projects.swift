@@ -334,6 +334,7 @@ private struct ProjectFolder {
 
 @MainActor
 struct ProjectsView: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     @State private var request: UUID?
     @State private var registrationEdits = UUID()
@@ -376,14 +377,14 @@ struct ProjectsView: View {
                     Button("Cancel") { cancel(request) }.disabled(model.busy)
                 }
             } else if context.project.isNull {
-                ScrollView { projectList(context) }
+                ScrollView { VStack(alignment: .leading, spacing: studio.gap) { projectList(context) } }
             } else {
                 ProjectDetails(model: model, context: context)
                     .id([model.state["incarnation"].text, context.project.id, model.target["kind"].text, model.taskID])
             }
         }
         .textFieldStyle(.roundedBorder)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding(studio.inset)
         .reviewTicketFolder(model, project: context.project)
         .onAppear { present(model.addProjectRequest) }
         .onChange(of: model.addProjectRequest) { present($0) }
@@ -462,72 +463,78 @@ struct ProjectsView: View {
         let duplicate = context.state["projects"].items.first { checked?.matches($0) == true }
         let reviewable = checked?.inspection != nil && checked?.problem == nil && !name.trimmed.isEmpty
         return VStack(alignment: .leading, spacing: 12) {
-            Text("Add project").font(.title2.bold()).accessibilityAddTraits(.isHeader)
-            Text("Choose a local Git project with at least one commit and no submodules.")
-            HStack {
-                TextField("Project folder", text: $path)
-                Button("Choose folder…") {
-                    let panel = NSOpenPanel()
-                    panel.canChooseFiles = false
-                    panel.canChooseDirectories = true
-                    panel.canCreateDirectories = false
-                    panel.prompt = "Choose project"
-                    guard let window = NSApp.keyWindow else { return }
-                    panel.beginSheetModal(for: window) { response in
-                        guard response == .OK, let folder = panel.url, request == model.addProjectRequest else { return }
-                        path = folder.path
+            Label("Add project", systemImage: "folder.badge.plus").font(studio.title).accessibilityAddTraits(.isHeader)
+            ScrollView {
+                VStack(alignment: .leading, spacing: studio.gap) {
+                    Text("Choose a local Git project with at least one commit and no submodules.")
+                    Text("Project folder").font(.headline)
+                    HStack {
+                        TextField("Project folder", text: $path)
+                        Button("Choose folder…") {
+                            let panel = NSOpenPanel()
+                            panel.canChooseFiles = false
+                            panel.canChooseDirectories = true
+                            panel.canCreateDirectories = false
+                            panel.prompt = "Choose project"
+                            guard let window = NSApp.keyWindow else { return }
+                            panel.beginSheetModal(for: window) { response in
+                                guard response == .OK, let folder = panel.url, request == model.addProjectRequest else { return }
+                                path = folder.path
+                            }
+                        }
                     }
-                }
-            }
-            .task(id: [input, String(inspectionAttempt), model.identity?.incarnation ?? ""]) {
-                folder = nil
-                guard !input.isEmpty else { return }
-                try? await Task.sleep(nanoseconds: 250_000_000)
-                guard !Task.isCancelled else { return }
-                var result = await Task.detached { ProjectFolder.check(input) }.value
-                guard !Task.isCancelled, path == input, request == model.addProjectRequest else { return }
-                if let canonical = result.path {
-                    do {
-                        let inspection = try await ProjectInspection.inspect(path: canonical, model: model)
-                        result.inspection = inspection
-                        result.problem = inspection.problem
-                    } catch DesktopError.unsupported {
-                        result.problem = "Update the AgentPane service before adding this project. It needs to check your Git folder first."
-                    } catch {
-                        result.problem = error.localizedDescription
+                    .task(id: [input, String(inspectionAttempt), model.identity?.incarnation ?? ""]) {
+                        folder = nil
+                        guard !input.isEmpty else { return }
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        guard !Task.isCancelled else { return }
+                        var result = await Task.detached { ProjectFolder.check(input) }.value
+                        guard !Task.isCancelled, path == input, request == model.addProjectRequest else { return }
+                        if let canonical = result.path {
+                            do {
+                                let inspection = try await ProjectInspection.inspect(path: canonical, model: model)
+                                result.inspection = inspection
+                                result.problem = inspection.problem
+                            } catch DesktopError.unsupported {
+                                result.problem = "Update the AgentPane service before adding this project. It needs to check your Git folder first."
+                            } catch {
+                                result.problem = error.localizedDescription
+                            }
+                        }
+                        guard !Task.isCancelled, path == input, request == model.addProjectRequest else { return }
+                        folder = result
+                        if let canonical = result.path, name.trimmed.isEmpty || name == automaticName {
+                            automaticName = (canonical as NSString).lastPathComponent
+                            name = automaticName
+                        }
                     }
-                }
-                guard !Task.isCancelled, path == input, request == model.addProjectRequest else { return }
-                folder = result
-                if let canonical = result.path, name.trimmed.isEmpty || name == automaticName {
-                    automaticName = (canonical as NSString).lastPathComponent
-                    name = automaticName
-                }
-            }
-            if let canonical = checked?.path {
-                Text(verbatim: canonical).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-            } else if checked == nil && !input.isEmpty {
-                Text("Checking folder…")
-            }
-            if let duplicate {
-                Text("Already added as \(duplicate["display_name"].text). Choose another folder or open this project.")
-                if duplicate["repository_path"].text != checked?.path {
-                    Text("These folders share one Git repository.").foregroundColor(.secondary)
-                    Text(verbatim: duplicate["repository_path"].text).textSelection(.enabled)
-                }
-            } else {
-                if let problem = checked?.problem {
-                    Text(verbatim: problem).foregroundColor(.orange)
-                    Button("Check folder again") { inspectionAttempt += 1 }
-                } else if let inspection = checked?.inspection {
-                    Text(verbatim: inspection.summary).font(.headline)
-                    Text("Separate copies start from committed files. Local edits stay in this folder.")
-                }
-                TextField("Project name", text: $name)
-                Text("You’ll decide when queued tasks start. Adding a project won’t start an agent or edit files.")
-                if checked?.path != nil && name.trimmed.isEmpty { Text("Enter a project name.") }
-            }
-            if let issue = context.mutationIssue { Text(issue).foregroundColor(.secondary) }
+                    if let canonical = checked?.path {
+                        Text(verbatim: canonical).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    } else if checked == nil && !input.isEmpty {
+                        Text("Checking folder…")
+                    }
+                    if let duplicate {
+                        Text("Already added as \(duplicate["display_name"].text). Choose another folder or open this project.")
+                        if duplicate["repository_path"].text != checked?.path {
+                            Text("These folders share one Git repository.").foregroundColor(.secondary)
+                            Text(verbatim: duplicate["repository_path"].text).textSelection(.enabled)
+                        }
+                    } else {
+                        if let problem = checked?.problem {
+                            Text(verbatim: problem).foregroundColor(studio.colors.warning)
+                            Button("Check folder again") { inspectionAttempt += 1 }
+                        } else if let inspection = checked?.inspection {
+                            Label(inspection.summary, systemImage: "checkmark.circle").font(.headline)
+                            Text("Copies use committed files. Local edits stay in this folder.")
+                        }
+                        Text("Project name").font(.headline)
+                        TextField("Project name", text: $name)
+                        Text("You’ll decide when queued tasks start. Adding a project won’t start an agent or edit files.")
+                        if checked?.path != nil && name.trimmed.isEmpty { Text("Enter a project name.") }
+                    }
+                    if let issue = context.mutationIssue { Text(issue).foregroundColor(.secondary) }
+                }.padding(3)
+            }.frame(height: 320)
             Divider()
             HStack {
                 Button("Cancel") { cancel(request) }.keyboardShortcut(.cancelAction)
@@ -551,7 +558,7 @@ struct ProjectsView: View {
                     }.desktopAction(.primary).disabled(!reviewable || context.mutationIssue != nil)
                 }
             }
-        }.textFieldStyle(.roundedBorder)
+        }.textFieldStyle(.roundedBorder).studioCard()
     }
 
     // The shell owns the confirmation sheet. Present it only after the folder sheet closes.
@@ -565,7 +572,7 @@ struct ProjectsView: View {
         let label = name.trimmed
         context.send(["kind": "register_project", "display_name": .string(label), "path": .string(canonical),
                       "expected_commit": .string(inspection.commit), "expected_identity": .string(inspection.identity)],
-                     "Add project", "\(label)\n\(canonical)\n\(inspection.summary)\n\nRegister this commit. Separate copies start from committed files. Local edits stay in this folder. You’ll decide when queued tasks start. No agent starts or project files change.",
+                     "Add project", "\(label)\n\(canonical)\n\(inspection.summary)\n\nRegister this commit. Copies use committed files. Local edits stay in this folder. You’ll decide when queued tasks start. Adding this project won’t run an agent or edit files.",
                      validate: { reply in
             let result = reply["result"]
             return result["entity_kind"] == "project" && result["state"] == "created" && result["version"] == 1 &&
@@ -592,14 +599,19 @@ struct ProjectsView: View {
                     guard context.verifySelection() else { return }
                     model.openOverview(.projects, revision: context.state["revision"].text, project: row.id)
                 } label: {
-                    VStack(alignment: .leading) {
-                        Text(verbatim: row["display_name"].text).font(.headline)
-                        Text(verbatim: row["repository_path"].text)
-                        Text(row["queue_paused"].flag ? "Manual starts" : "Automatic starts")
-                            .foregroundColor(.secondary)
-                    }
+                    HStack(spacing: studio.gap) {
+                        Image(systemName: "folder").foregroundColor(studio.colors.accent)
+                            .frame(width: studio.row, height: studio.row)
+                            .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 10))
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(verbatim: row["display_name"].text).font(.headline)
+                            Text(verbatim: row["repository_path"].text).foregroundColor(studio.muted)
+                        }
+                        Spacer()
+                        StudioBadge(row["queue_paused"].flag ? "Manual queue" : "Automatic queue")
+                        Image(systemName: "chevron.right").foregroundColor(studio.muted)
+                    }.studioCard().contentShape(Rectangle())
                 }.buttonStyle(.plain)
-                Divider()
             }
         }
     }
@@ -607,6 +619,7 @@ struct ProjectsView: View {
 
 @MainActor
 private struct ProjectDetails: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     let context: ProjectContext
     @State private var panel = "Setup"
@@ -626,9 +639,10 @@ private struct ProjectDetails: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
-                Text(verbatim: project["display_name"].text).font(.title2.bold()).lineLimit(1)
+                Text(verbatim: project["display_name"].text).font(studio.title).lineLimit(2)
+                    .help(project["display_name"].text)
                 Spacer()
-                Button("Refresh") { model.refresh() }.disabled(model.busy || model.showingRefresh)
+                Button("Refresh") { model.refresh() }.desktopAction(.secondary).disabled(model.busy || model.showingRefresh)
                 if model.task["project_id"] == project["id"] {
                     Button("Return to task") {
                         model.openOverview(.inbox, revision: context.state["revision"].text, project: project.id, task: model.taskID)
@@ -642,31 +656,31 @@ private struct ProjectDetails: View {
                     }
                 }.labelsHidden().pickerStyle(.segmented)
             }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if let run = activeSetup {
-                        ProjectSetupProgress(model: model, run: run, setup: context.setup)
-                    } else {
+            if let run = activeSetup {
+                ProjectSetupProgress(model: model, run: run, setup: context.setup)
+            } else if panel == "Setup" {
+                ProjectSetupWizard(model: model, setup: context.setup, blocked: context.ambiguous || context.mutationIssue != nil)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: studio.gap) {
                         if context.ambiguous {
-                            Text("This project has conflicting setup information. Refresh or check Diagnostics.").foregroundColor(.red)
-                        } else if let issue = context.mutationIssue { Text(issue).foregroundColor(.secondary) }
+                            Text("Project settings disagree. Refresh or open Diagnostics.").foregroundColor(studio.colors.bad)
+                        } else if let issue = context.mutationIssue { Text(issue).foregroundColor(studio.muted) }
                         switch panel {
                         case "Tests":
-                            ProjectChecks(context: context)
+                            ProjectChecks(context: context).studioCard()
                             SingleAgentProjectTests(execution: context.execution)
                         case "Workspaces": ProjectWorktrees(context: context)
                         case "History": ProjectVerificationHistory(model: model)
                         case "Repository":
                             RepositorySettings(context: context)
-                            Button("Diagnostics") { model.navigate(.diagnostics) }
-                        default:
-                            PreparationRecovery(context: context)
-                            ProjectSetupWizard(model: model, setup: context.setup, blocked: context.ambiguous || context.mutationIssue != nil)
+                            Button("Diagnostics") { model.navigate(.diagnostics) }.desktopAction(.secondary)
+                        default: EmptyView()
                         }
-                    }
-                }.frame(maxWidth: 780, alignment: .leading).padding(.vertical, 8)
-                    .frame(maxWidth: .infinity, alignment: .center)
-            }.id(activeSetup == nil ? panel : "Checking")
+                    }.frame(maxWidth: 860, alignment: .leading).padding(.vertical, 8)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                }.id(panel)
+            }
         }
         .onAppear { requestedPanel(); model.currentProjectPanel = panel }
         .onChange(of: panel) { model.currentProjectPanel = $0 }
@@ -677,6 +691,7 @@ private struct ProjectDetails: View {
 
 @MainActor
 private struct RepositorySettings: View {
+    @Environment(\.studio) private var studio
     let context: ProjectContext
     @State private var original: J
     @State private var path: String
@@ -692,7 +707,7 @@ private struct RepositorySettings: View {
         let saved = project["base_revision"].text
         let guides = context.trip["configuration"]["config"]["guidance"].lines
         return VStack(alignment: .leading, spacing: 8) {
-            Text("Review project folder").font(.headline)
+            Label("Project folder", systemImage: "folder").font(.title3.bold())
             Text("Saved commit · \(saved.prefix(10))").textSelection(.enabled)
             HStack {
                 TextField("Project folder", text: $path)
@@ -732,19 +747,19 @@ private struct RepositorySettings: View {
                 }
             }
             if let issue = candidate?.problem {
-                Text(verbatim: issue).foregroundColor(.orange)
+                Text(verbatim: issue).foregroundColor(studio.colors.warning)
             } else if let inspected = candidate?.inspection, let canonical = candidate?.path {
                 Text("Current · \(inspected.summary)").textSelection(.enabled)
                 if inspected.identity != project["repository_identity"].text {
-                    Text("AgentPane can’t match this folder to the saved project. Restore its original location or add this folder as a separate project.").foregroundColor(.orange)
+                    Text("AgentPane can’t match this folder to the saved project. Restore its original location or add this folder as a separate project.").foregroundColor(studio.colors.warning)
                 } else if saved == inspected.commit && canonical == savedPath {
-                    Text("The folder and commit match.")
+                    StudioBadge("Folder and commit match", .success)
                 } else {
                     let detail = "Use \(canonical) at \(inspected.commit.prefix(10)) instead of \(savedPath) at \(saved.prefix(10))."
                     Text(canonical == savedPath ? "The commit changed." : "The project location changed.")
                     Text("Future runs, including existing drafts and queued tasks, will use this folder and commit. Previous results stay saved. Review instructions and folder permissions again.")
                     if active { Text("Wait for active runs to finish before relinking.") }
-                    Button("Validate and relink…") {
+                    Button("Review folder change…") {
                         guard path == input, context.verifySelection() else { return }
                         context.configure(["kind": "relink_project", "path": .string(canonical), "expected_head": .string(inspected.commit)],
                                           "Relink project", detail + "\n\nExisting drafts and queued tasks will use this version. Local edits may need review. No files will be changed.") { reply in
@@ -758,7 +773,7 @@ private struct RepositorySettings: View {
             } else {
                 Text("Checking the folder…").foregroundColor(.secondary)
             }
-            DisclosureGroup("Saved instructions and repository details") {
+            StudioDisclosure("Saved folder and instructions") {
                 Text(verbatim: "Saved folder · \(savedPath)\nCommit · \(saved)\nRepository · \(project["repository_identity"].text)\nInstructions · \(guides.isEmpty ? "No instruction files saved." : guides)")
                     .textSelection(.enabled)
             }
@@ -793,23 +808,24 @@ private struct RepositorySettings: View {
                     reminders = project["settings"]["role_report_reminders"].flag
                 }
             }
-            reviewFolder(changed: changed, active: active)
-            Divider()
+            reviewFolder(changed: changed, active: active).studioCard()
             if context.execution.singleAgentReady && context.execution.tripReady {
-                WorkflowDefault(context: context, execution: context.execution)
+                WorkflowDefault(context: context, execution: context.execution).studioCard()
             }
-            Toggle("Remind agents to submit reports", isOn: $reminders)
-            Text("Each agent can receive up to two reminders. These can use credits. The Final Verifier receives none.")
-            Button("Save report reminders") {
-                var settings = project["settings"]
-                settings["role_report_reminders"] = .bool(reminders)
-                context.configure(["kind": "update_project_settings", "settings": settings], "Save report reminders",
-                                  reminders ? "Allow up to two reminders per agent. Each can use credits." : "Stop future report reminders.") { _ in
-                    original["settings"]["role_report_reminders"] = .bool(reminders)
-                }
-            }.disabled(changed || !validSettings || reminders == project["settings"]["role_report_reminders"].flag || context.mutationIssue != nil)
-            Divider()
-            ProjectMemorySettings(context: context)
+            VStack(alignment: .leading, spacing: studio.gap) {
+                Label("Report reminders", systemImage: "bell").font(.title3.bold())
+                Toggle("Remind agents to submit reports", isOn: $reminders)
+                Text("Each agent can receive up to two reminders. These can make paid requests. The Final Verifier receives none.")
+                Button("Save report reminders") {
+                    var settings = project["settings"]
+                    settings["role_report_reminders"] = .bool(reminders)
+                    context.configure(["kind": "update_project_settings", "settings": settings], "Save report reminders",
+                                      reminders ? "Allow up to two reminders per agent. Each can make paid requests." : "Stop future report reminders.") { _ in
+                        original["settings"]["role_report_reminders"] = .bool(reminders)
+                    }
+                }.desktopAction(.secondary).disabled(changed || !validSettings || reminders == project["settings"]["role_report_reminders"].flag || context.mutationIssue != nil)
+            }.studioCard()
+            ProjectMemorySettings(context: context).studioCard()
         }
         .protectEdits(context.model, name: "repository settings", when:
             path != original["repository_path"].text || reminders != original["settings"]["role_report_reminders"].flag)
@@ -837,7 +853,7 @@ private struct ProjectMemorySettings: View {
         let key = [projectID, generation.uuidString, context.state["revision"].text,
                    String(model.readOnly), retry.uuidString]
         VStack(alignment: .leading, spacing: 8) {
-            Text("Project memory").font(.headline).accessibilityAddTraits(.isHeader)
+            Label("Project memory", systemImage: "book").font(.title3.bold()).accessibilityAddTraits(.isHeader)
             if model.readOnly {
                 Text("Reconnect and refresh this project to check Automatic memory.")
             } else {
@@ -960,6 +976,7 @@ private struct WorkflowDefault: View {
 
 @MainActor
 private struct ProjectWorktrees: View {
+    @Environment(\.studio) private var studio
     let context: ProjectContext
     @State private var filter = ""
 
@@ -968,6 +985,7 @@ private struct ProjectWorktrees: View {
             filter.isEmpty || $0["title"].text.localizedCaseInsensitiveContains(filter) || $0.id.localizedCaseInsensitiveContains(filter)
         }
         VStack(alignment: .leading, spacing: 12) {
+            Label("Task workspaces", systemImage: "folder").font(.title3.bold())
             Text("Only one task can use the original folder at a time. To run another task alongside it, choose Separate workspace and allow parallel work on that task.")
             TextField("Filter tasks by title or ID", text: $filter).desktopFind()
             if tasks.isEmpty {
@@ -976,17 +994,18 @@ private struct ProjectWorktrees: View {
             ForEach(tasks, id: \.id) { task in
                 let attempt = task["active_attempt"]
                 let mode = task["workflow"]["workspace_mode"].isNull ? task["workspace_mode"] : task["workflow"]["workspace_mode"]
-                Divider()
-                Text(verbatim: task["title"].text).font(.headline)
-                Text("\(task.id) · \(mode == "main_checkout" ? "Original folder" : "Separate workspace") · \(task["lifecycle"].text.words)")
-                if !attempt.id.isEmpty {
-                    Text("Attempt \(attempt.id) · \(attempt["status"].text.words)\nBase \(attempt["base_revision"].text)").textSelection(.enabled)
-                    reservations(task, attempt)
-                }
-                Button("Open task") {
-                    guard context.verifySelection() else { return }
-                    context.model.openOverview(.inbox, revision: context.state["revision"].text, project: context.project.id, task: task.id)
-                }.accessibilityLabel("Open \(task["title"].text) in Tasks")
+                VStack(alignment: .leading, spacing: studio.gap) {
+                    Text(verbatim: task["title"].text).font(.headline)
+                    Text("\(task.id) · \(mode == "main_checkout" ? "Original folder" : "Separate workspace") · \(task["lifecycle"].text.words)")
+                    if !attempt.id.isEmpty {
+                        Text("Attempt \(attempt.id) · \(attempt["status"].text.words)\nBase \(attempt["base_revision"].text)").textSelection(.enabled)
+                        reservations(task, attempt)
+                    }
+                    Button("Open task") {
+                        guard context.verifySelection() else { return }
+                        context.model.openOverview(.inbox, revision: context.state["revision"].text, project: context.project.id, task: task.id)
+                    }.desktopAction(.navigation).accessibilityLabel("Open \(task["title"].text) in Tasks")
+                }.studioCard()
             }
         }
     }
@@ -1008,8 +1027,8 @@ private struct ProjectWorktrees: View {
                 Text(verbatim: action["reason"].text)
                 Text("Workspace \(workspace.text) · \(record["detail"]["worktree_path"].text)").textSelection(.enabled)
                 HStack {
-                    Button("Inspect and retry reservation") { resolve(task, record, cancel: false) }
-                    Button("Verify and cancel reservation", role: .destructive) { resolve(task, record, cancel: true) }
+                    Button("Check and retry workspace setup") { resolve(task, record, cancel: false) }
+                    Button("Cancel task and workspace setup", role: .destructive) { resolve(task, record, cancel: true) }
                 }.disabled(context.mutationIssue != nil)
             } else {
                 Text("The reservation no longer matches an available action. Refresh to review its status.")
@@ -1029,7 +1048,7 @@ private struct ProjectWorktrees: View {
             "Check the reserved path and base. The service can recreate a missing worktree."
         context.send(["kind": kind, "task_id": task["id"], "attempt_id": record["attempt_id"],
                       "workspace_id": record["detail"]["workspace_id"], "expected_version": task["version"]],
-                     cancel ? "Verify and cancel reservation" : "Inspect and retry reservation",
+                     cancel ? "Cancel task and workspace setup" : "Check and retry workspace setup",
                      "\(task["title"].text) · \(task.id)\nAttempt \(record["attempt_id"].text)\nWorkspace \(record["detail"]["workspace_id"].text)\n\(record["detail"]["worktree_path"].text)\nBase \(record["detail"]["base_revision"].text)\n\(effect)",
                      success: { response in
             let result = response["result"]
@@ -1050,6 +1069,7 @@ private struct ProjectWorktrees: View {
 
 @MainActor
 private struct ProjectChecks: View {
+    @Environment(\.studio) private var studio
     let context: ProjectContext
     @State private var additions = ""
 
@@ -1070,10 +1090,10 @@ private struct ProjectChecks: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("TRIP checks").font(.headline)
-            Text("The Manager selects checks for each task. Saving a command won’t run it.")
+            Label("TRIP tests", systemImage: "checkmark.square").font(.title3.bold())
+            Text("The Manager selects tests for each task. Saving a command won’t run it.").foregroundColor(studio.muted)
             if current.isEmpty {
-                Text("No tests saved yet. Choose a test in Project setup before using TRIP.")
+                Text("Add your first test in Project setup before using TRIP.")
                 Button("Open setup") { context.model.openProjectSetup() }
             }
             ForEach(current, id: \.id) { check in
@@ -1110,8 +1130,8 @@ private struct ProjectChecks: View {
             Text("Enter one trusted command per line. Leave out passwords and tokens.")
             TextEditor(text: $additions).font(.body.monospaced()).frame(height: 74)
                 .border(Color.secondary.opacity(0.4)).accessibilityLabel("New test commands")
-            if !commands.isEmpty, let issue { Text(issue).foregroundColor(.orange) }
-            Button("Review additions…") {
+            if !commands.isEmpty, let issue { Text(issue).foregroundColor(studio.colors.warning) }
+            Button("Review new tests…") {
                 guard issue == nil, !commands.isEmpty else { return }
                 var proposal = saved
                 proposal["verification"]["focused"] = .array(saved["verification"]["focused"].items + commands.map(J.string))
@@ -1127,7 +1147,7 @@ private struct ProjectChecks: View {
                         result["entity_id"] != context.setupID && source == context.setupID &&
                         result["detail"]["proposal_hash"].isDigest
                 }, success: { _ in additions = "" })
-            }.disabled(commands.isEmpty || issue != nil || context.mutationIssue != nil)
+            }.desktopAction(.primary).disabled(commands.isEmpty || issue != nil || context.mutationIssue != nil)
         }
     }
 
@@ -1151,11 +1171,11 @@ private struct ProjectChecks: View {
     @ViewBuilder private func checkUpdate(_ additions: [J]) -> some View {
         let commands = additions.map(\.text).joined(separator: "\n")
         Divider()
-        Text("Pending additions").font(.headline)
+        Text("Tests waiting for approval").font(.headline)
         Text(verbatim: commands).font(.body.monospaced()).textSelection(.enabled)
         if setup["state"] == "draft", setup.canCheckTeam {
             Text("Check whether AgentPane can reuse the team’s access. No agent will start.")
-            Button("Check access…") {
+            Button("Check saved access…") {
                 context.setupAction(["action": "authorize_setup_probes", "setup_operation_id": context.setupID,
                                      "proposal_hash": setup["proposal_hash"]],
                                     "Check team access",
@@ -1166,10 +1186,10 @@ private struct ProjectChecks: View {
                     (setup["state"] == "preflight_complete" && setup["probe_attempt_id"].isNull),
                   setupRoles.allSatisfy({ !setup.receipt($0).isNull }),
                   setup["sessions"].items.allSatisfy({ $0["status"].oneOf("exited", "launch_failed") }) {
-            Button("Use these checks…") {
+            Button("Use these tests…") {
                 context.setupAction(["action": "adopt_installation", "project_id": project["id"],
                                      "expected_project_version": project["version"], "configuration": setup["proposal"]],
-                                    "Use these checks",
+                                    "Use these tests",
                                     "Add these commands to this project. New TRIP tasks will wait until work access is verified again. No command will run.\n\n" + commands,
                                     validate: { response in
                     let result = response["result"]
@@ -1185,8 +1205,14 @@ private struct ProjectChecks: View {
 }
 
 @MainActor
-private struct PreparationRecovery: View {
-    let context: ProjectContext
+struct PreparationRecovery: View {
+    @Environment(\.studio) private var studio
+    private let context: ProjectContext
+
+    init(model: DesktopModel) {
+        context = ProjectContext(model)
+    }
+
     private var setup: J { context.setup }
     private var manager: J { setup["manager_control"] }
     private var action: J { manager["next_action"]["action"] }
@@ -1200,15 +1226,20 @@ private struct PreparationRecovery: View {
 
     @ViewBuilder var body: some View {
         if context.ambiguous {
-            Text("The project changed. Refresh and reopen Project setup before continuing.").foregroundColor(.orange)
-        } else if !setup.isNull {
+            Text("The project changed. Refresh and reopen Project setup before continuing.").foregroundColor(studio.colors.warning)
+        } else {
+            if let issue = context.mutationIssue {
+                Label(issue, systemImage: "exclamationmark.triangle")
+            }
+        }
+        if !context.ambiguous && !setup.isNull {
             ForEach(setup["recoveries"].items.indices, id: \.self) { index in
                 let record = setup["recoveries"].items[index]
                 CheckRecovery(context: context, setup: setup, record: record).id(record["record_id"].text)
             }
             if setup["recoveries"].items.isEmpty {
                 if setup["state"].oneOf("applying", "recovery_required") {
-                    InterruptedFileUpdate(context: context)
+                    InterruptedFileUpdate(context: context).studioCard()
                 } else if discovery && canCancel {
                     Text("The test folder is ready. Continue setup or cancel the unused folder.")
                     Button("Cancel unused preparation…", role: .destructive, action: cancel)
@@ -1229,7 +1260,7 @@ private struct PreparationRecovery: View {
                             !setup["error"].text.isEmpty || !manager["hold"].isNull {
                     Text("Setup paused. Check the project folder and continue setup.")
                     if !setup["error"].text.isEmpty {
-                        DisclosureGroup("Technical details") { Text(verbatim: setup["error"].text).textSelection(.enabled) }
+                        StudioDisclosure("Technical details") { Text(verbatim: setup["error"].text).textSelection(.enabled) }
                     }
                 }
             }
@@ -1248,6 +1279,7 @@ private struct PreparationRecovery: View {
 
 @MainActor
 private struct CheckRecovery: View {
+    @Environment(\.studio) private var studio
     let context: ProjectContext
     let setup: J
     let record: J
@@ -1273,10 +1305,11 @@ private struct CheckRecovery: View {
     }
 
     var body: some View {
-        GroupBox("Interrupted check · \(record["role"].text.roleTitle)") {
+        VStack(alignment: .leading, spacing: studio.gap) {
+            Label("Interrupted check · \(record["role"].text.roleTitle)", systemImage: "pause.circle").font(.headline)
             VStack(alignment: .leading, spacing: 8) {
                 Text("Session · \(record["session_status"].text.words)")
-                DisclosureGroup("Details") {
+                StudioDisclosure("Details") {
                     Text("Attempt \(record["attempt_id"].text) · Session \(record["session_id"].text)").textSelection(.enabled)
                 }
                 if matches {
@@ -1287,14 +1320,14 @@ private struct CheckRecovery: View {
                     if evidence.trimmed.isEmpty { Text("Enter what happened before continuing.") }
                     if evidence.utf8.count > 65536 { Text("Shorten this note to 65,536 bytes or fewer.") }
                     HStack {
-                        Button("Check recovery and continue") { resolve(cancel: false) }
-                        Button("Verify and cancel", role: .destructive) { resolve(cancel: true) }
+                        Button("Check whether the agent stopped") { resolve(cancel: false) }
+                        Button("Check and cancel test", role: .destructive) { resolve(cancel: true) }
                     }.disabled(evidence.trimmed.isEmpty || evidence.utf8.count > 65536 || context.mutationIssue != nil)
                 } else {
                     Text("The exact recovery source is missing. Refresh and review Diagnostics.")
                 }
-            }.padding(6)
-        }
+            }
+        }.studioCard()
         .protectEdits(context.model, name: "recovery note", when: !evidence.isEmpty)
     }
 
@@ -1305,7 +1338,7 @@ private struct CheckRecovery: View {
         context.send(["kind": "resolve_recovery", "task_id": record["task_id"], "attempt_id": record["attempt_id"],
                       "recovery_id": record["record_id"], "session_id": record["session_id"], "expected_version": record["task_version"],
                       "decision": cancel ? "cancel" : "confirm_quiescent", "evidence": .string(evidence)],
-                     cancel ? "Verify and cancel" : "Check recovery and continue",
+                     cancel ? "Check and cancel test" : "Check whether the agent stopped",
                      "\(effect)\nSetup \(setup["setup_operation_id"].text)\nTask \(record["task_id"].text) · Attempt \(record["attempt_id"].text)\nSession \(record["session_id"].text)\nRecord \(record["record_id"].text)\n\n\(evidence)",
                      success: { reply in
             let result = reply["result"]
@@ -1353,7 +1386,8 @@ private struct InstallationFile: View {
 
     var body: some View {
         let path = file["relative_path"].text
-        DisclosureGroup(isExpanded: $expanded) {
+        let title = path + (file["preimage_content"].isNull ? " · New file" : " · Replace existing file")
+        StudioDisclosure(title, isExpanded: $expanded) {
             if expanded {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Before · \(file["preimage_sha256"].isNull ? "File absent" : file["preimage_sha256"].text)").font(.headline)
@@ -1362,8 +1396,6 @@ private struct InstallationFile: View {
                     contents(file["content"].text, path: path)
                 }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
             }
-        } label: {
-            Text(verbatim: path + (file["preimage_content"].isNull ? " · New file" : " · Replace existing file"))
         }
     }
 
@@ -1402,6 +1434,7 @@ private struct InstallationFile: View {
 
 @MainActor
 private struct InterruptedFileUpdate: View {
+    @Environment(\.studio) private var studio
     let context: ProjectContext
     private var setup: J { context.setup }
     private var hash: J { setup["proposal_hash"] }
@@ -1411,7 +1444,7 @@ private struct InterruptedFileUpdate: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Text("An earlier project file update was interrupted. Check the proposed changes before allowing any remaining writes.").foregroundColor(.orange)
+            Label("A project file update stopped early. Review the remaining changes before continuing.", systemImage: "exclamationmark.triangle").foregroundColor(studio.colors.warning)
             ForEach(setup["final_files"].items.indices, id: \.self) { index in
                 InstallationFile(file: setup["final_files"].items[index])
             }
@@ -1437,7 +1470,7 @@ private struct InterruptedFileUpdate: View {
                                     "Resume previously approved file changes", "Recovery can overwrite project files. Check existing files and continue only the remaining approved writes. Files that changed since approval block recovery.\n\(paths)\n\n\(identity)")
             }.disabled(!recovery["enabled"].flag || setup["state"] != "recovery_required")
         } else {
-            Text("Wait for installation reconciliation. Refresh and check Diagnostics.")
+            Text("AgentPane is checking which files changed. Refresh and check Diagnostics.")
         }
     }
 }
@@ -1454,7 +1487,7 @@ func teamCheckIssue(_ commands: [String]) -> String? {
         if command.trimmed.isEmpty || command.contains(where: \.isNewline) || command.utf8.contains(0) {
             return "Enter one command per line."
         }
-        if command.utf8.count > 8192 { return "Keep each command under 8 KB." }
+        if command.utf8.count > 8192 { return "Each command can use up to 8 KB." }
     }
     return nil
 }

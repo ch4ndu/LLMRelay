@@ -43,6 +43,7 @@ extension DecisionContext {
 
 @MainActor
 struct ReportLinks: View {
+    @Environment(\.studio) private var studio
     let model: DesktopModel
     let source: ReportSource?
     let text: String
@@ -57,8 +58,8 @@ struct ReportLinks: View {
                         .id([source.scope.projectID, source.scope.taskID, source.attemptID, source.kind.rawValue, source.id, target])
                 }
             } else {
-                Text("This message has no verified report link. Check Reports in the task or History for a saved copy.")
-                    .font(.callout).foregroundColor(.secondary)
+                Text("We couldn’t verify a report link here. Look for a saved copy in Reports or History.")
+                    .font(.callout).foregroundColor(studio.muted)
             }
         }
     }
@@ -78,6 +79,7 @@ private enum DocumentRequest {
 
 @MainActor
 private struct DocumentButton: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     let request: DocumentRequest
     let title: String
@@ -97,7 +99,7 @@ private struct DocumentButton: View {
                 ProgressView("Opening report…").controlSize(.small)
                     .task { await open() }
             }
-            if !failure.isEmpty { Text(verbatim: failure).font(.callout).foregroundColor(.orange) }
+            if !failure.isEmpty { Text(verbatim: failure).font(.callout).foregroundColor(studio.colors.warning) }
         }
         .onDisappear { loading = false }
         .sheet(item: $report) { ReportReader(model: model, report: $0) }
@@ -121,22 +123,38 @@ private struct DocumentButton: View {
 
 private func reportFailure(_ error: Error) -> String {
     if error is DesktopError || error is ReportUnavailable { return error.localizedDescription }
-    return "AgentPane could not read the report. Refresh and try again."
+    return "Couldn’t read this report. Refresh the task, then reopen the report."
 }
 
 @MainActor
 struct TaskDocuments: View {
+    @Environment(\.studio) private var studio
     let context: DecisionContext
     @Binding var openedReport: TaskReport?
 
     var body: some View {
         let reports = TaskReport.current(context)
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Workflow reports").font(.headline)
-            if reports.isEmpty { Text("No verified reports for this revision yet.").foregroundColor(.secondary) }
+        VStack(alignment: .leading, spacing: studio.gap) {
+            Text("Reports").font(.title2.bold())
+            if reports.isEmpty {
+                Text("No reports verified for this version yet. Check History for earlier reports.")
+                    .foregroundColor(studio.muted)
+            }
             ForEach(reports) { report in
-                Button(report.title) { openedReport = report }.desktopAction(.navigation)
-                Text(verbatim: details(report)).font(.callout).foregroundColor(.secondary)
+                Divider()
+                Button { openedReport = report } label: {
+                    HStack(spacing: studio.gap) {
+                        Image(systemName: "doc.text").foregroundColor(studio.colors.accent)
+                            .frame(width: studio.row, height: studio.row)
+                            .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 9))
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(verbatim: report.title).font(.headline)
+                            Text(verbatim: details(report)).font(.callout).foregroundColor(studio.muted)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right").foregroundColor(studio.muted)
+                    }.multilineTextAlignment(.leading).contentShape(Rectangle())
+                }.buttonStyle(.plain)
                 ReportLinks(model: context.model, source: report.sourceKey, text: report.text)
             }
         }.taskPanel()
@@ -157,12 +175,13 @@ struct TaskDocuments: View {
                 (created.timestampDate == nil ? " · Time unavailable" : " · Requested " + created.localTime)
         case .report: author = "Agent"
         }
-        return author + " · " + report.status + " · Revision " + String(report.revision.prefix(12))
+        return author + " · " + report.status
     }
 }
 
 @MainActor
 struct SavedDocuments: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     let scope: ReportScope?
     var source: ReportSource? = nil
@@ -172,8 +191,8 @@ struct SavedDocuments: View {
     @State private var reload = 0
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(source == nil ? "Generated documents" : "Saved copies from this report").font(.headline)
+        VStack(alignment: .leading, spacing: studio.gap) {
+            Text(source == nil ? "Saved documents" : "Saved copies from this report").font(.headline)
             if let scope {
                 let attempt = model.state.row("tasks", scope.taskID)["active_attempt"]
                 let requestKey = [
@@ -183,8 +202,8 @@ struct SavedDocuments: View {
                 ]
                 VStack(alignment: .leading, spacing: 8) {
                     if !failure.isEmpty {
-                        Text(verbatim: failure).foregroundColor(.orange)
-                        Button("Reload documents") { change([]) }
+                        Text(verbatim: failure).foregroundColor(studio.colors.warning)
+                        Button("Reload documents") { change([]) }.desktopAction(.secondary)
                     } else if let page {
                         documents(page, attempt: attempt.id)
                     } else {
@@ -193,7 +212,7 @@ struct SavedDocuments: View {
                 }
                 .task(id: requestKey) { await read(scope) }
             } else {
-                Text("Refresh and select the task to see saved documents.")
+                Text("Refresh, then select the task again to see its documents.")
             }
         }
     }
@@ -201,33 +220,32 @@ struct SavedDocuments: View {
     @ViewBuilder private func documents(_ page: ReportPage, attempt: String) -> some View {
         let entries = page.documents
         if source != nil && entries.contains(where: { $0.superseded }) {
-            Text("Superseded by a later turn").font(.callout.bold())
+            StudioBadge("A newer version exists", .pending)
         }
         if entries.isEmpty {
             let empty = source == nil ? "No documents saved for this task." : "No documents saved with this report."
-            Text(cursors.isEmpty ? empty : "No more saved documents.").foregroundColor(.secondary)
+            Text(cursors.isEmpty ? empty : "No more saved documents.").foregroundColor(studio.muted)
         }
         ForEach(entries) { entry in
             Divider()
             DocumentButton(model: model, request: .saved(entry), title: entry.name)
-            Text(verbatim: entry.path).textSelection(.enabled)
             Text(verbatim: desktopWords(entry.role).capitalized + " · " + WorkspaceTicket.providerName(entry.provider)
-                + " · " + J.string(entry.createdAt).localTime).foregroundColor(.secondary)
-            Text(verbatim: (entry.superseded ? "Superseded · " : "") +
+                + " · " + J.string(entry.createdAt).localTime).foregroundColor(studio.muted)
+            Text(verbatim: (entry.superseded ? "Older version · " : "") +
                 (entry.attemptID == attempt ? "Latest run" : "Earlier run") +
-                (entry.revision.isEmpty ? " · Unpublished" : " · Revision " + String(entry.revision.prefix(12))))
-            DisclosureGroup("Document details") {
-                Text(verbatim: "Run \(entry.attemptID)\nReport \(entry.resultID)\nRevision \(entry.revision)\nSHA-256 \(entry.sha256)")
-                    .textSelection(.enabled)
+                (entry.revision.isEmpty ? " · No published version" : ""))
+            StudioDisclosure("Document details") {
+                Text(verbatim: "\(entry.path)\nRun \(entry.attemptID)\nReport \(entry.resultID)\nVersion \(entry.revision)\nSHA-256 \(entry.sha256)")
+                    .font(.callout.monospaced()).textSelection(.enabled)
             }
         }
         if !cursors.isEmpty || page.nextCursor != nil {
             HStack {
-                Button("Previous page") { change(Array(cursors.dropLast())) }.disabled(cursors.isEmpty)
+                Button("Previous page") { change(Array(cursors.dropLast())) }.desktopAction(.secondary).disabled(cursors.isEmpty)
                 Text("Page \(cursors.count + 1)")
                 Button("Next page") {
                     if let next = page.nextCursor { change(cursors + [next]) }
-                }.disabled(page.nextCursor == nil)
+                }.desktopAction(.secondary).disabled(page.nextCursor == nil)
             }
         }
     }

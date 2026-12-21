@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum QueueReadiness: String, CaseIterable {
-    case eligible = "Ready for final checks"
+    case eligible = "Ready for start checks"
     case manual = "Waiting for you to start"
     case waiting = "On hold"
     case unknown = "Status unknown"
@@ -54,7 +54,7 @@ struct QueuePreview {
             var readiness = restoreHeld ? QueueReadiness.waiting : queue.queueReadiness
             let reason: String
             if restoreHeld {
-                reason = "Database restore on hold. Review recovery in Diagnostics."
+                reason = "A restore is paused. Open Diagnostics to review recovery."
             } else if readiness == .manual && check {
                 reason = "This agent check can run with approval. Review it in Project setup."
             } else if readiness == .manual, let dependency = task["dependencies"].items
@@ -64,7 +64,7 @@ struct QueuePreview {
                 reason = "Manual starts · Waiting for “\(dependency["title"].text)” to finish."
             } else if readiness == .manual {
                 reason = task["workspace_mode"] == "main_checkout"
-                    ? "Original folder tasks need Automatic starts. Final checks are pending."
+                    ? "To use the original folder, switch to Automatic. AgentPane checks the task before it starts."
                     : "Choose Prepare this task only in Task settings or switch the queue to Automatic."
             } else if readiness == .unknown {
                 reason = "Refresh the board to check this task."
@@ -81,7 +81,7 @@ struct QueuePreview {
 
     var counts: String {
         let groups = Dictionary(grouping: rows, by: \.readiness)
-        var text = "\(rows.count) queued · \(groups[.eligible]?.count ?? 0) ready for final checks"
+        var text = "\(rows.count) queued · \(groups[.eligible]?.count ?? 0) ready for start checks"
         if let manual = groups[.manual] { text += " · \(manual.count) waiting for you" }
         if let waiting = groups[.waiting] { text += " · \(waiting.count) on hold" }
         if let unknown = groups[.unknown] { text += " · \(unknown.count) unknown" }
@@ -90,7 +90,7 @@ struct QueuePreview {
 
     var summary: String {
         var lines = [counts, QueueLimits.status(limits), QueueLimits.counts(limits)]
-        if !warnings.isEmpty { lines.append("Review \(warnings.count) provider alerts in Queue preview.") }
+        if !warnings.isEmpty { lines.append("Review \(warnings.count) provider alerts in Task queue.") }
         let exceptions = rows.filter { !$0.prepareOnly }.compactMap { row in
             row.exception.map { "• \(row.task["title"].text) · \($0)" }
         }
@@ -109,7 +109,9 @@ struct QueuePreviewButton: View {
     @State private var afterDismiss: (() -> Void)?
 
     var body: some View {
-        Button("Queue preview") { showing = true }
+        Button { showing = true } label: {
+            Label("Queue", systemImage: "list.number")
+        }.desktopAction(.secondary)
             .help("Review all queued tasks, provider usage and run limits")
             .sheet(isPresented: $showing, onDismiss: {
                 let action = afterDismiss
@@ -126,6 +128,7 @@ struct QueuePreviewButton: View {
 
 @MainActor
 private struct QueueSheet: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     let projectID: String
     let close: ((() -> Void)?) -> Void
@@ -136,22 +139,22 @@ private struct QueueSheet: View {
         let revision = model.state["revision"].text
         let preview = QueuePreview(model: model, project: project)
         let limits = QueueLimits(preview.limits)
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(editingVersion == nil ? "Queue preview" : "Run limits").font(.title2.bold())
-                    Text(verbatim: project["display_name"].text).foregroundColor(.secondary).lineLimit(1)
+                    Text(editingVersion == nil ? "Task queue" : "Run limits").font(studio.title)
+                    Text(verbatim: project["display_name"].text).foregroundColor(studio.muted).lineLimit(1)
                 }
                 Spacer()
                 if editingVersion == nil {
-                    Button("Run limits…") { editingVersion = project["version"] }
+                    Button("Run limits…") { editingVersion = project["version"] }.desktopAction(.secondary)
                         .disabled(limits == nil || model.readOnly || model.busy || model.pending != nil)
                 }
             }
             Divider()
             if project.isNull || projectID != model.workspaceProjectID || projectID != model.projectID ||
                 (editingVersion != nil && editingVersion != project["version"]) {
-                Text("This project changed. Close the preview and review the board again.")
+                Text("This project changed. Return to the board for the latest queue.")
                 done
             } else if let limits, editingVersion != nil {
                 QueueLimitEditor(project: project, original: limits, canSave: !model.readOnly && !model.busy && model.pending == nil,
@@ -178,42 +181,51 @@ private struct QueueSheet: View {
                     }
                 }
             } else {
-                Text(preview.counts).fontWeight(.semibold)
+                Text(preview.counts).font(.headline).monospacedDigit()
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
-                        if model.readOnly { Text("Saved status only. Reconnect and refresh before making changes.").foregroundColor(.orange) }
-                        Text((project["queue_paused"].flag ? "Manual" : "Automatic") + " · " + QueueLimits.status(preview.limits))
-                        if limits?.enabled == true {
-                            Text(QueueLimits.counts(preview.limits))
-                            Text("Tasks compete for the remaining starts and available slots. Final checks can change who starts next.")
-                        } else if limits == nil {
-                            Text("Refresh or check for a service update to manage run limits.").foregroundColor(.orange)
+                    LazyVStack(alignment: .leading, spacing: studio.gap) {
+                        if model.readOnly {
+                            Label("Showing saved information. Reconnect and refresh to make changes.", systemImage: "wifi.slash")
+                                .foregroundColor(studio.colors.warning)
                         }
-                        Text("Approved agent checks and tasks with Full access can use credits even in Manual mode. Preparing a task alone won’t start it.")
-                            .font(.callout).foregroundColor(.secondary)
-                        usage(preview)
+                        VStack(alignment: .leading, spacing: 8) {
+                            let manual = project["queue_paused"].flag
+                            Text(manual ? "Manual · You choose when to start" : "Automatic · Ready tasks can start on their own")
+                                .font(.headline)
+                            Text("Tasks in the original folder run one at a time. The order can change as checks pass and slots open up.")
+                            Text(QueueLimits.status(preview.limits)).fontWeight(.semibold)
+                            if limits?.enabled == true {
+                                Text(QueueLimits.counts(preview.limits)).monospacedDigit()
+                            } else if limits == nil {
+                                Text("Refresh or check for a service update to manage run limits.").foregroundColor(studio.colors.warning)
+                            }
+                            Text("Approved agent checks and tasks with Full access can use credits even in Manual mode. Preparing a task alone won’t start it.")
+                                .font(.callout).foregroundColor(studio.muted)
+                        }.studioCard()
+                        if !preview.warnings.isEmpty { usage(preview) }
                         if preview.rows.isEmpty { Text("No tasks are queued. Drafts stay on the board.").font(.headline) }
                         ForEach(QueueReadiness.allCases, id: \.self) { status in
                             let rows = preview.rows.filter { $0.readiness == status }
                             if !rows.isEmpty {
                                 Divider()
                                 Text(status.rawValue + " (\(rows.count))").font(.headline).accessibilityAddTraits(.isHeader)
-                                ForEach(rows) { row in entry(row, revision: revision) }
+                                ForEach(rows) { row in entry(row, revision: revision).studioCard() }
                             }
                         }
-                    }.frame(maxWidth: .infinity, alignment: .leading)
+                        if preview.warnings.isEmpty { usage(preview) }
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(2)
                 }
                 Divider()
                 done
             }
-        }.padding(20).frame(width: 630, height: 530, alignment: .topLeading)
+        }.padding(studio.inset).frame(width: 630, height: 530, alignment: .topLeading)
     }
 
     private var done: some View {
         HStack {
-            Button("Refresh") { model.refresh() }.disabled(model.refreshing || model.busy)
+            Button("Refresh") { model.refresh() }.disabled(model.refreshing || model.busy).desktopAction(.secondary)
             Spacer()
-            Button("Done") { close(nil) }.keyboardShortcut(.cancelAction)
+            Button("Done") { close(nil) }.keyboardShortcut(.cancelAction).desktopAction(.primary)
         }
     }
 
@@ -223,8 +235,8 @@ private struct QueueSheet: View {
         let badges = [entry.exception, ticket?.teamLabel, ticket?.location].compactMap { $0 }
         return HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: number + entry.task["title"].text).fontWeight(.medium)
-                Text(verbatim: badges.joined(separator: " · ")).font(.caption).foregroundColor(.secondary)
+                Text(verbatim: number + entry.task["title"].text).font(.headline)
+                Text(verbatim: badges.joined(separator: " · ")).font(.callout).foregroundColor(studio.muted)
                 Text(verbatim: entry.reason).font(.callout)
                 if entry.prepareOnly { Text("After preparation, choose Continue in Decisions to start.").font(.callout) }
             }
@@ -232,9 +244,10 @@ private struct QueueSheet: View {
             if entry.agentCheck {
                 Button("View check") {
                     close { model.openOverview(.decisions, revision: revision, project: projectID, task: entry.id) }
-                }
+                }.desktopAction(.navigation)
             } else if let ticket {
                 Button("Open task") { close { model.openBoardTicket(ticket, revision: revision) } }
+                    .desktopAction(.navigation)
             }
         }
     }
@@ -247,11 +260,11 @@ private struct QueueSheet: View {
                 Spacer()
                 Button("View usage") { close { model.openProviders(.usage) } }.desktopAction(.navigation)
             }
-            Text("Codex and Claude quota unknown. Run limits do not cap spending.")
+            Text("Codex and Claude usage is unavailable. Run limits don’t cap spending.")
             ForEach(model.providerInspections.lastGeminiQuota, id: \.self) { line in Text(verbatim: line) }
             if let used = capacity["occupied_global"].number, let total = capacity["global_processes"].number {
                 Text("\(used) of \(total) service process slots in use across all projects.")
-                DisclosureGroup("Service capacity by provider") {
+                StudioDisclosure("Service capacity by provider") {
                     ProviderCapacityRows(capacity: capacity)
                 }
             } else { Text("Service capacity unknown.") }
@@ -262,6 +275,6 @@ private struct QueueSheet: View {
                     Button("Review") { close { model.openAttention(warning["target"], id: warning.id) } }
                 }
             }
-        }.font(.callout).padding(12).background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 9))
+        }.font(.callout).studioCard()
     }
 }

@@ -39,13 +39,13 @@ struct RunProgress: Codable, Equatable, Sendable {
         savedAt = Date()
         let progress = task["progress"]
         var lines = ["Goal · " + Self.excerpt(task["title"].text, 320),
-                     "Phase · " + desktopWords(attempt["phase"].text)]
+                     "Current step · " + desktopWords(attempt["phase"].text)]
         if !task["description"].text.isEmpty {
             lines.append(Self.excerpt(task["description"].text, 1200))
         }
         if !progress["last_meaningful_event"].text.isEmpty {
             lines.append("Last step · " + Self.excerpt(progress["last_meaningful_event"].text, 280)
-                         + " · " + progress["last_meaningful_at"].text)
+                         + " · " + progress["last_meaningful_at"].localTime)
         }
         if !progress["waiting_reason"].text.isEmpty {
             lines.append("Status · " + Self.excerpt(progress["waiting_reason"].text, 480))
@@ -60,7 +60,7 @@ struct RunProgress: Codable, Equatable, Sendable {
         if task["workflow"]["family"] == "single_agent" {
             let checks = task["workflow"]["run"]["checks"].items
             let pending = checks.filter { !$0["latest_run_passed"].flag }.count
-            lines.append(checks.isEmpty ? "Checks · No results listed" : "Checks · \(pending) of \(checks.count) without a recorded pass")
+            lines.append(checks.isEmpty ? "Checks · No results listed" : "Checks · \(pending) of \(checks.count) still need a pass")
         } else {
             let checks = state["trip_task_verification"].items.filter {
                 $0["attempt_id"] == attempt["id"] && ($0["required"].flag || $0["required"] == 1)
@@ -69,8 +69,8 @@ struct RunProgress: Codable, Equatable, Sendable {
                 let check = state.row("trip_checks", row["check_id"].text)
                 return check["check_key"].text.isEmpty ? "Unnamed check" : check["check_key"].text
             }
-            lines.append(names.isEmpty ? "Checks · No required checks listed. Confirm verification in Decisions."
-                         : "Required checks to verify on the result · " + Self.excerpt(names.joined(separator: ", "), 640))
+            lines.append(names.isEmpty ? "Checks · No required checks listed. Review the result in Decisions."
+                         : "Required checks · " + Self.excerpt(names.joined(separator: ", "), 640))
         }
         let next = progress["next_operation"].text
         lines.append("Next step · " + (next.isEmpty ? "Review the current task and outstanding checks in Decisions." : Self.excerpt(next, 320)))

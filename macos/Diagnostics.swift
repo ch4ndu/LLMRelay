@@ -56,17 +56,40 @@ private extension DesktopModel {
     func changedSelection() { showError(DesktopError.stale.localizedDescription) }
 }
 
+private struct DiagnosticCard<Content: View>: View {
+    @Environment(\.studio) private var studio
+    let title: String
+    let symbol: String
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: studio.gap) {
+            HStack(spacing: studio.gap) {
+                Image(systemName: symbol)
+                    .foregroundColor(studio.colors.accent)
+                    .frame(width: studio.row, height: studio.row)
+                    .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 9))
+                Text(verbatim: title).font(.title3.bold()).accessibilityAddTraits(.isHeader)
+            }
+            content()
+        }.studioCard()
+    }
+}
+
 private struct DiagnosticDetails: View {
+    @Environment(\.studio) private var studio
     let lines: [String]
 
     init(_ lines: String...) { self.lines = lines.filter { !$0.isEmpty } }
 
     var body: some View {
         if !lines.isEmpty {
-            DisclosureGroup("Technical details") {
+            StudioDisclosure("Technical details") {
                 Text(verbatim: lines.joined(separator: "\n"))
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .font(.callout.monospaced()).textSelection(.enabled)
+                    .padding(studio.gap)
+                    .background(studio.colors.canvas, in: RoundedRectangle(cornerRadius: 8))
             }
         }
     }
@@ -84,8 +107,10 @@ private struct DiagnosticRead<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if !error.isEmpty {
-                Text(verbatim: error)
-                Button("Try again") { refresh += 1 }
+                StudioBadge("Couldn’t load service data", .error)
+                Text("Check the background service, then try again.")
+                Button("Try again") { refresh += 1 }.desktopAction(.secondary)
+                DiagnosticDetails(error)
             } else if response.isNull {
                 ProgressView("Reading from the service…")
             } else {
@@ -130,6 +155,7 @@ extension J {
 
 @MainActor
 struct DiagnosticsView: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     enum Section: String, CaseIterable {
         case service = "Service", agents = "Agent checks", recovery = "Recovery"
@@ -151,14 +177,24 @@ struct DiagnosticsView: View {
     }
 
     var body: some View {
-        VStack(spacing: 12) {
+        VStack(alignment: .leading, spacing: studio.gap) {
+            HStack {
+                Text("Diagnostics").font(studio.title).accessibilityAddTraits(.isHeader)
+                Spacer()
+                if !model.state.isNull {
+                    StudioBadge(model.readOnly ? "Last known status" : "Service running", model.readOnly ? .pending : .success)
+                }
+            }
             if let saved = model.pending, !model.busy, !model.readOnly {
                 requestGuidance(saved)
             }
             if model.state.isNull {
-                Text("Live diagnostics are unavailable.").font(.headline)
-                Text("Open Recovery steps in Overview to check the service and your data folder. Restarting won’t clear a restore hold.")
-                Button("Refresh diagnostics") { model.refresh() }.disabled(model.refreshing)
+                ScrollView {
+                    DiagnosticCard(title: "Live diagnostics unavailable", symbol: "wifi.slash") {
+                        Text("Open Recovery steps in Service status to check the service and data folder. Restarting won’t clear a restore hold.")
+                        Button("Refresh diagnostics") { model.refresh() }.desktopAction(.primary).disabled(model.refreshing)
+                    }.padding(1)
+                }
             } else if model.target["kind"] == "recovery_record" {
                 ScrollView {
                     RecoveryPanel(model: model, target: model.target)
@@ -168,19 +204,17 @@ struct DiagnosticsView: View {
                 HStack {
                     Picker("Diagnostics section", selection: model.guardedSelection($section)) {
                         ForEach(Section.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }.pickerStyle(.segmented).labelsHidden()
+                    }.pickerStyle(.segmented).labelsHidden().controlSize(.large)
                     Button("Refresh diagnostics") {
                         refresh += 1
                         model.refresh()
                     }.desktopAction(.secondary).disabled(model.refreshing)
                 }
                 if !model.task.isNull || !model.project.isNull {
-                    HStack {
-                        Label(model.readOnly ? "Last known status" : "Service running", systemImage: "server.rack")
-                        Text(verbatim: [model.project["display_name"].text, model.task["title"].text]
-                            .filter { !$0.isEmpty }.joined(separator: "  /  ")).lineLimit(1)
-                        Spacer()
-                    }.font(.callout).foregroundColor(.secondary)
+                    Text(verbatim: [model.project["display_name"].text, model.task["title"].text]
+                        .filter { !$0.isEmpty }.joined(separator: "  /  "))
+                        .font(.callout).foregroundColor(studio.muted)
+                        .lineLimit(2).textSelection(.enabled)
                 }
                 let matches = interrupted
                 if section != .restart && section != .legacy && !matches.isEmpty {
@@ -199,7 +233,7 @@ struct DiagnosticsView: View {
                     LegacyImport(model: model).id(model.diagnosticIdentity)
                 } else {
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 14) {
+                        VStack(alignment: .leading, spacing: studio.gap) {
                             switch section {
                             case .service:
                                 ServiceDiagnostics(model: model, refresh: refresh, interrupted: !matches.isEmpty) { section = .recovery }
@@ -212,12 +246,14 @@ struct DiagnosticsView: View {
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(1)
                         .id(model.diagnosticSelection)
                     }.id(section)
                 }
             }
         }
-        .padding(16)
+        .padding(studio.inset)
+        .foregroundColor(studio.colors.text)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refresh += 1
         }
@@ -234,11 +270,12 @@ struct DiagnosticsView: View {
         let projectID = saved.request?.body?["project_id"].text ?? ""
         let project = model.state["projects"].named(projectID)
         return VStack(alignment: .leading, spacing: 4) {
+            Label("Check the saved request before trying again", systemImage: "exclamationmark.triangle").font(.headline)
             if sameService && !project.isNull {
                 Text(verbatim: "\(saved.title) · \(project["display_name"].text)").font(.headline)
             }
             if sameService && saved.recovery == .resend {
-                Text("Check request status reads the workspace. It can’t prove delivery. Resend saved request can carry out the change if it never arrived.")
+                Text("Check request status won’t repeat the action or prove delivery. Resend saved request can perform a change that never arrived.")
             } else if saved.recovery == .inspect || !sameService {
                 Text("Check request status reads the workspace without repeating the action. Delivery is unknown. Open Details and check the affected work. Resend is unavailable here.")
             }
@@ -247,6 +284,8 @@ struct DiagnosticsView: View {
                 : "Removing the recovery notice leaves the original request saved. It won’t stop work or undo changes.")
         }
         .font(.callout).frame(maxWidth: .infinity, alignment: .leading)
+        .padding(studio.gap)
+        .background(studio.colors.warningFill, in: RoundedRectangle(cornerRadius: 12))
     }
 }
 
@@ -268,6 +307,7 @@ private struct DiagnosticTaskLink: View {
 
 @MainActor
 private struct ServiceDiagnostics: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     let refresh: Int
     let interrupted: Bool
@@ -295,29 +335,31 @@ private struct ServiceDiagnostics: View {
         let taskNeedsChecks = model.task["lifecycle"] == "backlog" && access.applies(to: model.task, project: model.project)
         let needsAttention = !model.project.isNull && (access.folderChanged || taskNeedsChecks) &&
             !notices.contains { $0["target"]["kind"] == "project_setup" && $0["target"]["project_id"].text == model.projectID }
-        HStack {
-            Text(model.project.isNull ? "Local service" : "Current issues").font(.title2.bold())
-            Spacer()
-            if !model.projectID.isEmpty || !model.taskID.isEmpty {
-                Toggle("All projects", isOn: $showAll).toggleStyle(.checkbox)
+        VStack(alignment: .leading, spacing: studio.gap) {
+            HStack {
+                Label("Current service issues", systemImage: "server.rack").font(.title3.bold())
+                Spacer()
+                if !model.projectID.isEmpty || !model.taskID.isEmpty {
+                    Toggle("All projects", isOn: $showAll).toggleStyle(.checkbox)
+                }
             }
-        }
-        if model.workspaceIndex.restoreHeld {
-            Text("This restored workspace needs checks before work can continue. Restarting won’t release the hold.")
-            Button("View recovery steps", action: recover).desktopAction(.navigation)
-        } else if needsAttention {
-            Text(verbatim: access.hint)
-            DiagnosticTaskLink(model: model, project: model.project, reviewFolder: access.folderChanged)
-        } else if notices.isEmpty && !interrupted {
-            Text(showAll ? "No active service alerts." : "No service alerts for this selection.").foregroundColor(.secondary)
-        }
+            if model.workspaceIndex.restoreHeld {
+                StudioBadge("Work paused after restore", .pending)
+                Text("Verify the restored data before resuming work. Restarting won’t clear this pause.")
+                Button("View recovery steps", action: recover).desktopAction(.primary)
+            } else if needsAttention {
+                Text(verbatim: access.hint)
+                DiagnosticTaskLink(model: model, project: model.project, reviewFolder: access.folderChanged)
+            } else if notices.isEmpty && !interrupted {
+                StudioBadge(showAll ? "No active alerts" : "No alerts for this selection")
+            }
+        }.studioCard()
         ForEach(notices, id: \.id) { item in
             let target = item["target"]
-            GroupBox {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(verbatim: item["title"].text).font(.headline)
+            DiagnosticCard(title: item["title"].text, symbol: "exclamationmark.triangle") {
+                VStack(alignment: .leading, spacing: studio.gap) {
                     if item["task_title"].recorded { Text(verbatim: item["task_title"].text) }
-                    Text(verbatim: item["reason"].text)
+                    Text(verbatim: item["reason"].text).textSelection(.enabled)
                     DiagnosticDetails(item["details"].text)
                     switch target["kind"].text {
                     case "project_setup":
@@ -344,19 +386,20 @@ private struct ServiceDiagnostics: View {
                     case "recovery_record": Button("Open recovery record") { model.openAttention(target, id: item.id) }
                     default: EmptyView()
                     }
-                }.frame(maxWidth: .infinity, alignment: .leading)
+                }.desktopAction(.secondary)
             }
         }
-        DisclosureGroup("Service capacity and technical details") {
+        StudioDisclosure("Capacity and technical details") {
             ResourceSummary(resources: model.state["resources"])
-        }
-        DisclosureGroup("Recent service events") {
+        }.studioCard()
+        StudioDisclosure("Recent service events") {
             serviceEvents
-        }
+        }.studioCard()
     }
 
     @ViewBuilder private var serviceEvents: some View {
-        TextField("Search events by component, outcome or code", text: $search).desktopFind()
+        Text("Search events").font(.headline)
+        TextField("Component, outcome or code", text: $search).desktopFind()
         DiagnosticRead(model: model, path: "/api/diagnostics") { reply in
             let events = reply["events"].items.filter { event in
                 search.isEmpty || ["event_code", "component", "outcome", "severity", "operation_id"].contains {
@@ -364,7 +407,7 @@ private struct ServiceDiagnostics: View {
                 }
             }
             if events.isEmpty {
-                Text(search.isEmpty ? "No service events recorded." : "No matching events.")
+                Text(search.isEmpty ? "No service events recorded." : "No matching events. Try another term.")
             }
             LazyVStack(alignment: .leading, spacing: 8) {
                 ForEach(events.indices, id: \.self) { index in
@@ -381,7 +424,7 @@ private struct ServiceDiagnostics: View {
         let detail = event["detail"]
         return VStack(alignment: .leading, spacing: 4) {
             if deferred && code == "coordinator.tick" {
-                Text("A workflow step failed. The service will retry it.").font(.headline)
+                Text("A workflow step failed. AgentPane will retry it.").font(.headline)
             } else if deferred && code == "recipe.intake" {
                 Text("The service will try to create this scheduled draft again.").font(.headline)
             } else if code == "coordinator.tick" && event["outcome"] == "completed" {
@@ -397,38 +440,37 @@ private struct ServiceDiagnostics: View {
 }
 
 private struct ResourceSummary: View {
+    @Environment(\.studio) private var studio
     let resources: J
 
     var body: some View {
         let capacity = resources["capacity"]
         let processes = resources["processes"].items
-        GroupBox("Resources") {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(verbatim: resources["observed_at"].recorded ? resources["observed_at"].localTime : "Sample time unavailable")
-                    .foregroundColor(.secondary)
-                Text("Sessions \(resources["active_sessions"].metric) · Checks \(resources["running_checks"].metric) · Queued guidance \(resources["queued_guidance"].metric) · Active controls \(resources["active_controls"].metric)")
-                Text("Occupied \(capacity["occupied_global"].metric) of \(capacity["global_processes"].metric) · Reservations \(capacity["issued_reservations"].metric)")
-                ForEach(["codex", "claude", "agy"], id: \.self) { provider in
-                    let occupied = capacity["occupied_by_provider"][provider].metric
-                    let managers = capacity["occupied_managers_by_provider"][provider].metric
-                    Text("\(provider == "agy" ? "AGY" : provider.capitalized) · Invocations \(occupied)/\(capacity["active_invocations_per_provider"].metric) · Managers \(managers)/\(capacity["managers_per_provider"].metric)")
-                }
-                Text(verbatim: capacity["policy"].text).foregroundColor(.secondary)
-                if processes.isEmpty {
-                    Text("No process samples available.")
-                } else {
-                    DisclosureGroup("Processes (\(processes.count))") {
-                        ForEach(processes.indices, id: \.self) { index in
-                            let row = processes[index]
-                            let rss = row["rss_bytes"].number.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .memory) }
-                            let cpu = row["cpu_percent"].isNull ? "unavailable" : row["cpu_percent"].metric + "%"
-                            Text("PID \(row["pid"].metric) · \(row["state"].words) · Memory \(rss ?? "unavailable") · CPU \(cpu)\nSession \(row["session_id"].text)")
-                                .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
-                        }
+        VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: resources["observed_at"].recorded ? resources["observed_at"].localTime : "Sample time unavailable")
+                .foregroundColor(studio.muted)
+            Text("Sessions \(resources["active_sessions"].metric) · Checks \(resources["running_checks"].metric) · Queued guidance \(resources["queued_guidance"].metric) · Active controls \(resources["active_controls"].metric)")
+            Text("Occupied \(capacity["occupied_global"].metric) of \(capacity["global_processes"].metric) · Reservations \(capacity["issued_reservations"].metric)")
+            ForEach(["codex", "claude", "agy"], id: \.self) { provider in
+                let occupied = capacity["occupied_by_provider"][provider].metric
+                let managers = capacity["occupied_managers_by_provider"][provider].metric
+                Text("\(provider == "agy" ? "Antigravity" : provider.capitalized) · Invocations \(occupied)/\(capacity["active_invocations_per_provider"].metric) · Managers \(managers)/\(capacity["managers_per_provider"].metric)")
+            }
+            Text(verbatim: capacity["policy"].text).foregroundColor(studio.muted)
+            if processes.isEmpty {
+                Text("No process samples available.")
+            } else {
+                StudioDisclosure("Processes (\(processes.count))") {
+                    ForEach(processes.indices, id: \.self) { index in
+                        let row = processes[index]
+                        let rss = row["rss_bytes"].number.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .memory) }
+                        let cpu = row["cpu_percent"].isNull ? "unavailable" : row["cpu_percent"].metric + "%"
+                        Text("PID \(row["pid"].metric) · \(row["state"].words) · Memory \(rss ?? "unavailable") · CPU \(cpu)\nSession \(row["session_id"].text)")
+                            .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                     }
                 }
-            }.frame(maxWidth: .infinity, alignment: .leading)
-        }
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -441,15 +483,15 @@ private struct RestoreHold: View {
             let prerequisites = hold["prerequisites"].items
             let paused = prerequisites.filter { $0["code"] == "restore.affected_task" }
             let checks = prerequisites.filter { $0["code"] != "restore.affected_task" }
-            GroupBox("Work is on hold after a restore") {
+            DiagnosticCard(title: "Review restored data before resuming work", symbol: "externaldrive.badge.exclamationmark") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("This restored workspace needs checks before work can start. Restarting won’t clear the hold.")
+                    Text("Work is paused across all projects. Restarting won’t clear this pause.")
                     Text("1. Review interrupted sessions, checks and reservations. Resolve each open record.")
                     ForEach(checks.indices, id: \.self) { index in
                         prerequisite(checks[index])
                     }
                     Text("2. Open Workspace recovery and check the data folder. Review active work before stopping the service.")
-                    Text("3. With the service stopped, use the offline database tools to verify the restore and release the hold. Paused tasks stay paused.")
+                    Text("3. Stop the service. Use the offline database tools to verify the restored backup before releasing the hold. Paused tasks stay paused.")
                     if let root = model.managedDataDirectory, let key = model.identity?.instanceKey,
                        desktopDigest(root) == key, let command = BundledCLI.databaseCommand(for: root) {
                         DiagnosticDetails("Confirm this is the correct workspace before releasing the hold.",
@@ -458,7 +500,7 @@ private struct RestoreHold: View {
                         Text("Open Workspace recovery to confirm the data folder before releasing the hold.")
                     }
                     if !paused.isEmpty {
-                        DisclosureGroup("Tasks that will stay paused (\(paused.count))") {
+                        StudioDisclosure("Tasks that will stay paused (\(paused.count))") {
                             ForEach(paused.indices, id: \.self) { index in
                                 let task = model.state["tasks"].named(paused[index]["evidence"]["task_id"].text)
                                 Text(verbatim: task.isNull ? "Task unavailable" : task["title"].text)
@@ -466,7 +508,7 @@ private struct RestoreHold: View {
                             }
                         }
                     }
-                    Text("To keep this data and switch to a separate empty folder, choose Start fresh in Workspace recovery. Resolve saved requests and turn off Start at Login first.")
+                    Text("To use a new empty folder and keep this data, resolve saved requests and disable start at login. Then choose Start fresh in Workspace recovery.")
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -591,6 +633,7 @@ struct ProfileEvidence {
 
 @MainActor
 private struct AgentDiagnostics: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     let refresh: Int
     @State private var bindings: [J] = []
@@ -619,24 +662,26 @@ private struct AgentDiagnostics: View {
         }
         let current = rows.map { $0.currentCapability(loaded == stamp ? bindings : [], capabilities: capabilities) }
         let previous = capabilities.filter { item in !current.contains { !$0.isNull && $0.id == item.id } }
-        Text("Agent checks").font(.title2.bold())
-            .task(id: stamp) { await readBindings(stamp) }
-        Text("Project setup saves these checks. AgentPane confirms access again before work starts.")
-        if !model.project.isNull {
-            let access = model.teamAccess(model.project, ticket: model.task)
-            if access.folderChanged || (model.task["lifecycle"] == "backlog" && access.applies(to: model.task, project: model.project)) {
-                Text(verbatim: access.hint)
+        DiagnosticCard(title: "Agent check history", symbol: "checkmark.shield") {
+            Text("Project setup saves these checks. AgentPane confirms access again before work starts.")
+            if !model.project.isNull {
+                let access = model.teamAccess(model.project, ticket: model.task)
+                if access.folderChanged || (model.task["lifecycle"] == "backlog" && access.applies(to: model.task, project: model.project)) {
+                    Text(verbatim: access.hint)
+                }
+                DiagnosticTaskLink(model: model, project: model.project, reviewFolder: access.folderChanged)
+            } else {
+                Text("Choose a project to see its saved results.")
+                Button("Open board") { model.navigate(.board) }.desktopAction(.navigation)
             }
-            DiagnosticTaskLink(model: model, project: model.project, reviewFolder: access.folderChanged)
-        } else {
-            Text("Choose a project to see its saved results.")
-            Button("Open board") { model.navigate(.board) }.desktopAction(.navigation)
-        }
-        if loaded != stamp {
-            ProgressView("Checking saved results…")
-        } else if !error.isEmpty {
-            Text(verbatim: error)
-        }
+            if loaded != stamp {
+                ProgressView("Checking saved results…")
+            } else if !error.isEmpty {
+                StudioBadge("Couldn’t check task permissions", .error)
+                Text("Check the service and refresh diagnostics.")
+                DiagnosticDetails(error)
+            }
+        }.task(id: stamp) { await readBindings(stamp) }
         ForEach(setups.indices, id: \.self) { index in
             setupFailures(setups[index])
         }
@@ -651,12 +696,11 @@ private struct AgentDiagnostics: View {
         ForEach(rows.indices, id: \.self) { index in
             let row = rows[index]
             let verified = current[index]
-            GroupBox {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(verbatim: "\(row.project["display_name"].text) · \(row.role.words.capitalized)").font(.headline)
+            DiagnosticCard(title: "\(row.project["display_name"].text) · \(row.role.words.capitalized)", symbol: "cpu") {
+                VStack(alignment: .leading, spacing: studio.gap) {
                     Text(verbatim: [row.profile["provider"].text, row.profile["model"].text, row.profile["effort"].text].joined(separator: " · "))
-                    Text(verified.isNull ? "No current access check" : "Task access verified")
-                    if row.setupProven { Text("Team check saved") }
+                    StudioBadge(verified.isNull ? "No current access check" : "Task access verified", verified.isNull ? .pending : .success)
+                    if row.setupProven { Text("Team response check saved") }
                     compatibility(row.selection["compatibility"])
                     if !verified.isNull {
                         DiagnosticDetails(verified["version"].text, verified["checked_at"].localTime, verified["config_hash"].text)
@@ -664,12 +708,12 @@ private struct AgentDiagnostics: View {
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        DisclosureGroup("Historical evidence (\(previous.count))") {
+        StudioDisclosure("Earlier results (\(previous.count))") {
             ForEach(previous.indices, id: \.self) { index in
                 let item = previous[index]
                 VStack(alignment: .leading, spacing: 4) {
                     Text(verbatim: "\(item["provider"].text) · \(item["role"].words) · \(item["mode"].words) · \(item["status"].words)")
-                    Text(verbatim: item["checked_at"].localTime).foregroundColor(.secondary)
+                    Text(verbatim: item["checked_at"].localTime).foregroundColor(studio.muted)
                     compatibility(item["compatibility"])
                     DiagnosticDetails(item["version"].text, item["config_hash"].text,
                                       item["gaps"].items.map(\.words).joined(separator: "\n"))
@@ -695,7 +739,7 @@ private struct AgentDiagnostics: View {
             bindings = rows
         } catch {
             guard !Task.isCancelled, stamp == origin else { return }
-            self.error = "Runtime verification unavailable. " + (error as? DesktopError ?? .stale).localizedDescription
+            self.error = (error as? DesktopError ?? .stale).localizedDescription
         }
         loaded = origin
     }
@@ -718,7 +762,7 @@ private struct AgentDiagnostics: View {
                 [admission["failure_reason"]] + admission["probes"].items.map { $0["failure_reason"] }
             }
         if failures.contains(where: \.recorded) || !setup["recoveries"].items.isEmpty {
-            Text(verbatim: "\(project["display_name"].text) · Some agent checks had problems").font(.headline)
+            Text(verbatim: "\(project["display_name"].text) · Some agent checks need attention").font(.headline)
             DiagnosticDetails(setup["setup_operation_id"].text, failures.filter(\.recorded).map(\.text).joined(separator: "\n"))
             if !setup["recoveries"].items.isEmpty || setup["state"].oneOf("applying", "recovery_required") {
                 Button("Review interrupted work") {
@@ -840,6 +884,7 @@ private struct RestartSelection {
 
 @MainActor
 private struct RestartPanel: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     let refresh: Int
     @Binding var linkedSession: String
@@ -870,17 +915,16 @@ private struct RestartPanel: View {
         let scope = self.scope
         VStack(alignment: .leading, spacing: 10) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Restart").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                VStack(alignment: .leading, spacing: studio.gap) {
+                    Label("Interrupted sessions", systemImage: "arrow.clockwise").font(.title2.bold()).accessibilityAddTraits(.isHeader)
                     if model.workspaceIndex.restoreHeld {
-                        Text("A restore hold blocks resume. Open Recovery to review the required checks.")
+                        Text("Review the restored data in Recovery before resuming sessions.")
                         Button("View recovery steps", action: recover).desktopAction(.navigation)
                     }
-                    autoResume
+                    VStack(alignment: .leading, spacing: studio.gap) { autoResume }.studioCard()
                     if !receipt.isNull { outcomes }
-                    restartPreview
-                    Divider()
-                    restartList(scope)
+                    VStack(alignment: .leading, spacing: studio.gap) { restartPreview }.studioCard()
+                    VStack(alignment: .leading, spacing: studio.gap) { restartList(scope) }.studioCard()
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
             Divider()
@@ -895,7 +939,7 @@ private struct RestartPanel: View {
                 previewNumber += 1
             }.desktopAction(.secondary)
             Text("Preview won’t stop or resume work. Check active sessions before stopping the service.")
-                .font(.callout).foregroundColor(.secondary)
+                .font(.callout).foregroundColor(studio.muted)
             DesktopHelp("Restart checks", "Wait for a confirmed stop before starting the service again. A restart won’t clear recovery or provider holds. Preview checks all projects, regardless of the filter.")
         }
         if let previewStamp {
@@ -904,7 +948,7 @@ private struct RestartPanel: View {
                     preview(reply)
                 }.id(previewNumber)
             } else {
-                Text("The workspace changed. Preview restart again to see current conditions.")
+                Text("The workspace changed. Choose Preview restart again.")
             }
         }
     }
@@ -918,7 +962,7 @@ private struct RestartPanel: View {
         HStack {
             let heading = scoped ? (model.taskID.isEmpty ? "This project" : "This task") : "Sessions across all projects"
             Text(linkedSession.isEmpty ? heading : "Selected session").font(.headline)
-            DesktopHelp("Restart", "A session keeps its original provider and command-line tool. After an upgrade, check compatibility in Providers. A new session requires a separate decision. Filtering keeps all selections.")
+            DesktopHelp("Restart", "A session keeps its original provider and command-line tool. After an upgrade, check compatibility in AI tools. A new session requires a separate decision. Filtering keeps all selections.")
             Spacer()
             if scoped || !linkedSession.isEmpty || !filter.isEmpty {
                 Button("Show all sessions") {
@@ -936,11 +980,12 @@ private struct RestartPanel: View {
             }
             DiagnosticDetails("Session " + linkedSession)
         }
-        TextField("Filter by project, folder, task, role or session", text: $filter).desktopFind()
+        Text("Filter sessions").font(.headline)
+        TextField("Project, folder, task, role or session", text: $filter).desktopFind()
         HStack {
             Text("\(scope.visible.count) matching · \(eligible.count) eligible to resume")
             Spacer()
-            Button("Select eligible matches") {
+            Button("Select eligible sessions") {
                 for row in additions { selection[row.id] = row.selectionKey }
             }.desktopAction(.secondary).disabled(additions.isEmpty || overLimit || scope.stale)
         }
@@ -954,7 +999,7 @@ private struct RestartPanel: View {
         if !linkedSession.isEmpty || active.isEmpty {
             ForEach(earlier) { row in restartRow(row) }
         } else if !earlier.isEmpty {
-            DisclosureGroup("Other restart records (\(earlier.count))") {
+            StudioDisclosure("Other restart records (\(earlier.count))") {
                 ForEach(earlier) { row in restartRow(row) }
             }
         }
@@ -971,9 +1016,9 @@ private struct RestartPanel: View {
             }.frame(maxHeight: 80)
         }
         if !scope.hidden.isEmpty && !scope.stale {
-            Text("Hidden selections are included. Choose Show all sessions to review them.").font(.callout.bold())
+            Text("Hidden sessions are also selected. Choose Show all sessions to review them.").font(.callout.bold())
         }
-        Text("Select sessions to resume. One gets an immediate check. For multiple selections, the service queues up to four. Resuming can use provider quota.")
+        Text("AgentPane checks one session now or queues up to four if you select several. Resuming can use credits.")
             .font(.callout)
         HStack {
             Button("Clear selection") { selection = [:] }.desktopAction(.secondary).disabled(selection.isEmpty)
@@ -989,7 +1034,7 @@ private struct RestartPanel: View {
         let settings = model.state["instance_settings"]
         if case .bool(let enabled) = settings["auto_resume_eligible"],
            let version = settings["version"].number, version >= 0, version < Int64.max {
-            let title = enabled ? "Require manual resume" : "Resume interrupted sessions automatically"
+            let title = enabled ? "Ask before resuming" : "Resume interrupted sessions automatically"
             let effect = enabled
                 ? "Wait for you to resume interrupted sessions across all projects. Queued requests and running agents can still finish."
                 : "The service may resume eligible sessions now and after future restarts without asking again. This can use provider quota across all projects, regardless of your selection or filter."
@@ -1019,14 +1064,14 @@ private struct RestartPanel: View {
                 }.desktopAction(.secondary).disabled(model.pending != nil)
             }
         } else {
-            Text("Cannot check how interrupted sessions resume. Refresh diagnostics.")
+            Text("Couldn’t load the resume setting. Refresh diagnostics.")
         }
     }
 
     private func preview(_ reply: J) -> some View {
         let snapshot = reply["snapshot"]
         let sessions = reply["sessions"].items
-        return GroupBox("Restart preview") {
+        return DiagnosticCard(title: "Restart preview", symbol: "list.bullet") {
             VStack(alignment: .leading, spacing: 6) {
                 Text("All projects · Checked \(snapshot["captured_at"].localTime). The service checks again before resuming.")
                 if snapshot["draining"].flag || snapshot["dispatch_enabled"] == false {
@@ -1066,7 +1111,7 @@ private struct RestartPanel: View {
             case "uncertain": Text("The service can’t confirm the last session stopped. Check Recovery and History before continuing.")
             case "fresh_only": Text("This session can’t resume. Review the task in Decisions before starting new work.")
             case "awaiting_approval": Text("Review the task’s approvals and queue status in Decisions.")
-            default: Text("Resume is blocked. Review the task in Decisions and check provider compatibility in Providers.")
+            default: Text("Resume is blocked. Review the task in Decisions and check provider compatibility in AI tools.")
             }
         }
         DiagnosticDetails(subject["session_id"].text, subject["attempt_id"].text,
@@ -1095,9 +1140,9 @@ private struct RestartPanel: View {
             if row.resumable {
                 Text("Eligible for another check. Resume continues this session with its original provider.")
             } else if row.candidate["state"] == "skipped" {
-                Text("Skipped sessions cannot resume. If this record still blocks work, review the stale candidate procedure in Operations.")
+                Text("This skipped session can’t resume. If it still blocks work, see the recovery instructions for stale sessions in Operations.")
             } else if !row.session["provider_failure_holds"].items.isEmpty {
-                Text("A provider hold blocks resume. Check this session before releasing it.")
+                Text("A provider pause blocks this session. Review the provider hold before lifting it.")
                 Button("Review provider hold") { reviewHold(row) }.desktopAction(.navigation)
                     .accessibilityLabel("Review provider hold for \(row.label)")
             } else if row.candidate["state"] == "queued_capacity" || row.candidate["state"] == "admitting" {
@@ -1214,13 +1259,13 @@ private struct RestartPanel: View {
             receipt = reply["result"]
             selection = [:]
             previewStamp = nil
-            model.showError("Restart request recorded. Review Last restart request and check Sessions for progress.")
+            model.showError("Resume requested. Check Sessions for progress and Last resume request for details.")
         })
     }
 
     private var outcomes: some View {
         let results = receipt["outcomes"].items
-        return GroupBox("Last restart request") {
+        return DiagnosticCard(title: "Last resume request", symbol: "clock.arrow.circlepath") {
             VStack(alignment: .leading, spacing: 5) {
                 Text("Queued \(receipt["queued_ids"].items.count) · Skipped \(receipt["omitted_count"].metric). The service checks each queued session again before it starts.")
                 ForEach(results.indices, id: \.self) { index in
@@ -1277,6 +1322,7 @@ private enum ImportFileProblem: LocalizedError {
 
 @MainActor
 private struct LegacyImport: View {
+    @Environment(\.studio) private var studio
     private struct Preview {
         let input: String
         let destination: J
@@ -1305,9 +1351,9 @@ private struct LegacyImport: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: studio.gap) {
                     HStack {
-                        Text("Import a legacy task").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                        Label("Import an earlier task", systemImage: "square.and.arrow.down").font(.title2.bold()).accessibilityAddTraits(.isHeader)
                         DesktopHelp("Legacy Markdown", "Choose a UTF-8 file up to 2 MiB. Its name before the extension must match the task ID. Keep the original header between --- lines, one title, then Context, Acceptance Criteria, Progress, Validation with Runs and Bugs, Questions / Decisions and Activity in order.")
                     }
                     Text("Import keeps the original file, task fields, runs and bug history. It won’t start work.")
@@ -1320,12 +1366,12 @@ private struct LegacyImport: View {
                         Text(verbatim: "Destination · \(project["display_name"].text)\n\(project["repository_path"].text)")
                             .textSelection(.enabled)
                     }
-                    sourceField
+                    VStack(alignment: .leading, spacing: studio.gap) { sourceField }.studioCard()
                     if let preview {
                         if matches(preview) {
                             summary(preview)
                         } else {
-                            Text("The destination changed. Preview the import again.")
+                            Text("The file or project changed. Preview again.")
                         }
                     }
                     if !importedID.isEmpty { importedTicket }
@@ -1334,8 +1380,8 @@ private struct LegacyImport: View {
             Divider()
             HStack {
                 if !project.isNull && !tripReady {
-                    Text("Legacy tasks use TRIP. Check the team for this project before importing.")
-                        .foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Text("Set up TRIP in this project before importing.")
+                        .foregroundColor(studio.muted).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
                 if let preview, matches(preview) {
@@ -1358,6 +1404,7 @@ private struct LegacyImport: View {
     }
 
     @ViewBuilder private var sourceField: some View {
+        Text("Markdown file").font(.headline)
         HStack {
             TextField("Full path to the Markdown file", text: Binding(get: { path }, set: { setPath($0) }))
                 .onSubmit { requestPreview() }
@@ -1370,7 +1417,7 @@ private struct LegacyImport: View {
         } else if !error.isEmpty {
             Label(error, systemImage: "exclamationmark.triangle").fixedSize(horizontal: false, vertical: true)
         } else if preview == nil {
-            Text("Preview reads one Markdown file up to 2 MiB. It won’t import anything.").foregroundColor(.secondary)
+            Text("Preview reads one Markdown file up to 2 MiB. It won’t import anything.").foregroundColor(studio.muted)
         }
     }
 
@@ -1457,7 +1504,7 @@ private struct LegacyImport: View {
     private func summary(_ item: Preview) -> some View {
         let result = item.result
         let fields = result["frontmatter"]
-        return GroupBox("Import preview") {
+        return DiagnosticCard(title: "Review import", symbol: "doc.text") {
             VStack(alignment: .leading, spacing: 8) {
                 Text(verbatim: fields["title"].text).font(.headline)
                 Text(verbatim: "Resolved source · " + result["source"].text).textSelection(.enabled)
@@ -1467,8 +1514,8 @@ private struct LegacyImport: View {
                     Text("The imported task will need your input.")
                 }
                 Text("If the file changes, choose Preview again. If the task ID already exists, check the original task before importing.")
-                    .font(.callout).foregroundColor(.secondary)
-                DisclosureGroup("Context and acceptance criteria") {
+                    .font(.callout).foregroundColor(studio.muted)
+                StudioDisclosure("Context and acceptance criteria") {
                     Text(verbatim: result["sections"]["Context"].text + "\n\n" + result["sections"]["Acceptance Criteria"].text)
                         .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                 }
@@ -1521,6 +1568,7 @@ private struct LegacyImport: View {
 
 @MainActor
 private struct RecoveryPanel: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     let target: J
     private var task: J { model.task }
@@ -1541,9 +1589,9 @@ private struct RecoveryPanel: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             HStack {
-                Text(target.isNull ? "Recovery steps" : "Selected recovery record").font(.title2.bold())
+                Label(target.isNull ? "Recovery steps" : "Selected recovery record", systemImage: "lifepreserver").font(.title2.bold())
                     .accessibilityAddTraits(.isHeader)
                 DesktopHelp("Recovery", "A restore hold applies to the whole workspace. A provider hold affects a session or role. Restart checks whether a specific session can continue. Reviewing these steps won’t resume work.")
                 Spacer()
@@ -1559,7 +1607,9 @@ private struct RecoveryPanel: View {
                     Text("A restore hold also applies. Checking this record won’t release it or resume paused work.")
                 }
                 if task.isNull {
-                    Text("Select a task above to review its records and holds. For service issues, open Workspace recovery.")
+                    DiagnosticCard(title: "Task recovery", symbol: "list.bullet") {
+                        Text("Choose a task to review its recovery steps. For service issues, open Workspace recovery.")
+                    }
                 } else {
                     Text(verbatim: "\(model.project["display_name"].text) · \(task["title"].text)").font(.headline)
                     HStack {
@@ -1570,7 +1620,7 @@ private struct RecoveryPanel: View {
                         Button("Open History") { model.navigate(.history) }
                     }.desktopAction(.navigation)
                     if records.isEmpty {
-                        Text("No open recovery records for this run.").foregroundColor(.secondary)
+                        StudioBadge("No open recovery records for this run")
                     }
                     ForEach(records, id: \.id) { record in
                         RecoveryRecord(model: model, task: task, record: record, target: target)
@@ -1590,6 +1640,7 @@ private struct RecoveryPanel: View {
 
 @MainActor
 private struct RecoveryRecord: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     let task: J
     let record: J
@@ -1601,10 +1652,10 @@ private struct RecoveryRecord: View {
     private var session: J { model.state["active_sessions"].named(record["session_id"].text) }
     private var title: String {
         switch kind {
-        case "workspace_reservation": return "Workspace reservation interrupted"
+        case "workspace_reservation": return "Workspace setup stopped"
         case "graceful_stop_deadline": return "Agent did not stop in time"
         case "coordinator_failure": return "Automatic step failed"
-        case "rework_materialization": return "Rework preparation interrupted"
+        case "rework_materialization": return "Preparing the requested changes stopped"
         case "database_restore_claim", "database_restore_freeze": return "A restore interrupted this task"
         default: return detail["check_id"].recorded ? "Check recovery" : "Session recovery"
         }
@@ -1640,7 +1691,7 @@ private struct RecoveryRecord: View {
     }
 
     var body: some View {
-        GroupBox(title) {
+        DiagnosticCard(title: title, symbol: "exclamationmark.triangle") {
             VStack(alignment: .leading, spacing: 7) {
                 if record["session_id"].recorded {
                     Text(verbatim: [session["provider"].text, session["role"].words, session["status"].words]
@@ -1678,8 +1729,9 @@ private struct RecoveryRecord: View {
 
     private var annotation: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("Describe what you checked before continuing. Leave out passwords, keys and private logs. The service checks the record too.")
-            TextEditor(text: $evidence).frame(height: 65).border(Color.secondary.opacity(0.4))
+            Text("What did you check?").font(.headline)
+            Text("Leave out passwords, keys and private logs. The service also checks the record.").foregroundColor(studio.muted)
+            TextEditor(text: $evidence).frame(height: 65).border(studio.border)
                 .accessibilityLabel("Recovery evidence for \(record.id)")
                 .protectEdits(model, name: "recovery note", when: !evidence.isEmpty)
             if evidence.utf8.count > 65536 { Text("Shorten your note to 64 KiB or less.") }
@@ -1691,7 +1743,7 @@ private struct RecoveryRecord: View {
     }
 
     private func retryBlock(_ binding: J) -> String? {
-        if model.state.retiredExecution(for: task) { return "This retired workflow cannot run again." }
+        if model.state.retiredExecution(for: task) { return "This older workflow can’t run again." }
         if !record["retry_prerequisite"].isNull || !binding["retry_prerequisite"].isNull {
             return "Review changed instruction files in Decisions. Keep approved edits and check the required approvals before retrying."
         }
@@ -1752,7 +1804,7 @@ private struct RecoveryRecord: View {
             unavailable
         } else {
             if retry {
-                Text("Retry preparation of the new workspace or cancel the rework and its parent.")
+                Text("Prepare the workspace again or cancel both the requested changes and the original task.")
             } else if restore {
                 Text("Check the interrupted work. The restore hold still needs to be released offline.")
                 DiagnosticDetails(detail["claim_id"].text, detail["freeze_id"].text)
@@ -1791,7 +1843,7 @@ private struct RecoveryRecord: View {
                      detail: "\(effect)\n\n\(reviewDetail)\n\nYour evidence\n\(evidence)", onSuccess: { reply in
             let outcome: String
             switch reply["result"]["state"].text {
-            case "failed_step_released": outcome = "Step released for evaluation. Other holds remain in effect."
+            case "failed_step_released": outcome = "Ready for another check. Other pauses still apply."
             case "recovery_cancelled": outcome = "The service cancelled the task."
             case "materialization_retry_reserved": outcome = "The service reserved a retry. Check the workspace for the outcome."
             case "recovery_identity_confirmed_more_pending": outcome = "Record verified. Other recovery items remain."
@@ -1823,10 +1875,10 @@ private struct RecoveryRecord: View {
             Text(verbatim: action["reason"].text)
             Text(verbatim: detail["worktree_path"].text).textSelection(.enabled)
             VStack(alignment: .leading, spacing: 8) {
-                Button("Inspect and retry reservation…") { reserve(action, cancel: false) }.desktopAction(.primary)
+                Button("Check and retry workspace setup…") { reserve(action, cancel: false) }.desktopAction(.primary)
                 Divider()
                 Text("Cancelling ends the task. Existing files stay in place.")
-                Button("Cancel task and reservation…", role: .destructive) { reserve(action, cancel: true) }
+                Button("Cancel task and workspace setup…", role: .destructive) { reserve(action, cancel: true) }
                     .desktopAction(.destructive)
             }.disabled(model.pending != nil)
         }
@@ -1841,7 +1893,7 @@ private struct RecoveryRecord: View {
                           "expected_version": task["version"], "workspace_id": detail["workspace_id"]]
         let effect = cancel ? "Cancel the task and its reservation. Any remaining files stay in place." :
             "Inspect this workspace and retry preparation. Eligible work can continue after recovery."
-        model.submit("/api/command", body: command, confirm: cancel ? "Cancel task and reservation" : "Retry reservation",
+        model.submit("/api/command", body: command, confirm: cancel ? "Cancel task and workspace setup" : "Check and retry workspace setup",
                      detail: "\(effect)\n\n\(reviewDetail)\nWorkspace \(detail["workspace_id"].text)\n\(detail["worktree_path"].text)",
                      validate: { reply in
             let result = reply["result"], info = result["detail"]
@@ -1873,7 +1925,7 @@ private struct RecoveryRecord: View {
         let retry = offered("retry_graceful_stop", "retry_graceful_stop")
         let force = offered("force_stop_exact_process", "force_stop_exact_process")
         if validStop(retry) || validStop(force) {
-            Text("The agent did not stop in time. Force stop may lose unsaved work. The service still checks for exit.")
+            Text("The agent didn’t stop in time. Forcing it to stop may lose unsaved work. The service will check whether it stopped.")
             Text("Process \(session["process_identity"]["pid"].metric) · \(session["role"].words)")
             HStack {
                 if validStop(retry) {
@@ -1915,7 +1967,7 @@ private struct RecoveryRecord: View {
                     (result["state"] == requested && info["quiescence_required"] == true && info["replacement_or_resume"] == false))
         }, onSuccess: { reply in
             model.showError(reply["result"]["state"] == "stop_recovery_required"
-                ? "Stop delivery is unconfirmed. Refresh recovery to check whether the process exited."
+                ? "Couldn’t confirm the stop. Refresh recovery before trying again."
                 : "Stop requested. Refresh recovery to check for confirmed exit.")
         })
     }
@@ -1939,10 +1991,10 @@ private struct ProviderFailures: View {
 
     var body: some View {
         ForEach(sessions, id: \.id) { session in
-            GroupBox("Provider recovery") {
+            DiagnosticCard(title: "Provider issue", symbol: "cpu") {
                 VStack(alignment: .leading, spacing: 7) {
                     Text(verbatim: "\(session["provider"].text) · \(session["role"].words) · \(session["launch"]["model"].text) · \(session["status"].words)").font(.headline)
-                    if session.id == model.sessionID { Text("Selected session").font(.callout.bold()) }
+                    if session.id == model.sessionID { StudioBadge("Selected session") }
                     DiagnosticDetails("Session \(session.id)", "Run \(session["attempt_id"].text)")
                     if session["setup_operation_id"].recorded {
                         Text("Agent checks · \(model.project["display_name"].text)")
@@ -2040,7 +2092,7 @@ private struct ProviderFailures: View {
             Text(verbatim: hold["cause"].text).font(.headline)
             Text(verbatim: hold["remedy"].text)
             if hold["expires_at"].recorded {
-                Text("AgentPane cooldown until \(hold["expires_at"].localTime). The provider's reset time may differ.")
+                Text("AgentPane will wait until \(hold["expires_at"].localTime). Your provider may reset at a different time.")
             }
             Text("Check the provider’s limit first. Lifting this app hold won’t reset your quota. Approved work may continue later and use credits.")
             DiagnosticDetails("Hold " + hold.id, hold["created_at"].localTime, hold["attribution"].words, hold["source"].words,
@@ -2159,7 +2211,7 @@ private struct ReplanPanel: View {
            ["in_progress", "validation"].contains(task["lifecycle"].text), ["needs_input", "none"].contains(task["attention"].text),
            ["needs_input", "running", "held"].contains(attempt["status"].text), !attempt.id.isEmpty,
            attempt["accepted_snapshot_id"].isNull, !attempt["legacy_migration_required"].asserted, missingChecks || terminal {
-            GroupBox("Return to planning") {
+            DiagnosticCard(title: "Request a new plan", symbol: "list.bullet") {
                 VStack(alignment: .leading, spacing: 7) {
                     Text(missingChecks ? "The reviewed candidate has no required check. Configure a check in Projects if necessary." :
                             "The latest review ended this attempt without approval.")
@@ -2173,6 +2225,7 @@ private struct ReplanPanel: View {
                         Text("Resolve recovery, restart and provider holds. Wait for pending controls, role changes and implementation work to finish.")
                     } else {
                         let reviewedReport = report
+                        Text("Why do you need a new plan?").font(.headline)
                         TextField("Reason for a new plan", text: $reason)
                             .protectEdits(model, name: "planning note", when: !reason.isEmpty)
                         if reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -2233,8 +2286,8 @@ private struct ReplanPanel: View {
         }, onSuccess: { reply in
             if reply["result"]["state"] != "knowledge_hold" { self.reason = "" }
             model.showError(reply["result"]["state"] == "knowledge_hold"
-                ? "The new run is on hold. Review the knowledge selection in Automation."
-                : "Planning requested. Check Sessions for the previous agents to stop.")
+                ? "The new run is paused. Review the selected project knowledge in Automation."
+                : "Planning requested. Check Sessions to see when the previous agents stop.")
         })
     }
 }

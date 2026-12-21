@@ -10,11 +10,11 @@ struct AcceptedExport: Equatable {
 
         var errorDescription: String? {
             switch self {
-            case .destination: return "Choose a folder outside your projects and AgentPane’s data folder."
+            case .destination: return "Choose a location outside all Git projects and AgentPane’s data folder."
             case .moved: return "A project folder couldn’t be verified. Choose a location outside all Git projects."
-            case .existing: return "That name is already in use. Choose another location. Nothing was replaced."
-            case .write: return "Couldn’t save the result. Check the available space and choose a writable folder."
-            case .unsafe: return "A file name or link can’t be copied safely. Nothing was saved."
+            case .existing: return "That name is taken. Nothing was replaced. Choose a different folder or patch name."
+            case .write: return "Couldn’t save the result. Check free space and choose a folder you can write to."
+            case .unsafe: return "A file name or link prevented a safe copy. Nothing was saved. Review the changed files."
             case .permissions: return "This location can’t keep the saved permissions. Choose a folder on this Mac."
             }
         }

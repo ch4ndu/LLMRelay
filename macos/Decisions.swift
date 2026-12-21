@@ -7,6 +7,7 @@ private extension J {
     var list: Bool { if case .array = self { return true }; return false }
     var filled: Bool { !text.trimmed.isEmpty }
     var words: String { desktopWords(text) }
+    var decisionOwner: String { self == "human" ? "you" : words }
     var digits: String { number.map { String($0) } ?? "unknown" }
     var checkInProgress: Bool {
         ["launch_reserved", "running", "recovery_required", "launch_ambiguous"].contains(self["status"].text)
@@ -56,18 +57,37 @@ private func evidenceLines(_ value: J, depth: Int = 0) -> String {
 
 @MainActor @ViewBuilder private func evidence(_ title: String, _ value: J) -> some View {
     if !value.isNull && value != .object([:]) && value != .array([]) {
-        DisclosureGroup(title) {
+        StudioDisclosure(title) {
             facts(evidenceLines(value)).padding(.vertical, 4)
         }
     }
 }
 
-@MainActor private func panel<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-    GroupBox {
-        VStack(alignment: .leading, spacing: 9, content: content)
-            .frame(maxWidth: .infinity, alignment: .leading).padding(8)
-    } label: {
-        Text(verbatim: title).font(.headline)
+private struct DecisionPanel<Content: View>: View {
+    @Environment(\.studio) private var studio
+    let title: String
+    let symbol: String
+    let content: Content
+
+    init(_ title: String, _ symbol: String, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.symbol = symbol
+        self.content = content()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: studio.gap) {
+            HStack(spacing: 10) {
+                Image(systemName: symbol).foregroundColor(studio.colors.accent)
+                    .frame(width: studio.row, height: studio.row)
+                    .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 10))
+                Text(verbatim: title).font(.title3.bold()).accessibilityAddTraits(.isHeader)
+            }
+            content
+        }
+        .foregroundColor(studio.colors.text)
+        .buttonStyle(StudioAction(style: .secondary))
+        .studioCard()
     }
 }
 
@@ -77,12 +97,12 @@ private func evidenceLines(_ value: J, depth: Int = 0) -> String {
 
 @MainActor private func entry(_ title: String, _ text: Binding<String>, limit: Int? = nil) -> some View {
     VStack(alignment: .leading, spacing: 5) {
-        Text(verbatim: title)
+        Text(verbatim: title).font(.headline)
         TextEditor(text: text).font(.body).frame(minHeight: 68, idealHeight: 78, maxHeight: 130)
             .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.secondary.opacity(0.35)))
             .accessibilityLabel(Text(verbatim: title))
         if let limit, text.wrappedValue.utf8.count > limit {
-            Text("Shorten this message to \(limit) bytes.").foregroundColor(.orange)
+            StudioBadge("Shorten this message · \(text.wrappedValue.utf8.count) of \(limit) bytes", .error)
         }
     }
 }
@@ -180,7 +200,7 @@ struct DecisionContext {
     }
     var main: Bool { task["workspace_mode"] == "main_checkout" || task["workflow"]["workspace_mode"] == "main_checkout" }
     var workspace: String {
-        if !main { return "Separate copy" }
+        if !main { return "Separate workspace" }
         let scope = task["workflow"]["checkout_scope"]
         let root = scope["task_id"] == task["id"] && scope["project_id"] == project["id"] &&
             scope["workspace_mode"] == "main_checkout" ? scope["checkout_root"].text : ""
@@ -547,7 +567,7 @@ struct DecisionContext {
                 return
             }
             if request["kind"] == "resume_run" {
-                model.showError("Resume reserved. Open Sessions to check whether the agent started.")
+                model.showError("Resume requested. Open Sessions to check whether the agent started.")
             } else if request["kind"] == "restart_resume", let session = request["session_ids"].items.first,
                       let status = restartStatus(result, session: session) {
                 model.showError("Restart request recorded · \(status). Check Sessions for the agent’s current state.")
@@ -563,7 +583,7 @@ struct DecisionContext {
 
     func revokeTaskAccess() {
         let effect = beforeStart
-            ? "Remove this task from the queue and return it to Drafts."
+            ? "Revoke full access, remove this task from the queue and return it to Drafts."
             : "Stop automatic approvals and ask running agents to pause. Changes already made stay in the workspace."
         submit("Revoke access", task.taskCommand("revoke_task_access", ["grant_id": task["task_access"]["grant_id"]]), effect)
     }
@@ -571,6 +591,7 @@ struct DecisionContext {
 
 @MainActor
 struct WaitingRequests: View {
+    @Environment(\.studio) private var studio
     let context: DecisionContext
 
     var body: some View {
@@ -596,36 +617,38 @@ struct WaitingRequests: View {
         }
         if context.task["permission_waiting"].flag &&
             !context.sessionRequests.contains(where: { $0["target"]["kind"] == "permission_request" }) {
-            Text("The permission request is unavailable. Refresh to find the current request.").foregroundColor(.orange)
+            Text("The permission request is unavailable. Refresh to find the current request.").foregroundColor(studio.colors.warning)
         }
     }
 
     private func sessionLabel(_ session: J) -> some View {
         let provider = WorkspaceTicket.providerName(session["provider"].text)
         return Text(verbatim: "\(session["role"].words.capitalized) · \(provider) · \(session.id.suffix(8))")
-            .font(.callout).foregroundColor(.secondary).textSelection(.enabled)
+            .font(.callout).foregroundColor(studio.muted).textSelection(.enabled)
     }
 }
 
 @MainActor
 struct DecisionsView: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     @State private var search = ""
 
     var body: some View {
         let context = DecisionContext(model)
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             HStack {
+                Image(systemName: "magnifyingglass").foregroundColor(studio.muted)
                 TextField("Find a task by title or ID", text: $search).desktopFind(priority: 1)
                     .textFieldStyle(.roundedBorder).accessibilityLabel("Find a task")
-                if !search.isEmpty { Button("Clear") { search = "" } }
+                if !search.isEmpty { Button("Clear") { search = "" }.desktopAction(.navigation) }
                 UnsentReviewDrafts(model: model, excluding: context.showsResultDecision ? ChangeTarget(context)?.reviewScope : nil)
-                Button("Refresh") { model.refresh() }.disabled(model.refreshing)
+                Button("Refresh") { model.refresh() }.desktopAction(.secondary).disabled(model.refreshing)
             }.padding(.horizontal, 16).padding(.top, 12)
             if context.task.isNull || (!search.trimmed.isEmpty && context.target["kind"] == "recovery_record") {
                 taskList
             } else if !context.targetMatches || context.task["project_id"] != context.project["id"] {
-                Text("This item has changed. Refresh and select it again.").padding()
+                Text("This decision changed. Refresh and choose it again.").padding()
             } else if context.target["kind"] == "recovery_record" {
                 recoveryLink(context)
             } else {
@@ -650,7 +673,9 @@ struct DecisionsView: View {
                 (search.trimmed.isEmpty || task["title"].text.localizedCaseInsensitiveContains(search.trimmed) ||
                     task.id.localizedCaseInsensitiveContains(search.trimmed))
         }
-        return VStack(alignment: .leading) {
+        return VStack(alignment: .leading, spacing: studio.gap) {
+            Text(verbatim: model.projectID.isEmpty ? "All projects" : model.project["display_name"].text)
+                .font(studio.title).padding(.horizontal, studio.inset)
             Text(tasks.isEmpty ? "No matching tasks. Clear search or choose another project." : "Select a task to review its decisions.")
                 .padding(.horizontal, 16)
             List(tasks, id: \.id) { task in
@@ -658,11 +683,16 @@ struct DecisionsView: View {
                     model.openOverview(.decisions, revision: revision, project: task["project_id"].text, task: task.id)
                     if model.taskID == task.id && model.target.isNull { search = "" }
                 } label: {
-                    VStack(alignment: .leading) {
-                        Text(verbatim: task["title"].text).font(.headline)
+                    HStack {
+                        Text(verbatim: task["title"].text).font(.headline).fixedSize(horizontal: false, vertical: true)
+                        Spacer()
                         let status = task["lifecycle"] == "backlog" ? "Draft" : task["lifecycle"].words.capitalized
-                        Text(verbatim: status + " · " + task.id).foregroundColor(.secondary)
-                    }
+                        VStack(alignment: .trailing) {
+                            StudioBadge(status)
+                            Text(verbatim: task.id).font(.caption.monospaced()).foregroundColor(studio.muted)
+                        }
+                        Image(systemName: "chevron.right").foregroundColor(studio.muted)
+                    }.padding(.vertical, 6).contentShape(Rectangle())
                 }.buttonStyle(.plain)
             }
         }
@@ -672,7 +702,7 @@ struct DecisionsView: View {
         let target = context.target
         let item = context.state["attention"].items.first { $0["target"] == target } ?? .null
         return ScrollView {
-            panel("Recovery required") {
+            DecisionPanel("Recovery required", "arrow.counterclockwise") {
                 prose(context.task["title"].text).font(.title3)
                 prose(item["reason"].text)
                 facts("Run \(context.attempt.id)\nRecovery record \(target["recovery_id"].text)")
@@ -720,6 +750,7 @@ private struct OpenPlan: Identifiable {
 
 @MainActor
 private struct TaskDecisions: View {
+    @Environment(\.studio) private var studio
     let context: DecisionContext
     @State private var content: J = .null
     @State private var readError = ""
@@ -752,27 +783,31 @@ private struct TaskDecisions: View {
         ScrollViewReader { scroll in
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text(verbatim: task["title"].text).font(.title2.bold()).lineLimit(2)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(verbatim: context.project["display_name"].text)
+                            .font(.caption.bold()).foregroundColor(studio.colors.accent)
+                        Text(verbatim: task["title"].text).font(studio.title).lineLimit(2).help(task["title"].text)
+                    }
                     Spacer()
                     if !context.single && attempt["plan"].filled {
                         Button("Open full plan") {
                             openedPlan = OpenPlan(key: context.key, attempt: attempt)
-                        }
+                        }.desktopAction(.secondary)
                     }
-                    Menu("Go to") {
+                    Menu("Jump to") {
                         ForEach(sections, id: \.self) { name in
                             Button(name) { scroll.scrollTo(name, anchor: .top) }
                         }
                     }.fixedSize()
-                    Button("History") { context.model.navigate(.history) }
+                    Button("History") { context.model.navigate(.history) }.desktopAction(.navigation)
                 }.padding(.horizontal, 16)
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: studio.gap) {
                         AcceptedChanges(context: context).id("Accepted changes")
-                        status
+                        status.studioCard()
                         if context.beforeStart {
                             controls.id("Controls")
-                            DisclosureGroup("What happens next") {
+                            StudioDisclosure("What happens next") {
                                 Text("Once work starts, you can review reports, checks and saved files here.")
                             }
                         } else {
@@ -787,7 +822,7 @@ private struct TaskDecisions: View {
                         }
                         TaskComments(context: context).id("Task notes")
                     }
-                    .padding(.horizontal, 16).padding(.bottom, 20)
+                    .padding(.horizontal, studio.inset).padding(.vertical, 2)
                 }
                 .onChange(of: context.target) { _ in
                     scroll.scrollTo(sections[0], anchor: .top)
@@ -798,12 +833,17 @@ private struct TaskDecisions: View {
                 .onChange(of: context.acceptedResult) { accepted in
                     if accepted { scroll.scrollTo("Accepted changes", anchor: .top) }
                 }
-                if context.showsResultDecision {
-                    Divider()
-                    ResultDecision(context: context).padding(.horizontal, 16).padding(.bottom, 12)
-                } else if context.planDecision {
-                    Divider()
-                    PlanConsent(context: context).padding(.horizontal, 16).padding(.bottom, 12)
+                if context.showsResultDecision || context.planDecision {
+                    VStack(alignment: .leading, spacing: studio.gap) {
+                        Divider()
+                        if context.showsResultDecision {
+                            ResultDecision(context: context).padding(.horizontal, studio.inset)
+                        } else {
+                            PlanConsent(context: context).padding(.horizontal, studio.inset)
+                        }
+                    }
+                    .padding(.bottom, studio.gap)
+                    .background(studio.colors.paper)
                 }
             }
         }
@@ -817,9 +857,9 @@ private struct TaskDecisions: View {
     }
 
     private var controls: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             if context.reviewingResult && !context.providerHeld && context.recoveries.isEmpty {
-                DisclosureGroup("Run controls and earlier requests") { TaskControls(context: context) }
+                StudioDisclosure("Task controls and earlier requests") { TaskControls(context: context) }
             } else {
                 TaskControls(context: context)
             }
@@ -849,7 +889,11 @@ private struct TaskDecisions: View {
         else if context.phase == "awaiting_implementation_authorization" { status = "Review permission to change files" }
         else { status = attempt["phase"].filled ? attempt["phase"].words.capitalized : task["lifecycle"].words.capitalized }
         return VStack(alignment: .leading, spacing: 7) {
-            prose("\(family) · \(status)").font(.headline).accessibilityAddTraits(.isHeader)
+            HStack {
+                Text(verbatim: status).font(.title3.bold()).accessibilityAddTraits(.isHeader)
+                Spacer()
+                StudioBadge(family)
+            }
             if context.terminal {
                 Text("This task is read-only. You can still save a note.")
             } else if context.needsTeamSetup {
@@ -863,8 +907,9 @@ private struct TaskDecisions: View {
             }
             if context.retired { Text("This preset is retired. Its recorded work remains available for review.") }
             WaitingRequests(context: context)
-            DisclosureGroup("Task details and acceptance criteria") {
+            StudioDisclosure("Task and expected results") {
                 VStack(alignment: .leading, spacing: 6) {
+                    prose(task["title"].text).font(.headline)
                     prose(task["description"].text)
                     rows(task["acceptance_criteria"].items) { prose("• " + $0.text) }
                     prose(context.workspace)
@@ -877,7 +922,7 @@ private struct TaskDecisions: View {
                 }
             }
             if context.model.pending != nil {
-                Text("Review the unconfirmed request above before submitting another decision.").foregroundColor(.orange)
+                Text("Check request status before sending another decision.").foregroundColor(studio.colors.warning)
             }
         }
     }
@@ -898,14 +943,13 @@ private struct TaskDecisions: View {
                      context.run["resume"]["transcript_epoch"].text, attempt["content_revision"].text])
         } else if !attempt.id.isEmpty {
             TripDecisions(context: context)
-                .id([context.phase, attempt["plan_hash"].text, attempt["candidate_hash"].text, context.version.digits])
         } else {
             Text("Plan and result decisions appear after work starts.")
         }
     }
 
     private var checks: some View {
-        panel("Selected checks") {
+        DecisionPanel("Selected checks", "checkmark.square") {
             if context.project.checksHeld {
                 Label("New checks are on hold. Open Queue preview → Run limits on the board to release them. Running checks continue.",
                       systemImage: "pause.circle")
@@ -917,7 +961,7 @@ private struct TaskDecisions: View {
             }
             let runs = context.matching("checks")
             if !runs.isEmpty {
-                DisclosureGroup("Recent checks for this run (\(runs.count))") {
+                StudioDisclosure("Recent checks for this run (\(runs.count))") {
                     rows(runs) { run in
                         Divider()
                         CheckEvidence(run: run, candidate: attempt["candidate_hash"])
@@ -950,7 +994,7 @@ private struct TaskDecisions: View {
         let target = questionTarget
         if context.live && !context.failedProbe && (!source.isNull || !target.isNull ||
             (task["attention"] == "needs_input" && !context.decidingResult && !checksFirst && !decisionFirst)) {
-            panel("Current request") {
+            DecisionPanel("What the agent needs", "questionmark.bubble") {
                 if reports.isNull {
                     loadingReports
                 } else if source["state"] == "available" {
@@ -960,7 +1004,7 @@ private struct TaskDecisions: View {
                     context.recordLinks(report)
                     facts("Report \(report.id) · generation \(source["role_generation_id"].text)")
                     if context.single {
-                        Text("Use Resume agent below to send an answer when the service offers it.")
+                        Text("Choose Resume agent to send your answer when available.")
                     } else if source["kind"] == "question" && !target.isNull {
                         let manager = context.manager
                         if context.runningManager && manager["id"] == target["session_id"] &&
@@ -975,10 +1019,10 @@ private struct TaskDecisions: View {
                                 Text("This Manager can’t receive a live reply. Review the task controls before continuing.")
                             }
                         } else {
-                            Text("The manager for this question is no longer available. Refresh to check the current session.")
+                            Text("The Manager for this question is no longer available. Refresh to check the current session.")
                         }
                     } else {
-                        Text("No reply is available for this hold. Review the blocker and use an offered control after resolving it.")
+                        Text("This pause doesn’t need a reply. Resolve the issue, then review Task controls.")
                     }
                 } else if source["state"] == "unavailable" {
                     Text("The exact report for this request is unavailable. Refresh or inspect History.")
@@ -1000,7 +1044,7 @@ private struct TaskDecisions: View {
     }
 
     private var reportList: some View {
-        panel("Agent reports and feedback") {
+        DecisionPanel("Agent reports and feedback", "doc.text") {
             if attempt.id.isEmpty {
                 Text("Work has not started.")
             } else if reports.isNull {
@@ -1009,17 +1053,17 @@ private struct TaskDecisions: View {
                 if reports["truncated"].flag { Text("Only the most recent reports are available here. Open History for earlier work.") }
                 if reports["records"].items.isEmpty { Text("No reports are recorded for this run.") }
                 rows(Array(reports["records"].items.reversed())) { record in
-                    let title = record["kind"] == "rework_request" ? "Your rework request" :
+                    let title = record["kind"] == "rework_request" ? "Your change request" :
                         record["role"].words + " · " + record["outcome"].words
-                    DisclosureGroup(title + " · " + record["created_at"].localTime) {
+                    StudioDisclosure(title + " · " + record["created_at"].localTime) {
                         VStack(alignment: .leading, spacing: 6) {
                             if !record["superseded_by_native_turn"].isNull {
-                                prose("A later turn superseded this report at \(record["superseded_by_native_turn"]["superseded_at"].localTime).")
+                                prose("A later response replaced this report at \(record["superseded_by_native_turn"]["superseded_at"].localTime).")
                             }
                             prose(record["summary"].text)
                             context.recordLinks(record)
                             if record["plan"].filled && record["plan"] != record["summary"] {
-                                DisclosureGroup("Plan in this report") { prose(record["plan"].text) }
+                                StudioDisclosure("Plan in this report") { prose(record["plan"].text) }
                             }
                             facts("Record \(record.id)")
                         }
@@ -1032,6 +1076,7 @@ private struct TaskDecisions: View {
 
 @MainActor
 private struct PlanReader: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     let key: [String]
     @State private var original: J
@@ -1052,30 +1097,31 @@ private struct PlanReader: View {
             original["plan"].text.utf8.elementsEqual(attempt["plan"].text.utf8)
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Full plan · Read only").font(.title2.bold())
+                Text("Full plan").font(studio.title)
+                StudioBadge("Read only")
                 Spacer()
-                Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Close") { dismiss() }.desktopAction(.secondary).keyboardShortcut(.cancelAction)
             }
             if samePlan {
-                prose(current.task["title"].text).font(.headline)
-                if original["phase"] != attempt["phase"] || current.terminal {
-                    Text("The earlier decision has ended. This plan is shown for context.")
-                } else {
-                    Text("Reading this plan grants no approval. Close it to review the available decisions.")
-                }
-                DisclosureGroup("Plan details") {
-                    facts("Plan \(attempt["plan_hash"].text)\nRun \(attempt.id) · content \(attempt["content_revision"].text)")
-                }
                 ScrollView {
-                    VStack(alignment: .leading) {
+                    VStack(alignment: .leading, spacing: studio.gap) {
+                        prose(current.task["title"].text).font(.headline)
+                        if original["phase"] != attempt["phase"] || current.terminal {
+                            Text("The earlier decision has ended. This plan is shown for context.")
+                        } else {
+                            Text("Reading this plan grants no approval. Close it to review the available decisions.")
+                        }
+                        StudioDisclosure("Plan details") {
+                            facts("Plan \(attempt["plan_hash"].text)\nRun \(attempt.id) · content \(attempt["content_revision"].text)")
+                        }
                         prose(attempt["plan"].text)
                         current.planLinks
-                    }.padding(8)
+                    }.studioCard().padding(2)
                 }
             } else {
-                Text("The task or plan changed. The earlier text has been withdrawn.")
+                Text("The task or plan changed. Open the current plan before deciding.")
                 if sameTask && attempt["plan"].filled {
-                    Button("Show the current plan") { original = attempt }
+                    Button("Open current plan") { original = attempt }.desktopAction(.primary)
                 }
             }
         }.padding(20).frame(minWidth: 620, idealWidth: 740, minHeight: 420, idealHeight: 610)
@@ -1084,6 +1130,7 @@ private struct PlanReader: View {
 
 @MainActor
 private struct TaskControls: View {
+    @Environment(\.studio) private var studio
     let context: DecisionContext
     private var task: J { context.task }
     private var attempt: J { context.attempt }
@@ -1098,16 +1145,16 @@ private struct TaskControls: View {
     private var restart: [J] { context.matching("restart_candidates") }
 
     var body: some View {
-        panel("Run controls") {
+        DecisionPanel("Task controls", "slider.horizontal.3") {
             if context.decisions.isEmpty && !context.terminal {
-                Text("Run controls are unavailable. Refresh before continuing.")
+                Text("Task controls are unavailable. Refresh before continuing.")
             }
             if !context.needsTeamSetup, !context.queuedWriterTest,
                let blocker = context.decision.fields["primary_blocker"], blocker["message"].filled,
                blocker["message"] != task["progress"]["waiting_reason"] || context.terminal {
                 prose(blocker["message"].text)
-                let owner = blocker["owner"] == "human" ? "you" : blocker["owner"].words
-                if !owner.isEmpty { Text("Waiting on \(owner)").foregroundColor(.secondary) }
+                let owner = blocker["owner"].decisionOwner
+                if !owner.isEmpty { Text("Waiting on \(owner)").foregroundColor(studio.muted) }
             }
             if context.providerHeld {
                 Text("Work is on hold. Review the session and the provider’s instructions before continuing.")
@@ -1126,7 +1173,7 @@ private struct TaskControls: View {
                 }
             }
             if !context.controls.isEmpty {
-                DisclosureGroup("Control requests (\(context.controls.count))") {
+                StudioDisclosure("Earlier requests (\(context.controls.count))") {
                     rows(context.controls) { control in
                         prose("\(control["kind"].words) · \(control["state"].words) · \(control["updated_at"].localTime)")
                         if control["payload"]["next_action"].filled { prose(control["payload"]["next_action"].text) }
@@ -1137,15 +1184,15 @@ private struct TaskControls: View {
                 }
             }
             if !context.decisions.isEmpty {
-                DisclosureGroup("Requirements and blockers") {
+                StudioDisclosure("What needs to happen next") {
                     rows(context.decisions) { decision in
                         Divider()
-                        prose("\(decision["disposition"].words) · \(decision["ownership"]["owner"].words)")
+                        prose("\(decision["disposition"].words) · \(decision["ownership"]["owner"].decisionOwner)")
                         facts(decision["reason_code"].words)
                         if decision["primary_blocker"]["message"].filled { prose(decision["primary_blocker"]["message"].text) }
                         rows(decision["prerequisites"].items) { item in
                             let reason = item["message"].filled ? item["message"].text : item["code"].words
-                            prose("\(item["state"].words) · \(item["owner"].words) · \(reason)")
+                            prose("\(item["state"].words) · \(item["owner"].decisionOwner) · \(reason)")
                         }
                         if decision["next_action"]["operation"].filled {
                             facts("Next · \(decision["next_action"]["operation"].words) · \(decision["next_action"]["enabled"].flag ? "available" : "waiting")")
@@ -1166,13 +1213,13 @@ private struct TaskControls: View {
             let pending = verification
             let specialPause = pending["state"] == "awaiting_native_evidence"
             let fresh = context.actions.contains { $0["kind"] == "continue_fresh_dispatch" || $0["kind"] == "fresh_accounted_retry" }
-            HStack {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 175), alignment: .leading)], alignment: .leading) {
                 if context.allows("continue") && pending.isNull && !fresh && !context.queuedWriterTest && !context.run["probe_admission_id"].filled {
-                    Button("Continue") { context.control("continue", "Continue", "Resume automatic work on this task. Agents can use provider quota.") }
+                    Button("Continue automatically") { context.control("continue", "Continue automatically", "Resume automatic work on this task. Agents can use provider quota.") }
                 }
                 if context.allows("run_next") && pending.isNull && !context.queuedWriterTest && !context.run["probe_admission_id"].filled {
                     let prepare = task["lifecycle"] == "ready"
-                    let title = prepare ? "Prepare task" : "Run next"
+                    let title = prepare ? "Prepare workspace" : "Run one step"
                     Button(title) {
                         context.control("run_next", title, prepare ? "Prepare the workspace and pause before agent work." :
                             "Run one step and pause again. This can use provider quota.")
@@ -1224,8 +1271,8 @@ private struct TaskControls: View {
                 !session.id.isEmpty && $0["payload"]["manager_session_id"] == session["id"]
         }), session["has_newer_generation"].no {
             Text("The Manager is paused. Other agents may still be working.")
-            Button("Continue manager") {
-                context.control("continue_manager", "Continue manager", "Release the Manager hold for this task. Work can use provider quota.")
+            Button("Continue Manager") {
+                context.control("continue_manager", "Continue Manager", "Release the Manager hold for this task. Work can use provider quota.")
             }
         }
     }
@@ -1234,7 +1281,7 @@ private struct TaskControls: View {
         rows(context.actions) { action in
             let binding = action["binding"]
             Divider()
-            prose("\(action["kind"].words.capitalized) · \(action["owner"].words)").font(.headline)
+            prose("\(action["kind"].words.capitalized) · \(action["owner"].decisionOwner)").font(.headline)
             prose(action["reason"].text)
             if binding["session_id"].filled { facts("\(binding["role"].words) · session \(binding["session_id"].text)") }
             if action["waiting_for"].filled { prose("Waiting for " + action["waiting_for"].text) }
@@ -1244,15 +1291,15 @@ private struct TaskControls: View {
                 if context.beforeStart {
                     context.openTask
                 } else {
-                    Text("Check the provider version and sign-in. If this run can’t resume, start a new task with a supported agent.")
-                    Button("Check providers") { context.model.openProviders(.overview) }
+                    Text("Check the AI tool’s version and sign-in. If this run can’t resume, start a new task with a supported agent.")
+                    Button("Check AI tools") { context.model.openProviders(.overview) }
                 }
             } else if context.offered(action) {
                 continuation(action, binding)
             } else if !action["enabled"].flag {
-                Text("This action is currently unavailable.").foregroundColor(.secondary)
+                Text("This action is unavailable.").foregroundColor(studio.muted)
             } else if !context.matches(binding) {
-                Text("The request no longer matches this task. Refresh to see the current decision.").foregroundColor(.orange)
+                Text("The request no longer matches this task. Refresh to see the current decision.").foregroundColor(studio.colors.warning)
             }
         }
     }
@@ -1265,7 +1312,7 @@ private struct TaskControls: View {
         let launch = session["launch"]
         guard !session.isNull, launch["provider"] == session["provider"], launch["provider"].filled,
               launch["model"].filled, launch["effort"].filled else {
-            context.model.showError("The retained CLI profile is unavailable. Refresh and review restart options in Diagnostics.")
+            context.model.showError("The previous agent settings are unavailable. Refresh and review restart options in Diagnostics.")
             return
         }
         preflightTripResume(launch, model: context.model, expectedVersion: launch["executable_version"].text) { warning in
@@ -1301,7 +1348,7 @@ private struct TaskControls: View {
                 if action["operation"] == "restart_resume" {
                     Button("Resume after restart") {
                         confirmResume(session, "Resume after restart", ["kind": "restart_resume", "session_ids": [binding["session_id"]]],
-                                      "Request this session only. Admission may be queued.\n" + detail)
+                                      "Resume only this session. It may need to wait for a slot.\n" + detail)
                     }
                 } else {
                     Button("Continue with a new session") { context.control("continue", "Continue with a new session", detail) }
@@ -1332,7 +1379,7 @@ private struct TaskControls: View {
                         "session_id": session["id"], "role_generation_id": session["role_generation_id"],
                         "transcript_epoch": session["transcript_epoch"], "process_identity": binding["process_identity"]],
                         (force ? "Force stopping can interrupt writes.\n" : "") + detail + "\n" + evidenceLines(binding["process_identity"]))
-                }
+                }.desktopAction(force ? .destructive : .secondary)
             }
         case ("recover_workspace_reservation", "recover_workspace_reservation"):
             if binding["workspace_id"].filled && context.recoveries.contains(where: {
@@ -1373,7 +1420,7 @@ private struct TaskControls: View {
     private func workspaceActions(_ binding: J) -> some View {
         HStack {
             ForEach(["retry", "cancel"], id: \.self) { action in
-                let title = action == "retry" ? "Inspect and retry workspace reservation" : "Verify and cancel reservation"
+                let title = action == "retry" ? "Check workspace and retry" : "Check workspace and cancel reservation"
                 Button(title) {
                     context.submit(title, ["kind": .string(action + "_workspace_reservation"), "task_id": task["id"],
                         "attempt_id": attempt["id"], "expected_version": context.version, "workspace_id": binding["workspace_id"]],
@@ -1413,7 +1460,7 @@ private struct ReviewExtension: View {
             ["in_progress", "validation", "awaiting_review"].contains(context.task["lifecycle"].text) &&
             budget["attempt_id"] == context.attempt["id"] && budget["remaining"] == 0 &&
             (budget["spent"].number ?? 5) < 5 && context.attempt["final_repair_round"] == 0 {
-            let title = "Allow one more \(kind.text) review"
+            let title = "Allow one more paid \(kind.text) review"
             let prior = previous.isEmpty ? "" : "\nPrevious request \(previous)"
             Button(title) {
                 context.submit(title, ["kind": "extend_review_budget", "task_id": context.task["id"],
@@ -1426,6 +1473,7 @@ private struct ReviewExtension: View {
 
 @MainActor
 struct InboxReviewBar: View {
+    @Environment(\.studio) private var studio
     let context: DecisionContext
 
     var body: some View {
@@ -1459,7 +1507,7 @@ struct InboxReviewBar: View {
                                  ? "Queued. This project uses manual starts."
                                  : "Queued. Eligible tasks can start automatically.")
                         } else {
-                            Text("Review the draft and check what’s needed to queue it.")
+                            Text("Open Task settings to see what’s needed to queue this draft.")
                         }
                         Spacer()
                         Button("Task settings") { context.model.navigate(.tickets) }
@@ -1479,14 +1527,16 @@ struct InboxReviewBar: View {
             }
         }
         .font(.callout)
+        .foregroundColor(studio.colors.text)
+        .buttonStyle(StudioAction(style: .secondary))
     }
 
     private var nextStep: String {
         if context.task["task_access"]["state"] == "blocked" { return "Revoke access in Overview and review the task." }
         if let step = context.task.automaticTaskStep { return step + " under this task’s full access." }
         switch context.phase {
-        case "awaiting_plan_approval": return "Review the complete plan before approval."
-        case "awaiting_implementation_authorization": return "Review the approved file scope."
+        case "awaiting_plan_approval": return "Review the plan. File changes need separate permission."
+        case "awaiting_implementation_authorization": return "Decide whether agents can edit the assigned files."
         case "checks", "awaiting_checks":
             let complete = context.single ? context.singleChecksComplete && !context.run["selected_check_ids"].items.isEmpty
                 : context.requiredChecksComplete
@@ -1563,7 +1613,7 @@ private extension DecisionContext {
         if !model.storageAvailable { return "Refresh to check request storage before deciding." }
         if !current || !targetMatches || !showsResultDecision { return "This request changed. Refresh the task." }
         if !single && (!reviewingResult || !exactSnapshot || attempt["accepted_snapshot_id"] != snapshot["id"]) {
-            return "The saved files don’t match the handoff. Refresh to check the latest result."
+            return "The saved files don’t match the submitted result. Refresh before accepting."
         }
         if single && !boundResult { return "Refresh to verify the agent’s result and saved files." }
         return nil
@@ -1584,7 +1634,7 @@ private extension DecisionContext {
         if matching("trip_lanes").contains(where: { $0["required"].yes && $0["state"] != "yielded" }) {
             return "Waiting for all required file assignments to finish."
         }
-        if attempt["manager_conformance_revision"].number == nil { return "Waiting for the manager’s handoff." }
+        if attempt["manager_conformance_revision"].number == nil { return "Waiting for the Manager to submit the result." }
         guard let final = currentReview("final") else {
             return page == .inbox ? "Open Decisions to check the final review for this result." :
                 "Final verification couldn’t be matched to this result. Refresh and review the history."
@@ -1610,6 +1660,7 @@ private extension DecisionContext {
 
 @MainActor
 private struct ResultDecision: View {
+    @Environment(\.studio) private var studio
     let context: DecisionContext
 
     var body: some View {
@@ -1618,7 +1669,7 @@ private struct ResultDecision: View {
                 .id(target.key + [context.run["guidance_change_hash"].text])
         } else {
             HStack {
-                Text("Acceptance is blocked. The saved result couldn’t be verified.").foregroundColor(.orange)
+                Text("We couldn’t verify the saved result. Refresh before accepting.").foregroundColor(studio.colors.warning)
                 Spacer()
                 Button("Refresh") { context.model.refresh() }.disabled(context.model.refreshing)
             }
@@ -1628,6 +1679,7 @@ private struct ResultDecision: View {
 
 @MainActor
 private struct ResultActions: View {
+    @Environment(\.studio) private var studio
     let context: DecisionContext
     @ObservedObject private var model: DesktopModel
     @StateObject private var comparison: SavedComparison
@@ -1655,8 +1707,8 @@ private struct ResultActions: View {
             target.isCurrent(model) && comparison.verified
     }
     private var acceptanceEffect: String {
-        let effect = context.main ? "Changes stay in your original folder. Nothing is committed." :
-            "Your original folder stays unchanged. Export or apply these changes separately."
+        let effect = context.main ? "Edits stay in your original folder. Accepting won’t commit them." :
+            "Accepting records your decision. Export or apply the edits separately to change your original folder."
         let queue = ProjectQueue(model.workspaceIndex.byProject[context.project.id] ?? [])
         guard context.main, let next = queue.waiting.first(where: { $0.originalFolder }) else { return effect }
         if context.project["queue_paused"].flag { return effect + " This project uses manual starts." }
@@ -1673,72 +1725,21 @@ private struct ResultActions: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                ViewChanges(context: context, comparison: comparison)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: comparison.summary)
-                    if comparison.verified && comparison.unavailable.isEmpty {
-                        Text(verbatim: comparison.previewSummary).font(.caption)
-                    } else if let path = comparison.firstEdit {
-                        Text(verbatim: path).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
-                            .textSelection(.enabled).help(path)
-                    }
-                }.font(.callout).foregroundColor(.secondary)
-                Spacer(minLength: 0)
-                if !draft.isEmpty {
-                    Button(review.title) { showNotes.toggle() }.disabled(comparison.commentSheetOpen)
-                        .sheet(isPresented: $showNotes) {
-                            ReviewNotes(model: model, comparison: comparison).padding().frame(width: 420)
-                        }
-                }
-            }
-            PreviewStatus(comparison: comparison)
-            if context.page == .inbox {
-                UnsentReviewDrafts(model: model, excluding: target.reviewScope, taskID: context.task.id)
-            }
-            ReviewSaveStatus(model: model, target: target)
-            if comparison.commentSheetOpen {
-                Text("Finish the open comment in Changes before deciding.").foregroundColor(.orange)
-            }
-            if let issue = model.reviewIssue(target) {
-                Text(verbatim: issue).foregroundColor(.orange)
-            }
-            if comparison.loading {
-                Text("Verifying files before acceptance…").foregroundColor(.secondary)
-            } else if !comparison.error.isEmpty || !comparison.unverified.isEmpty {
-                HStack {
-                    Text("Verify the saved files before accepting. Check that the original project is in place.").foregroundColor(.red)
-                    Button("Check again") { comparison.load(model, retry: true) }
-                }
-                DisclosureGroup("Expected project folder") {
-                    Text(verbatim: context.project["repository_path"].text).textSelection(.enabled)
-                    context.projectPanel("Repository", title: "Review project folder")
-                }
-            }
+            ScrollView {
+                reviewDetails.fixedSize(horizontal: false, vertical: true)
+            }.frame(minHeight: 62, maxHeight: comparison.editingFeedback ? 112 : 158)
+            Divider()
             if comparison.editingFeedback {
                 editor
             } else {
-                if let reason = context.acceptanceBlock { Text(verbatim: reason).foregroundColor(.orange) }
-                if let reason = context.changesBlock, reason != context.acceptanceBlock {
-                    Text(verbatim: reason).foregroundColor(.secondary)
-                    if context.inactiveWriter {
-                        Button("Review project setup") { model.openProjectSetup() }.desktopAction(.navigation)
-                    }
-                }
-                if context.single && !context.run["guidance_changes"].items.isEmpty {
-                    Text("Accepting also approves the instruction file changes listed above.").foregroundColor(.orange)
-                }
-                Text(verbatim: acceptanceEffect)
-                if !draft.isEmpty {
-                    Text("Finish or discard your saved feedback before accepting.").foregroundColor(.orange)
-                }
                 HStack {
                     if let form = model.reviewForm(target) {
                         Button("Discard feedback…", role: .destructive) { _ = model.discardForm(form) }
+                            .desktopAction(.destructive)
                             .disabled(comparison.commentSheetOpen || model.pending != nil || model.busy || model.readOnly || model.confirmation != nil)
                     }
                     Spacer()
-                    Button(context.inactiveWriter ? "Prepare follow-up…" : draft.isEmpty ? "Request changes…" : "Edit and send…") {
+                    Button(context.inactiveWriter ? "Prepare follow-up…" : draft.isEmpty ? "Request changes…" : "Review feedback…") {
                         comparison.editingFeedback = true
                     }.desktopAction(.secondary).disabled(!canEdit)
                     Button("Accept result…") { submit(rework: false) }
@@ -1761,6 +1762,71 @@ private struct ResultActions: View {
         }
     }
 
+    private var reviewDetails: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                ViewChanges(context: context, comparison: comparison)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: comparison.summary).font(.headline).foregroundColor(studio.colors.text)
+                    if comparison.verified && comparison.unavailable.isEmpty {
+                        Text(verbatim: comparison.previewSummary).font(.caption)
+                    } else if let path = comparison.firstEdit {
+                        Text(verbatim: path).font(.caption.monospaced())
+                            .textSelection(.enabled).help(path)
+                    }
+                }.font(.callout).foregroundColor(studio.muted)
+                Spacer(minLength: 0)
+                if !draft.isEmpty {
+                    Button(review.title) { showNotes.toggle() }.desktopAction(.navigation).disabled(comparison.commentSheetOpen)
+                        .sheet(isPresented: $showNotes) {
+                            ReviewNotes(model: model, comparison: comparison).padding().frame(width: 420).studioRoot()
+                        }
+                }
+            }
+            PreviewStatus(comparison: comparison)
+            if context.page == .inbox {
+                UnsentReviewDrafts(model: model, excluding: target.reviewScope, taskID: context.task.id)
+            }
+            ReviewSaveStatus(model: model, target: target)
+            if comparison.commentSheetOpen {
+                Text("Finish the open comment in Changes before deciding.").foregroundColor(studio.colors.warning)
+            }
+            if let issue = model.reviewIssue(target) {
+                Text(verbatim: issue).foregroundColor(studio.colors.warning)
+            }
+            if comparison.loading {
+                ProgressView("Checking saved files before acceptance…").controlSize(.small)
+            } else if !comparison.error.isEmpty || !comparison.unverified.isEmpty {
+                HStack {
+                    Text("Verify the saved files before accepting. Check that the original project is in place.").foregroundColor(studio.colors.bad)
+                    Button("Check again") { comparison.load(model, retry: true) }.desktopAction(.secondary)
+                }
+                StudioDisclosure("Expected project folder") {
+                    Text(verbatim: context.project["repository_path"].text).textSelection(.enabled)
+                    context.projectPanel("Repository", title: "Review project folder")
+                }
+            }
+            if !comparison.editingFeedback {
+                if let reason = context.acceptanceBlock { Text(verbatim: reason).foregroundColor(studio.colors.warning) }
+                if let reason = context.changesBlock, reason != context.acceptanceBlock {
+                    Text(verbatim: reason).foregroundColor(studio.muted)
+                    if context.inactiveWriter {
+                        Button("Review project setup") { model.openProjectSetup() }.desktopAction(.navigation)
+                    }
+                }
+                if context.single && !context.run["guidance_changes"].items.isEmpty {
+                    Text("Accepting also approves the instruction file changes listed above.").foregroundColor(studio.colors.warning)
+                }
+                Label { Text(verbatim: acceptanceEffect) } icon: {
+                    Image(systemName: context.main ? "folder" : "doc.on.doc").foregroundColor(studio.colors.accent)
+                }
+                if !draft.isEmpty {
+                    Text("Finish or discard your saved feedback before accepting.").foregroundColor(studio.colors.warning)
+                }
+            }
+        }
+    }
+
     @ViewBuilder private var editor: some View {
         entry("Feedback for the agent", Binding(get: { review.feedback }, set: { value in
             model.updateReview(target) { $0.feedback = value }
@@ -1770,7 +1836,7 @@ private struct ResultActions: View {
                 .disabled(!context.attempt["plan_hash"].filled)
             if !context.attempt["plan_hash"].filled { Text("No approved plan is available to keep.") }
         }
-        if let reason = context.changesBlock { Text(verbatim: reason).foregroundColor(.orange) }
+        if let reason = context.changesBlock { Text(verbatim: reason).foregroundColor(studio.colors.warning) }
         if context.inactiveWriter {
             Text("The new draft includes the task and result IDs. Files and permissions stay with this task. Your feedback stays here too.")
         }
@@ -1782,7 +1848,7 @@ private struct ResultActions: View {
                 DesktopHelp("Send feedback", "Sending starts another run and can use provider credits. Your feedback and line comments, including file names and line numbers, use \(byteCount) of \(ReviewNote.limit) bytes.")
             }
             Spacer()
-            Button("Hide feedback") { comparison.editingFeedback = false }.keyboardShortcut(.cancelAction)
+            Button("Hide feedback") { comparison.editingFeedback = false }.desktopAction(.secondary).keyboardShortcut(.cancelAction)
                 .help("Keep editing later on this Mac.")
             if context.inactiveWriter {
                 Button("Draft follow-up") {
@@ -1814,7 +1880,7 @@ private struct ResultActions: View {
                 "result_binding_id": result["id"], "candidate_hash": result["candidate_hash"]]
             if rework {
                 command["feedback"] = .string(draft)
-                effect += " The agent gets a fresh conversation and needs new check permissions.\n\n" + draft
+                effect += " The agent starts a new conversation. You’ll review check permissions again.\n\n" + draft
             } else {
                 command["guidance_change_hash"] = context.run["guidance_change_hash"]
                 let changes = context.run["guidance_changes"].items
@@ -1868,10 +1934,13 @@ struct PlanChangeBudget {
 
 @MainActor
 private struct PlanConsent: View {
+    @Environment(\.studio) private var studio
     let context: DecisionContext
     private var attempt: J { context.attempt }
     private var task: J { context.task }
     @State private var editingPlan: J = .null
+    @State private var feedbackHidden = false
+    @State private var confirmingDiscard = false
     @State private var feedback = ""
 
     var body: some View {
@@ -1882,6 +1951,14 @@ private struct PlanConsent: View {
         .font(.callout)
         .disabled(context.model.pending != nil || !context.current || !context.targetMatches)
         .protectEdits(context.model, name: "plan feedback", when: !feedback.isEmpty)
+        .alert("Discard your plan feedback?", isPresented: $confirmingDiscard) {
+            Button("Keep feedback", role: .cancel) {}
+            Button("Discard feedback", role: .destructive) {
+                editingPlan = .null
+                feedbackHidden = false
+                feedback = ""
+            }
+        }
     }
 
     @ViewBuilder
@@ -1896,39 +1973,50 @@ private struct PlanConsent: View {
         let ready = hasChecks && reviewed && (next.isNull || context.exactPlanAction(next, "approve_plan"))
         let budget = PlanChangeBudget(task, attempt: attempt)
         let issue = revisionIssue(reviewed: reviewed, budget: budget)
-        if !editingPlan.isNull {
+        if !editingPlan.isNull && !feedbackHidden {
             changeEditor(budget: budget, issue: issue)
         } else {
-            HStack {
+            VStack(alignment: .leading, spacing: 6) {
                 VStack(alignment: .leading, spacing: 5) {
                     if !hasChecks && !context.state["trip_checks"].items.contains(where: {
                         $0["project_id"] == context.project["id"] &&
                             $0["config_revision_id"] == attempt["config_revision_id"] && $0["enabled"].yes
                     }) {
                         Text("This run has no available tests. Finish or cancel it before adding a test in project settings.")
-                            .foregroundColor(.orange)
+                            .foregroundColor(studio.colors.warning)
                         context.projectPanel("Tests", title: "Review project tests")
                     } else if !hasChecks {
-                        Text("This plan has no checks. Ask the Manager to include a project check.").foregroundColor(.orange)
+                        Text("Ask the Manager to add a required check. Without one, work will stop at Checks.").foregroundColor(studio.colors.warning)
                     } else if !ready {
-                        Text("Waiting for a matching plan and independent approval.").foregroundColor(.secondary)
+                        Text("Waiting for a matching plan and independent approval for this version.").foregroundColor(studio.muted)
                     } else {
-                        Text("Review the plan, files and checks. File changes need separate permission.")
+                        Text("Approve the plan only. File changes need separate permission.")
                     }
-                    if let issue { Text(verbatim: issue).foregroundColor(.secondary) }
+                    if let issue { Text(verbatim: issue).foregroundColor(studio.muted) }
+                    if feedbackHidden { Text("Send or discard your plan feedback before approving.").foregroundColor(studio.colors.warning) }
                 }
-                Spacer()
-                Button("Request plan changes…") {
-                    editingPlan = attempt["plan_hash"]
-                    if !hasChecks {
-                        feedback = "Select a project check that verifies this task. Explain what it covers in the revised plan."
+                HStack {
+                    Spacer()
+                    if feedbackHidden {
+                        Button("Discard feedback…", role: .destructive) { confirmingDiscard = true }
+                            .desktopAction(.destructive)
                     }
-                }.desktopAction(.secondary).disabled(issue != nil)
-                Button("Approve plan") {
-                    context.submit("Approve plan", ["kind": "approve_plan", "task_id": task["id"], "attempt_id": attempt["id"],
-                        "expected_version": context.version, "plan_hash": attempt["plan_hash"]],
-                        "Approve the complete reviewed plan. This gives no permission to edit files.")
-                }.desktopAction(.primary).disabled(!ready)
+                    Button(feedbackHidden ? "Resume plan feedback" : "Request plan changes…") {
+                        if feedbackHidden {
+                            feedbackHidden = false
+                        } else {
+                            editingPlan = attempt["plan_hash"]
+                            if !hasChecks {
+                                feedback = "Select a project check that verifies this task. Explain what it covers in the revised plan."
+                            }
+                        }
+                    }.desktopAction(.secondary).disabled(!feedbackHidden && issue != nil)
+                    Button("Approve plan") {
+                        context.submit("Approve plan", ["kind": "approve_plan", "task_id": task["id"], "attempt_id": attempt["id"],
+                            "expected_version": context.version, "plan_hash": attempt["plan_hash"]],
+                            "Approve this reviewed plan. Agents still need permission to edit files.")
+                    }.desktopAction(.primary).disabled(!ready || !feedback.isEmpty)
+                }
             }
         }
     }
@@ -1944,7 +2032,7 @@ private struct PlanConsent: View {
             return "Check the current task status before requesting changes."
         }
         guard let budget else { return "Refresh to check how many plan reviews remain." }
-        guard budget.canRequest else { return "This task has reached the five-review limit. Start a new task for further changes." }
+        guard budget.canRequest else { return "All five plan reviews are used. Start a new task for further changes." }
         return context.allows("request_plan_changes") ? nil : "The service can’t request changes now. Refresh and review the task."
     }
 
@@ -1952,16 +2040,16 @@ private struct PlanConsent: View {
         let message = feedback.trimmed
         return VStack(alignment: .leading, spacing: 6) {
             entry("What should the Manager change in the plan?", $feedback, limit: 4096)
-            if let issue { Text(verbatim: issue).foregroundColor(.orange) }
-            else if message.isEmpty { Text("Describe the changes before sending.").foregroundColor(.secondary) }
-            else if let budget { Text(verbatim: budget.effect).foregroundColor(.secondary) }
+            if let issue { Text(verbatim: issue).foregroundColor(studio.colors.warning) }
+            else if message.isEmpty { Text("Describe the changes before sending.").foregroundColor(studio.muted) }
+            else if let budget { Text(verbatim: budget.effect).foregroundColor(studio.muted) }
             HStack {
                 if !message.isEmpty { CopyReviewText(title: "Copy feedback", text: feedback) }
                 Spacer()
-                Button("Cancel") {
-                    editingPlan = .null
-                    feedback = ""
-                }.keyboardShortcut(.cancelAction)
+                Button(feedback.isEmpty ? "Cancel" : "Hide feedback") {
+                    if feedback.isEmpty { editingPlan = .null }
+                    else { feedbackHidden = true }
+                }.desktopAction(.secondary).keyboardShortcut(.cancelAction)
                 Button("Send plan feedback…") {
                     guard let budget, issue == nil, editingPlan == attempt["plan_hash"] else { return }
                     let effect = budget.effect + "\nThe Manager and Plan Reviewer can use provider quota. " +
@@ -1983,11 +2071,11 @@ private struct PlanConsent: View {
         let action = context.actions.first { $0["kind"] == "authorize_implementation" } ?? .null
         let ready = context.planMatches && action["binding"]["config_revision_id"].filled &&
             context.exactPlanAction(action, "authorize_implementation")
-        let effect = "Allow agents to edit the files assigned in this plan. This can use provider quota."
+        let effect = "Agents can edit the files assigned in this plan. Work may use AI credits."
         return HStack {
             VStack(alignment: .leading, spacing: 5) {
                 Text(verbatim: effect)
-                if !ready { Text("The request doesn’t match the current plan. Refresh before allowing edits.").foregroundColor(.orange) }
+                if !ready { Text("The request doesn’t match the current plan. Refresh before allowing edits.").foregroundColor(studio.colors.warning) }
             }
             Spacer()
             Button("Allow file changes") {
@@ -2002,11 +2090,17 @@ private struct PlanConsent: View {
     }
 }
 
+private struct TripReasonDraft: Equatable {
+    let decision: [String]
+    let text: String
+}
+
 @MainActor
 private struct TripDecisions: View {
+    @Environment(\.studio) private var studio
     let context: DecisionContext
-    @State private var feedback = ""
-    @State private var justification = ""
+    @State private var feedback: TripReasonDraft?
+    @State private var justification: TripReasonDraft?
 
     private var task: J { context.task }
     private var attempt: J { context.attempt }
@@ -2014,12 +2108,26 @@ private struct TripDecisions: View {
     private var lanes: [J] { context.matching("trip_lanes") }
     private var migration: J { context.actions.first { $0["kind"] == "migrate_attempt" } ?? .null }
     private var required: [J] { selected.filter { $0["required"].flag } }
+    private var decisionKey: [String] {
+        context.key + [context.phase, attempt["plan_hash"].text, attempt["candidate_hash"].text]
+    }
+    private var needsChecks: Bool {
+        context.live && migration.isNull && context.phase == "checks" && required.isEmpty &&
+            attempt["candidate_hash"].digest && attempt["status"] == "needs_input" && task["attention"] == "needs_input"
+    }
+    private var explorer: J? {
+        guard context.live, migration.isNull else { return nil }
+        return context.actions.first { $0["kind"] == "authorize_additional_explorer" }
+    }
+    private func explorerKey(_ action: J) -> [String] {
+        decisionKey + [action.id, action["operation"].text, action["binding"]["stage"].text, action["reason"].text]
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             if context.showsResultDecision {
                 result
-                DisclosureGroup("Plan and review details") {
+                StudioDisclosure("Plan and review details") {
                     if attempt["plan"].filled { plan }
                     reviews
                     transitions
@@ -2027,23 +2135,52 @@ private struct TripDecisions: View {
             } else if ["awaiting_plan_approval", "awaiting_implementation_authorization"].contains(context.phase) {
                 plan
             } else if attempt["plan"].filled {
-                DisclosureGroup("Plan and file assignments") { plan }
+                StudioDisclosure("Plan and file assignments") { plan }
             }
             if !migration.isNull { migrate }
-            if context.live && migration.isNull {
-                if context.phase == "checks" && required.isEmpty && attempt["candidate_hash"].digest &&
-                    attempt["status"] == "needs_input" && task["attention"] == "needs_input" {
-                    missingChecks
+            if let draft = feedback, !needsChecks || draft.decision != decisionKey {
+                earlierDraft("Missing check feedback", draft) {
+                    if feedback == draft { feedback = nil }
                 }
-                if let action = context.actions.first(where: { $0["kind"] == "authorize_additional_explorer" }) {
-                    explorerApproval(action)
-                }
-                if !context.showsResultDecision { transitions }
+            } else if needsChecks {
+                missingChecks
             }
+            if let draft = justification, explorer.map(explorerKey) != draft.decision {
+                earlierDraft("Explorer reason", draft) {
+                    if justification == draft { justification = nil }
+                }
+            } else if let explorer {
+                explorerApproval(explorer)
+            }
+            if context.live && migration.isNull && !context.showsResultDecision { transitions }
             if context.planDecision {
-                DisclosureGroup("Plan reviews") { reviews }
+                StudioDisclosure("Plan reviews") { reviews }
             } else if !context.showsResultDecision { reviews }
         }
+        .id(decisionKey)
+        .protectEdits(context.model, name: "missing check feedback", when: feedback != nil)
+        .protectEdits(context.model, name: "Explorer reason", when: justification != nil)
+    }
+
+    private func earlierDraft(_ title: String, _ draft: TripReasonDraft, discard: @escaping () -> Void) -> some View {
+        DecisionPanel(title, "doc.text") {
+            Text("This request changed. Copy your earlier draft before discarding it.")
+            prose(draft.text)
+            HStack {
+                CopyReviewText(title: "Copy draft", text: draft.text)
+                Button("Discard draft", role: .destructive, action: discard).desktopAction(.destructive)
+            }
+        }
+    }
+
+    private func reason(_ draft: Binding<TripReasonDraft?>, for key: [String]) -> Binding<String> {
+        Binding(get: {
+            guard let value = draft.wrappedValue, value.decision == key else { return "" }
+            return value.text
+        }, set: { text in
+            if let value = draft.wrappedValue, value.decision != key { return }
+            draft.wrappedValue = text.isEmpty ? nil : TripReasonDraft(decision: key, text: text)
+        })
     }
 
     private var transitions: some View {
@@ -2053,20 +2190,29 @@ private struct TripDecisions: View {
     }
 
     private var plan: some View {
-        panel("TRIP plan") {
+        DecisionPanel("TRIP plan", "list.number") {
             if attempt["plan"].filled {
-                DisclosureGroup("Read the complete plan here") { prose(attempt["plan"].text) }
+                if context.planDecision {
+                    if context.planMatches, let review = context.currentReview("plan"),
+                       review["delivery_state"] == "finished", review["verdict"] == "approved" {
+                        StudioBadge("Independent review passed", .success)
+                    }
+                    prose(attempt["plan"].text)
+                } else {
+                    StudioDisclosure("Complete plan") { prose(attempt["plan"].text) }
+                }
                 context.planLinks
-                DisclosureGroup("Plan details") {
+                StudioDisclosure("Plan details") {
                     facts("Plan SHA-256 · \(attempt["plan_hash"].text)\nContent revision · \(attempt["content_revision"].text)")
                 }
-                if !context.planMatches { Text("The plan text couldn’t be verified. Refresh before deciding.").foregroundColor(.orange) }
+                if !context.planMatches { Text("The plan text couldn’t be verified. Refresh before deciding.").foregroundColor(studio.colors.warning) }
             } else {
-                Text("The complete plan is missing. Refresh before deciding.").foregroundColor(.orange)
+                Text("The complete plan is missing. Refresh before deciding.").foregroundColor(studio.colors.warning)
             }
             if !lanes.isEmpty {
-                Text("File assignments").font(.headline)
+                Text("Who can change which files").font(.headline)
                 rows(lanes) { lane in
+                    Divider()
                     prose("\(lane["lane_key"].text) · \(lane["state"].words) · \(lane["required"].yes ? "required" : "optional")")
                     facts("May edit\n" + evidenceLines(lane["owned_paths"]))
                     if !lane["shared_paths"].items.isEmpty { facts("Shared\n" + evidenceLines(lane["shared_paths"])) }
@@ -2079,9 +2225,9 @@ private struct TripDecisions: View {
                 }
             }
             if context.planDecision {
-                prose(context.workspace)
-                if required.isEmpty {
-                    Text("This plan has no required check. Work will stop at Checks until a new plan selects one.").foregroundColor(.orange)
+                prose(context.workspace).font(.headline)
+                if required.isEmpty && context.phase != "awaiting_plan_approval" {
+                    Text("Work will stop at Checks until a plan includes a required check.").foregroundColor(studio.colors.warning)
                 }
             }
         }
@@ -2092,7 +2238,7 @@ private struct TripDecisions: View {
         let title = attempt["plan_hash"].isNull ? "Finish workflow migration" : "Move to current workflow"
         let ready = context.live && context.exactPlanAction(migration, "migrate_attempt") &&
             binding["config_revision_id"].filled && (!attempt["plan"].filled || context.planMatches)
-        return panel("Workflow migration") {
+        return DecisionPanel("Update this workflow", "arrow.triangle.2.circlepath") {
             prose(migration["reason"].text)
             facts("Reviewed plan \(binding["plan_hash"].text)\nConfiguration \(binding["config_revision_id"].text)")
             Button(title) {
@@ -2107,46 +2253,56 @@ private struct TripDecisions: View {
 
     private func explorerApproval(_ action: J) -> some View {
         let binding = action["binding"]
+        let draft = justification
+        let text = draft?.text ?? ""
         let ready = context.offered(action) && action["operation"] == "authorize_additional_explorer" &&
             binding["task_id"] == task["id"] && binding["attempt_id"] == attempt["id"] &&
             binding["expected_task_version"] == context.version && binding["stage"] == "rescue"
-        return panel("Additional Explorer call") {
+        return DecisionPanel("One more Explorer request", "magnifyingglass") {
             prose(action["reason"].text)
-            Text("This extra call can use provider quota.")
-            entry("Why is one extra rescue call needed?", $justification, limit: 4000)
+            Text("This request can use AI credits.")
+            entry("Why is another investigation needed?", reason($justification, for: explorerKey(action)), limit: 4000)
             if !ready { Text("Refresh to check the current request.") }
-            else if justification.trimmed.isEmpty { Text("Give a reason before allowing another call.") }
-            Button("Approve one more Explorer call") {
-                context.submit("Approve one more Explorer call", ["kind": "trip", "action": "authorize_additional_explorer",
+            else if text.trimmed.isEmpty { Text("Give a reason before allowing another request.") }
+            Button("Allow one more Explorer request") {
+                guard let draft, draft == justification, draft.decision == explorerKey(action) else { return }
+                context.submit("Allow one more Explorer request", ["kind": "trip", "action": "authorize_additional_explorer",
                     "task_id": task["id"], "attempt_id": attempt["id"], "expected_task_version": context.version,
-                    "stage": "rescue", "justification": .string(justification.trimmed)],
-                    "Allow one additional rescue call.\n\n" + justification.trimmed)
-            }.disabled(!ready || justification.trimmed.isEmpty || justification.utf8.count > 4000)
+                    "stage": "rescue", "justification": .string(text.trimmed)],
+                    "Allow one extra Explorer request. This can use AI credits.\n\n" + text.trimmed) {
+                    if justification == draft { justification = nil }
+                }
+            }.disabled(!ready || text.trimmed.isEmpty || text.utf8.count > 4000)
         }
     }
 
     private var missingChecks: some View {
-        panel("Return to planning") {
+        let draft = feedback
+        let text = draft?.text ?? ""
+        return DecisionPanel("Return to planning", "arrow.uturn.backward") {
             Text("The saved result has no required check. A new run needs a plan, review and approval.")
-            entry("Which verification is missing?", $feedback, limit: 4096)
-            if feedback.trimmed.isEmpty { Text("Describe the missing check to request a new plan.") }
+            entry("Which verification is missing?", reason($feedback, for: decisionKey), limit: 4096)
+            if text.trimmed.isEmpty { Text("Describe the missing check to request a new plan.") }
             if context.providerHeld { Text("Review the stopped agent in Sessions before requesting a new plan.") }
             Button("Request a new plan…") {
+                guard let draft, draft == feedback, draft.decision == decisionKey else { return }
                 context.submit("Request a new plan", ["kind": "replan_missing_checks", "task_id": task["id"], "attempt_id": attempt["id"],
-                    "expected_version": context.version, "candidate_hash": attempt["candidate_hash"], "reason": .string(feedback.trimmed)],
-                    "Use this candidate as the starting point for a new plan.\n\n" + feedback.trimmed)
-            }.desktopAction(.primary).disabled(feedback.trimmed.isEmpty || feedback.utf8.count > 4096 || context.providerHeld)
+                    "expected_version": context.version, "candidate_hash": attempt["candidate_hash"], "reason": .string(text.trimmed)],
+                    "Use this candidate as the starting point for a new plan.\n\n" + text.trimmed) {
+                    if feedback == draft { feedback = nil }
+                }
+            }.desktopAction(.primary).disabled(text.trimmed.isEmpty || text.utf8.count > 4096 || context.providerHeld)
         }
     }
 
     private var result: some View {
-        panel("Review the result") {
+        DecisionPanel("Review the result", "doc.text.magnifyingglass") {
             let final = context.currentReview("final")
             if context.exactSnapshot {
                 prose("Files saved " + context.snapshot["created_at"].localTime).font(.headline)
                 prose(context.workspace)
             } else {
-                Text("The saved files are missing or out of date. Refresh before deciding.").foregroundColor(.orange)
+                Text("The saved files are missing or out of date. Refresh before deciding.").foregroundColor(studio.colors.warning)
             }
             if let final, final["delivery_state"] == "finished" {
                 prose("Final verification · " + final["verdict"].words)
@@ -2154,13 +2310,13 @@ private struct TripDecisions: View {
                     Text("The verifier’s session is outside the current list. Check the review history below.")
                 }
                 if final["feedback"].filled {
-                    DisclosureGroup("Final verifier’s report") { prose(final["feedback"].text) }
+                    StudioDisclosure("Final verifier’s report") { prose(final["feedback"].text) }
                     context.reviewLinks(final)
                 }
             } else {
                 Text("Current final verification is unconfirmed. Check the review history below.")
             }
-            DisclosureGroup("Result details") {
+            StudioDisclosure("Result details") {
                 facts("Candidate \(attempt["candidate_hash"].text)\nSnapshot \(attempt["accepted_snapshot_id"].text)\nManager conformance revision \(attempt["manager_conformance_revision"].digits)")
             }
         }
@@ -2177,17 +2333,19 @@ private struct TripDecisions: View {
             payload["source_phase"] == attempt["phase"] && payload["plan_hash"] == attempt["plan_hash"] &&
             payload["candidate_hash"] == attempt["candidate_hash"] && !payload["evidence"].items.isEmpty && allowed.contains(route)
         let safe = manager["status"] == "exited" || (manager["status"] == "running" && manager["readiness"] == "idle_candidate")
-        let change = payload["source_phase"].words + " → " + payload["phase"].words
-        return panel("Manager proposal") {
+        let destination = payload["phase"] == "human_review" ? "your review" : payload["phase"].words
+        let change = payload["source_phase"].words + " → " + destination
+        return DecisionPanel("Manager proposal", "arrow.right.circle") {
             prose(change)
             evidence("Supporting evidence", payload["evidence"])
             if current {
-                Button("Apply proposed step") {
-                    context.submit("Apply proposed step", ["kind": "apply_transition", "task_id": task["id"],
+                let title = "Move to " + destination
+                Button(title) {
+                    context.submit(title, ["kind": "apply_transition", "task_id": task["id"],
                         "expected_version": context.version, "proposal_id": proposal["id"]],
                         change + "\nProposal \(proposal.id) · generation \(manager["role_generation_id"].text)")
                 }.disabled(!safe)
-                if !safe { Text("Wait for the manager to finish its turn.") }
+                if !safe { Text("Wait for the Manager to finish this step.") }
             } else { Text("This proposal no longer applies to this task.") }
         }
     }
@@ -2195,7 +2353,7 @@ private struct TripDecisions: View {
     private var reviews: some View {
         let budgets = task["review_budgets"].items.filter { $0["attempt_id"] == attempt["id"] }
         let history = Array(task["reviews"].items.reversed())
-        return panel("TRIP reviews") {
+        return DecisionPanel("TRIP reviews", "checkmark.seal") {
             rows(budgets) { budget in
                 prose("\(budget["kind"].words.capitalized) · \(budget["spent"].digits) spent · \(budget["remaining"].digits) left · \(budget["initial_allowance"].digits) initial + \(budget["extension_allowance"].digits) extra")
                 if task["attention"] == "needs_review_budget" && attempt["status"] == "needs_input" &&
@@ -2205,14 +2363,14 @@ private struct TripDecisions: View {
                 }
             }
             if (attempt["final_repair_round"].number ?? 0) > 0 {
-                Text("A final repair uses a separate one-time code recheck. Ordinary review extensions do not renew it.")
+                Text("A final repair includes one code recheck. Extra reviews don’t renew it.")
             }
             if history.isEmpty { Text("No reviews have been requested.") }
             if !history.isEmpty {
                 Text("Review history covers all attempts. Compare the reviewed hash with the current plan or candidate.").font(.callout)
                 rows(history) { review in
                     let outcome = review["verdict"].filled ? review["verdict"].words : review["delivery_state"].words
-                    DisclosureGroup(review["kind"].words.capitalized + " review · " + outcome) {
+                    StudioDisclosure(review["kind"].words.capitalized + " review · " + outcome) {
                         VStack(alignment: .leading, spacing: 5) {
                             if review["feedback"].filled { prose(review["feedback"].text) }
                             context.reviewLinks(review)
@@ -2222,7 +2380,7 @@ private struct TripDecisions: View {
                 }
             }
             rows(context.matching("trip_explorer")) { item in
-                DisclosureGroup("Explorer · \(item["stage"].words) · \(item["activated"].yes ? "activated" : "skipped")") {
+                StudioDisclosure("Explorer · \(item["stage"].words) · \(item["activated"].yes ? "activated" : "skipped")") {
                     prose(item["trigger"].text)
                     facts("Decision \(item.id) · \(item["created_at"].localTime)\nCandidate \(item["candidate_hash"].text)")
                     evidence("Scope", item["census"])
@@ -2266,6 +2424,12 @@ struct AgentResultSummary: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             prose(result["summary"].text)
+            requirements
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @MainActor fileprivate var requirements: some View {
+        VStack(alignment: .leading, spacing: 8) {
             rows(result["acceptance_rows"].items) { row in
                 prose("\(row["criterion"].text) · reported \(row["status"].words)").font(.headline)
                 if row["evidence"].items.isEmpty { Text("No supporting evidence was reported.") }
@@ -2279,6 +2443,7 @@ struct AgentResultSummary: View {
 
 @MainActor
 private struct SingleRun: View {
+    @Environment(\.studio) private var studio
     let context: DecisionContext
     @State private var message = ""
     private var run: J { context.run }
@@ -2286,7 +2451,7 @@ private struct SingleRun: View {
     private var changes: [J] { run["guidance_changes"].items }
 
     var body: some View {
-        panel(context.showsResultDecision ? "Review the result" : "Single agent") {
+        DecisionPanel(context.showsResultDecision ? "Review the result" : "Single agent", "doc.text") {
             if run.isNull {
                 Text("No run is recorded yet.")
             } else if !context.currentRun {
@@ -2299,7 +2464,7 @@ private struct SingleRun: View {
                     }
                 }
                 if run["probe_admission_id"].filled {
-                    Text("This task checks an agent’s access.")
+                    Text("This is an agent access test.")
                     context.reviewProject
                 }
                 if result.isNull { Text("The agent has not submitted a result yet.") }
@@ -2307,17 +2472,17 @@ private struct SingleRun: View {
                 if !run["review"].isNull {
                     let record = run["review"]
                     if context.boundResult && record["result_binding_id"] == result["id"] && record["candidate_hash"] == result["candidate_hash"] {
-                        DisclosureGroup("Independent review · " + record["verdict"].words) { review(record) }
+                        StudioDisclosure("Independent review · " + record["verdict"].words) { review(record) }
                     } else {
-                        DisclosureGroup("Earlier review · unconfirmed for this result") { review(record) }
+                        StudioDisclosure("Earlier review · not verified for this result") { review(record) }
                     }
                 }
                 if !changes.isEmpty {
-                    Text("Accepting this result also accepts these instruction-file changes.").foregroundColor(.orange)
+                    Text("Accepting this result also accepts these instruction-file changes.").foregroundColor(studio.colors.warning)
                     rows(changes) { change in
                         prose(change["path"].text)
                         if change["candidate_sha256"].isNull { Text("Deleted or no longer a regular file.") }
-                        DisclosureGroup("File details") {
+                        StudioDisclosure("File details") {
                             facts("Base \(change["base_revision"].text)\nApproved \(change["approved_sha256"].text)\nResult \(change["candidate_sha256"].text)")
                         }
                     }
@@ -2325,7 +2490,7 @@ private struct SingleRun: View {
                 if run["stage"] == "accepted" && run["integration_recorded"].flag {
                     Text("Integration is recorded.")
                 }
-                DisclosureGroup("Run details") {
+                StudioDisclosure("Run details") {
                     if run["stage_reason"].filled { prose(run["stage_reason"].text) }
                     facts("Profile \(run["profile_revision_id"].text) · configuration \(run["execution_config_revision_id"].text)")
                 }
@@ -2337,13 +2502,15 @@ private struct SingleRun: View {
     private var resultEvidence: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Agent’s report").font(.headline)
-            Text(verbatim: result["summary"].text).lineLimit(3).textSelection(.enabled)
+            prose(result["summary"].text)
             context.resultLinks
-            DisclosureGroup("Full report and evidence") { AgentResultSummary(result: result) }
-            DisclosureGroup("Result details") {
+            if !result["acceptance_rows"].items.isEmpty {
+                StudioDisclosure("Evidence for expected results") { AgentResultSummary(result: result).requirements }
+            }
+            StudioDisclosure("Result details") {
                 facts("Result \(result.id) · \(result["state"].words) · \(result["created_at"].localTime)\nSnapshot \(result["snapshot_id"].text)\nCandidate \(result["candidate_hash"].text)\nCheck selection \(result["selected_check_revision"].digits)")
             }
-            if !context.boundResult { Text("The report or matching snapshot is incomplete. Refresh to check capture status.") }
+            if !context.boundResult { Text("The report or matching saved files are incomplete. Refresh before reviewing.") }
         }
     }
 
@@ -2377,9 +2544,9 @@ private struct SingleRun: View {
                 }.disabled(message.utf8.count > 16384)
             } else if ["blocked", "needs_action"].contains(run["stage"].text) {
                 Text("Resume agent is currently unavailable.")
-                if writer["reason"].filled { DisclosureGroup("Resume requirements") { prose(writer["reason"].text) } }
+                if writer["reason"].filled { StudioDisclosure("Resume requirements") { prose(writer["reason"].text) } }
                 Text("If the provider changed, check its version and sign-in. You can start a new task and keep this run for reference.")
-                Button("Check providers") { context.model.openProviders(.overview) }
+                Button("Check AI tools") { context.model.openProviders(.overview) }
             }
         }
     }
@@ -2387,6 +2554,7 @@ private struct SingleRun: View {
 
 @MainActor
 private struct CandidateFiles: View {
+    @Environment(\.studio) private var studio
     let context: DecisionContext
     @State private var filter = ""
 
@@ -2395,26 +2563,29 @@ private struct CandidateFiles: View {
         let manifest = saved["manifest"]
         let entries = manifest["entries"].items
         let files = entries.filter { filter.isEmpty || $0["path"].text.localizedCaseInsensitiveContains(filter) }
-        panel("Saved files") {
+        DecisionPanel("Saved files", "folder") {
             if saved.isNull {
                 Text("No files are available for this result. Refresh after the agent finishes.")
             } else {
                 if !context.exactSnapshot {
-                    Text("This file list is incomplete or out of date. Refresh the task.").foregroundColor(.orange)
+                    Text("This file list is incomplete or out of date. Refresh the task.").foregroundColor(studio.colors.warning)
                 }
-                evidence("Paths changed by this task", manifest["task_changed_paths"])
+                evidence("Files changed by this task", manifest["task_changed_paths"])
                 if !context.showsResultDecision && !context.acceptedResult { ViewChanges(context: context) }
                 Text("The saved file list includes unchanged files.")
-                DisclosureGroup("Snapshot details") {
+                StudioDisclosure("Snapshot details") {
                     if context.attempt["base_revision"].filled { facts("Starting commit \(context.attempt["base_revision"].text)") }
                     facts("Snapshot \(saved.id) · \(saved["created_at"].localTime)\nManifest \(saved["manifest_hash"].text)\nCandidate HEAD \(manifest["candidate_head"].text)")
                 }
                 if manifest["entries_truncated"].flag || (manifest["total_entries"].number ?? 0) > Int64(entries.count) {
-                    Text("The service returned only \(entries.count) of \(manifest["total_entries"].digits) entries.").foregroundColor(.orange)
+                    Text("The service returned only \(entries.count) of \(manifest["total_entries"].digits) entries.").foregroundColor(studio.colors.warning)
                 }
-                DisclosureGroup("All saved files (\(entries.count))") {
-                    TextField("Filter paths", text: $filter).desktopFind().accessibilityLabel("Filter files in this snapshot")
-                    if files.isEmpty { Text(filter.isEmpty ? "No files listed." : "No matches. Clear the path filter to see all saved files.") }
+                StudioDisclosure("Saved file list (\(entries.count))") {
+                    HStack {
+                        TextField("Find a file", text: $filter).desktopFind().accessibilityLabel("Filter saved files")
+                        if !filter.isEmpty { Button("Clear filter") { filter = "" }.desktopAction(.navigation) }
+                    }
+                    if files.isEmpty { Text(filter.isEmpty ? "No files listed." : "No matches. Clear the filter to see the saved file list.") }
                     rows(files) { file in
                         let mode = file["mode"].number.map { String($0, radix: 8) } ?? "unknown"
                         let kind = file["deleted"].flag ? "deleted" : file["kind"].text
@@ -2455,7 +2626,22 @@ private func checkScope(_ check: J, command: String, directory: J) -> String {
 }
 
 @MainActor
+private struct CheckCommandPreview: View {
+    @Environment(\.studio) private var studio
+    let text: String
+
+    var body: some View {
+        prose(text).font(.body.monospaced())
+            .foregroundColor(studio.colors.text)
+            .padding(studio.gap)
+            .background(studio.colors.canvas, in: RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(studio.border))
+    }
+}
+
+@MainActor
 private struct CheckEvidence: View {
+    @Environment(\.studio) private var studio
     let run: J
     let candidate: J
     var selectedPass: Bool?
@@ -2463,28 +2649,32 @@ private struct CheckEvidence: View {
     private var status: String {
         if passedCheck(run, candidate) {
             guard let selectedPass else { return "Passed on this result" }
-            return selectedPass ? "Passed · No action needed" : "No current pass"
+            return selectedPass ? "Passed · No action needed" : "No passing result for this version"
         }
-        if run["status"] != "finished" { return run["status"].words }
+        if run["status"] != "finished" { return run["status"].filled ? run["status"].words : "Status unavailable" }
         if let code = run["exit_code"].number, code != 0 { return "Failed · exit \(code)" }
-        if run["candidate_hash"] != candidate || run["freshness_state"] != "current" { return "No current pass" }
+        if run["candidate_hash"] != candidate || run["freshness_state"] != "current" { return "No passing result for this version" }
         return "Outcome unknown"
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            prose(status + " · " + run["created_at"].localTime).font(.headline)
-            if run["evidence"]["output_truncated"].flag || run["evidence"]["capture_incomplete"].flag {
-                Text("The saved output is incomplete.").foregroundColor(.orange)
+            HStack {
+                let passed = passedCheck(run, candidate) && selectedPass != false
+                StudioBadge(status, passed ? .success : .neutral)
+                Text(verbatim: run["created_at"].localTime).foregroundColor(studio.muted)
             }
-            DisclosureGroup("Run evidence") {
+            if run["evidence"]["output_truncated"].flag || run["evidence"]["capture_incomplete"].flag {
+                Text("Some output wasn’t saved.").foregroundColor(studio.colors.warning)
+            }
+            StudioDisclosure("Run evidence") {
                 VStack(alignment: .leading, spacing: 6) {
                     facts("Run \(run.id) · \(run["elapsed_millis"].digits) ms · \(run["freshness_state"].words)\nCandidate \(run["candidate_hash"].text)\nInputs \(run["inputs_hash"].text)")
                     if run["check_id"].filled { facts("Check \(run["check_id"].text) · revision \(run["selected_check_revision"].digits)") }
                     if run["suite_name"].filled { prose("Suite " + run["suite_name"].text) }
                     if run["executable"].filled { facts(([run["executable"]] + run["arguments"].items).map { String(reflecting: $0.text) }.joined(separator: " ")) }
                     if run["launch_error"].filled { prose(run["launch_error"].text) }
-                    evidence("Acceptance coverage", run["acceptance_coverage"])
+                    evidence("Expected results covered", run["acceptance_coverage"])
                     evidence("Service evidence and output", run["evidence"])
                 }
             }
@@ -2503,7 +2693,7 @@ private struct TripChecks: View {
         if selected.isEmpty {
             Text("No selected checks are recorded. TRIP needs a required check to finish verification.")
         } else {
-            Text("\(passed.count) of \(selected.count) selected checks passed on this result.")
+            StudioBadge("\(passed.count) of \(selected.count) checks passed on this result", passed.count == selected.count ? .success : .neutral)
             if passed.count != selected.count { Text("AgentPane runs these checks. Agent permissions are separate.") }
             rows(selected) { selection in
                 Divider()
@@ -2512,7 +2702,7 @@ private struct TripChecks: View {
         }
         let configured = list.filter { $0["config_revision_id"] == context.attempt["config_revision_id"] }
         if !configured.isEmpty {
-            DisclosureGroup("Checks from the project configuration") {
+            StudioDisclosure("Checks from the project configuration") {
                 rows(configured) { check in
                     prose("\(check["check_key"].text) · \(check["category"].words) · \(check["enabled"].yes ? "enabled" : "disabled")")
                     facts(check["original_text"].text)
@@ -2524,6 +2714,7 @@ private struct TripChecks: View {
 
 @MainActor
 private struct TripCheck: View {
+    @Environment(\.studio) private var studio
     let context: DecisionContext
     let selection, check: J
     private var auth: J { selection["authorization"] }
@@ -2562,21 +2753,21 @@ private struct TripCheck: View {
             } else { Text("No run is recorded for this selection.") }
             if let text = checkCommand(command, single: false) {
                 let description = "\(text)\nRun in \(command["cwd"].text) · timeout \(check["timeout_seconds"].digits) seconds"
-                if !passed { facts(description) }
-                DisclosureGroup("Command and coverage details") {
+                if !passed { CheckCommandPreview(text: description) }
+                StudioDisclosure("Command and coverage details") {
                     if passed { facts(description) }
                     if check["original_text"].filled { prose(check["original_text"].text) }
                     facts("Check \(selection["check_id"].text) · selection \(selection["selected_revision"].digits)\nCommand hash \(selection["exact_command_hash"].text)\nScope \(selection["scope_hash"].text)\nCandidate \(selection["candidate_hash"].text)")
                     evidence("Relevant inputs", check["relevant_inputs"])
-                    evidence("Acceptance rows", check["acceptance_rows"])
+                    evidence("Expected results covered", check["acceptance_rows"])
                     evidence("Invalidation rules", check["invalidation"])
                 }
                 if auth["state"] == "approved_for_task" {
                     if !passed { taskCheckStatus(run) }
                 } else if passed {
                     if actionable {
-                        DisclosureGroup("Run this check again") {
-                            facts(description)
+                        StudioDisclosure("Run this check again") {
+                            CheckCommandPreview(text: description)
                             permission(text)
                         }
                     }
@@ -2585,7 +2776,7 @@ private struct TripCheck: View {
                 }
                 rule
             } else if !passed {
-                Text("The service did not supply a complete command and folder. Refresh before deciding.")
+                Text("Command or folder missing. Refresh before deciding.")
             }
         }
     }
@@ -2597,8 +2788,8 @@ private struct TripCheck: View {
         } else if current && (run["status"].oneOf("launch_failed", "precondition_failed") ||
                               (run["status"] == "finished" && run["exit_code"] != 0)) {
             Text(context.allows("retry")
-                 ? "This check didn’t pass. Read the evidence, then choose Retry in Controls to run it again."
-                 : "This check didn’t pass. Read the evidence and review the available actions in Controls.")
+                 ? "This check didn’t pass. Read the evidence, then choose Retry in Task controls to run it again."
+                 : "This check didn’t pass. Read the evidence and review the available actions in Task controls.")
         } else if !run.checkInProgress && !context.project.checksHeld {
             Text("Approved for this task. AgentPane runs this check automatically.")
         }
@@ -2606,18 +2797,18 @@ private struct TripCheck: View {
 
     @ViewBuilder private func permission(_ text: String) -> some View {
         if context.currentPass(selection) {
-            Text("Only another run needs permission.")
+            Text("This check passed. Review permission before running it again.")
         } else {
             if auth["state"].filled { prose("Permission · " + auth["state"].words) }
             if auth["coverage_explanation"].filled { prose(auth["coverage_explanation"].text) }
             if auth["inactive_reason"].filled { prose(auth["inactive_reason"].text) }
         }
         if context.selectedRun(selection).checkInProgress {
-            Text("Wait for this check to settle before requesting a new run.")
+            Text("Wait for this check to finish before running it again.")
         } else if actionable {
             actions(checkScope(selection, command: text, directory: command["cwd"]))
         } else if auth["action_state"] != "inactive" && context.live {
-            Text("The selected command or scope cannot be verified. Refresh before deciding.").foregroundColor(.orange)
+            Text("The selected command or scope cannot be verified. Refresh before deciding.").foregroundColor(studio.colors.warning)
         }
     }
 
@@ -2632,6 +2823,7 @@ private struct TripCheck: View {
             }
             if !rerun && auth["state"] != "denied" {
                 Button("Deny", role: .destructive) { decide("Deny check", "denied", "once", "Deny this exact selection.\n" + scope) }
+                    .desktopAction(.destructive)
             }
         }
         if auth["authorized"].flag {
@@ -2643,7 +2835,7 @@ private struct TripCheck: View {
             }.desktopAction(.primary).disabled(context.project.checksHeld)
         }
         if familyAllowed {
-            DisclosureGroup("Allow future checks in this project…") {
+            StudioDisclosure("Allow matching checks in this project…") {
                 Text("A project rule can allow different arguments and targets. Revoke it under Selected checks. Running checks continue.")
                 prose(familyDetail)
                 Button("Create project rule…") {
@@ -2651,7 +2843,7 @@ private struct TripCheck: View {
                 }.desktopAction(.secondary)
             }
         } else if auth["family_unavailable_reason"].filled {
-            DisclosureGroup("Why a reusable rule is unavailable") { prose(auth["family_unavailable_reason"].text) }
+            StudioDisclosure("Why a reusable rule is unavailable") { prose(auth["family_unavailable_reason"].text) }
         }
     }
 
@@ -2671,7 +2863,7 @@ private struct TripCheck: View {
                     context.submit("Revoke project rule", ["kind": "trip", "action": "revoke_check_permission_rule",
                         "rule_id": rule["id"], "expected_revision": rule["revision"]],
                         "Remove this permission for future reservations in the project. Running checks continue.\n\(rule["display_family"].text)\nRule \(rule.id) · revision \(rule["revision"].digits)")
-                }
+                }.desktopAction(.destructive)
             }
         }
     }
@@ -2679,6 +2871,7 @@ private struct TripCheck: View {
 
 @MainActor
 private struct SingleChecks: View {
+    @Environment(\.studio) private var studio
     let context: DecisionContext
 
     var body: some View {
@@ -2688,12 +2881,12 @@ private struct SingleChecks: View {
         } else if !context.currentRun {
             Text("The selected checks belong to another run. Refresh to review this result.")
         } else if !run["selected_check_ids"].list || !run["checks"].list {
-            Text("Check evidence is missing. Refresh before deciding.").foregroundColor(.orange)
+            Text("Check evidence is missing. Refresh before deciding.").foregroundColor(studio.colors.warning)
         } else if run["selected_check_ids"].items.isEmpty {
             Text("No checks were selected for this run.")
         } else {
             if context.singleChecksComplete {
-                Text("All selected checks passed on this result.")
+                StudioBadge("All selected checks passed on this result", .success)
             } else if context.project.checksHeld {
                 Text("Approved checks will wait until you release the hold.")
             } else if context.task["task_access"]["state"] == "active" {
@@ -2718,12 +2911,12 @@ private struct SingleChecks: View {
         if ids.isEmpty {
             Text("No checks are selected.")
         } else {
-            Text("Check authorization becomes available after the result is captured.")
+            Text("You can approve checks after the result is saved.")
             rows(ids) { id in
                 if let item = config["checks"].items.first(where: { $0["id"] == id }) {
                     prose(item["check_key"].text).font(.headline)
                     if let command = checkCommand(item, single: true) { facts(command + "\nRun in " + item["cwd"].text) }
-                    evidence("Acceptance rows", item["acceptance_rows"])
+                    evidence("Expected results covered", item["acceptance_rows"])
                     evidence("Relevant inputs", item["relevant_inputs"])
                 } else { facts("Check \(id.text) · configuration unavailable") }
             }
@@ -2735,14 +2928,14 @@ private struct SingleChecks: View {
         let passed = context.singlePass(check)
         let state = check["latest_run_status"]
         let last = state.filled ? state.words : "Not run"
-        let status = passed ? "Passed · No action needed" : (state == "finished" ? "No current pass" : last)
+        let status = passed ? "Passed · No action needed" : (state == "finished" ? "No passing result for this version" : last)
         prose(check["check_key"].text).font(.headline)
-        prose(status)
+        StudioBadge(status, passed ? .success : .neutral)
         if !passed && check["authorization"].filled { prose("Permission · " + check["authorization"].words) }
         if let command = checkCommand(check, single: true) {
             let scope = checkScope(check, command: command, directory: check["cwd"])
-            if !passed { facts(command + "\nRun in " + check["cwd"].text) }
-            DisclosureGroup("Check details") {
+            if !passed { CheckCommandPreview(text: command + "\nRun in " + check["cwd"].text) }
+            StudioDisclosure("Check details") {
                 if check["original_text"].filled { prose(check["original_text"].text) }
                 facts(scope)
                 if check["latest_run_id"].filled { facts("Run " + check["latest_run_id"].text) }
@@ -2757,12 +2950,13 @@ private struct SingleChecks: View {
                         decide(check, title, "authorized", "once", "Let AgentPane run this command once for this result.\n" + scope)
                     }.desktopAction(.primary)
                     if !failed {
-                        Button("Allow for this run…") {
-                            decide(check, "Allow for this run", "authorized", "run", "Allow this check for this task run.\n" + scope)
+                        Button("Allow for this task run…") {
+                            decide(check, "Allow for this task run", "authorized", "run", "Allow this check for this task run.\n" + scope)
                         }.desktopAction(.secondary)
                     }
                     if check["authorization"] != "denied" {
                         Button("Deny", role: .destructive) { decide(check, "Deny check", "denied", "once", scope) }
+                            .desktopAction(.destructive)
                     }
                 }
             } else if !passed && context.live {
@@ -2805,9 +2999,9 @@ struct SessionGuidance: View {
             if context.managerKeyboardOnly {
                 context.managerKeyboardHelp
             } else if context.runningManager && !context.managerAcceptsMessages {
-                Text("This Manager shares activity only. Give feedback when you review the plan or result.")
+                Text("This Manager is view only. Give feedback when you review the plan or result.")
             }
-            Button("Review task controls") { model.navigate(.decisions) }
+            Button("Review task controls") { model.navigate(.decisions) }.desktopAction(.navigation)
         }
     }
 }
@@ -2820,23 +3014,23 @@ private struct ManagerMessage: View {
     @State private var message = ""
 
     var body: some View {
-        let title = question.isEmpty ? "Queue guidance" : "Send reply"
+        let title = question.isEmpty ? "Queue a message" : "Send reply"
         VStack(alignment: .leading, spacing: 7) {
-            entry(question.isEmpty ? "Guidance for the running manager" : "Your reply to the manager", $message, limit: guidanceByteLimit)
-            DisclosureGroup("Session details") {
+            entry(question.isEmpty ? "Message for the Manager" : "Your reply to the Manager", $message, limit: guidanceByteLimit)
+            StudioDisclosure("Session details") {
                 facts("Manager session \(session.id) · generation \(session["role_generation_id"].text)")
             }
-            if message.trimmed.isEmpty { Text("Enter a message for the manager.").font(.callout) }
+            if message.trimmed.isEmpty { Text("Enter a message for the Manager.").font(.callout) }
             Button(title) {
                 let text = message
                 let source = question.isEmpty ? "" : "\nQuestion report \(question)"
                 context.submit(title, ["kind": "guidance", "task_id": context.task["id"], "expected_version": context.version,
                     "role_generation_id": session["role_generation_id"], "body": .string(text)],
-                    "Queue once for manager \(session.id) · generation \(session["role_generation_id"].text)\(source)\n\n" + text) {
+                    "Queue once for Manager \(session.id) · generation \(session["role_generation_id"].text)\(source)\n\n" + text) {
                     if message == text { message = "" }
                 }
-            }.disabled(message.trimmed.isEmpty || message.utf8.count > guidanceByteLimit)
-            Text("The manager receives this at a safe pause. This grants no approval. If work stays on hold, review the available controls.")
+            }.desktopAction(.primary).disabled(message.trimmed.isEmpty || message.utf8.count > guidanceByteLimit)
+            Text("The Manager receives this at a safe pause. Your message grants no approval. If work stays paused, review Task controls.")
                 .font(.callout)
         }.protectEdits(context.model, name: "manager message", when: !message.isEmpty)
     }
@@ -2851,21 +3045,19 @@ private struct GuidancePanel: View {
         let messages = context.matching("guidance")
         let available = context.canGuideManager
         if available || context.runningManager || !messages.isEmpty {
-            panel("Manager guidance and replies") {
+            DecisionPanel("Messages to the Manager", "bubble.left.and.bubble.right") {
                 if available {
-                    DisclosureGroup("Send guidance") {
-                        ManagerMessage(context: context, session: manager, question: "")
-                            .id([manager.id, manager["role_generation_id"].text, manager["transcript_epoch"].text])
-                    }
+                    ManagerMessage(context: context, session: manager, question: "")
+                        .id([manager.id, manager["role_generation_id"].text, manager["transcript_epoch"].text])
                 } else if context.managerKeyboardOnly {
                     context.managerKeyboardHelp
                 } else if context.runningManager && !context.managerAcceptsMessages {
-                    Text("This Manager shares activity only. Give feedback when you review the plan or result.")
+                    Text("This Manager is view only. Give feedback when you review the plan or result.")
                 }
                 ForEach(messages, id: \.id) { item in
                     Divider()
                     if context.reviewingResult {
-                        DisclosureGroup("Message details · \(item["created_at"].localTime)") {
+                        StudioDisclosure("Message details · \(item["created_at"].localTime)") {
                             prose(item["body"].text)
                             ReportLinks(model: context.model, source: nil, text: item["body"].text)
                             facts("\(item["state"].words) · revision \(item["message_revision"].digits)")
@@ -2876,7 +3068,7 @@ private struct GuidancePanel: View {
                         facts("\(item["state"].words) · \(item["created_at"].localTime) · revision \(item["message_revision"].digits)")
                     }
                     if item["state"] == "delivery_unknown" {
-                        Text("Delivery is unconfirmed. Inspect the agent’s output before taking further action.")
+                        Text("Delivery unconfirmed. Check the agent’s output before sending another message.")
                         if let session = context.sessions.first(where: {
                             $0["id"] == item["delivery_session_id"] && $0["role_generation_id"] == item["role_generation_id"]
                         }) {
@@ -2886,7 +3078,7 @@ private struct GuidancePanel: View {
                             Button("Open History") { context.model.navigate(.history) }.desktopAction(.navigation)
                         }
                     } else if item["state"] == "written_awaiting_submit" {
-                        Text("The message was written. The provider has not confirmed submission.")
+                        Text("Message entered. The provider hasn’t confirmed it was sent.")
                     } else if editable(item) {
                         QueuedGuidance(context: context, item: item)
                             .id([item.id, item["message_revision"].digits, manager.id])
@@ -2915,18 +3107,18 @@ private struct QueuedGuidance: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if editing {
-                entry("Edit queued guidance", $draft, limit: guidanceByteLimit)
+                entry("Edit queued message", $draft, limit: guidanceByteLimit)
                 HStack {
-                    Button("Save guidance") { submit(cancel: false) }
+                    Button("Save changes") { submit(cancel: false) }
                         .disabled(draft.trimmed.isEmpty || draft == item["body"].text || draft.utf8.count > guidanceByteLimit)
                     Button("Discard edit") { editing = false }
                 }
             } else {
                 HStack {
                     if context.managerAcceptsMessages {
-                        Button("Edit guidance") { draft = item["body"].text; editing = true }
+                        Button("Edit message") { draft = item["body"].text; editing = true }
                     }
-                    Button("Cancel guidance", role: .destructive) { submit(cancel: true) }
+                    Button("Cancel queued message", role: .destructive) { submit(cancel: true) }.desktopAction(.destructive)
                 }
             }
         }
@@ -2937,7 +3129,7 @@ private struct QueuedGuidance: View {
             "guidance_id": item["id"], "expected_version": context.version, "expected_revision": item["message_revision"]]
         if !cancel { request["body"] = .string(draft) }
         let change = cancel ? "" : "\n\nReplacement\n" + draft
-        context.submit(cancel ? "Cancel guidance" : "Save guidance", request,
+        context.submit(cancel ? "Cancel queued message" : "Save changes", request,
             "Queued message \(item.id) · revision \(item["message_revision"].digits)\n\n" + item["body"].text + change) {
             editing = false
         }
@@ -2978,9 +3170,9 @@ private struct InstructionReview: View {
     }
 
     var body: some View {
-        panel("Changed instruction files") {
-            Text("Review only the documentation changes covered by the approved plan. Other workflow holds remain in effect.")
-            Button("Review planned documentation update") { loading = true }
+        DecisionPanel("Changes to agent instructions", "doc.badge.gearshape") {
+            Text("These files can affect future work. Review only the changes covered by the approved plan. Other holds stay in effect.")
+            Button(preview.isNull ? "Review planned documentation update" : "Reload files") { loading = true }
                 .disabled(loading)
             if loading { ProgressView("Reading the current workspace…").controlSize(.small) }
             if !errorText.isEmpty { prose(errorText) }
@@ -2992,7 +3184,7 @@ private struct InstructionReview: View {
                 } else {
                     facts("Workspace \(preview["workspace"]["path"].text)\nBase \(preview["workspace"]["base_revision"].text)\nPolicy \(preview["policy_hash"].text)")
                     rows(preview["files"].items) { file in comparison(file) }
-                    Button("Approve these instruction changes") { approve() }
+                    Button("Approve these instruction changes") { approve() }.desktopAction(.primary)
                 }
             }
         }
@@ -3024,14 +3216,14 @@ private struct InstructionReview: View {
             facts("Approved \(file["previous_sha256"].text)\nNew \(file["sha256"].text)")
             if !file["diff"].isNull {
                 Text(baseline["source"] == "pinned" ? "Compared with the approved copy" :
-                        "Compared with the base commit. The approved copy differs from this baseline.")
+                        "Compared with the starting commit. Your approved copy was different.")
                 facts("Baseline \(baseline["revision"].text) · \(baseline["sha256"].text)")
                 facts(file["diff"].items.map { line -> String in
                     if line["kind"] == "unchanged" { return "… \(line["lines"].digits) unchanged lines …\n" }
                     let prefix = line["kind"] == "added" ? "+ " : line["kind"] == "removed" ? "− " : "  "
                     return prefix + line["text"].text
                 }.joined())
-                DisclosureGroup("Complete new content") { prose(file["content"].text).font(.body.monospaced()) }
+                StudioDisclosure("Complete new content") { prose(file["content"].text).font(.body.monospaced()) }
             } else {
                 prose(baseline["reason"].filled ? baseline["reason"].text : "No comparison is available. Review the complete new content.")
                 prose(file["content"].text).font(.body.monospaced())
@@ -3060,6 +3252,7 @@ private struct InstructionReview: View {
 
 @MainActor
 private struct TaskComments: View {
+    @Environment(\.studio) private var studio
     let context: DecisionContext
     @State private var draft = ""
     @State private var notes: [J] = []
@@ -3069,10 +3262,10 @@ private struct TaskComments: View {
     @State private var loading = false
 
     var body: some View {
-        panel("Task notes") {
-            Text("Saving a note won’t start work or give instructions to the agent.").foregroundColor(.secondary)
+        DecisionPanel("Task notes", "note.text") {
+            Text("Task notes stay in history. They won’t start work or send instructions.").foregroundColor(studio.muted)
             entry("Note for the task history", $draft, limit: 16384)
-            Button("Save note on task…") { add() }.desktopAction(.secondary)
+            Button("Save task note…") { add() }.desktopAction(.secondary)
                 .disabled(draft.trimmed.isEmpty || draft.utf8.count > 16384 || loading)
             HStack {
                 Button(loaded ? "Reload notes" : "Show notes") { reload() }.disabled(loading)
@@ -3080,7 +3273,7 @@ private struct TaskComments: View {
                 if loading { ProgressView().controlSize(.small) }
             }
             if !errorText.isEmpty { prose(errorText) }
-            if loaded && notes.isEmpty { Text("No notes in the activity loaded so far.") }
+            if loaded && notes.isEmpty { Text("No notes in the activity shown here.") }
             rows(notes) { note in
                 Divider()
                 facts(note["created_at"].localTime + " · " + note["actor_kind"].words)
@@ -3123,7 +3316,7 @@ private struct TaskComments: View {
 
     private func add() {
         let text = draft
-        context.submit("Save note on task", ["kind": "add_task_comment", "task_id": context.task["id"], "body": .string(text)],
+        context.submit("Save task note", ["kind": "add_task_comment", "task_id": context.task["id"], "body": .string(text)],
                        "Save a note on this task. It won’t instruct the agent.\n\n" + text) {
             if draft == text { draft = "" }
             reload()

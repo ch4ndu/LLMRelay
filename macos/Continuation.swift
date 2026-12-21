@@ -2,35 +2,40 @@ import SwiftUI
 
 @MainActor
 struct WatchQuestions: View {
+    @Environment(\.studio) private var studio
     let scope: SessionScope
     let task: J
     @State private var asking = false
     @State private var question = ""
 
     var body: some View {
-        Button("Side question") { asking = true }
-            .help("Ask in a separate read-only conversation without steering this task or queuing guidance.")
+        Button("Ask separately") { asking = true }
+            .desktopAction(.secondary)
+            .help("Ask Codex in Chat without sending a message to this task.")
             .popover(isPresented: $asking) {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Ask Codex separately").font(.headline)
-                    Text("Codex can read the project folder. It won’t receive this session’s transcript or separate workspace. Sending the question can use credits.")
+                    Label("Ask Codex separately", systemImage: "bubble.left").font(.title3.bold())
+                    Text("Codex can read your project folder. It won’t see this session’s messages or separate workspace. Sending may use credits.")
                     if task["workflow"]["family"] == "single_agent" {
                         Text("You can choose a new agent for a separate task draft. This question leaves your current task unchanged.")
-                            .foregroundColor(.secondary)
+                            .foregroundColor(studio.muted)
                     } else {
-                        Text("To steer a supported agent, use its keyboard in Watch. To leave a note for a supported Manager, open Details and choose Queue guidance.")
-                            .foregroundColor(.secondary)
+                        Text("To guide this task, use Take keyboard in Watch or open Details and choose Queue guidance if available.")
+                            .foregroundColor(studio.muted)
                     }
-                    TextEditor(text: $question).frame(height: 100)
+                    Text("Your question").fontWeight(.semibold)
+                    TextEditor(text: $question).frame(height: 100).padding(6)
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(studio.border))
+                        .accessibilityLabel("Your question")
                     HStack {
-                        Button("Cancel") { asking = false }
+                        Button("Cancel") { asking = false }.desktopAction(.secondary)
                         Spacer()
-                        Button("Review in Conversations") { review() }
+                        Button("Review in Chat") { review() }.desktopAction(.primary)
                             .disabled(question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                                       question.utf8.count > 12 * 1024 || question.utf8.contains(0))
                     }
                     if question.utf8.count > 12 * 1024 { Text("Shorten your question to 12 KiB or less.") }
-                }.padding().frame(width: 400)
+                }.padding(studio.inset).frame(width: 400).background(studio.colors.paper)
             }
     }
 
@@ -44,7 +49,7 @@ struct WatchQuestions: View {
         model.openOverview(.conversations, revision: scope.state["revision"].text, project: scope.projectID, task: task.id)
         guard model.page == .conversations, model.target.isNull, model.projectID == scope.projectID,
               model.taskID == task.id, model.identity == identity else {
-            model.showError("Couldn’t open Conversations. Your question has not been sent. Check this task and try again.")
+            model.showError("Couldn’t open Chat. Nothing was sent. Reopen this task and try again.")
             return
         }
         model.watchQuestion = (identity, scope.projectID, task.id, question)
@@ -54,6 +59,7 @@ struct WatchQuestions: View {
 
 @MainActor
 struct SessionProgress: View {
+    @Environment(\.studio) private var studio
     let scope: SessionScope
     let agent: AgentSession
     @State private var note = ""
@@ -62,40 +68,40 @@ struct SessionProgress: View {
     private var model: DesktopModel { scope.model }
 
     var body: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("Save progress and continue").font(.headline)
-                    Spacer()
-                    if scope.taskID == task.id && scope.projectID == agent.project.id {
-                        WatchQuestions(scope: scope, task: task)
-                            .disabled(!scope.current || model.busy || !model.terminalOwner.isEmpty)
+        VStack(alignment: .leading, spacing: studio.gap) {
+            HStack {
+                Label("Save a note or continue later", systemImage: "bookmark").font(.title3.bold())
+                Spacer()
+                if scope.taskID == task.id && scope.projectID == agent.project.id {
+                    WatchQuestions(scope: scope, task: task)
+                        .disabled(!scope.current || model.busy || !model.terminalOwner.isEmpty)
+                }
+            }
+            Text("AgentPane saves task summaries on this Mac while it’s open. Summaries don’t include files or terminal output.")
+                .font(.callout).foregroundColor(studio.muted)
+            if model.progressUnavailable {
+                Text("Can’t save on this Mac. Copy your note before leaving.").foregroundColor(studio.colors.warning)
+            }
+            ForEach(model.savedProgress.filter { $0.belongs(to: task) }, id: \.automatic) { record in
+                StudioDisclosure((record.automatic ? "Automatic summary" : "Saved progress") + " · " + record.savedAt.formatted()) {
+                    Text(verbatim: record.summary).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            HStack {
+                TextField("Optional note about unfinished work", text: $note).textFieldStyle(.roundedBorder)
+                Button("Save progress") {
+                    if let progress = RunProgress(task: task, state: scope.state, note: note), scope.current {
+                        model.saveProgress([progress], manual: true)
                     }
-                }
-                Text("While AgentPane is open, it saves changes to the task summary on this Mac during a run. A provider can stop without warning. Notes do not save files or terminal output.")
-                    .font(.callout).foregroundColor(.secondary)
-                if model.progressUnavailable {
-                    Text("Local progress storage is unavailable. Copy your note before leaving.").foregroundColor(.orange)
-                }
-                ForEach(model.savedProgress.filter { $0.belongs(to: task) }, id: \.automatic) { record in
-                    DisclosureGroup((record.automatic ? "Automatic summary" : "Saved progress") + " · " + record.savedAt.formatted()) {
-                        Text(verbatim: record.summary).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-                HStack {
-                    TextField("Optional note about unfinished work", text: $note)
-                    Button("Save progress") {
-                        if let progress = RunProgress(task: task, state: scope.state, note: note), scope.current {
-                            model.saveProgress([progress], manual: true)
-                        }
-                    }.disabled(note.utf8.count > 2048 || !scope.current || sensitivePermissionText(note))
-                    DesktopHelp("Save progress", "Enter a note to replace the previous one, or leave the field empty to keep it. AgentPane keeps the latest 32 manual and 32 automatic summaries on this Mac. Saving sends nothing to an agent.")
-                }
-                if note.utf8.count > 2048 { Text("Shorten your note to 2 KiB or less.") }
-                if sensitivePermissionText(note) { Text("Remove credentials before saving.") }
-                continuation
-            }.frame(maxWidth: .infinity, alignment: .leading)
-        }
+                }.desktopAction(.secondary).disabled(note.utf8.count > 2048 || !scope.current || sensitivePermissionText(note))
+                DesktopHelp("Save progress", "Enter a note to replace the previous one, or leave the field empty to keep it. AgentPane keeps the latest 32 manual and 32 automatic summaries on this Mac. Saving sends nothing to an agent.")
+            }
+            if note.utf8.count > 2048 { Text("Shorten your note to 2 KiB or less.") }
+            if sensitivePermissionText(note) { Text("Remove credentials before saving.") }
+            Divider()
+            continuation
+        }.frame(maxWidth: .infinity, alignment: .leading)
+        .studioCard()
     }
 
     private var intent: J? {
@@ -115,21 +121,21 @@ struct SessionProgress: View {
 
     @ViewBuilder private var continuation: some View {
         if task["workflow"]["family"] == "single_agent" {
-            Text("Single agent keeps its original provider. Use Resume when available or choose a provider for a separate draft.")
+            Text("A single-agent task keeps its provider. Resume it when available or choose a provider in a new draft.")
             followUp
         } else if session["role"] != "implementer" {
-            Text("For a file handoff, open the stopped TRIP Implementer in Sessions. Other roles can keep a progress note.")
+            Text("To transfer files, open the stopped Implementer in Sessions. Other roles can save notes.")
         } else if let intent, intent["state"].oneOf("rejected", "recovery_required") {
-            Text(intent["state"] == "rejected" ? "Handoff rejected" : "Handoff needs recovery").font(.headline).foregroundColor(.orange)
+            Text(intent["state"] == "rejected" ? "Handoff rejected" : "Handoff needs recovery").font(.headline).foregroundColor(studio.colors.warning)
             Text("Check the workspace and Sessions for changes or an unfinished start. If the previous agent was replaced, its access has ended. You can continue in a separate draft.")
             if !intent["rejection"].text.isEmpty && !sensitivePermissionText(intent["rejection"].text) {
-                DisclosureGroup("Technical details") { Text(verbatim: intent["rejection"].text).textSelection(.enabled) }
+                StudioDisclosure("Technical details") { Text(verbatim: intent["rejection"].text).textSelection(.enabled) }
             }
             followUp
         } else if let intent {
             Text(verbatim: "Handoff · " + desktopWords(intent["state"].text) + ". Check Sessions for startup and delivery.")
         } else if !canFreezeCheckpoint(session: session, task: task, state: scope.state) {
-            Text("AgentPane can save files during implementation once the current Implementer and its helpers have stopped. Check Sessions for outstanding recovery steps.")
+            Text("Stop the Implementer and its helpers before saving a copy of the files. Check Sessions for recovery steps.")
         } else {
             Button("Save file checkpoint…") { freeze() }.desktopAction(.secondary)
             if let checkpoint = ImplementerHandoff.checkpoint(task: task, session: session) {
@@ -142,12 +148,12 @@ struct SessionProgress: View {
     }
 
     @ViewBuilder private var followUp: some View {
-        Text("The original task and files stay separate. Drafting starts no agent.")
+        Text("A new draft won’t start work or change the original task.")
         if let saved = model.savedProgress.first(where: { $0.belongs(to: task) }) {
             let source = saved.automatic ? "automatic summary" : "manual note"
             Text("The draft includes your \(source) and acceptance criteria. It omits workspace files, private history, terminal output, grants and side questions.")
-                .font(.callout).foregroundColor(.secondary)
-            Button("Continue in a new draft") {
+                .font(.callout).foregroundColor(studio.muted)
+            Button("Create a follow-up draft") {
                 let request = """
                 Follow up on \(task["title"].text) · Task \(task.id) · Run \(saved.attemptID)
                 Saved \(source) · \(saved.savedAt.formatted())
@@ -157,7 +163,7 @@ struct SessionProgress: View {
                 """
                 _ = model.newFollowUpDraft(projectID: agent.project.id, taskID: task.id, request: request,
                                            criteria: task["acceptance_criteria"].items.map(\.text))
-            }.disabled(!scope.current || model.busy)
+            }.desktopAction(.secondary).disabled(!scope.current || model.busy)
         } else {
             Text("Choose Save progress to prepare a draft.").font(.callout)
         }
@@ -263,6 +269,7 @@ enum ImplementerHandoff {
 
 @MainActor
 private struct HandoffEditor: View {
+    @Environment(\.studio) private var studio
     let scope: SessionScope
     let agent: AgentSession
     let checkpoint: J
@@ -289,29 +296,31 @@ private struct HandoffEditor: View {
 
     var body: some View {
         Divider()
-        Text("Continue with another Implementer").font(.headline)
+        Label("Switch the agent making changes", systemImage: "arrow.left.arrow.right").font(.headline)
         Text(verbatim: "\(agent.providerName) · File checkpoint \(checkpoint["created_at"].localTime) · \(session["launch"]["cwd"].text)")
             .textSelection(.enabled)
-        DisclosureGroup("Files and omissions") {
+        StudioDisclosure("Files and omissions") {
             Text(verbatim: ImplementerHandoff.files(checkpoint)).font(.caption.monospaced())
                 .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
         }
         if verified != source {
-            Button(checking ? "Verifying…" : "Verify checkpoint") { verify() }
+            Button(checking ? "Checking…" : "Check saved files") { verify() }.desktopAction(.secondary)
                 .disabled(checking || !scope.current)
-            if !verified.isEmpty { Text("The source changed. Verify the checkpoint to build a fresh summary.") }
+            if !verified.isEmpty { Text("The files or task changed. Check the saved files again to update the summary.") }
         } else {
             editor
         }
-        if !problem.isEmpty { Text(verbatim: problem).foregroundColor(.orange).textSelection(.enabled) }
+        if !problem.isEmpty { Text(verbatim: problem).foregroundColor(studio.colors.warning).textSelection(.enabled) }
     }
 
     @ViewBuilder private var editor: some View {
-        Text("Review the summary before sending it. AgentPane includes this text and checkpoint references. The new agent gets the task context and workspace separately. Private history, Watch output, side questions and local notes stay out of this summary.")
+        Text("Review what the new agent will receive. It gets this summary, the file checkpoint references, task details and workspace. Private history, Watch output, separate questions and local notes stay out of this summary.")
             .font(.callout)
-        if !omission.isEmpty { Text(verbatim: omission).foregroundColor(.orange) }
+        if !omission.isEmpty { Text(verbatim: omission).foregroundColor(studio.colors.warning) }
         Text("Handoff summary").font(.headline)
-        TextEditor(text: $summary).frame(minHeight: 132)
+        TextEditor(text: $summary).frame(minHeight: 132).padding(6)
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(studio.border))
+            .accessibilityLabel("Handoff summary")
             .protectEdits(scope.model, name: "handoff summary", when: summary != originalSummary)
         if summary.utf8.count > 16384 { Text("Shorten the summary to 16 KiB or less.") }
         if sensitivePermissionText(summary) { Text("Remove credentials before sending.") }
@@ -322,18 +331,18 @@ private struct HandoffEditor: View {
         } else if !choice.complete || choice.provider == session["provider"].text {
             Text("Choose another provider and its exact model and effort.")
         } else if choice != savedChoice {
-            Button("Save provider choice…") { saveChoice() }.disabled(checking)
+            Button("Save provider choice…") { saveChoice() }.desktopAction(.secondary).disabled(checking)
             Text("Save the requested settings for this task. Check access and confirm the switch separately.").font(.callout)
         } else {
             Text("If this profile needs verification, review the proposed test and credit use before it starts.")
                 .font(.callout)
-            Button(checking ? "Checking…" : "Check replacement access") { checkAccess() }.disabled(checking)
+            Button(checking ? "Checking…" : "Check new agent’s access") { checkAccess() }.desktopAction(.secondary).disabled(checking)
             if accessBinding == binding, !access.isNull {
                 if access["task_profile_source"] == "task_override" && !access["task_profile_activated"].flag {
-                    Button("Activate for this task…") { activate() }
+                    Button("Enable this profile for this task…") { activate() }.desktopAction(.secondary)
                     Text("Check access again after activating this exact profile.").font(.callout)
                 } else {
-                    Text("Access checked · " + savedChoice.summary)
+                    StudioBadge("Access checked · " + savedChoice.summary, .success)
                     Button("Change provider…") { changeProvider() }
                         .desktopAction(.primary).disabled(!ready)
                 }
@@ -391,7 +400,7 @@ private struct HandoffEditor: View {
         scope.command(body, "Save provider choice", "\(agent.details)\n\(choice.summary)\nSave the requested settings for the next invocation. This does not start an agent or transfer access.",
                       entity: "task", id: task.id) { result in
             guard result["version"].follows(task["version"]), result["state"] == "settings_pending_next_invocation" else { return nil }
-            return "Choice saved. Check replacement access before switching."
+            return "Choice saved. Check the new agent’s access before switching."
         }
     }
 
@@ -432,7 +441,7 @@ private struct HandoffEditor: View {
                       entity: "task", id: task.id) { result in
             guard result["version"].follows(task["version"]), result["state"] == "replacement_eligible_at_safe_boundary",
                   result["detail"]["capability_key"] == access["capability_key"] else { return nil }
-            return "Profile activated. Check replacement access again."
+            return "Profile enabled. Check the new agent’s access again."
         }
     }
 
@@ -459,7 +468,7 @@ private struct HandoffEditor: View {
         """
         scope.submit("/api/operation", body, "Change provider", detail, onSuccess: { _ in originalSummary = summary }) { result in
             guard result["state"] == "stopping_old", !result["intent_id"].text.isEmpty else { return nil }
-            return "Handoff requested. Review any pauses in Decisions and check Sessions for startup. Delivery is unconfirmed."
+            return "Switch requested. Open Sessions to confirm the new agent started. Open Needs you if work pauses. Delivery is unconfirmed."
         }
     }
 }

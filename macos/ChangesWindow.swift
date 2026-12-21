@@ -120,7 +120,7 @@ final class SavedComparison: ObservableObject {
         let count = files.count - setupCount
         if setupCount == 0 { return count == 1 ? "1 changed file" : "\(count) changed files" }
         let edits = count == 1 ? "1 task change" : "\(count) task changes"
-        return edits + " · " + (setupCount == 1 ? "1 unchanged setup file" : "\(setupCount) unchanged setup files")
+        return edits + " · " + (setupCount == 1 ? "1 setup file already present" : "\(setupCount) setup files already present")
     }
 
     var unavailable: [J] { files.filter { !$0.unchangedSetup && $0["preview_kind"] != "text" } }
@@ -130,7 +130,7 @@ final class SavedComparison: ObservableObject {
         let skipped = unavailable.count
         guard skipped > 0 else { return total == 0 ? "" : "\(total) available to preview" }
         let unknown = unavailable.filter { $0.previewIssue == nil }.count
-        let counts = "\(total - skipped) previewable · \(skipped - unknown) unavailable"
+        let counts = "\(total - skipped) with previews · \(skipped - unknown) unavailable"
         return unknown == 0 ? counts : counts + " · \(unknown) unknown"
     }
 
@@ -172,21 +172,22 @@ final class SavedComparison: ObservableObject {
         switch failure as? DesktopError {
         case .unsupported: return "Update the service to compare saved files, then reopen the task."
         case .refused, .invalid: return "Couldn’t match this result to the saved files. Check that the correct project folder is open, then try again."
-        default: return "Couldn’t verify the comparison. Check the service and retry."
+        default: return "Couldn’t verify the comparison. Check the service connection and try again."
         }
     }
 }
 
 @MainActor
 struct PreviewStatus: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var comparison: SavedComparison
     @State private var showing = false
 
     var body: some View {
         if comparison.verified && !comparison.unavailable.isEmpty {
             HStack {
-                Text(verbatim: comparison.previewSummary).foregroundColor(.orange)
-                Button("Show files") { showing = true }.desktopAction(.navigation)
+                Text(verbatim: comparison.previewSummary).foregroundColor(studio.colors.warning)
+                Button("See files without previews") { showing = true }.desktopAction(.navigation)
                     .popover(isPresented: $showing) {
                         VStack(alignment: .leading, spacing: 10) {
                             Text("Files without a confirmed preview").font(.headline)
@@ -197,12 +198,12 @@ struct PreviewStatus: View {
                                         VStack(alignment: .leading) {
                                             Text(verbatim: item["path"].text).textSelection(.enabled)
                                             Text(verbatim: item.previewIssue ?? "Update the service to check preview availability.")
-                                                .font(.callout).foregroundColor(.secondary)
+                                                .font(.callout).foregroundColor(studio.muted)
                                         }
                                     }
                                 }.frame(maxWidth: .infinity, alignment: .leading)
                             }.frame(maxHeight: 210)
-                            Button("Close") { showing = false }.keyboardShortcut(.cancelAction)
+                            Button("Close") { showing = false }.desktopAction(.secondary).keyboardShortcut(.cancelAction)
                         }.padding().frame(width: 395).desktopDialog()
                     }
             }
@@ -212,6 +213,7 @@ struct PreviewStatus: View {
 
 @MainActor
 struct ViewChanges: View {
+    @Environment(\.studio) private var studio
     let context: DecisionContext
     private let comparison: SavedComparison?
 
@@ -240,13 +242,14 @@ struct ViewChanges: View {
                 .disabled(!target.isCurrent(context.model))
             if !target.isCurrent(context.model) { Text("Refresh to compare the current result.") }
         } else if !context.snapshot.isNull || context.reviewingResult {
-            Text("Comparison unavailable. Refresh to check the saved result.").foregroundColor(.orange)
+            Text("Comparison unavailable. Refresh to check the saved result.").foregroundColor(studio.colors.warning)
         }
     }
 }
 
 @MainActor
 struct TaskChanges: View {
+    @Environment(\.studio) private var studio
     let context: DecisionContext
     let compact: Bool
     @StateObject private var comparison: SavedComparison
@@ -259,23 +262,24 @@ struct TaskChanges: View {
 
     var body: some View {
         let files = comparison.files.filter { !$0.unchangedSetup }
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             HStack {
-                Text(comparison.summary).font(.headline)
+                Text(comparison.summary).font(compact ? .headline : .title2.bold())
                 Spacer()
                 ViewChanges(context: context, comparison: comparison)
             }
             if !comparison.error.isEmpty {
-                Text(verbatim: comparison.error).foregroundColor(.orange)
+                Text(verbatim: comparison.error).foregroundColor(studio.colors.warning)
                 if !context.showsResultDecision {
-                    Button("Check again") { comparison.load(context.model, retry: true) }.disabled(comparison.loading)
+                    Button("Check again") { comparison.load(context.model, retry: true) }
+                        .desktopAction(.secondary).disabled(comparison.loading)
                 }
             } else if !files.isEmpty {
                 let added = files.filter { $0["status"] == "added" }.count
                 let deleted = files.filter { $0["status"] == "deleted" }.count
                 Text("\(added) added · \(files.count - added - deleted) modified · \(deleted) deleted")
-                    .font(.callout).foregroundColor(.secondary)
-                LazyVStack(spacing: 8) {
+                    .font(.callout.monospacedDigit()).foregroundColor(studio.muted)
+                LazyVStack(spacing: studio.compact ? 2 : 5) {
                     ForEach(files.prefix(compact ? 4 : files.count), id: \.indexForDiff) { item in
                         Divider()
                         Button {
@@ -287,22 +291,26 @@ struct TaskChanges: View {
                             ChangesWindow.show(model: context.model, comparison: comparison)
                         } label: {
                             HStack {
-                                Text(verbatim: item["path"].text).font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
+                                Image(systemName: "doc.text").foregroundColor(studio.colors.accent)
+                                    .frame(width: studio.row, height: studio.row)
+                                    .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 9))
+                                Text(verbatim: item["path"].text).font(.body.monospaced()).lineLimit(2).truncationMode(.middle)
                                 Spacer()
-                                Text(verbatim: item["status"].text.capitalized).font(.caption).foregroundColor(.secondary)
+                                Text(verbatim: item["status"].text.capitalized).font(.callout.weight(.medium))
+                                    .foregroundColor(studio.muted).fixedSize()
                                 Image(systemName: "chevron.right").font(.caption)
                             }.contentShape(Rectangle())
                         }.buttonStyle(.plain).help("Open saved comparison for " + item["path"].text)
                     }
                 }
                 if compact && files.count > 4 {
-                    Button("All changed files") { context.model.ticketFilters.taskTab = .changes }.desktopAction(.navigation)
+                    Button("See all changed files") { context.model.ticketFilters.taskTab = .changes }.desktopAction(.navigation)
                 }
             }
             if !compact {
-                Text(context.main ? "Compared with the starting snapshot of your original folder." :
-                    "Compared with the starting commit. Unchanged setup files are hidden.")
-                    .font(.caption).foregroundColor(.secondary)
+                Text(context.main ? "Compared with your folder when work began." :
+                    "Compared with the starting commit. Setup files already present are hidden.")
+                    .font(.callout).foregroundColor(studio.muted)
             }
         }.onAppear { comparison.load(context.model) }
     }
@@ -321,6 +329,7 @@ struct AcceptedChanges: View {
 
 @MainActor
 private struct AcceptedReceipt: View {
+    @Environment(\.studio) private var studio
     let context: DecisionContext
     @StateObject private var comparison: SavedComparison
     @State private var destination: URL?
@@ -338,31 +347,27 @@ private struct AcceptedReceipt: View {
     private var model: DesktopModel { context.model }
 
     var body: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(context.main ? "Accepted · Original folder" : "Accepted · Separate workspace").font(.headline)
-                Text(context.main ? "Work was done in your original folder. Acceptance didn’t publish it." :
-                     "AgentPane saved a separate copy. Accepting didn’t change your original folder.")
-                Text(verbatim: comparison.summary).font(.callout).foregroundColor(.secondary)
+        VStack(alignment: .leading, spacing: studio.gap) {
+            StudioBadge(context.main ? "Accepted · Worked in your folder" : "Accepted · Separate copy", .success)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(context.main ? "Accepting didn’t publish the work in your folder." :
+                     "Accepting saved a separate copy. Check below to see if it’s been applied to your folder.")
+                Text(verbatim: comparison.summary).font(.callout).foregroundColor(studio.muted)
                 PreviewStatus(comparison: comparison)
                 if !context.main && comparison.setupCount > 0 {
-                    Text("The saved copy and patch include setup files. Turn on Include unchanged setup files to review them.")
+                    Text("Copies and patches include setup files. In View accepted changes, turn on Show setup files already present to review them.")
                 }
+            }
+            ViewChanges(context: context, comparison: comparison)
+            if !context.main {
                 HStack {
-                    ViewChanges(context: context, comparison: comparison)
-                    if !context.main {
-                        let unavailable = destination != nil || model.busy || model.readOnly || model.managedDataDirectory == nil
-                        Button("Save copy…") { chooseFolder() }.disabled(unavailable)
-                        Button("Save patch…") { chooseDestination() }.disabled(unavailable || !comparison.verified)
-                        DesktopHelp("Save accepted work", "Save copy creates a new folder with the entire accepted project in Files. Changes.json lists confirmed removals. If the comparison is unavailable, it marks missing files as unverified. Keep the copy private.\n\nSave patch works for text changes. Apply it to a clean copy of the starting commit in your Git app. Neither action changes your project. After merging, choose Record integration in a dependent task’s Dependencies.\n\nStarting commit \(context.attempt["base_revision"].text)")
-                    }
+                    let unavailable = destination != nil || model.busy || model.readOnly || model.managedDataDirectory == nil
+                    Button("Save project copy…") { chooseFolder() }.desktopAction(.secondary).disabled(unavailable)
+                    Button("Save patch…") { chooseDestination() }.desktopAction(.secondary).disabled(unavailable || !comparison.verified)
+                    DesktopHelp("Save accepted work", "Save project copy creates a new folder with the entire accepted project in Files. Changes.json lists confirmed removals. If the comparison is unavailable, it marks missing files as unverified. Keep the copy private.\n\nSave patch works for text changes. Apply it to a clean copy of the starting commit in your Git app. Neither action changes your project. After merging, choose Record integration in a dependent task’s Dependencies.\n\nStarting commit \(context.attempt["base_revision"].text)")
                 }
-                if !context.main {
-                    CheckoutDelivery(model: model, comparison: comparison)
-                        .disabled(destination != nil || model.busy || model.readOnly)
-                }
-                if !context.main && model.managedDataDirectory == nil {
-                    Text("Reconnect to the service to verify its storage folder before saving.").foregroundColor(.secondary)
+                if model.managedDataDirectory == nil {
+                    Text("Reconnect to AgentPane so it can verify its data folder before saving.").foregroundColor(studio.muted)
                 }
                 if destination != nil {
                     HStack {
@@ -373,20 +378,24 @@ private struct AcceptedReceipt: View {
                     Text(verbatim: (copying ? "Project copy saved to " : "Patch saved to ") + saved.path).textSelection(.enabled)
                     Button("Show in Finder") {
                         NSWorkspace.shared.activateFileViewerSelecting([copying ? saved.appendingPathComponent("Files") : saved])
-                    }
+                    }.desktopAction(.navigation)
                 } else if !status.isEmpty {
-                    Text(verbatim: status).foregroundColor(.orange)
+                    Text(verbatim: status).foregroundColor(studio.colors.warning)
                 }
                 if !unsupported.isEmpty {
-                    DisclosureGroup("Files that need Save copy (\(unsupported.count))") {
+                    StudioDisclosure("Files that need a full copy (\(unsupported.count))") {
                         ForEach(Array(unsupported.enumerated()), id: \.offset) { _, file in
                             Text(verbatim: file["path"].text + " · " + issue(file["reason"].text))
                                 .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                         }
                     }
                 }
-            }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
+                Divider()
+                CheckoutDelivery(model: model, comparison: comparison)
+                    .disabled(destination != nil || model.busy || model.readOnly)
+            }
         }
+        .studioCard()
         .onAppear { comparison.load(model) }
         .task(id: destination) {
             if let destination { await save(to: destination) }
@@ -396,8 +405,8 @@ private struct AcceptedReceipt: View {
     private func chooseFolder() {
         let panel = NSOpenPanel()
         panel.title = "Save a separate project copy"
-        panel.message = "Choose a location outside your projects. The new folder includes all saved files, even unchanged ones. Keep it private."
-        panel.prompt = "Save copy"
+        panel.message = "Choose a location outside all Git projects and AgentPane’s data folder. The new folder includes all saved files, even unchanged ones. Keep it private."
+        panel.prompt = "Save project copy"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = false
@@ -413,7 +422,7 @@ private struct AcceptedReceipt: View {
     private func chooseDestination() {
         let panel = NSSavePanel()
         panel.title = "Save accepted changes"
-        panel.message = "Choose a new .patch file outside your projects. Existing files won’t be replaced."
+        panel.message = "Choose a new .patch file outside all Git projects and AgentPane’s data folder. Existing files won’t be replaced."
         panel.canCreateDirectories = false
         panel.nameFieldStringValue = "AgentPane-" + String(context.attempt["candidate_hash"].text.prefix(8)) + ".patch"
         if let type = UTType(filenameExtension: "patch") { panel.allowedContentTypes = [type] }
@@ -483,8 +492,8 @@ private struct AcceptedReceipt: View {
                 unsupported = response["files"].items
                 switch response["reason"].text {
                 case "no_changes": status = "There are no changes to save."
-                case "too_large": status = "This result is too large for a patch. Choose Save copy to get all the files."
-                default: status = "This result needs more than a text patch. Choose Save copy to get all the files."
+                case "too_large": status = "This result is too large for a patch. Choose Save project copy to get all the files."
+                default: status = "A text patch can’t include every change. Choose Save project copy to get all the files."
                 }
                 return
             }
@@ -555,8 +564,7 @@ final class ChangesWindow: NSObject, NSWindowDelegate {
         window.delegate = self
         window.title = "Changes — \(target.title)"
         window.collectionBehavior.insert(.fullScreenPrimary)
-        window.contentViewController = NSHostingController(rootView: ComparisonRange(model: model, original: comparison)
-            .background(Color(nsColor: .windowBackgroundColor)))
+        window.contentViewController = NSHostingController(rootView: ComparisonRange(model: model, original: comparison).studioRoot())
         window.contentMinSize = NSSize(width: 860, height: 490)
         let screen = window.screen?.visibleFrame.size ?? NSSize(width: 1200, height: 800)
         window.setContentSize(NSSize(width: max(860, min(screen.width - 30, 1200)),
@@ -572,6 +580,7 @@ final class ChangesWindow: NSObject, NSWindowDelegate {
 // Only the original comparison participates in review, acceptance and delivery.
 @MainActor
 private struct ComparisonRange: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     @ObservedObject var original: SavedComparison
     @State private var history: SavedComparison?
@@ -581,17 +590,22 @@ private struct ComparisonRange: View {
         let selected = history?.previous == previous ? history ?? original : original
         VStack(spacing: 0) {
             if !previous.isEmpty && original.target.isCurrent(model) {
-                Picker("Compare changes", selection: Binding(
-                    get: { selected.previous != nil },
-                    set: { history = $0 ? SavedComparison(target: original.target, previous: previous) : nil }
-                )) {
-                    Text("All changes").tag(false)
-                    Text("Since last review").tag(true)
-                }.labelsHidden().pickerStyle(.segmented).frame(width: 300).padding(.top, 12)
-                    .help("Compare the latest result with the version you last sent back for changes.")
+                HStack {
+                    Label("Compare", systemImage: "rectangle.split.2x1").font(.headline)
+                    Picker("Compare changes", selection: Binding(
+                        get: { selected.previous != nil },
+                        set: { history = $0 ? SavedComparison(target: original.target, previous: previous) : nil }
+                    )) {
+                        Text("All changes").tag(false)
+                        Text("Since you requested changes").tag(true)
+                    }.labelsHidden().pickerStyle(.segmented).frame(width: 390)
+                        .help("Compare the latest result with the version you last sent back for changes.")
+                    Spacer()
+                }.padding(.horizontal, studio.inset).frame(minHeight: studio.row)
             }
             ChangesView(model: model, comparison: selected).id(ObjectIdentifier(selected))
         }
+        .foregroundColor(studio.colors.text)
         .onChange(of: original.selectedFile) { if $0 != nil { history = nil } }
     }
 }
@@ -624,8 +638,7 @@ private struct ChangeSearch {
 private struct ChangesView: View {
     @ObservedObject var model: DesktopModel
     @ObservedObject var comparison: SavedComparison
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.studio) private var studio
     private var target: ChangeTarget { comparison.target }
     private var listing: J { comparison.listing }
     @State private var selected: Int64?
@@ -640,11 +653,6 @@ private struct ChangesView: View {
     @State private var result: ChangeSearch?
 
     private var review: ReviewDraft { model.review(for: target) }
-    private var accent: Color {
-        if contrast == .increased { return Color(nsColor: .controlAccentColor) }
-        return colorScheme == .dark ? Color(red: 0.30, green: 0.80, blue: 0.55)
-            : Color(red: 0.06, green: 0.42, blue: 0.27)
-    }
     private var files: [J] { comparison.files }
     private var setupCount: Int { comparison.setupCount }
     private var searching: Bool { !filter.search.isEmpty && result?.filter != filter }
@@ -655,7 +663,7 @@ private struct ChangesView: View {
     }
     private var commentBlock: String? {
         if comparison.previous != nil {
-            return "Compared with the result you sent back. Choose All changes to review feedback and add comments."
+            return "Choose All changes to add or review comments."
         }
         guard model.confirmation == nil, !model.busy, model.pending == nil else {
             return "Finish the current request before adding a draft."
@@ -675,8 +683,10 @@ private struct ChangesView: View {
         if target.isCurrent(model) {
             VStack(spacing: 0) {
                 HStack {
-                    Button { showFiles.toggle() } label: { Image(systemName: "sidebar.left") }
-                        .desktopIcon(showFiles ? "Hide changed files" : "Show changed files")
+                    Button { showFiles.toggle() } label: { Label("Files", systemImage: "sidebar.left") }
+                        .desktopAction(.secondary).fixedSize()
+                        .accessibilityValue(showFiles ? "Shown" : "Hidden")
+                        .help(showFiles ? "Hide changed files" : "Show changed files")
                     Text(comparison.summary).font(.headline)
                     Button { showDetails.toggle() } label: { Image(systemName: "questionmark.circle") }
                         .buttonStyle(.borderless).desktopIcon("About this comparison")
@@ -685,34 +695,38 @@ private struct ChangesView: View {
                     UnsentReviewDrafts(model: model, excluding: target.reviewScope)
                     if comparison.previous == nil && !review.text.isEmpty {
                         Button(review.title) { showNotes.toggle() }
+                            .desktopAction(.secondary)
                             .disabled(model.confirmation != nil || model.busy)
                             .sheet(isPresented: $showNotes) {
                                 ReviewNotes(model: model, comparison: comparison, returnToTask: reviewFeedback)
                                     .padding(16).frame(width: 420)
                             }
                     }
-                }.padding(12)
+                }.padding(.horizontal, studio.inset).padding(.vertical, studio.compact ? 4 : 8)
                 PreviewStatus(comparison: comparison)
                 if comparison.previous == nil {
                     ReviewSaveStatus(model: model, target: target).font(.callout)
                 }
                 if let commentBlock {
-                    Text(verbatim: commentBlock).font(.callout).foregroundColor(.secondary).padding(.bottom, 8)
+                    Text(verbatim: commentBlock).font(.callout).foregroundColor(studio.muted).padding(.bottom, 8)
                 }
                 if !comparison.unverified.isEmpty && comparison.error.isEmpty && fileError.isEmpty {
                     HStack {
-                        Text(comparison.previous == nil ? "Some files couldn’t be verified. Retry before accepting this result."
-                             : "Some files couldn’t be compared with the last review.").foregroundColor(.orange)
-                        Button("Retry verification") { comparison.load(model, retry: true) }.disabled(comparison.loading)
+                        Text(comparison.previous == nil ? "Some files couldn’t be checked. Check them again before accepting."
+                             : "Some files couldn’t be compared with the last review.").foregroundColor(studio.colors.warning)
+                        Button("Check again") { comparison.load(model, retry: true) }.desktopAction(.secondary).disabled(comparison.loading)
                     }.padding(.bottom, 8)
                 }
                 Divider()
                 HSplitView {
-                    if showFiles { sidebar.frame(minWidth: 196, idealWidth: 265, maxWidth: 420) }
+                    if showFiles { sidebar.frame(minWidth: 210, idealWidth: 265, maxWidth: 420) }
                     detail.frame(minWidth: 550, maxWidth: .infinity, maxHeight: .infinity)
+                        .background(studio.colors.paper)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(studio.border).allowsHitTesting(false))
+                        .padding(studio.compact ? 5 : 10)
                 }
             }
-            .accentColor(accent)
             .onAppear {
                 comparison.load(model)
                 showSelectedFile()
@@ -730,15 +744,15 @@ private struct ChangesView: View {
             .task(id: filter) { await search(filter) }
         } else {
             VStack(alignment: .leading, spacing: 12) {
-                Text("Comparison unavailable").font(.headline)
+                StudioBadge("Comparison unavailable", .error)
                 Text(model.readOnly ? "Reconnect to the service to check the saved files." :
-                        "This result changed. Reopen View changes from the task to review the latest version.")
+                        "The result changed. Open the task and choose View changes.")
                 if !review.text.isEmpty {
-                    Text("Your feedback stays with the original result. Find it in Decisions.")
+                    Text("Your feedback stays with the original result. Open Saved drafts to review it.")
                     UnsentReviewDrafts(model: model)
                 }
-                Button("Close") { ChangesWindow.close(target) }.keyboardShortcut(.cancelAction)
-            }.padding().frame(maxWidth: .infinity, maxHeight: .infinity)
+                Button("Close") { ChangesWindow.close(target) }.desktopAction(.secondary).keyboardShortcut(.cancelAction)
+            }.studioCard().frame(maxWidth: 440).padding().frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -757,24 +771,28 @@ private struct ChangesView: View {
                 Text(comparison.error.isEmpty ? "Checking the saved result…" : "We couldn’t verify the saved comparison. The number of changes is unknown.")
             } else {
                 Text("Search looks inside the files that match your filters.")
+                Text("Line endings").font(.headline)
+                Text("CRLF marks Windows line endings. No final newline marks a file that ends without a line break. Ignore whitespace hides differences between LF and CRLF.")
                 if setupCount > 0 {
-                    Text("Unchanged setup files already existed when work started. Include them to see the full Git comparison.")
+                    Text("Turn on Show setup files already present to see the full Git comparison.")
                 }
                 let source = comparison.previous != nil ? "Last review" : (target.main ? "Starting snapshot" : "Base commit")
                 Text(verbatim: "\(source) \(listing["baseline"].text)\nResult \(target.request["candidate_hash"].text)")
-                    .font(.caption.monospaced()).foregroundColor(.secondary).textSelection(.enabled)
+                    .font(.caption.monospaced()).foregroundColor(studio.muted).textSelection(.enabled)
             }
-            Button("Close") { showDetails = false }.keyboardShortcut(.cancelAction)
-        }.padding(14).frame(width: 320)
+            Button("Close") { showDetails = false }.desktopAction(.secondary).keyboardShortcut(.cancelAction)
+        }.padding(studio.inset).frame(width: 380)
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: studio.compact ? 5 : 8) {
+            Label("Changed files", systemImage: "doc.on.doc").font(.headline)
             if setupCount > 0 {
-                Toggle("Include unchanged setup files", isOn: $filter.includeSetup)
+                Toggle("Show setup files already present", isOn: $filter.includeSetup)
+                    .fixedSize(horizontal: false, vertical: true)
                     .help("These files were present when work started. Include them to see the full Git comparison.")
             }
-            TextField("Filter paths", text: $filter.path).desktopFind().disabled(listing.isNull)
+            TextField("Filter by file name or path", text: $filter.path).desktopFind().disabled(listing.isNull)
             HStack {
                 TextField("Find in listed files", text: $query).desktopFind(priority: 1)
                     .onSubmit { filter.search = query }
@@ -799,20 +817,20 @@ private struct ChangesView: View {
             List(visible, id: \.indexForDiff, selection: Binding(get: { file["index"].number }, set: { selected = $0 })) { item in
                 HStack {
                     let status = item["status"].text
-                    Text(status == "added" ? "A" : status == "deleted" ? "D" : "M")
-                        .font(.callout.monospaced().bold()).foregroundColor(.secondary).help(status.capitalized)
-                        .accessibilityLabel(status.capitalized)
+                    Image(systemName: status == "added" ? "plus.circle" : status == "deleted" ? "minus.circle" : "pencil.circle")
+                        .font(.title3).accessibilityHidden(true)
                     VStack(alignment: .leading) {
-                        Text(verbatim: item["path"].text).lineLimit(2).truncationMode(.middle)
+                        Text(verbatim: item["path"].text).font(.callout.monospaced()).lineLimit(2).truncationMode(.middle)
+                        Text(verbatim: status.capitalized).font(.caption.weight(.semibold))
                         if item.unchangedSetup {
-                            Text("Unchanged setup file").font(.caption).foregroundColor(.secondary)
+                            Text("Setup file already present").font(.caption)
                         } else if item["setup"] == "review" {
-                            Text("Review setup file").font(.caption).foregroundColor(.orange)
+                            Text("Review setup file").font(.caption.bold())
                         }
                     }
-                }.help(item["path"].text).tag(item.indexForDiff)
+                }.frame(minHeight: studio.row).help(item["path"].text).tag(item.indexForDiff)
             }.listStyle(.sidebar)
-        }.padding(10)
+        }.padding(studio.compact ? 8 : 12).background(studio.colors.paper)
     }
 
     private func skippedFiles(_ search: ChangeSearch) -> some View {
@@ -823,12 +841,12 @@ private struct ChangesView: View {
                     ForEach(files, id: \.indexForDiff) { item in
                         if let reason = search.skipped[item.indexForDiff] {
                             Text(verbatim: item["path"].text).textSelection(.enabled)
-                            Text(verbatim: reason).foregroundColor(.secondary)
+                            Text(verbatim: reason).foregroundColor(studio.muted)
                         }
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }.frame(maxHeight: 240)
-            Button("Close") { showSkipped = false }.keyboardShortcut(.cancelAction)
+            Button("Close") { showSkipped = false }.desktopAction(.secondary).keyboardShortcut(.cancelAction)
         }.padding().frame(width: 360)
     }
 
@@ -868,7 +886,7 @@ private struct ChangesView: View {
                                                project: target.key[2], task: taskID)
                         }
                         if model.taskID == taskID && [.inbox, .decisions].contains(model.page) { ChangesWindow.close(target) }
-                    }.disabled(model.busy || model.confirmation != nil)
+                    }.desktopAction(.secondary).disabled(model.busy || model.confirmation != nil)
                 }
             }.padding()
         } else if listing.isNull {
@@ -880,24 +898,28 @@ private struct ChangesView: View {
         } else if file.isNull {
             VStack {
                 if setupCount == files.count && !filter.includeSetup {
-                    Text("Only unchanged setup files differ from the base commit.")
-                    Button("Show setup files") { filter.includeSetup = true }
+                    Text("Only setup files already present differ from the starting version.")
+                    Button("Show setup files") { filter.includeSetup = true }.desktopAction(.secondary)
                 } else {
                     Text(result?.skipped.isEmpty == false && !filter.search.isEmpty
                          ? "No matches in the files we could search." : "No files match these filters.")
-                    Button("Clear filters") { filter.path = ""; filter.search = ""; query = "" }
+                    Button("Clear filters") { filter.path = ""; filter.search = ""; query = "" }.desktopAction(.secondary)
                 }
             }
         } else {
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
-                    Text(verbatim: file["path"].text).font(.headline).textSelection(.enabled)
+                    Image(systemName: "doc.text").foregroundColor(studio.colors.accent)
+                    Text(verbatim: file["path"].text).font(.body.monospaced().bold()).textSelection(.enabled)
+                        .lineLimit(2).truncationMode(.middle).help(Text(verbatim: file["path"].text))
                     Spacer()
-                    Text(verbatim: file["status"].text.capitalized)
+                    Text(verbatim: file["status"].text.capitalized).font(.callout.bold())
+                        .padding(.horizontal, 10).padding(.vertical, 5).background(studio.colors.soft, in: Capsule())
+                        .fixedSize()
                     if let change = permissionChange {
-                        Text(verbatim: change).font(.callout)
+                        Text(verbatim: change).font(.callout).fixedSize()
                     }
-                }.padding(12)
+                }.padding(.horizontal, 12).padding(.vertical, studio.compact ? 4 : 8)
                 Divider()
                 if content["file"] == file {
                     bodyForFile(content["content"])
@@ -935,7 +957,7 @@ private struct ChangesView: View {
             Text("This file exceeds the 512 KiB limit for text previews and line comments.").padding()
         } else if before.utf8.elementsEqual(after.utf8) {
             Text(before.isEmpty ? "Empty file. There are no lines to comment on." :
-                    "File mode or type changed. The text is identical, so line comments are unavailable.").padding()
+                    "File permissions or type changed. The text is the same, so you can’t add line comments.").padding()
         } else {
             let item = file
             let path = file["path"].text
@@ -1010,15 +1032,16 @@ private extension J {
 }
 
 struct ReviewBudget: View {
+    @Environment(\.studio) private var studio
     let bytes: Int
 
     var body: some View {
         if bytes > ReviewNote.limit {
-            Text("Shorten your feedback or comments by \(bytes - ReviewNote.limit) bytes.")
-                .font(.callout).foregroundColor(.orange).fixedSize(horizontal: false, vertical: true)
+            Text("Your feedback is too long. Remove at least \(bytes - ReviewNote.limit) bytes.")
+                .font(.callout).foregroundColor(studio.colors.warning).fixedSize(horizontal: false, vertical: true)
         } else if bytes > ReviewNote.limit * 3 / 4 {
             Text("\(ReviewNote.limit - bytes) bytes left for feedback and comments.")
-                .font(.caption.monospacedDigit()).foregroundColor(.secondary)
+                .font(.caption.monospacedDigit()).foregroundColor(studio.muted)
         }
     }
 }
@@ -1031,12 +1054,13 @@ struct CopyReviewText: View {
         Button(copied ? "Copied" : title) {
             NSPasteboard.general.clearContents()
             copied = NSPasteboard.general.setString(text, forType: .string)
-        }.onChange(of: text) { _ in copied = false }
+        }.desktopAction(.navigation).onChange(of: text) { _ in copied = false }
     }
 }
 
 @MainActor
 struct UnsentReviewDrafts: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     var excluding: DesktopForm.Scope?
     var taskID: String?
@@ -1050,20 +1074,21 @@ struct UnsentReviewDrafts: View {
                 (excluding.map { !form.scope.sameReview(as: $0) } ?? true)
         }
         if !drafts.isEmpty {
-            let label = taskID == nil ? "Saved feedback" : "Earlier feedback"
+            let label = taskID == nil ? "Saved drafts" : "Earlier drafts"
             Button("\(label) (\(drafts.count))") { showing = true }
+                .desktopAction(.navigation)
                 .popover(isPresented: $showing) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Saved feedback").font(.headline)
+                    VStack(alignment: .leading, spacing: studio.gap) {
+                        Label("Saved drafts", systemImage: "text.bubble").font(.title2.bold())
                         Text("Feedback stays on this Mac with its original result. Open the task to finish a current review.")
-                            .font(.callout).foregroundColor(.secondary)
+                            .font(.callout).foregroundColor(studio.muted)
                         ScrollView {
                             VStack(alignment: .leading, spacing: 10) {
                                 ForEach(drafts) { form in group(form) }
                             }.frame(maxWidth: .infinity, alignment: .leading)
                         }.frame(maxHeight: 300)
                         if locked { Text("Finish the current request before discarding feedback.").font(.callout) }
-                        Button("Close") { showing = false }.keyboardShortcut(.cancelAction)
+                        Button("Close") { showing = false }.desktopAction(.secondary).keyboardShortcut(.cancelAction)
                     }.padding().frame(width: 440).desktopDialog()
                 }
         }
@@ -1081,10 +1106,11 @@ struct UnsentReviewDrafts: View {
         switch status {
         case .stale:
             Text("Outdated feedback. These comments belong to an earlier result and won’t transfer to a new one.")
-                .foregroundColor(.orange)
+                .foregroundColor(studio.colors.warning)
         case .uncertain:
-            Text("Delivery unknown. Check the request and task history before repeating it.").foregroundColor(.orange)
-        case .failed: Text("Couldn’t save these edits. Copy them before leaving.").foregroundColor(.red)
+            Text("We don’t know if your feedback was sent. Check request status and task history before trying again.")
+                .foregroundColor(studio.colors.warning)
+        case .failed: Text("Couldn’t save these edits. Copy them before leaving.").foregroundColor(studio.colors.bad)
         case .saving: Text("Saving…")
         default: EmptyView()
         }
@@ -1097,15 +1123,16 @@ struct UnsentReviewDrafts: View {
                     showing = false
                     model.openOverview(.decisions, revision: model.state["revision"].text,
                                        project: scope.projectID, task: scope.taskID)
-                }.disabled(locked || model.readOnly)
+                }.desktopAction(.secondary).disabled(locked || model.readOnly)
             }
-            Button("Discard feedback…") { _ = model.discardForm(form) }.disabled(locked)
+            Button("Discard feedback…") { _ = model.discardForm(form) }.desktopAction(.destructive).disabled(locked)
         }
     }
 }
 
 @MainActor
 struct ReviewNotes: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     @ObservedObject var comparison: SavedComparison
     var returnToTask: (() -> Void)? = nil
@@ -1122,17 +1149,17 @@ struct ReviewNotes: View {
         let review = model.review(for: target)
         let notes = review.notes
         let text = review.text
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: studio.gap) {
             HStack {
-                Text("Review feedback").font(.headline)
+                Label("Review feedback", systemImage: "text.bubble").font(.title2.bold())
                 Spacer()
                 if editing == nil {
-                    Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
+                    Button("Close") { dismiss() }.desktopAction(.secondary).keyboardShortcut(.cancelAction)
                 }
             }
             ReviewSaveStatus(model: model, target: target)
-            Text("Open the task to review your comments. Sending feedback can start a run and use credits.")
-                .font(.callout).foregroundColor(.secondary)
+            Text("Review your drafts in the task before sending. Sending feedback can start a run and use credits.")
+                .font(.callout).foregroundColor(studio.muted)
             if let editing {
                 editor(editing, notes: notes)
             } else if !text.isEmpty {
@@ -1155,22 +1182,22 @@ struct ReviewNotes: View {
                     ForEach(notes) { note in
                         HStack(alignment: .top) {
                             Text(verbatim: note.formatted).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                            Button("Edit") { edit = note.text; editing = note }.disabled(locked)
+                            Button("Edit") { edit = note.text; editing = note }.desktopAction(.navigation).disabled(locked)
                             Button { removing = note } label: {
                                 Image(systemName: "trash")
-                            }.disabled(locked)
+                            }.desktopAction(.destructive).disabled(locked)
                                 .desktopIcon("Remove draft on " + note.location)
                         }.padding(.vertical, 4)
                     }
                 }.frame(maxHeight: 180)
                 if locked { Text("Finish the current request or reconnect before editing drafts.").font(.caption) }
-            } else { Text("No unsent feedback remains.").foregroundColor(.secondary) }
+            } else { Text("No unsent feedback remains.").foregroundColor(studio.muted) }
         }
         .desktopDialog()
         .interactiveDismissDisabled(editing != nil)
         .alert(item: $removing) { note in
             Alert(title: Text("Remove draft comment?"), message: Text(verbatim: note.location),
-                  primaryButton: .cancel(Text("Keep draft")), secondaryButton: .destructive(Text("Remove")) {
+                  primaryButton: .cancel(Text("Keep draft")), secondaryButton: .destructive(Text("Remove comment")) {
                       guard !locked, model.review(for: target).notes.contains(note) else { return }
                       model.updateReview(target) { $0.notes.removeAll { $0 == note } }
                   })
@@ -1189,9 +1216,9 @@ struct ReviewNotes: View {
         Text(verbatim: note.location).font(.callout)
         TextEditor(text: $edit).frame(height: 90).accessibilityLabel("Edit draft comment")
         ReviewBudget(bytes: bytes)
-        if stale { Text("This draft changed. Copy your edit before closing.").foregroundColor(.orange) }
+        if stale { Text("This draft changed. Copy your edit before closing.").foregroundColor(studio.colors.warning) }
         HStack {
-            Button("Cancel") { editing = nil }.keyboardShortcut(.cancelAction)
+            Button("Cancel") { editing = nil }.desktopAction(.secondary).keyboardShortcut(.cancelAction)
             Button("Save edit") {
                 guard !locked, model.review(for: target).notes == notes,
                       notes.contains(note), !text.isEmpty, bytes <= ReviewNote.limit else { return }
@@ -1212,6 +1239,7 @@ extension ChangeTarget {
 
 @MainActor
 private struct CheckoutDelivery: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     @ObservedObject var comparison: SavedComparison
     @State private var preview: J = .null
@@ -1223,42 +1251,43 @@ private struct CheckoutDelivery: View {
     private var undo: Bool { preview["action"] == "undo" }
     private var retry: Bool { preview["state"] == "interrupted" }
     private var label: String {
-        if retry { return undo ? "Resume Undo" : "Resume Apply" }
-        return undo ? "Undo" : "Apply to project"
+        if retry { return undo ? "Continue undoing changes" : "Continue applying changes" }
+        return undo ? "Undo changes" : "Apply to project"
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if loading {
-                Text("Checking your project…").foregroundColor(.secondary)
+                ProgressView("Checking your project…").controlSize(.small)
             } else if !error.isEmpty {
-                Text(error).foregroundColor(.orange)
+                Text(error).foregroundColor(studio.colors.warning)
             } else if preview["state"] == "blocked" {
-                Text(verbatim: preview["reason"].text).foregroundColor(.secondary)
+                Text(verbatim: preview["reason"].text).foregroundColor(studio.colors.warning)
             } else if !preview.isNull {
                 if retry {
-                    Text("Delivery stopped before every file was verified. Check the project and resume to finish. Other work waits until then.")
-                        .foregroundColor(.orange)
+                    Text("Some files may already have changed. Review your project, then continue. Other tasks are waiting.")
+                        .foregroundColor(studio.colors.warning)
                 } else if undo {
-                    Label("Applied to your project", systemImage: "checkmark.circle")
+                    StudioBadge("Applied to your project", .success)
                 } else {
-                    Label("Accepted · Not applied to your project", systemImage: "tray.and.arrow.down")
+                    StudioBadge("Accepted · Not yet applied to this project")
                 }
                 HStack {
                     Button(label + "…") { submit() }
+                        .desktopAction(undo ? .secondary : .primary)
                         .disabled(!comparison.verified || !target.isCurrent(model))
                     Button("Show in Finder") {
                         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: preview["root"].text)])
-                    }
+                    }.desktopAction(.navigation)
                 }
             }
             if !loading && !preview["pending"].isNull {
-                Button("Keep current files and stop delivery…") { keepCurrent() }
+                Button("Stop and keep current files…") { keepCurrent() }.desktopAction(.destructive)
                 Text("This leaves any partial changes in the project and releases the queue. Review the files first.")
-                    .font(.caption).foregroundColor(.secondary)
+                    .font(.callout).foregroundColor(studio.muted)
             }
             if !loading {
-                Button("Check project again") { refresh += 1 }.buttonStyle(.link)
+                Button("Check project again") { refresh += 1 }.desktopAction(.navigation)
             }
         }
         .task(id: refresh) { await check() }
@@ -1283,7 +1312,7 @@ private struct CheckoutDelivery: View {
         let command: J = ["kind": "checkout_delivery", "target": target.deliveryRequest,
                           "operation_id": .string(UUID().uuidString.lowercased()),
                           "preview": preview["pending"]["preview"], "action": "keep"]
-        model.submit("/api/delivery/command", body: command, confirm: "Keep current files",
+        model.submit("/api/delivery/command", body: command, confirm: "Stop and keep current files",
                      detail: "Stop this delivery and allow queued work to start. No files will be changed. The original folder may contain only part of the result. You can still export the saved copy.") { _ in
             preview = .null
             refresh += 1
@@ -1312,10 +1341,10 @@ private struct CheckoutDelivery: View {
             }
             return verb + " · " + file["path"].text
         }.joined(separator: "\n")
-        let effect = undo ? "Restore the original files. AgentPane stops if they changed after Apply."
+        let effect = undo ? "Restore the original files. AgentPane stops if they changed after you applied the result."
             : "Copy all accepted changes, including setup files, into the original folder. AgentPane keeps a private backup."
         model.submit("/api/delivery/command", body: command, confirm: label,
-                     detail: effect + "\nNo commit or push.\n\n" + preview["root"].text + "\n\n" + list) { _ in
+                     detail: effect + "\nAgentPane won’t commit or push these changes.\n\n" + preview["root"].text + "\n\n" + list) { _ in
             preview = .null
             refresh += 1
         }

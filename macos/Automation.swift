@@ -3,11 +3,13 @@ import SwiftUI
 
 @MainActor
 struct AutomationView: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
 
     var body: some View {
         if model.project.isNull {
-            Text("Choose a project above to manage notes, recipes and schedules.")
+            Label("Choose a project above to manage notes, templates and draft schedules.", systemImage: "folder")
+                .font(.headline).studioCard().padding(studio.inset)
         } else {
             AutomationWorkspace(scope: AutomationScope(model))
                 .id([model.identity?.instanceKey ?? "", model.identity?.incarnation ?? "", model.projectID])
@@ -54,7 +56,7 @@ private struct AutomationScope {
                 success: ((J) -> Void)? = nil) {
         guard current else { model.showError(DesktopError.stale.localizedDescription); return }
         if path == "/api/knowledge/command" && !fitsKnowledgeRequest(body) {
-            model.showError("This request exceeds 32 KiB. Shorten the statement or remove some sources.")
+            model.showError("This note and its sources exceed 32 KiB. Shorten the note or remove a source.")
             return
         }
         let heading = "\(project["display_name"].text) · \(project["repository_path"].text)"
@@ -74,20 +76,28 @@ private struct AutomationScope {
 
 @MainActor
 private struct AutomationWorkspace: View {
+    private enum SectionTab: String, CaseIterable {
+        case notes = "Project notes"
+        case task = "Task notes"
+        case templates = "Templates"
+        case schedules = "Schedules"
+    }
+
+    @Environment(\.studio) private var studio
     let scope: AutomationScope
-    @State private var section = "Project knowledge"
+    @State private var section = SectionTab.notes
     @State private var note: ProjectNoteEdit?
     @State private var editing: J?
-    @State private var destination: String?
+    @State private var destination: SectionTab?
     @State private var scheduleRecipe = ""
 
-    private var tab: Binding<String> {
+    private var tab: Binding<SectionTab> {
         Binding(get: { section }, set: { next in
             if next != section { leaveEditor(for: next) }
         })
     }
 
-    private func leaveEditor(for next: String) {
+    private func leaveEditor(for next: SectionTab) {
         // The shared discard prompt covers every tracked edit. Closing a record
         // inside Automation must leave the project note open.
         if editing != nil && note?.dirty == true {
@@ -95,7 +105,7 @@ private struct AutomationWorkspace: View {
             return
         }
         guard editing == nil || scope.model.canDiscardEdits() else { return }
-        if next != "Project knowledge", let request = scope.model.lessonDraft {
+        if next != .notes, let request = scope.model.lessonDraft {
             scope.model.cancelLessonDraft(request)
         }
         editing = nil
@@ -105,57 +115,62 @@ private struct AutomationWorkspace: View {
     private func discardRecord() { leaveEditor(for: section) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: studio.gap) {
+            Text("Automation").font(studio.title)
             Picker("Automation section", selection: tab) {
-                ForEach(["Project knowledge", "Task notes", "Recipes", "Schedules"], id: \.self) {
-                    Text($0).tag($0)
+                ForEach(SectionTab.allCases, id: \.self) {
+                    Text($0.rawValue).tag($0)
                 }
             }.pickerStyle(.segmented).labelsHidden().accessibilityLabel("Automation section")
             if scope.model.pending != nil {
-                Text("Check request status and review the saved result before sending another change.")
+                Label("Choose “Check request status” and review the result before sending another change.", systemImage: "clock")
+                    .foregroundColor(studio.colors.warning)
             }
-            if section != "Project knowledge", note?.dirty == true {
-                Text("Your unsaved note is open in Project knowledge.").font(.callout)
+            if section != .notes, note?.dirty == true {
+                StudioBadge("Unsaved edits in Project notes", .pending)
             }
             if editing == nil, let draft = scope.model.recipeSetupReturn[scope.project.id] {
                 HStack {
-                    Text("Your recipe is still here until you quit AgentPane.")
-                    Button("Resume recipe") {
-                        section = "Recipes"
+                    Text("Your unsaved template stays here until you quit AgentPane.")
+                    Button("Resume template") {
+                        section = .templates
                         editing = draft.base
                     }.desktopAction(.primary)
                 }
             }
             switch section {
-            case "Project knowledge": ProjectNotes(scope: scope, draft: $note)
-            case "Task notes":
+            case .notes: ProjectNotes(scope: scope, draft: $note)
+            case .task:
                 AutomationScroll {
                     if scope.task.isNull || scope.task["project_id"] != scope.project["id"] {
-                        Text("Choose a task above to review its notes and saved attachments.")
+                        Label("Choose a task", systemImage: "checklist").font(.headline)
+                        Text("Use the Task menu above to review saved notes or attach an approved version to a draft or rework.")
                     } else {
                         TaskNotes(scope: scope).id([scope.task.id, scope.task["version"].digits,
                                                    scope.task["knowledge"]["preparation"]["version"].digits])
                     }
                 }
-            case "Recipes":
+            case .templates:
                 Recipes(scope: scope, editing: $editing, discard: discardRecord) { recipe in
                     guard scope.current, scope.canCreate(recipe), editing == nil else { return }
                     scheduleRecipe = recipe.revisionID
-                    section = "Schedules"
+                    section = .schedules
                     editing = .null
                 }
-            default:
+            case .schedules:
                 DraftSchedules(scope: scope, editing: $editing, discard: discardRecord, selection: $scheduleRecipe) { create in
                     guard scope.current, editing == nil else { return }
-                    section = "Recipes"
+                    section = .templates
                     if create { editing = .null }
                 }
             }
-        }.padding(16)
+        }.padding(studio.inset)
+        .frame(maxWidth: 1080, maxHeight: .infinity, alignment: .topLeading)
+        .groupBoxStyle(AutomationCardStyle())
         .onAppear { showLessonDraft() }
         .onChange(of: scope.model.lessonDraft?.id) { _ in showLessonDraft() }
         .protectEdits(scope.model, name: "project note", when: note?.dirty == true)
-        .alert("Discard edits in \(section)?", isPresented: Binding(
+        .alert("Discard edits in \(section.rawValue)?", isPresented: Binding(
             get: { destination != nil }, set: { if !$0 { destination = nil } }
         ), presenting: destination) { next in
             Button("Keep editing", role: .cancel) {}
@@ -165,7 +180,7 @@ private struct AutomationWorkspace: View {
                 section = next
             }
         } message: { _ in
-            Text("Only this editor will close. Your note will stay open in Project knowledge.")
+            Text("Only this editor will close. Your note will stay open in Project notes.")
         }
     }
 
@@ -173,20 +188,31 @@ private struct AutomationWorkspace: View {
         guard let request = scope.model.lessonDraft, request.projectID == scope.project.id else { return }
         guard note == nil, editing == nil else {
             scope.model.cancelLessonDraft(request)
-            scope.model.showError("Finish the open editor, then select the lessons again.")
+            scope.model.showError("Save or discard your edits, then select the lessons again.")
             return
         }
-        section = "Project knowledge"
+        section = .notes
+    }
+}
+
+private struct AutomationCardStyle: GroupBoxStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.content.studioCard()
     }
 }
 
 private struct AutomationScroll<Content: View>: View {
+    @Environment(\.studio) private var studio
+    var separateCards = false
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14, content: content)
-                .frame(maxWidth: .infinity, alignment: .leading).padding(.trailing, 8)
+            let stack = VStack(alignment: .leading, spacing: studio.gap, content: content)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Group {
+                if separateCards { stack } else { stack.studioCard() }
+            }.padding(1).padding(.trailing, 8)
         }
     }
 }
@@ -231,6 +257,7 @@ private func noteEditor(_ label: String, _ value: Binding<String>) -> some View 
 
 @MainActor
 private struct AutomationRead<Content: View>: View {
+    @Environment(\.studio) private var studio
     let scope: AutomationScope
     let key: J
     let load: @MainActor () async throws -> J
@@ -248,8 +275,8 @@ private struct AutomationRead<Content: View>: View {
                 ProgressView("Loading…").controlSize(.small)
             } else if !failure.isEmpty {
                 VStack(alignment: .leading) {
-                    Text(failure)
-                    Button("Reload") { retry += 1 }
+                    Label(failure, systemImage: "exclamationmark.triangle").foregroundColor(studio.colors.bad)
+                    Button("Reload") { retry += 1 }.desktopAction(.secondary)
                 }
             } else {
                 content(result)
@@ -280,6 +307,7 @@ private func validEntry(_ entry: J, project: J) -> Bool {
 
 @MainActor
 private struct NoteSearch: View {
+    @Environment(\.studio) private var studio
     let scope: AutomationScope
     let approvedOnly: Bool
     let open: (J, J) -> Void
@@ -299,10 +327,12 @@ private struct NoteSearch: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            Label(approvedOnly ? "Find approved notes" : "Search project notes", systemImage: "magnifyingglass")
+                .font(.headline)
             HStack {
-                TextField("Search title, statement or tags", text: $query).desktopFind()
+                TextField("Title, text or tags", text: $query).desktopFind()
                     .onSubmit { if query.utf8.count <= 512 { search() } }
-                Button("Search", action: search).disabled(query.utf8.count > 512)
+                Button("Search", action: search).desktopAction(.secondary).disabled(query.utf8.count > 512)
                 if approvedOnly {
                     Toggle("Guides only", isOn: $guidesOnly).onChange(of: guidesOnly) { _ in search() }
                 } else {
@@ -315,18 +345,31 @@ private struct NoteSearch: View {
             } else if query == searchText {
                 AutomationRead(scope: scope, key: [filter, .int(Int64(refresh))], load: page) { hits in
                     if hits.items.isEmpty {
-                        Text(guidesOnly ? "No matching approved guides. Try another search or turn off Guides only." : "No matching notes.")
+                        if guidesOnly {
+                            Text("No matching guides. Try another search or turn off Guides only.")
+                        } else if !searchText.isEmpty || !cursors.isEmpty {
+                            Text("No matches here. Clear the search and choose Search to start again.")
+                        } else if approvedOnly {
+                            Text("No approved notes yet. Open Project notes to save a draft, review its sources and approve a version.")
+                        } else {
+                            Text("No notes in this view. Choose New note or change the Drafts and Archived filters.")
+                        }
                     }
                     ForEach(hits.items, id: \.idForSearch) { hit in
                         HStack {
-                            Text(verbatim: hit["title"].text).lineLimit(2)
+                            Image(systemName: "doc.text").foregroundColor(studio.colors.accent)
+                                .frame(width: studio.row, height: studio.row)
+                                .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 9))
+                            Text(verbatim: hit["title"].text).fontWeight(.semibold)
+                                .fixedSize(horizontal: false, vertical: true)
                             Spacer()
-                            if !hit["entry"]["archived_at"].isNull { Text("Archived") }
-                            Text(hit["revision_id"] == hit["entry"]["latest_draft_id"] ? "Draft" : "Approved")
-                                .foregroundColor(.secondary)
+                            if !hit["entry"]["archived_at"].isNull { StudioBadge("Archived") }
+                            let draft = hit["revision_id"] == hit["entry"]["latest_draft_id"]
+                            StudioBadge(draft ? "Draft" : "Approved", draft ? .pending : .success)
                             Button("Review") { open(hit["entry"], hit["revision_id"]) }
-                                .accessibilityLabel("Review \(hit["title"].text)")
+                                .desktopAction(.navigation).accessibilityLabel("Review \(hit["title"].text)")
                         }
+                        Divider()
                     }
                     HStack {
                         if !cursors.isEmpty { Button("Previous notes") { cursors.removeLast() } }
@@ -368,7 +411,7 @@ private extension J {
         case "user_assertion": return "Your statement"
         case "repository": return "Committed file · \(self["path"].text)"
         case "historical": return self["source"]["kind"] == "task" ? "Task" : self["source"]["kind"].words.capitalized
-        case "conversation": return "Confirmed conversation messages · \(self["source"]["messages"].items.count)"
+        case "conversation": return "Confirmed chat messages · \(self["source"]["messages"].items.count)"
         case "finding": return "Finding · \(self["field"].words)"
         default: return "Unsupported source"
         }
@@ -402,7 +445,7 @@ private func provenance(_ source: J) -> some View {
     let repository = source["repository_scope"]
     return VStack(alignment: .leading, spacing: 4) {
         noteText(source["selector"].sourceName)
-        DisclosureGroup("Source details") {
+        StudioDisclosure("Source details") {
             noteText(source["selector"].selectorLabel)
             noteText("Identity \(source["identity_hash"].text)\nContent \(source["content_hash"].text)").font(.caption.monospaced())
             if !repository.isNull {
@@ -424,7 +467,6 @@ private struct ProjectNotes: View {
     @State private var retry = 0
 
     var body: some View {
-        Text("Project knowledge").font(.title2.bold())
         if let opened = draft {
             // SwiftUI may still read a text binding as the saved editor leaves the screen.
             let fields = Binding(get: { draft ?? opened }, set: { updated in
@@ -438,7 +480,7 @@ private struct ProjectNotes: View {
             }) { saved, submitted in
                 guard var current = draft, current.id == opened.id else { return }
                 guard validEntry(saved, project: scope.project), saved["latest_draft_id"].identifier else {
-                    scope.model.showError("The reply did not identify the saved note. Refresh and check before trying again.")
+                    scope.model.showError("We couldn’t confirm whether the note was saved. Refresh your notes before trying again.")
                     return
                 }
                 if current.fields != submitted {
@@ -490,15 +532,22 @@ private struct ProjectNotes: View {
             }
         } else {
             AutomationScroll {
-                Text("Save a project note for future reference. You choose which tasks or conversations can use it. Notes give no extra access.")
                 if revision.identifier {
                     Button("Back to notes") { revision = .null }.desktopAction(.navigation)
                     NoteDetail(scope: scope, entryID: entry, revisionID: revision, refresh: refresh,
                                mode: .manage(open: open, edit: { draft = ProjectNoteEdit($0) }))
                 } else {
-                    Button("New note") { draft = ProjectNoteEdit(["project": scope.project]) }.desktopAction(.primary)
-                    Text("To draft a guide, open Project memory → Lessons and compare lessons from two or more tasks.")
-                        .font(.callout).foregroundColor(.secondary)
+                    HStack {
+                        Text("Project notes").font(.title2.bold())
+                        Spacer()
+                        Button { draft = ProjectNoteEdit(["project": scope.project]) } label: {
+                            Label("New note", systemImage: "plus")
+                        }.desktopAction(.primary)
+                    }
+                    Label("Approve a version, then choose which tasks or chats can use it. Notes grant no extra access.", systemImage: "lock")
+                    Text("To draft a guide, open Memory → Lessons and compare verified sources from at least two independent tasks.")
+                        .font(.callout)
+                    Divider()
                     NoteSearch(scope: scope, approvedOnly: false) { open($0, $1) }
                 }
             }
@@ -514,6 +563,7 @@ private struct ProjectNotes: View {
 
 @MainActor
 private struct NoteDetail: View {
+    @Environment(\.studio) private var studio
     let scope: AutomationScope
     let entryID, revisionID: J
     let refresh: Int
@@ -533,7 +583,8 @@ private struct NoteDetail: View {
                           revision["created_at"].localTime].filter { !$0.isEmpty }.joined(separator: " · "))
                 noteText(revision["statement"].text)
                 Text(status(entry)).font(.headline)
-                DisclosureGroup("Version details") {
+                Divider()
+                StudioDisclosure("Version details") {
                     noteText("Entry \(entry.id) · version \(entry["version"].digits)\nRevision \(revisionID.text)\nContent \(revision["content_hash"].text)").font(.caption)
                 }
                 freshness(observation)
@@ -602,7 +653,7 @@ private struct NoteDetail: View {
         let state = observation["state"] == "user_assertion" ? "your statement" : observation["state"].words
         Text("Sources · \(state) · checked \(observation["checked_at"].localTime)").font(.headline)
         if !observation["restore_operation_id"].isNull {
-            Text("This note was restored. Use Recheck this note’s sources in Project knowledge before selecting this version.")
+            Text("This note was restored. Open Project notes and choose Recheck sources before selecting this version.")
         } else if observation["state"].warns {
             Text("A source changed or is unavailable. Recheck the sources or review the warning before using this version.")
         }
@@ -626,7 +677,7 @@ private struct NoteDetail: View {
                 }
             }
             if !unavailable || fact["observed_content_hash"].digest {
-                DisclosureGroup("Source check details") {
+                StudioDisclosure("Source check details") {
                     if !unavailable { noteText(fact["reason"].text) }
                     if fact["observed_content_hash"].digest {
                         noteText(fact["observed_content_hash"].text).font(.caption.monospaced())
@@ -647,7 +698,7 @@ private struct NoteDetail: View {
                     }
                     provenance(source)
                     if observation["sources"].items.contains(where: { $0.sourceID == source.sourceID && $0["lesson_available"] == false }) {
-                        Text("Lesson unavailable").foregroundColor(.secondary)
+                        Text("Lesson unavailable").foregroundColor(studio.muted)
                     } else if source["selector"]["kind"] != "user_assertion" {
                         ExactSource(scope: scope, request: ["kind": "source", "entry_id": entryID,
                             "revision_id": revisionID, "index": .int(Int64(index))], source: source)
@@ -663,11 +714,11 @@ private struct NoteDetail: View {
         let target = "\(revision["title"].text)\nEntry \(entry.id) · version \(entry["version"].digits)\nRevision \(revisionID.text)"
         HStack {
             Button("Edit as new draft") { edit(detail) }.desktopAction(.secondary)
-            Button("Recheck this note’s sources…") {
+            Button("Recheck sources…") {
                 let request: J = ["kind": "revalidate", "project_id": scope.project["id"], "operation_id": .string(UUID().uuidString),
                     "entry_id": entryID, "revision_id": revisionID, "expected_version": entry["version"],
                     "expected_observation": observation["fingerprint"]]
-                scope.submit(request, "Recheck this note’s sources", "Check the original sources again. The note and approval stay the same.\n\(target)\nObservation \(observation["fingerprint"].text)",
+                scope.submit(request, "Recheck sources", "Check the original sources again. The note and approval stay the same.\n\(target)\nObservation \(observation["fingerprint"].text)",
                              path: "/api/knowledge/command") { _ in open(entry, revisionID) }
             }.desktopAction(.secondary)
             DesktopHelp("Source checks", "Checks apply to this version only. If the sources change, review the new result before selecting the note again.")
@@ -690,7 +741,7 @@ private struct NoteDetail: View {
             }.desktopAction(.primary).disabled(unavailable)
         }
         Divider()
-        let effect = "All versions leave future selections. Existing attachments and history stay."
+        let effect = "Archiving removes every version from future selections. Existing attachments and history stay."
         Text(effect)
         Button("Archive entire note…") {
             let mutation: J = ["kind": "archive", "entry_id": entryID, "expected_version": entry["version"]]
@@ -707,7 +758,7 @@ private struct NoteDetail: View {
                 Button("Open approved version") { open(entry, entry["approved_revision_id"]) }
             }
         }
-        DisclosureGroup("Version history") {
+        StudioDisclosure("Version history") {
             NoteHistory(scope: scope, entry: entry) { open(entry, $0) }
         }
     }
@@ -744,16 +795,16 @@ private struct NoteHistory: View {
                     }
                 }
                 if event["revision_id"].identifier || event["replaced_revision_id"].identifier {
-                    DisclosureGroup("Version details") {
+                    StudioDisclosure("Version details") {
                         noteText("Revision \(event["revision_id"].text)")
                         if event["replaced_revision_id"].identifier { noteText("Replaced \(event["replaced_revision_id"].text)") }
                     }
                 }
             }
             HStack {
-                if after > 0 { Button("First events") { after = 0 } }
+                if after > 0 { Button("First page") { after = 0 } }
                 if events.items.count == 50, let last = events.items.last?["entry_version"].number {
-                    Button("Next events") { after = last }
+                    Button("Next page") { after = last }
                 }
             }
         }
@@ -823,8 +874,8 @@ private struct LessonReview {
                 noteText("Task \(row["task_id"].text) · \(row["accepted_at"].localTime)").font(.caption)
                 switch row["exposure"].text {
                 case "none": Text("No delivery of a matching hint recorded.")
-                case "confirmed": Text("This task received a matching hint. This source does not count toward guide support.")
-                default: Text("Delivery of a matching hint is uncertain. This source does not count toward guide support.")
+                case "confirmed": Text("This task received a matching hint. It can’t count as independent evidence for a guide.")
+                default: Text("This task may have received a matching hint. It can’t count as independent evidence for a guide.")
                 }
             }
         }
@@ -873,6 +924,7 @@ private struct ProjectNoteEdit {
 
 @MainActor
 private struct NoteDraft: View {
+    @Environment(\.studio) private var studio
     let scope: AutomationScope
     @Binding var draft: ProjectNoteEdit
     @Binding var review: LessonReview?
@@ -902,37 +954,41 @@ private struct NoteDraft: View {
         }) else { return "The project folder or revision changed. Copy your edits and reopen the note." }
         if !lessons.isEmpty && currentReview == nil { return "Verify the linked lessons before saving." }
         if guide && (currentReview?.support ?? 0) < 2 {
-            return "A guide needs two tasks without known or uncertain exposure. Choose another category to save an ordinary note."
+            return "A guide needs independent evidence from two tasks. Choose another category to save a regular note."
         }
         if fields.title.trimmed.isEmpty { return "Add a title." }
         if !fields.title.fits(256) { return "Use a title of up to 256 bytes without null characters." }
-        if fields.statement.trimmed.isEmpty { return "Write a statement." }
+        if fields.statement.trimmed.isEmpty { return "Write the note." }
         if guide && fields.statement.trimmed == ProjectNoteEdit.template { return "Write the procedure before saving." }
-        if !fields.statement.fits(8192) { return "Use a statement of up to 8,192 bytes without null characters." }
+        if !fields.statement.fits(8192) { return "Use note text of up to 8,192 bytes without null characters." }
         if !fields.category.fits(64) { return "Enter a category of up to 64 bytes without null characters." }
         if tagList.count > 16 { return "Use up to 16 tags." }
         if !tagList.allSatisfy({ $0.fits(64) }) { return "Use up to 64 bytes per tag without null characters." }
         if !fields.path.isEmpty || !fields.commit.isEmpty { return "Add the committed file or clear both file fields." }
         if fields.selectors.isEmpty { return "Choose where the note came from." }
         if fields.selectors.count > 16 { return "Use up to 16 sources." }
-        if scope.model.pending != nil { return "Check the saved request before saving this note." }
+        if scope.model.pending != nil { return "Choose “Check request status” before saving this note." }
         return nil
     }
 
     var body: some View {
         AutomationScroll {
             Text(guide ? "Guide draft" : (draft.entry.isNull ? "New note" : "New draft of this note")).font(.headline)
-            Text("Save a draft, review its sources, then approve it. Only the version you attach is shared with an agent.")
+            Text("Save a draft, review its sources, then approve a version to make it available.")
+            Label("Only the version you attach is shared with an agent. Leave out passwords and tokens.", systemImage: "lock")
             VStack(alignment: .leading, spacing: 8) {
+                Text("Note title").fontWeight(.semibold)
                 TextField("Note title", text: $draft.fields.title)
-                noteEditor(guide ? "Procedure" : "Statement", $draft.fields.statement)
+                noteEditor(guide ? "Procedure" : "Note text", $draft.fields.statement)
                     .frame(minHeight: guide ? 200 : 88)
                 if guide && fields.statement.trimmed.isEmpty {
                     Button("Insert guide template") { draft.fields.statement = ProjectNoteEdit.template }
                 }
-                DisclosureGroup("Category and tags") {
+                StudioDisclosure("Category and tags") {
+                    Text("Category").fontWeight(.semibold)
                     TextField("Category", text: $draft.fields.category)
-                    TextField("Tags separated by commas", text: $draft.fields.tags)
+                    Text("Tags").fontWeight(.semibold)
+                    TextField("Separate tags with commas", text: $draft.fields.tags)
                 }
             }
             if !lessons.isEmpty {
@@ -940,9 +996,10 @@ private struct NoteDraft: View {
             } else if fields.category.isGuideCategory {
                 Text("Without linked lessons this is an ordinary note. It won’t appear under Guides only.")
             }
+            Divider()
             HStack {
-                Text("Where did this come from?").font(.headline)
-                DesktopHelp("Note limits", "Use 1–16 sources from lessons, project history, reports, findings, confirmed messages, committed files or your own statement. UTF-8 limits are 256 bytes for the title, 8,192 for the statement, 64 for the category and 64 per tag. Use up to 16 tags. The whole request must fit in 32 KiB.")
+                Label("Where did this come from?", systemImage: "link").font(.headline)
+                DesktopHelp("Note limits", "Use 1–16 sources from lessons, project history, reports, findings, confirmed messages, committed files or your own statement. UTF-8 limits are 256 bytes for the title, 8,192 for the note text, 64 for the category and 64 per tag. Use up to 16 tags. The whole request must fit in 32 KiB.")
             }
             ForEach(fields.selectors.indices, id: \.self) { index in
                 let selector = fields.selectors[index]
@@ -950,7 +1007,7 @@ private struct NoteDraft: View {
                     if selector["kind"] == "user_assertion" {
                         noteText(selector.sourceName)
                     } else {
-                        DisclosureGroup(selector.sourceName) { noteText(selector.selectorLabel) }
+                        StudioDisclosure(selector.sourceName) { noteText(selector.selectorLabel) }
                     }
                     Button("Remove source \(index + 1)") { draft.fields.selectors.remove(at: index) }
                         .accessibilityLabel("Remove source \(index + 1) · \(selector.sourceName)")
@@ -958,16 +1015,16 @@ private struct NoteDraft: View {
             }
             if fields.selectors.count == 16 { Text("Remove a source before adding another.") }
             HStack {
-                Button("I wrote it") { draft.fields.selectors.append(["kind": "user_assertion"]) }
+                Button("I wrote it") { draft.fields.selectors.append(["kind": "user_assertion"]) }.desktopAction(.secondary)
                     .disabled(fields.selectors.count >= 16 || fields.selectors.contains { $0["kind"] == "user_assertion" })
-                Button("Choose a file…", action: chooseFile)
+                Button("Choose a file…", action: chooseFile).desktopAction(.secondary)
                     .disabled(fields.selectors.count >= 16 || pendingFile != nil)
                     .task(id: pendingFile) { if let pendingFile { await checkFile(pendingFile) } }
-                Text("\(fields.selectors.count) of 16 sources").foregroundColor(.secondary)
+                Text("\(fields.selectors.count) of 16 sources").foregroundColor(studio.muted)
             }
-            if !fileIssue.isEmpty { Text(fileIssue).foregroundColor(.orange) }
+            if !fileIssue.isEmpty { Text(fileIssue).foregroundColor(studio.colors.warning) }
             if fields.selectors.contains(where: { $0["kind"] != "user_assertion" }) {
-                Text("Check the source before approving. File references use the committed version and leave out local edits.")
+                Text("Review each source before approving. File links include only committed content.")
                     .font(.callout)
             }
             repository
@@ -976,13 +1033,13 @@ private struct NoteDraft: View {
             }
         }
         Divider()
-        if let issue { Text(issue).font(.callout) }
+        if let issue { Label(issue, systemImage: "info.circle").font(.callout).foregroundColor(studio.colors.warning) }
         HStack {
             Button(draft.dirty ? "Discard note edits…" : "Cancel") {
                 if !draft.dirty || scope.model.canDiscardEdits() { cancel() }
             }.desktopAction(draft.dirty ? .destructive : .secondary).keyboardShortcut(.cancelAction)
             Spacer()
-            if draft.dirty { Text("Unsaved note").foregroundColor(.secondary) }
+            if draft.dirty { StudioBadge("Unsaved note", .pending) }
             Button("Save note draft…", action: save).desktopAction(.primary).keyboardShortcut("s").disabled(issue != nil)
         }
     }
@@ -991,7 +1048,7 @@ private struct NoteDraft: View {
         let key = reviewKey
         return VStack(alignment: .leading, spacing: 8) {
             Text("Lesson references").font(.headline)
-            Text("Write your own statement. Only the approved text and source references go into the attachment.")
+            Text("Write the note in your own words. Only approved text and source references go into the attachment.")
                 .font(.callout)
             if let current = currentReview {
                 if guide {
@@ -1075,9 +1132,11 @@ private struct NoteDraft: View {
             && path.fits(512) && !path.contains("\\") && path.rangeOfCharacter(from: .controlCharacters) == nil
             && !path.components(separatedBy: "/").contains { ["", ".", "..", ".git"].contains($0) }
         let selector: J = ["kind": "repository", "commit": .string(commit), "path": .string(path)]
-        return DisclosureGroup("Enter a commit and path manually") {
+        return StudioDisclosure("Enter a commit and path manually") {
+            Text("Full commit ID").fontWeight(.semibold)
             TextField("Full commit ID", text: $draft.fields.commit)
-            TextField("Repository-relative path", text: $draft.fields.path)
+            Text("File path from the project folder").fontWeight(.semibold)
+            TextField("Path inside the project", text: $draft.fields.path)
             if !allowed {
                 Text("Use a 40- or 64-digit commit ID and a file path inside the project, up to 512 bytes.")
             } else if fields.selectors.contains(selector) {
@@ -1127,7 +1186,7 @@ private struct NoteSourcePicker: View {
             Text("Choose a source").tag("")
             Text("Project history").tag("history")
             Text("Selected task’s reports and findings").tag("task")
-            Text("Confirmed conversation messages").tag("messages")
+            Text("Confirmed chat messages").tag("messages")
         }.onChange(of: mode) { _ in cursor = .null; conversation = .null }
         switch mode {
         case "history": history
@@ -1142,8 +1201,8 @@ private struct NoteSourcePicker: View {
             VStack(alignment: .leading, spacing: 6) {
                 noteText(label)
                 noteText(excerpt)
-                DisclosureGroup("Source details") { noteText(selector.selectorLabel) }
-                Button("Add source") { selectors.append(selector) }
+                StudioDisclosure("Source details") { noteText(selector.selectorLabel) }
+                Button("Add source") { selectors.append(selector) }.desktopAction(.secondary)
                     .accessibilityLabel("Add source from \(label)")
                     .disabled(selectors.count >= 16 || selectors.contains(selector))
                 if selectors.contains(selector) { Text("Already added").font(.caption) }
@@ -1152,6 +1211,7 @@ private struct NoteSourcePicker: View {
     }
 
     @ViewBuilder private var history: some View {
+        Text("Search project history").fontWeight(.semibold)
         HStack {
             TextField("Find historical sources", text: $query).desktopFind()
             Button("Find sources") { cursor = .null; search = query.trimmed }
@@ -1160,7 +1220,7 @@ private struct NoteSourcePicker: View {
         if query.trimmed.utf8.count > 256 { Text("Shorten the search to 256 bytes.") }
         if search == query.trimmed && !search.isEmpty {
             AutomationRead(scope: scope, key: [.string(search), cursor], load: historicalHits) { page in
-                Text("Search excerpts can be incomplete. The service binds the full source when saving.")
+                Text("Search shows excerpts. Saving links the whole source.")
                 if page["results"].items.isEmpty { Text("No matching sources.") }
                 ForEach(page["results"].items.indices, id: \.self) { index in
                     let hit = page["results"].items[index]
@@ -1198,7 +1258,7 @@ private struct NoteSourcePicker: View {
             AutomationRead(scope: scope, key: operation, load: { try await conversationRead(operation) }) { page in
                 if page["items"].items.isEmpty { Text("No conversations on this page.") }
                 ForEach(page["items"].items, id: \.id) { item in
-                    Button("Open \(item.id) · \(item["updated_at"].localTime) · \(item["state"].words)") {
+                    Button("Open chat · \(item["updated_at"].localTime) · \(item["state"].words) · \(item.id)") {
                         conversation = item["id"]
                     }
                 }
@@ -1248,7 +1308,7 @@ private struct NoteSourcePicker: View {
             ForEach(scope.state["trip_explorer"].items.filter { $0["attempt_id"] == attempt && !$0["outcome"].isNull }, id: \.id) { decision in
                 let parent: J = ["kind": "explorer", "decision_id": decision["id"], "attempt_id": attempt]
                 let source: J = ["task_id": scope.task["id"], "attempt_id": attempt, "kind": "explorer_decision", "id": decision["id"]]
-                add(["kind": "historical", "source": source], label: "Explorer decision", excerpt: "Decision metadata")
+                add(["kind": "historical", "source": source], label: "Explorer decision", excerpt: "Explorer decision details")
                 finding(parent, "summary", nil, decision["outcome"]["summary"])
                 let evidence = decision["outcome"]["evidence"].items
                 ForEach(0..<min(256, evidence.count), id: \.self) { index in
@@ -1319,13 +1379,13 @@ private struct NoteChoice: View {
 
     var body: some View {
         if observation["state"].warns && observation["restore_operation_id"].isNull {
-            Toggle("I acknowledge the current source warning for this revision.", isOn: $acknowledged)
+            Toggle("I reviewed the source warning for this version.", isOn: $acknowledged)
         }
         Button("Select this version") {
             select(["entry_id": entry["id"], "revision_id": observation["revision_id"],
                     "expected_entry_version": entry["version"], "observation_fingerprint": observation["fingerprint"],
                     "acknowledged_warning": .bool(acknowledged)])
-        }.disabled(!observation["restore_operation_id"].isNull || (observation["state"].warns && !acknowledged))
+        }.desktopAction(.primary).disabled(!observation["restore_operation_id"].isNull || (observation["state"].warns && !acknowledged))
     }
 }
 
@@ -1440,9 +1500,10 @@ private struct TaskNotes: View {
         if !notes["admission_hold"].isNull { noteText(notes["admission_hold"].text) }
         if !preparation["hold_reason"].isNull { noteText(preparation["hold_reason"].text) }
         if retired {
-            Text("This task uses a retired preset or automatic execution. You can still review its history.")
+            Text("This older workflow or automatic run can’t take new notes. You can still review saved notes and task history.")
         } else if task["archived"].flag || !notes["preview_user_text"].digest {
-            Text("This task is archived or can’t take notes right now.")
+            Text(task["archived"].flag ? "Archived tasks can’t take new notes. Review the saved versions below."
+                 : "A note preview is unavailable. Open the task and check its current status.")
         } else if let target {
             TaskSelection(scope: scope, target: target)
         } else if let review = terminalReview {
@@ -1451,7 +1512,7 @@ private struct TaskNotes: View {
             Text("There’s no draft or rework to edit. Open the task or review its decisions.")
         }
         if let saved = notes["selection"].fields["request"] {
-            DisclosureGroup("Saved task notes · \(saved["selection"].items.count) versions") {
+            StudioDisclosure("Saved task notes · \(saved["selection"].items.count) versions") {
                 ForEach(saved["selection"].items.indices, id: \.self) { i in
                     noteText(selectionLabel(saved["selection"].items[i]))
                 }
@@ -1463,7 +1524,7 @@ private struct TaskNotes: View {
         HStack {
             Button("Open task") { scope.model.navigate(.tickets) }
             Button("Review decisions") { scope.model.navigate(.decisions) }
-        }
+        }.desktopAction(.navigation)
     }
 
     private func terminal(_ review: J) -> some View {
@@ -1472,7 +1533,7 @@ private struct TaskNotes: View {
                 $0["kind"] == "report" && $0["review_kind"] == review["kind"] && $0["outcome"] == review["verdict"]
                     && $0["id"].identifier && $0["superseded_by_native_turn"].isNull
             }
-            noteText("Terminal review \(review.id). Choose its exact report. The service verifies the association before continuing.")
+            noteText("Choose the report for review \(review.id). AgentPane will check that they match.")
             Picker("Review result", selection: $reportID) {
                 Text("Choose a report").tag("")
                 ForEach(records, id: \.id) { report in
@@ -1484,7 +1545,7 @@ private struct TaskNotes: View {
                 let target = KnowledgeTarget(task: task, continuation: "terminal_replan", result: record["id"], review: review["id"])
                 TaskSelection(scope: scope, target: target).id([review.id, reportID])
             } else if records.isEmpty {
-                Text("No matching terminal report is available. Refresh and check Decisions.")
+                Text("No matching report is available. Refresh and choose Review decisions.")
             }
         }
     }
@@ -1497,6 +1558,7 @@ private func selectionLabel(_ item: J) -> String {
 
 @MainActor
 private struct TaskSelection: View {
+    @Environment(\.studio) private var studio
     let scope: AutomationScope
     let target: KnowledgeTarget
     @State private var selection: [J]
@@ -1525,24 +1587,26 @@ private struct TaskSelection: View {
 
     var body: some View {
         noteText(target.summary)
-        Text("Select approved notes in order. If a source changed, review the version and select it again. Preview an empty selection to remove all notes.")
-        Text("The attachment has 8 KiB for text and source details. If a guide won’t fit, select a shorter version or remove other notes.")
-            .font(.callout).foregroundColor(.secondary)
+        Text("Choose approved notes in order. Review and reselect any version whose source changed. Preview an empty selection to remove all notes.")
+        Text("Notes and references must fit in 8 KiB. Preview the selection to see what fits.")
+            .font(.callout).foregroundColor(studio.muted)
         if reviewing.isNull {
             NoteSearch(scope: scope, approvedOnly: true) { entry, revision in
                 submitted = .null
                 reviewing = ["entry": entry["id"], "revision": revision]
             }
         } else {
-            Button("Back to approved notes") { reviewing = .null }
+            Button("Back to approved notes") { reviewing = .null }.desktopAction(.navigation)
             NoteDetail(scope: scope, entryID: reviewing["entry"], revisionID: reviewing["revision"], refresh: 0,
                        mode: .choose(choose))
         }
+        Divider()
         Text("Selected notes · \(selection.count) of 16").font(.headline)
+        if selection.isEmpty { Text("No notes selected. Review an approved note to include it.").foregroundColor(studio.muted) }
         ForEach(selection.indices, id: \.self) { index in
             let item = selection[index]
+            noteText(selectionLabel(item))
             HStack {
-                noteText(selectionLabel(item))
                 Button("Review version") {
                     submitted = .null
                     reviewing = ["entry": item["entry_id"], "revision": item["revision_id"]]
@@ -1556,8 +1620,8 @@ private struct TaskSelection: View {
                     if reviewing["entry"] == item["entry_id"] { reviewing = .null }
                     selection.remove(at: index)
                 }
-                    .accessibilityLabel("Remove note \(index + 1)")
-            }
+                .accessibilityLabel("Remove note \(index + 1)")
+            }.desktopAction(.secondary)
         }
         if reviewing.isNull {
             HStack {
@@ -1565,7 +1629,7 @@ private struct TaskSelection: View {
                     Button("Clear selection") { submitted = .null; selection = [] }
                 }
                 Button("Preview attachment") { generation += 1; submitted = previewKey }
-                    .disabled(!canPreview)
+                    .desktopAction(.primary).disabled(!canPreview)
             }
             if !canPreview {
                 Text("Remove invalid revisions or shorten the selection. Preview requests allow 32 KiB.")
@@ -1640,7 +1704,11 @@ private struct Attachment: View {
                 let entry = block["entries"].items.first { $0["revision_id"] == item["selection"]["revision_id"] }
                 GroupBox {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(item["disposition"] == "included" ? "Included in full" : "Omitted in full due to the byte limit").bold()
+                        if item["disposition"] == "included" {
+                            StudioBadge("Included in full", .success)
+                        } else {
+                            StudioBadge("Left out because it didn’t fit", .pending)
+                        }
                         noteText(selectionLabel(item["selection"]))
                         noteText("\(item["freshness"].words) · \(item["checked_at"].localTime)")
                         if !item["warning"].isNull { noteText(item["warning"].text) }
@@ -1674,14 +1742,18 @@ private struct TaskPreview: View {
             return ["preview": preview, "block": block]
         }) { result in
             let preview = result["preview"]
+            Label("Review attachment", systemImage: "paperclip").font(.headline)
             Attachment(preview: preview, block: result["block"])
+            if !target.draft {
+                Text("Save for the next run to keep the current run. Starting a new run lets work continue once checks allow it.")
+            }
             Toggle("I reviewed the versions included and left out of this task.", isOn: $confirmed)
             HStack {
                 Button(target.draft ? "Save task notes…" : "Save notes for next run…") {
                     save(preview, proceed: false)
-                }
+                }.desktopAction(.primary)
                 if !target.draft {
-                    Button("Save and continue rework…") { save(preview, proceed: true) }
+                    Button("Save notes and start a new run…") { save(preview, proceed: true) }.desktopAction(.secondary)
                 }
             }.disabled(!confirmed || scope.model.pending != nil)
         }
@@ -1694,7 +1766,7 @@ private struct TaskPreview: View {
             return
         }
         let body = target.command(request: request, fingerprint: preview["fingerprint"], proceed: proceed)
-        let title = target.draft ? "Save task notes" : (proceed ? "Save and continue rework" : "Save notes for next run")
+        let title = target.draft ? "Save task notes" : (proceed ? "Save notes and start a new run" : "Save notes for next run")
         let effect = target.draft ? "Update the saved selection." : (proceed
             ? "Create a new run. The service can continue work once its checks allow it."
             : "Keep the current run. Save the notes for the next run only.")
@@ -1720,9 +1792,9 @@ private struct FrozenNotes: View {
     @State private var showing = false
 
     var body: some View {
-        Button("\(showing ? "Hide" : "Inspect") frozen attachment · \(summary["created_at"].localTime) · \(summary["included_count"].digits) included") {
+        Button("\(showing ? "Hide" : "Inspect") notes saved for this run · \(summary["created_at"].localTime) · \(summary["included_count"].digits) included") {
             showing.toggle()
-        }
+        }.desktopAction(.navigation)
         if showing {
             noteText("Attempt \(summary["binding"]["attempt_id"].text) · \(summary["availability"].text) · delivery \(summary["delivery"].words)")
             AutomationRead(scope: scope, key: summary, load: load) { value in
@@ -1785,7 +1857,7 @@ private extension J {
         case "project_setup_required": return "The project needed setup before it could create drafts."
         case "single_agent_recipe_pins_unavailable": return "The saved agent or its settings were no longer available."
         case "required_check_unavailable": return "A required project test was unavailable."
-        case "configuration_or_workflow_stale": return "This recipe used earlier project or workflow settings."
+        case "configuration_or_workflow_stale": return "This template used earlier project or workflow settings."
         default: return self["reason"].text
         }
     }
@@ -1834,7 +1906,7 @@ private extension AutomationScope {
                   outcome != "saved" || (revision["revision_id"].identifier
                     && revision["revision"].number == (base["revision"].number ?? 0) + 1)
             else {
-                model.showError("The reply did not confirm the reviewed change. Refresh and inspect the record before trying again.")
+                model.showError("We couldn’t confirm the change. Refresh and check the saved item before trying again.")
                 return
             }
             saved?(revision)
@@ -1854,6 +1926,7 @@ private extension AutomationScope {
     }
 
     var execution: J { state.workflowForProject(project.id) }
+    var canAddTask: Bool { state.canAddTask(to: project.id) }
     var tripChecks: [J] {
         rows("trip_checks").filter {
             $0["config_revision_id"] == tripConfig && $0["id"].identifier && ($0["enabled"] == true || $0["enabled"] == 1)
@@ -1877,14 +1950,14 @@ private extension AutomationScope {
     }
 
     func canCreate(_ recipe: J) -> Bool {
-        guard supports(recipe) else { return false }
+        guard canAddTask, supports(recipe) else { return false }
         if recipe["family"] == "single_agent" {
             return execution.singleAgentReady && execution.readyWriters.contains {
                 $0["profile_revision_id"] == recipe["primary_profile_revision_id"] &&
                     $0["execution_config_revision_id"] == recipe["execution_config_revision_id"]
             }
         }
-        return recipe["config_revision_id"] == tripConfig && profiles.contains {
+        return execution.tripReady && recipe["config_revision_id"] == tripConfig && profiles.contains {
             $0["revision_id"] == recipe["profile_revision_id"] && $0["configuration_hash"] == recipe["configuration_hash"]
         }
     }
@@ -1896,19 +1969,27 @@ private extension AutomationScope {
 }
 
 private struct RecipeSetupLink: View {
+    @Environment(\.studio) private var studio
     let scope: AutomationScope
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label("Finish project setup to choose who can work on these tasks.", systemImage: "exclamationmark.triangle.fill")
-                .foregroundColor(.red).fixedSize(horizontal: false, vertical: true)
-            Button("Finish setup") { scope.model.openProjectSetup() }.desktopAction(.primary)
-        }
+            if scope.project["archived"].flag {
+                Label("Project archived", systemImage: "archivebox").font(.headline)
+                Text("Choose an active project to create drafts or enable schedules. You can still review history and pause or archive schedules here.")
+            } else {
+                Label("Project setup needed", systemImage: "exclamationmark.triangle")
+                    .font(.headline).foregroundColor(studio.colors.warning)
+                Text("Finish setup to verify a TRIP team or a single agent for this project. Then save a template to create drafts.")
+                Button("Finish setup") { scope.model.openProjectSetup() }.desktopAction(.primary)
+            }
+        }.studioCard()
     }
 }
 
 @MainActor
 private struct Recipes: View {
+    @Environment(\.studio) private var studio
     let scope: AutomationScope
     @Binding var editing: J?
     let discard: () -> Void
@@ -1916,28 +1997,45 @@ private struct Recipes: View {
     @State private var created: J = .null
 
     var body: some View {
-        Text("Task recipes").font(.title2.bold())
-        Text("Save a request to use again. Each recipe creates a draft that you review before queueing.")
-            .foregroundColor(.secondary)
         if let base = editing {
             RecipeEditor(scope: scope, base: base, discard: discard) { editing = nil }
         } else { list }
     }
 
     private var list: some View {
-        AutomationScroll {
-            if scope.execution.canCreateTasks {
-                Button("New recipe") { editing = .null }.desktopAction(.primary)
-            } else {
-                RecipeSetupLink(scope: scope)
+        AutomationScroll(separateCards: true) {
+            HStack {
+                Text("Task templates").font(.title2.bold())
+                Spacer()
+                if scope.canAddTask {
+                    Button { editing = .null } label: {
+                        Label("New template", systemImage: "plus")
+                    }.desktopAction(.primary)
+                }
             }
-            if scope.rows("task_recipes").isEmpty { Text("No saved recipes for this project.") }
+            Text("Reuse a task or schedule drafts. Review each draft before you queue it. Queue rules decide when work starts.")
+                .foregroundColor(studio.muted)
+            if !scope.canAddTask {
+                RecipeSetupLink(scope: scope)
+            } else if scope.rows("task_recipes").isEmpty {
+                VStack(alignment: .leading, spacing: studio.gap) {
+                    Label("No templates yet", systemImage: "doc.on.doc").font(.headline)
+                    Text("Choose New template to save task details, a workflow and required checks. Saving won’t create a task.")
+                }.studioCard()
+            }
             ForEach(scope.rows("task_recipes"), id: \.id) { item in
                 GroupBox {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(verbatim: item.revisionLabel + (item["archived"].flag ? " · Archived" : "")).font(.headline)
-                        Text(item.workflowName)
-                        DisclosureGroup("Task and version details") {
+                        HStack {
+                            Label { Text(verbatim: item.revisionLabel).font(.headline) } icon: {
+                                Image(systemName: "doc.on.doc").foregroundColor(studio.colors.accent)
+                            }
+                            Spacer()
+                            StudioBadge(item.workflowName)
+                            if item["archived"].flag { StudioBadge("Archived") }
+                        }
+                        Text(verbatim: item["title"].text)
+                        StudioDisclosure("Template details and versions") {
                             noteText(item.pins).font(.caption)
                             noteText(recipeText(item))
                             ForEach(item["revisions"].items, id: \.id) { revision in
@@ -1945,12 +2043,12 @@ private struct Recipes: View {
                             }
                         }
                         if !item.supportedPreset {
-                            Text("This preset is retired. Create a new supported recipe.")
-                        } else if !item["archived"].flag && scope.execution.canCreateTasks && !scope.canCreate(item) {
+                            Text("This preset is no longer available. Create a template with a current preset.")
+                        } else if !item["archived"].flag && scope.canAddTask && !scope.canCreate(item) {
                             Text(item["family"] == "trip"
-                                 ? "This recipe doesn’t match the checked team. Edit the recipe to use the current team, or check a different team in Project setup."
-                                 : "Edit the recipe to choose a checked agent, or review Project setup.")
-                                .foregroundColor(.red)
+                                 ? "The saved TRIP team or settings don’t match this project. Edit the template to use the verified team or open Project setup."
+                                 : "The saved agent or settings are unavailable. Edit the template to choose a verified agent or open Project setup.")
+                                .foregroundColor(studio.colors.bad)
                             Button("Project setup") { scope.model.openProjectSetup() }.desktopAction(.navigation)
                         }
                         controls(item)
@@ -1962,18 +2060,18 @@ private struct Recipes: View {
 
     private func controls(_ item: J) -> some View {
         HStack {
-            Button("Edit") { editing = item }.disabled(!scope.supports(item))
-                .accessibilityLabel("Edit recipe \(item.revisionLabel)")
-            Button("Create draft…") { create(item) }.disabled(!scope.canCreate(item) || !created.isNull)
+            Button("Edit") { editing = item }.desktopAction(.secondary).disabled(!scope.supports(item))
+                .accessibilityLabel("Edit template \(item.revisionLabel)")
+            Button("Create draft…") { create(item) }.desktopAction(.primary).disabled(!scope.canCreate(item) || !created.isNull)
                 .accessibilityLabel("Create draft from \(item.revisionLabel)")
             if scope.canCreate(item) {
-                Button("Use for schedule") { schedule(item) }
+                Button("Schedule drafts") { schedule(item) }.desktopAction(.secondary)
                     .accessibilityLabel("Use \(item.revisionLabel) for a draft schedule")
             }
-            Button("Archive recipe…") {
+            Button("Archive template…") {
                 scope.change(.recipe, base: item, fields: ["kind": "archive_task_recipe"], outcome: "archived",
-                             title: "Archive recipe", detail: "This pauses all active draft schedules for this recipe. Existing tasks remain.")
-            }.desktopAction(.destructive).accessibilityLabel("Archive recipe \(item.revisionLabel)")
+                             title: "Archive template", detail: "Archiving this template pauses its active draft schedules. Existing tasks stay.")
+            }.desktopAction(.destructive).accessibilityLabel("Archive template \(item.revisionLabel)")
         }.disabled(!scope.editable(item, .recipe))
     }
 
@@ -1993,7 +2091,7 @@ private struct Recipes: View {
             let version: J = item["family"] == "single_agent" ? 2 : 1
             guard receipt["operation_id"] == body["operation_id"], receipt["entity_kind"] == "task",
                   receipt["entity_id"].identifier, receipt["state"] == "backlog", receipt["version"] == version else {
-                scope.model.showError("The reply did not identify the new draft. Refresh and inspect Tasks before trying again.")
+                scope.model.showError("We couldn’t confirm the new draft. Refresh the board and check Drafts before trying again.")
                 return
             }
             created = ["task": receipt["entity_id"], "recipe": item["id"], "revision": item["revision_id"],
@@ -2010,7 +2108,7 @@ private struct Recipes: View {
               task["version"] == pending["version"], task["lifecycle"] == "backlog", task["archived"] == false,
               task["recipe_provenance"]["recipe_id"] == pending["recipe"],
               task["recipe_provenance"]["recipe_revision_id"] == pending["revision"] else {
-            scope.model.showError("The saved draft changed or is no longer visible. Review Tasks before continuing.")
+            scope.model.showError("The saved draft changed or is no longer visible. Check the board before continuing.")
             return
         }
         scope.model.openOverview(.tickets, revision: scope.state["revision"].text, project: scope.project.id, task: pending["task"].text)
@@ -2028,6 +2126,7 @@ struct RecipeSetupReturn: Equatable {
 
 @MainActor
 private struct RecipeEditor: View {
+    @Environment(\.studio) private var studio
     let scope: AutomationScope
     let base: J
     let discard: () -> Void
@@ -2089,22 +2188,22 @@ private struct RecipeEditor: View {
                 selected = saved.selected
             }
         }
-        scope.model.trackEdits(editID, name: "recipe", dirty: dirty)
+        scope.model.trackEdits(editID, name: "template", dirty: dirty)
     }
 
     private func openSetup() {
         guard scope.current else { scope.model.showError(DesktopError.stale.localizedDescription); return }
         guard scope.model.recipeSetupReturn[scope.project.id] == nil else {
-            scope.model.showError("Finish the other recipe first. You can resume it in Automation.")
+            scope.model.showError("Finish editing your other template first. Choose Resume template in Automation.")
             return
         }
         let saved = draft
-        scope.model.trackEdits(editID, name: "recipe", dirty: false)
+        scope.model.trackEdits(editID, name: "template", dirty: false)
         scope.model.openProjectSetup()
         if scope.model.page == .projects && scope.model.projectID == scope.project.id {
             scope.model.recipeSetupReturn[scope.project.id] = saved
         } else {
-            scope.model.trackEdits(editID, name: "recipe", dirty: dirty)
+            scope.model.trackEdits(editID, name: "template", dirty: dirty)
         }
     }
 
@@ -2147,29 +2246,29 @@ private struct RecipeEditor: View {
     }
     private var setupIssue: String? {
         guard scope.editable(base, .recipe) else {
-            return "This recipe or its settings changed. Copy your edits and reopen the recipe."
+            return "This template or its settings changed. Copy your edits and reopen the template."
         }
-        if single && !scope.execution.singleAgentReady { return "Finish Single agent setup for this project before saving." }
-        if !single && !scope.ready { return "Finish TRIP setup for this project before saving." }
+        if single && !scope.execution.singleAgentReady { return "Open Project setup and verify a single agent for this project before saving." }
+        if !single && !scope.ready { return "Open Project setup and verify a TRIP team for this project before saving." }
         if !single && configuration != scope.tripConfig.text { return "The project tests changed. Review the new list before saving." }
         return nil
     }
 
     private var fieldIssue: String? {
-        if name.trimmed.isEmpty { return "Enter a recipe name." }
-        if name.unicodeScalars.count > 100 { return "Shorten the recipe name to 100 characters." }
+        if name.trimmed.isEmpty { return "Enter a template name." }
+        if name.unicodeScalars.count > 100 { return "Shorten the template name to 100 characters." }
         if title.trimmed.isEmpty { return "Enter a task title." }
         if title.unicodeScalars.count > 200 { return "Shorten the task title to 200 characters." }
         if description.utf8.count > 16384 { return "Shorten the description to fit 16 KB." }
-        if rows.count > 32 { return "Use at most 32 acceptance criteria." }
-        if rows.contains(where: { $0.utf8.count > 2000 }) { return "Shorten each acceptance criterion to fit 2,000 bytes." }
+        if rows.count > 32 { return "Add up to 32 requirements, one per line." }
+        if rows.contains(where: { $0.utf8.count > 2000 }) { return "Shorten each requirement to fit 2,000 bytes." }
         if Int64(priority) == nil { return "Enter a whole number for priority." }
         if single {
-            if rows.isEmpty { return "Enter at least one acceptance criterion." }
+            if rows.isEmpty { return "Enter at least one requirement." }
             if config.isNull { return "Choose project settings." }
             if !agentReady { return "Choose an agent checked for these project settings." }
         } else if profile.isEmpty || team.isNull {
-            return "Choose a team for this recipe."
+            return "Choose a verified team for this template."
         }
         if !missing.isEmpty { return "Remove unavailable checks before saving." }
         if selected.count > 32 { return "Select at most 32 checks." }
@@ -2182,22 +2281,23 @@ private struct RecipeEditor: View {
     var body: some View {
         AutomationScroll { fields }
         Divider()
+        if let issue = setupIssue ?? fieldIssue {
+            Label(issue, systemImage: "info.circle").font(.callout).foregroundColor(studio.colors.warning)
+        }
         HStack {
             Button("Discard edits…", action: discard)
                 .desktopAction(.secondary).keyboardShortcut(.cancelAction)
             Spacer()
-            if setupIssue == nil, let issue = fieldIssue {
-                Text(verbatim: issue).font(.callout).foregroundColor(.red).fixedSize(horizontal: false, vertical: true)
-            }
-            Button("Save recipe…", action: save).desktopAction(.primary).disabled(!canSave || scope.model.pending != nil)
+            Button("Save template…", action: save).desktopAction(.primary).disabled(!canSave || scope.model.pending != nil)
         }
         .onAppear(perform: restore)
-        .onChange(of: dirty) { scope.model.trackEdits(editID, name: "recipe", dirty: $0) }
-        .onDisappear { scope.model.trackEdits(editID, name: "recipe", dirty: false) }
+        .onChange(of: dirty) { scope.model.trackEdits(editID, name: "template", dirty: $0) }
+        .onDisappear { scope.model.trackEdits(editID, name: "template", dirty: false) }
     }
 
     @ViewBuilder private var fields: some View {
-        Text(base.isNull ? "New recipe" : "Editing \(base.revisionLabel)").font(.headline)
+        Text(base.isNull ? "New template" : "Editing \(base.revisionLabel)").font(.title2.bold())
+        Text("Saving a template won’t create a draft or queue work.").foregroundColor(studio.muted)
         if scope.ready && scope.execution.singleAgentReady {
             Picker("Workflow", selection: workflow) {
                 Text("TRIP").tag(false)
@@ -2206,34 +2306,34 @@ private struct RecipeEditor: View {
         } else if scope.execution.canCreateTasks && !workflowReady {
             Button(single ? "Use TRIP instead" : "Use Single agent instead") { workflow.wrappedValue = !single }
         } else if scope.execution.canCreateTasks {
-            Text(single ? "Single agent" : "TRIP team").foregroundColor(.secondary)
+            Text(single ? "Single agent" : "TRIP team").foregroundColor(studio.muted)
         }
-        if let issue = setupIssue {
-            Label(issue, systemImage: "exclamationmark.triangle.fill")
-                .foregroundColor(.red).fixedSize(horizontal: false, vertical: true)
+        if setupIssue != nil {
             if !workflowReady { Button("Project setup", action: openSetup).desktopAction(.navigation) }
             else if !single && scope.editable(base, .recipe) && configuration != scope.tripConfig.text {
-                Button("Review current tests") { configuration = scope.tripConfig.text }
+                Button("Review current tests") { configuration = scope.tripConfig.text }.desktopAction(.secondary)
             }
         }
         VStack(alignment: .leading) {
-            Text("Recipe name")
-            TextField("Recipe name", text: $name)
+            Text("Template name")
+            TextField("Template name", text: $name)
             Text("Task title")
             TextField("Task title", text: $title)
             noteEditor("Description", $description)
-            noteEditor("Acceptance criteria, one per line", $criteria)
+            noteEditor("Requirements · What should be true when the task is done? One per line.", $criteria)
             Text("Priority")
             TextField("Priority", text: $priority)
         }
         if setupIssue == nil {
+            Divider()
             if single { writerFields } else { tripFields }
+            Divider()
             checkFields
         }
     }
 
     @ViewBuilder private var writerFields: some View {
-        Text("Single agent drafts use a separate workspace. Running checks requires your approval.")
+        Text("Single-agent tasks use a separate workspace. You approve checks before they run.")
         Picker("Project settings", selection: $configuration) {
             Text("Choose saved settings").tag("")
             if !configuration.isEmpty && config.isNull { Text("Unavailable · \(configuration)").tag(configuration).disabled(true) }
@@ -2252,7 +2352,7 @@ private struct RecipeEditor: View {
             }
         }
         if agentReady {
-            Text("This agent has been checked for these settings.")
+            StudioBadge("Agent verified for these settings", .success)
         } else if writers.isEmpty || configurations.isEmpty || (!profile.isEmpty && !configuration.isEmpty) {
             Text("Choose a checked agent or update Single agent in Project setup.")
             Button("Project setup", action: openSetup).desktopAction(.navigation)
@@ -2264,8 +2364,9 @@ private struct RecipeEditor: View {
             let presets = library.presets
             let matching = presets?.filter { $0.roles == current } ?? []
             let saved = scope.profiles
+            Text("TRIP team").font(.headline)
             Menu {
-                Button("Current project team") { chooseTeam("Project team", current) }
+                Button("Use verified project team") { chooseTeam("Project team", current) }
                 if !matching.isEmpty {
                     Section("Team presets") {
                         ForEach(matching) { preset in
@@ -2281,7 +2382,7 @@ private struct RecipeEditor: View {
                     }
                 }
                 if !saved.isEmpty {
-                    Section("Saved for recipes") {
+                    Section("Saved for templates") {
                         ForEach(saved, id: \.id) { item in
                             Button {
                                 guard scope.current, scope.profiles.contains(item) else {
@@ -2298,19 +2399,19 @@ private struct RecipeEditor: View {
             }
             .disabled(scope.model.pending != nil || configuration != scope.tripConfig.text)
             if presets == nil {
-                Text("Couldn’t read your saved team presets.").foregroundColor(.orange)
+                Text("Couldn’t read your saved team presets.").foregroundColor(studio.colors.warning)
             }
             if !profile.isEmpty && team.isNull {
-                Text("The saved team no longer matches this project. Choose Current project team or recheck your team in Project setup.")
-                    .foregroundColor(.red)
+                Text("This team no longer matches the project. Choose “Use verified project team” or recheck the team in Project setup.")
+                    .foregroundColor(studio.colors.bad)
             } else {
-                Text("Only teams that match this project’s checked roles are available.")
+                Text("Only teams verified for this project are available.")
             }
             Button("Project setup", action: openSetup).desktopAction(.navigation)
             if let roles = TeamPreset.choices(team["roles"]) {
-                DisclosureGroup("Team details") { noteText(teamSummary(roles)) }
+                StudioDisclosure("Team details") { noteText(teamSummary(roles)) }
             }
-            Text("Recipes keep a copy of the team you choose. Editing a preset later won’t change this recipe.")
+            Text("This template keeps a copy of the team. Later changes to the preset won’t affect it.")
         }
         if !checks.isEmpty { Text("Choose any checks the Manager must include. You can leave them all off.") }
     }
@@ -2336,19 +2437,19 @@ private struct RecipeEditor: View {
             let suffix = " \(index)"
             name = String(prefix.prefix(100 - suffix.count)).trimmed + suffix
         }
-        let detail = "\(name)\n\(teamSummary(roles))\nSave a copy of this team for recipes in this project. This grants no access and starts no work."
+        let detail = "\(name)\n\(teamSummary(roles))\nSave a copy of this team for templates in this project. This grants no access and starts no work."
         scope.change(.profile, base: .null, fields: ["kind": "upsert_profile_set", "name": .string(name), "roles": fields],
-                     outcome: "saved", title: "Save team for recipes", detail: detail) { revision in
+                     outcome: "saved", title: "Save team for templates", detail: detail) { revision in
             profile = revision.revisionID
         }
     }
 
     @ViewBuilder private var checkFields: some View {
         Text("Required checks").font(.headline)
-        if checks.isEmpty { Text("No current checks available.") }
+        if checks.isEmpty { Text("No checks are available for these settings. Review Project setup to change them.") }
         if !missing.isEmpty {
             Text("These tests are unavailable with the new settings. Review them before removing them.")
-                .foregroundColor(.red)
+                .foregroundColor(studio.colors.bad)
             ForEach(missing, id: \.self) { id in noteText(scope.checkName(id)) }
             Button("Remove unavailable checks") { selected = selected.filter { checks.map(\.id).contains($0) } }
         }
@@ -2384,8 +2485,8 @@ private struct RecipeEditor: View {
         let removed = base["required_check_ids"].items.filter { !selected.contains($0.text) }.map { scope.checkName($0.text) }
         let detail = "\(name) · \(family)\nConfiguration \(configuration)\nProfile \(profile)\nRequired tests · \(tests.isEmpty ? "None" : tests.joined(separator: "\n"))\n"
             + (removed.isEmpty ? "" : "Removed tests · \(removed.joined(separator: "\n"))\n")
-            + "\(title) · priority \(priority)\n\(description)\n\(rows.joined(separator: "\n"))\nExisting tasks and schedules keep their versions."
-        scope.change(.recipe, base: base, fields: fields, outcome: "saved", title: "Save recipe", detail: detail, saved: { _ in close() })
+            + "\(title) · priority \(priority)\n\(description)\n\(rows.joined(separator: "\n"))\nExisting tasks and schedules keep their current template versions."
+        scope.change(.recipe, base: base, fields: fields, outcome: "saved", title: "Save template", detail: detail, saved: { _ in close() })
     }
 }
 
@@ -2482,7 +2583,7 @@ private struct LocalDraftPicker: View {
     }
 
     var body: some View {
-        Text("Start in \(start.zone.identifier)").font(.headline)
+        Text("First draft time · \(start.zone.identifier)").font(.headline)
         if localZone.identifier != start.zone.identifier {
             Text("Your Mac now uses \(localZone.identifier). This editor keeps \(start.zone.identifier) until you reopen it.")
         }
@@ -2574,12 +2675,12 @@ private struct DraftPreview: View {
         let previous = times.next(after: Date()).first.addingTimeInterval(-times.interval)
         TimelineView(.periodic(from: previous, by: times.interval)) { _ in
             VStack(alignment: .leading, spacing: 5) {
-                Text(paused ? "Next two drafts if enabled now" : "Next two draft times").font(.headline)
+                Text(paused ? "Next two draft times if enabled now" : "Next two draft times").font(.headline)
                 Text("\(zone.identifier) · every \(times.interval == 86400 ? 24 : 168) hours")
                 noteText(times.summary(in: zone, after: Date()))
-                DisclosureGroup("UTC start and daylight saving") {
+                StudioDisclosure("UTC start and daylight saving") {
                     noteText(ISO8601DateFormatter().string(from: times.anchor))
-                    Text("The UTC time stays fixed. A clock change can move the local time or day.")
+                    Text("The interval stays fixed. A clock change can move a draft to a different local time or day.")
                 }
             }
         }
@@ -2607,6 +2708,7 @@ private extension J {
 
 @MainActor
 private struct DraftSchedules: View {
+    @Environment(\.studio) private var studio
     let scope: AutomationScope
     @Binding var editing: J?
     let discard: () -> Void
@@ -2615,43 +2717,69 @@ private struct DraftSchedules: View {
     @State private var requested = Set<String>()
 
     var body: some View {
-        Text("Draft schedules").font(.title2.bold())
-        Text("Schedules create drafts only. You decide when to queue them. The service skips missed times while it’s off.")
-            .foregroundColor(.secondary)
         if let base = editing {
             ScheduleEditor(scope: scope, base: base, selectedRecipe: selection, discard: discard) { editing = nil }
         } else { list }
     }
 
     private var list: some View {
-        AutomationScroll {
+        AutomationScroll(separateCards: true) {
             let recipes = scope.rows("task_recipes")
             let available = recipes.filter { scope.canCreate($0) }
-            if !scope.execution.canCreateTasks {
+            HStack {
+                Text("Draft schedules").font(.title2.bold())
+                Spacer()
+                if !available.isEmpty {
+                    Button {
+                        guard scope.current, scope.canAddTask else { return }
+                        selection = available.count == 1 ? available[0].revisionID : ""
+                        editing = .null
+                    } label: {
+                        Label("New draft schedule", systemImage: "plus")
+                    }.desktopAction(.primary)
+                }
+            }
+            Text("Schedules create drafts. You decide when to queue them. If the service is off, missed drafts are skipped.")
+                .foregroundColor(studio.muted)
+            if !scope.canAddTask {
                 RecipeSetupLink(scope: scope)
             } else if available.isEmpty {
                 let create = recipes.isEmpty
-                Text(create ? "A schedule needs a recipe to make draft tasks." :
-                     "No recipe has current settings. Update a recipe or create one.")
-                Button(create ? "Create a recipe first" : "Review recipes") { openRecipes(create) }
-                    .desktopAction(.primary)
-                Text("After saving, choose Use for schedule on the recipe.").font(.callout).foregroundColor(.secondary)
-            } else {
-                Button("New draft schedule") {
-                    selection = available.count == 1 ? available[0].revisionID : ""
-                    editing = .null
-                }.desktopAction(.primary)
+                VStack(alignment: .leading, spacing: studio.gap) {
+                    Label("A schedule needs a task template", systemImage: "doc.on.doc").font(.headline)
+                    Text(create ? "Save a template, then choose Schedule drafts." :
+                         "No active template matches the current project settings. Update a template or create one, then choose Schedule drafts.")
+                    Button(create ? "New template" : "Review templates") { openRecipes(create) }
+                        .desktopAction(.primary)
+                }.studioCard()
+            } else if scope.rows("recipe_schedules").isEmpty {
+                VStack(alignment: .leading, spacing: studio.gap) {
+                    Label("No schedules yet", systemImage: "calendar").font(.headline)
+                    Text("Choose New draft schedule to pick a template and time. New schedules start paused.")
+                }.studioCard()
             }
-            if scope.rows("recipe_schedules").isEmpty { Text("No schedules for this project.") }
             ForEach(scope.rows("recipe_schedules"), id: \.id) { item in
                 GroupBox {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(verbatim: item.scheduleLabel).font(.headline)
+                        HStack {
+                            Label { Text(verbatim: item.scheduleLabel).font(.headline) } icon: {
+                                Image(systemName: "calendar").foregroundColor(studio.colors.accent)
+                            }
+                            Spacer()
+                            if item.draftSchedule {
+                                StudioBadge("Draft only")
+                            } else {
+                                StudioBadge("Legacy schedule", .pending)
+                            }
+                        }
                         noteText("\(item["recipe_name"].text) · from \(scheduleTime(item["anchor_utc"]))")
-                        DisclosureGroup("Schedule details") {
+                        StudioDisclosure("Schedule details") {
                             noteText(item.scheduleDetail)
                             noteText("UTC start · \(item["anchor_utc"].text)")
-                            if !item["next_fire_utc"].isNull { noteText("Service next draft · \(item["next_fire_utc"].text)") }
+                            if !item["next_fire_utc"].isNull {
+                                noteText("Next scheduled time · \(scheduleTime(item["next_fire_utc"]))")
+                                noteText("UTC · \(item["next_fire_utc"].text)").font(.caption)
+                            }
                         }
                         if item.draftSchedule && !item["archived"].flag {
                             if let times = item.savedTimes {
@@ -2662,7 +2790,7 @@ private struct DraftSchedules: View {
                         }
                         if !item["last_fire"].isNull { lastFire(item["last_fire"]) }
                         if !item.draftSchedule {
-                            Text("Automatic execution is retired. You cannot edit, enable or convert a former automatic schedule.")
+                            Text("Automatic starts from schedules are retired. You can’t edit, enable or convert this schedule. Create a draft schedule instead.")
                             noteText("Original mode · \(item["mode"].words) · \(item["recipe_preset"].words)")
                         }
                         if !item["authorization"].isNull { HistoricalGrant(schedule: item) }
@@ -2675,7 +2803,7 @@ private struct DraftSchedules: View {
     }
 
     @ViewBuilder private func lastFire(_ fire: J) -> some View {
-        noteText("Last occurrence · \(fire["outcome"].words) · \(scheduleTime(fire["scheduled_for_utc"]))")
+        noteText("Last scheduled time · \(fire["outcome"].words) · \(scheduleTime(fire["scheduled_for_utc"]))")
         if !fire["reason"].isNull { noteText(fire.scheduleReason) }
         if (fire["missed_count"].number ?? 0) > 0 {
             noteText("\(fire["missed_count"].digits) missed · \(fire["missed_first_utc"].localTime) to \(fire["missed_last_utc"].localTime)")
@@ -2683,7 +2811,7 @@ private struct DraftSchedules: View {
     }
 
     private func eligible(_ item: J) -> Bool {
-        guard item.draftSchedule, item["recipe_archived"] == false, item["recipe_config_revision_id"].identifier,
+        guard scope.canAddTask, item.draftSchedule, item["recipe_archived"] == false, item["recipe_config_revision_id"].identifier,
               item.savedTimes != nil else { return false }
         if item["recipe_family"] == "single_agent" {
             return item["recipe_preset"] == "single_agent" && scope.execution.singleAgentReady && scope.execution.readyWriters.contains {
@@ -2691,31 +2819,34 @@ private struct DraftSchedules: View {
                     $0["profile_revision_id"] == item["recipe_profile_revision_id"]
             }
         }
-        return item["recipe_family"] == "trip" && item["recipe_config_revision_id"] == scope.tripConfig &&
+        return item["recipe_family"] == "trip" && scope.execution.tripReady && item["recipe_config_revision_id"] == scope.tripConfig &&
             scope.profiles.contains { $0["revision_id"] == item["recipe_profile_revision_id"] }
     }
 
     @ViewBuilder private func controls(_ item: J) -> some View {
-        if item.draftSchedule && !eligible(item) && item.savedTimes != nil {
+        if scope.canAddTask && item.draftSchedule && !item["archived"].flag && !eligible(item) && item.savedTimes != nil {
             if item["recipe_family"] == "trip" && item["recipe_archived"] == false {
-                Text("The scheduled recipe needs the project’s checked team. Update the recipe and choose its new version in this schedule.")
-                    .foregroundColor(.red)
+                Text("Update the template to use this project’s verified TRIP team. Then edit this schedule and choose the updated version.")
+                    .foregroundColor(studio.colors.bad)
                 Button("Project setup") { scope.model.openProjectSetup() }.desktopAction(.navigation)
+            } else if item["recipe_archived"].flag {
+                Text("The template is archived. Edit the schedule and choose an active template version.")
             } else {
-                Text("The recipe is archived, retired or missing current settings. Edit this schedule to choose a supported version.")
+                Text("The saved agent or settings are unavailable. Verify the agent in Project setup, then choose a current template version.")
             }
         }
         if item["paused"] == false && item["archived"] == false {
             Text(item.draftSchedule ? "Pausing keeps existing drafts. Current work continues." : "Pausing stops future starts. The current run will continue.")
         }
         HStack {
-            Button("Edit") { editing = item }.disabled(!item.draftSchedule)
+            Button("Edit") { editing = item }.desktopAction(.secondary).disabled(!item.draftSchedule)
                 .accessibilityLabel("Edit schedule \(item.scheduleLabel)")
             if item["paused"] == false {
                 Button(item.draftSchedule ? "Pause future drafts…" : "Pause schedule…") {
                     scope.change(.schedule, base: item, fields: ["kind": "pause_recipe_schedule"], outcome: "paused",
-                                 title: "Pause schedule", detail: "Stop future drafts and starts. Existing drafts stay and the current run will continue.\n\(item.scheduleDetail)")
-                }
+                                 title: "Pause schedule", detail: (item.draftSchedule ? "Pause future drafts." : "Stop future starts.")
+                                     + " Existing drafts stay and current work continues.\n\(item.scheduleDetail)")
+                }.desktopAction(.secondary)
             } else if item.draftSchedule {
                 let title = item["last_fire"].isNull ? "Enable schedule" : "Resume schedule"
                 Button(title + "…") {
@@ -2724,11 +2855,12 @@ private struct DraftSchedules: View {
                         + "Next two times if enabled now · \(TimeZone.current.identifier)\n\(times.summary(in: .current, after: Date()))"
                     scope.change(.schedule, base: item, fields: ["kind": "resume_recipe_schedule"], outcome: "enabled",
                                  title: title, detail: detail)
-                }.disabled(!eligible(item)).accessibilityLabel("\(title) for \(item.scheduleLabel)")
+                }.desktopAction(.primary).disabled(!eligible(item)).accessibilityLabel("\(title) for \(item.scheduleLabel)")
             }
             Button("Archive schedule…") {
                 scope.change(.schedule, base: item, fields: ["kind": "archive_recipe_schedule"], outcome: "archived",
-                             title: "Archive schedule", detail: "Stop future drafts and starts. Existing tasks and history stay. Current work continues.\n\(item.scheduleDetail)")
+                             title: "Archive schedule", detail: (item.draftSchedule ? "Stop future drafts." : "Stop future starts.")
+                                 + " Existing tasks and history stay. Current work continues.\n\(item.scheduleDetail)")
             }.desktopAction(.destructive).accessibilityLabel("Archive schedule \(item.scheduleLabel)")
         }.disabled(!scope.editable(item, .schedule))
     }
@@ -2736,9 +2868,9 @@ private struct DraftSchedules: View {
     @ViewBuilder private func occurrences(_ item: J) -> some View {
         let history = item["occurrences"].items
         if history.isEmpty {
-            Text("No recorded occurrences.").foregroundColor(.secondary)
+            Text("No schedule history yet.").foregroundColor(studio.muted)
         } else {
-            DisclosureGroup("Occurrence history · \(history.count) most recent") {
+            StudioDisclosure("Schedule history · \(history.count) most recent") {
                 ForEach(history, id: \.id) { fire in
                     Divider()
                     Occurrence(scope: scope, schedule: item, fire: fire, requested: $requested)
@@ -2750,6 +2882,7 @@ private struct DraftSchedules: View {
 
 @MainActor
 private struct ScheduleEditor: View {
+    @Environment(\.studio) private var studio
     let scope: AutomationScope
     let base: J
     let discard: () -> Void
@@ -2782,21 +2915,30 @@ private struct ScheduleEditor: View {
         if !scope.editable(base, .schedule) || (!base.isNull && !base.draftSchedule) {
             return "This schedule changed. Copy your edits and reopen it."
         }
-        if available.isEmpty { return "Save a recipe with current settings first." }
+        if scope.project["archived"].flag { return "This project is archived. You can’t save schedule changes here." }
+        if available.isEmpty { return "Save a template with the current team or agent settings first." }
         if name.trimmed.isEmpty || name.unicodeScalars.count > 100 { return "Enter a schedule name of up to 100 characters." }
-        if recipe.isNull { return "Choose a current recipe version." }
+        if recipe.isNull { return "Choose a current template version." }
         if !["daily", "weekly"].contains(cadence) { return "Choose Daily or Weekly." }
-        if start?.instant == nil { return "Choose a valid start time." }
+        if start?.instant == nil { return "Choose a valid first draft time." }
         if times == nil { return "The stored schedule times are incomplete. Refresh and reopen this schedule." }
-        if scope.model.pending != nil { return "Check the saved request before saving this schedule." }
+        if scope.model.pending != nil { return "Choose “Check request status” before saving this schedule." }
         return nil
     }
 
     var body: some View {
         AutomationScroll {
-            Text(enabled ? "Saving keeps this schedule enabled. The next draft can move later." : "Save this schedule paused. Enable it separately.")
+            HStack {
+                Text(base.isNull ? "New draft schedule" : "Edit draft schedule").font(.title2.bold())
+                Spacer()
+                StudioBadge(enabled ? "Enabled" : "Paused", enabled ? .success : .pending)
+            }
+            Text(enabled ? "Saving keeps this schedule enabled. The next draft can move later."
+                 : "This schedule will be saved paused. Enable it separately when you’re ready.")
+            Label("No agent starts when a draft is created. Review the draft before queueing it.", systemImage: "doc.text")
+            Text("Schedule name").fontWeight(.semibold)
             TextField("Schedule name", text: $name)
-            Picker("Recipe version", selection: $revision) {
+            Picker("Template version", selection: $revision) {
                 Text("Choose a version").tag("")
                 if !revision.isEmpty && recipe.isNull { Text("Unavailable · choose a current version").tag(revision).disabled(true) }
                 ForEach(available, id: \.id) { item in
@@ -2808,6 +2950,7 @@ private struct ScheduleEditor: View {
                 Text("Daily · 24 hours").tag("daily")
                 Text("Weekly · 168 hours").tag("weekly")
             }
+            Divider()
             if let binding = Binding($start) {
                 LocalDraftPicker(start: binding)
                 if let times {
@@ -2819,7 +2962,7 @@ private struct ScheduleEditor: View {
             }
         }
         Divider()
-        if let issue { Text(issue).font(.callout) }
+        if let issue { Label(issue, systemImage: "info.circle").font(.callout).foregroundColor(studio.colors.warning) }
         HStack {
             Button("Discard edits…", action: discard)
                 .desktopAction(.secondary).keyboardShortcut(.cancelAction)
@@ -2855,12 +2998,12 @@ private struct HistoricalGrant: View {
 
     var body: some View {
         let grant = schedule["authorization"], scope = grant["scope"]
-        Text("Historical grant · \(grant["reserved_occurrences"].digits) reserved of \(grant["max_occurrences"].digits) · \(grant["remaining_occurrences"].digits) unused")
+        Text("Previous automatic-run permission · \(grant["reserved_occurrences"].digits) reserved of \(grant["max_occurrences"].digits) · \(grant["remaining_occurrences"].digits) unused")
         Text("Original limits · \(grant["max_invocations_per_occurrence"].digits) invocations per occurrence · \(grant["max_runtime_seconds"].digits) seconds runtime · \(grant["start_window_seconds"].digits) seconds to start")
         if !grant["revoked_at"].isNull { noteText("Revoked \(grant["revoked_at"].localTime)") }
         if !grant["restore_invalidated_at"].isNull { noteText("Invalidated by restore \(grant["restore_invalidated_at"].localTime)") }
         Text("Unused allowances cannot be spent.")
-        DisclosureGroup("Historical scope and pins") {
+        StudioDisclosure("Original permissions and settings") {
             noteText("Grant \(grant.id) · \(grant["created_at"].localTime)\nScope \(grant["scope_hash"].text)")
             if scope["project_id"] == schedule["project_id"], scope["schedule_id"] == schedule["id"],
                scope["recipe_revision_id"] == schedule["recipe_revision_id"], grant["id"] == schedule["active_authorization_id"] {
@@ -2870,18 +3013,18 @@ private struct HistoricalGrant: View {
                 if scope["schema"] == 2 {
                     noteText("\(scope["workspace_mode"].words) · \(scope["max_repair_attempts"].digits) repairs\n\(scope["writer_resume_policy"].words)\n\(scope["human_request_changes_policy"].words)")
                 }
-                DisclosureGroup("Original admission") { noteText(evidenceText(scope["admission"])) }
+                StudioDisclosure("Original access checks") { noteText(evidenceText(scope["admission"])) }
                 if !scope["reviewer_admission"].isNull {
-                    DisclosureGroup("Original reviewer") { noteText(evidenceText(scope["reviewer_admission"])) }
+                    StudioDisclosure("Original reviewer") { noteText(evidenceText(scope["reviewer_admission"])) }
                 }
                 let preview = scope["knowledge"]
                 if let block = try? checkedAttachment(preview, selection: .array(preview["items"].items.map { $0["selection"] })) {
                     Attachment(preview: preview, block: block)
                 } else {
-                    Text("The recorded knowledge attachment could not be verified.")
+                    Text("AgentPane couldn’t verify the saved notes for this run.")
                 }
             } else {
-                Text("This grant could not be matched to the displayed schedule.")
+                Text("AgentPane couldn’t match this permission to the schedule shown.")
             }
         }.font(.callout)
     }
@@ -2930,7 +3073,7 @@ private struct Occurrence: View {
                 }
             }
             if fire["outcome"] == "recovery_required" {
-                Text("The process outcome is unknown. Inspect the recorded attempt and recovery controls.")
+                Text("We don’t know whether this run finished. Review the run and check Decisions for recovery options.")
                 ForEach(recoveries.indices, id: \.self) { index in
                     let target = recoveries[index]
                     Button("Review recovery in Decisions · \(target["recovery_id"].text)") {
@@ -2939,12 +3082,12 @@ private struct Occurrence: View {
                 }
             }
             if active && stopping {
-                Text("Stop requested. Wait for the service to verify that preparation and processes have stopped.")
+                Text("Stop requested. Wait for AgentPane to confirm the run has stopped.")
                 if !fire["stop_reason"].isNull { noteText(fire["stop_reason"].text) }
             } else if active {
                 Text("Pausing the schedule leaves this run active.")
                 if let command = stopCommand {
-                    Button("Stop current run…") { stop(command) }.disabled(scope.model.pending != nil)
+                    Button("Stop current run…") { stop(command) }.desktopAction(.destructive).disabled(scope.model.pending != nil)
                         .accessibilityLabel("Stop current run for \(schedule["name"].text) at \(fire["scheduled_for_utc"].localTime)")
                 } else {
                     noteText(fire["stop_intent_reason"].text.isEmpty ? "No exact stop target. Refresh and inspect recovery." : fire["stop_intent_reason"].text)
@@ -2988,7 +3131,7 @@ private struct Occurrence: View {
             detail += "\nSession \(binding["session_id"].text) · generation \(binding["role_generation_id"].text)"
                 + "\nEpoch \(binding["transcript_epoch"].text) · process \(binding["process"]["pid"].digits)"
         }
-        scope.submit(body, "Stop current run", detail + "\nRequest a stop for this occurrence only. Check the outcome before taking further action.") { _ in
+        scope.submit(body, "Stop current run", detail + "\nStop this run only. Wait for confirmation before making another change.") { _ in
             requested.insert(fire.id)
         }
     }

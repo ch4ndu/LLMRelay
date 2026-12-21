@@ -211,16 +211,30 @@ final class WatchTerminal: ObservableObject {
          "seconds": 30, "view_only": .bool(!control), "takeover": false, "expected_binding": run.binding]
     }
 
+    private var currentRun: Bool {
+        guard let model, model.page == .sessions, !model.readOnly, !model.watchInvalidated,
+              model.sessionTab == nil || model.sessionTab == 0,
+              model.target["kind"] != "permission_request",
+              !model.sessionID.isEmpty || !model.taskID.isEmpty,
+              model.sessionID.isEmpty || model.sessionID == run.sessionID,
+              model.requestedWatch == nil || model.requestedWatch == run else { return false }
+        let scope = SessionScope(model)
+        let agent = scope.agent(model.state.row("active_sessions", run.sessionID))
+        return scope.current && agent.live &&
+            scope.includes(agent) &&
+            WatchBinding(identity: model.identity, directory: model.managedDataDirectory, session: agent.session) == run
+    }
+
     func start() {
-        guard wire == nil, model?.identity == run.identity else { return }
+        guard wire == nil, currentRun else { return }
         let client = WatchSocket()
         wire = client
         notice = ""
         mode = .opening
         client.connect(run.identity) { [weak self] ready in
             guard let self, self.wire === client else { return }
-            guard ready else {
-                self.fail("Can’t reach this session. Refresh and check that the service is up to date.")
+            guard ready, self.currentRun else {
+                self.fail("Can’t connect to this session. Choose Check again and check for a service update.")
                 return
             }
             self.send([self.attach(false)]) { response in
@@ -251,7 +265,7 @@ final class WatchTerminal: ObservableObject {
             do { try success(response.get()) }
             catch {
                 if self.mode == .returning {
-                    self.fail("Couldn’t confirm the handback. Check the session before trying again.")
+                    self.fail("Couldn’t confirm that typing ended. Check the session before trying again.")
                 } else if self.sending > 0 {
                     self.fail("Disconnected. Some typing may have reached the agent. Check the prompt before typing again.")
                 } else {
@@ -282,7 +296,7 @@ final class WatchTerminal: ObservableObject {
     }
 
     func take() {
-        guard canTake, let client = wire, let model, !model.readOnly, model.identity == run.identity, model.page == .sessions,
+        guard canTake, currentRun, let client = wire, let model,
               !model.busy, model.confirmation == nil else { return }
         model.terminalOwner = owner
         mode = .taking
@@ -290,7 +304,7 @@ final class WatchTerminal: ObservableObject {
         Task {
             let problem = await keyboardProblem(run, model)
             guard wire === client, model.terminalOwner == owner else { return }
-            guard problem == nil, !model.readOnly, model.identity == run.identity, model.page == .sessions,
+            guard problem == nil, currentRun,
                   !model.busy, model.confirmation == nil else {
                 model.terminalOwner = ""
                 notice = problem ?? "The session changed. Check again before taking the keyboard."
@@ -303,6 +317,7 @@ final class WatchTerminal: ObservableObject {
 
     private func requestKeyboard(_ model: DesktopModel) {
         send([["kind": "attachment_detach", "return_keyboard": false], attach(true)]) { reply in
+            guard self.currentRun else { throw DesktopError.stale }
             if reply["mode"] == "owner", reply["takeover"] == false {
                 self.nextRenewal = ProcessInfo.processInfo.systemUptime + 10
                 self.mode = .typing
@@ -312,7 +327,7 @@ final class WatchTerminal: ObservableObject {
                 self.mode = .occupied
                 self.notice = reply["mode"] == "view_only"
                     ? "Another terminal has the keyboard. Release it there, then try again."
-                    : "This agent only shares activity."
+                    : "View only. You can watch this agent’s activity."
                 if model.terminalOwner == self.owner { model.terminalOwner = "" }
             }
         }
@@ -342,11 +357,10 @@ final class WatchTerminal: ObservableObject {
     }
 
     func type(_ input: String) {
-        guard mode == .typing, model?.terminalOwner == owner, model?.identity == run.identity,
-              model?.readOnly == false, model?.page == .sessions, !input.isEmpty else { return }
+        guard mode == .typing, model?.terminalOwner == owner, currentRun, !input.isEmpty else { return }
         let bytes = Data(input.utf8)
-        guard bytes.count <= 65536 else { notice = "Paste less than 64 KB at a time."; return }
-        guard sending + bytes.count <= 128 * 1024 else { notice = "Input is busy. Wait for the prompt and check your text."; return }
+        guard bytes.count <= 65536 else { notice = "Paste a smaller section at a time."; return }
+        guard sending + bytes.count <= 128 * 1024 else { notice = "Wait for the prompt. Check what the agent received before sending more."; return }
         sending += bytes.count
         send([["kind": "attachment_send_input", "data_base64": .string(bytes.base64EncodedString())]]) { reply in
             guard reply["written"].number == Int64(bytes.count) else { throw DesktopError.uncertain }

@@ -16,8 +16,9 @@ import WebKit
                               detach: self.detachAction, close: { self.close() })
                     .id(report.id)
             } else {
-                Text("This report is no longer available here. Reopen it from Reports or History.")
-                Button("Close", action: close).keyboardShortcut(.cancelAction)
+                StudioBadge("Report unavailable", .error)
+                Text("Reopen this report from Reports or History.")
+                Button("Close", action: close).desktopAction(.secondary).keyboardShortcut(.cancelAction)
             }
         }
         .padding(18)
@@ -66,6 +67,7 @@ private final class ReportWindow: NSWindow {
 }
 
 @MainActor private struct ReportContent: View {
+    @Environment(\.studio) private var studio
     let report: TaskReport
     let current: @MainActor () -> Bool
     let detach: (() -> Void)?
@@ -79,88 +81,126 @@ private final class ReportWindow: NSWindow {
     @State private var details = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                VStack(alignment: .leading) {
-                    Text(verbatim: report.title).font(.headline)
-                    Text(verbatim: report.taskTitle).foregroundColor(.secondary)
-                }.lineLimit(1)
+        VStack(alignment: .leading, spacing: studio.compact ? 5 : 8) {
+            HStack(spacing: studio.gap) {
+                Image(systemName: "doc.richtext").font(.title2).foregroundColor(studio.colors.accent)
+                    .frame(width: studio.row, height: studio.row)
+                    .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 9))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(verbatim: report.taskTitle).font(.callout).foregroundColor(studio.muted)
+                        .help(Text(verbatim: report.taskTitle))
+                    Text(verbatim: report.title).font(studio.title).help(Text(verbatim: report.title))
+                }.lineLimit(1).truncationMode(.middle)
                 Spacer()
-                if let detach { Button("Open in New Window", action: detach) }
-                Button("Close", action: close).keyboardShortcut(.cancelAction)
-            }
-            DisclosureGroup(isExpanded: $details) {
-                VStack(alignment: .leading) {
-                    if let entry = report.entry {
-                        Text(verbatim: "Original path  \(entry.path)")
-                        Text(verbatim: "Result  \(entry.resultID)")
-                    }
-                    Text(verbatim: "Task  \(report.sourceKey.scope.taskID) · Run  \(report.sourceKey.attemptID)")
-                    Text(verbatim: "Source  \(report.source) · Revision  \(report.revision.isEmpty ? "Unpublished" : report.revision)")
-                    Text(verbatim: "SHA-256  \(report.sha256)")
-                }.font(.caption).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-            } label: {
-                Text(verbatim: provenance).lineLimit(1)
+                if let detach {
+                    Button(action: detach) {
+                        Label("Open in new window", systemImage: "macwindow.on.rectangle")
+                    }.desktopAction(.secondary).fixedSize()
+                }
+                Button("Close", action: close).desktopAction(.secondary).keyboardShortcut(.cancelAction)
             }
             HStack {
-                Picker("View", selection: $source) {
-                    Text("Preview").tag(false)
-                    Text("Source").tag(true)
-                }.labelsHidden().pickerStyle(.segmented).frame(width: 160).disabled(failure != nil)
-                TextField("Find in report", text: $query).desktopFind(priority: 10)
-                    .onSubmit { search.find(query) }
-                    .onChange(of: query) { search.find($0) }
-                if search.missing { Text("No matches").foregroundColor(.secondary) }
-                Button("Previous") { search.find(query, backwards: true) }.disabled(query.isEmpty)
-                Button("Next") { search.find(query) }.disabled(query.isEmpty)
-                if source { Button("Open Selected Link…", action: openLink) }
+                Text(verbatim: provenance).font(.callout.weight(.semibold)).lineLimit(2)
+                    .help(Text(verbatim: provenance))
+                Spacer()
+                Button { details.toggle() } label: {
+                    Label("Report details", systemImage: "info.circle")
+                }.desktopAction(.navigation).fixedSize()
+                    .popover(isPresented: $details) {
+                        VStack(alignment: .leading, spacing: studio.gap) {
+                            Text("Report details").font(.headline)
+                            ScrollView { metadata }.frame(maxHeight: 250)
+                            Button("Close") { details = false }.desktopAction(.secondary).keyboardShortcut(.cancelAction)
+                        }.padding(studio.inset).frame(width: 520).desktopDialog()
+                    }
             }
+            searchBar
             if let failure {
-                Text(verbatim: failure)
+                Text(verbatim: failure).foregroundColor(studio.colors.warning)
             } else if !source {
-                Text("Switch to Source to select and copy text or open web links.")
-                    .font(.callout).foregroundColor(.secondary)
+                Text("Choose Original text to copy text or open a web link.")
+                    .font(.callout).foregroundColor(studio.muted)
             }
             Group {
                 if source {
                     ReportText(text: report.text, search: search)
                 } else {
                     ReportPreview(report: report, search: search) {
-                        failure = "AgentPane could not show a protected preview. Read the source here or reopen the report to try again."
+                        failure = "Couldn’t preview this report safely. Read the original text here or reopen the report."
                         source = true
                     }
                 }
-            }.frame(maxWidth: .infinity, maxHeight: .infinity).clipped().border(Color.secondary.opacity(0.4))
-            if let message { Text(verbatim: message).foregroundColor(.secondary) }
-            HStack {
-                Button("Save As…") { save(report.text, html: report.format == .html) }
-                if report.entry == nil { Button("Save HTML…") { save(report.html, html: true) } }
-                Spacer()
-                if let export {
-                    Button("Copy Path") {
-                        use(export) { url in
-                            NSPasteboard.general.clearContents()
-                            return NSPasteboard.general.setString(url.path, forType: .string)
-                        }
-                    }
-                    Button("Show in Finder") {
-                        use(export) { NSWorkspace.shared.selectFile($0.path, inFileViewerRootedAtPath: "") }
-                    }
-                    Button("Open Externally") { open(export) }
-                } else {
-                    Text("Save a copy to use its path or open it in another app.").foregroundColor(.secondary)
-                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(studio.border).allowsHitTesting(false))
+            if let message { Text(verbatim: message).foregroundColor(studio.colors.warning) }
+            exportBar
             if let export {
-                Text(verbatim: "Saved copy  \(export.url.path)").lineLimit(1).truncationMode(.middle).font(.caption)
+                Text(verbatim: "Saved copy  \(export.url.path)").lineLimit(1).truncationMode(.middle)
+                    .font(.callout.monospaced()).help(Text(verbatim: export.url.path))
+            }
+        }.foregroundColor(studio.colors.text)
+    }
+
+    private var metadata: some View {
+        VStack(alignment: .leading) {
+            Text(verbatim: report.taskTitle)
+            Text(verbatim: report.title)
+            Text(verbatim: provenance)
+            if let entry = report.entry {
+                Text(verbatim: "Original path  \(entry.path)")
+                Text(verbatim: "Result  \(entry.resultID)")
+            }
+            Text(verbatim: "Task  \(report.sourceKey.scope.taskID) · Run  \(report.sourceKey.attemptID)")
+            Text(verbatim: "Source  \(report.source) · Version  \(report.revision.isEmpty ? "Unpublished" : report.revision)")
+            Text(verbatim: "SHA-256  \(report.sha256)")
+        }.font(.callout.monospaced()).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var searchBar: some View {
+        HStack {
+            Picker("View", selection: $source) {
+                Text("Preview").tag(false)
+                Text("Original text").tag(true)
+            }.labelsHidden().pickerStyle(.segmented).frame(width: 180).disabled(failure != nil)
+            TextField("Find in report", text: $query).desktopFind(priority: 10)
+                .onSubmit { search.find(query) }
+                .onChange(of: query) { search.find($0) }
+            if search.missing { Text("No matches").font(.callout).foregroundColor(studio.muted) }
+            Button("Previous") { search.find(query, backwards: true) }.desktopAction(.navigation).disabled(query.isEmpty)
+            Button("Next") { search.find(query) }.desktopAction(.navigation).disabled(query.isEmpty)
+            if source { Button("Open selected link…", action: openLink).desktopAction(.navigation) }
+        }.padding(.horizontal, 10).background(studio.colors.paper, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var exportBar: some View {
+        HStack {
+            Button("Save a copy…") { save(report.text, html: report.format == .html) }.desktopAction(.primary)
+            if report.entry == nil { Button("Save HTML…") { save(report.html, html: true) }.desktopAction(.secondary) }
+            Spacer()
+            if let export {
+                Button("Copy path") {
+                    use(export, failure: "Couldn’t copy the path.") { url in
+                        NSPasteboard.general.clearContents()
+                        return NSPasteboard.general.setString(url.path, forType: .string)
+                    }
+                }.desktopAction(.navigation)
+                Button("Show in Finder") {
+                    use(export, failure: "Couldn’t show the copy in Finder.") {
+                        NSWorkspace.shared.selectFile($0.path, inFileViewerRootedAtPath: "")
+                    }
+                }.desktopAction(.navigation)
+                Button("Open copy in another app", action: { open(export) }).desktopAction(.secondary)
+            } else {
+                Text("Save a copy to use its path or open it in another app.").foregroundColor(studio.muted)
             }
         }
     }
 
     private var provenance: String {
         guard let entry = report.entry else { return report.status }
-        let revision = entry.revision.isEmpty ? "Unpublished" : "Revision " + entry.revision.prefix(12)
-        return "\(report.status) · \(entry.provider) · \(entry.role) · \(J.string(entry.createdAt).localTime) · \(revision)"
+        return "\(report.status) · \(entry.provider) · \(entry.role) · \(J.string(entry.createdAt).localTime)"
     }
 
     @MainActor private func save(_ content: String, html: Bool) {
@@ -193,25 +233,25 @@ private final class ReportWindow: NSWindow {
         guard let url = URL(string: selection), ["https", "http"].contains(url.scheme?.lowercased() ?? ""),
               let host = url.host, !host.isEmpty, url.user == nil, url.password == nil,
               !selection.contains("\\"), selection.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
-            message = "Select a complete http or https address in Source."
+            message = "Select a full web address starting with http:// or https:// in Original text."
             return
         }
         let alert = NSAlert()
         alert.messageText = "Open this link in your browser?"
         alert.informativeText = url.absoluteString
         alert.addButton(withTitle: "Cancel")
-        alert.addButton(withTitle: "Open Link")
+        alert.addButton(withTitle: "Open link")
         guard alert.runModal() == .alertSecondButtonReturn, current() else { return }
         message = NSWorkspace.shared.open(url) ? nil : "The browser could not open the selected link. Check the address."
     }
 
-    @MainActor private func use(_ copy: ReportExport, action: (URL) -> Bool) {
+    @MainActor private func use(_ copy: ReportExport, failure: String, action: (URL) -> Bool) {
         guard current(), copy.matches else {
             export = nil
             message = "AgentPane cannot verify the saved copy. Save a new copy."
             return
         }
-        message = action(copy.url) ? nil : "The action failed. Check the saved copy in Finder."
+        message = action(copy.url) ? nil : failure + " Check the saved copy in Finder."
     }
 
     @MainActor private func open(_ copy: ReportExport) {
@@ -220,10 +260,10 @@ private final class ReportWindow: NSWindow {
             alert.messageText = "Open this HTML copy outside AgentPane?"
             alert.informativeText = "The browser may run scripts and load external content. Open only files you trust.\n\n" + copy.url.path
             alert.addButton(withTitle: "Cancel")
-            alert.addButton(withTitle: "Open Externally")
+            alert.addButton(withTitle: "Open copy")
             guard alert.runModal() == .alertSecondButtonReturn else { return }
         }
-        use(copy) { NSWorkspace.shared.open($0) }
+        use(copy, failure: "Couldn’t open the copy.") { NSWorkspace.shared.open($0) }
     }
 }
 
@@ -298,6 +338,7 @@ private struct ReportExport {
 }
 
 private struct ReportText: NSViewRepresentable {
+    @Environment(\.studio) private var studio
     let text: String
     let search: ReportSearch
 
@@ -316,7 +357,13 @@ private struct ReportText: NSViewRepresentable {
         return scroll
     }
 
-    func updateNSView(_ view: NSScrollView, context: Context) {}
+    func updateNSView(_ view: NSScrollView, context: Context) {
+        guard let textView = view.documentView as? NSTextView else { return }
+        let paper = NSColor(studio.colors.paper)
+        let ink = NSColor(studio.colors.text)
+        if textView.backgroundColor != paper { textView.backgroundColor = paper }
+        if textView.textColor != ink { textView.textColor = ink }
+    }
 }
 
 // Let WebKit scroll, but keep report controls, links and drag sources out of hit testing.

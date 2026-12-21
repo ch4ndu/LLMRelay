@@ -153,7 +153,7 @@ a third-party main model also brings that model's terms into scope.
 
 AGY loads user-installed hooks in interactive sessions. The reader and writer checks used the existing hooks and normal CLI account. Global hook removal is not a prerequisite.
 
-**Providers → Overview** checks the installed CLI and, where supported,
+**AI tools → Overview** checks the installed CLI and, where supported,
 sign-in and quota. Support depends on the installed version and the requested
 role. The interactive Manager has [additional requirements](TASKDECK_MANAGER.md).
 See the
@@ -375,7 +375,7 @@ attachment is optional.
 | Request | Where to respond |
 | --- | --- |
 | Native CLI folder or hook trust, or an interactive question | The exact session in **Watch** after **Take keyboard** |
-| Supported native command/tool permission request | **Review permission** when offered, or **More → Sessions → Needs you** |
+| Supported native command/tool permission request | **Review permission** when offered, or **Watch → Needs you** |
 | Plan approval, implementation authorization, team checks, or final acceptance | The corresponding AgentPane action |
 
 Check the session and folder before typing. Choose **Finish typing** when
@@ -500,14 +500,14 @@ are restricted to fixture constructors and cannot launch provider processes.
 Single agent writer policies are separate compiled contracts with their own
 identity; they never reuse TRIP Implementer proof, and the existing TRIP
 compatibility manifests are unchanged. A Single agent receives native permission
-grants only from your decisions in **More → Sessions → Needs you**, and only while its run is bound
+grants only from your decisions in **Watch → Needs you**, and only while its run is bound
 to the compiled writer policy; it cannot select or remove checks or accept its
 own result. These writer modes are unqualified until exact native evidence is
 accepted.
 
 ## App-wide provider checks
 
-**Providers** shows local installation, version, sign-in and model information
+**AI tools** shows local installation, version, sign-in and model information
 and offers compatibility updates. Its local checks use no model turns and
 grant no project coding permission. The old app-wide coding checks are retired. Historical
 batches retain observation, reconciliation, cancellation and settlement; their
@@ -638,7 +638,7 @@ Knowledge preview requests are capped at 32 KiB, preview responses at 64 KiB and
 
 ## Provider compatibility updates
 
-**Check new CLI versions on this Mac** is on by default. For an eligible
+**Test new tool versions on this Mac** is on by default. For an eligible
 newer build, the service verifies the Mac code signature against the expected
 publisher and executable identifier, checks the reported version and binds
 the result to exact file digests. Local Codex checks also verify both
@@ -660,4 +660,4 @@ The service checks an Ed25519 signature over the catalog bytes and file type usi
 
 Each service instance stores its verified update, highest sequence and withdrawals in its private state directory. A fresh instance starts with the bundled versions. Updates cannot undo withdrawals. If an update requires newer app behavior, the service skips those entries and still applies verified withdrawals. Existing offline installations cannot see later withdrawals until they refresh. Expired entries cannot authorize a new start or resume. A withdrawal blocks new actions and outstanding permission approvals without interrupting a file write already in progress.
 
-**Check GitHub for signed updates daily** is optional. A check requests the same public GitHub asset for every installation. No project paths, provider credentials or account information are included in the request. GitHub receives ordinary network connection information. See [Signing and recovery](PROVIDER_COMPATIBILITY.md) for the maintainer process.
+**Check GitHub daily** is optional. A check requests the same public GitHub asset for every installation. No project paths, provider credentials or account information are included in the request. GitHub receives ordinary network connection information. See [Signing and recovery](PROVIDER_COMPATIBILITY.md) for the maintainer process.

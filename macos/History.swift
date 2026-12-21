@@ -12,19 +12,23 @@ private func historyLabel(_ key: String) -> String {
     case "project_id": return "Project ID"
     case "session_id": return "Session ID"
     case "attempt_id": return "Run ID"
-    case "start_date": return "From, inclusive (UTC)"
-    case "end_date": return "Until, exclusive (UTC)"
+    case "start_date": return "UTC start, included"
+    case "end_date": return "UTC end, excluded"
     case "transcript_epoch": return "Session start ID"
     case "unknown_provider_sessions": return "Other or unknown provider sessions"
     case "id": return "ID"
     case "adapter_id": return "Adapter ID"
     case "adapter": return "Adapter ID and hash"
     case "done": return "Completed"
-    case "rework_request": return "Your rework request"
+    case "rework_request": return "Changes you requested"
     case "role_result": return "Report"
     case "session.resume.rejected": return "Session resume refused"
     case "attempt.phase.changed": return "Workflow step changed"
     case "review.result.applied": return "Review result recorded"
+    case "human_change": return "User decision"
+    case "human_changes": return "User decisions"
+    case "human_classification_unavailable": return "Unknown user decisions"
+    case "human_acceptance_at": return "Result accepted"
     case "human.command.applied": return "User change applied"
     case "human.command.rejected": return "User change rejected"
     case "scheduled_for_utc": return "Scheduled for"
@@ -46,6 +50,7 @@ private extension J {
 
     func historyField(_ key: String) -> String {
         let value = self[key]
+        if key == "actor_kind", value == "human" { return "User" }
         return value.displayField(key) ?? value.historyValue
     }
 
@@ -73,8 +78,15 @@ private func historyText(_ text: String) -> some View {
         .frame(maxWidth: .infinity, alignment: .leading)
 }
 
-private func historyNote(_ text: String) -> some View {
-    historyText(text).font(.callout).foregroundColor(.secondary)
+private struct HistoryNote: View {
+    @Environment(\.studio) private var studio
+    let text: String
+
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        historyText(text).font(.callout).foregroundColor(studio.muted)
+    }
 }
 
 private func historyFields(_ record: J, _ keys: [String]) -> some View {
@@ -152,6 +164,7 @@ struct HistorySelection {
 
 @MainActor
 struct HistoryView: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
 
     private var recording: Recording? {
@@ -169,19 +182,29 @@ struct HistoryView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: studio.gap) {
+            HStack {
+                Text("History").font(studio.title).accessibilityAddTraits(.isHeader)
+                Spacer()
+                Label("Local time", systemImage: "clock").foregroundColor(studio.muted)
+            }
             Picker("History view", selection: model.guardedSelection(Binding(get: { tab }, set: { model.historySection = $0 }))) {
-                ForEach(HistorySection.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-            }.pickerStyle(.segmented)
+                ForEach(HistorySection.allCases, id: \.self) { section in
+                    Text(section == .output ? "Recordings" : section == .comparisons ? "Usage" : section.rawValue).tag(section)
+                }
+            }.pickerStyle(.segmented).labelsHidden().controlSize(.large)
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: studio.gap) {
                     if model.state.isNull || model.readOnly {
-                        Text("History is offline. Check the service and choose Refresh.")
+                        StudioBadge("History unavailable", .pending)
+                        Text("Check the background service, then refresh the workspace.")
                     } else if (!model.projectID.isEmpty && model.project.isNull)
                                 || (!model.taskID.isEmpty && (model.projectID.isEmpty || !model.historyIncludes(model.task))) {
-                        Text("This selection is unavailable. Refresh and choose the project and task again.")
+                        StudioBadge("Selection unavailable", .pending)
+                        Text("Refresh and choose the project and task again.")
                     } else if model.state["projects"].items.isEmpty {
-                        Text("No projects yet. Choose Add project to start keeping task history.")
+                        Label("No projects yet", systemImage: "folder").font(.title3.bold())
+                        Text("Choose Add project to start keeping task history.")
                     } else {
                         if tab == .search || tab == .comparisons {
                             if !model.taskID.isEmpty {
@@ -194,12 +217,13 @@ struct HistoryView: View {
                         }
                         content
                     }
-                }.frame(maxWidth: .infinity, alignment: .leading).padding(.bottom)
+                }.studioCard().padding(1)
             }
             .id([tab.rawValue, model.identity?.instanceKey ?? "", model.state["incarnation"].text,
                  model.projectID, model.project["repository_identity"].text, model.taskID])
         }
-        .padding(16)
+        .padding(studio.inset)
+        .foregroundColor(studio.colors.text)
     }
 
     @ViewBuilder private var content: some View {
@@ -208,7 +232,7 @@ struct HistoryView: View {
         case .activity, .reports:
             if model.task.isNull {
                 if tab == .activity { recentActivity }
-                else { Text("Choose a task above to read its reports.") }
+                else { Text("Choose a task to read its reports.") }
             } else {
                 taskHeader(model.task)
                 if tab == .activity {
@@ -221,7 +245,7 @@ struct HistoryView: View {
             }
         case .output:
             if let recording, model.taskID == recording.task {
-                Button("Back to session list") {
+                Button("Back to recordings") {
                     self.recording = nil
                     if model.sessionID == recording.session { model.sessionID = "" }
                 }.desktopAction(.navigation)
@@ -232,17 +256,17 @@ struct HistoryView: View {
                                                    session: recording.session, generation: recording.generation, epoch: epoch)
                     }.id([recording.session, recording.attempt, recording.generation])
                 } else {
-                    historyText("This session changed or left the recent list. Its output was cleared.")
-                    DisclosureGroup("Previous selection") {
-                        historyNote("Session \(recording.session)  ·  Start \(recording.epoch)")
+                    historyText("This session changed or left the recent list. AgentPane cleared its output from this view.")
+                    StudioDisclosure("Previous selection") {
+                        HistoryNote("Session \(recording.session)  ·  Start \(recording.epoch)")
                     }
                     let current = model.state["active_sessions"].items.first { $0.id == recording.session }
                     if model.sessionID.isEmpty, UUID(uuidString: recording.epoch) != nil,
                        current.map(recording.matches) ?? true {
                         let reopen = inspect
-                        Button("Reopen this session start") { reopen(recording) }.desktopAction(.secondary)
+                        Button("Reopen this recording") { reopen(recording) }.desktopAction(.secondary)
                     } else {
-                        historyNote("Go back to the session list and choose a session again.")
+                        HistoryNote("Go back to recordings and choose a session again.")
                     }
                 }
             } else {
@@ -256,8 +280,8 @@ struct HistoryView: View {
     private func taskHeader(_ task: J) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             historyText(task["title"].text).font(.title2.bold())
-            historyNote(projectName(task) + "  ·  " + historyLabel(task["lifecycle"].text) + (task["archived"].flag ? "  ·  Archived" : ""))
-            DisclosureGroup("Task details") { historyFields(task, ["id", "project_id"]) }
+            HistoryNote(projectName(task) + "  ·  " + historyLabel(task["lifecycle"].text) + (task["archived"].flag ? "  ·  Archived" : ""))
+            StudioDisclosure("Task details") { historyFields(task, ["id", "project_id"]) }
             HStack {
                 CurrentTaskLink(model: model, taskID: task.id, projectID: task["project_id"].text)
                 Button("Decisions and checks") {
@@ -280,14 +304,14 @@ struct HistoryView: View {
         }
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Completed, cancelled and archived tasks").font(.headline)
+                Label("Past tasks", systemImage: "tray.full").font(.title3.bold())
                 Spacer()
                 Toggle("Show archived results", isOn: $model.history.showArchived)
             }
-            historyNote("Archived drafts always appear. Open a task and choose Task settings to archive or restore it.")
+            HistoryNote("Completed and cancelled tasks appear here. Archived drafts always appear. Use Task settings to archive or restore a task.")
             if rows.isEmpty {
                 if !model.taskID.isEmpty {
-                    Text("This task is outside the list. Open Activity or select All tasks above.")
+                    Text("This task isn’t listed here. Open Activity or choose All tasks.")
                 } else {
                     Text("No matching tasks. Check Activity for recent work.")
                 }
@@ -295,9 +319,17 @@ struct HistoryView: View {
             LazyVStack(alignment: .leading, spacing: 10) {
                 ForEach(rows, id: \.id) { row in
                     Divider()
-                    historyText(row["title"].text).font(.headline)
-                    historyNote(projectName(row) + "  ·  " + historyLabel(row["lifecycle"].text)
-                        + (row["archived"].flag ? "  ·  Archived" : ""))
+                    HStack(alignment: .top, spacing: studio.gap) {
+                        Image(systemName: row["archived"].flag ? "archivebox" : "doc.text")
+                            .foregroundColor(studio.colors.accent)
+                            .frame(width: studio.row, height: studio.row)
+                            .background(studio.colors.soft, in: RoundedRectangle(cornerRadius: 9))
+                        VStack(alignment: .leading, spacing: 4) {
+                            historyText(row["title"].text).font(.headline)
+                            HistoryNote(projectName(row) + (row["archived"].flag ? "  ·  Archived" : ""))
+                        }
+                        StudioBadge(historyLabel(row["lifecycle"].text), row["lifecycle"] == "done" ? .success : .neutral)
+                    }
                     HStack {
                         Button("Activity") { open(row, .activity) }
                             .accessibilityLabel("Activity for " + row["title"].text)
@@ -323,8 +355,8 @@ struct HistoryView: View {
             $0["entity_kind"] == "task" && visible[$0["entity_id"].text] != nil
         }
         return VStack(alignment: .leading, spacing: 10) {
-            Text("Recent task changes").font(.headline)
-            historyNote("Choose a task to see all runs, notes and agent activity.")
+            Label("Recent task changes", systemImage: "clock.arrow.circlepath").font(.title3.bold())
+            HistoryNote("Choose a task to see all runs, notes and agent activity.")
             if events.isEmpty { Text("No recent changes. Choose a task to check earlier activity.") }
             ForEach(events, id: \.id) { event in
                 if let task = visible[event["entity_id"].text] {
@@ -343,14 +375,14 @@ struct HistoryView: View {
             visible[$0["task_id"].text] != nil
         }
         return LazyVStack(alignment: .leading, spacing: 10) {
-            Text("Recorded sessions").font(.headline)
-            historyNote("For older sessions, open Activity for a task or inspect evidence in Usage and comparisons.")
+            Label("Recordings", systemImage: "terminal").font(.title3.bold())
+            HistoryNote("To find older recordings, choose a task and open Activity or Usage.")
             if sessions.isEmpty { Text("No recent sessions for this selection.") }
             ForEach(sessions, id: \.id) { row in
                 Divider()
                 historyText(visible[row["task_id"].text]?["title"].text ?? row["task_id"].text).font(.headline)
                 historyText(historyLabel(row["role"].text) + "  ·  " + row.historySummary(["provider", "status", "generation", "updated_at"]))
-                DisclosureGroup("Session details") { historyFields(row, ["id", "attempt_id", "transcript_epoch"]) }
+                StudioDisclosure("Session details") { historyFields(row, ["id", "attempt_id", "transcript_epoch"]) }
                 Button("Read recorded output") {
                     readRecording(Recording(task: row["task_id"].text, attempt: row["attempt_id"].text,
                                             session: row.id, generation: row["role_generation_id"].text,
@@ -413,7 +445,7 @@ private struct CurrentTaskLink: View {
                 model.openOverview(.inbox, revision: revision, project: task["project_id"].text, task: taskID)
             }.desktopAction(.navigation).accessibilityLabel("Open task, " + task["title"].text)
         } else {
-            historyNote("The current task is unavailable in this selection. Its saved history is still shown.")
+            HistoryNote("The current task is unavailable in this selection. Its saved history is still shown.")
         }
     }
 }
@@ -437,12 +469,13 @@ private struct HistoryRead<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if !error.isEmpty {
+                StudioBadge("Couldn’t load this page", .error)
                 historyText(error)
-                historyNote(guidance)
+                HistoryNote(guidance)
                 HStack {
                     Button("Try again") { change(cursors) }.desktopAction(.secondary)
                     if !cursors.isEmpty {
-                        Button("Return to first page") { change([]) }.desktopAction(.navigation)
+                        Button("Back to first page") { change([]) }.desktopAction(.navigation)
                     }
                 }
             } else if page.isNull {
@@ -558,39 +591,41 @@ private struct HistoricalSource: View {
                 }, guidance: "Refresh and open the saved record again. Older records may be missing.") { result in
                     let hit = result["hit"]
                     let source = key.reportSource(model, project: hit["project_id"].text)
-                    GroupBox {
-                        VStack(alignment: .leading, spacing: 8) {
-                            historyText(hit["task_title"].text).font(.headline)
-                            historyNote(hit.historySummary(["project_name", "created_at", "archived"]))
-                            DisclosureGroup("Source details") { historyFields(key, ["task_id", "attempt_id", "kind", "id"]) }
-                            historyNote("This is the saved version. The task may have changed.")
-                            if let source, source.kind == .report {
-                                SavedDocuments(model: model, scope: source.scope, source: source)
-                            }
-                            if result["truncated"].flag { Text("Only an excerpt is available.") }
-                            historyText(result["text"].text.isEmpty ? "No text was recorded." : result["text"].text)
-                            ReportLinks(model: model, source: source, text: result["text"].text)
-                            CurrentTaskLink(model: model, taskID: key["task_id"].text, projectID: hit["project_id"].text)
+                    VStack(alignment: .leading, spacing: 8) {
+                        historyText(hit["task_title"].text).font(.headline)
+                        HistoryNote(hit.historySummary(["project_name", "created_at", "archived"]))
+                        StudioDisclosure("Source details") { historyFields(key, ["task_id", "attempt_id", "kind", "id"]) }
+                        HistoryNote("This is the saved version. The task may have changed.")
+                        if let source, source.kind == .report {
+                            SavedDocuments(model: model, scope: source.scope, source: source)
                         }
-                    }
+                        if result["truncated"].flag { Text("Only an excerpt is available.") }
+                        historyText(result["text"].text.isEmpty ? "No text was recorded." : result["text"].text)
+                        ReportLinks(model: model, source: source, text: result["text"].text)
+                        CurrentTaskLink(model: model, taskID: key["task_id"].text, projectID: hit["project_id"].text)
+                    }.studioCard()
                 }.id([project, key["task_id"].text, key["attempt_id"].text, key["kind"].text, key.id])
             }
         } else {
-            historyNote("This source is unavailable for the current selection. Refresh and check the record again.")
+            HistoryNote("This source is unavailable for the current selection. Refresh and check the record again.")
         }
     }
 }
 
 private struct EventSummary: View {
+    @Environment(\.studio) private var studio
     let event: J
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            historyText(historyLabel(event["event_code"].text)).font(.headline)
-            historyNote(event["created_at"].localTime + "  ·  " + event.historyField("actor_kind")
+            HStack {
+                Image(systemName: "clock").foregroundColor(studio.colors.accent)
+                historyText(historyLabel(event["event_code"].text)).font(.headline)
+            }
+            HistoryNote(event["created_at"].localTime + "  ·  " + event.historyField("actor_kind")
                 + "  ·  " + historyLabel(event["entity_kind"].text))
             if !event["body"].text.isEmpty { historyText(event["body"].text) }
-            if event["detail_truncated"].flag { historyNote("The saved event detail was truncated.") }
-            DisclosureGroup("Event details") {
+            if event["detail_truncated"].flag { HistoryNote("Only part of this event was saved.") }
+            StudioDisclosure("Event details") {
                 historyFields(event, ["id", "event_code", "actor_id", "entity_id", "attempt_id"])
             }
         }
@@ -611,7 +646,7 @@ private struct TaskTimeline: View {
             }
         }) { page in
             if page["historical_associations_incomplete"].flag {
-                historyNote("Older events without a link to this task are unavailable.")
+                HistoryNote("Older events without a link to this task are unavailable.")
             }
             if page["events"].items.isEmpty { Text("No recorded activity yet.") }
             ForEach(page["events"].items, id: \.id) { event in
@@ -633,12 +668,12 @@ private struct TaskTimeline: View {
             HistoricalSource(model: model, key: key, project: task["project_id"].text)
         } else if kind == "check_run" {
             if let check = model.state["checks"].items.first(where: { $0.id == entity && $0["attempt_id"] == attempt }) {
-                DisclosureGroup("Recorded check") {
+                StudioDisclosure("Recorded check") {
                     historyFields(check, ["suite_name", "check_id", "status", "exit_code", "freshness_state",
                                           "launch_state", "failure_category", "candidate_hash", "elapsed_millis"])
                 }
             } else {
-                historyNote("This check is outside the recent list. Inspect check evidence in Usage and comparisons.")
+                HistoryNote("This check is outside the recent list. Inspect check evidence in Usage.")
             }
         } else if kind == "session", !attempt.text.isEmpty {
             let session = model.state["active_sessions"].items.first { $0.id == entity }
@@ -661,12 +696,12 @@ private struct TaskReports: View {
         let attempt = task["active_attempt"]
         SavedDocuments(model: model, scope: scope)
         Divider()
-        Text("Workflow reports").font(.headline)
+        Label("Reports", systemImage: "doc.text").font(.title3.bold())
         if attempt.id.isEmpty {
             Text("This task has no runs yet. Reports appear after work starts.")
         } else {
-            historyNote("Reports for the latest run. Use Search for earlier runs.")
-            DisclosureGroup("Run details") { historyFields(attempt, ["id"]) }
+            HistoryNote("Reports for the latest run. Use Search for earlier runs.")
+            StudioDisclosure("Run details") { historyFields(attempt, ["id"]) }
             HistoryRead(model: model, path: "/api/tasks/\(desktopSegment(task.id))/content", check: {
                 $0["task_id"].text == task.id && $0["attempt_id"].text == attempt.id
                     && $0["content_revision"] == attempt["content_revision"]
@@ -676,7 +711,8 @@ private struct TaskReports: View {
             }) { page in
                 let input = page["current_input"]
                 if !input.isNull {
-                    GroupBox("Current request for input") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        StudioBadge("Current request for input", .pending)
                         if input["state"] == "available", input["attempt_id"].text == attempt.id,
                            !input["report"].id.isEmpty, input["report"].id == input["result_id"].text {
                             historyText(input["report"]["summary"].text)
@@ -688,7 +724,7 @@ private struct TaskReports: View {
                     }
                 }
                 if page["truncated"].flag {
-                    historyNote("The service omitted older or oversized records. Search history for saved excerpts.")
+                    HistoryNote("The service omitted older or oversized records. Search history for saved excerpts.")
                 } else if page["records"].items.isEmpty {
                     Text("No reports have been recorded for this run.")
                 }
@@ -700,7 +736,7 @@ private struct TaskReports: View {
             let run = task["workflow"]["run"]
             let review = run["review"]
             if run["attempt_id"].text == attempt.id, !review["findings"].items.isEmpty {
-                DisclosureGroup("Reviewer findings") {
+                StudioDisclosure("Reviewer findings") {
                     ForEach(Array(review["findings"].items.enumerated()), id: \.offset) { index, finding in
                         historyText("\(index + 1). " + finding.text)
                         ReportLinks(model: model, source: nil, text: finding.text)
@@ -710,7 +746,7 @@ private struct TaskReports: View {
             ForEach(model.state["controls"].items.filter {
                 $0["kind"] == "transition_proposal" && $0["attempt_id"].text == attempt.id
             }, id: \.id) { proposal in
-                DisclosureGroup("Recorded transition proposal · " + historyLabel(proposal["state"].text)) {
+                StudioDisclosure("Proposed next step · " + historyLabel(proposal["state"].text)) {
                     historyFields(proposal["payload"], ["source_phase", "phase", "expected_task_version", "plan_hash", "candidate_hash"])
                 }
             }
@@ -719,18 +755,18 @@ private struct TaskReports: View {
 
     @ViewBuilder private func report(_ row: J, attempt: J) -> some View {
         let isReport = row["kind"] == "report"
-        let title = isReport ? historyLabel(row["role"].text) + " · " + historyLabel(row["outcome"].text) : "Your rework request"
+        let title = isReport ? historyLabel(row["role"].text) + " · " + historyLabel(row["outcome"].text) : "Changes you requested"
         historyText(title).font(.headline)
-        historyNote(row["created_at"].localTime)
-        DisclosureGroup("Record details") { historyFields(row, ["id"]) }
+        HistoryNote(row["created_at"].localTime)
+        StudioDisclosure("Record details") { historyFields(row, ["id"]) }
         if !row["superseded_by_native_turn"].isNull {
-            historyNote("Superseded by a later turn at " + row["superseded_by_native_turn"]["superseded_at"].localTime)
+            HistoryNote("Replaced by a newer reply at " + row["superseded_by_native_turn"]["superseded_at"].localTime)
         }
         historyText(row["summary"].historyValue)
         ReportLinks(model: model, source: isReport ? scope?.source(.report, row.id, attempt: attempt.id) : nil,
                     text: row["summary"].text + "\n" + row["plan"].text)
         if !row["plan"].text.isEmpty && row["plan"] != row["summary"] {
-            DisclosureGroup("Plan") { historyText(row["plan"].text) }
+            StudioDisclosure("Plan") { historyText(row["plan"].text) }
         }
         HistoricalSource(model: model, key: ["task_id": .string(task.id), "id": .string(row.id),
             "kind": isReport ? "report" : "rework", "attempt_id": isReport ? attempt["id"] : attempt["parent_attempt_id"]],
@@ -746,6 +782,7 @@ fileprivate struct HistoryQuery: Identifiable {
 
 @MainActor
 private struct SavedSearch: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     @Binding var text: String
     let ticket: String
@@ -767,8 +804,9 @@ private struct SavedSearch: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            Label("Search saved records", systemImage: "magnifyingglass").font(.title3.bold())
             HStack {
-                TextField("Search saved records", text: $text).desktopFind().onSubmit(search)
+                TextField("Word or phrase", text: $text).controlSize(.large).desktopFind().onSubmit(search)
                 DesktopHelp("Search", "Enter up to 256 UTF-8 bytes. Archived tasks are included unless you exclude them. Choose Source to search a particular type of record. Symbols match exactly and only A–Z ignore case.")
                 Button(applied == nil ? "Search" : "Refresh search", action: search)
                     .desktopAction(.primary).disabled(!valid)
@@ -781,11 +819,14 @@ private struct SavedSearch: View {
                 Toggle("Exclude archived tasks", isOn: $model.history.excludeArchived)
             }
             if model.projectID.utf8.count > 256 { Text("This project ID is too long to search. Check the project settings.") }
-            else if needle.isEmpty { historyNote("Enter a word or phrase to search saved records.") }
+            else if needle.isEmpty { HistoryNote("Enter a word or phrase to search saved records.") }
             else if needle.utf8.count > 256 { Text("Shorten the search to 256 UTF-8 bytes or less.") }
             if let applied, filters == applied.filters {
                 let stale = applied.revision != model.state["revision"].text
-                if stale { Text("Showing previous results. Choose Refresh search for the latest history.") }
+                if stale {
+                    StudioBadge("Previous results", .pending)
+                    Text("Choose Refresh search for the latest history.").foregroundColor(studio.muted)
+                }
                 results(applied.filters).id(applied.id).disabled(stale)
             }
         }
@@ -812,7 +853,7 @@ private struct SavedSearch: View {
             ForEach(hits, id: \.historyHitKey) { hit in
                 Divider()
                 historyText(hit["task_title"].text).font(.headline)
-                historyNote(historyLabel(hit["source"]["kind"].text) + "  ·  " + hit["project_name"].text
+                HistoryNote(historyLabel(hit["source"]["kind"].text) + "  ·  " + hit["project_name"].text
                     + "  ·  " + hit["created_at"].localTime + (hit["archived"].flag ? "  ·  Archived" : ""))
                 historyText(hit["snippet"].text)
                 ReportLinks(model: model, source: hit["source"].reportSource(model, project: hit["project_id"].text),
@@ -833,21 +874,21 @@ private struct UsageReading: View {
     let label: String
 
     private var summary: String {
-        if usage["status"] == "invalid" { return "Invalid observations · totals unavailable" }
+        if usage["status"] == "invalid" { return "Some usage records couldn’t be verified. No total available." }
         guard usage["status"] == "observed", let total = usage["counters"]["total_tokens"].number else {
             return "Usage unavailable"
         }
-        return "\(total) observed tokens" + (usage["partial"] == false ? "" : " (partial)")
+        return "\(total) reported tokens" + (usage["partial"] == false ? "" : " (partial)")
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            DisclosureGroup(label + " · " + summary) {
+            StudioDisclosure(label + " · " + summary) {
                 if usage["status"] == "observed" { tokenCounters(usage["counters"]) }
                 historyFields(usage, ["observed_responses", "source", "last_observed_at"])
-                historyNote("Cached input and reasoning are included in input and output. Billing totals and cost estimates are unavailable.")
+                HistoryNote("Cached input and reasoning are included in input and output. Billing totals and cost estimates are unavailable.")
             }
-            if !usage["reason"].text.isEmpty { historyNote(usage["reason"].text) }
+            if !usage["reason"].text.isEmpty { HistoryNote(usage["reason"].text) }
         }
     }
 }
@@ -927,19 +968,19 @@ private struct HistoryComparisons: View {
 
     var body: some View {
         if ticket.isEmpty && !model.projectID.isEmpty {
-            DisclosureGroup("Usage reported by task") {
+            StudioDisclosure("Usage reported by task") {
                 let tasks = model.state["tasks"].items.filter { $0["project_id"].text == model.projectID }
                 let measured = tasks.filter {
                     let usage = $0["observed_usage"]
                     return usage["status"] == "observed" && (usage["counters"]["total_tokens"].number ?? -1) >= 0
                 }
-                historyNote("Usage reported for \(measured.count) of \(tasks.count) tasks. Missing or partial counts leave gaps.")
+                HistoryNote("Usage reported for \(measured.count) of \(tasks.count) tasks. Missing or partial counts leave gaps.")
                 ForEach(measured, id: \.id) { task in
                     UsageReading(usage: task["observed_usage"], label: task["title"].text)
                 }
             }
         }
-        Picker("Count by", selection: model.guardedSelection($model.history.cohort)) {
+        Picker("Compare by", selection: model.guardedSelection($model.history.cohort)) {
             Text("Session usage").tag("session")
             Text("Tasks").tag("task")
             Text("Runs").tag("run")
@@ -950,6 +991,7 @@ private struct HistoryComparisons: View {
 
 @MainActor
 private struct ComparisonFilters: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     let cohort: String
     let ticket: String
@@ -979,7 +1021,7 @@ private struct ComparisonFilters: View {
 
     private func validationError(_ filters: [String: String]?) -> String? {
         if let start, let end, calendar.compare(start, to: end, toGranularity: .day) == .orderedDescending {
-            return "Choose a Through date on or after From."
+            return "Choose an end date on or after the start date."
         }
         guard let filters else { return "This date is outside the supported range. Choose another date." }
         let project = model.projectID
@@ -1031,7 +1073,7 @@ private struct ComparisonFilters: View {
         let invalid = validationError(query)
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Includes archived tasks. Costs are unavailable.").font(.callout).foregroundColor(.secondary)
+                Text("Includes archived tasks. Totals may be incomplete. Costs are unavailable.").font(.callout).foregroundColor(studio.muted)
                 DesktopHelp("Usage", "Totals include only recorded usage. Missing or conflicting records can leave gaps. "
                     + (sessions ? "Dates select sessions by their start time. Later responses from those sessions still count."
                         : "Filters match within a run. Outcomes cover the whole task or run. These counts cannot rank providers."))
@@ -1068,7 +1110,7 @@ private struct ComparisonFilters: View {
                 CohortDate(title: "From", date: $start, calendar: calendar)
                 CohortDate(title: "Through", date: $end, calendar: calendar)
                 Spacer()
-                Button(applied == nil ? "Apply" : "Apply again") {
+                Button("Apply filters") {
                     guard calendar.timeZone == TimeZone.current else {
                         updateTimeZone()
                         return
@@ -1081,12 +1123,12 @@ private struct ComparisonFilters: View {
             if let invalid { Text(invalid) }
             if let applied, applied.filters == query, invalid == nil {
                 let stale = applied.revision != model.state["revision"].text
-                if stale { Text("Showing previous totals. Choose Apply again for the latest numbers.") }
+                if stale { Text("Showing previous totals. Choose Apply filters for the latest numbers.") }
                 Divider()
                 historyText(creationBasis + "  ·  " + range.summary)
-                DisclosureGroup("Filter details") {
+                StudioDisclosure("Filter details") {
                     ForEach(applied.filters.keys.sorted(), id: \.self) { key in
-                        historyNote(historyLabel(key) + "  ·  " + (applied.filters[key] ?? ""))
+                        HistoryNote(historyLabel(key) + "  ·  " + (applied.filters[key] ?? ""))
                     }
                 }
                 groups(applied.filters).id(applied.id).disabled(stale)
@@ -1115,15 +1157,15 @@ private struct ComparisonFilters: View {
             let selection = page["selection"]
             return page["cohort"].text == cohort && page.historyStrings("snapshot")
                 && selection["cursor"].isNull && selection.fields.filter { !$0.value.isNull } == query.mapValues(J.string)
-        }, guidance: "Review the filters and choose Apply again.") { page in
+        }, guidance: "Review the filters and choose Apply filters.") { page in
             if !sessions {
                 let unit = cohort == "task" ? "Tasks" : "Runs"
                 historyText("\(unit) · \(page["displayed_group_units"].historyValue) on this page of \(page["total_selected_units"].historyValue) total")
-                DisclosureGroup("Counting, timing and coverage") {
+                StudioDisclosure("Counting, timing and coverage") {
                     historyFields(page, ["date_basis", "outcome_scope", "usage_scope", "timing_scope", "wait_scope"])
                 }
             }
-            if page["groups"].items.isEmpty { Text("No matches. Check the dates and filters, then choose Apply again.") }
+            if page["groups"].items.isEmpty { Text("No matches. Check the dates and filters, then choose Apply filters.") }
             ForEach(page["groups"].items, id: \.historyKey) { group in
                 Divider()
                 if sessions {
@@ -1138,7 +1180,7 @@ private struct ComparisonFilters: View {
     @ViewBuilder private func sessionGroup(_ group: J, by: String) -> some View {
         historyText(by == "project" ? group["label"].text : historyLabel(group.historyKey)).font(.headline)
         historyText(group.historySummary(["sessions", "codex_sessions", "claude_sessions", "unknown_provider_sessions"]))
-        historyNote(group.historySummary(["sessions_with_observations", "sessions_without_observations"]))
+        HistoryNote(group.historySummary(["sessions_with_observations", "sessions_without_observations"]))
         UsageReading(usage: group["usage"], label: "Session usage")
     }
 }
@@ -1172,14 +1214,14 @@ private struct WorkflowGroup: View {
         let counts = group["counts"]
         VStack(alignment: .leading, spacing: 9) {
             historyText(label).font(.title3.bold())
-            DisclosureGroup("Group details") {
-                historyNote(group["attribution"]["state"].historyValue + "  ·  "
+            StudioDisclosure("Group details") {
+                HistoryNote(group["attribution"]["state"].historyValue + "  ·  "
                     + group["attribution"]["values"].items.map(\.text).joined(separator: ", "))
             }
             historyText(counts.historySummary(["units", "accepted", "cancelled", "failed", "incomplete"]))
-            historyNote("Acceptance requires a recorded decision.")
-            DisclosureGroup("Changes, checks, timing and coverage") { metrics(counts) }
-            historyNote(counts.historySummary(["matching_sessions", "sessions_with_usage", "sessions_without_usage"]))
+            HistoryNote("Accepted counts include only recorded approvals of the result.")
+            StudioDisclosure("Changes, checks, timing and coverage") { metrics(counts) }
+            HistoryNote(counts.historySummary(["matching_sessions", "sessions_with_usage", "sessions_without_usage"]))
             UsageReading(usage: group["usage"], label: "Matching executions")
             HStack {
                 Picker("Evidence", selection: $metric) {
@@ -1195,7 +1237,7 @@ private struct WorkflowGroup: View {
                 if let encoded = try? JSONEncoder().encode(page["selection"]), encoded.count <= 4096 {
                     evidence(String(decoding: encoded, as: UTF8.self)).id(metric)
                 } else {
-                    Text("The selection is too large for the evidence reader. Reduce the filters and choose Apply again.")
+                    Text("Too many records to show. Narrow the dates or add a filter, then choose Apply filters.")
                 }
             }
         }
@@ -1206,10 +1248,10 @@ private struct WorkflowGroup: View {
             historyText(counts.historySummary(["human_changes", "human_classification_unavailable"]))
             historyText(counts.historySummary(["provider_verdicts", "provider_negative_verdicts", "provider_classification_unavailable"]))
             historyText(counts.historySummary(["repairs_authorized", "repairs_started", "repair_classification_unavailable", "infrastructure_recoveries"]))
-            historyNote("Counts can overlap. A repair start does not establish completion. Missing classifications remain unknown.")
+            HistoryNote("Counts can overlap. A repair start does not establish completion. Missing classifications remain unknown.")
             historyText(counts.historySummary(["selected_checks", "unknown_check_matrices", "checks_passed", "checks_failed",
                                               "checks_running", "checks_not_run", "checks_stale", "checks_unavailable"]))
-            historyNote("An empty selection has zero checks. An unknown selection is unavailable. Accepted receipts stay pinned.")
+            HistoryNote("No checks selected means zero. Missing records mean unknown. Accepted results keep their original check records.")
             historyText(counts.historySummary(["complete_execution_epochs", "missing_execution_epochs",
                                               "ongoing_execution_epochs", "never_executed_epochs"]))
             ForEach(["elapsed_to_acceptance", "observed_execution_intervals", "known_partial_execution_intervals",
@@ -1218,7 +1260,7 @@ private struct WorkflowGroup: View {
                 VStack(alignment: .leading, spacing: 2) {
                     historyText(historyLabel(key) + " (ms) · Sum " + duration["sum_millis"].historyValue
                         + " · Mean " + duration["mean_millis"].historyValue)
-                    historyNote(duration.historySummary(["complete_samples", "unavailable_samples", "ongoing_samples"]))
+                    HistoryNote(duration.historySummary(["complete_samples", "unavailable_samples", "ongoing_samples"]))
                 }
             }
         }
@@ -1228,9 +1270,9 @@ private struct WorkflowGroup: View {
         let query = ["selection": selection, "snapshot": page["snapshot"].text, "group": group.historyKey, "metric": metric]
         return HistoryRead(model: model, path: "/api/history/comparisons/evidence", query: query, collection: "rows", check: {
             $0["snapshot"] == page["snapshot"] && $0["rows"].items.allSatisfy(validRow)
-        }, guidance: "Choose Apply again to refresh the comparison before inspecting evidence.") { result in
+        }, guidance: "Choose Apply filters to refresh the comparison before inspecting evidence.") { result in
             let rows = result["rows"].items
-            historyNote("Group evidence · \(rows.count) of \(result["total_rows"].historyValue) records on this page.")
+            HistoryNote("Group evidence · \(rows.count) of \(result["total_rows"].historyValue) records on this page.")
             if rows.isEmpty {
                 Text("No evidence was recorded for this measure. The count may be unknown.")
             }
@@ -1283,36 +1325,34 @@ private struct EvidenceRecord: View {
         let source = row["source"]
         let taskID = row["task_id"].text
         let ticket = model.state["tasks"].items.first { $0.id == taskID }
-        GroupBox {
-            VStack(alignment: .leading, spacing: 8) {
-                let title = ticket?["title"].text ?? "Task name unavailable"
-                historyText(title + "  ·  " + historyLabel(fact["kind"].text)).font(.headline)
-                DisclosureGroup("Evidence details") {
-                    historyNote(row.historySummary(["unit_id", "task_id", "attempt_id"]))
-                    details(fact)
-                }
-                if row["truncated"].flag { Text("The service truncated part of this fact.") }
-                if row["recipe_attribution"].isNull {
-                    historyNote("Recipe and schedule origin unavailable.")
-                } else {
-                    DisclosureGroup("Recorded recipe and schedule origin") {
-                        historyFields(row["recipe_attribution"], ["recipe_title", "recipe_revision_id", "schedule_id",
-                            "scheduled_for_utc", "occurrence_id", "authorization_id", "root_attempt_id",
-                            "occurrence_outcome", "occurrence_reason"])
-                        historyNote("Origin alone cannot establish execution or success.")
-                    }
-                }
-                if !source.isNull {
-                    if source["task_id"] == row["task_id"] && source["attempt_id"] == row["attempt_id"] {
-                        HistoricalSource(model: model, key: source, project: ticket?["project_id"].text ?? project)
-                    } else {
-                        Text("This saved source does not match the task and run. Refresh the comparison.")
-                    }
-                }
-                if let ticket, model.historyIncludes(ticket) { links(fact) }
-                CurrentTaskLink(model: model, taskID: taskID, projectID: project)
+        VStack(alignment: .leading, spacing: 8) {
+            let title = ticket?["title"].text ?? "Task name unavailable"
+            historyText(title + "  ·  " + historyLabel(fact["kind"].text)).font(.headline)
+            StudioDisclosure("Evidence details") {
+                HistoryNote(row.historySummary(["unit_id", "task_id", "attempt_id"]))
+                details(fact)
             }
-        }
+            if row["truncated"].flag { Text("Only part of this record is available.") }
+            if row["recipe_attribution"].isNull {
+                HistoryNote("Template and schedule origin unavailable.")
+            } else {
+                StudioDisclosure("Recorded template and schedule origin") {
+                    historyFields(row["recipe_attribution"], ["recipe_title", "recipe_revision_id", "schedule_id",
+                        "scheduled_for_utc", "occurrence_id", "authorization_id", "root_attempt_id",
+                        "occurrence_outcome", "occurrence_reason"])
+                    HistoryNote("A template or schedule shows how a task was created. It doesn’t tell you whether the task ran or succeeded.")
+                }
+            }
+            if !source.isNull {
+                if source["task_id"] == row["task_id"] && source["attempt_id"] == row["attempt_id"] {
+                    HistoricalSource(model: model, key: source, project: ticket?["project_id"].text ?? project)
+                } else {
+                    Text("This saved source does not match the task and run. Refresh the comparison.")
+                }
+            }
+            if let ticket, model.historyIncludes(ticket) { links(fact) }
+            CurrentTaskLink(model: model, taskID: taskID, projectID: project)
+        }.studioCard()
     }
 
     @ViewBuilder private func details(_ fact: J) -> some View {
@@ -1337,7 +1377,7 @@ private struct EvidenceRecord: View {
         case "provider_verdict": historyFields(fact, ["decision_id", "result_id", "verdict"])
         case "repair":
             historyFields(fact, ["authorization_id", "originating_decision_id", "started_session_id", "classification_reason"])
-            historyNote("Authorization alone cannot establish a repair start or completion.")
+            HistoryNote("Authorization alone cannot establish a repair start or completion.")
         case "recovery":
             historyFields(fact, ["recovery_id", "session_id", "state", "reason", "created_at", "resolved_at", "elapsed_millis", "ongoing"])
         case "check":
@@ -1362,7 +1402,7 @@ private struct EvidenceRecord: View {
         let binding = fact["kind"] == "timing" ? fact["invocation"] : fact
         if ["execution", "timing", "boundary"].contains(fact["kind"].text),
            binding.historyStrings("session_id", "transcript_epoch"), row.historyStrings("attempt_id") {
-            Button("Read output for this session start") {
+            Button("Read this recording") {
                 inspect(Recording(task: row["task_id"].text, attempt: row["attempt_id"].text,
                                   session: binding["session_id"].text, generation: binding["role_generation_id"].text,
                                   epoch: binding["transcript_epoch"].text))
@@ -1383,6 +1423,7 @@ private struct EvidenceRecord: View {
 
 @MainActor
 private struct RecordedSession: View {
+    @Environment(\.studio) private var studio
     @ObservedObject var model: DesktopModel
     let selection: Recording
     let selectEpoch: (String) -> Void
@@ -1412,17 +1453,17 @@ private struct RecordedSession: View {
         let ended = ["exited", "launch_failed"].contains(session["status"].text)
         VStack(alignment: .leading, spacing: 10) {
             historyText(model.task["title"].text).font(.headline)
-            historyNote("\(model.project["display_name"].text)  ·  Session \(selection.session.prefix(8))")
-            DisclosureGroup("Recording details") {
-                historyNote("Run \(selection.attempt)\nSession \(selection.session)\nSelected start \(epoch.isEmpty ? "unavailable" : epoch)")
+            HistoryNote(model.project["display_name"].text)
+            StudioDisclosure("Recording details") {
+                HistoryNote("Run \(selection.attempt)\nSession \(selection.session)\nSelected start \(epoch.isEmpty ? "unavailable" : epoch)")
             }
             if session.isNull {
-                historyNote("This session is outside the recent list. Its status and recording coverage are unknown.")
+                HistoryNote("This session is outside the recent list. Its status and recording coverage are unknown.")
             } else {
                 historyText(session.historySummary(["role", "provider", "status", "capture_state"]))
                 if session["capture_state"] == "failed" { Text("Recording stopped early. Later output may be missing.") }
-                if prior { Text("You’re reading an earlier start. Choose the latest start for newer output.") }
-                DisclosureGroup("Session details and usage") {
+                if prior { Text("You’re viewing an earlier recording. Choose the latest one for newer output.") }
+                StudioDisclosure("Session details and usage") {
                     historyFields(session, ["role_generation_id", "generation", "generation_status", "updated_at",
                                             "transcript_epoch", "exit_code", "readiness"])
                     UsageReading(usage: session["observed_usage"]["session"], label: "Entire session")
@@ -1431,11 +1472,15 @@ private struct RecordedSession: View {
             }
             startPicker(latest: latest)
             if let gapCount {
-                historyNote("Starts with saved output · \(discovered.count)  ·  Gaps · \(gapCount). Older output may have been removed.")
+                HistoryNote("Recordings with saved output · \(discovered.count)  ·  Gaps · \(gapCount). Older output may have been removed.")
             }
-            if !error.isEmpty { historyText(error) }
+            if !error.isEmpty {
+                StudioBadge("Couldn’t find earlier recordings", .error)
+                historyText(error)
+                HistoryNote("Check the service and choose Find earlier recordings again.")
+            }
             if UUID(uuidString: epoch) != nil {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: studio.gap) {
                     PagedOutput(model: model, selection: selection, final: ended || prior)
                     Divider()
                     SavedOutput(model: model, selection: selection, captureFailed: session["capture_state"] == "failed",
@@ -1444,7 +1489,7 @@ private struct RecordedSession: View {
                     HistoryPanes(model: model, selection: selection)
                 }.id(selection)
             } else {
-                Text("No readable start selected. Choose Find earlier starts of this session to look for saved output.")
+                Text("Choose Find earlier recordings to look for saved output.")
             }
         }
         .task(id: finding) { if finding { await discover() } }
@@ -1453,8 +1498,8 @@ private struct RecordedSession: View {
     private func startPicker(latest: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Picker("Session start", selection: Binding(get: { epoch }, set: { selectEpoch($0) })) {
-                    if epoch.isEmpty { Text("Choose a start").tag("") }
+                Picker("Recording", selection: Binding(get: { epoch }, set: { selectEpoch($0) })) {
+                    if epoch.isEmpty { Text("Choose a recording").tag("") }
                     ForEach(epochs, id: \.self) { value in
                         let label = firstOutput[value].map { "Output from " + $0.localTime } ?? "Start"
                         Text(verbatim: "\(label) · \(value.prefix(8))" + (latest == value ? " (latest)" : "")).tag(value)
@@ -1462,8 +1507,8 @@ private struct RecordedSession: View {
                 }
                 DesktopHelp("Session starts", "A session can restart during one task run. Times show the first saved output for each start. Choosing a start changes what you read, search and save.")
             }
-            historyNote("The same session can restart during a run. Each start has its own output.")
-            Button(finding ? "Finding earlier starts…" : "Find earlier starts of this session") {
+            HistoryNote("The same session can restart during a run. Each start has its own output.")
+            Button(finding ? "Finding earlier recordings…" : "Find earlier recordings") {
                 finding = true
             }.desktopAction(.secondary).disabled(finding)
         }
@@ -1657,18 +1702,20 @@ private struct PagedOutput: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            historyNote("Read-only output. This view sends no input to the agent.")
+            StudioBadge("Read-only recording")
+            HistoryNote("This view can’t send commands to the agent.")
             if through > 0 {
                 if gaps > 0 { Text("Some output is missing. The recording shows \(gaps) gaps.") }
                 OutputText(text: output, title: "Recorded output").frame(height: 265)
                 historyText("Through frame \(through). " + (more ? "More saved output is available." :
                     final ? "Recording has ended." : "More output may arrive."))
             } else if load == nil && error.isEmpty {
-                Text("No output is saved for this start. Try another start or check again later.")
+                Text("This recording has no saved output. Choose another recording or check again later.")
             }
             if !error.isEmpty {
+                StudioBadge("Couldn’t load recorded output", .error)
                 historyText(error)
-                historyNote(through > 0 ? "Only earlier pages are shown. Retry this page or reload from the start."
+                HistoryNote(through > 0 ? "Only earlier pages are shown. Retry this page or reload from the start."
                     : "Reload from the start or prepare an export below.")
             }
             if load != nil {
@@ -1682,8 +1729,8 @@ private struct PagedOutput: View {
                     if !error.isEmpty && through > 0 {
                         Button("Retry page") { load = .page }
                     } else if more {
-                        Button("Load more output") { load = .page }
-                        Button("Load all remaining output") { load = .all }
+                        Button("Load more") { load = .page }
+                        Button("Load remaining output") { load = .all }
                     } else if !final && error.isEmpty && through > 0 {
                         Button("Check for newer output") { load = .all }
                     }
@@ -1739,6 +1786,7 @@ private struct PagedOutput: View {
 }
 
 private struct OutputText: NSViewRepresentable {
+    @Environment(\.studio) private var studio
     let text: String
     let title: String
 
@@ -1750,14 +1798,18 @@ private struct OutputText: NSViewRepresentable {
             view.usesFindBar = true
             view.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
             view.setAccessibilityLabel(title)
-            view.textContainerInset = NSSize(width: 8, height: 8)
+            view.textContainerInset = NSSize(width: 12, height: 12)
         }
         return scroll
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        guard let view = scroll.documentView as? NSTextView, view.string != text else { return }
-        view.string = text
+        guard let view = scroll.documentView as? NSTextView else { return }
+        let background = NSColor(studio.colors.canvas)
+        let foreground = NSColor(studio.colors.text)
+        if view.backgroundColor != background { view.backgroundColor = background }
+        if view.textColor != foreground { view.textColor = foreground }
+        if view.string != text { view.string = text }
     }
 }
 
@@ -1834,8 +1886,8 @@ private struct SavedOutput: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Search and save output").font(.headline)
-            historyNote("AgentPane creates a private text copy for this session start, including pages you haven’t opened. Search and Save use only the output available when you prepare the copy.")
+            Label("Search and save output", systemImage: "square.and.arrow.down").font(.title3.bold())
+            HistoryNote("Prepare a private text copy of this recording, including unopened pages. Refresh the export to search or save newer output.")
             HStack {
                 Button(copy.isNull ? "Prepare export" : "Refresh export") {
                     guard !preparing, !exporting, selection.isSelected(in: model) else { return }
@@ -1864,34 +1916,35 @@ private struct SavedOutput: View {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return VStack(alignment: .leading, spacing: 8) {
             if retention["first_retained_sequence"].isNull {
-                Text("No output is saved for this start. The file includes only the recording details.")
+                Text("This recording has no saved output. The file includes only the recording details.")
             } else if !retention["complete"].flag {
                 Text("Some output is missing. The export includes only what’s available.")
-                historyNote("AgentPane keeps up to 10 MiB per session. Gaps are marked in the file.")
+                HistoryNote("AgentPane keeps up to 10 MiB per session. Gaps are marked in the file.")
             } else if captureFailed {
                 Text("Recording stopped early. The file may be missing later output.")
             }
-            historyText("Session \(selection.session.prefix(8))  ·  Start \(selection.epoch.prefix(8))  ·  Through frame \(copy["high_water_sequence"].historyValue)")
-            DisclosureGroup("Export details") {
+            HistoryNote("Copy includes saved output through frame \(copy["high_water_sequence"].historyValue)")
+            StudioDisclosure("Export details") {
                 historyFields(copy, ["session_id", "transcript_epoch", "export_hash"])
                 historyFields(retention, ["first_retained_sequence", "high_water_sequence", "gap_count", "complete"])
             }
+            HistoryNote("This plain-text file may contain private data. Save it in a private folder.")
             HStack {
                 Button(showing ? "Hide saved output" : "Show saved output") { showing.toggle() }
                     .desktopAction(.navigation)
                 Spacer()
-                historyNote("This plain-text file may contain private data. Save it in a private folder.")
                 Button("Save text file…") {
                     guard !copy.isNull, !preparing, selection.isSelected(in: model) else { return }
                     exporting = true
                 }.desktopAction(.primary).disabled(exporting)
             }
             if showing { OutputText(text: copy["text"].text, title: "Saved output").frame(height: 285) }
+            Text("Search this copy").font(.headline)
             HStack {
                 TextField("Search saved output", text: $query).desktopFind().onSubmit { search = needle }
-                Button("Search export") { search = needle }.desktopAction(.secondary).disabled(needle.isEmpty)
+                Button("Search copy") { search = needle }.desktopAction(.secondary).disabled(needle.isEmpty)
             }
-            if needle.isEmpty { historyNote("Enter text to find matching lines in the file.") }
+            if needle.isEmpty { HistoryNote("Enter text to find matching lines in the file.") }
             if !search.isEmpty, search == needle {
                 if let matches {
                     historyText("\(matches.total) matching lines. Showing \(matches.lines.count).")
@@ -1921,7 +1974,7 @@ private struct SavedOutput: View {
             } catch {
                 if !Task.isCancelled {
                     search = ""
-                    notice = "The search stopped. Search the export again."
+                    notice = "The search stopped. Choose Search copy again."
                 }
             }
         }
@@ -1978,21 +2031,24 @@ private struct HistoryPanes: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Read-only history in cmux").font(.headline)
-            historyNote("A separate pane shows the output retained when it opens. It cannot send input to the agent.")
+            Label("Open recording in cmux", systemImage: "rectangle.split.2x1").font(.title3.bold())
+            HistoryNote("A separate pane shows the output retained when it opens. It cannot send input to the agent.")
             if !message.isEmpty { historyText(message) }
-            if !error.isEmpty { historyText(error) }
+            if !error.isEmpty {
+                StudioBadge("Couldn’t check history panes", .error)
+                historyText(error)
+            }
             HStack {
-                Button("Refresh history panes") { reload() }.disabled(loading)
+                Button("Refresh history panes") { reload() }.desktopAction(.secondary).disabled(loading)
                 if loading { ProgressView("Checking panes…").controlSize(.small) }
                 else if model.pending != nil { Text("Check the saved request before opening another pane.") }
-                else if !model.storageAvailable { Text("Private request storage is unavailable. Refresh the workspace.") }
+                else if !model.storageAvailable { Text("Can’t save this request on your Mac. Refresh the workspace before opening a pane.") }
                 else if !ready { Text("Refresh history panes before opening one.") }
-                else { action }
+                else { action.desktopAction(.secondary) }
             }
-            if ready && views.isEmpty { historyNote("No history panes recorded for this session start.") }
+            if ready && views.isEmpty { HistoryNote("No saved panes for this recording.") }
             ForEach(revision == model.state["revision"].text ? views : [], id: \.id) { view in
-                DisclosureGroup(historyLabel(view["state"].text) + " · " + view["created_at"].localTime) {
+                StudioDisclosure(historyLabel(view["state"].text) + " · " + view["created_at"].localTime) {
                     historyFields(view, ["id", "operation_id", "state", "high_water_sequence", "export_hash",
                                          "service_boot_id", "workspace_id", "surface_id", "retry_allowed", "updated_at"])
                     if !view["failure_reason"].text.isEmpty { historyText(view["failure_reason"].text) }

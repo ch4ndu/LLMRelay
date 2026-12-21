@@ -193,11 +193,16 @@ struct TaskCheckoutPreparation {
             let count = turns == 1 ? "one paid access check here" : "\(remaining.count) paid access checks here, up to \(turns) turns"
             lines.append("Run \(count). AgentPane creates temporary files, saves passed checks and removes their test files.")
         }
-        lines.append("When the queue is set to Automatic and it’s this task’s turn, resume the Manager once to begin work. This can use credits. Provider permissions still apply.")
+        lines.append("When the queue is set to Automatic and it’s this task’s turn, resume the Manager once to begin work. This can make paid requests. Tool permissions still apply.")
         for role in order where remaining.contains(role) || role == "manager" {
             lines.append("\(role.roleTitle) · \(scope.roles[role]?.summary ?? "") · \(versions[role]?.text ?? "")")
         }
-        return PreparationGrant("checkout:" + key, remaining.isEmpty ? "Start with the Manager" : "Check original folder access", lines.joined(separator: "\n"))
+        let title = remaining.isEmpty ? "Start with the Manager" : "Check original folder access"
+        let hint = PreparationPresentation(
+            heading: remaining.isEmpty ? "Let the Manager begin work?" : "Test access in your original folder?",
+            button: title, usage: "Uses your AI accounts’ allowance", explainTrip: true
+        )
+        return PreparationGrant("checkout:" + key, title, lines.joined(separator: "\n"), presentation: hint)
     }
 
     private func resumeManager(_ payload: J, grant: PreparationGrant) -> PreparationStep {

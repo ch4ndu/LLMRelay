@@ -20,13 +20,15 @@ func nextTeamPreparation(_ scope: PreparationScope, model: DesktopModel) async t
         }
         if let previous = scope.grants[grant.key] {
             guard previous.setupVersions[agent.provider] == version, previous.detail == grant.detail,
-                  previous.title == grant.title else {
+                  previous.title == grant.title, previous.presentation == grant.presentation else {
                 return .blocked("This session no longer matches the approved team. Review your choices and check again.")
             }
             command.grant = previous
         } else {
             command.grant = PreparationGrant(command.id, "Collect the \(session["role"].text.roleTitle) report",
-                "\(agent.summary) · \(version)\n\nResume this test once using its original installation. This can use credits.")
+                "\(agent.summary) · \(version)\n\nResume this check once with the original installation to collect the report. This can make paid requests.",
+                presentation: .init(heading: "Resume the \(session["role"].text.roleTitle) check?", button: "Collect report",
+                                    usage: "Uses your AI accounts’ allowance"))
         }
         return .send(command)
     }
@@ -59,11 +61,11 @@ func nextTeamPreparation(_ scope: PreparationScope, model: DesktopModel) async t
         if let issue = agyProbeIssue(local.installation(agy), status: status) { return .blocked(issue) }
     }
     if var grant = command.grant, batch || request["kind"] == "trip_setup_dispatch" {
-        guard preview["preview_hash"].present else { return .blocked("Check the team’s installations again in Providers.") }
+        guard preview["preview_hash"].present else { return .blocked("Return to Tools in setup and choose Check again.") }
         grant.setupPreview = preview["preview_hash"].text
         for profile in inspected {
             let version = local.installation(profile)["executable_version"]
-            guard version.present else { return .blocked("Check each provider in Providers before testing this team.") }
+            guard version.present else { return .blocked("Return to Tools and choose Check again to confirm the installed versions.") }
             grant.setupVersions[profile["provider"].text] = version.text
         }
         command.grant = grant
@@ -136,7 +138,7 @@ func teamPreparationStep(_ scope: PreparationScope) -> PreparationStep {
                 "kind": "trip", "action": "inspect_project", "project_id": project["id"]
             ]))
         }
-        return .send(PreparationCommand("team-begin", "Preparing a separate test folder", [
+        return .send(PreparationCommand("team-begin", "Preparing a separate folder for the team check", [
             "kind": "trip", "action": "begin_setup", "project_id": project["id"],
             "expected_project_version": project["version"], "host_manager": manager.config
         ]) { response in
@@ -179,17 +181,29 @@ private struct TeamPreparation {
     private var draftID: String { "team-draft-" + setupID }
     private var authorizeID: String { "team-authorize-" + setupID + "-" + setup["proposal_hash"].text }
     private var roster: String {
-        if let first = scope.roles["manager"], scope.roles.values.allSatisfy({ $0 == first }) {
-            return "All six roles · " + first.summary
-        }
-        return setupRoles.compactMap { role in scope.roles[role].map { role.roleTitle + " · " + $0.summary } }.joined(separator: "\n")
+        setupRoles.compactMap { role in
+            scope.roles[role].map { role.roleTitle + " · " + $0.summary }
+        }.joined(separator: "\n")
     }
+
     private var checkGrant: PreparationGrant {
-        PreparationGrant("team-checks-" + setupID, "Check this team",
-            "Allow up to six starts and five follow-ups. Each can use credits and make several paid requests. We’ll reuse matching results.\n\n" +
-            "The Manager can read selected project files. Only the Implementer can edit the separate test folder. Project files stay unchanged. Saving the team needs your approval.\n\n" +
-            roster + scope.checkNotice)
+        let hint = PreparationPresentation(
+            heading: "Can your team work on this project?", button: "Check team",
+            usage: "Uses your AI accounts’ allowance",
+            points: [
+                .init(symbol: "folder", title: "The Manager reads selected files",
+                      detail: "It suggests checks for this project. You choose which commands to save."),
+                .init(symbol: "checkmark.shield", title: "Only the Implementer can edit the separate copy",
+                      detail: "Your project folder stays unchanged.")
+            ],
+            roster: roster, explainTrip: true
+        )
+        let detail = "We’ll ask each of the six roles to respond. We’ll reuse matching role results. " +
+            "Each role can make several paid requests.\n\n" +
+            "You’ll review project tests and task access separately. Saving the team needs your approval." + scope.checkNotice
+        return PreparationGrant("team-checks-" + setupID, "Check this team", detail, presentation: hint)
     }
+
     private func recovery(_ reason: String) -> PreparationStep {
         .blocked(reason + " Review the interruption in Project setup.")
     }
@@ -202,16 +216,17 @@ private struct TeamPreparation {
               status["workspace_state"].oneOf("reserved", "recovery_required"),
               !sessions.contains(where: { $0["attempt_id"] == setup[attempt] }), scope.replies[key] == nil,
               !probe || (setup.canCheckTeam && setupRoles.allSatisfy({ TicketRole(setup.selection($0)["profile"]) == scope.roles[$0] }))
-        else { return recovery("AgentPane couldn’t match the interrupted test folder to this project.") }
+        else { return recovery("AgentPane couldn’t match the folder from the interrupted check to this project.") }
         let request: J = probe
             ? ["kind": "trip", "action": "authorize_setup_probes", "setup_operation_id": setup["setup_operation_id"],
                "proposal_hash": setup["proposal_hash"]]
             : ["kind": "trip", "action": "begin_setup", "project_id": project["id"],
                "expected_project_version": project["version"], "host_manager": manager.config]
-        let grant = PreparationGrant(key, "Restore the test folder",
-            "Check and repair the separate test folder for this project. Project files stay unchanged. This step won’t start an agent.\n\n" +
-            project["repository_path"].text + "\n\n" + roster)
-        return .send(PreparationCommand(key, "Restoring the test folder", request, grant: grant) { response in
+        let grant = PreparationGrant(key, "Restore the separate folder",
+            "Repair the folder used for the team check. This won’t change project files or start an agent.\n\n" +
+            project["repository_path"].text,
+            presentation: .init(heading: "Repair the folder for this check?", button: "Restore folder", roster: roster))
+        return .send(PreparationCommand(key, "Restoring the separate folder", request, grant: grant) { response in
             let result = response["result"], detail = result["detail"]
             return result["entity_id"] == setup["setup_operation_id"] && detail[attempt] == setup[attempt] &&
                 detail["validation_task_id"] == setup["validation_task_id"] && detail["workspace_reused"].flag
@@ -225,8 +240,9 @@ private struct TeamPreparation {
               selection.matchesSetupProfile(selection["profile"]), scope.replies["team-restart"] == nil
         else { return recovery("AgentPane couldn’t confirm that the previous Manager stopped.") }
         let grant = PreparationGrant("restart-" + setupID, "Restart the project check",
-            "End the previous check and prepare a fresh test folder for this project. The old session can’t be resumed. Starting an agent needs separate approval.\n\n" +
-            project["repository_path"].text + "\n\nManager · " + manager.summary)
+            "End the previous check and prepare a new folder for this check. The old session can’t be resumed. Starting an agent needs separate approval.\n\n" +
+            project["repository_path"].text + "\n\nManager · " + manager.summary,
+            presentation: .init(heading: "End the previous check and start over?", button: "Restart project check"))
         if hold {
             guard control["hold"].isNull, scope.replies["team-retire"] == nil else {
                 return recovery("AgentPane couldn’t confirm the previous check ended.")
@@ -243,7 +259,7 @@ private struct TeamPreparation {
         if let retired = scope.replies["team-retire"]?["result"]["detail"]["control_id"], retired != control["hold"]["id"] {
             return recovery("The previous check changed while stopping.")
         }
-        return .send(PreparationCommand("team-restart", "Preparing a fresh test folder", [
+        return .send(PreparationCommand("team-restart", "Preparing a new folder for the check", [
             "kind": "trip", "action": "change_setup_manager", "setup_operation_id": setup["setup_operation_id"],
             "expected_project_version": project["version"], "host_manager": manager.config
         ], grant: grant) { response in
@@ -262,11 +278,13 @@ private struct TeamPreparation {
     private func revise(_ proposal: J, retry: Bool = false) -> PreparationStep {
         let draft = setup["state"] == "draft"
         let commands = teamCommands(proposal["verification"]).joined(separator: "\n")
-        let effect = retry ? "A team check ended without a verified result. Prepare a new check with the same settings." :
-            "Your verified team stays available until you activate this replacement. Existing tasks keep their settings."
+        let effect = retry ? "The last team check ended without a verified result. Prepare another check with the same settings." :
+            "Save these assignments and project tests as a draft. Your current team stays available until you enable the new one. Existing tasks keep their settings."
         let grant = PreparationGrant("revise-" + setupID, retry ? "Prepare another check" : "Prepare this team",
-            effect + " Starting agents and saving the team require separate approval.\n\n" +
-            project["repository_path"].text + "\n\n" + roster + "\n\n" + commands)
+            effect + "\n\nNo agents or project tests will run now. We’ll ask before checking the team and again before enabling it.\n\n" +
+            "Project test commands\n" + commands,
+            presentation: .init(heading: retry ? "Prepare another team check?" : "Save this team draft?",
+                                button: retry ? "Prepare another check" : "Save draft", roster: roster, explainTrip: true))
         return .send(PreparationCommand(draft ? draftID : "team-revise", "Updating the team for review", [
             "kind": "trip", "action": draft ? "save_setup_draft" : "revise_setup_draft",
             "setup_operation_id": setup["setup_operation_id"], "expected_project_version": project["version"],
@@ -320,7 +338,7 @@ private struct TeamPreparation {
         guard setup["error"].text.isEmpty else { return recovery("An earlier check needs attention.") }
         if discovering && (!control["hold"].isNull || !sameManager) {
             guard control["next_action"]["action"] == "change" else {
-                return recovery("This test folder is reserved. Continue with the original team or cancel unused preparation.")
+                return recovery("This folder is reserved for the original team. Continue with that team or cancel unused preparation.")
             }
             return restart(manager, hold: false)
         }
@@ -446,19 +464,21 @@ private struct TeamPreparation {
         let status = setup[discovery ? "discovery_status" : "probe_status"]
         let selected = setup.selection(role), profile = selected["profile"]
         guard !attempt.text.isEmpty, status["attempt_id"] == attempt, status["workspace_state"] == "ready",
-              (status["issued_permits"].number ?? 0) > 0 else { return recovery("The test folder isn’t ready.") }
+              (status["issued_permits"].number ?? 0) > 0 else { return recovery("The folder for the team check isn’t ready.") }
         let session = sessions.last { $0["attempt_id"] == attempt && $0["role"].text == role } ?? .null
         if discovery && setup["manager_control"]["next_action"]["action"].text != (session.isNull ? "launch" : "change") {
             return recovery("The Manager’s session needs review.")
         }
         let compatible = selected["compatibility"]
         guard session.isNull ? compatible.allowsFreshCheck : compatible.allowsCheckResume else {
-            return .blocked("Review \(role.roleTitle) in Providers before continuing. " + compatible["message"].text)
+            return .blocked("Review \(role.roleTitle) in Tools before continuing. " + compatible["message"].text)
         }
         let grant = !discovery && role == "manager"
             ? PreparationGrant("team-manager-recheck-" + attempt.text, "Check the Manager again",
-                               "The previous result expired. One start and one follow-up in a separate test folder can make several paid requests.\n\n" +
-                               project["repository_path"].text + "\n" + profile["model"].text + " · " + profile["effort"].text + scope.checkNotice)
+                               "The previous result expired. Check the Manager again in a separate folder and collect its report. This can make several paid requests.\n\n" +
+                               project["repository_path"].text + "\n" + profile["model"].text + " · " + profile["effort"].text + scope.checkNotice,
+                               presentation: .init(heading: "Check the Manager again?", button: "Check Manager",
+                                                   usage: "Uses your AI accounts’ allowance", explainTrip: true))
             : checkGrant
         if session.isNull {
             let operation = "team-start-" + attempt.text + "-" + role
@@ -506,10 +526,11 @@ private struct TeamPreparation {
         let instructions = setup["proposal"]["guidance"].items.isEmpty ? "" : " Read AGENTS.md for project instructions."
         let checks = teamCommands(setup["proposal"]["verification"]).joined(separator: "\n")
         let grant = PreparationGrant(id, "Save this team for the project",
-            "New TRIP tasks will wait until work access is verified. We’ll ask before using credits. No project files or Git settings will change.\n\n" +
-            roster + "\n\nModerate test coverage." + instructions +
+            "New TRIP tasks will wait until you verify work access. No project files or Git settings will change.\n\n" +
+            "Use moderate test coverage." + instructions +
             " Explain when documentation needs no update. External terminal automation is off.\n\n" +
-            "Save these checks. Running them needs separate approval.\n" + checks)
+            "Save these project tests. Running them needs separate approval.\n" + checks,
+            presentation: .init(heading: "Save this TRIP team?", button: "Save team", roster: roster, explainTrip: true))
         return .send(PreparationCommand(id, "Saving the team in AgentPane", [
             "kind": "trip", "action": "adopt_installation", "project_id": project["id"],
             "expected_project_version": project["version"], "configuration": setup["proposal"]

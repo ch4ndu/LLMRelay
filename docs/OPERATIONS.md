@@ -39,17 +39,17 @@ If the result changes, reopen **View changes** from the current result.
 
 ## Check a CLI update
 
-Choose **Providers → Overview → Check all locally**. Under **Compare CLI
+Choose **AI tools → Overview → Check all tools**. Under **Compare CLI
 versions**, select Codex, Claude Code or AGY, enter the proposed version
 and click **Compare**. The preview lists affected projects. It never
 installs a CLI or requests a model turn.
 
 After updating, choose **Check locally** or **Check again** beside that provider. AgentPane
 checks eligible new versions on this Mac by default. If the feature you
-need is unavailable, expand **Compatibility updates**, choose **Check for compatibility updates** and check
+need is unavailable, expand **Compatibility updates**, choose **Check for updates** and check
 the provider again. AGY reports sign-in and Gemini quota separately when
-supported. For Codex Conversations, choose **Check Codex locally** and
-review **Chat setup**. Writing and conversations use different permissions.
+supported. For Codex chat, choose **Check Codex locally** and
+review **Set up chat**. Writing and conversations use different permissions.
 
 Open **Project settings → History** to see earlier checks. Use **Setup** to
 recheck the affected agent or team. On an existing draft, choose **Task
@@ -58,7 +58,7 @@ settings → Prepare and queue…** to review remaining access. A new interactiv
 
 Repeating login or folder trust cannot add support for a new CLI version.
 If Codex reports an incomplete installation, install the complete matching
-macOS package and check **Providers → Overview** again. A standalone executable
+macOS package and check **AI tools → Overview** again. A standalone executable
 can pass sign-in checks while missing the helpers needed to start a task.
 See [local inspection](PROJECT_SETUP.md#providers-local-inspection) for coverage.
 
@@ -69,7 +69,7 @@ See [local inspection](PROJECT_SETUP.md#providers-local-inspection) for coverage
 | AgentPane cannot reach the service | Check the selected data folder, start the matching AgentPane service and refresh. |
 | The board has no New task button | Choose **Finish setup**. Verify one workflow for this project. |
 | A task in To do has not started | Open its card. Check whether it is a draft, starts are Manual, an earlier task holds the folder or a check is missing. |
-| An agent requests permission for an action | Check the command, role and folder in setup, or choose **Review permission**. Find pending requests under **More → Sessions → Needs you**. |
+| An agent requests permission for an action | Check the command, role and folder in setup, or choose **Review permission**. Find pending requests under **Watch → Needs you**. |
 | An agent asks for folder trust or terminal input | Open its session in **Watch**, choose **Take keyboard** and review the request. Choose **Finish typing** when finished. |
 | A task needs a decision | Open **All projects → Needs you** and follow the action for that task. |
 | A request timed out or its result is unknown | Refresh and inspect the current result before submitting it again. |
@@ -136,8 +136,7 @@ and [Project memory and delivery](TASKDECK_LEDGER_DELIVERY.md).
 
 Select an agent on the timeline to open its session. Elapsed times cover the latest
 observed run from start to the last update or current snapshot. They can
-include idle time. The service keeps a bounded list of sessions. Use **History**
-under **More** for earlier activity. In **More → Sessions**, choose **All sessions** to clear the
+include idle time. The service keeps a bounded list of sessions. Use **History** in the sidebar for earlier activity. In **Watch → Sessions**, choose **All sessions** to clear the
 project, task and agent filters before checking **Needs you**.
 Choose **Read recorded output** to inspect the transcript. To type in
 a live interactive terminal, choose **Open terminal in Watch**. On supported
@@ -166,7 +165,7 @@ request this refreshes the workspace. Check the affected project or ticket
 before deciding whether to resend. A missing result can mean the change
 already happened. Removing the notice cannot cancel the original request.
 
-In **Conversations**, **Check request status** looks for a receipt.
+In **Chat**, **Check request status** looks for a receipt.
 If a setup receipt is missing, **Retry saved setup request** checks again
 before resending the same request. **Reconcile process state** checks for
 process exit while keeping the original request. If the service confirms
@@ -345,7 +344,7 @@ for the corresponding project controls.
 The app uses the matching bundled CLI and private local sockets. It never opens a browser. A different service incarnation invalidates the previous connection. Refresh and reconcile any uncertain operation before retrying it.
 
 Open a card on the board to review its task, attempt and recovery options.
-Choose **More → Sessions → Needs you** for permission requests. When the
+Choose **Watch → Needs you** for permission requests. When the
 destination changes or disappears, AgentPane explains the failure and
 refreshes once. Opening an item never executes its action. A
 selected recovery record that resolves stays non-actionable instead of silently
@@ -431,15 +430,15 @@ Use **Finish later** to keep edits on this Mac. If AgentPane cannot confirm a sa
 
 ## Continue with another agent
 
-In **Watch → Progress** or **More → Sessions**, select the relevant
+In **Watch → Progress** or **Watch → Sessions**, select the relevant
 agent and choose **Save progress**. Add a note about unfinished work.
 Leaving the note blank keeps your previous note. While the app receives
 live updates it also saves changing task summaries on this Mac. A provider
 can stop without a quota warning. A summary alone does not save files.
 
-For a separate question, choose **Side question → Review in Conversations**.
+For a separate question, choose **Side question → Review in Chat**.
 Read the proposed text, choose a read-only Codex profile and decide whether
-to send it. Sending can use credits. Replies stay in Conversations.
+to send it. Sending can use credits. Replies stay in Chat.
 Use Watch to steer a live Manager or **Queue guidance** to leave instructions
 for a safe pause.
 
@@ -475,7 +474,7 @@ stopped before identifying its conversation, there may be no session to resume.
 
 Guidance that was being delivered when the service stopped is marked as uncertain at the next startup and is never sent again automatically. It becomes submitted only if the agent's own prompt-submit event for the same session and invocation later matches the recorded submitted form; otherwise it stays uncertain and is shown as such. Queued guidance that had not started delivery stays queued for the next safe boundary. A session whose launch never began is recorded as proven nondelivery and may be replaced; a session that had started but whose process ownership is unknown needs recovery before anything is delivered to it.
 
-Automatic resume is off by default. **More → Diagnostics → Restart → Turn on automatic resume** enables it across projects and service restarts. Eligible sessions can use provider quota. During a deliberate restart, stop with drain so the service records the exact running native bindings before it interrupts them:
+Automatic resume is off by default. **Settings → Diagnostics → Restart → Turn on automatic resume** enables it across projects and service restarts. Eligible sessions can use provider quota. During a deliberate restart, stop with drain so the service records the exact running native bindings before it interrupts them:
 
 ```sh
 agentpane stop --drain \
@@ -585,7 +584,7 @@ the implementation or its reviews. Ordinary recovery and review gates still appl
 
 ### Preview and bounded restoration
 
-Choose **More → Diagnostics → Restart → Preview restart**, or run
+Choose **Settings → Diagnostics → Restart → Preview restart**, or run
 `agentpane restart-preview --data-dir <INSTANCE>` against the running service, to
 inspect recorded sessions before stopping work. Preview runs only when requested.
 It does not drain, signal, reconcile, reserve a launch, or change saved state.
@@ -744,7 +743,7 @@ human-input hold. An unusable historical handoff requests one Manager correction
 and cannot silently fall back to older instructions.
 
 For an eligible failed task session, **Stop failed session and pause task**
-in **More → Sessions** requests a graceful stop for that session and reserves a
+in **Watch → Sessions** requests a graceful stop for that session and reserves a
 durable task pause. Other active agents may finish their current work. The
 button does not mark the provider ready, resend input or switch models. A setup
 session uses its existing setup controls instead.
@@ -980,7 +979,7 @@ have AgentPane’s [application ID and schema](SECURITY.md#database-restore-conf
 Its schema must match the version in the manifest.
 
 Restoring a backup also restores its memory settings, lessons and
-withdrawals. Later changes are absent. Check **Project settings → Repository** and **Project memory → Lessons** before authorizing more work.
+withdrawals. Later changes are absent. Check **Project settings → Repository** and **Memory → Lessons** before authorizing more work.
 Revalidate knowledge sources before attaching restored notes to new tasks.
 
 ```sh
@@ -1116,12 +1115,12 @@ inventory query cannot use the unreadable-data fallback.
 
 ## Provider compatibility explanations
 
-**Providers → Overview** shows the service’s current support for each
+**AI tools → Overview** shows the service’s current support for each
 installed version. **Project settings → History** shows checks for that
 project and its tasks. A supported version still needs current evidence for the exact
 agent and access requested. Existing sessions retain their recorded binding.
 
-With **Check new CLI versions on this Mac** enabled, the service repeats
+With **Test new tool versions on this Mac** enabled, the service repeats
 free checks for recent installations at startup. **Check again** inspects
 the current installation. If the feature still fails after a
 [signed compatibility update](PROVIDER_COMPATIBILITY.md), use a listed
@@ -1146,13 +1145,12 @@ provider, replace native capability evidence, or grant workflow or input authori
 
 ## Foreground recipe schedules
 
-On the Mac, open **More → Automation** and create a recipe first. Choose **Use for
-schedule** on the saved recipe to start with that revision. For project notes,
+On the Mac, choose **Automation → Templates → New template**. Choose **Schedule drafts** on the saved template to start with that revision. For project notes,
 choose **I wrote it** for your own information or **Choose a file…** for a
 source at the registered commit. Local edits to the file are excluded.
 
 Under **Automation → Schedules**, create a daily or weekly schedule for an
-exact recipe revision. New schedules start paused. **Enable schedule** or
+specific template version. New schedules start paused. **Enable schedule** or
 **Resume schedule** arms the next future occurrence. **Pause future drafts**
 stops intake. The service stores UTC times and shows a local preview.
 Intervals are 24 hours or seven days, so the local hour can change at a
@@ -1383,7 +1381,7 @@ Disabling and saving prevents future writes, including Enter if it has not been 
 
 ## History search
 
-**More → History → Tasks** retains completed and archived tasks with the existing
+**History → Tasks** retains completed and archived tasks with the existing
 Archive and Restore controls. **Search** reads saved task text, human comments,
 report summaries and plans, review feedback, Explorer decisions, result feedback
 and rework feedback across all attempts. Archived tasks are included unless you
@@ -1407,15 +1405,15 @@ historical evidence never grants approval or changes workflow state.
 
 ## Codex observed usage
 
-In **More → Sessions**, expand **Session details → Identifiers and usage**
+In **Watch → Sessions**, expand **Session details → Identifiers and usage**
 for current-turn and session counts, observed response count, source and last
-observation time. For totals across attempts, open **Providers → Usage**,
+observation time. For totals across attempts, open **AI tools → Usage**,
 choose a project and expand **Tokens by task** under **Recorded task usage**.
 Only tasks with reported counts appear in the list. Cached input is included in input; reasoning is included
 in output. Neither is added again to the provider-reported total. An explicitly
 observed zero is zero; an absent cache-write count is unavailable.
 
-**More → History → Usage and comparisons → Session usage** compares projects, workflow families or roles.
+**History → Usage → Session usage** compares projects, workflow families or roles.
 Choose filters and select **Apply**. **From** and **Through** select
 sessions by creation date, including both local days. The values include
 those sessions' lifetime observations, even responses observed later.
@@ -1611,9 +1609,9 @@ checks; functional qualification does not release them.
 
 ## Experimental conversation recovery
 
-Structured conversations are available through the project-scoped Conversations page. Execution remains closed while the compiled manifest is unqualified. The experimental `qualified_split_evidence_v1` label distinguishes real-model lifecycle evidence from standalone enforcement diagnostics; it does not claim an observed denied model-tool call. Release qualification does not replace per-project probing and activation. Active conversations share repository and global work capacity with tasks, and their processes count toward session limits. Reserved, stopping and uncertain ownership continue to hold capacity.
+Structured conversations are available through the project’s Chat page. Execution remains closed while the compiled manifest is unqualified. The experimental `qualified_split_evidence_v1` label distinguishes real-model lifecycle evidence from standalone enforcement diagnostics; it does not claim an observed denied model-tool call. Release qualification does not replace per-project probing and activation. Active conversations share repository and global work capacity with tasks, and their processes count toward session limits. Reserved, stopping and uncertain ownership continue to hold capacity.
 
-AgentPane’s Interrupt turn targets the exact session generation and active turn. It waits for both the native acknowledgement and correlated terminal outcome, keeping the process and capacity reservation for a follow-up. The legacy process-stop operation remains separate. Disconnect idle session records one stop request for the exact owned idle process; only verified descendant quiescence releases capacity. Intentional transport closure alone is not proof of exit. Restored pending controls require reconciliation and never automatically resend a signal. Genuine uncertain model input remains held.
+In Chat, **Stop reply…** targets the exact session generation and active turn. It waits for both the native acknowledgement and correlated terminal outcome, keeping the process and capacity reservation for a follow-up. The legacy process-stop operation remains separate. **Disconnect Codex…** records one stop request for the exact owned idle process; only verified descendant quiescence releases capacity. Intentional transport closure alone is not proof of exit. Restored pending controls require reconciliation and never automatically resend a signal. Genuine uncertain model input remains held.
 
 Ordinary same-instance recovery may resume an exact native thread only after validating its binding, admission, native history and prior process quiescence. Uncertain delivery remains blocked rather than replayed. The bounded qualification fixture covers forced loss of an idle owned process followed by same-instance application reconstruction and resume; that evidence must not be described as an OS reboot or active-turn process-loss qualification.
 
@@ -1631,7 +1629,7 @@ After reconciliation proves the exact uncertain conversation is history-only and
 
 ## Workflow and provider comparisons
 
-Open **More → History → Usage and comparisons**, select task or run comparisons,
+Open **History → Usage**, select task or run comparisons,
 choose filters and grouping, and select **Apply**. Task cohorts use task creation;
 run cohorts use attempt creation, not execution start. Date endpoints are
 inclusive local days. Archived ordinary tasks and earlier runs are included;

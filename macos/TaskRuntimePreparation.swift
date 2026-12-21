@@ -9,7 +9,7 @@ func nextRuntimePreparation(_ scope: PreparationScope, model: DesktopModel) asyn
     let rows = try await model.read("/api/" + owner + "/role-preparations")
     try Task.checkCancellation()
     if let batch = scope.runtimeBatch, !batch.matchesCurrent(rows.items) {
-        return .blocked("The checked installation or team changed. Review Providers and check the team again.")
+        return .blocked("The checked installation or team changed. Review the installed tools and check the team again.")
     }
     let step = try taskRuntimeStep(scope, rows: rows.items)
     guard case .send(let command) = step, !command.body["admission_id"].isNull else { return step }
@@ -210,33 +210,33 @@ private func runtimeGrant(_ scope: PreparationScope, team: [TaskRuntimeRole]) th
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
     let key = desktopDigest(String(decoding: try encoder.encode(binding), as: UTF8.self))
-    var lines = [scope.projectSetup ? "Check access for future tasks in a separate workspace." :
+    var lines = [scope.projectSetup ? "Check access for future tasks in a separate copy of \(scope.project["repository_path"].text)." :
         scope.project["display_name"].text + " · " + scope.task["title"].text]
     if scope.replacement != nil {
         lines.append("Check only this replacement Implementer. The handoff requires a separate confirmation.")
     }
     if !checks.isEmpty {
-        let followUps = checks.filter { $0.role != "final_verifier" }.count
-        let starts = checks.count == 1 ? "one test" : "\(checks.count) tests"
-        let reports = followUps == 0 ? "" : followUps == 1 ? " and one follow-up" : " and \(followUps) follow-ups"
-        lines.append("Run up to \(starts)\(reports). Each check can make several paid requests. Save successful checks for reuse.")
+        if scope.replacement == nil {
+            lines.append("Check access for " + checks.map(\.name).joined(separator: ", ") + ".")
+        }
+        lines.append("Each role can make several paid requests to check access and report back. We’ll save successful results for reuse.")
         lines.append(checks.contains { $0.role == "implementer" }
-                     ? "Only the Implementer can edit the separate test folder." : "All tests use a separate folder with read-only access.")
+                     ? "Only the Implementer can edit the separate copy." : "These roles can only read the separate copy.")
         if scope.fullAccess { lines.append(taskAccessNotice(usesClaude: scope.usesClaude)) }
     }
     if !activations.isEmpty { lines.append("Apply these custom choices to this task only after verification.") }
     let listed = Set((checks + activations).map(\.role))
     let members = team.filter { listed.contains($0.role) }
-    if members.count == setupRoles.count, let first = members.first,
-       members.allSatisfy({ !$0.custom && $0.row["config"] == first.row["config"] && $0.version == first.version }) {
-        lines.append("\nAll six roles · \(TicketRole(first.row["config"]).summary) · \(first.version.text)")
-    } else {
-        for role in members {
-            lines.append("\(role.name) · \(TicketRole(role.row["config"]).summary) · \(role.version.text)" + (role.custom ? " · Task only" : ""))
-        }
-    }
-    return PreparationGrant("runtime:" + key, checks.isEmpty ? "Apply task choices" : "Check work access",
-                            lines.joined(separator: "\n"))
+    let roster = members.map { role in
+        "\(role.name) · \(TicketRole(role.row["config"]).summary) · \(role.version.text)" + (role.custom ? " · Task only" : "")
+    }.joined(separator: "\n")
+    let title = checks.isEmpty ? "Apply task choices" : "Check work access"
+    let hint = PreparationPresentation(
+        heading: checks.isEmpty ? "Apply these choices to this task?" : "Check access for task work?",
+        button: title, usage: checks.isEmpty ? nil : "Uses your AI accounts’ allowance",
+        roster: roster, explainTrip: true
+    )
+    return PreparationGrant("runtime:" + key, title, lines.joined(separator: "\n"), presentation: hint)
 }
 
 func taskRuntimeStep(_ scope: PreparationScope, rows: [J]) throws -> PreparationStep {
@@ -274,7 +274,7 @@ func taskRuntimeStep(_ scope: PreparationScope, rows: [J]) throws -> Preparation
         guard row["qualification_contract"] == "functional-v2", row["compatibility"]["status"] == "matched",
               !role.version.text.isEmpty, !row["capability_key"].text.isEmpty, !row["adapter"].text.isEmpty,
               (!scope.projectSetup && role.custom) || row["task_profile_source"] == "project_default" else {
-            return .blocked("\(role.name) isn’t available. Check sign-in and compatibility in Providers or choose another model.")
+            return .blocked("\(role.name) isn’t available. Check sign-in and compatibility in AI tools or choose another model.")
         }
         guard role.custom == (chosen != TicketRole(project["settings"]["roles"][key])),
               row["status"].text == (role.verified ? "supported" : "unverified"),
